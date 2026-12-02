@@ -172,7 +172,7 @@ impl TranscodeManager {
             // detecting request returns, so an outer playlist deadline or a
             // disconnected segment request cannot cancel invalidation between
             // the synchronous failure store and exact retirement.
-            if let Some(location) = &session.cache_location {
+            if let Some(location) = session.cache_location() {
                 manager.invalidate_cache_location(location, reason).await;
             }
             let _ = retirement.wait().await;
@@ -904,7 +904,12 @@ impl TranscodeManager {
             return None;
         }
         let session = Arc::new(Session {
-            dir,
+            backing: RollingBacking::Cached {
+                directory: dir,
+                manifest: cache_manifest,
+                location: Some(Box::new(cache_location)),
+                _reader: cache_reader,
+            },
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen_presentation),
             fallback_analysis_interest: std::sync::Mutex::new(None),
@@ -932,15 +937,11 @@ impl TranscodeManager {
             terminal_response_pending: Arc::new(AtomicBool::new(false)),
             terminal_control: std::sync::Mutex::new(None),
             hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-            cached: true,
-            _cache_reader: cache_reader,
             subtitle_handle: None,
             #[cfg(windows)]
             source_handle: None,
             #[cfg(windows)]
             output_handle: None,
-            cache_manifest,
-            cache_location: Some(cache_location),
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
             native_split: None,

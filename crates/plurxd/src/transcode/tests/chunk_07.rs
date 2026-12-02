@@ -337,7 +337,7 @@ async fn stop_waits_for_replacement_and_kills_its_successor() {
     // Scratch is not the lifetime oracle. Even if a stale directory is
     // present again after teardown, the monotonic retirement verdict must
     // refuse an already-decided replacement.
-    tokio::fs::create_dir_all(&session.dir)
+    tokio::fs::create_dir_all(session.directory())
         .await
         .expect("recreate stale scratch");
     assert_eq!(
@@ -431,7 +431,7 @@ async fn retirement_wins_before_production_fallback_and_prevents_successor() {
     assert!(mgr.stop_session("retirement-first", "test").await);
     // Scratch presence is not authority. Recreate it so this regression
     // proves the monotonic retirement verdict is what rejects fallback.
-    tokio::fs::create_dir_all(&session.dir)
+    tokio::fs::create_dir_all(session.directory())
         .await
         .expect("recreate stale scratch");
 

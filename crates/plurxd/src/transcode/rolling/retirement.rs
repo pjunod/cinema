@@ -384,15 +384,17 @@ impl RollingRetirementTicket {
 /// the existing startup/scheduled maintenance sweep; cached directories are
 /// never submitted here.
 pub(super) fn spawn_rolling_scratch_cleanup_owner(session_id: String, session: &Arc<Session>) {
-    if session.cached
-        || session
-            .scratch_cleanup_started
-            .compare_exchange(false, true, AcqRel, Acquire)
-            .is_err()
+    let Some(directory) = session.backing.writer_directory() else {
+        return;
+    };
+    if session
+        .scratch_cleanup_started
+        .compare_exchange(false, true, AcqRel, Acquire)
+        .is_err()
     {
         return;
     }
-    let dir = session.dir.clone();
+    let dir = directory.to_path_buf();
     begin_rolling_scratch_release(session);
     let owned = Arc::clone(session);
     let before_cleanup = session.hooks.get().before_scratch_cleanup();
@@ -459,6 +461,14 @@ pub(super) fn spawn_retired_presentation_cleanup_owner(
     session_id: String,
     retired: RetiredPresentation,
 ) {
+    let Some(directory) = retired
+        .session
+        .backing
+        .writer_directory()
+        .map(std::path::Path::to_path_buf)
+    else {
+        return;
+    };
     tokio::spawn(async move {
         // Sleep on the shared promise, not on a value captured at spawn: an
         // exact same-viewer release can pull it in while this task waits, and
@@ -512,8 +522,8 @@ pub(super) fn spawn_retired_presentation_cleanup_owner(
                         && Arc::ptr_eq(&current.session, &retired.session)
                 });
             let cleanup = tokio::time::timeout(ROLLING_SCRATCH_CLEANUP_ATTEMPT, async {
-                clear_session_dir(&retired.session.dir).await?;
-                match tokio::fs::remove_dir_all(&retired.session.dir).await {
+                clear_session_dir(&directory).await?;
+                match tokio::fs::remove_dir_all(&directory).await {
                     Ok(()) => Ok(()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                     Err(error) => Err(error),
@@ -541,7 +551,7 @@ pub(super) fn spawn_retired_presentation_cleanup_owner(
             tracing::warn!(
                 target: "plurxd::transcode",
                 session = %session_log_id(&session_id),
-                path = %retired.session.dir.display(),
+                path = %directory.display(),
                 attempt,
                 superseded = !exact,
                 "retired rolling object cleanup failed; promises remain charged for retry"
@@ -698,7 +708,7 @@ async fn finish_rolling_retirement_after_reap(session: &Session) {
 
 async fn finish_prepublication_cleanup_after_reap(session: &Arc<Session>) {
     finish_rolling_retirement_after_reap(session).await;
-    if !session.cached {
+    if !session.is_cached() {
         spawn_rolling_scratch_cleanup_owner("unregistered-prepublication".to_owned(), session);
     }
     if session.control.end().await.is_err() {
@@ -742,7 +752,7 @@ async fn own_prepublication_cleanup(
             Err(error) => {
                 tracing::error!(
                     target: "plurxd::transcode",
-                    path = %session.dir.display(),
+                    path = %session.directory().display(),
                     %error,
                     "prepublication producer reap was not confirmed; retaining admission and retrying cleanup"
                 );
@@ -885,6 +895,12 @@ async fn own_rolling_retirement(
             settlement.set_cause("killed");
         }
     }
+    #[cfg(unix)]
+    let local_range = session.backing.local_range();
+    #[cfg(unix)]
+    if let Some(range) = local_range {
+        range.retire();
+    }
     session.retirement_cleanup_started.store(true, Release);
     let _ = committed.send(());
 
@@ -907,13 +923,32 @@ async fn own_rolling_retirement(
     }
 
     loop {
-        let cleanup = {
-            let _transition = session.child_transition.lock().await;
-            let cleanup = terminate_current_prepublication_child(&session).await;
-            if cleanup.is_ok() {
-                finish_rolling_retirement_after_reap(&session).await;
+        #[cfg(unix)]
+        let local_cleanup = match local_range {
+            Some(range) => Some(range.settle_for_rolling().await),
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let local_cleanup: Option<Result<(), String>> = None;
+        let cleanup = match local_cleanup {
+            Some(Err(error)) if error == "copy_range_settlement_unconfirmed" => {
+                // The range's owner retains the reservation when its join is unconfirmed.
+                return Err(error);
             }
-            cleanup
+            Some(result) => {
+                if result.is_ok() {
+                    finish_rolling_retirement_after_reap(&session).await;
+                }
+                result
+            }
+            None => {
+                let _transition = session.child_transition.lock().await;
+                let cleanup = terminate_current_prepublication_child(&session).await;
+                if cleanup.is_ok() {
+                    finish_rolling_retirement_after_reap(&session).await;
+                }
+                cleanup
+            }
         };
         match cleanup {
             Ok(()) => {
@@ -936,7 +971,7 @@ async fn own_rolling_retirement(
                 // Keep the exact retired Arc discoverable until process death
                 // and admission release are both facts. Adoption may rename it
                 // during actor settlement, so remove by pointer at the end.
-                let retired_promise = if session.cached {
+                let retired_promise = if session.backing.writer_directory().is_none() {
                     None
                 } else {
                     Some(RetiredPresentation {
@@ -978,7 +1013,7 @@ async fn own_rolling_retirement(
                         settled_session_id.to_owned(),
                         retired,
                     );
-                } else if !session.cached {
+                } else if session.backing.writer_directory().is_some() {
                     spawn_rolling_scratch_cleanup_owner(settled_session_id.to_owned(), &session);
                 }
                 if registered_key.is_some() || removed {
@@ -1000,7 +1035,7 @@ async fn own_rolling_retirement(
                 tracing::error!(
                     target: "plurxd::transcode",
                     session = %session_log_id(&session_id),
-                    path = %session.dir.display(),
+                    path = %session.directory().display(),
                     %error,
                     "rolling retirement could not confirm producer reap; retaining admissions and retrying"
                 );

@@ -605,7 +605,12 @@
         let manager_dir = crate::test_tempdir().expect("manager tempdir");
         seeded_session_dir(dir.path(), 1, 2.0).await;
         let mut session = test_session(dir.path().to_path_buf());
-        session.cached = true;
+        session.backing = RollingBacking::Cached {
+            directory: dir.path().to_path_buf(),
+            manifest: None,
+            location: None,
+            _reader: None,
+        };
         let session = Arc::new(session);
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
         let mgr = Arc::new(TranscodeManager::new(
@@ -4065,7 +4070,7 @@
         let mut named = Vec::new();
         let mut complete = false;
         for _ in 0..240 {
-            if let Ok(text) = tokio::fs::read_to_string(session.dir.join("index.m3u8")).await {
+            if let Ok(text) = tokio::fs::read_to_string(session.directory().join("index.m3u8")).await {
                 named = text
                     .lines()
                     .map(str::trim)
@@ -4082,12 +4087,12 @@
         assert!(complete, "FFmpeg finished the title: {named:?}");
         assert!(named.len() >= 5, "twelve seconds in two-second segments: {named:?}");
         for name in &named {
-            let metadata = tokio::fs::metadata(session.dir.join(name))
+            let metadata = tokio::fs::metadata(session.directory().join(name))
                 .await
                 .unwrap_or_else(|error| panic!("{name} is named but missing: {error}"));
             assert!(metadata.len() > 0, "{name} is empty");
         }
-        let mut entries = tokio::fs::read_dir(&session.dir).await.expect("list");
+        let mut entries = tokio::fs::read_dir(session.directory()).await.expect("list");
         while let Some(entry) = entries.next_entry().await.expect("entry") {
             let name = entry.file_name().to_string_lossy().into_owned();
             assert!(!name.ends_with(".tmp"), "a temporary was left behind: {name}");

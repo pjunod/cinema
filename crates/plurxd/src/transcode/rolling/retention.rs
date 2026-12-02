@@ -60,6 +60,9 @@ pub(super) fn queue_rejected_native_fel_objects(
     session: &Session,
     rejected: Vec<crate::copyseg::PreparedNativeFelObject>,
 ) {
+    let Some(directory) = session.backing.writer_directory() else {
+        return;
+    };
     if rejected.is_empty() {
         return;
     }
@@ -72,7 +75,7 @@ pub(super) fn queue_rejected_native_fel_objects(
             session
                 .retention_garbage_bytes
                 .fetch_add(entry.bytes, AcqRel);
-            queue.push((session.dir.join(entry.object), entry.bytes));
+            queue.push((directory.join(entry.object), entry.bytes));
         }
     }
     ensure_retention_cleanup(session);
@@ -214,9 +217,9 @@ pub(super) async fn gc_expired_segments(session: &Session) {
     // other viewers will want whole. Pruning one would eat it from the front
     // as somebody watched — and leave the row still saying `complete`, so the
     // next viewer gets a playlist whose opening segments 404.
-    if session.cached {
+    let Some(directory) = session.backing.writer_directory() else {
         return;
-    }
+    };
     // A failed detached unlink remains queued and charged. The next repair
     // tick retries it, while the active/queued check below refuses to hand off
     // a second batch and thus bounds each session to one cleanup owner.
@@ -287,10 +290,10 @@ pub(super) async fn gc_expired_segments(session: &Session) {
     let mut moved = Vec::with_capacity(expired.len());
     let mut split_garbage = Vec::new();
     for (name, indexed_bytes) in expired {
-        let garbage = session.dir.join(format!(
+        let garbage = directory.join(format!(
             ".plurx-retention-{producer_attempt}-{sweep}-{name}"
         ));
-        match tokio::fs::rename(session.dir.join(&name), &garbage).await {
+        match tokio::fs::rename(directory.join(&name), &garbage).await {
             Ok(()) => {
                 let measured_bytes = match tokio::fs::metadata(&garbage).await {
                     Ok(metadata) => i64::try_from(metadata.len()).unwrap_or(i64::MAX),
@@ -317,10 +320,10 @@ pub(super) async fn gc_expired_segments(session: &Session) {
                         .into_iter()
                         .chain(split.fel_object(index, producer_attempt))
                     {
-                        let retired = session.dir.join(format!(
+                        let retired = directory.join(format!(
                             ".plurx-retention-{producer_attempt}-{sweep}-{child}"
                         ));
-                        match tokio::fs::rename(session.dir.join(&child), &retired).await {
+                        match tokio::fs::rename(directory.join(&child), &retired).await {
                             Ok(()) => {
                                 let bytes = tokio::fs::metadata(&retired)
                                     .await

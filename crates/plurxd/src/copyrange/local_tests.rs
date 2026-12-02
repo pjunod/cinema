@@ -883,7 +883,7 @@ mod engine {
             .expect("the session's maintenance");
 
         // The session retires.
-        within(range.settle())
+        within(range.settle_for_rolling())
             .await
             .expect("settlement is bounded")
             .expect("a range that ended well settles well");
@@ -1083,6 +1083,77 @@ mod engine {
 
         range.retire();
         assert!(!range.snapshot().await.live);
+        input.close_and_wait().await.expect("the Input closes");
+        released(&session.store).await;
+    }
+
+    #[tokio::test]
+    async fn local_object_reads_follow_the_committed_inventory_and_source() {
+        use tokio::io::AsyncReadExt as _;
+
+        let directory = crate::test_tempdir().expect("source directory");
+        let source = stand_in(&directory);
+        let session = Session::on(&source, 600_000).await;
+        let (range, input) = idle_range(&session).await;
+        let range = Arc::new(range);
+        let name = "segment-0.m4s";
+        let payload = range.production.files.lock().await.payload.clone();
+        payload
+            .atomic_write_child(name, b"film")
+            .await
+            .expect("write a staged object");
+        assert!(range
+            .open_committed_object(name)
+            .await
+            .expect("check the staged object")
+            .is_none());
+        assert!(range
+            .open_committed_object("init.mp4")
+            .await
+            .expect("check the uncommitted init")
+            .is_none());
+
+        bank(&range, 20_000).await;
+        range.production.files.lock().await.segments[0].bytes = 4;
+        let opened = crate::transcode::open_test_local_rolling_object(Arc::clone(&range), name)
+            .await
+            .expect("the local backing opens committed media")
+            .expect("published media");
+        assert_eq!(opened.len, 4);
+        let mut media = Vec::new();
+        opened
+            .file
+            .take(5)
+            .read_to_end(&mut media)
+            .await
+            .expect("read opened media");
+        assert_eq!(media, b"film");
+
+        payload
+            .atomic_write_child(name, b"changed")
+            .await
+            .expect("replace the payload");
+        assert_eq!(
+            range.open_committed_object(name).await.err().as_deref(),
+            Some("copy_range_object_changed")
+        );
+        payload
+            .atomic_write_child(name, b"film")
+            .await
+            .expect("restore the fixture payload");
+        tokio::fs::rename(&source, directory.path().join("replaced"))
+            .await
+            .expect("move the original input");
+        tokio::fs::write(&source, b"new source")
+            .await
+            .expect("install the replacement input");
+        assert!(range.open_committed_object(name).await.is_err());
+
+        range.retire();
+        assert_eq!(
+            range.open_committed_object(name).await.err().as_deref(),
+            Some("copy_range_retired")
+        );
         input.close_and_wait().await.expect("the Input closes");
         released(&session.store).await;
     }

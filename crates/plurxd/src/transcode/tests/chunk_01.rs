@@ -2101,7 +2101,7 @@ async fn reap_loop_finishes_a_dropped_retirement_with_truthful_cause_and_cleanup
                         .is_some()
                 })
             };
-            let scratch_gone = tokio::fs::metadata(&fixture.session.dir).await.is_err();
+            let scratch_gone = tokio::fs::metadata(fixture.session.directory()).await.is_err();
             if map_gone && child_exited && scratch_gone {
                 break;
             }

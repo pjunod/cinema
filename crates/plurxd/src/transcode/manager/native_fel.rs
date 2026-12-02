@@ -770,7 +770,7 @@ impl NativeFelHead {
                     )?;
                     let name = format!("split-fel-{attempt}-{index}-{}.m4s", uuid::Uuid::new_v4());
                     if let Err(error) = copyseg::write_native_split_fel(
-                        session.dir.clone(),
+                        session.directory().to_path_buf(),
                         grants(),
                         &name,
                         &bytes,
@@ -778,7 +778,8 @@ impl NativeFelHead {
                     .await
                     {
                         let _ =
-                            tokio::fs::remove_file(session.dir.join(format!("{name}.tmp"))).await;
+                            tokio::fs::remove_file(session.directory().join(format!("{name}.tmp")))
+                                .await;
                         return Err(error);
                     }
                     staged.push(copyseg::PreparedNativeFelObject {

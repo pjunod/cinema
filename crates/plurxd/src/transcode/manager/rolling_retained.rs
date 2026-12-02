@@ -103,7 +103,12 @@ impl TranscodeManager {
             crate::delivery::Method::Transcode
         };
         let session = Arc::new(Session {
-            dir: artifact.directory.clone(),
+            backing: RollingBacking::Cached {
+                directory: artifact.directory.clone(),
+                manifest: Some(manifest),
+                location: None,
+                _reader: None,
+            },
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen),
             fallback_analysis_interest: std::sync::Mutex::new(None),
@@ -131,15 +136,11 @@ impl TranscodeManager {
             terminal_response_pending: Arc::new(AtomicBool::new(false)),
             terminal_control: std::sync::Mutex::new(None),
             hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-            cached: true,
-            _cache_reader: None,
             subtitle_handle: None,
             #[cfg(windows)]
             source_handle: None,
             #[cfg(windows)]
             output_handle: None,
-            cache_manifest: Some(manifest),
-            cache_location: None,
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
             native_split: None,

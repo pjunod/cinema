@@ -786,7 +786,7 @@ fn test_session_with_optional_child(
     });
     Session {
         audio_delivery: None,
-        dir,
+        backing: RollingBacking::Writer { directory: dir },
         recovery: None,
         response_incarnation: uuid::Uuid::new_v4(),
         frozen_presentation: None,
@@ -815,15 +815,11 @@ fn test_session_with_optional_child(
         terminal_response_pending: Arc::new(AtomicBool::new(false)),
         terminal_control: std::sync::Mutex::new(None),
         hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-        cached: false,
-        _cache_reader: None,
         subtitle_handle: None,
         #[cfg(windows)]
         source_handle: None,
         #[cfg(windows)]
         output_handle: None,
-        cache_manifest: None,
-        cache_location: None,
         control,
         // Historical flow/retention controls explicitly retain the old cushion.
         // Production and new startup regressions bind the short phase below.

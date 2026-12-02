@@ -524,7 +524,7 @@ impl TranscodeManager {
         let session = self.sessions.lock().await.get(session_id).cloned();
         let Some(location) = session
             .as_ref()
-            .and_then(|session| session.cache_location.as_ref())
+            .and_then(|session| session.cache_location())
             .filter(|location| location.storage_class == "shared")
         else {
             return Ok(true);

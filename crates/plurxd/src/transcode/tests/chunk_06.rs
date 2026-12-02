@@ -377,7 +377,16 @@
     ) -> Arc<Session> {
         Arc::new(Session {
             audio_delivery: None,
-            dir: dir.to_path_buf(),
+            backing: if cached {
+                RollingBacking::Cached {
+                    directory: dir.to_path_buf(),
+                    manifest: None,
+                    location: None,
+                    _reader: None,
+                }
+            } else {
+                RollingBacking::Writer { directory: dir.to_path_buf() }
+            },
             recovery: None,
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: None,
@@ -409,15 +418,11 @@
             terminal_response_pending: Arc::new(AtomicBool::new(false)),
             terminal_control: std::sync::Mutex::new(None),
             hooks: crate::seam_hooks::HookSlot::new(&NoopSessionHooks),
-            cached,
-            _cache_reader: None,
             subtitle_handle: None,
             #[cfg(windows)]
             source_handle: None,
             #[cfg(windows)]
             output_handle: None,
-            cache_manifest: None,
-            cache_location: None,
             control,
             publication: Mutex::new(RollingPublicationClock::default()),
             native_split: None,

@@ -1,11 +1,213 @@
 use super::*;
+use std::path::Path;
+
+/// Storage that supplies a rolling presentation.
+pub(super) enum RollingBacking {
+    Writer {
+        directory: PathBuf,
+    },
+    Cached {
+        directory: PathBuf,
+        manifest: Option<Arc<plurx_core::transcode::manifest::GenerationManifest>>,
+        location: Option<Box<CachedLocationIdentity>>,
+        /// Pins the cache entry while a response can still use it.
+        _reader: Option<crate::cachekeep::CacheReadGuard>,
+    },
+    #[cfg(unix)]
+    LocalRange {
+        directory: PathBuf,
+        range: Arc<crate::copyrange::LocalCopyRange>,
+        applied_demand: Mutex<Option<u64>>,
+    },
+}
+
+pub(super) enum CachedObjectRead {
+    Unverified,
+    Missing,
+    Verified(plurx_core::transcode::manifest::VerifiedObject),
+    Corrupt,
+}
+
+pub(crate) struct BackingObject {
+    pub(crate) file: tokio::fs::File,
+    pub(crate) len: u64,
+    pub(super) snapshot_lease: Option<plurx_core::transcode::manifest::VerifiedObjectLease>,
+    pub(super) cache_pin: Option<crate::playback_cache::CachePin>,
+}
+
+impl RollingBacking {
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "local range attachment is a separate step")
+    )]
+    pub(super) async fn for_local_range(range: Arc<crate::copyrange::LocalCopyRange>) -> Self {
+        let directory = range.payload_directory().await;
+        Self::LocalRange {
+            directory,
+            range,
+            applied_demand: Mutex::new(None),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) fn local_range(&self) -> Option<&crate::copyrange::LocalCopyRange> {
+        match self {
+            Self::LocalRange { range, .. } => Some(range),
+            _ => None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn apply_local_range_flow(
+        &self,
+        lease: &crate::playback_control::RollingLeaseSnapshot,
+    ) -> Option<Result<(), String>> {
+        let Self::LocalRange {
+            range,
+            applied_demand,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let startup_protected = lease.startup.protects_from_time_hold();
+        let mut applied_demand = applied_demand.lock().await;
+        Some(
+            match (lease.accepted_demand_sequence, lease.demand.as_ref()) {
+                (Some(sequence), Some(demand)) if *applied_demand != Some(sequence) => {
+                    let now = Instant::now();
+                    let observed = now
+                        .checked_sub(lease.demand_observation_age.unwrap_or_default())
+                        .unwrap_or(now);
+                    let result = range
+                        .observe_control_at(demand.clone(), startup_protected, observed)
+                        .await;
+                    *applied_demand = Some(sequence);
+                    result
+                }
+                _ => range.refresh(startup_protected).await,
+            },
+        )
+    }
+
+    pub(super) fn writer_directory(&self) -> Option<&Path> {
+        match self {
+            Self::Writer { directory } => Some(directory),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn authenticate_object(
+        &self,
+        name: &str,
+        shared_cache: Option<&crate::shared_cache::SharedCacheCoordinator>,
+    ) -> Result<CachedObjectRead, SegmentOpenError> {
+        let Self::Cached {
+            directory,
+            manifest: Some(manifest),
+            location,
+            ..
+        } = self
+        else {
+            return Ok(CachedObjectRead::Unverified);
+        };
+        // Requests for unpublished names never invalidate a cache generation.
+        if !manifest.contains_object(name) {
+            return Ok(CachedObjectRead::Missing);
+        }
+        let verified = if location
+            .as_ref()
+            .is_some_and(|location| location.storage_class == "shared")
+        {
+            let shared_cache = shared_cache.ok_or(SegmentOpenError::Capacity)?;
+            let manifest = Arc::clone(manifest);
+            let directory = directory.clone();
+            let name = name.to_owned();
+            shared_cache
+                .run_mount_io("shared_segment_read_timeout", async move {
+                    Ok(manifest.open_verified_object(&directory, &name).await)
+                })
+                .await
+                .map_err(|_| SegmentOpenError::Capacity)?
+        } else {
+            manifest.open_verified_object(directory, name).await
+        };
+        match verified {
+            Ok(Some(opened)) => Ok(CachedObjectRead::Verified(opened)),
+            Err(error) if error.is_capacity() => Err(SegmentOpenError::Capacity),
+            Ok(None) | Err(_) => Ok(CachedObjectRead::Corrupt),
+        }
+    }
+
+    pub(super) async fn open_object(
+        &self,
+        writer_path: &Path,
+        name: &str,
+        authenticated: Option<plurx_core::transcode::manifest::VerifiedObject>,
+    ) -> std::io::Result<Option<BackingObject>> {
+        #[cfg(unix)]
+        if let Self::LocalRange { range, .. } = self {
+            return range
+                .open_committed_object(name)
+                .await
+                .map_err(std::io::Error::other)
+                .map(|opened| {
+                    opened.map(|opened| BackingObject {
+                        file: opened.file,
+                        len: opened.len,
+                        snapshot_lease: None,
+                        cache_pin: opened.cache_pin,
+                    })
+                });
+        }
+        if let Some(opened) = authenticated {
+            return Ok(Some(BackingObject {
+                file: opened.file,
+                len: opened.bytes,
+                snapshot_lease: Some(opened.lease),
+                cache_pin: None,
+            }));
+        }
+        if let Self::Cached { directory, .. } = self {
+            return Ok(
+                plurx_core::transcode::manifest::open_bounded_regular_object(directory, name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(file, len)| BackingObject {
+                        file,
+                        len,
+                        snapshot_lease: None,
+                        cache_pin: None,
+                    }),
+            );
+        }
+        let Ok(file) = tokio::fs::File::open(writer_path).await else {
+            return Ok(None);
+        };
+        let len = file.metadata().await?.len();
+        Ok(Some(BackingObject {
+            file,
+            len,
+            snapshot_lease: None,
+            cache_pin: None,
+        }))
+    }
+}
+
+pub(super) enum BackingFlow {
+    Applied,
+    NotSignalled,
+    RefillDeferred,
+}
 
 pub(super) struct Session {
     pub(super) fallback_analysis_interest: std::sync::Mutex<
         Option<plurx_core::store::background_jobs_resources::PlaybackAnalysisSuspension>,
     >,
     pub(super) source_request: Option<crate::source_custody::SourceRequest>,
-    pub(super) dir: PathBuf,
+    pub(super) backing: RollingBacking,
     /// Process-local response incarnation. The bearer session id can be reused
     /// by a durable reattachment, while segment names and lengths can repeat
     /// across producer attempts. Strong HTTP validators therefore need this
@@ -98,17 +300,6 @@ pub(super) struct Session {
     /// every build. Production never fills the slot, so every point reads
     /// [`NoopSessionHooks`] (Decision D-M8-I).
     pub(super) hooks: crate::seam_hooks::HookSlot<dyn SessionHooks>,
-    /// Served from the pre-transcode cache.
-    ///
-    /// A cached session has no process, and its directory is a finished asset
-    /// this session did not produce and other viewers will want. Deleting it on
-    /// the way out, which is what rolling sessions do with unique scratch,
-    /// would destroy the cache one playback at a time.
-    pub(super) cached: bool,
-    /// Process-local read ownership for a finished cache entry. Kept for the
-    /// session's full lifetime so the budget sweep cannot remove its playlist
-    /// or segments while an HTTP response can still reach them.
-    pub(super) _cache_reader: Option<crate::cachekeep::CacheReadGuard>,
     /// Exact bounded text-subtitle inode inherited by ffmpeg as `/dev/fd/5`.
     /// Keeping it for the session lifetime also lets a fallback child inherit
     /// the same bytes without reopening a replaceable pathname.
@@ -120,12 +311,6 @@ pub(super) struct Session {
     pub(super) source_handle: Option<std::fs::File>,
     #[cfg(windows)]
     pub(super) output_handle: Option<plurx_core::fs_secure::SecureDirectory>,
-    /// Small authenticated inventory loaded once at offer time. Media objects
-    /// are verified only when requested, not walked before playback starts.
-    pub(super) cache_manifest: Option<Arc<plurx_core::transcode::manifest::GenerationManifest>>,
-    /// Exact durable identity used to invalidate this location if a requested
-    /// object later fails the generation manifest.
-    pub(super) cache_location: Option<CachedLocationIdentity>,
     /// The one owner of control sequencing, demand, media renewal, expiry, and
     /// retirement ordering for this rolling generation. Legacy clients begin
     /// in compatibility lease mode; the first accepted explicit exchange
@@ -740,6 +925,70 @@ pub(super) fn ahead_of(index: &SegmentIndex, fetched_end_ms: i64) -> Option<Ahea
 }
 
 impl Session {
+    pub(super) async fn signal_backing_flow(
+        &self,
+        paused: bool,
+        mode: crate::playback_control::RollingLeaseMode,
+    ) -> BackingFlow {
+        if self.backing.writer_directory().is_none() {
+            return BackingFlow::NotSignalled;
+        }
+        if !paused {
+            let child = self.child.lock().await;
+            if let Some(observer) = child
+                .as_ref()
+                .and_then(|child| child.source_observer.as_ref())
+            {
+                if mode == crate::playback_control::RollingLeaseMode::Explicit
+                    && observer.declare_rolling_policy().await.is_err()
+                {
+                    return BackingFlow::RefillDeferred;
+                }
+                if observer.refill().await.is_err() {
+                    return BackingFlow::RefillDeferred;
+                }
+            }
+        }
+        let signal = if paused {
+            crate::process_control::ProcessSignal::Suspend
+        } else {
+            crate::process_control::ProcessSignal::Resume
+        };
+        let child = self.child.lock().await;
+        // The process owner rechecks the exact attempt immediately before
+        // signalling, with the caller still holding the producer transition lock.
+        let sent = match child.as_ref() {
+            Some(child) => child.signal(signal).await.unwrap_or(false),
+            None => false,
+        };
+        if sent {
+            BackingFlow::Applied
+        } else {
+            BackingFlow::NotSignalled
+        }
+    }
+
+    pub(super) fn directory(&self) -> &Path {
+        match &self.backing {
+            RollingBacking::Writer { directory } | RollingBacking::Cached { directory, .. } => {
+                directory
+            }
+            #[cfg(unix)]
+            RollingBacking::LocalRange { directory, .. } => directory,
+        }
+    }
+
+    pub(super) fn is_cached(&self) -> bool {
+        matches!(self.backing, RollingBacking::Cached { .. })
+    }
+
+    pub(super) fn cache_location(&self) -> Option<&CachedLocationIdentity> {
+        match &self.backing {
+            RollingBacking::Cached { location, .. } => location.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Measure everything this session has in its scratch directory, and say
     /// whether the measurement is complete.
     ///
@@ -760,10 +1009,10 @@ impl Session {
     /// which happened: retirement may only collapse a reservation onto a
     /// `Complete` inventory.
     pub(super) async fn measure_scratch_bytes(&self) -> ScratchMeasurement {
-        if self.cached {
+        let Some(directory) = self.backing.writer_directory() else {
             return ScratchMeasurement::NotScratch;
-        }
-        let mut entries = match tokio::fs::read_dir(&self.dir).await {
+        };
+        let mut entries = match tokio::fs::read_dir(directory).await {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ScratchMeasurement::Absent;
@@ -830,7 +1079,7 @@ impl Session {
     }
 
     pub(super) fn ensure_publication_worker(self: &Arc<Self>, session_id: &str) {
-        if self.cached || self.publication_worker_started.swap(true, AcqRel) {
+        if self.is_cached() || self.publication_worker_started.swap(true, AcqRel) {
             return;
         }
         let session = Arc::clone(self);
@@ -895,7 +1144,7 @@ impl Session {
             return Ok(());
         }
         let Some(raw) =
-            plurx_core::transcode::manifest::read_bounded_playlist(&self.dir, "index.m3u8")
+            plurx_core::transcode::manifest::read_bounded_playlist(self.directory(), "index.m3u8")
                 .await
                 .map_err(|error| format!("reading rolling writer playlist: {error}"))?
         else {
@@ -1504,6 +1753,69 @@ impl Session {
         Ok(())
     }
 
+    pub(super) async fn backing_playlist(
+        &self,
+        producer_attempt: u64,
+        shared_cache: Option<&crate::shared_cache::SharedCacheCoordinator>,
+    ) -> Result<Option<Vec<u8>>, PlaylistError> {
+        let bytes = match &self.backing {
+            #[cfg(unix)]
+            RollingBacking::LocalRange { range, .. } => {
+                let snapshot = range.snapshot().await;
+                (snapshot.live && snapshot.init && !snapshot.segments.is_empty())
+                    .then_some(snapshot.playlist)
+            }
+            RollingBacking::Writer { .. } => self
+                .served_playlist(producer_attempt)
+                .await
+                .map(|bytes| bytes.as_ref().to_vec()),
+            RollingBacking::Cached {
+                directory,
+                manifest: None,
+                ..
+            } => plurx_core::transcode::manifest::read_bounded_playlist(directory, "index.m3u8")
+                .await
+                .ok()
+                .flatten(),
+            RollingBacking::Cached {
+                directory,
+                manifest: Some(manifest),
+                location,
+                ..
+            } => {
+                if location
+                    .as_ref()
+                    .is_some_and(|location| location.storage_class == "shared")
+                {
+                    let shared_cache = shared_cache.ok_or_else(|| {
+                        PlaylistError::SessionFailed(
+                            "shared cache coordinator is unavailable".to_owned(),
+                        )
+                    })?;
+                    let manifest = Arc::clone(manifest);
+                    let directory = directory.clone();
+                    shared_cache
+                        .run_mount_io("shared_playlist_read_timeout", async move {
+                            manifest
+                                .read_verified_playlist(&directory, "index.m3u8")
+                                .await
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    manifest
+                        .read_verified_playlist(directory, "index.m3u8")
+                        .await
+                        .ok()
+                        .flatten()
+                }
+            }
+        };
+        Ok(bytes)
+    }
+
     pub(super) async fn served_playlist(&self, producer_attempt: u64) -> Option<Arc<[u8]>> {
         self.publication
             .lock()
@@ -2103,7 +2415,7 @@ impl Session {
     /// that exception specific to this Arc and this typed verdict; an ordinary
     /// stale owner still cannot authorize through an absent or reused id.
     pub(super) fn owns_retired_cache_integrity_failure(&self, error: &PlaylistError) -> bool {
-        self.cached
+        self.is_cached()
             && self.cache_integrity_cleanup_started.load(Acquire)
             && self.failed.load(Relaxed)
             && matches!(
@@ -2544,7 +2856,7 @@ impl Session {
             .snapshot()
             .await
             .and_then(|snapshot| snapshot.delivery.pending_fetched_segment);
-        let Ok(raw) = tokio::fs::read(self.dir.join("index.m3u8")).await else {
+        let Ok(raw) = tokio::fs::read(self.directory().join("index.m3u8")).await else {
             return;
         };
         self.hooks.get().after_refresh_playlist_read().await;
@@ -2578,7 +2890,7 @@ impl Session {
             .iter_mut()
             .filter(|segment| segment.bytes == 0 && segment.visibility.is_advertised())
         {
-            if let Ok(meta) = tokio::fs::metadata(self.dir.join(&segment.name)).await {
+            if let Ok(meta) = tokio::fs::metadata(self.directory().join(&segment.name)).await {
                 segment.bytes = meta.len() as i64;
             }
         }
@@ -2632,7 +2944,7 @@ impl Session {
             // 4K title reported here would blow the budget the moment somebody
             // pressed play and hold every real encoder on the box. Those bytes
             // are already accounted for by the cache's own size budget.
-            if !self.cached {
+            if !self.is_cached() {
                 if let Some(ahead) = ahead_of(&index, self.fetched_end_ms.load(Relaxed).max(0)) {
                     self.ahead_bytes.store(ahead.bytes, Relaxed);
                 }
@@ -2942,7 +3254,7 @@ pub(super) async fn session_info(
     let http_waits = s.http_waits.snapshot();
     let producer_state = if s.failed.load(Relaxed) {
         "failed"
-    } else if s.cached
+    } else if s.is_cached()
         || (s.actor_managed_prepublication_process
             && actor_producer.is_some_and(|producer| producer.completion != "incomplete"))
         || (!s.actor_managed_prepublication_process
@@ -3075,7 +3387,7 @@ pub(super) async fn session_info(
             |lease| lease.delivery.fetched_segment,
         ),
         first_retained_segment,
-        playlist_shape: if s.cached { "vod" } else { "sliding" },
+        playlist_shape: if s.is_cached() { "vod" } else { "sliding" },
         ahead_seconds: ahead.map(|a| a.seconds),
         hold_reason: active_hold.map(|hold| hold.reason),
         resume_below_seconds: active_hold

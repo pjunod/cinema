@@ -1278,7 +1278,7 @@ quality_catalog: None,
         session: &Session,
         producer_attempt: u64,
     ) -> (i64, i64) {
-        let raw = tokio::fs::read(session.dir.join("index.m3u8"))
+        let raw = tokio::fs::read(session.directory().join("index.m3u8"))
             .await
             .expect("seeded playlist");
         let index = SegmentIndex {

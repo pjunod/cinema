@@ -61,7 +61,11 @@ use plurx_core::{
     domain::MediaFile,
     store::{background_jobs_resources::ForegroundSourcePolicy, Store},
 };
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
 /// The foreground source request a local range registers its one custody
@@ -189,11 +193,27 @@ pub(crate) struct LocalRangeSnapshot {
     pub(crate) live: bool,
 }
 
+/// An opened committed object and its playback-cache hold for the response.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "no rolling session serves a local range yet")
+)]
+pub(crate) struct LocalRangeObject {
+    pub(crate) file: tokio::fs::File,
+    pub(crate) len: u64,
+    pub(crate) cache_pin: Option<crate::playback_cache::CachePin>,
+}
+
 /// A started local range. Retained by its session until [`Self::settle`].
 pub(crate) struct LocalCopyRange {
     production: Arc<CopyRangeProduction>,
     source: SourceFence,
     file: Arc<MediaFile>,
+}
+
+struct LocalRangeSettlement {
+    playback: Result<(), String>,
+    retirement: Result<(), String>,
 }
 
 // Constructed by tests until a local VOD session attaches a range.
@@ -457,8 +477,18 @@ impl LocalCopyRange {
         demand: crate::playback_control::PlaybackDemandSnapshot,
         startup_protected: bool,
     ) -> Result<(), String> {
+        self.observe_control_at(demand, startup_protected, Instant::now())
+            .await
+    }
+
+    pub(crate) async fn observe_control_at(
+        &self,
+        demand: crate::playback_control::PlaybackDemandSnapshot,
+        startup_protected: bool,
+        observed_at: Instant,
+    ) -> Result<(), String> {
         self.production
-            .observe_rolling_demand(demand, startup_protected)
+            .observe_rolling_demand(demand, startup_protected, observed_at)
             .await
     }
 
@@ -469,6 +499,10 @@ impl LocalCopyRange {
         self.production
             .refresh_rolling_read_bank(startup_protected)
             .await
+    }
+
+    pub(crate) async fn payload_directory(&self) -> PathBuf {
+        self.production.files.lock().await.payload_path.clone()
     }
 
     /// One coherent view of what the range can serve now.
@@ -488,6 +522,47 @@ impl LocalCopyRange {
             live: self.is_live().await,
             ..snapshot
         }
+    }
+
+    /// Open an AV init or media object admitted by the committed inventory.
+    /// The input witness is renewed after opening the immutable object.
+    pub(crate) async fn open_committed_object(
+        &self,
+        name: &str,
+    ) -> Result<Option<LocalRangeObject>, String> {
+        if !self.production.is_live() {
+            return Err("copy_range_retired".into());
+        }
+        let (directory, path, committed_bytes) = {
+            let files = self.production.files.lock().await;
+            let committed_bytes = if name == "init.mp4" && files.canonical_init().is_some() {
+                None
+            } else if let Some(segment) =
+                files.segments().iter().find(|segment| segment.name == name)
+            {
+                Some(segment.bytes)
+            } else {
+                return Ok(None);
+            };
+            (
+                files.payload.clone(),
+                files.payload_path.join(name),
+                committed_bytes,
+            )
+        };
+        let unavailable = |_| "copy_range_object_unavailable".to_owned();
+        let cache_pin = crate::playback_cache::pin(&path).map_err(unavailable)?;
+        let file = directory.open_read_child(name).await.map_err(unavailable)?;
+        let metadata = file.metadata().await.map_err(unavailable)?;
+        if !metadata.is_file() || committed_bytes.is_some_and(|bytes| bytes != metadata.len()) {
+            return Err("copy_range_object_changed".into());
+        }
+        self.physical_fence().await?;
+        Ok(Some(LocalRangeObject {
+            file,
+            len: metadata.len(),
+            cache_pin,
+        }))
     }
 
     /// Wait until the range may answer a start's first playlist under
@@ -538,26 +613,8 @@ impl LocalCopyRange {
     /// empty. Returns how the range itself ended or, if it ended well, how
     /// its files went; a removal that fails beside a failed range is logged.
     pub(crate) async fn settle(&self) -> Result<(), String> {
-        self.retire();
-        let outcome = match self.production.wait_stopped().await {
-            // A range its session retired was cancelled, not failed.
-            Err(error) if error == "copy_range_cancelled" => Ok(()),
-            outcome => outcome,
-        };
-        if matches!(&outcome, Err(error) if error == "copy_range_settlement_unconfirmed") {
-            return outcome;
-        }
-        let (retired, owner_directory) = {
-            let mut files = self.production.files.lock().await;
-            (
-                files.retire_payload().await,
-                files.payload_path.parent().map(Path::to_owned),
-            )
-        };
-        if let (Ok(()), Some(directory)) = (&retired, owner_directory) {
-            remove_empty_owner_directory(&directory).await;
-        }
-        match (outcome, retired) {
+        let settlement = self.settle_payload().await?;
+        match (settlement.playback, settlement.retirement) {
             (Ok(()), retired) => retired,
             (Err(error), Ok(())) => Err(error),
             (Err(error), Err(retirement)) => {
@@ -569,6 +626,39 @@ impl LocalCopyRange {
                 Err(error)
             }
         }
+    }
+
+    /// The rolling owner needs the physical settlement even if playback failed.
+    pub(crate) async fn settle_for_rolling(&self) -> Result<(), String> {
+        let settlement = self.settle_payload().await?;
+        if let Err(error) = settlement.playback {
+            tracing::warn!(%error, "the retired local copy range ended with an error");
+        }
+        settlement.retirement
+    }
+
+    async fn settle_payload(&self) -> Result<LocalRangeSettlement, String> {
+        self.retire();
+        let outcome = match self.production.wait_stopped().await {
+            // A range its session retired was cancelled, not failed.
+            Err(error) if error == "copy_range_cancelled" => Ok(()),
+            Err(error) if error == "copy_range_settlement_unconfirmed" => return Err(error),
+            outcome => outcome,
+        };
+        let (retired, owner_directory) = {
+            let mut files = self.production.files.lock().await;
+            (
+                files.retire_payload().await,
+                files.payload_path.parent().map(Path::to_owned),
+            )
+        };
+        if let (Ok(()), Some(directory)) = (&retired, owner_directory) {
+            remove_empty_owner_directory(&directory).await;
+        }
+        Ok(LocalRangeSettlement {
+            playback: outcome,
+            retirement: retired,
+        })
     }
 }
 

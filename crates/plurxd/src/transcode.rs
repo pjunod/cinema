@@ -466,6 +466,16 @@ use publication::*;
 // split: begin session
 #[path = "transcode/rolling/session.rs"]
 mod session;
+#[cfg(all(test, unix))]
+pub(crate) async fn open_test_local_rolling_object(
+    range: Arc<crate::copyrange::LocalCopyRange>,
+    name: &str,
+) -> std::io::Result<Option<BackingObject>> {
+    RollingBacking::for_local_range(range)
+        .await
+        .open_object(std::path::Path::new("unused-writer-path"), name, None)
+        .await
+}
 use session::*;
 // split: end session
 

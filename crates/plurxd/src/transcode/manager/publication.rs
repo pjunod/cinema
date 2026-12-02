@@ -1323,53 +1323,10 @@ impl TranscodeManager {
                 // fallback. Fence each concrete read, not the whole wait, so old
                 // bytes are retried while valid successor bytes keep the original
                 // request alive.
-                let playlist_bytes = if let Some(manifest) = &session.cache_manifest {
-                    if session
-                        .cache_location
-                        .as_ref()
-                        .is_some_and(|location| location.storage_class == "shared")
-                    {
-                        let Some(shared_cache) = self.shared_cache.as_ref() else {
-                            return Err(PlaylistPublicationError::for_session(
-                                PlaylistError::SessionFailed(
-                                    "shared cache coordinator is unavailable".to_owned(),
-                                ),
-                                &session,
-                            ));
-                        };
-                        let manifest = Arc::clone(manifest);
-                        let directory = session.dir.clone();
-                        shared_cache
-                            .run_mount_io("shared_playlist_read_timeout", async move {
-                                manifest
-                                    .read_verified_playlist(&directory, "index.m3u8")
-                                    .await
-                                    .map_err(|error| error.to_string())
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        manifest
-                            .read_verified_playlist(&session.dir, "index.m3u8")
-                            .await
-                            .ok()
-                            .flatten()
-                    }
-                } else if session.cached {
-                    plurx_core::transcode::manifest::read_bounded_playlist(
-                        &session.dir,
-                        "index.m3u8",
-                    )
+                let playlist_bytes = session
+                    .backing_playlist(producer_attempt, self.shared_cache.as_deref())
                     .await
-                    .ok()
-                    .flatten()
-                } else {
-                    session
-                        .served_playlist(producer_attempt)
-                        .await
-                        .map(|bytes| bytes.as_ref().to_vec())
-                };
+                    .map_err(|error| PlaylistPublicationError::for_session(error, &session))?;
                 if session.replacing_child.load(Acquire)
                     || session.control.current_producer_attempt() != producer_attempt
                     || session.compatibility_producer_attempt() != producer_attempt
@@ -1389,7 +1346,7 @@ impl TranscodeManager {
                         {
                             return Err(PlaylistPublicationError::for_session(error, &session));
                         }
-                        if !session.cached {
+                        if !session.is_cached() {
                             if let Err(reason) = validate_rolling_target(&bytes) {
                                 tracing::error!(
                                     target: "plurxd::transcode",
@@ -1499,7 +1456,7 @@ impl TranscodeManager {
                         {
                             break 'snapshot;
                         }
-                        if session.cached {
+                        if session.is_cached() {
                             return Ok((
                                 bytes,
                                 MediaResponseOwner(MediaResponseOwnerKind::Rolling {
@@ -1576,7 +1533,7 @@ impl TranscodeManager {
                         ));
                     }
                 }
-                if session.cached {
+                if session.is_cached() {
                     tracing::error!(
                         target: "plurxd::transcode",
                         session = %session_log_id(session_id),
@@ -1930,10 +1887,10 @@ impl TranscodeManager {
             last_attempted = index;
             let prepared = async {
                 let segment = split
-                    .open_splice_video(&session.dir, index, &format)
+                    .open_splice_video(session.directory(), index, &format)
                     .await?;
                 let next = split
-                    .open_splice_video(&session.dir, index + 1, &format)
+                    .open_splice_video(session.directory(), index + 1, &format)
                     .await?;
                 let epoch_start = session
                     .takeover
@@ -2009,14 +1966,15 @@ impl TranscodeManager {
             };
             let object = format!("split-fel-{attempt}-{index}-{}.m4s", uuid::Uuid::new_v4());
             let write = crate::copyseg::write_native_split_fel(
-                session.dir.clone(),
+                session.directory().to_path_buf(),
                 grants(),
                 &object,
                 &bytes,
             )
             .await;
             if let Err(reason) = write {
-                let _ = tokio::fs::remove_file(session.dir.join(format!("{object}.tmp"))).await;
+                let _ =
+                    tokio::fs::remove_file(session.directory().join(format!("{object}.tmp"))).await;
                 return Err(reason);
             }
             let transition = session.child_transition.lock().await;
@@ -2042,7 +2000,7 @@ impl TranscodeManager {
             drop(clock);
             drop(transition);
             if !installed {
-                let _ = tokio::fs::remove_file(session.dir.join(object)).await;
+                let _ = tokio::fs::remove_file(session.directory().join(object)).await;
                 last_committed = None;
                 continue;
             }
@@ -2363,7 +2321,7 @@ impl TranscodeManager {
                     return Ok(SegmentPublication::Pending(current_owner()));
                 }
             }
-            session.dir.join(inventory.child_object(
+            session.directory().join(inventory.child_object(
                 &child.role,
                 idx.map(|_| name),
                 &init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch)),
@@ -2381,7 +2339,7 @@ impl TranscodeManager {
                     return Ok(SegmentPublication::Missing(Some(current_owner())));
                 }
             }
-            session.dir.join(name)
+            session.directory().join(name)
         };
         let (first_retained, requested_visibility) = {
             let segments = session.segments.lock().await;
@@ -2426,73 +2384,42 @@ impl TranscodeManager {
             return Ok(SegmentPublication::Missing(Some(current_owner())));
         }
 
-        let mut authenticated_cached_file = if let Some(manifest) = &session.cache_manifest {
-            // A valid HLS-shaped name is not proof that this generation ever
-            // published it. Client probes and stale playlist requests are an
-            // ordinary miss; only a listed object whose bytes fail validation
-            // can convict and retire the generation.
-            if !manifest.contains_object(name) {
+        let mut authenticated_cached_file = match session
+            .backing
+            .authenticate_object(name, self.shared_cache.as_deref())
+            .await?
+        {
+            CachedObjectRead::Unverified => None,
+            CachedObjectRead::Missing => {
                 return Ok(SegmentPublication::Missing(Some(current_owner())));
             }
-            let verified_object = if session
-                .cache_location
-                .as_ref()
-                .is_some_and(|location| location.storage_class == "shared")
-            {
-                let Some(shared_cache) = self.shared_cache.as_ref() else {
-                    return Err(SegmentOpenError::Capacity);
-                };
-                let manifest = Arc::clone(manifest);
-                let directory = session.dir.clone();
-                let name = name.to_owned();
-                match shared_cache
-                    .run_mount_io("shared_segment_read_timeout", async move {
-                        Ok(manifest.open_verified_object(&directory, &name).await)
-                    })
-                    .await
-                {
-                    Ok(result) => result,
-                    Err(_) => return Err(SegmentOpenError::Capacity),
-                }
-            } else {
-                manifest.open_verified_object(&session.dir, name).await
-            };
-            match verified_object {
-                Ok(Some(opened)) => Some(opened),
-                Err(error) if error.is_capacity() => return Err(SegmentOpenError::Capacity),
-                Ok(None) | Err(_) => {
-                    tracing::error!(
-                        target: "plurxd::transcode",
-                        session = %session_log_id(session_id),
-                        segment = name,
-                        "cached object failed its generation manifest"
-                    );
-                    // Ownership transfer is deliberately before telemetry:
-                    // the request can be cancelled at any later await without
-                    // abandoning invalidation or exact-session retirement.
-                    self.fail_cached_session_integrity(
-                        session_id,
-                        &session,
-                        "segment_object_mismatch",
-                    );
-                    self.emit_session_event(
-                        session_id,
-                        &session,
-                        "segment_unavailable",
-                        SessionEventFields {
-                            reason: Some("cache_integrity"),
-                            extra: Some(serde_json::json!({"segment": name}).to_string()),
-                            ..SessionEventFields::default()
-                        },
-                    )
-                    .await;
-                    return Ok(SegmentPublication::Failed(
-                        PlaylistPublicationError::for_session(session.failure_reason(), &session),
-                    ));
-                }
+            CachedObjectRead::Verified(opened) => Some(opened),
+            CachedObjectRead::Corrupt => {
+                tracing::error!(
+                    target: "plurxd::transcode",
+                    session = %session_log_id(session_id),
+                    segment = name,
+                    "cached object failed its generation manifest"
+                );
+                // Ownership transfer is deliberately before telemetry:
+                // the request can be cancelled at any later await without
+                // abandoning invalidation or exact-session retirement.
+                self.fail_cached_session_integrity(session_id, &session, "segment_object_mismatch");
+                self.emit_session_event(
+                    session_id,
+                    &session,
+                    "segment_unavailable",
+                    SessionEventFields {
+                        reason: Some("cache_integrity"),
+                        extra: Some(serde_json::json!({"segment": name}).to_string()),
+                        ..SessionEventFields::default()
+                    },
+                )
+                .await;
+                return Ok(SegmentPublication::Failed(
+                    PlaylistPublicationError::for_session(session.failure_reason(), &session),
+                ));
             }
-        } else {
-            None
         };
 
         let started_waiting = Instant::now();
@@ -2537,7 +2464,7 @@ impl TranscodeManager {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            if !session.cached {
+            if !session.is_cached() {
                 let current_visibility = if let Some(index) = idx {
                     session
                         .segments
@@ -2633,36 +2560,30 @@ impl TranscodeManager {
                         .as_ref()?
                         .fel_object(index, producer_attempt)
                 });
-            let path = enhanced.map_or_else(|| path.clone(), |object| session.dir.join(object));
-            let opened = if let Some(opened) = authenticated_cached_file.take() {
-                Some((opened.file, Some(opened.bytes), Some(opened.lease)))
-            } else if session.cached {
-                plurx_core::transcode::manifest::open_bounded_regular_object(&session.dir, name)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(file, len)| (file, Some(len), None))
-            } else {
-                tokio::fs::File::open(&path)
-                    .await
-                    .ok()
-                    .map(|file| (file, None, None))
+            let path =
+                enhanced.map_or_else(|| path.clone(), |object| session.directory().join(object));
+            let opened = match session
+                .backing
+                .open_object(&path, name, authenticated_cached_file.take())
+                .await
+            {
+                Ok(opened) => opened,
+                Err(_) => {
+                    return Ok(SegmentPublication::Unavailable(MediaResponseOwner(
+                        MediaResponseOwnerKind::Rolling {
+                            session: Arc::clone(&session),
+                            producer_attempt,
+                        },
+                    )));
+                }
             };
-            if let Some((file, authenticated_len, snapshot_lease)) = opened {
-                let len = match authenticated_len {
-                    Some(len) => len,
-                    None => match file.metadata().await {
-                        Ok(metadata) => metadata.len(),
-                        Err(_) => {
-                            return Ok(SegmentPublication::Unavailable(MediaResponseOwner(
-                                MediaResponseOwnerKind::Rolling {
-                                    session: Arc::clone(&session),
-                                    producer_attempt,
-                                },
-                            )));
-                        }
-                    },
-                };
+            if let Some(BackingObject {
+                file,
+                len,
+                snapshot_lease,
+                cache_pin,
+            }) = opened
+            {
                 // The handle and its owner fence must describe the same
                 // producer attempt. If replacement crossed the open, discard
                 // the old handle and retry against the successor directory;
@@ -2749,7 +2670,8 @@ impl TranscodeManager {
                     },
                     len,
                     snapshot_lease,
-                );
+                )
+                .with_cache_pin(cache_pin);
                 return Ok(SegmentPublication::Ready(Box::new(SegmentFile {
                     file,
                     len,
@@ -2900,7 +2822,7 @@ async fn prepublication_failure_before(
     attempt: u64,
     deadline: Instant,
 ) -> Option<SegmentPublication> {
-    if retired_owner || session.cached {
+    if retired_owner || session.is_cached() {
         return None;
     }
     match session

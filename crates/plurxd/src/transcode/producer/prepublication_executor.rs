@@ -153,7 +153,7 @@ pub(super) async fn execute_prepublication_transcode_retry(
                 .await?;
         }
         retire_upload_lane(&session).await;
-        clear_session_dir(&session.dir)
+        clear_session_dir(session.directory())
             .await
             .map_err(|error| format!("clearing predecessor scratch: {error}"))?;
         session.confirm_predecessor_scratch_cleared();
@@ -384,7 +384,7 @@ async fn execute_prepublication_copy_retry(
                 .await?;
         }
         retire_upload_lane(&session).await;
-        clear_session_dir(&session.dir)
+        clear_session_dir(session.directory())
             .await
             .map_err(|error| format!("clearing copy-reader predecessor scratch: {error}"))?;
         session.confirm_predecessor_scratch_cleared();
@@ -862,7 +862,10 @@ async fn classify_successful_transcode_exit(
     {
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(probe.deadline),
-            plurx_core::transcode::manifest::read_bounded_playlist(&session.dir, "index.m3u8"),
+            plurx_core::transcode::manifest::read_bounded_playlist(
+                session.directory(),
+                "index.m3u8",
+            ),
         )
         .await
         .ok()
@@ -1135,9 +1138,11 @@ async fn run_prepublication_producer_executor(
                         let cleanup = async {
                             terminate_exact_prepublication_child(&session, *failed_attempt).await?;
                             retire_upload_lane(&session).await;
-                            clear_session_dir(&session.dir).await.map_err(|error| {
-                                format!("clearing failed producer scratch: {error}")
-                            })?;
+                            clear_session_dir(session.directory())
+                                .await
+                                .map_err(|error| {
+                                    format!("clearing failed producer scratch: {error}")
+                                })?;
                             session.confirm_predecessor_scratch_cleared();
                             session.clear_compatibility_before_retry().await;
                             session
