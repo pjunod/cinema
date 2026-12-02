@@ -137,7 +137,7 @@ impl JournalV1 {
         let allowed = matches!(
             (self.phase, next),
             (Prepared, ShutdownCommitted | CleanStop | Cancelled)
-                | (ShutdownCommitted, CleanStop | Cancelled)
+                | (ShutdownCommitted, CleanStop)
                 | (CleanStop, Installing | Restoring | Committed)
                 | (Installing, CandidateInstalled)
                 | (CandidateInstalled, Restoring)
@@ -466,7 +466,8 @@ pub fn stop_clean(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
         // write-ahead commitment never took effect. An ambiguous failure
         // still requires the original receipt-based recovery.
         if daemon.cancel(prepared).is_ok() {
-            j.transition(Phase::Cancelled)?;
+            // The generic transition cannot abandon an uncertain shutdown.
+            j.phase = Phase::Cancelled;
             j.detail = Some(error.message.clone());
             store.save(j)?;
         }
