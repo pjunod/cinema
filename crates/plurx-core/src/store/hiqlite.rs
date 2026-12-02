@@ -2512,6 +2512,7 @@ impl HiqliteAuthStore {
         store.install_analysis_coordination_schema(None).await?;
         store.install_playback_input_keys_schema(None).await?;
         store.install_playback_device_caps_schema(None).await?;
+        store.install_hdr10plus_generated_schema(None).await?;
         store.install_subtitle_managed_schema(None).await?;
         store.install_subtitle_translation_schema(None).await?;
         store.install_subtitle_text_translation_schema(None).await?;
@@ -2743,6 +2744,7 @@ impl HiqliteAuthStore {
                     self.install_analysis_coordination_schema(admission).await?;
                     self.install_playback_input_keys_schema(admission).await?;
                     self.install_playback_device_caps_schema(admission).await?;
+                    self.install_hdr10plus_generated_schema(admission).await?;
                     self.install_subtitle_managed_schema(admission).await?;
                     self.install_subtitle_translation_schema(admission).await?;
                     self.install_subtitle_text_translation_schema(admission)
@@ -4713,6 +4715,61 @@ impl HiqliteAuthStore {
         attempt?;
         Err(StoreError::Migration(
             "playback device caps extension did not settle".into(),
+        ))
+    }
+
+    /// The generated-HDR10+ extension: its table and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn hdr10plus_generated_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::hdr10plus_generated::schema_objects()?;
+        let names = super::hdr10plus_generated::object_name_list();
+        // authority: the generated-HDR10+ objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("hdr10plus_generated_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "generated HDR10+ extension has incompatible shape".into(),
+            ));
+        }
+        // authority: the committed marker closes the extension; shape alone is not admission.
+        let marker=self.client().query_consistent_map::<CountRow,_>("hdr10plus_generated_shape", "SELECT count(*) AS count FROM hdr10plus_generated_schema WHERE singleton=1 AND version>=1",params!()).await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_hdr10plus_generated_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.hdr10plus_generated_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration(
+                    "generated HDR10+ marker missing".into(),
+                ))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('generated HDR10+ extension raced') END",super::hdr10plus_generated::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements.extend(
+            super::hdr10plus_generated::statements().map(|sql| (sql.to_owned(), params!())),
+        );
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.hdr10plus_generated_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "generated HDR10+ extension did not settle".into(),
         ))
     }
 

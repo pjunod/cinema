@@ -1916,6 +1916,8 @@ printf '%s\n' '{}'
     resources.hardware_slot = true;
     resources.cpu_threads = 15;
     let mut encoding = crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         #[cfg(target_os = "linux")]
         planning_metadata: None,
         #[cfg(target_os = "linux")]

@@ -215,6 +215,7 @@ function rollbackPreparedReplacement(p,state,successor){
   }
   p.deliveredDvProfile=predecessor.deliveredDvProfile??null;
   p.enhancement=predecessor.enhancement||null;
+  p.hdr10plus=predecessor.hdr10plus||null;
   // Transport intent belongs to the viewer, including commands made while
   // the successor was awaiting its first frame. Rollback restores media only.
   p.health=predecessor.health;

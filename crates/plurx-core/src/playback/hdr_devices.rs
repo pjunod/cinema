@@ -67,8 +67,14 @@ pub struct DeviceHdr {
     pub profile5: bool,
     pub hdr10: bool,
     pub hlg: bool,
-    /// HDR10+ dynamic metadata. Capability documents do not say, so this is
-    /// `None`: a device is assumed to render the static HDR10 base.
+    /// The HDR10 target bucket of the display's reported peak, in nits, or
+    /// `None` when the client reported none it could bucket. How often this
+    /// is `None` among HDR devices is the unknown-peak frequency the HDR10+
+    /// generation question (D08) turns on.
+    pub peak_nits_bucket: Option<u32>,
+    /// The display applies HDR10+ dynamic metadata, as its capability
+    /// document says (`display.hdr10plus`). `None` when the client cannot
+    /// tell: such a device is assumed to render the static HDR10 base.
     pub hdr10plus: Option<bool>,
 }
 
@@ -90,7 +96,8 @@ pub fn device_hdr(caps: &DeviceCaps) -> DeviceHdr {
         profile5: dolby_vision && dv_profiles.contains(&5),
         hdr10: display.hdr && presents(Transfer::Pq),
         hlg: presents(Transfer::Hlg),
-        hdr10plus: None,
+        peak_nits_bucket: display.hdr10_target_bucket(),
+        hdr10plus: display.hdr10plus.map(|claims| claims && display.hdr),
         dv_profiles,
     }
 }
@@ -196,9 +203,22 @@ mod tests {
         assert_eq!(linux.dv_profiles, vec![5, 7, 8]);
         assert!(linux.dolby_vision && linux.fel && linux.profile5 && linux.hdr10 && linux.hlg);
         assert_eq!(linux.hdr10plus, None);
+        assert_eq!(linux.peak_nits_bucket, None);
 
         let apple = device_hdr(&caps(&[5, 8], true, true, &[Transfer::Pq]));
         assert!(apple.dolby_vision && !apple.fel && apple.profile5 && !apple.hlg);
+
+        // A reported peak keeps its target bucket; an HDR10+ claim needs an HDR panel.
+        let mut peaked = caps(&[], false, true, &[Transfer::Pq]);
+        if let Some(display) = peaked.display.as_mut() {
+            display.max_nits = Some(1100);
+            display.hdr10plus = Some(true);
+        }
+        let peaked = device_hdr(&peaked);
+        assert_eq!(
+            (peaked.peak_nits_bucket, peaked.hdr10plus),
+            (Some(1000), Some(true))
+        );
 
         // Profiles claimed by the decoder mean nothing on a panel without DV.
         let sdr_panel = device_hdr(&caps(&[5, 8], false, false, &[Transfer::Sdr]));

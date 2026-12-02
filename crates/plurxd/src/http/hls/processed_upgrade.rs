@@ -654,6 +654,31 @@ impl UpgradeRun {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_native_splice(
+        &self,
+        result: Result<bool, String>,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> &'static str {
+        // Native splice winds down and returns whether it published anything.
+        // Losing only the preparation slot must leave an active incumbent able
+        // to try again, even if it already received some enhanced segments.
+        if cancellation.is_cancelled() {
+            return "cancelled";
+        }
+        match result {
+            Ok(true) => "native_splice_staged",
+            Ok(false) => {
+                self.skipped("the native stream could not publish a verified FEL segment");
+                "declined"
+            }
+            Err(reason) => {
+                self.skipped(&reason);
+                "declined"
+            }
+        }
+    }
+
     /// Put the upgrade back to wait for the session's next rendering exchange,
     /// if the entry is still this run's.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
@@ -1431,24 +1456,21 @@ where
                 return "admission_refused";
             }
         }
-        return match state
+        let cancellation = pending.cancellation_token();
+        let result = state
             .transcode
             .run_native_fel_splice(
                 &intent.session_id,
                 &intent.incarnation_id,
                 &source,
                 &root,
-                pending.cancellation_token(),
+                cancellation.clone(),
             )
-            .await
-        {
-            Ok(true) => "native_splice_staged",
-            Ok(false) => "declined",
-            Err(reason) => {
-                run.skipped(&reason);
-                "declined"
-            }
-        };
+            .await;
+        let outcome = run.finish_native_splice(result, &cancellation);
+        tracing::info!(target: "plurxd::http::hls", %session, outcome,
+            "native FEL splice settled");
+        return outcome;
     }
     // A parked incumbent keeps only its published runway. When that no
     // longer covers a failed hand-back (or the viewer seeks past it), the

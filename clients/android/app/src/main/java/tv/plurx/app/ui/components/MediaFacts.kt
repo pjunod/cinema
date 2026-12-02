@@ -197,6 +197,13 @@ private fun dvInfoRow(labels: List<String>, texts: List<String?>, value: String?
     return DvInfoRow(value ?: return null, labels.zip(texts).joinToString("\n") { (label, text) -> "$label: $text" })
 }
 
+internal val Hdr10PlusSubRowLabels = listOf("Delivered", "For the display")
+
+/** The HDR10+ metadata row: the delivered text, with both sub-rows as its note. */
+internal fun hdr10plusInfoRow(texts: tv.plurx.app.data.Hdr10PlusTexts?): DvInfoRow? = texts?.let {
+    dvInfoRow(Hdr10PlusSubRowLabels, listOf(it.delivered, it.forDisplay), dvRowText(it.delivered))
+}
+
 /**
  * The Dolby Vision metadata and display target rows. A processed delivery's come
  * only from its current, generation-matching report; any other delivery's

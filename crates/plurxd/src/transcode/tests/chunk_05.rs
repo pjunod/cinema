@@ -1273,6 +1273,7 @@ async fn rolling_real_copy_complete_retention_attaches_new_owner_and_verified_bo
         dual_layer_as_copied: false,
         transcode_audio: false,
         preserve_dolby_vision: false,
+        hdr10plus_generated: false,
     };
     let initial = manager
         .start_copy(file_id, 0.0, None, options, "owner", "first")
@@ -1522,6 +1523,7 @@ async fn rolling_refused_proof_keeps_real_copy_playable_and_source_identity_clos
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "owner",
             "refused-proof",
@@ -1734,6 +1736,7 @@ async fn rolling_integrity_refusal_is_one_way_and_retained_copy_bypasses_full_sc
         dual_layer_as_copied: false,
         transcode_audio: false,
         preserve_dolby_vision: false,
+        hdr10plus_generated: false,
     };
     let first = manager
         .start_copy(file_id, 0.0, None, options, "owner", "integrity-first")
@@ -1886,6 +1889,7 @@ async fn rolling_busy_optional_capture_never_waits_on_ordinary_publication() {
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "owner",
             "busy-proof",
@@ -2005,6 +2009,7 @@ async fn d3_start(
             None,
             0,
             CopySessionOptions {
+                hdr10plus_generated: false,
                 convert_dolby_vision: false,
                 dual_layer_as_copied: false,
                 transcode_audio: false,
@@ -2321,6 +2326,7 @@ async fn an_abandoned_artifact_does_not_block_the_queue_behind_it() {
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "owner",
             "d3-second",
@@ -2688,6 +2694,7 @@ async fn session_shipped_shape() {
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "paul",
             "pb-shipped-shape",
@@ -2893,6 +2900,7 @@ async fn a_client_fetch_advances_publication_frontier_without_legacy_hold() {
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "paul",
             "pb-paul",
