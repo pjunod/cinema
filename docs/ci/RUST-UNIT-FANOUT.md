@@ -183,7 +183,7 @@ The stage is six jobs (names are part of receipt authentication):
    runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
    7 GiB swap and 3 CPUs, so a shard on a production voter host is bounded
    like every general job). Runs `cargo-nextest nextest run --archive-file …
-   --partition hash:i/N --profile ci --test-threads 2` with the plan's
+   --partition slice:i/N --profile ci --test-threads 2` with the plan's
    filtersets. Shard 1 also runs `make vodencode-restart-check`'s two ignored
    real-FFmpeg restart tests serially. The shard reads a fresh nextest JUnit
    report for each invocation and checks that its case outcomes, totals and
@@ -345,69 +345,79 @@ Do not use the workflow-job rerun endpoint or close/reopen a proof-bearing PR
 as a substitute for case-level continuation. Keep the original failures and
 adoption provenance visible.
 
-## 5a. Checkpoints — what a killed shard keeps (design, not built yet)
+## 5a. Checkpoints — what a killed shard keeps
 
 **Problem, measured.** A shard printed its evidence only after nextest exited,
 so a shard that died (timeout, lost runner, spot reclaim) left nothing: jobs
 115426 and 115428 ended with SIGTERM at 751 and 926 passed tests and zero
-evidence lines. The retry itself already works (run 11494 adopted the 8,496
+evidence lines. The retry itself already worked (run 11494 adopted the 8,496
 passes of the five surviving shards of run 11452), with one defect: it
-partitions the remainder with `hash:i/N` again, nextest hashes the test name
+partitioned the remainder with `hash:i/N` again, nextest hashes the test name
 alone, and when the new count divides the old one every lost test lands in one
 new shard (run 11535: three shards planned for 1,660 tests, two empty, the
 third carried all of them and was lost again).
 
 **Checkpoint.** The shard runs nextest with its libtest-json event stream
-(`--message-format libtest-json-plus`, pinned format version) on stdout and
-the console on stderr. For each `{"type":"test","event":"ok"}` event it prints
-at once, flushed, one line `rust-units pass ["<binary-id> <test>"]`. The job
-log leaves the runner as it is written, so a pass is on the forge before the
-next test ends. Nothing else in the stream becomes evidence: `failed` events
-are ignored, because nextest reports the tests its own cancellation killed as
-failed (probe run 11658). A test that was running when the shard died has no
-outcome and runs again; failure semantics do not change.
+(`STREAM_ARGUMENTS`, format version pinned) on stdout and the console on
+stderr. For each `{"type":"test","event":"ok"}` event it prints at once,
+flushed, one line `rust-units pass ["<binary-id> <test>"]`. The runner sends
+the job log to the forge as it grows, so a pass is off the runner within the
+runner's report interval; a VM that vanishes loses at most the last batch.
+Nothing else in the stream is evidence. `failed` events are ignored: nextest
+reports the tests its own cancellation killed as failed (probe run 11658). A
+test that was running when the shard died has no outcome and runs again.
 
-- The stream names a test `<crate>::<target>$<test>`; the `nextest` object of
-  its suite events gives the target kind, from which the binary id follows
-  (`<crate>` for a lib, `<crate>::<target>` for an integration test). A name
-  that does not map to exactly one test this shard was planned to run is
-  dropped, never guessed.
-- When nextest exits, the shard reads the JUnit report and prints the frame as
-  today. It then requires the two to agree: every report PASS was
-  checkpointed and no checkpoint is a report FAIL or absent from the report.
-  A drift in the experimental stream therefore fails the first complete shard
-  after a nextest change, not the first killed one.
+- **Names.** The stream names a test `<crate>::<target>$<test>`. `stream_index`
+  maps that to a planned test by crate, target and test name (a lib matches
+  any target; `-` and `_` are not told apart). A name that fits no planned
+  test, or two, gets no checkpoint. It is never guessed.
+- **Agreement.** When nextest exits, the shard prints the report frame as
+  before and then requires every checkpoint to be a PASS of that report, or
+  it fails. A report PASS without a checkpoint is a warning in the log, not a
+  failure: the frame still proves it, and only a kill would repeat it.
+- **Output.** Each pipe has one reader and they share one lock, so lines never
+  interleave. Any line that is not a checkpoint is printed in the escaped
+  `nextest: ` field or not at all.
 
-**What a checkpoint proves.** The same thing a frame case proves, from the
-same producer: pinned nextest, run by the stage's shard job, said this test
-passed. It lacks the frame's count, digest and exit-code agreement, which
-exist only once a run ends. `logged_outcomes` therefore keeps frames
-authoritative: a checkpoint counts only for a test no complete frame of that
-log names, a checkpoint that contradicts a frame rejects the log, and an
-unparseable checkpoint line or an unterminated last frame proves nothing and
-is dropped (today it rejects the log, which would discard the checkpoints
-exactly when a shard is killed while printing). Every other check of
-`Authenticator` is unchanged: run, commit, publisher upload, recomputed key,
-evidence job identity and terminal status.
+**What a checkpoint proves.** What a frame case proves, from the same
+producer: pinned nextest, run by the stage's shard job, said this test
+passed. It lacks the frame's count, digest and exit agreement, which exist
+only once an invocation ends, so `logged_outcomes` keeps frames authoritative:
 
-**Claim.** A receipt stays the producer's claim. For a shard index without a
-receipt artifact the verdict reads that shard job's log from the forge with
-the same `logged_outcomes`, and includes its checkpointed passes in the crate
-receipts it publishes. The run stays incomplete and red; the passes are
-adoptable by the next run under the unchanged rules.
+- a checkpoint printed before a complete frame must be a PASS of that frame,
+  or the log is rejected (this is how a shard's own failed agreement check
+  reads to everyone else);
+- only checkpoints after the last complete frame stand alone, as passes of an
+  invocation that never finished;
+- a repeated checkpoint, or one for a test an earlier frame already names,
+  rejects the log;
+- a checkpoint line cut off mid-write, and case records that no summary
+  closes at the end of the log, prove nothing and are dropped. Case records
+  followed by a later summary still reject the log, as before.
+
+Every other check of `Authenticator` is unchanged: run, commit, publisher
+upload, recomputed key, evidence job identity and terminal status.
+
+**Claim.** A receipt stays the producer's claim. For each shard index without
+a receipt artifact the verdict reads that job's log (`checkpointed_passes`,
+same parser, the job token) and adds its passes to the crate receipts,
+limited to planned tests no shard receipt reported. They never enter
+`collect`, so the run stays incomplete and red. A log that cannot be read or
+trusted is skipped and costs nothing else. `evidence_jobs` names only the
+shards whose receipt or log contributed: a shard that never ran has no log,
+and naming it voided the whole receipt at adoption.
 
 **Retry.** Unchanged entry point (§5): a fresh run on the same head.
-Partitions become `slice:i/N`, which nextest applies round-robin after the
+Partitions are `slice:i/N`, which nextest deals out in turn after the
 filters, so a remainder of any shape splits evenly and slow modules spread
-(predicted max/mean shard time 1.10 against 1.28). The verdict's
-exactly-once check already catches a partition that disagrees between shards.
+(predicted max/mean shard time 1.10 against 1.28 for `hash`). The verdict's
+exactly-once check catches a split that disagrees between shards.
 
-**Not built, and why.** No chunked invocations: one report per chunk keeps
-the frame path untouched but idles a thread at the end of every chunk (plus
-25% wall time at 24 tests a chunk on the measured durations). No in-shard
-deadline: once passes leave the runner as they happen, a shard killed by its
-job limit keeps them like any other killed shard, and a second way to stop
-would add a path without adding evidence. Not covered: a run cancelled as a
+**Not built, and why.** Chunked invocations, one report each, would keep the
+frame path untouched but idle a thread at the end of every chunk: plus 25%
+wall time at 24 tests a chunk on the measured durations. An in-shard deadline
+would add a second way to stop without adding evidence: a shard killed by its
+job limit keeps its passes like any other. Not covered: a run cancelled as a
 whole (a new push) never runs its verdict, so it publishes no receipt.
 
 ## 6. Known constraints carried over
@@ -433,7 +443,7 @@ whole (a new push) never runs its verdict, so it publishes no receipt.
 nextest 0.9.151 (`Apache-2.0 OR MIT`), a single static binary fetched from
 its GitHub release and checked against its SHA-256; nothing enters the Cargo
 graph. It buys the archive (compile once on one host, execute on others, with
-the workspace remapped), deterministic `hash:i/N` partitions, filtersets that
+the workspace remapped), deterministic `slice:i/N` partitions, filtersets that
 name exact tests, and per-test process isolation; each outcome is read from
 nextest's own status lines in the job log — the same lines a later run
 authenticates a receipt against. The costs: one
@@ -480,7 +490,7 @@ in, and each lost everything it had run.
 The cap is now 20, so `ceil(tests / 700)` sizes a full run (15 shards) and the
 suite can grow to 14,000 tests before shards do. nextest's `hash:i/N` hashes
 the test name alone (xxHash64; reproduced for 10,491 of 10,492 placements in
-the six-shard logs), so the prediction above is the real partition: 656 to 773
+the six-shard logs), so the prediction above was the real partition: 656 to 773
 tests per shard, the heaviest carrying 1.28 times the mean test time, because
 the slow tests (`transcode::source_actor`, `http::shared_source_playback`,
 `vodserve::tests`) do not spread evenly by name. That spread does not justify
@@ -526,3 +536,4 @@ a session asks for it with the `lane` label
 |---|---|---|---|---|---|
 | 2026-11-12 | claude-opus (subagent) | https://claude.ai/code/session_01BCWLA2XZeAA1hHD47D9JB2 | Rust selection, receipts, nextest fan-out, docs | branch `claude/ci-unit-fanout` | Built; measurements in §8. |
 | 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20 | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |
+| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints, verdict claims from a killed shard's log, sliced partitions (§5a) | branch `claude/rust-unit-checkpoints` | Design reviewed adversarially before code; nextest behaviour from probe run 11658; a measured kill is pending. |

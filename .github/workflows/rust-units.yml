@@ -350,6 +350,10 @@ jobs:
       # that did run are never repeated; the job still fails afterwards.
       - name: Prove every planned test ran once and write per-crate receipts
         id: verdict
+        env:
+          # Reads the log of a shard that left no receipt, for the passes it
+          # checkpointed before it died.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir -p target/rust-units/shards
           python3 -m validation.rust_units verdict --receipts target/rust-units/shards

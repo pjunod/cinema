@@ -130,12 +130,18 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # the shard cap, the gate's bound on the shard matrix and the selector's
 # request budget change; every compile and test command, filter, image and
 # resource bound is unchanged.
+# rust-units.yml and rust_units.py re-reviewed for per-test checkpoints
+# (docs/ci/RUST-UNIT-FANOUT.md §5a): nextest also writes its event stream, the
+# partition is sliced instead of hashed, and the verdict reads the log of a
+# shard that left no receipt. Isolation, test threads, stack, filters, image
+# and resource bounds are unchanged; a complete log still yields exactly its
+# report frames.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': 'f253a739e20a59d6563c476e716a6408d16fb1b14f4b0510a26f8b6461d5da6e',
+ '.github/workflows/rust-units.yml': 'f695d9b3eb3e8385ade43907cc41b0dd34d30beeeada5f338d9a3220cf7f2cde',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': 'cafcd5f57c16e5a9bb2efe8bec5a7115dbf2a8e962b31349eeb439d2fcd5a0d6'}
+ 'validation/rust_units.py': '378c3d226bab1e97710486d174e8f58391e8e2297ead49ff8c8a8c0c8534d067'}
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
