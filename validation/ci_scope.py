@@ -142,6 +142,8 @@ APPLE_PATHS = (
 
 ANDROID_JVM_PATHS = (
     "clients/android/**",
+    # `make android` runs it on the APK the fast Android compile builds.
+    "scripts/android-tv-feature-gate",
     "tests/contracts/native-api.json",
     "tests/playback/player-input-contract.json",
     "tests/playback/playback-info-fields.json",

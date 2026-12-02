@@ -17,6 +17,9 @@ from pathlib import Path
 import re
 import unittest
 
+from validation.ci_scope import scope_for_paths
+from validation.runner import load_catalog
+
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = Path(__file__).resolve().parent / "android-tv-feature-fixtures"
 _loader = importlib.machinery.SourceFileLoader("android_tv_feature_gate", str(ROOT / "scripts/android-tv-feature-gate"))
@@ -98,6 +101,10 @@ class AndroidTvFeatureGateWiring(unittest.TestCase):
             ":app:assembleDebug && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/debug/app-debug.apk",
             self.recipe("android"),
         )
+
+    def test_changing_the_gate_runs_the_fast_android_compile(self) -> None:
+        scope = scope_for_paths(load_catalog(), ("scripts/android-tv-feature-gate",))
+        self.assertTrue(scope["android_jvm"])
 
     def test_release_builds_gate_the_signed_apk(self) -> None:
         self.assertIn(
