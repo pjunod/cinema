@@ -6363,6 +6363,7 @@ async fn create_with_purpose_attempt(
                 let offer_request = {
                     let mut offer_request = offer_request;
                     if adaptive_software_source.is_some() {
+                        offer_request.bounded_planning = true;
                         offer_request.finite_service = planning_snapshot
                             .as_ref()
                             .and_then(|snapshot| remote_request.finite_service_request(snapshot));
@@ -6439,7 +6440,8 @@ async fn create_with_purpose_attempt(
             request.hdr10,
             crate::transcode::split_copy_eligible(&request, file),
         ) {
-            Ok(offer) => {
+            Ok(mut offer) => {
+                offer.bounded_planning = true;
                 let offers = if exact_local_hardware {
                     // This classification concerns just the selected local
                     // worker. Peer discovery belongs to its Busy result.

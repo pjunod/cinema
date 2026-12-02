@@ -1413,6 +1413,8 @@ pub(crate) struct MediaOfferRequest {
     pub hdr10: bool,
     pub output_contract: String,
     pub scratch_bytes_required: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) bounded_planning: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) finite_service: Option<FiniteServiceRequest>,
 }
@@ -1491,6 +1493,7 @@ impl MediaOfferRequest {
             }
             .to_owned(),
             scratch_bytes_required,
+            bounded_planning: false,
             finite_service: None,
         };
         request.request_fingerprint = request.fingerprint();
@@ -3631,7 +3634,7 @@ async fn base_local_offer(
             ..base()
         };
     }
-    let snapshot = if finite_query.is_some() {
+    let snapshot = if request.bounded_planning || finite_query.is_some() {
         use plurx_core::store::BoundedPlaybackPlanningSnapshot;
 
         match state
@@ -3718,9 +3721,7 @@ async fn base_local_offer(
             request.audio_index,
             request.subtitle_index,
             request.hdr10,
-            snapshot
-                .as_deref()
-                .map(|snapshot| snapshot.probe_json.as_deref()),
+            snapshot.as_deref(),
         )
         .await
     {
@@ -4785,6 +4786,7 @@ mod tests {
             hdr10: false,
             output_contract: "hls-mpegts-v1".into(),
             scratch_bytes_required: 1,
+            bounded_planning: false,
             finite_service: None,
         };
         request.request_fingerprint = request.fingerprint();
@@ -5441,6 +5443,7 @@ mod tests {
             hdr10: false,
             output_contract: "hls-mpegts-v1".to_owned(),
             scratch_bytes_required: 1,
+            bounded_planning: false,
             finite_service: None,
         };
         assert!(snapshot_can_answer(
@@ -5671,6 +5674,26 @@ mod tests {
             select_live_tv_worker(vec![busy, free, old, learner], &voters, "owner"),
             "free"
         );
+    }
+
+    #[test]
+    fn bounded_offer_round_trips_without_finite_service_or_changing_legacy_fingerprint() {
+        let mut request = offer_request_for_original_budget_test();
+        let legacy = serde_json::to_value(&request).expect("legacy offer");
+        assert!(legacy.get("bounded_planning").is_none());
+        assert!(
+            !serde_json::from_value::<MediaOfferRequest>(legacy)
+                .expect("legacy offer wire")
+                .bounded_planning
+        );
+
+        request.bounded_planning = true;
+        let bounded = serde_json::to_value(&request).expect("bounded offer");
+        let decoded: MediaOfferRequest =
+            serde_json::from_value(bounded).expect("bounded offer wire");
+        assert!(decoded.bounded_planning);
+        assert!(decoded.finite_service.is_none());
+        assert!(decoded.is_valid());
     }
 
     #[test]
