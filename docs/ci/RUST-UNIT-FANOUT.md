@@ -345,6 +345,71 @@ Do not use the workflow-job rerun endpoint or close/reopen a proof-bearing PR
 as a substitute for case-level continuation. Keep the original failures and
 adoption provenance visible.
 
+## 5a. Checkpoints — what a killed shard keeps (design, not built yet)
+
+**Problem, measured.** A shard printed its evidence only after nextest exited,
+so a shard that died (timeout, lost runner, spot reclaim) left nothing: jobs
+115426 and 115428 ended with SIGTERM at 751 and 926 passed tests and zero
+evidence lines. The retry itself already works (run 11494 adopted the 8,496
+passes of the five surviving shards of run 11452), with one defect: it
+partitions the remainder with `hash:i/N` again, nextest hashes the test name
+alone, and when the new count divides the old one every lost test lands in one
+new shard (run 11535: three shards planned for 1,660 tests, two empty, the
+third carried all of them and was lost again).
+
+**Checkpoint.** The shard runs nextest with its libtest-json event stream
+(`--message-format libtest-json-plus`, pinned format version) on stdout and
+the console on stderr. For each `{"type":"test","event":"ok"}` event it prints
+at once, flushed, one line `rust-units pass ["<binary-id> <test>"]`. The job
+log leaves the runner as it is written, so a pass is on the forge before the
+next test ends. Nothing else in the stream becomes evidence: `failed` events
+are ignored, because nextest reports the tests its own cancellation killed as
+failed (probe run 11658). A test that was running when the shard died has no
+outcome and runs again; failure semantics do not change.
+
+- The stream names a test `<crate>::<target>$<test>`; the `nextest` object of
+  its suite events gives the target kind, from which the binary id follows
+  (`<crate>` for a lib, `<crate>::<target>` for an integration test). A name
+  that does not map to exactly one test this shard was planned to run is
+  dropped, never guessed.
+- When nextest exits, the shard reads the JUnit report and prints the frame as
+  today. It then requires the two to agree: every report PASS was
+  checkpointed and no checkpoint is a report FAIL or absent from the report.
+  A drift in the experimental stream therefore fails the first complete shard
+  after a nextest change, not the first killed one.
+
+**What a checkpoint proves.** The same thing a frame case proves, from the
+same producer: pinned nextest, run by the stage's shard job, said this test
+passed. It lacks the frame's count, digest and exit-code agreement, which
+exist only once a run ends. `logged_outcomes` therefore keeps frames
+authoritative: a checkpoint counts only for a test no complete frame of that
+log names, a checkpoint that contradicts a frame rejects the log, and an
+unparseable checkpoint line or an unterminated last frame proves nothing and
+is dropped (today it rejects the log, which would discard the checkpoints
+exactly when a shard is killed while printing). Every other check of
+`Authenticator` is unchanged: run, commit, publisher upload, recomputed key,
+evidence job identity and terminal status.
+
+**Claim.** A receipt stays the producer's claim. For a shard index without a
+receipt artifact the verdict reads that shard job's log from the forge with
+the same `logged_outcomes`, and includes its checkpointed passes in the crate
+receipts it publishes. The run stays incomplete and red; the passes are
+adoptable by the next run under the unchanged rules.
+
+**Retry.** Unchanged entry point (§5): a fresh run on the same head.
+Partitions become `slice:i/N`, which nextest applies round-robin after the
+filters, so a remainder of any shape splits evenly and slow modules spread
+(predicted max/mean shard time 1.10 against 1.28). The verdict's
+exactly-once check already catches a partition that disagrees between shards.
+
+**Not built, and why.** No chunked invocations: one report per chunk keeps
+the frame path untouched but idles a thread at the end of every chunk (plus
+25% wall time at 24 tests a chunk on the measured durations). No in-shard
+deadline: once passes leave the runner as they happen, a shard killed by its
+job limit keeps them like any other killed shard, and a second way to stop
+would add a path without adding evidence. Not covered: a run cancelled as a
+whole (a new push) never runs its verdict, so it publishes no receipt.
+
 ## 6. Known constraints carried over
 
 - Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
