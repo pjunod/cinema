@@ -1236,6 +1236,25 @@ struct DolbyVisionMetadataRows: Equatable, Codable {
     var texts: [String?] { [inFile?.text, applied?.text, leftForDisplay?.text] }
 }
 
+/// `hdr10plus`: the two sub-rows of the HDR10+ metadata row. Decoded
+/// leniently, so a row this build cannot read never fails the start response.
+struct Hdr10PlusRows: Equatable, Codable {
+    var delivered: ServerRowText?
+    var forDisplay: ServerRowText?
+    private enum CodingKeys: String, CodingKey { case delivered, forDisplay }
+    init(from decoder: Decoder) throws {
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        delivered = try? values?.decode(ServerRowText.self, forKey: .delivered)
+        forDisplay = try? values?.decode(ServerRowText.self, forKey: .forDisplay)
+    }
+    init(delivered: String?, forDisplay: String?) {
+        self.delivered = ServerRowText(text: delivered)
+        self.forDisplay = ServerRowText(text: forDisplay)
+    }
+    /// Sub-row texts in contract order: delivered, for the display.
+    var texts: [String?] { [delivered?.text, forDisplay?.text] }
+}
+
 /// `display_target`: the three sub-rows of the Display target row.
 struct DisplayTargetRows: Equatable, Codable {
     var reportedPeakText: String?
@@ -1509,6 +1528,8 @@ struct HlsStart: Codable {
     /// Server-computed Dolby Vision enhancement (FEL / RPU / DYN). Absent
     /// for a non-DV source and from an older server.
     var enhancement: PlaybackEnhancement?
+    /// The HDR10+ metadata row of an HDR10+ title; absent for any other.
+    var hdr10plus: Hdr10PlusRows?
     let sessionId: String
     let playlistUrl: String
     var durationMs: Int?

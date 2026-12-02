@@ -1287,6 +1287,8 @@ function attachSession(v, t, info, wantSec){
   // The enhancement belongs to this session, so a replacement never inherits
   // its predecessor's: absent is "no Dolby Vision enhancement here".
   t.enhancement=playbackEnhancementFromWire(info.enhancement);
+  // The HDR10+ row is this session's too; absent means not an HDR10+ title.
+  t.hdr10plus=info.hdr10plus&&typeof info.hdr10plus==='object'?info.hdr10plus:null;
   // …and repaint, or the chip keeps its pre-session HTML forever while the
   // one-second stats panel follows the new truth. That is how "DV P7 → HDR10"
   // sat beside "Dynamic range: SDR" on a tone-mapped reference episode I: both
@@ -1367,7 +1369,7 @@ function attachSharedDirect(v,t,info,wantSec){
   t.fileContext=bound;
   t.meta={...(t.meta||{}),fileContext:bound};
   t.sessionId=null; t.streamId=null; t.vod=false; t.offset=0;
-  t.method='direct_play'; t.copyHls=false; t.started=false; t.enhancement=null;
+  t.method='direct_play'; t.copyHls=false; t.started=false; t.enhancement=null; t.hdr10plus=null;
   t.directUrl=info.url; t.probeUrl=info.url;
   if(t===PLAYER) renderPlayerInfo();
   resetMediaSource(v);

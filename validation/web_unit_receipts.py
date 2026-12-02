@@ -34,10 +34,9 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-# The merged inventory includes the unified AI subtitles tests.
-# This inventory also runs the pending-enhancement chip test in web-unit-check.
-# PR #2145 adds three Rust tests to the separate cluster-wal-check recipe.
-MAKEFILE_SHA256 = 'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a'
+# The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
+# PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
+MAKEFILE_SHA256 = '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
