@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn sqlite_import_requires_exact_close_of_a_source_only_trial_hold() {
+    use crate::store::adaptive_resource_attempts::trial_domain;
+
+    let source = Connection::open_in_memory().expect("source");
+    trial_domain::install_sqlite(&source).expect("trial sidecar");
+    assert!(!verify_source_dvr_custody(&source).expect("empty trial sidecar"));
+    // The attempt and its lease are absent. A surviving hold is still
+    // ownership evidence until the original physical close is recorded.
+    source
+        .execute(
+            "INSERT INTO adaptive_trial_domain_holds VALUES (?1, ?2)",
+            ("source_io:shared", "closed-or-expired-request"),
+        )
+        .expect("source-only custody");
+    let error = verify_source_dvr_custody(&source).expect_err("source domain is still held");
+    assert!(error.to_string().contains("adaptive trial domain custody"));
+    source
+        .execute("DELETE FROM adaptive_trial_domain_holds", [])
+        .expect("fixture settlement");
+    assert!(!verify_source_dvr_custody(&source).expect("settled trial sidecar"));
+}
+
+#[test]
 fn sqlite_import_refuses_each_populated_m7_table() {
     let source = Connection::open_in_memory().expect("source");
     verify_source_m7_history(&source).expect("backup before M7");

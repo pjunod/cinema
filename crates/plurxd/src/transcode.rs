@@ -128,6 +128,9 @@ mod adaptive_planning;
 #[cfg(target_os = "linux")]
 #[path = "transcode/background_static.rs"]
 mod background_static;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "transcode/planner_worker.rs"]
+pub(crate) mod planner_worker;
 #[path = "transcode/planning.rs"]
 mod planning;
 #[cfg(test)]
@@ -771,6 +774,10 @@ pub struct TranscodeManager {
     resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     #[cfg(target_os = "linux")]
     adaptive_attempts: adaptive_attempts::AdaptiveAttemptRegistry,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    finite_planner_decode_policy: DecodePolicySnapshot,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    finite_planner_software_threads: usize,
     #[cfg(target_os = "linux")]
     static_artifact_runs: background_static::StaticArtifactRuns,
     source_identity: Option<crate::source_custody::SourceIdentity>,

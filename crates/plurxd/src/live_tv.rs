@@ -58,15 +58,25 @@ impl LocalDvrTrialAuthority {
     pub(crate) async fn capture_exclusion_before(
         &self,
         deadline: std::time::Instant,
+        serving_generation: Option<u64>,
     ) -> Option<crate::admission::CaptureTrialProof> {
         let epoch = self.0.transcode.admissions().capture_trial_epoch()?;
+        if let Some(exclusion) = self.0.store.cluster_dvr_trial_observer() {
+            let serving = self
+                .0
+                .serving
+                .serving
+                .trial_generation(serving_generation?)?;
+            return (std::time::Instant::now() < deadline)
+                .then(|| epoch.with_exclusion(exclusion, Some(serving)));
+        }
         let exclusion = self
             .0
             .store
             .local_dvr_trial_exclusion(deadline.into())
             .await
             .ok()??;
-        (std::time::Instant::now() < deadline).then(|| epoch.with_exclusion(exclusion))
+        (std::time::Instant::now() < deadline).then(|| epoch.with_exclusion(exclusion, None))
     }
 }
 

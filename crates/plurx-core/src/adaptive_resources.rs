@@ -633,8 +633,13 @@ impl State {
         let Some(bound) = contained else {
             return Ok((claim, TaskClaim::from_processes(resources.processes)));
         };
+        let processes = if bound.is_fixed_planning() {
+            bound.tasks()
+        } else {
+            1
+        };
         if claim != MemoryClaim::UnknownProducerPeak
-            || resources.processes != 1
+            || resources.processes != processes
             || resources.peak_memory_bytes < bound.memory_bytes()
         {
             return Err(AdmissionRefusal::InvalidBundle);
@@ -937,8 +942,16 @@ impl ResourceLedger {
         if state.invalid {
             return Err(AdmissionRefusal::Unavailable);
         }
-        if contained.is_some() && !matches!(roles, [(Some((_, FamilyRole::Video)), _, None)]) {
-            return Err(AdmissionRefusal::InvalidBundle);
+        if let Some(bound) = contained {
+            let valid = if bound.is_fixed_planning() {
+                matches!(roles, [(Some((video, FamilyRole::Video)), _, None),
+                    (Some((metadata, FamilyRole::Companion)), _, None)] if video == metadata)
+            } else {
+                matches!(roles, [(Some((_, FamilyRole::Video)), _, None)])
+            };
+            if !valid {
+                return Err(AdmissionRefusal::InvalidBundle);
+            }
         }
         if contained_trial
             && (!matches!(roles, [(Some((_, FamilyRole::Video)), demand, None)] if demand.trial)
@@ -1025,13 +1038,16 @@ impl ResourceLedger {
             // manifest by the durable journal before either role may enter IO.
             return Err(AdmissionRefusal::InvalidBundle);
         }
-        if contained.is_some() && missing.len() != 1 {
+        if contained.is_some_and(|bound| bound.is_fixed_planning() && !fixed_planning_pair) {
             return Err(AdmissionRefusal::InvalidBundle);
         }
         let pairs = missing
             .iter()
             .zip(claims)
-            .map(|((_, demand), claim)| state.producer_claims(*demand, *claim, contained))
+            .enumerate()
+            .map(|(index, ((_, demand), claim))| {
+                state.producer_claims(*demand, *claim, contained.filter(|_| index == 0))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let claims: Vec<_> = pairs.iter().map(|(memory, _)| *memory).collect();
         // `contained` names exactly one missing role (checked above).
@@ -1135,7 +1151,7 @@ impl ResourceLedger {
                     resources,
                     memory_claim,
                     task_claim,
-                    contained,
+                    contained: contained.filter(|_| id == first_id),
                     state: ReservationState::Reserved,
                     custody: None,
                     durable: None,

@@ -337,6 +337,10 @@ impl TranscodeManager {
                 return Err("the cold deferred FEL intent changed its current incumbent".into());
             }
         }
+        tracing::debug!(
+            attempt_id = %claim.key.attempt_id,
+            "adaptive FEL verified its planning catalog and request binding"
+        );
         let mut file = snapshot.file.clone();
         file.audio_offset_ms = if file.audio_streams.is_empty() {
             0
@@ -403,6 +407,10 @@ impl TranscodeManager {
         {
             return Err("completed output differs from the requested FEL recipe".into());
         }
+        tracing::debug!(
+            attempt_id = %claim.key.attempt_id,
+            "adaptive FEL verified its first processed window"
+        );
         cutoff
             .entry_remaining()
             .map_err(|error| error.to_string())?;

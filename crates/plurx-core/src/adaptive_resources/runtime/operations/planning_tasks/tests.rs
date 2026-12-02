@@ -106,6 +106,7 @@ fn fixture_request(
         )
         .unwrap(),
         selected_stream: ProbeStreamSelection::FirstPlayable,
+        prearm_hevc_configuration: false,
         work: crate::process::ChildWork::background("planning ownership fixture"),
         ffmpeg_program,
         application_metadata_bytes: 4096,

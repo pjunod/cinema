@@ -344,6 +344,8 @@ pub(crate) struct Changes {
     pub publish: Option<(String, String, i64, i64, Option<i64>)>,
     pub progress: Option<(String, i64)>,
     pub claim: Option<(String, String, i64, String)>,
+    pub capture_closed: Option<(String, i64, Worker)>,
+    pub transport_closed: Option<(String, i64, Worker)>,
 }
 
 #[async_trait]
@@ -686,6 +688,12 @@ pub(crate) fn transition(
             epoch,
             worker,
         } => {
+            if *epoch <= 0 || !worker_valid(worker) {
+                return Ok((Outcome::Fenced, changes));
+            }
+            // The exact tuner HTTP body closed even if its renewable
+            // canonical record has already expired or been replaced.
+            changes.transport_closed = Some((ingest_id.clone(), *epoch, worker.clone()));
             let Some(Record::Ingest(i)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
@@ -870,6 +878,12 @@ pub(crate) fn transition(
             epoch,
             worker,
         } => {
+            if *epoch <= 0 || !worker_valid(worker) {
+                return Ok((Outcome::Fenced, changes));
+            }
+            // The original writer has closed. A successor may already own
+            // the canonical row, but its custody is a different journal key.
+            changes.capture_closed = Some((recording_id.clone(), *epoch, worker.clone()));
             let Some(Record::Capture(c)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
@@ -1037,7 +1051,7 @@ pub(crate) fn transition(
 
 /// One consistent SQL snapshot: active rows and the requested terminal row,
 /// plus history counts. The 24-hour history is not downloaded on heartbeats.
-pub(crate) const SNAPSHOT_SQL: &str = "WITH input(user_id, request_key, now_ms) AS (VALUES($1,$2,$3))
+const SNAPSHOT_SQL: &str = "WITH input(user_id, request_key, now_ms) AS (VALUES($1,$2,$3))
 SELECT json_object(
  'revision', revision,
  'generation', COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='live_tv.config_generation'),0),
@@ -1054,6 +1068,27 @@ SELECT json_object(
         (SELECT substr(id,9) FROM live_tv_resource_records WHERE kind='capture' AND live=1)))
 ) AS payload FROM live_tv_resource_revision WHERE singleton=1";
 
+/// Capture approval needs the trial observation from the same snapshot as
+/// the ledger revision. Other Live TV operations keep their existing query.
+pub(crate) fn snapshot_sql(check_trial: bool) -> std::borrow::Cow<'static, str> {
+    if !check_trial {
+        return SNAPSHOT_SQL.into();
+    }
+    let guard = crate::store::adaptive_resource_attempts::trial_domain::dvr_capture_unheld_guard();
+    format!(
+        "SELECT json_set(payload,'$.dvr_trial_blocked',json(CASE WHEN ({guard})          THEN 'false' ELSE 'true' END)) AS payload FROM ({SNAPSHOT_SQL})"
+    )
+    .into()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LedgerSnapshot {
+    #[serde(flatten)]
+    snapshot: Snapshot,
+    #[serde(default)]
+    dvr_trial_blocked: bool,
+}
+
 pub(crate) enum Value {
     Text(String),
     Integer(i64),
@@ -1065,7 +1100,13 @@ pub(crate) struct Statement {
 
 #[async_trait]
 pub(crate) trait Backend: Send + Sync {
-    async fn read_ledger(&self, user_id: i64, key: &str, now: i64) -> Result<Snapshot, StoreError>;
+    async fn read_ledger(
+        &self,
+        user_id: i64,
+        key: &str,
+        now: i64,
+        check_trial: bool,
+    ) -> Result<LedgerSnapshot, StoreError>;
     async fn commit_ledger(&self, statements: Vec<Statement>) -> Result<bool, StoreError>;
 }
 
@@ -1077,8 +1118,9 @@ impl<T: Backend> LiveTvResourceStore for T {
         now_ms: i64,
     ) -> Result<Option<Record>, StoreError> {
         Ok(self
-            .read_ledger(0, key, now_ms)
+            .read_ledger(0, key, now_ms, false)
             .await?
+            .snapshot
             .records
             .into_iter()
             .find(|r| r.id() == key))
@@ -1089,18 +1131,32 @@ impl<T: Backend> LiveTvResourceStore for T {
         request_id: &str,
         now_ms: i64,
     ) -> Result<Snapshot, StoreError> {
-        self.read_ledger(user_id, &start_key(user_id, request_id), now_ms)
-            .await
+        Ok(self
+            .read_ledger(user_id, &start_key(user_id, request_id), now_ms, false)
+            .await?
+            .snapshot)
     }
     async fn live_tv_resource_command(
         &self,
         command: Command,
         now_ms: i64,
     ) -> Result<Outcome, StoreError> {
+        let check_trial = matches!(command, Command::ClaimCapture { .. });
         for _ in 0..16 {
-            let mut snapshot = self
-                .read_ledger(command.user_id(), &command.lookup_key(), now_ms)
+            let LedgerSnapshot {
+                mut snapshot,
+                dvr_trial_blocked,
+            } = self
+                .read_ledger(
+                    command.user_id(),
+                    &command.lookup_key(),
+                    now_ms,
+                    check_trial,
+                )
                 .await?;
+            if dvr_trial_blocked {
+                return Ok(Outcome::Conflict);
+            }
             let mut changes = expire(&mut snapshot, command.user_id(), now_ms);
             let (outcome, mut mutation) = transition(&snapshot, &command, now_ms)?;
             // The operation's later mutation takes precedence over expiry.
@@ -1112,7 +1168,13 @@ impl<T: Backend> LiveTvResourceStore for T {
             changes.publish = mutation.publish;
             changes.progress = mutation.progress;
             changes.claim = mutation.claim;
-            if changes.upsert.is_empty() && changes.remove.is_empty() && changes.progress.is_none()
+            changes.capture_closed = mutation.capture_closed;
+            changes.transport_closed = mutation.transport_closed;
+            if changes.upsert.is_empty()
+                && changes.remove.is_empty()
+                && changes.progress.is_none()
+                && changes.capture_closed.is_none()
+                && changes.transport_closed.is_none()
             {
                 return Ok(outcome);
             }
@@ -1240,6 +1302,35 @@ fn statements(
         (SELECT id FROM live_tv_resource_records WHERE live=0 AND expires_at_ms<=$1 ORDER BY expires_at_ms LIMIT 64)
         AND EXISTS (SELECT 1 FROM live_tv_resource_revision WHERE singleton=1 AND revision=$2 AND nonce=$3)".into(),
         values:vec![I(now),I(next),T(nonce.clone())]});
+    if let Some((recording, epoch, worker)) = changes.capture_closed {
+        use crate::store::adaptive_resource_attempts::trial_domain::DVR_CAPTURE_CUSTODY_TABLE;
+        out.push(Statement {
+            sql: format!("DELETE FROM {DVR_CAPTURE_CUSTODY_TABLE}
+                WHERE recording_id=$1 AND capture_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
+                AND legacy_unknown=0 AND EXISTS (SELECT 1 FROM live_tv_resource_revision
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"),
+            values: vec![T(recording), I(epoch), T(worker.node_id), T(worker.boot_id), I(next), T(nonce.clone())],
+        });
+    }
+    if let Some((ingest, epoch, worker)) = changes.transport_closed {
+        use crate::store::adaptive_resource_attempts::trial_domain::DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE;
+        out.push(Statement {
+            sql: format!(
+                "DELETE FROM {DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE}
+                WHERE ingest_id=$1 AND ingest_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
+                AND EXISTS (SELECT 1 FROM live_tv_resource_revision
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"
+            ),
+            values: vec![
+                T(ingest),
+                I(epoch),
+                T(worker.node_id),
+                T(worker.boot_id),
+                I(next),
+                T(nonce.clone()),
+            ],
+        });
+    }
     if let Some((id, worker, epoch, path)) = changes.claim {
         append_event(
             &mut out,

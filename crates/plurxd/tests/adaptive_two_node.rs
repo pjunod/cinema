@@ -22,8 +22,9 @@
 #![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, Permissions};
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -115,16 +116,24 @@ impl Daemon {
         command
             .args(["--config", config.to_str().expect("config path"), "run"])
             .env("NO_COLOR", "1")
-            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             .env("PLURX_NODE_HOSTNAME", hostname)
             .env("PLURX_HWACCEL", "software")
             .env(
                 "PLURX_LOG",
-                "info,plurxd::http::hls=debug,plurxd::transcode=debug,plurxd::media_sessions=debug",
+                concat!(
+                    "info,plurxd::http::hls=debug,plurxd::transcode=debug,",
+                    "plurxd::media_sessions=debug,",
+                    "plurx_core::adaptive_resources::runtime::operations::planning_tasks=debug"
+                ),
             )
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
             .stderr(Stdio::from(errors));
+        if std::env::var_os("PLURX_QUAL_KEEP_PRODUCTION_SCHEDULER").is_some() {
+            command.env_remove("PLURX_TEST_SCHEDULER_TICK_MS");
+        } else {
+            command.env("PLURX_TEST_SCHEDULER_TICK_MS", "250");
+        }
         configure(&mut command);
         let child = command.spawn().expect("spawn plurxd");
         Self { child, log }
@@ -135,6 +144,43 @@ impl Daemon {
             let log = std::fs::read_to_string(&self.log).unwrap_or_default();
             panic!("{context}: daemon exited {status}: {log}");
         }
+    }
+
+    /// Wait outside the viewer budget. The fixture starts its first cold
+    /// route with the boot-time Live TV graph self-test already joined.
+    async fn wait_for_boot_caption_probe(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(360);
+        loop {
+            self.assert_running("waiting for the boot caption probe");
+            if let Ok(file) = File::open(&self.log) {
+                for line in BufReader::new(file).lines().map_while(Result::ok) {
+                    if line.contains("caption graph probe complete") {
+                        return;
+                    }
+                    assert!(
+                        !line.contains("caption graph probe unavailable"),
+                        "boot caption probe did not complete: {line}"
+                    );
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "boot caption probe did not settle before the playback control{}",
+                self.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    fn has_built_fragment_index(&self, file_id: i64) -> bool {
+        self.diagnostics().lines().any(|line| {
+            line.contains("fragment indexing pass finished")
+                && line
+                    .split_once("built_files=")
+                    .and_then(|(_, tail)| tail.split_once(']'))
+                    .and_then(|(ids, _)| serde_json::from_str::<Vec<i64>>(&format!("{ids}]")).ok())
+                    .is_some_and(|ids| ids.contains(&file_id))
+        })
     }
 
     fn diagnostics(&self) -> String {
@@ -184,9 +230,16 @@ struct ProxyState {
     prefer_worker: bool,
     block_clock: Arc<AtomicBool>,
     hits: Arc<Mutex<HashMap<String, u64>>>,
+    preparation: Arc<Mutex<BTreeMap<(PrepareStage, u16, bool), u64>>>,
     #[cfg(target_os = "linux")]
     hardware_start: Arc<Mutex<Option<HardwareStartObservation>>>,
     client: reqwest::Client,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum PrepareStage {
+    Register,
+    Grant,
 }
 
 #[cfg(target_os = "linux")]
@@ -214,6 +267,7 @@ impl PeerProxy {
             prefer_worker,
             block_clock: Arc::new(AtomicBool::new(false)),
             hits: Arc::new(Mutex::new(HashMap::new())),
+            preparation: Arc::new(Mutex::new(BTreeMap::new())),
             #[cfg(target_os = "linux")]
             hardware_start: Arc::new(Mutex::new(None)),
             client: reqwest::Client::builder()
@@ -241,6 +295,14 @@ impl PeerProxy {
 
     fn block_clock(&self, blocked: bool) {
         self.state.block_clock.store(blocked, Ordering::SeqCst);
+    }
+
+    fn preparation_replies(&self) -> BTreeMap<(PrepareStage, u16, bool), u64> {
+        self.state
+            .preparation
+            .lock()
+            .expect("Prepare stage observations")
+            .clone()
     }
 
     fn hits(&self, path: &str) -> u64 {
@@ -282,6 +344,14 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
         .flatten()
         .and_then(|value| value["cutoff_unix_ms"].as_i64())
         .filter(|cutoff| *cutoff > 0);
+    let prepare_stage = (path == PREPARE_PATH)
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten()
+        .and_then(|value| match value["stage"].as_str()? {
+            "register" => Some(PrepareStage::Register),
+            "grant" => Some(PrepareStage::Grant),
+            _ => None,
+        });
     parts.headers.remove("host");
     parts.headers.remove("content-length");
     let Ok(upstream) = state
@@ -317,6 +387,17 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
             .hardware_start
             .lock()
             .expect("hardware Start evidence") = Some(observation);
+    }
+    if let Some(stage) = prepare_stage {
+        let clock_refused = status == StatusCode::SERVICE_UNAVAILABLE
+            && serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|value| value["code"] == "cluster_clock_grant_refused");
+        *state
+            .preparation
+            .lock()
+            .expect("Prepare stage observations")
+            .entry((stage, status.as_u16(), clock_refused))
+            .or_default() += 1;
     }
     if status.is_success() && state.prefer_worker {
         // Isolate the clock/ownership scenarios from this shared host's I/O
@@ -618,7 +699,10 @@ impl Cluster {
             .as_array()
             .and_then(|nodes| nodes.iter().find(|node| node["node_id"] == self.b_id.as_str()))
             .map(|node| json!({"quote": node["adaptive_worker_quote"], "protocol": node["protocol_version"]}));
-        format!("\nA offers at {height}: {offers}\nA view of B: {b:?}\nA directory: remote_placement_ready={}", directory["remote_placement_ready"])
+        format!(
+            "\nA offers at {height}: {offers}\nA view of B: {b:?}\nA directory: remote_placement_ready={}",
+            directory["remote_placement_ready"]
+        )
     }
 
     /// Wait for a fresh quote and real eligibility for the next unused rung.
@@ -679,8 +763,8 @@ impl Cluster {
         }
     }
 
-    /// One create per scenario. A different placement or any publication
-    /// refusal fails that scenario instead of consuming another rendition.
+    /// One original Create identity per scenario, including a bounded
+    /// client replay when that owner reports a typed transient response.
     async fn create_for_outcome(
         &mut self,
         file_id: i64,
@@ -689,6 +773,10 @@ impl Cluster {
         refused: &mut Vec<String>,
     ) -> i64 {
         let height = self.height_ranking_b_first(file_id).await;
+        let port_a = reqwest::Url::parse(&self.a_base).unwrap().port().unwrap();
+        let port_b = reqwest::Url::parse(&self.b_base).unwrap().port().unwrap();
+        wait_ready(&self.client, &mut self.node_a, port_a).await;
+        wait_ready(&self.client, &mut self.node_b, port_b).await;
         let before = placements(&self.metrics(&self.a_base).await, outcome);
         self.used_heights.push(height);
         if let Err(error) = self.create_and_play(file_id, height, playback).await {
@@ -697,7 +785,8 @@ impl Cluster {
         assert_eq!(
             placements(&self.metrics(&self.a_base).await, outcome),
             before + 1,
-            "create did not produce outcome {outcome} (refused: {refused:?}){}",
+            "create did not produce outcome {outcome} (refused: {refused:?}, Prepare stage/status/clock replies: {:?}){}",
+            self.proxy_b.preparation_replies(),
             self.logs()
         );
         height
@@ -712,28 +801,81 @@ impl Cluster {
         height: i64,
         playback: &str,
     ) -> Result<Value, String> {
-        let response = self
-            .client
-            .post(format!(
-                "{}/api/v1/files/{file_id}/hls/sessions",
-                self.a_base
-            ))
-            .bearer_auth(&self.token)
-            .json(&json!({"playback_id": playback, "height": height}))
-            .send()
-            .await
-            .expect("HLS create on A");
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        if status != StatusCode::OK {
-            return Err(format!("create {playback} refused: {status} {body}"));
-        }
-        let started: Value = serde_json::from_str(&body).expect("start JSON");
+        let url = format!("{}/api/v1/files/{file_id}/hls/sessions", self.a_base);
+        let request = json!({
+            "request_id": uuid::Uuid::new_v4(),
+            "playback_id": playback,
+            "height": height,
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let started = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "create {playback} exhausted its original startup budget"
+                ));
+            }
+            let response = self
+                .client
+                .post(&url)
+                .bearer_auth(&self.token)
+                .header(
+                    "x-plurx-startup-remaining-ms",
+                    remaining.as_millis().to_string(),
+                )
+                .json(&request)
+                .timeout(remaining)
+                .send()
+                .await
+                .map_err(|error| format!("create {playback}: {error}"))?;
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs);
+            let body = response
+                .text()
+                .await
+                .map_err(|error| format!("reading create {playback}: {error}"))?;
+            let payload = serde_json::from_str::<Value>(&body)
+                .map_err(|_| format!("invalid create {playback} response: {status} {body}"))?;
+            if status == StatusCode::OK {
+                break payload;
+            }
+            let retryable = status == StatusCode::SERVICE_UNAVAILABLE
+                && matches!(
+                    payload["code"].as_str(),
+                    Some("media_owner_transition" | "startup_timeout")
+                );
+            let Some(delay) = retry_after.filter(|delay| {
+                retryable && *delay < deadline.saturating_duration_since(Instant::now())
+            }) else {
+                return Err(format!("create {playback} refused: {status} {body}"));
+            };
+            tokio::time::sleep(delay).await;
+        };
         assert_eq!(
             started["height"], height,
             "scenario must use its own canonical rung"
         );
-        self.play_created(&started, playback, false).await;
+        self.play_created(&started, playback, true).await;
+        let session = started["session_id"].as_str().expect("original session");
+        let stop = self
+            .client
+            .delete(format!("{}/api/v1/hls/{session}", self.a_base))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|error| format!("ending the original viewer {playback}: {error}"))?;
+        if stop.status() != StatusCode::NO_CONTENT {
+            return Err(format!(
+                "ending the original viewer {playback}: {}",
+                stop.status()
+            ));
+        }
         Ok(started)
     }
 
@@ -981,18 +1123,7 @@ async fn scan_fixture(
     loop {
         let indexed = std::iter::once(&*node)
             .chain(peer.map(|(peer, _)| peer))
-            .any(|daemon| {
-                daemon.diagnostics().lines().any(|line| {
-                    line.contains("fragment indexing pass finished")
-                        && line
-                            .split_once("built_files=")
-                            .and_then(|(_, tail)| tail.split_once(']'))
-                            .and_then(|(ids, _)| {
-                                serde_json::from_str::<Vec<i64>>(&format!("{ids}]")).ok()
-                            })
-                            .is_some_and(|ids| ids.contains(&file_id))
-                })
-            });
+            .any(|daemon| daemon.has_built_fragment_index(file_id));
         if indexed {
             return file_id;
         }
@@ -1022,6 +1153,8 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
         "48",
     );
     let mut cluster = Cluster::start(root).await;
+    cluster.node_a.wait_for_boot_caption_probe().await;
+    cluster.node_b.wait_for_boot_caption_probe().await;
 
     let enabled = cluster
         .client
@@ -1138,6 +1271,17 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
     let before_b = cluster.metrics(&b_base).await;
     let prepares = cluster.proxy_b.hits(PREPARE_PATH);
     let cancels = cluster.proxy_b.hits(CANCEL_PATH);
+    let typed_grant = (
+        PrepareStage::Grant,
+        StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        true,
+    );
+    let before_wire = cluster
+        .proxy_b
+        .preparation_replies()
+        .get(&typed_grant)
+        .copied()
+        .unwrap_or(0);
     cluster
         .create_for_outcome(
             file_id,
@@ -1161,6 +1305,12 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
     assert!(
         cluster.proxy_b.hits(PREPARE_PATH) >= prepares + 2,
         "B received Register and the refused Grant"
+    );
+    let replies = cluster.proxy_b.preparation_replies();
+    assert_eq!(
+        replies.get(&typed_grant).copied().unwrap_or(0),
+        before_wire + 1,
+        "the worker returned a typed refusal during Grant: {replies:?}"
     );
     assert!(
         cluster.proxy_b.hits(CANCEL_PATH) > cancels,

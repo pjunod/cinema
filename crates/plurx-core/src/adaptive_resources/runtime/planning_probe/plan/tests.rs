@@ -47,10 +47,34 @@ fn request(root: &std::path::Path) -> FixedPlanningProbeRequest {
         )
         .expect("catalog"),
         selected_stream: ProbeStreamSelection::FirstPlayable,
+        prearm_hevc_configuration: false,
         work: crate::process::ChildWork::background("negative planning constructor fixture"),
         application_metadata_bytes: 4096,
     }
 }
+
+#[test]
+fn hevc_refinement_reserves_the_original_root_child_and_both_pipes() {
+    let existing = fixed_planning_native_profile(false);
+    let extended = fixed_planning_native_profile(true);
+    assert_eq!(
+        extended.original_root_slots,
+        existing.original_root_slots + 1
+    );
+    assert_eq!(
+        extended.inherited_source_file_slots,
+        existing.inherited_source_file_slots + 1
+    );
+    assert_eq!(extended.pipe_reader_slots, existing.pipe_reader_slots + 2);
+    assert_eq!(
+        extended.sealed_image_file_slots,
+        existing.sealed_image_file_slots
+    );
+    assert_eq!(existing.max_probe_refinement_output_bytes, 0);
+    assert!(extended.max_probe_refinement_output_bytes > 0);
+    assert!(extended.retained_custody_bytes > existing.retained_custody_bytes);
+}
+
 #[tokio::test]
 async fn expired_invalid_and_overflow_planning_requests_are_before_reservation() {
     let root = tempfile::tempdir().expect("isolated runtime");
@@ -95,22 +119,228 @@ async fn expired_invalid_and_overflow_planning_requests_are_before_reservation()
     assert_eq!(counts.metadata_owners, 0);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+async fn required_recipe_without_native_parent_refuses_before_p_or_source_entry() {
+    let root = tempfile::tempdir().expect("isolated runtime");
+    let runtime = fixture_runtime(root.path());
+    assert!(!runtime.whole_planner_capable(false));
+    assert!(!runtime.whole_planner_capable(true));
+    let before = runtime.accounting().expect("before request").used;
+    let request = request(root.path());
+    let source = request.source.path.clone();
+    assert!(runtime
+        .prepare_adaptive_fixed_planning_probe_with_recipe_worker(
+            request,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .await
+        .is_err());
+    assert_eq!(
+        runtime.accounting().expect("no P or M reserved").used,
+        before
+    );
+    let counts = runtime
+        .planning_ownership_diagnostics()
+        .expect("owner inventory");
+    assert_eq!(counts.native_roles_held, 0);
+    assert_eq!(counts.metadata_owners, 0);
+    assert!(!source.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn expired_continuous_original_p_closes_without_source_and_waits_for_actual_m_alias() {
+    expired_continuous_planning_closes_without_entry(false).await;
+}
+
+#[tokio::test]
+async fn expired_prearmed_hevc_refinement_closes_without_entering_any_probe_root() {
+    expired_continuous_planning_closes_without_entry(true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the installed FFmpeg and bound FFprobe, and the authored progressive Profile 7 control"]
+async fn original_hevc_planning_settles_both_source_aliases_and_keeps_report_charged() {
+    use std::os::unix::fs::MetadataExt;
     let root = tempfile::tempdir().expect("original durable runtime");
     let runtime = fixture_runtime(root.path());
-    let mut capacity = runtime.accounting().expect("fixture capacity").capacity;
-    capacity.memory_bytes = Metric::Unknown(crate::process::observation::UnknownReason::Unbounded);
-    runtime
-        .ledger
-        .update_capacity(2, capacity)
-        .expect("ordinary Linux node without a cgroup memory maximum");
+    let mut request = request(root.path());
+    let source = std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored source");
+    let metadata = std::fs::metadata(&source).expect("authored source metadata");
+    request.source.path = source.into();
+    request.source.scanner_size = i64::try_from(metadata.len()).expect("source size");
+    request.source.scanner_mtime = metadata.mtime();
+    request.probe_program_locator = std::env::var("PLURX_BOUND_FFPROBE").expect("bound FFprobe");
+    request.ffmpeg_program = std::env::var("PLURX_TEST_FFMPEG").expect("installed FFmpeg");
+    request.selected_stream = ProbeStreamSelection::Absolute(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut owner = prepare_with_refinement(
+        &runtime,
+        request,
+        deadline,
+        true,
+        #[cfg(target_arch = "x86_64")]
+        None,
+        #[cfg(target_arch = "x86_64")]
+        PlannerWorkerSelection::Disabled,
+    )
+    .expect("P/M owner");
+    let full_charge = runtime.accounting().expect("P/M charge").used;
+    assert_eq!(full_charge.processes, 5);
+    owner
+        .prepare_inputs(deadline)
+        .await
+        .expect("retained original source");
+    let report = owner
+        .collect_and_refine(deadline)
+        .await
+        .expect("original native tasks and refinement");
+    assert_eq!(
+        report.facts().scan_type(),
+        crate::domain::ScanType::Progressive
+    );
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("original eight-member settlement");
+    let metadata_charge = runtime.accounting().expect("retained metadata charge").used;
+    assert_eq!(metadata_charge.processes, 0);
+    assert!(metadata_charge.peak_memory_bytes > 0);
+    drop(report);
+    let mut cleanup = owner.into_cleanup();
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("release after original report closes");
+    assert!(cleanup.known_closed());
+    assert_eq!(
+        runtime.accounting().expect("exact original refund").used,
+        ResourceVector::default()
+    );
+    drop(cleanup);
+    Arc::try_unwrap(runtime)
+        .ok()
+        .expect("no retained runtime alias")
+        .drain()
+        .unwrap();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[tokio::test]
+#[ignore = "requires the isolated capped cgroup and packaged HEVC control media"]
+async fn adaptive_planning_retires_its_original_contained_probe_roots() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().expect("original durable runtime");
+    let mut runtime = fixture_runtime(root.path());
+    let cgroup = std::path::PathBuf::from(
+        std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private native cgroup"),
+    );
+    let setup = Arc::get_mut(&mut runtime).expect("original unopened runtime");
+    setup.rendition_root = Some(root.path().to_owned());
+    setup
+        .configure_finite_native_root(Some(cgroup.clone()), None)
+        .expect("inspect private cgroup");
+    let limits = setup
+        .adaptive_planning_version_limits()
+        .expect("original version leaf caps");
+    assert_eq!(limits.tasks(), 8);
+    let document_limits = setup
+        .adaptive_planning_document_limits()
+        .expect("original document leaf caps");
+    assert_eq!(document_limits.tasks(), 16);
+    let child_count = || {
+        std::fs::read_dir(&cgroup)
+            .expect("owned cgroup directory")
+            .map(|child| {
+                child
+                    .expect("cgroup child")
+                    .file_type()
+                    .expect("cgroup child type")
+            })
+            .filter(std::fs::FileType::is_dir)
+            .count()
+    };
+    let initial_children = child_count();
+    let mut request = request(root.path());
+    let source = std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored source");
+    let metadata = std::fs::metadata(&source).expect("authored source metadata");
+    request.source.path = source.into();
+    request.source.scanner_size = i64::try_from(metadata.len()).expect("source size");
+    request.source.scanner_mtime = metadata.mtime();
+    request.probe_program_locator = std::env::var("PLURX_BOUND_FFPROBE").expect("bound FFprobe");
+    request.ffmpeg_program = std::env::var("PLURX_TEST_FFMPEG").expect("installed FFmpeg");
+    request.selected_stream = ProbeStreamSelection::Absolute(0);
+    request.prearm_hevc_configuration = true;
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut owner = runtime
-        .prepare_fixed_planning_probe(
-            request(root.path()),
-            Instant::now() + Duration::from_secs(30),
-        )
+        .prepare_adaptive_fixed_planning_probe(request, deadline)
+        .await
+        .expect("prepare exact native support before original adaptive P");
+    let full_charge = runtime.accounting().expect("original charge");
+    assert_eq!(
+        full_charge.used.processes,
+        5 + u64::from(limits.tasks() - 1) + 2 * u64::from(document_limits.tasks() - 1)
+    );
+    assert_eq!(full_charge.unknown_peak_producers, 1);
+    assert_eq!(
+        child_count(),
+        initial_children,
+        "no probe leaves during preparation"
+    );
+    owner.prepare_inputs(deadline).await.expect("retain source");
+    let report = owner
+        .collect_and_refine(deadline)
+        .await
+        .expect("actual original planning receipts");
+    assert_eq!(
+        report.facts().scan_type(),
+        crate::domain::ScanType::Progressive
+    );
+    let identities = runtime
+        .fixture_joined_probe_identities(&original_preparation_for_test(&owner))
+        .await
+        .expect("version, document and the separately armed HEVC root each joined");
+    assert_ne!(identities[0], identities[1]);
+    assert_ne!(identities[0], identities[2]);
+    assert_ne!(identities[1], identities[2]);
+    println!("Verified three distinct original probe roots and their retained close receipts");
+    assert_eq!(
+        child_count(),
+        initial_children,
+        "all original probe leaves removed before completion"
+    );
+    owner
+        .finish_native(deadline)
+        .await
+        .expect("close actual distributed P resources");
+    assert_eq!(runtime.accounting().expect("close state").used.processes, 0);
+    drop(report);
+    let mut cleanup = owner.into_cleanup();
+    cleanup
+        .finish_retirement(deadline)
+        .await
+        .expect("release original report charge");
+    assert!(cleanup.known_closed());
+}
+
+async fn expired_continuous_planning_closes_without_entry(arm_hevc_configuration: bool) {
+    let root = tempfile::tempdir().expect("original durable runtime");
+    let runtime = fixture_runtime(root.path());
+    if !arm_hevc_configuration {
+        let mut capacity = runtime.accounting().expect("fixture capacity").capacity;
+        capacity.memory_bytes =
+            Metric::Unknown(crate::process::observation::UnknownReason::Unbounded);
+        runtime
+            .ledger
+            .update_capacity(2, capacity)
+            .expect("ordinary Linux node without a cgroup memory maximum");
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut request = request(root.path());
+    request.prearm_hevc_configuration = arm_hevc_configuration;
+    let mut owner = runtime
+        .prepare_fixed_planning_probe(request, deadline)
         .expect("same actual P/M owner");
     let application = owner
         .take_application_lease(64)
@@ -125,7 +355,11 @@ async fn expired_continuous_original_p_closes_without_source_and_waits_for_actua
         .retain_continuous_entry_deadline(original)
         .expect("before any source/native entry");
     let charged = runtime.accounting().expect("original P/M charge").used;
-    assert!(charged.processes > 0 && charged.peak_memory_bytes > 0);
+    assert_eq!(
+        charged.processes,
+        fixed_planning_native_profile(arm_hevc_configuration).original_root_slots
+    );
+    assert!(charged.peak_memory_bytes > 0);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(owner
         .prepare_inputs(Instant::now() + Duration::from_secs(30))

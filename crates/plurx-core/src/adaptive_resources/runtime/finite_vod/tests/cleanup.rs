@@ -399,7 +399,9 @@ fn original_request_with_producer(
     let mut runtime = NodeResourceRuntime::open_with_rendition_root(options, renditions)
         .expect("original runtime");
     if let Some(native_root) = native_root {
-        runtime.configure_finite_native_root(Some(native_root.to_owned()));
+        runtime
+            .configure_finite_native_root(Some(native_root.to_owned()), None)
+            .expect("default native root configuration");
     }
     let runtime = Arc::new(runtime);
     let mut vector = ResourceVector {

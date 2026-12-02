@@ -410,6 +410,8 @@ fn production_pre_exec_transitive_source_audit_rejects_allocation_and_panic_form
         "fn confirm_linux_probe_fork(",
         "fn wait_for_linux_fd(",
         "fn mark_unrelated_fds_close_on_exec(",
+        "fn execute(",
+        "fn execute_in_domain(",
         "fn install_linux_filesystem_execute_denial(",
         "fn send_linux_seccomp_listener(",
         "fn install(&self)",
@@ -453,6 +455,501 @@ fn production_pre_exec_transitive_source_audit_rejects_allocation_and_panic_form
             );
         }
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "requires explicit private delegated cgroup2 root and the packaged real FFprobe"]
+async fn native_version_entry_executes_the_same_sealed_image_and_closes_its_leaf() {
+    use crate::process::contained_launch::install_native_stdout;
+    use crate::process::containment::{NativeDomainLimits, NativeDomainRoot};
+    use std::os::unix::fs::MetadataExt;
+
+    let packaged = std::env::var_os("PLURX_BOUND_FFPROBE").expect("packaged FFprobe path");
+    let parent = std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private cgroup delegation");
+    let parent = Path::new(&parent);
+    let files = test_tempdir().expect("private executable fixture");
+    let locator = files.path().join("ffprobe");
+    std::fs::copy(packaged, &locator).expect("copy the real executable into owned storage");
+    let identity = DecodeProbeIdentity::discover(locator.to_str().expect("UTF-8 fixture path"))
+        .await
+        .expect("bind original packaged probe before locator replacement");
+    std::fs::rename(&locator, files.path().join("previous-ffprobe")).expect("move owned locator");
+    std::fs::write(&locator, b"replacement must never execute").expect("replace owned locator");
+
+    let root = NativeDomainRoot::open(parent).expect("open original private cgroup");
+    let limits = NativeDomainLimits::new(64 * 1024 * 1024, 8).expect("finite fixture limits");
+    let domain = root
+        .create_domain(limits)
+        .expect("create original native version leaf");
+    let domain_inode = domain.identity().inode;
+    let leaf = std::fs::read_dir(parent)
+        .expect("read the private cgroup")
+        .map(|entry| entry.expect("original cgroup entry").path())
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|metadata| metadata.ino() == domain_inode)
+        })
+        .expect("the original native leaf is linked");
+    for (name, expected) in [
+        ("memory.max", limits.memory_bytes()),
+        ("pids.max", u64::from(limits.tasks())),
+    ] {
+        let actual =
+            std::fs::read_to_string(leaf.join(name)).expect("read original kernel ceiling");
+        assert_eq!(actual.trim().parse::<u64>(), Ok(expected));
+    }
+
+    let deadline = std::time::Instant::now() + VERSION_DEADLINE;
+    let (probe, supervisor) = NativeFixedProbe::version(
+        &identity.executable_snapshot,
+        &identity.executable,
+        ProbeLaunchMode::Production,
+        deadline,
+    )
+    .expect("prepare the same original probe handshake");
+    let (child, mut supervisor) = probe.launch_original(domain, supervisor);
+    let mut child = match child {
+        Ok(child) => child,
+        Err(_) => panic!("the original sealed probe could not enter its delegated leaf"),
+    };
+    assert!(child.id().is_some(), "original native root identity");
+    let close_operation = uuid::Uuid::new_v4();
+    let exit = native_probe_exit_anchor(&child, close_operation);
+    assert!(
+        child.take_stderr().is_none(),
+        "the version probe uses null stderr"
+    );
+    let mut stdout = None;
+    let mut uncertain = false;
+    install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
+        .expect("adapt original stdout");
+    let bytes = read_native_probe_pipe(
+        stdout.expect("original stdout"),
+        MAX_VERSION_BYTES,
+        deadline,
+        close_operation,
+    )
+    .await;
+    let status = reap_native_probe_fixture(&mut child, exit, deadline, close_operation).await;
+    assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    supervisor
+        .finish()
+        .expect("join original single-exec supervisor");
+    assert_eq!(
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty()),
+        Some(identity.reporter.as_str())
+    );
+    let peak = std::fs::read_to_string(leaf.join("pids.peak")).expect("original leaf task count");
+    let peak = peak.trim().parse::<u32>().expect("kernel task count");
+    assert!((1..=limits.tasks()).contains(&peak));
+    while !child
+        .try_close_native()
+        .expect("close original native version leaf")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original leaf did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !leaf.exists(),
+        "the original leaf unlink must be observable"
+    );
+    supervisor.mark_original_source_joined();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn abandoned_probe_spawn_retains_source_offset_until_original_worker_joins() {
+    use std::os::fd::AsRawFd;
+
+    let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody::default()));
+    let original = register_probe_command_slot(Some(&custody))
+        .expect("register original command")
+        .expect("admitted owner");
+    let source = Arc::new(tempfile::tempfile().expect("held source"));
+    let lane = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&lane)
+        .try_acquire_owned()
+        .expect("original source permit");
+    let offset = RestoreProbeOffset::new(Arc::clone(&source)).expect("original offset");
+    let original_position = offset.offset;
+    assert_eq!(
+        unsafe { libc::lseek(source.as_raw_fd(), 3, libc::SEEK_SET) },
+        3
+    );
+    original.lock().unwrap().source_offset = Some(ProbeSourceOffset {
+        offset,
+        _permit: permit,
+    });
+    let (entered, worker_entered) = tokio::sync::oneshot::channel();
+    let (allow_return, wait_for_release) = tokio::sync::oneshot::channel();
+    let pending = tokio::task::spawn_blocking(move || -> ProbeSpawnResult {
+        let _ = entered.send(());
+        let _ = wait_for_release.blocking_recv();
+        Err(DecodeFactError::Cancelled)
+    });
+    let lost_waiter =
+        CapturedProbeOwner::new(pending, Some(Arc::clone(&original)), |owners, pending| {
+            owners.pending_spawn = Some(pending)
+        });
+    worker_entered.await.expect("original worker started");
+    drop(lost_waiter);
+
+    let mut failed =
+        AdmittedProbeNativeFailure::with_custody(DecodeFactError::Cancelled, custody, None, None);
+    let error = failed
+        .retry_cleanup(std::time::Instant::now() + Duration::from_millis(50))
+        .await
+        .expect_err("blocked worker still owns possible entry");
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(original.lock().unwrap().pending_spawn.is_some());
+    assert_eq!(lane.available_permits(), 0);
+    assert_eq!(
+        unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) },
+        3
+    );
+
+    allow_return.send(()).expect("release original worker");
+    failed
+        .retry_cleanup(std::time::Instant::now() + Duration::from_secs(2))
+        .await
+        .expect("join original worker and restore source offset");
+    assert_eq!(
+        unsafe { libc::lseek(source.as_raw_fd(), 0, libc::SEEK_CUR) },
+        original_position
+    );
+    assert_eq!(lane.available_permits(), 1);
+    assert!(!original.lock().unwrap().has_original_owner());
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+#[ignore = "needs a private delegated cgroup2 root, packaged FFprobe and synthetic H.264 input"]
+async fn native_document_entry_reads_the_original_held_source_and_closes_its_leaf() {
+    use crate::process::contained_launch::{install_native_stderr, install_native_stdout};
+    use crate::process::containment::{NativeDomainLimits, NativeDomainRoot};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let packaged = std::env::var("PLURX_BOUND_FFPROBE").expect("packaged FFprobe path");
+    let parent = std::env::var_os("PLURX_TEST_CGROUP_ROOT").expect("private cgroup delegation");
+    let parent = Path::new(&parent);
+    let input = std::env::var_os("PLURX_TEST_BOUND_SOURCE").expect("owned synthetic input path");
+    let files = test_tempdir().expect("private source fixture");
+    let locator = files.path().join("source.mkv");
+    std::fs::copy(input, &locator).expect("stage original synthetic media");
+    let held = std::fs::File::open(&locator).expect("open original source before locator change");
+    std::fs::rename(&locator, files.path().join("previous-source.mkv"))
+        .expect("move owned locator");
+    std::fs::write(
+        &locator,
+        b"replacement cannot produce the expected media document",
+    )
+    .expect("replace the owned locator");
+    let original = source_observation(&held).expect("observe the held source version");
+    let probe = DecodeProbeIdentity::discover(&packaged)
+        .await
+        .expect("verify the pinned FFprobe image");
+    let deadline = std::time::Instant::now() + PROBE_DEADLINE;
+    let offset_lane = Arc::new(tokio::sync::Semaphore::new(1));
+    let offset_permit = Arc::clone(&offset_lane)
+        .try_acquire_owned()
+        .expect("hold the source offset permit");
+    let offset = RestoreProbeOffset::new(Arc::new(
+        held.try_clone()
+            .expect("retain the held source in the offset owner"),
+    ))
+    .expect("retain original source offset");
+    let expected_offset = offset.offset;
+    let original_slot = Arc::new(std::sync::Mutex::new(ProbeOriginalOwners::default()));
+    let source_offset = CapturedProbeOwner::new(
+        ProbeSourceOffset {
+            offset,
+            _permit: offset_permit,
+        },
+        Some(Arc::clone(&original_slot)),
+        |owners, offset| owners.source_offset = Some(offset),
+    );
+    #[derive(Default)]
+    struct RecordingProbeAuthority {
+        permitted: bool,
+        entered: AtomicBool,
+        joined: AtomicBool,
+    }
+
+    impl source_service::ProbeReadPermission for Arc<RecordingProbeAuthority> {
+        fn reserve(
+            &self,
+            _count: usize,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<(), DecodeFactError> {
+            Ok(())
+        }
+
+        fn raw_retirement(&self) -> Result<Option<Box<dyn RawProbeRetirement>>, DecodeFactError> {
+            Ok(Some(Box::new(Arc::clone(self))))
+        }
+    }
+
+    impl RawProbeRetirement for Arc<RecordingProbeAuthority> {
+        fn declare_spawn(&self, spawn: &mut dyn FnMut()) {
+            if self.permitted {
+                assert!(!self.entered.swap(true, Ordering::SeqCst));
+                spawn();
+            }
+        }
+
+        fn joined(self: Box<Self>) {
+            assert!(self.entered.load(Ordering::SeqCst));
+            assert!(!self.joined.swap(true, Ordering::SeqCst));
+        }
+    }
+
+    let authority = Arc::new(RecordingProbeAuthority {
+        permitted: true,
+        ..RecordingProbeAuthority::default()
+    });
+    let (native_probe, supervisor) =
+        source_service::with_probe_read_permission(Some(Arc::new(Arc::clone(&authority))), async {
+            NativeFixedProbe::source_document(
+                &probe,
+                &held,
+                deadline,
+                crate::process::ChildWork::realtime("fixture adaptive fixed planning probe"),
+            )
+        })
+        .await
+        .expect("prepare exact SourceDocument arguments and original source descriptor");
+
+    let root = NativeDomainRoot::open(parent).expect("open original private cgroup");
+    let limits = NativeDomainLimits::new(96 * 1024 * 1024, 16).expect("finite fixture limits");
+    let domain = root
+        .create_domain(limits)
+        .expect("create original native document leaf");
+    let domain_inode = domain.identity().inode;
+    let leaf = std::fs::read_dir(parent)
+        .expect("read the private cgroup")
+        .map(|entry| entry.expect("original cgroup entry").path())
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|metadata| metadata.ino() == domain_inode)
+        })
+        .expect("the original native leaf is linked");
+    for (name, expected) in [
+        ("memory.max", limits.memory_bytes()),
+        ("pids.max", u64::from(limits.tasks())),
+    ] {
+        let actual =
+            std::fs::read_to_string(leaf.join(name)).expect("read original kernel ceiling");
+        assert_eq!(actual.trim().parse::<u64>(), Ok(expected));
+    }
+
+    let (child, mut supervisor) = native_probe.launch_original(domain, supervisor);
+    let mut child = match child {
+        Ok(child) => child,
+        Err(_) => panic!("original sealed probe could not enter its delegated leaf"),
+    };
+    let process = spawned_probe_identity(child.id()).expect("observe the original document root");
+    assert_eq!(Some(process.pid), child.id());
+    assert!(authority.entered.load(Ordering::SeqCst));
+    assert!(!authority.joined.load(Ordering::SeqCst));
+    let close_operation = uuid::Uuid::new_v4();
+    let exit = native_probe_exit_anchor(&child, close_operation);
+    drop(source_offset);
+    assert_eq!(offset_lane.available_permits(), 0);
+    assert!(original_slot.lock().unwrap().has_original_owner());
+    let (mut stdout, mut stderr) = (None, None);
+    let mut uncertain = false;
+    install_native_stdout(child.take_stdout(), &mut stdout, &mut uncertain)
+        .expect("adapt original document stdout");
+    install_native_stderr(child.take_stderr(), &mut stderr, &mut uncertain)
+        .expect("adapt original document diagnostics");
+    let (stdout, stderr) = tokio::join!(
+        read_native_probe_pipe(
+            stdout.expect("bounded original document stdout"),
+            ProbeProjection::SourceDocument.output_limit(),
+            deadline,
+            close_operation,
+        ),
+        read_native_probe_pipe(
+            stderr.expect("bounded original document diagnostics"),
+            MAX_PROBE_STDERR_BYTES,
+            deadline,
+            close_operation,
+        ),
+    );
+    let status = reap_native_probe_fixture(&mut child, exit, deadline, close_operation).await;
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    supervisor
+        .finish_joined()
+        .expect("join original single-exec supervisor");
+    assert!(!authority.joined.load(Ordering::SeqCst));
+    assert_eq!(offset_lane.available_permits(), 0);
+    let document: serde_json::Value =
+        serde_json::from_slice(&stdout).expect("original source JSON");
+    let streams = document["streams"].as_array().expect("document streams");
+    assert!(
+        streams.iter().any(|stream| stream["codec_type"] == "video"
+            && stream["codec_name"] == "h264"
+            && stream["width"] == 1920
+            && stream["height"] == 1080),
+        "original synthetic video stream"
+    );
+    assert!(
+        streams.iter().any(|stream| stream["codec_type"] == "audio"),
+        "original synthetic audio"
+    );
+    assert_eq!(
+        source_observation(&held)
+            .expect("recheck original descriptor")
+            .identity,
+        original.identity
+    );
+    let peak = std::fs::read_to_string(leaf.join("pids.peak")).expect("original leaf task count");
+    assert!((1..=limits.tasks()).contains(&peak.trim().parse::<u32>().expect("kernel task peak")));
+    while !child
+        .try_close_native()
+        .expect("close original document leaf")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original leaf did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !leaf.exists(),
+        "the original leaf unlink must be observable"
+    );
+    ProbeRetryOwner::take(Arc::clone(&original_slot))
+        .expect("reacquire the registered offset owner")
+        .owners
+        .retry_cleanup(deadline)
+        .await
+        .expect("restore the original offset after native close");
+    assert_eq!(
+        unsafe { libc::lseek(held.as_raw_fd(), 0, libc::SEEK_CUR) },
+        expected_offset
+    );
+    assert_eq!(offset_lane.available_permits(), 1);
+    assert!(!original_slot.lock().unwrap().has_original_owner());
+    supervisor.mark_original_source_joined();
+    assert!(authority.joined.load(Ordering::SeqCst));
+
+    // A closed Source grant does not enter any process. Its original native
+    // leaf and prepared supervisor must remain available to the caller.
+    let denied = Arc::new(RecordingProbeAuthority::default());
+    let deadline = std::time::Instant::now() + PROBE_DEADLINE;
+    let (native_probe, supervisor) =
+        source_service::with_probe_read_permission(Some(Arc::new(Arc::clone(&denied))), async {
+            NativeFixedProbe::source_document(
+                &probe,
+                &held,
+                deadline,
+                crate::process::ChildWork::realtime("fixture denied adaptive planning probe"),
+            )
+        })
+        .await
+        .expect("prepare the same source command for a refused grant");
+    let refused_domain = root.create_domain(limits).expect("own the refused leaf");
+    let original_leaf = refused_domain.identity();
+    let (child, mut supervisor) = native_probe.launch_original(refused_domain, supervisor);
+    let Err(mut refused) = child else {
+        panic!("a refused Source grant launched an FFprobe process");
+    };
+    assert_eq!(refused.domain.identity(), original_leaf);
+    while !refused
+        .try_cleanup()
+        .expect("close the same unentered leaf")
+    {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    loop {
+        match supervisor.try_finish_nonblocking() {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => panic!("closing the same prepared supervisor: {error}"),
+        }
+    }
+    assert!(!denied.entered.load(Ordering::SeqCst));
+    assert!(!denied.joined.load(Ordering::SeqCst));
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn read_native_probe_pipe<R: OriginalProbePipe>(
+    reader: R,
+    output_limit: usize,
+    deadline: std::time::Instant,
+    close_operation: uuid::Uuid,
+) -> Vec<u8> {
+    let mut pipe = BoundProbePipe {
+        reader,
+        bound_root_close_operation_id: close_operation,
+        output_limit,
+    };
+    let (output, truncated) = tokio::time::timeout_at(
+        deadline.into(),
+        read_bounded(&mut pipe.reader, pipe.output_limit),
+    )
+    .await
+    .expect("original probe pipe reached EOF before its deadline")
+    .expect("read original probe output");
+    let closed = pipe.checked_close().expect("checked original pipe close");
+    assert_eq!(closed.bound_root_close_operation_id, close_operation);
+    assert!(!truncated, "original probe exceeded its output bound");
+    output
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn native_probe_exit_anchor(
+    child: &crate::process::contained_launch::OwnedContainedChild,
+    close_operation: uuid::Uuid,
+) -> ProbeExitAnchor {
+    ProbeExitAnchor::bind_original_pidfd(
+        child
+            .original_pidfd_copy()
+            .expect("retain original clone3 pidfd"),
+        ProbeLaunchMode::Production,
+        close_operation,
+        None,
+    )
+    .expect("register original pidfd")
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn reap_native_probe_fixture(
+    child: &mut crate::process::contained_launch::OwnedContainedChild,
+    exit: ProbeExitAnchor,
+    deadline: std::time::Instant,
+    close_operation: uuid::Uuid,
+) -> i32 {
+    tokio::time::timeout_at(deadline.into(), exit.wait_until_exit())
+        .await
+        .expect("original native root exited within its deadline")
+        .expect("original pidfd is readable");
+    let status = child
+        .try_wait()
+        .expect("wait for original root")
+        .expect("original pidfd readiness agrees with reap");
+    let closed = exit
+        .checked_close()
+        .expect("close original readiness pidfd");
+    assert_eq!(closed.bound_root_close_operation_id, close_operation);
+    status
 }
 
 #[cfg(unix)]
@@ -648,6 +1145,15 @@ async fn admitted_static_probe_fixture(
     mode: u8,
     wrong_source_version: bool,
 ) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
+    admitted_static_probe_fixture_with_refinement(mode, wrong_source_version, None).await
+}
+
+#[cfg(target_os = "linux")]
+async fn admitted_static_probe_fixture_with_refinement(
+    mode: u8,
+    wrong_source_version: bool,
+    refinement: Option<uuid::Uuid>,
+) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
     let root = test_tempdir().expect("admitted probe tempdir");
     let probe = root.path().join("static-ffprobe");
     build_static_probe(&probe, mode);
@@ -668,6 +1174,12 @@ async fn admitted_static_probe_fixture(
     let image = DecodeProbeIdentity::discover_admitted(
         probe.to_str().expect("probe path"),
         version_close,
+        refinement,
+        std::time::Instant::now() + Duration::from_secs(10),
+        None,
+        #[cfg(target_arch = "x86_64")]
+        None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         None,
     )
     .await?;
@@ -688,6 +1200,120 @@ async fn admitted_static_probe_fixture(
     assert_eq!(completion.roots().0.close_operation_id(), version_close);
     assert_eq!(completion.roots().1.close_operation_id(), document_close);
     Ok(completion)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_h264_document_proves_prearmed_hevc_root_never_entered() {
+    let refinement = uuid::Uuid::new_v4();
+    let completion =
+        match admitted_static_probe_fixture_with_refinement(0, false, Some(refinement)).await {
+            Ok(completion) => completion,
+            Err(failure) => panic!("admitted H264 probe failed: {}", failure.error),
+        };
+    assert!(completion.output.is_ok());
+    assert!(completion.matches_refinement_arm(Some(refinement)));
+    let receipt = completion
+        .refinement
+        .expect("unentered original refinement");
+    assert!(receipt.joined_root().is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires the packaged static FFprobe and independently authored Progressive Profile 7 control"]
+async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root() {
+    use std::io::{Seek, SeekFrom};
+    let source_path = std::env::var_os("PLURX_QUAL_FEL_AUTHORED_SOURCE").expect("authored source");
+    let probe_path = std::env::var("PLURX_BOUND_FFPROBE").expect("packaged static FFprobe");
+    let source = Arc::new(std::fs::File::open(source_path).expect("original source"));
+    let source_version = crate::source_identity::SourceIdentity::from_metadata(
+        &source.metadata().expect("original source metadata"),
+    )
+    .render_s1();
+    let catalog =
+        DecodeCatalogMetadata::new(None, None, crate::domain::DolbyVisionFacts::default())
+            .expect("catalog");
+    let cache = DecodeFactCache::new();
+    let original = DecodeProbeIdentity::discover(&probe_path)
+        .await
+        .expect("packaged probe for the original document");
+    let unrefined = cache
+        .probe_source_document(
+            &original,
+            DecodeFactSource::isolated(Arc::clone(&source)),
+            Some(&catalog),
+            ProbeStreamSelection::Absolute(0),
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("original document without the refinement");
+    let earlier_facts = unrefined.facts.expect("unrefined facts");
+    assert_eq!(earlier_facts.scan_type(), ScanType::Unknown);
+    let cache_key = unrefined.key;
+    cache
+        .entries
+        .lock()
+        .await
+        .insert(cache_key.clone(), earlier_facts);
+    cache.order.lock().await.push_back(cache_key.clone());
+    drop(original);
+    (&*source)
+        .seek(SeekFrom::Start(17))
+        .expect("initial offset");
+    let refinement = uuid::Uuid::new_v4();
+    let image = DecodeProbeIdentity::discover_admitted(
+        &probe_path,
+        uuid::Uuid::new_v4(),
+        Some(refinement),
+        std::time::Instant::now() + Duration::from_secs(10),
+        None,
+        #[cfg(target_arch = "x86_64")]
+        None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        None,
+    )
+    .await
+    .unwrap_or_else(|failure| panic!("discover admitted probe: {}", failure.error));
+    let completion = image
+        .collect_source(
+            &cache,
+            DecodeFactSource::isolated(Arc::clone(&source)),
+            &catalog,
+            ProbeStreamSelection::Absolute(0),
+            Duration::from_secs(5),
+            &source_version,
+            uuid::Uuid::new_v4(),
+        )
+        .await
+        .unwrap_or_else(|failure| panic!("collect admitted source: {}", failure.error));
+    assert!(completion.matches_refinement_arm(Some(refinement)));
+    let receipt = completion.refinement.expect("original refinement closure");
+    let refinement_root = receipt.joined_root().expect("original refinement entered");
+    assert_ne!(
+        refinement_root.identity(),
+        completion.document_root.identity()
+    );
+    assert_eq!((&*source).stream_position().expect("restored offset"), 17);
+    let (document, facts) = completion.output.expect("refined source facts");
+    assert_eq!(facts.input_video_stream(), 0);
+    assert_eq!(facts.scan_type(), ScanType::Progressive);
+    assert_eq!(
+        cache.entries.lock().await[&cache_key].scan_type(),
+        ScanType::Progressive
+    );
+    let document: serde_json::Value = serde_json::from_str(&document).expect("original document");
+    let streams = document["streams"].as_array().expect("original streams");
+    assert!(streams.iter().any(|stream| stream["extradata_size"]
+        .as_u64()
+        .is_some_and(|size| size > 0)));
+    assert!(
+        streams
+            .iter()
+            .all(|stream| stream.get("extradata").is_none()),
+        "the raw document remains separate"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1266,6 +1892,74 @@ async fn pidfd_open_failure_detaches_bounded_version_cleanup() {
         .expect("detached pidfd-open cleanup finishes")
         .expect("version ownership returns after reap");
     assert_eq!(PIDFD_OPEN_SUPERVISOR_OWNERS.load(Ordering::Acquire), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_probe_expiry_refuses_before_opening_any_original_owner() {
+    let failure = match DecodeProbeIdentity::discover_admitted(
+        "/missing-admitted-ffprobe",
+        uuid::Uuid::new_v4(),
+        None,
+        std::time::Instant::now(),
+        None,
+        #[cfg(target_arch = "x86_64")]
+        None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        None,
+    )
+    .await
+    {
+        Ok(_) => panic!("expired discovery acquired an original probe"),
+        Err(failure) => failure,
+    };
+    assert!(matches!(failure.error, DecodeFactError::Deadline));
+    let custody = failure.custody.lock().expect("original custody");
+    assert!(custody.configured_image.is_none());
+    assert!(custody.sealed_snapshot.is_none());
+    assert!(custody.original.iter().all(Option::is_none));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn admitted_version_wait_for_local_lane_uses_the_original_planning_cutoff() {
+    let root = test_tempdir().expect("tempdir");
+    let probe = root.path().join("static-ffprobe");
+    build_static_probe(&probe, 0);
+    let identity = DecodeProbeIdentity::discover(probe.to_str().expect("probe path"))
+        .await
+        .expect("seed an immutable local probe image");
+    let gate = Arc::new(tokio::sync::Semaphore::new(1));
+    let permit = Arc::clone(&gate)
+        .try_acquire_owned()
+        .expect("occupied version lane");
+    let custody = Arc::new(std::sync::Mutex::new(ProbeAdmittedCustody {
+        cutoff: ProbeEntryCutoff {
+            deadline: Some(std::time::Instant::now() + Duration::from_millis(40)),
+            continuous: None,
+        },
+        ..ProbeAdmittedCustody::default()
+    }));
+    let original = Arc::new(std::sync::Mutex::new(None));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(1),
+        probe_version_with_deadline_on_recording(
+            &identity.executable_snapshot,
+            identity.executable(),
+            ProbeLaunchMode::Production,
+            VERSION_DEADLINE,
+            Arc::clone(&gate),
+            Some((Arc::clone(&original), uuid::Uuid::new_v4())),
+            Some(Arc::clone(&custody)),
+        ),
+    )
+    .await
+    .expect("the local lane wait must return on the shorter original cutoff");
+    assert_eq!(outcome, Err(DecodeFactError::Deadline));
+    assert!(original.lock().unwrap().is_none());
+    assert!(custody.lock().unwrap().original.iter().all(Option::is_none));
+    assert_eq!(gate.available_permits(), 0);
+    drop(permit);
 }
 
 #[cfg(target_os = "linux")]
@@ -3037,6 +3731,23 @@ fn source_frame_projection_is_bounded_selected_and_separate_from_raw_streams() {
     assert!(frames.windows(2).any(|pair| pair == ["-threads", "1"]));
     assert!(!frames.iter().any(|arg| arg == "-show_streams"));
     assert!(ProbeProjection::SourceFrames(7).output_limit() <= MAX_PROBE_STDOUT_BYTES);
+}
+
+#[cfg(unix)]
+#[test]
+fn hevc_configuration_projection_limits_data_to_the_absolute_stream() {
+    let raw = ProbeProjection::SourceDocument.arguments();
+    let projection = ProbeProjection::HevcConfiguration(7);
+    let args = projection.arguments();
+    assert!(!raw.iter().any(|arg| arg == "-show_data"));
+    assert!(args.windows(2).any(|pair| pair == ["-select_streams", "7"]));
+    assert!(args.windows(2).any(|pair| pair
+        == [
+            "-show_entries",
+            "stream=index,codec_type,codec_name,extradata"
+        ]));
+    assert!(args.iter().any(|arg| arg == "-show_data"));
+    assert!(projection.output_limit() < ProbeProjection::SourceDocument.output_limit());
 }
 
 #[cfg(target_os = "linux")]

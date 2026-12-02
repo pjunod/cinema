@@ -2399,6 +2399,57 @@ mod tests {
 
     // ---- sampled source attestation -----------------------------------
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn encoded_source_bridge_rejects_another_object_with_matching_scan_facts() {
+        let directory = crate::test_tempdir().expect("held source fixture");
+        let original = directory.path().join("original.mkv");
+        let replacement = directory.path().join("replacement.mkv");
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        for (path, bytes) in [(&original, b"original"), (&replacement, b"replaced")] {
+            std::fs::write(path, bytes).expect("fixture bytes");
+            std::fs::File::open(path)
+                .expect("fixture descriptor")
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .expect("identical scan mtime");
+        }
+        let original = sampled_file(original);
+        let replacement = sampled_file(replacement);
+        assert_eq!(
+            (original.size, original.mtime),
+            (replacement.size, replacement.mtime)
+        );
+        let held = open_source_playback_fence(&original, None)
+            .await
+            .expect("original observed source");
+        let different = open_source_playback_fence(&replacement, None)
+            .await
+            .expect("legacy scan facts alone allow this object");
+        assert_ne!(held.object_version(), different.object_version());
+        let identity = crate::source_custody::SourceIdentity {
+            node_id: "fixture-node".into(),
+            boot_id: uuid::Uuid::new_v4(),
+        };
+        let request = identity.request(
+            std::sync::Arc::new(
+                plurx_core::store::SqliteStore::open_in_memory().expect("fixture store"),
+            ),
+            &replacement,
+            "source-fixture",
+            uuid::Uuid::new_v4(),
+            plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
+        );
+        let refusal = crate::source_input::SourceInput::open_versioned(
+            request,
+            "original-attempt",
+            Some(held.object_version()),
+        )
+        .await
+        .err()
+        .expect("a bridge for the other object must refuse before it starts");
+        assert_eq!(refusal, "Source file changed after its owned observation");
+    }
+
     fn sampled_file(path: std::path::PathBuf) -> MediaFile {
         let metadata = std::fs::metadata(&path).expect("sample metadata");
         let mtime = metadata

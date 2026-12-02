@@ -6,6 +6,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub const PLANNER_WORKER_MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
+pub const PLANNER_WORKER_MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+pub const PLANNER_WORKER_REQUEST_HEADER_BYTES: usize = 29;
+pub const PLANNER_WORKER_REPLY_BYTES: usize = 24;
+pub const PLANNER_RECIPE_REQUEST_MAX_BYTES: usize = PLANNER_WORKER_MAX_STORED_BYTES
+    + PLANNER_WORKER_MAX_HELD_BYTES
+    + PLANNER_WORKER_REQUEST_HEADER_BYTES
+    + 64 * 1024;
+pub const PLANNER_RECIPE_REPLY_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) enum PlannerWorkerSelection {
+    Disabled,
+    OptionalComparison,
+    RequiredRecipe,
+}
+
+impl PlannerWorkerSelection {
+    fn required(self) -> bool {
+        matches!(self, Self::RequiredRecipe)
+    }
+}
+
+fn required_planner_unavailable() -> OperationError {
+    OperationError::BeforeReservation(super::operations::PreReservationRefusal::Admission(
+        crate::adaptive_resources::AdmissionRefusal::InsufficientEvidence,
+    ))
+}
+
 /// Read-only attestation of one exact executable object. It is data carried
 /// by an admitted report, never a physical receipt or launch capability.
 #[derive(Debug)]
@@ -226,6 +255,9 @@ pub struct FixedPlanningProbeRequest {
     pub cache: Arc<crate::process::fixed_probe::DecodeFactCache>,
     pub catalog: crate::transcode::DecodeCatalogMetadata,
     pub selected_stream: crate::process::fixed_probe::ProbeStreamSelection,
+    /// Admission hint from the same catalog row. Only the fresh document
+    /// from the retained source can authorize entry of this planned root.
+    pub prearm_hevc_configuration: bool,
     pub work: crate::process::ChildWork,
     pub ffmpeg_program: String,
     /// The original daemon planning/control frames and P-to-R handoff payload.
@@ -320,6 +352,11 @@ impl PlanningMetadataRole {
         }
         self.closing = true;
         self.release.application.seal()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn has_live_payload(&self) -> bool {
+        self.issued && !self.closing && self.payload.strong_count() != 0
     }
 }
 
@@ -483,6 +520,8 @@ pub struct FixedPlanningProbeOwner {
     release: Arc<MetadataReleaseState>,
     cleanup_requested: Arc<AtomicBool>,
     known_closed: Arc<AtomicBool>,
+    planner_worker_selected: bool,
+    planner_recipe_selected: bool,
 }
 
 /// Compact selector for the SAME retained operations. Its status becomes true
@@ -608,6 +647,59 @@ impl FixedPlanningProbeOwner {
             .await
             .map_err(Into::into)
     }
+    /// Whether this original P reserved the additional planner worker
+    /// profile, sealed input and enforced child ceiling before source entry.
+    pub fn fixed_planner_worker_selected(&self) -> bool {
+        self.planner_worker_selected
+    }
+
+    pub fn fixed_planner_recipe_selected(&self) -> bool {
+        self.planner_recipe_selected
+    }
+
+    /// Run the one fixed child after this original P joined its facts. The
+    /// read-only sealed request is transferred to the same supervisor.
+    /// A successful reply follows checked closure of the exact native owner.
+    pub async fn run_fixed_planner_worker(
+        &mut self,
+        input: std::fs::File,
+        deadline: Instant,
+    ) -> Result<[u8; PLANNER_WORKER_REPLY_BYTES], FixedPlanningProbeError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.runtime
+                .run_planning_worker(self.selection()?, input, deadline)
+                .await
+                .map_err(Into::into)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (input, deadline);
+            Err(OperationError::State.into())
+        }
+    }
+
+    /// Execute the required final-recipe variant of the prearmed original
+    /// post-probe worker. Only that variant's closed reply is returned.
+    pub async fn run_fixed_planner_recipe(
+        &mut self,
+        deadline: Instant,
+        write_request: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()> + Send,
+    ) -> Result<Vec<u8>, FixedPlanningProbeError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.runtime
+                .run_planning_recipe(self.selection()?, deadline, write_request)
+                .await
+                .map_err(Into::into)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (write_request, deadline);
+            Err(OperationError::State.into())
+        }
+    }
+
     pub async fn finish_native(
         &mut self,
         deadline: Instant,
@@ -649,6 +741,81 @@ impl NodeResourceRuntime {
 }
 
 impl NodeResourceRuntime {
+    /// Prepare process-wide support before reserving the adaptive planning
+    /// roles. The original P registration stays synchronous and no request
+    /// root or source enters during this support preparation.
+    pub async fn prepare_adaptive_fixed_planning_probe(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        self.prepare_adaptive_fixed_planning_probe_with_worker(request, deadline, false)
+            .await
+    }
+
+    /// Reserve the dedicated child only on the path that consumes its
+    /// observation. Other fixed planning callers retain their existing demand.
+    pub async fn prepare_adaptive_fixed_planning_probe_with_worker(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+        use_worker: bool,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        let selection = if use_worker {
+            PlannerWorkerSelection::OptionalComparison
+        } else {
+            PlannerWorkerSelection::Disabled
+        };
+        self.prepare_adaptive_fixed_planning_probe_selecting(request, deadline, selection)
+            .await
+    }
+
+    /// Require the original raw-probe worker and final-recipe worker in P.
+    /// Unsupported or unprojectable original custody refuses before source
+    /// entry and before creating a request P/M reservation.
+    pub async fn prepare_adaptive_fixed_planning_probe_with_recipe_worker(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        self.prepare_adaptive_fixed_planning_probe_selecting(
+            request,
+            deadline,
+            PlannerWorkerSelection::RequiredRecipe,
+        )
+        .await
+    }
+
+    async fn prepare_adaptive_fixed_planning_probe_selecting(
+        self: &Arc<Self>,
+        request: FixedPlanningProbeRequest,
+        deadline: Instant,
+        selection: PlannerWorkerSelection,
+    ) -> Result<FixedPlanningProbeOwner, FixedPlanningProbeError> {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(limits) = self.adaptive_planning_version_limits() {
+            let factory = self
+                .prepare_native_factory(deadline, None)
+                .await
+                .map_err(|error| {
+                    OperationError::BeforeReservation(
+                        super::operations::PreReservationRefusal::Admission(error),
+                    )
+                })?;
+            let selected = crate::process::fixed_probe::VersionNativeLaunch {
+                factory,
+                limits,
+                document_limits: self.adaptive_planning_document_limits(),
+            };
+            return plan::prepare_selected(self, request, deadline, Some(selected), selection)
+                .map_err(Into::into);
+        }
+        if selection.required() {
+            return Err(required_planner_unavailable().into());
+        }
+        self.prepare_fixed_planning_probe(request, deadline)
+    }
+
     pub fn prepare_fixed_planning_probe(
         self: &Arc<Self>,
         request: FixedPlanningProbeRequest,

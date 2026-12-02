@@ -288,25 +288,17 @@ pub(super) struct TransportAuthority {
     serving: LiveTvAuthority,
 }
 impl TransportAuthority {
-    pub(super) async fn resource_transport_release(
-        &self,
-        ingest: &ledger::Ingest,
-    ) -> Result<(), LiveTvError> {
-        self.store
-            .live_tv_resource_command(
-                Command::Release {
-                    ingest_id: ingest.id.clone(),
-                    epoch: ingest.epoch,
-                    worker: self.worker.clone(),
-                },
-                now_ms(),
-            )
-            .await
-            .map_err(store_error)?;
-        Ok(())
+    pub(super) async fn resource_transport_release(&self, ingest: &ledger::Ingest) {
+        settle_transport(
+            self.store.as_ref(),
+            &ingest.id,
+            ingest.epoch,
+            &ingest.worker,
+        )
+        .await;
     }
 
-    pub(super) async fn resource_transport_admit(
+    pub(super) async fn resource_transport_ingest(
         &self,
         transport: &dvr::DvrTransport,
     ) -> Result<(tokio::time::Instant, ledger::Ingest), LiveTvError> {
@@ -326,18 +318,26 @@ impl TransportAuthority {
                     if i.device_id == transport.device_id
                         && i.channel_id == transport.channel.id
                         && i.generation == transport.generation
-                        && i.worker == self.worker.clone() =>
+                        && i.worker == self.worker =>
                 {
                     Some(i)
                 }
                 _ => None,
             })
             .ok_or_else(fenced)?;
+        Ok((deadline, ingest))
+    }
+
+    pub(super) async fn resource_transport_admit(
+        &self,
+        deadline: tokio::time::Instant,
+        ingest: &ledger::Ingest,
+    ) -> Result<ledger::Ingest, LiveTvError> {
         let result = tokio::time::timeout_at(
             deadline,
             self.store.live_tv_resource_command(
                 Command::Renew {
-                    ingest_id: ingest.id,
+                    ingest_id: ingest.id.clone(),
                     epoch: ingest.epoch,
                     revision: ingest.revision,
                     worker: self.worker.clone(),
@@ -356,7 +356,7 @@ impl TransportAuthority {
             }
             _ => return Err(fenced()),
         };
-        Ok((deadline, next))
+        Ok(next)
     }
 
     /// The lease RPC starts the monotonic deadline. Neither a late reply nor a
@@ -401,6 +401,40 @@ impl TransportAuthority {
                 _ = tokio::time::sleep_until(began + Duration::from_secs(5)) => {},
             }
         }
+    }
+}
+
+/// A local owner calls this after it has proved that the original tuner body
+/// never opened or has closed. The receipt has no lease deadline. Applied,
+/// Absent and Fenced all commit deletion of this exact physical receipt.
+async fn settle_transport(
+    store: &dyn ledger::LiveTvResourceStore,
+    ingest_id: &str,
+    epoch: i64,
+    worker: &Worker,
+) {
+    let command = Command::Release {
+        ingest_id: ingest_id.to_owned(),
+        epoch,
+        worker: worker.clone(),
+    };
+    let mut log_retry = true;
+    loop {
+        if matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                store.live_tv_resource_command(command.clone(), now_ms()),
+            )
+            .await,
+            Ok(Ok(Outcome::Applied | Outcome::Absent | Outcome::Fenced))
+        ) {
+            return;
+        }
+        if log_retry {
+            tracing::warn!(ingest_id, epoch, "retrying closed tuner custody settlement");
+            log_retry = false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -591,6 +625,10 @@ pub(super) struct CaptureAuthority {
     pub(super) at_ms: Option<i64>,
 }
 impl CaptureAuthority {
+    pub(super) async fn settle_unopened_transport(&self, ingest_id: &str, epoch: i64) {
+        settle_transport(self.store.as_ref(), ingest_id, epoch, &self.worker).await;
+    }
+
     pub(super) async fn execute(
         &self,
         command: Command,
@@ -599,5 +637,73 @@ impl CaptureAuthority {
         #[cfg(test)]
         let at_ms = self.at_ms.unwrap_or(at_ms);
         self.store.live_tv_resource_command(command, at_ms).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ReleaseStore(std::sync::Mutex<Vec<Command>>);
+
+    #[async_trait::async_trait]
+    impl ledger::LiveTvResourceStore for ReleaseStore {
+        async fn live_tv_resource_command(
+            &self,
+            command: Command,
+            _now_ms: i64,
+        ) -> Result<Outcome, plurx_core::error::StoreError> {
+            let attempt = {
+                let mut commands = self.0.lock().expect("observed Release commands");
+                commands.push(command);
+                commands.len()
+            };
+            match attempt {
+                1 => std::future::pending().await,
+                2 => Err(plurx_core::error::StoreError::Task(
+                    "response lost after Release".into(),
+                )),
+                _ => Ok(Outcome::Absent),
+            }
+        }
+
+        async fn live_tv_resource_lookup(
+            &self,
+            _key: &str,
+            _now_ms: i64,
+        ) -> Result<Option<Record>, plurx_core::error::StoreError> {
+            unreachable!("exact settlement only uses the original Release command")
+        }
+
+        async fn live_tv_resource_snapshot(
+            &self,
+            _user_id: i64,
+            _request_id: &str,
+            _now_ms: i64,
+        ) -> Result<ledger::Snapshot, plurx_core::error::StoreError> {
+            unreachable!("exact settlement only uses the original Release command")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_transport_retries_the_exact_release_after_timeout_and_store_error() {
+        let store = ReleaseStore::default();
+        let ingest_id = "original-ingest";
+        let worker = Worker {
+            node_id: "original-node".into(),
+            boot_id: "original-boot".into(),
+        };
+        settle_transport(&store, ingest_id, 3, &worker).await;
+
+        let commands = store.0.lock().expect("observed original Release retries");
+        assert_eq!(commands.len(), 3);
+        for command in commands.iter() {
+            assert!(matches!(command, Command::Release {
+                ingest_id: id,
+                epoch: 3,
+                worker: original_worker,
+            } if id == ingest_id && original_worker == &worker));
+        }
     }
 }

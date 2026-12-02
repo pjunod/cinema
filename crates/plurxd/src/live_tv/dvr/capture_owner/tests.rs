@@ -1189,6 +1189,29 @@ async fn sql_held(fence: &ServingFence, root: &CaptureOwners) {
     assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 1);
 }
 
+async fn claimed_ingest(
+    manager: &super::super::super::LiveTvManager,
+    row: &plurx_core::dvr::DvrRecording,
+) -> plurx_core::live_tv_resource::Ingest {
+    let capture = manager
+        .resource_capture(&row.id)
+        .await
+        .expect("read original capture authority")
+        .expect("capture claim committed");
+    let record = manager
+        .store
+        .live_tv_resource_lookup(
+            &format!("ingest:{}", capture.ingest_id),
+            row.capture_start * 1000 + 1,
+        )
+        .await
+        .expect("read exact ingest authority");
+    let Some(plurx_core::live_tv_resource::Record::Ingest(ingest)) = record else {
+        panic!("capture did not have an ingest: {record:?}");
+    };
+    ingest
+}
+
 #[tokio::test]
 async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_release() {
     let SqlFixture {
@@ -1203,6 +1226,7 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
     } = sql_fixture().await;
     let hooks = sql_hooks(&lease);
     hooks.before_claim.enabled.store(true, Ordering::Release);
+    hooks.after_claim.enabled.store(true, Ordering::Release);
     hooks.before_detach.enabled.store(true, Ordering::Release);
     {
         let observer = lease.claim(authority, command);
@@ -1218,15 +1242,17 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
         .expect("pre-claim read")
         .is_none());
     hooks.before_claim.release.notify_one();
+    hooks.after_claim.entered().await;
+    let ingest = claimed_ingest(&manager, &row).await;
+    assert_eq!(ingest.epoch, 1);
+    hooks.after_claim.release.notify_one();
     hooks.before_detach.entered().await;
     sql_held(&fence, &root).await;
-    let claimed = manager
-        .resource_capture(&row.id)
-        .await
-        .expect("late actual claim")
-        .expect("claim committed");
-    assert_eq!(claimed.epoch, 1);
     assert!(!root.permits_finalization(&row.id, 1));
+    assert!(
+        !root.take_transport_custody(&ingest),
+        "a tuner opener with a stale read cannot race the original never-open settlement"
+    );
     hooks.before_detach.release.notify_one();
     drained(&root).await;
     assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 0);
@@ -1235,20 +1261,115 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
         .await
         .expect("actual detach")
         .expect("history remains");
-    assert!(capture.expires_at_ms < claimed.expires_at_ms);
-    let ingest = manager
+    assert!(capture.expires_at_ms < ingest.expires_at_ms);
+    assert!(manager
         .store
         .live_tv_resource_lookup(
-            &format!("ingest:{}", claimed.ingest_id),
-            super::super::super::resource::now_ms(),
+            &format!("ingest:{}", ingest.id),
+            row.capture_start * 1000 + 1
         )
         .await
-        .expect("remaining shared ingest authority")
-        .expect("draining ingest is not fabricated absent");
-    assert!(
-        matches!(ingest, plurx_core::live_tv_resource::Record::Ingest(ref i)
-        if i.draining && !i.consumers.contains_key(&format!("capture:{}", row.id)))
-    );
+        .expect("read after exact original tuner release")
+        .is_none());
+    root.shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("original SQL drained");
+}
+
+#[tokio::test]
+async fn capture_cancel_during_claim_keeps_tuner_ingest_taken_by_shared_worker() {
+    use plurx_core::live_tv_resource::{Command, Outcome, Record, Reserve, Start, StartPhase};
+
+    let SqlFixture {
+        manager,
+        root,
+        lease,
+        authority,
+        command,
+        row,
+        ..
+    } = sql_fixture().await;
+    let hooks = sql_hooks(&lease);
+    hooks.after_claim.enabled.store(true, Ordering::Release);
+    {
+        let observer = lease.claim(authority, command);
+        tokio::pin!(observer);
+        assert!(observer.as_mut().now_or_never().is_none());
+    }
+    hooks.after_claim.entered().await;
+    let now = row.capture_start * 1000 + 1;
+    let start = Start {
+        user_id: 1,
+        request_id: uuid::Uuid::new_v4().simple().to_string(),
+        digest: "viewer".into(),
+        generation: 7,
+        device_id: "original-device".into(),
+        channel_id: row.channel_id.clone(),
+        issued_at_ms: now,
+        admission_until_ms: now + 60_000,
+        epoch: 0,
+        worker: None,
+        ingest_id: None,
+        phase: StartPhase::Issued,
+        response: None,
+    };
+    let outcome = manager
+        .store
+        .live_tv_resource_command(
+            Command::Reserve(Reserve {
+                start,
+                worker: manager.resource_worker(),
+                ingest_id: uuid::Uuid::new_v4().simple().to_string(),
+                limit: 4,
+            }),
+            now,
+        )
+        .await
+        .expect("reserve a viewer while the original capture waits");
+    let Outcome::Record(Record::Start(viewer)) = outcome else {
+        panic!("viewer reservation failed: {outcome:?}");
+    };
+    let ingest = claimed_ingest(&manager, &row).await;
+    assert_eq!(viewer.ingest_id.as_deref(), Some(ingest.id.as_str()));
+    assert!(root.take_transport_custody(&ingest));
+    assert!(!root.take_transport_custody(&ingest));
+    let outcome = manager
+        .store
+        .live_tv_resource_command(
+            Command::Renew {
+                ingest_id: ingest.id.clone(),
+                epoch: ingest.epoch,
+                revision: ingest.revision,
+                worker: ingest.worker.clone(),
+            },
+            now,
+        )
+        .await
+        .expect("shared worker renews its original tuner authority");
+    assert!(matches!(outcome, Outcome::Record(Record::Ingest(_))));
+
+    drop(lease);
+    hooks.after_claim.release.notify_one();
+    drained(&root).await;
+    let key = format!("ingest:{}", ingest.id);
+    let record = manager
+        .store
+        .live_tv_resource_lookup(&key, now)
+        .await
+        .expect("read shared tuner after the recording detached");
+    assert!(matches!(record, Some(Record::Ingest(remaining))
+        if !remaining.draining && remaining.consumers.len() == 1
+            && !remaining.consumers.contains_key(&format!("capture:{}", row.id))));
+    manager
+        .transport_authority()
+        .resource_transport_release(&ingest)
+        .await;
+    assert!(manager
+        .store
+        .live_tv_resource_lookup(&key, now)
+        .await
+        .expect("read shared tuner after its worker closed")
+        .is_none());
     root.shutdown(tokio::time::Instant::now() + Duration::from_secs(5))
         .await
         .expect("original SQL drained");

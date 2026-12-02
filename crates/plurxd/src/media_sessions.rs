@@ -373,6 +373,25 @@ impl AdaptiveSessionSettlementGuard {
     }
 }
 
+fn adaptive_publication_in_progress(session_id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Uuid::parse_str(session_id).is_ok_and(|session_id| {
+            ADAPTIVE_SETTLEMENT_PROTECTED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .flatten()
+                .any(|(id, _)| *id == session_id)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = session_id;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl Drop for AdaptiveSessionSettlementGuard {
     fn drop(&mut self) {
@@ -5264,6 +5283,53 @@ impl MediaSessionCoordinator {
         {
             return Err(PeerTransportError::InvalidResponse);
         }
+        let body = Self::encode_adaptive_attempt_request(value)?;
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .request(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                path,
+                body,
+                deadline,
+                MAX_START_RESPONSE_BYTES,
+                PeerAuthMode::ExactRequest,
+            )
+            .await
+    }
+
+    /// Old workers can still complete the same Adopt. Only a signed response
+    /// can add evidence about loss of the admitted serving generation.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn adaptive_original_adopt_peer_request(
+        &self,
+        owner_node_id: &str,
+        value: &AdaptiveAttemptAdoptV1,
+        deadline: tokio::time::Instant,
+    ) -> Result<(PeerResponse, bool), PeerTransportError> {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PeerTransportError::TimedOut);
+        }
+        let body = Self::encode_adaptive_attempt_request(value)?;
+        let base = self.peer_base(owner_node_id, deadline).await?;
+        self.transport
+            .request_with_optional_member_response(
+                owner_node_id,
+                &base,
+                reqwest::Method::POST,
+                ADAPTIVE_ATTEMPT_ADOPT_PATH,
+                body,
+                deadline,
+                MAX_START_RESPONSE_BYTES,
+            )
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    fn encode_adaptive_attempt_request<T: Serialize>(
+        value: &T,
+    ) -> Result<Vec<u8>, PeerTransportError> {
         struct BoundedBody(Vec<u8>);
         impl std::io::Write for BoundedBody {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -5295,19 +5361,7 @@ impl MediaSessionCoordinator {
             return Err(PeerTransportError::InvalidResponse);
         }
         serde_json::to_writer(&mut body, value).map_err(|_| PeerTransportError::InvalidResponse)?;
-        let base = self.peer_base(owner_node_id, deadline).await?;
-        self.transport
-            .request(
-                owner_node_id,
-                &base,
-                reqwest::Method::POST,
-                path,
-                body.0,
-                deadline,
-                MAX_START_RESPONSE_BYTES,
-                PeerAuthMode::ExactRequest,
-            )
-            .await
+        Ok(body.0)
     }
 
     pub(crate) async fn activate_remote(
@@ -6694,7 +6748,9 @@ async fn run_publication_reconciliation_phase<F, Fut>(
     stream::iter(candidates)
         .for_each_concurrent(LEASE_RENEWAL_FANOUT, |lease| {
             let incarnation_id = lease.incarnation_id.clone();
-            let operation = (tokio::time::Instant::now() < deadline).then(|| reconcile(lease));
+            let operation = (tokio::time::Instant::now() < deadline
+                && !adaptive_publication_in_progress(&lease.session_id))
+            .then(|| reconcile(lease));
             async move {
                 if let Some(operation) = operation {
                     if tokio::time::timeout_at(deadline, operation).await.is_err() {
@@ -6768,7 +6824,13 @@ async fn reconcile_owned_publication_fences(
                     return;
                 }
             };
-            if route.publication_ready_at_ms == 0 || tokio::time::Instant::now() >= deadline {
+            // Recheck after the Store read. Adopt acquires its protection
+            // before committing an active route and holds it through its own
+            // publication. This pass may have started before that commit.
+            if route.publication_ready_at_ms == 0
+                || tokio::time::Instant::now() >= deadline
+                || adaptive_publication_in_progress(&route.session_id)
+            {
                 return;
             }
             let now_ms = unix_ms();

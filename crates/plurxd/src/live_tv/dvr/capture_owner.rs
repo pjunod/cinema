@@ -648,6 +648,9 @@ struct CaptureSql {
     claim_result: Arc<Mutex<Option<SqlResult>>>,
     claim_resolved: bool,
     claimed_epoch: Option<i64>,
+    proposed_ingest_id: Option<String>,
+    new_ingest_epoch: Option<i64>,
+    transport: CaptureTransportCustody,
     detach: OriginalTask<()>,
     detach_result: Arc<Mutex<Option<SqlResult>>>,
     detach_started: bool,
@@ -655,6 +658,14 @@ struct CaptureSql {
     #[cfg(test)]
     hooks: Arc<SqlHooks>,
 }
+#[derive(Default, PartialEq, Eq)]
+enum CaptureTransportCustody {
+    #[default]
+    Pending,
+    Worker,
+    NeverOpened,
+}
+
 impl CaptureSql {
     fn start(
         &mut self,
@@ -666,6 +677,12 @@ impl CaptureSql {
                 "original capture claim already registered".into(),
             ));
         }
+        let plurx_core::live_tv_resource::Command::ClaimCapture { ingest_id, .. } = &command else {
+            return Err(super::LiveTvError::Conflict(
+                "original capture admission requires a claim".into(),
+            ));
+        };
+        self.proposed_ingest_id = Some(ingest_id.clone());
         self.authority = Some(authority.clone());
         let output = Arc::clone(&self.claim_result);
         #[cfg(test)]
@@ -721,6 +738,11 @@ impl CaptureSql {
                     .is_some_and(|a| a.worker == c.worker) =>
             {
                 self.claimed_epoch = Some(c.epoch);
+                // The Store also returns shared or reused capture claims.
+                // Only this command's fresh ID proves this entry created it.
+                if self.proposed_ingest_id.as_ref() == Some(&c.ingest_id) {
+                    self.new_ingest_epoch = Some(c.ingest_epoch);
+                }
                 Poll::Ready(Ok(c))
             }
             Outcome::Capacity => Poll::Ready(Err(super::LiveTvError::Capacity(
@@ -766,6 +788,13 @@ impl CaptureSql {
                 .as_ref()
                 .expect("registered original SQL authority")
                 .clone();
+            let unopened = self.new_ingest_epoch.and_then(|epoch| {
+                if self.transport != CaptureTransportCustody::Pending {
+                    return None;
+                }
+                self.transport = CaptureTransportCustody::NeverOpened;
+                self.proposed_ingest_id.clone().map(|id| (id, epoch))
+            });
             let command = Command::DetachCapture {
                 recording_id: recording.to_owned(),
                 epoch,
@@ -779,13 +808,22 @@ impl CaptureSql {
                 if registered.await.is_err() {
                     return;
                 }
-                #[cfg(test)]
-                hooks.before_detach.pause().await;
-                let result = authority.execute(command).await;
-                #[cfg(test)]
-                hooks.after_detach.pause().await;
-                #[cfg(test)]
-                let result = hooks.finish_detach(result);
+                let detach = async {
+                    #[cfg(test)]
+                    hooks.before_detach.pause().await;
+                    let result = authority.execute(command).await;
+                    #[cfg(test)]
+                    hooks.after_detach.pause().await;
+                    #[cfg(test)]
+                    let result = hooks.finish_detach(result);
+                    result
+                };
+                let release = async {
+                    if let Some((id, epoch)) = unopened {
+                        authority.settle_unopened_transport(&id, epoch).await;
+                    }
+                };
+                let (result, ()) = tokio::join!(detach, release);
                 *output
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
@@ -1153,6 +1191,39 @@ impl CaptureOwners {
                         || !e.acquisition_done.load(Ordering::Acquire))
             })
     }
+    /// Called with the exact Store ingest before renewal or any poll of its
+    /// HTTP body. Serialize the handoff with the creating capture's cleanup.
+    /// If cleanup has already removed its entry, Release committed first and
+    /// the worker's subsequent exact Renew will fail.
+    pub(super) fn take_transport_custody(
+        &self,
+        ingest: &plurx_core::live_tv_resource::Ingest,
+    ) -> bool {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in entries.iter() {
+            let mut sql = entry
+                .sql
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if sql.proposed_ingest_id.as_ref() == Some(&ingest.id)
+                && sql
+                    .authority
+                    .as_ref()
+                    .is_some_and(|a| a.worker == ingest.worker)
+            {
+                if sql.transport != CaptureTransportCustody::Pending {
+                    return false;
+                }
+                sql.transport = CaptureTransportCustody::Worker;
+                return true;
+            }
+        }
+        true
+    }
+
     pub(super) fn reserve_transport(
         &self,
         transport: &Arc<super::DvrTransport>,

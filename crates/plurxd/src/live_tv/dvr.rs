@@ -3171,6 +3171,7 @@ impl LiveTvManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::downgrade(&cell));
         let authority = self.transport_authority();
+        let owners = Arc::downgrade(&self.capture_owners);
         let system = Arc::clone(&self.system);
         let scratch_gate = Arc::clone(&self.scratch_sweep_gate);
         let worker_transport = Arc::clone(transport);
@@ -3182,39 +3183,45 @@ impl LiveTvManager {
                     "tuner task was not registered".into(),
                 ));
             }
-            let stream = run_transport(
-                client,
-                system,
-                scratch_gate,
-                serving,
-                Arc::clone(&worker_transport),
-            );
-            let result = {
-                match authority.resource_transport_admit(&worker_transport).await {
-                    Ok((valid_until, ingest)) => {
-                        let result = tokio::select! {
-                            result = stream => result,
-                            result = authority.resource_transport_lease(&worker_transport, valid_until, ingest.clone()) => result,
-                        };
-                        // The exact claim used to open this body, never a new
-                        // channel lookup that could now name a successor.
-                        if !matches!(
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(2),
-                                authority.resource_transport_release(&ingest)
-                            )
-                            .await,
-                            Ok(Ok(()))
-                        ) {
-                            tracing::warn!("closed tuner transport awaits lease expiry");
+            let mut released_ingest = None;
+            let result = match authority.resource_transport_ingest(&worker_transport).await {
+                Ok((deadline, ingest))
+                    if !worker_transport.cancel.is_cancelled()
+                        && owners
+                            .upgrade()
+                            .is_some_and(|root| root.take_transport_custody(&ingest)) =>
+                {
+                    let result = match authority.resource_transport_admit(deadline, &ingest).await {
+                        Ok(renewed) => {
+                            let stream = run_transport(
+                                client,
+                                system,
+                                scratch_gate,
+                                serving,
+                                Arc::clone(&worker_transport),
+                            );
+                            tokio::select! {
+                                result = stream => result,
+                                result = authority.resource_transport_lease(&worker_transport, deadline, renewed) => result,
+                            }
                         }
-                        result
-                    }
-                    Err(error) => Err(error),
+                        Err(error) => Err(error),
+                    };
+                    released_ingest = Some(ingest);
+                    result
                 }
+                Ok(_) => Err(LiveTvError::OwnerUnavailable(
+                    "the original tuner transport is already settling".into(),
+                )),
+                Err(error) => Err(error),
             };
             worker_transport.cancel.cancel();
             worker_transport.finish(&result);
+            if let Some(ingest) = released_ingest {
+                // The stream future is gone before settling its exact
+                // ingest, including when renewal failed before opening.
+                authority.resource_transport_release(&ingest).await;
+            }
             result
         };
         #[cfg(target_os = "linux")]

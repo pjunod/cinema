@@ -2162,6 +2162,26 @@ pub struct PlaybackPlanningSnapshot {
     pub item_title: Option<String>,
 }
 
+/// Result of the adaptive worker's bounded planning projection.
+#[derive(Debug)]
+pub enum BoundedPlaybackPlanningSnapshot {
+    Found(Box<PlaybackPlanningSnapshot>),
+    Missing,
+    CapacityExceeded,
+}
+
+impl BoundedPlaybackPlanningSnapshot {
+    fn into_unbounded(self) -> Result<Option<PlaybackPlanningSnapshot>, StoreError> {
+        match self {
+            Self::Found(snapshot) => Ok(Some(*snapshot)),
+            Self::Missing => Ok(None),
+            Self::CapacityExceeded => Err(StoreError::Task(
+                "capacity refusal from an unbounded planning read".into(),
+            )),
+        }
+    }
+}
+
 /// All playback/transcode keys invalidate planning. Triggers cover every write
 /// path (including import SQL), deletions and same-timestamp changes. Job keys
 /// deliberately do not invalidate playback. Overflow aborts the mutation.
@@ -2899,6 +2919,8 @@ pub trait UserStore: Send + Sync + 'static {
         is_admin: bool,
     ) -> Result<User, StoreError>;
     async fn get_user(&self, id: i64) -> Result<Option<User>, StoreError>;
+    /// Authority existence check without materializing the principal record.
+    async fn user_exists(&self, id: i64) -> Result<bool, StoreError>;
     async fn get_user_by_username(&self, username: &str) -> Result<Option<User>, StoreError>;
     async fn list_users(&self) -> Result<Vec<User>, StoreError>;
     /// Deterministic bounded page for background fan-out. Interactive admin
@@ -3216,7 +3238,6 @@ pub trait LibraryChannelStore: Send + Sync + 'static {
 
 // Both backends inspect latent and active capture commitments in one snapshot.
 // Unknown states and unknown rule enablement conservatively withhold a trial.
-#[cfg(target_os = "linux")]
 const DVR_TRIAL_OBLIGATIONS_CLEAR_SQL: &str = "SELECT NOT (
     EXISTS(SELECT 1 FROM dvr_recordings WHERE state IS NULL OR state NOT IN
         ('done','partial','failed','missed','cancelled','deleted'))
@@ -3235,6 +3256,38 @@ enum DvrTrialExclusionKind {
         owner: ::hiqlite::LocalSingletonWriteAuthority,
         changes: Arc<::hiqlite::AppliedWatch>,
     },
+    #[cfg(feature = "hiqlite-store")]
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+struct ClusterDvrTrialWatch {
+    membership: ::hiqlite::LocalDbRaftMetrics,
+    membership_log: (u64, u64, u64),
+    changes: Arc<::hiqlite::AppliedWatch>,
+}
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+impl ClusterDvrTrialWatch {
+    fn is_current(&self) -> bool {
+        self.membership.multi_voter_membership_log() == Some(self.membership_log)
+            && !self.changes.moved()
+    }
+
+    async fn invalidated(&self) {
+        let mut membership = self.membership.clone();
+        while self.is_current() {
+            tokio::select! {
+                () = self.changes.changed() => return,
+                advanced = membership.wait_for_change() => {
+                    if !advanced {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3246,6 +3299,17 @@ impl std::fmt::Debug for DvrTrialExclusion {
 
 #[cfg(target_os = "linux")]
 impl DvrTrialExclusion {
+    /// A distributed observer needs the exact original durable hold before
+    /// native work may enter.
+    pub fn is_distributed(&self) -> bool {
+        #[cfg(feature = "hiqlite-store")]
+        {
+            matches!(self.0, DvrTrialExclusionKind::Cluster(_))
+        }
+        #[cfg(not(feature = "hiqlite-store"))]
+        false
+    }
+
     /// The same boot still owns the database mutation boundary.
     pub fn is_current(&self) -> bool {
         match &self.0 {
@@ -3254,6 +3318,8 @@ impl DvrTrialExclusion {
             DvrTrialExclusionKind::Replicated { owner, changes } => {
                 owner.is_current() && !changes.moved()
             }
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => watch.is_current(),
         }
     }
 
@@ -3263,8 +3329,12 @@ impl DvrTrialExclusion {
         match &self.0 {
             DvrTrialExclusionKind::Sqlite => DvrTrialInvalidation::default(),
             #[cfg(feature = "hiqlite-store")]
-            DvrTrialExclusionKind::Replicated { owner, changes } => {
-                DvrTrialInvalidation(Some((owner.watch(), Arc::clone(changes))))
+            DvrTrialExclusionKind::Replicated { owner, changes } => DvrTrialInvalidation(Some(
+                DvrTrialWatchKind::Singleton(owner.watch(), Arc::clone(changes)),
+            )),
+            #[cfg(feature = "hiqlite-store")]
+            DvrTrialExclusionKind::Cluster(watch) => {
+                DvrTrialInvalidation(Some(DvrTrialWatchKind::Cluster(watch.clone())))
             }
         }
     }
@@ -3273,34 +3343,54 @@ impl DvrTrialExclusion {
 /// Signals durable capture changes or loss of replicated database authority.
 /// This observer retains no authority to hold or release the membership gate.
 #[cfg(target_os = "linux")]
-#[derive(Clone, Debug, Default)]
-pub struct DvrTrialInvalidation(
-    #[cfg(feature = "hiqlite-store")]
-    Option<(
+#[derive(Clone, Default)]
+pub struct DvrTrialInvalidation(#[cfg(feature = "hiqlite-store")] Option<DvrTrialWatchKind>);
+
+#[cfg(all(target_os = "linux", feature = "hiqlite-store"))]
+#[derive(Clone)]
+enum DvrTrialWatchKind {
+    Singleton(
         ::hiqlite::LocalSingletonAuthorityWatch,
         Arc<::hiqlite::AppliedWatch>,
-    )>,
-);
+    ),
+    Cluster(ClusterDvrTrialWatch),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for DvrTrialInvalidation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DvrTrialInvalidation")
+            .finish_non_exhaustive()
+    }
+}
 
 #[cfg(target_os = "linux")]
 impl DvrTrialInvalidation {
     #[must_use]
     pub fn moved(&self) -> bool {
         #[cfg(feature = "hiqlite-store")]
-        if let Some((membership, changes)) = &self.0 {
-            return !membership.is_current() || changes.moved();
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                return !membership.is_current() || changes.moved();
+            }
+            Some(DvrTrialWatchKind::Cluster(watch)) => return !watch.is_current(),
+            None => {}
         }
         false
     }
 
     pub async fn changed(&self) {
         #[cfg(feature = "hiqlite-store")]
-        if let Some((membership, changes)) = &self.0 {
-            tokio::select! {
-                () = membership.invalidated() => {},
-                () = changes.changed() => {},
+        match &self.0 {
+            Some(DvrTrialWatchKind::Singleton(membership, changes)) => {
+                tokio::select! {
+                    () = membership.invalidated() => {},
+                    () = changes.changed() => {},
+                }
+                return;
             }
-            return;
+            Some(DvrTrialWatchKind::Cluster(watch)) => return watch.invalidated().await,
+            None => {}
         }
         std::future::pending::<()>().await;
     }
@@ -3355,6 +3445,13 @@ pub trait DvrStore: Send + Sync + 'static {
         _deadline: tokio::time::Instant,
     ) -> Result<Option<DvrTrialExclusion>, StoreError> {
         Ok(None)
+    }
+
+    /// A local applied observer for a committed multi-voter deployment.
+    /// The original attempt must also obtain the durable trial hold.
+    #[cfg(target_os = "linux")]
+    fn cluster_dvr_trial_observer(&self) -> Option<DvrTrialExclusion> {
+        None
     }
 
     async fn list_dvr_rules(&self) -> Result<Vec<crate::dvr::DvrRule>, StoreError>;
@@ -3955,6 +4052,14 @@ pub trait MediaStore: Send + Sync + 'static {
         file_id: i64,
         keys: &[&str],
     ) -> Result<Option<PlaybackPlanningSnapshot>, StoreError>;
+    /// Read the same snapshot after checking the raw row and selected options
+    /// before collection and decode. CapacityExceeded is distinct from Missing.
+    /// These limits cover the snapshot projection, including its JSON aggregates.
+    async fn bounded_playback_planning_snapshot(
+        &self,
+        file_id: i64,
+        keys: &[&str],
+    ) -> Result<BoundedPlaybackPlanningSnapshot, StoreError>;
     async fn get_file(&self, id: i64) -> Result<Option<MediaFile>, StoreError>;
     /// False means duplicate, full, or a source revision replaced during download.
     async fn add_downloaded_subtitle(

@@ -3,6 +3,42 @@
 use super::*;
 use crate::resource_custody::codec_v2 as v2;
 
+fn fixed_planning_producer(obligation: &TypedNewObligation) -> bool {
+    use crate::adaptive_resources::MemoryClaim;
+    use v2::MemberPlan;
+
+    let members = &obligation.manifest.members;
+    let direct_probe = members
+        .iter()
+        .any(|member| matches!(member, MemberPlan::FixedProbeTaskV1 { .. }));
+    let discovered_probe = members.iter().any(|member| {
+        matches!(
+            member,
+            MemberPlan::FixedProbeDiscoverTaskV1 { .. }
+                | MemberPlan::FixedProbeDiscoverTaskV2 { .. }
+        )
+    });
+    let engine = members.iter().find_map(|member| match member {
+        MemberPlan::FixedPlanningEngineTaskV1 { task, .. } => Some(task),
+        _ => None,
+    });
+    match obligation.memory_claim {
+        MemoryClaim::UnknownProducerPeak => direct_probe || (discovered_probe && engine.is_some()),
+        MemoryClaim::KnownBounded {
+            active_producer: true,
+        } => {
+            discovered_probe
+                && engine.is_some_and(|task| {
+                    let loader = std::path::Path::new(&task.dependency_tool_locator);
+                    loader.is_absolute() && loader.file_name().is_some_and(|name| name != "ldd")
+                })
+                && obligation.resources.cpu_ns_per_second > 0
+                && obligation.resources.processes > 0
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn prepare(
     tx: &Transaction<'_>,
     journal: Uuid,
@@ -76,36 +112,20 @@ pub(super) fn prepare(
     for (new, handle) in batch.obligations.iter().zip(handles) {
         v2::validate_manifest(&new.manifest)?;
         validate_direct_read_domain_link(tx, batch, handles, new, owner)?;
-        let fixed_planning_metadata =
-            matches!(
-                new.memory_claim,
-                crate::adaptive_resources::MemoryClaim::PlanningMetadata
-            ) && batch.obligations.len() == 2
-                && matches!(new.manifest.members.as_slice(),
+        let fixed_planning_metadata = matches!(
+            new.memory_claim,
+            crate::adaptive_resources::MemoryClaim::PlanningMetadata
+        ) && batch.obligations.len() == 2
+            && matches!(new.manifest.members.as_slice(),
                 [v2::MemberPlan::FixedProbeMetadataV1 { metadata, .. }]
                     if new.resources.peak_memory_bytes >= metadata.retained_memory_bytes)
-                && new.resources.cpu_ns_per_second == 0
-                && new.resources.processes == 0
-                && new.resources.handles == 0
-                && new.resources.scratch_bytes == 0
-                && new.resources.hardware_slots == 0
-                && new.resources.tuner_slots == 0
-                && batch.obligations.iter().any(|other| {
-                    other.memory_claim
-                        == crate::adaptive_resources::MemoryClaim::UnknownProducerPeak
-                        && other.manifest.members.iter().any(|member| {
-                            matches!(
-                                member,
-                                v2::MemberPlan::FixedProbeTaskV1 { .. }
-                                    | v2::MemberPlan::FixedProbeDiscoverTaskV1 { .. }
-                            )
-                        })
-                        && (other.manifest.members.iter().any(|member| {
-                            matches!(member, v2::MemberPlan::FixedProbeTaskV1 { .. })
-                        }) || other.manifest.members.iter().any(|member| {
-                            matches!(member, v2::MemberPlan::FixedPlanningEngineTaskV1 { .. })
-                        }))
-                });
+            && new.resources.cpu_ns_per_second == 0
+            && new.resources.processes == 0
+            && new.resources.handles == 0
+            && new.resources.scratch_bytes == 0
+            && new.resources.hardware_slots == 0
+            && new.resources.tuner_slots == 0
+            && batch.obligations.iter().any(fixed_planning_producer);
         if matches!(
             new.memory_claim,
             crate::adaptive_resources::MemoryClaim::KnownBounded {
@@ -391,7 +411,7 @@ pub(super) fn change(
                 // Each copy was already declared/armed before acquisition. A
                 // later actual copy result can only ADD exact slots to the SAME
                 // held file; it cannot replace identity or forget an old copy.
-                // The planning source (parent -> parent+child) grows under the
+                // The planning source grows under the
                 // same rules as an ordinary source; no other kind may grow.
                 let old: v2::Envelope = codec::decode(&json)?;
                 let (before, after) = match (&old.observed, &envelope.observed) {
@@ -402,6 +422,10 @@ pub(super) fn change(
                     | (
                         Some(v2::Observed::FixedProbeDiscoverSourceV1 { source: before }),
                         Some(v2::Observed::FixedProbeDiscoverSourceV1 { source: after }),
+                    )
+                    | (
+                        Some(v2::Observed::FixedProbeDiscoverSourceV2 { source: before }),
+                        Some(v2::Observed::FixedProbeDiscoverSourceV2 { source: after }),
                     ) => (before, after),
                     _ => return Err(codec::invalid()),
                 };
