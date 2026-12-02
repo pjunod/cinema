@@ -1414,6 +1414,18 @@ impl CaptureOwners {
 }
 impl Drop for CaptureOwners {
     fn drop(&mut self) {
+        // The bookkeeping driver holds only a weak reference between ticks.
+        // It cannot drive this ledger after the last owner goes away. Abort
+        // it and drop its join handle so it releases its runtime.
+        let driver = self
+            .driver
+            .state
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(task) = driver.original.take() {
+            task.abort();
+        }
+
         // Preserve the ACTUAL original File/operation/task/admission graph if
         // lifecycle authority disappears. No detached-handle or marker refund.
         let entries = self
