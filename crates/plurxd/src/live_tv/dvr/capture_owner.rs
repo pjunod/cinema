@@ -3,20 +3,25 @@
 use super::{SinkWriter, SinkWriterOutcome};
 use crate::serving_fence::RestartAdmission;
 use futures_util::FutureExt;
+use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, Write};
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::sync::{oneshot, OwnedRwLockReadGuard, RwLock};
 use tokio::task::JoinHandle;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 // This is an admission bound, not a KnownMemoryPeak. Unknown originals retain
 // their occupied slot. A full table refuses before any file/native operation.
 const CAPTURE_SLOTS: usize = 64;
 const TRANSPORT_SLOTS: usize = 64;
+const VIEWER_OPENING_SLOTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum JoinState {
@@ -650,10 +655,12 @@ struct CaptureSql {
     claimed_epoch: Option<i64>,
     proposed_ingest_id: Option<String>,
     new_ingest_epoch: Option<i64>,
-    transport: CaptureTransportCustody,
+    transport: Arc<Mutex<CaptureTransportCustody>>,
+    transport_gate: Option<Arc<RwLock<()>>>,
     detach: OriginalTask<()>,
     detach_result: Arc<Mutex<Option<SqlResult>>>,
     detach_started: bool,
+    transport_release: Option<OriginalTask<()>>,
     failed: bool,
     #[cfg(test)]
     hooks: Arc<SqlHooks>,
@@ -666,11 +673,83 @@ enum CaptureTransportCustody {
     NeverOpened,
 }
 
+#[derive(Clone)]
+pub(in crate::live_tv) struct TransportAdmission {
+    gate: Arc<RwLock<()>>,
+    _pending: Arc<OwnedRwLockReadGuard<()>>,
+}
+
+impl TransportAdmission {
+    async fn new(gate: Arc<RwLock<()>>) -> Self {
+        let pending = Arc::new(Arc::clone(&gate).read_owned().await);
+        Self {
+            gate,
+            _pending: pending,
+        }
+    }
+}
+
+impl CaptureTransportCustody {
+    fn take_for_worker(&mut self) -> bool {
+        if *self != Self::Pending {
+            return false;
+        }
+        *self = Self::Worker;
+        true
+    }
+}
+
+// A same-channel claimant that has entered Store admission must be able to
+// hand the exact ingest to a worker before an earlier claimant closes it.
+// Later claims wait until the never-open decision and Store commit complete.
+async fn settle_unopened(
+    gate: &RwLock<()>,
+    custody: &Mutex<CaptureTransportCustody>,
+    authority: &super::super::resource::CaptureAuthority,
+    ingest_id: &str,
+    epoch: Option<i64>,
+) {
+    if *custody
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        != CaptureTransportCustody::Pending
+    {
+        return;
+    }
+    let _exclusive = gate.write().await;
+    {
+        let mut custody = custody
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *custody != CaptureTransportCustody::Pending {
+            return;
+        }
+        *custody = CaptureTransportCustody::NeverOpened;
+    }
+    authority.settle_unopened_transport(ingest_id, epoch).await;
+}
+
+#[cfg(test)]
+enum ViewerReserveFault {
+    BeforeStore,
+    AfterCommit,
+    PanicAfterCommit,
+}
+
+struct ViewerOpening {
+    id: String,
+    worker: plurx_core::live_tv_resource::Worker,
+    custody: Arc<Mutex<CaptureTransportCustody>>,
+    finished_demand: CancellationToken,
+    task: OriginalTask<()>,
+}
+
 impl CaptureSql {
     fn start(
         &mut self,
         authority: super::super::resource::CaptureAuthority,
         command: plurx_core::live_tv_resource::Command,
+        admission: &TransportAdmission,
     ) -> Result<(), super::LiveTvError> {
         if self.authority.is_some() {
             return Err(super::LiveTvError::Conflict(
@@ -683,6 +762,8 @@ impl CaptureSql {
             ));
         };
         self.proposed_ingest_id = Some(ingest_id.clone());
+        self.transport_gate = Some(Arc::clone(&admission.gate));
+        let admission = admission.clone();
         self.authority = Some(authority.clone());
         let output = Arc::clone(&self.claim_result);
         #[cfg(test)]
@@ -695,6 +776,7 @@ impl CaptureSql {
             #[cfg(test)]
             hooks.before_claim.pause().await;
             let result = authority.execute(command).await;
+            drop(admission);
             #[cfg(test)]
             hooks.after_claim.pause().await;
             #[cfg(test)]
@@ -788,13 +870,27 @@ impl CaptureSql {
                 .as_ref()
                 .expect("registered original SQL authority")
                 .clone();
-            let unopened = self.new_ingest_epoch.and_then(|epoch| {
-                if self.transport != CaptureTransportCustody::Pending {
-                    return None;
-                }
-                self.transport = CaptureTransportCustody::NeverOpened;
-                self.proposed_ingest_id.clone().map(|id| (id, epoch))
-            });
+            if let Some(((id, epoch), gate)) = self
+                .proposed_ingest_id
+                .clone()
+                .zip(self.new_ingest_epoch)
+                .zip(self.transport_gate.clone())
+            {
+                // Writer settlement may be needed to release a local slot a
+                // pending same-channel start is waiting on. Keep it separate
+                // from waiting for that start's shared admission guard.
+                let custody = Arc::clone(&self.transport);
+                let authority = authority.clone();
+                let release = OriginalTask::default();
+                let (enter, registered) = oneshot::channel();
+                release.install(tokio::spawn(async move {
+                    if registered.await.is_ok() {
+                        settle_unopened(&gate, &custody, &authority, &id, Some(epoch)).await;
+                    }
+                }));
+                self.transport_release = Some(release);
+                let _ = enter.send(());
+            }
             let command = Command::DetachCapture {
                 recording_id: recording.to_owned(),
                 epoch,
@@ -808,22 +904,13 @@ impl CaptureSql {
                 if registered.await.is_err() {
                     return;
                 }
-                let detach = async {
-                    #[cfg(test)]
-                    hooks.before_detach.pause().await;
-                    let result = authority.execute(command).await;
-                    #[cfg(test)]
-                    hooks.after_detach.pause().await;
-                    #[cfg(test)]
-                    let result = hooks.finish_detach(result);
-                    result
-                };
-                let release = async {
-                    if let Some((id, epoch)) = unopened {
-                        authority.settle_unopened_transport(&id, epoch).await;
-                    }
-                };
-                let (result, ()) = tokio::join!(detach, release);
+                #[cfg(test)]
+                hooks.before_detach.pause().await;
+                let result = authority.execute(command).await;
+                #[cfg(test)]
+                hooks.after_detach.pause().await;
+                #[cfg(test)]
+                let result = hooks.finish_detach(result);
                 *output
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
@@ -844,6 +931,12 @@ impl CaptureSql {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             Some(Ok(Outcome::Applied | Outcome::Absent | Outcome::Fenced))
         )
+    }
+
+    fn transport_settled(&self) -> bool {
+        self.transport_release
+            .as_ref()
+            .is_none_or(|release| release.observe() == JoinState::Joined)
     }
 }
 
@@ -867,10 +960,25 @@ pub(super) struct CaptureLease {
     entry: Arc<CaptureEntry>,
 }
 impl CaptureLease {
+    #[cfg(test)]
     pub(super) async fn claim(
         &self,
         authority: super::super::resource::CaptureAuthority,
         command: plurx_core::live_tv_resource::Command,
+    ) -> Result<plurx_core::live_tv_resource::Capture, super::LiveTvError> {
+        self.claim_with_admission(
+            authority,
+            command,
+            &TransportAdmission::new(Arc::new(RwLock::new(()))).await,
+        )
+        .await
+    }
+
+    pub(super) async fn claim_with_admission(
+        &self,
+        authority: super::super::resource::CaptureAuthority,
+        command: plurx_core::live_tv_resource::Command,
+        admission: &TransportAdmission,
     ) -> Result<plurx_core::live_tv_resource::Capture, super::LiveTvError> {
         if !self.demand_alive()
             || self.entry.acquisition_done.load(Ordering::Acquire)
@@ -884,7 +992,7 @@ impl CaptureLease {
             .sql
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .start(authority, command)?;
+            .start(authority, command, admission)?;
         loop {
             let result = self
                 .entry
@@ -967,6 +1075,10 @@ struct TransportOriginal {
 pub(crate) struct CaptureOwners {
     entries: Mutex<Vec<CaptureRecord>>,
     transports: Mutex<Vec<TransportOriginal>>,
+    viewer_openings: Mutex<Vec<ViewerOpening>>,
+    #[cfg(test)]
+    viewer_reserve_fault: Mutex<Option<ViewerReserveFault>>,
+    channel_admissions: Mutex<HashMap<String, Weak<RwLock<()>>>>,
     finalizers: Mutex<Vec<FinalizerRecord>>,
     stops: Mutex<Vec<String>>,
     sealed: AtomicBool,
@@ -979,6 +1091,10 @@ impl CaptureOwners {
         let root = Arc::new(Self {
             entries: Mutex::new(Vec::with_capacity(CAPTURE_SLOTS)),
             transports: Mutex::new(Vec::with_capacity(TRANSPORT_SLOTS)),
+            viewer_openings: Mutex::new(Vec::with_capacity(VIEWER_OPENING_SLOTS)),
+            #[cfg(test)]
+            viewer_reserve_fault: Mutex::default(),
+            channel_admissions: Mutex::new(HashMap::new()),
             finalizers: Mutex::new(Vec::with_capacity(CAPTURE_SLOTS)),
             stops: Mutex::new(Vec::with_capacity(CAPTURE_SLOTS)),
             sealed: AtomicBool::new(false),
@@ -1191,6 +1307,139 @@ impl CaptureOwners {
                         || !e.acquisition_done.load(Ordering::Acquire))
             })
     }
+    pub(in crate::live_tv) async fn transport_admission(
+        &self,
+        channel: &str,
+    ) -> TransportAdmission {
+        let gate = {
+            let mut channels = self
+                .channel_admissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            channels.retain(|_, gate| gate.strong_count() > 0);
+            if let Some(gate) = channels.get(channel).and_then(Weak::upgrade) {
+                gate
+            } else {
+                let gate = Arc::new(RwLock::new(()));
+                channels.insert(channel.to_owned(), Arc::downgrade(&gate));
+                gate
+            }
+        };
+        TransportAdmission::new(gate).await
+    }
+
+    pub(in crate::live_tv) fn reserve_viewer_opening(
+        &self,
+        authority: super::super::resource::CaptureAuthority,
+        reserve: plurx_core::live_tv_resource::Reserve,
+        admission: &TransportAdmission,
+        deadline: tokio::time::Instant,
+    ) -> Result<(oneshot::Receiver<SqlResult>, DropGuard), super::LiveTvError> {
+        use plurx_core::error::StoreError;
+        use plurx_core::live_tv_resource::{Command, Outcome, Record};
+
+        let mut openings = self
+            .viewer_openings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.sealed.load(Ordering::Acquire) || openings.len() >= VIEWER_OPENING_SLOTS {
+            return Err(super::LiveTvError::Capacity(
+                "original viewer reservations are still settling".into(),
+            ));
+        }
+        let custody = Arc::new(Mutex::new(CaptureTransportCustody::Pending));
+        let finished_demand = CancellationToken::new();
+        let id = reserve.ingest_id.clone();
+        let worker = reserve.worker.clone();
+        let task = OriginalTask::default();
+        let (result, observe) = oneshot::channel();
+        let (enter, registered) = oneshot::channel();
+        let lease = finished_demand.clone().drop_guard();
+        let original_custody = Arc::clone(&custody);
+        let original_demand = finished_demand.clone();
+        let original_id = id.clone();
+        let initial_admission = admission.clone();
+        let gate = Arc::clone(&admission.gate);
+        #[cfg(test)]
+        let fault = self
+            .viewer_reserve_fault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        task.install(tokio::spawn(async move {
+            if registered.await.is_err() {
+                return;
+            }
+            if deadline <= tokio::time::Instant::now() {
+                let _ = result.send(Err(StoreError::Task(
+                    "original viewer Reserve exceeded its deadline".into(),
+                )));
+                return;
+            }
+            let reserve = async {
+                #[cfg(test)]
+                if matches!(fault, Some(ViewerReserveFault::BeforeStore)) {
+                    return Err(StoreError::Task("test Reserve read unavailable".into()));
+                }
+                let outcome = authority.execute(Command::Reserve(reserve)).await;
+                #[cfg(test)]
+                if outcome.is_ok() {
+                    match fault {
+                        Some(ViewerReserveFault::AfterCommit) => {
+                            return Err(StoreError::Task("test Reserve reply lost".into()));
+                        }
+                        Some(ViewerReserveFault::PanicAfterCommit) => {
+                            panic!("test Reserve panic after commit");
+                        }
+                        _ => {}
+                    }
+                }
+                outcome
+            };
+            // Only this future may submit Reserve. Cancellation, panic or
+            // timeout can leave its submitted CAS in flight at the Store.
+            let outcome = tokio::select! {
+                biased;
+                _ = original_demand.cancelled() =>
+                    Err(StoreError::Task("original viewer Reserve was cancelled".into())),
+                outcome = tokio::time::timeout_at(
+                    deadline, AssertUnwindSafe(reserve).catch_unwind()
+                ) => match outcome {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(_)) => Err(StoreError::Task("original viewer Reserve panicked".into())),
+                    Err(_) => Err(StoreError::Task(
+                        "original viewer Reserve exceeded its deadline".into(),
+                    )),
+                },
+            };
+            drop(initial_admission);
+            let epoch = match &outcome {
+                Ok(Outcome::Record(Record::Start(start)))
+                    if start.ingest_id.as_ref() == Some(&original_id)
+                        && start.worker.as_ref() == Some(&authority.worker) =>
+                {
+                    Some(start.epoch)
+                }
+                _ => None,
+            };
+            let may_have_reserved = epoch.is_some() || outcome.is_err();
+            let _ = result.send(outcome);
+            if may_have_reserved {
+                original_demand.cancelled().await;
+                settle_unopened(&gate, &original_custody, &authority, &original_id, epoch).await;
+            }
+        }));
+        openings.push(ViewerOpening {
+            id,
+            worker,
+            custody,
+            finished_demand,
+            task,
+        });
+        let _ = enter.send(());
+        Ok((observe, lease))
+    }
+
     /// Called with the exact Store ingest before renewal or any poll of its
     /// HTTP body. Serialize the handoff with the creating capture's cleanup.
     /// If cleanup has already removed its entry, Release committed first and
@@ -1199,12 +1448,28 @@ impl CaptureOwners {
         &self,
         ingest: &plurx_core::live_tv_resource::Ingest,
     ) -> bool {
+        {
+            let viewers = self
+                .viewer_openings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(viewer) = viewers
+                .iter()
+                .find(|viewer| viewer.id == ingest.id && viewer.worker == ingest.worker)
+            {
+                return viewer
+                    .custody
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_for_worker();
+            }
+        }
         let entries = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for entry in entries.iter() {
-            let mut sql = entry
+            let sql = entry
                 .sql
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1214,11 +1479,11 @@ impl CaptureOwners {
                     .as_ref()
                     .is_some_and(|a| a.worker == ingest.worker)
             {
-                if sql.transport != CaptureTransportCustody::Pending {
-                    return false;
-                }
-                sql.transport = CaptureTransportCustody::Worker;
-                return true;
+                return sql
+                    .transport
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_for_worker();
             }
         }
         true
@@ -1258,6 +1523,10 @@ impl CaptureOwners {
         Ok(cell)
     }
     fn drive(&self) {
+        self.viewer_openings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|opening| opening.task.observe() != JoinState::Joined);
         let mut entries = self
             .entries
             .lock()
@@ -1308,6 +1577,10 @@ impl CaptureOwners {
                 && e.acquisition_done.load(Ordering::Acquire)
                 && exclusive
                 && writer_destroyed
+                && e.sql
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .transport_settled()
             {
                 let CaptureRecord {
                     entry,
@@ -1420,7 +1693,16 @@ impl CaptureOwners {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert(deadline);
-        self.sealed.store(true, Ordering::Release);
+        {
+            let viewers = self
+                .viewer_openings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.sealed.store(true, Ordering::Release);
+            for viewer in viewers.iter() {
+                viewer.finished_demand.cancel();
+            }
+        }
         for e in entries.iter() {
             e.stopped.store(true, Ordering::Release);
             e.cancel.cancel();
@@ -1467,7 +1749,16 @@ impl CaptureOwners {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .is_empty()
             };
-            let empty = entries_empty && finalizers_empty && transports_empty && stops_empty;
+            let viewers_empty = self
+                .viewer_openings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+            let empty = entries_empty
+                && finalizers_empty
+                && transports_empty
+                && stops_empty
+                && viewers_empty;
             if empty {
                 self.stopping.store(true, Ordering::Release);
                 if self.driver.observe() == JoinState::Joined {
@@ -1500,6 +1791,13 @@ impl Drop for CaptureOwners {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !finalizers.is_empty() {
             std::mem::forget(std::mem::take(finalizers));
+        }
+        let viewers = self
+            .viewer_openings
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !viewers.is_empty() {
+            std::mem::forget(std::mem::take(viewers));
         }
         let tasks = self
             .transports

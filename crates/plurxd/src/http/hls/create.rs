@@ -185,7 +185,7 @@ pub(super) struct AdaptiveOriginPrepared {
 }
 
 #[cfg(target_os = "linux")]
-fn original_adopt_unproven(message: &str) -> ApiError {
+fn original_adopt_unproven(message: impl Into<String>) -> ApiError {
     ApiError::typed(
         StatusCode::SERVICE_UNAVAILABLE,
         "adaptive_adopt_unproven",
@@ -346,24 +346,22 @@ async fn adopt_adaptive_origin(
                     &selected.claim.binding.principal,
                 )
                 .await
-                .map_err(|error| session_store_error("reading adaptive Winner", error))?
-                .ok_or_else(|| {
-                    ApiError::ServiceUnavailable("adaptive Winner disappeared".into())
-                })?;
+                .map_err(|error| {
+                    original_adopt_unproven(format!("reading adaptive Winner: {error}"))
+                })?
+                .ok_or_else(|| original_adopt_unproven("adaptive Winner disappeared"))?;
             let attempt = status
                 .attempts
                 .iter()
                 .find(|row| row.key == selected.claim.key)
-                .ok_or_else(|| {
-                    ApiError::ServiceUnavailable("adaptive Winner attempt disappeared".into())
-                })?;
+                .ok_or_else(|| original_adopt_unproven("adaptive Winner attempt disappeared"))?;
             if status.binding != selected.claim.binding
                 || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
                 || attempt.phase != AttemptPhase::Winner
                 || attempt.worker.as_ref() != Some(&selected.worker)
             {
-                return Err(ApiError::ServiceUnavailable(
-                    "adaptive Winner changed before Adopt".into(),
+                return Err(original_adopt_unproven(
+                    "adaptive Winner changed before Adopt",
                 ));
             }
             (status.sequence, attempt.sequence)
@@ -390,9 +388,7 @@ async fn adopt_adaptive_origin(
         .ok()
         .filter(|remaining| *remaining > 0)
         .map(|remaining| tokio::time::Instant::now() + Duration::from_millis(remaining))
-        .ok_or_else(|| {
-            ApiError::ServiceUnavailable("adaptive Adopt original deadline expired".into())
-        })?;
+        .ok_or_else(|| original_adopt_unproven("adaptive Adopt original deadline expired"))?;
     let deadline = deadline.min(worker_deadline);
     let first_reply_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(5));
     let mut attached = false;
@@ -406,7 +402,7 @@ async fn adopt_adaptive_origin(
                 state.cluster.authority(),
                 deadline.into_std(),
             )
-            .map_err(ApiError::ServiceUnavailable)?;
+            .map_err(original_adopt_unproven)?;
         match tokio::time::timeout_at(first_reply_deadline, receiver).await {
             Ok(Ok(Ok(start)))
                 if start.session_id.to_string() == activation.session_id
@@ -415,8 +411,8 @@ async fn adopt_adaptive_origin(
                 attached = true
             }
             Ok(Ok(Ok(_))) => {
-                return Err(ApiError::ServiceUnavailable(
-                    "adaptive worker attached a different session".into(),
+                return Err(original_adopt_unproven(
+                    "adaptive worker attached a different session",
                 ))
             }
             Ok(Ok(Err(error))) if error.adopt_authority_lost() => {
@@ -424,7 +420,7 @@ async fn adopt_adaptive_origin(
                     "the original adaptive worker lost serving authority during Adopt",
                 ));
             }
-            Ok(Ok(Err(error))) => return Err(ApiError::ServiceUnavailable(error.into_string())),
+            Ok(Ok(Err(error))) => return Err(original_adopt_unproven(error.into_string())),
             Ok(Err(_)) | Err(_) => {} // The registered original task may still complete.
         }
     } else {
@@ -462,10 +458,10 @@ async fn adopt_adaptive_origin(
                 &selected.claim.binding.principal,
             )
             .await
-            .map_err(|error| session_store_error("reconciling original adaptive Adopt", error))?
-            .ok_or_else(|| {
-                ApiError::ServiceUnavailable("adaptive Adopt request disappeared".into())
-            })?;
+            .map_err(|error| {
+                original_adopt_unproven(format!("reconciling original adaptive Adopt: {error}"))
+            })?
+            .ok_or_else(|| original_adopt_unproven("adaptive Adopt request disappeared"))?;
         let original = status
             .attempts
             .iter()
@@ -474,8 +470,8 @@ async fn adopt_adaptive_origin(
             || status.winner_attempt_id != Some(selected.claim.key.attempt_id)
             || original.is_none_or(|row| row.worker.as_ref() != Some(&selected.worker))
         {
-            return Err(ApiError::ServiceUnavailable(
-                "adaptive original Adopt lost its binding".into(),
+            return Err(original_adopt_unproven(
+                "adaptive original Adopt lost its binding",
             ));
         }
         let local = if selected.claim.key.worker_node_id == state.node_id {
@@ -501,7 +497,12 @@ async fn adopt_adaptive_origin(
                 .await
             {
                 Ok(reply) if reply.status == reqwest::StatusCode::OK => {
-                    let reply: serde_json::Value = serde_json::from_slice(&reply.body)?;
+                    let reply: serde_json::Value =
+                        serde_json::from_slice(&reply.body).map_err(|_| {
+                            original_adopt_unproven(
+                                "adaptive peer returned an invalid original Adopt status",
+                            )
+                        })?;
                     reply.get("version").and_then(serde_json::Value::as_u64)
                         == Some(u64::from(crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION))
                         && reply.get("local").and_then(serde_json::Value::as_str) == Some("adopted")
@@ -517,8 +518,8 @@ async fn adopt_adaptive_origin(
                             .is_some_and(|row| row == status)
                 }
                 Ok(reply) if reply.status.is_client_error() => {
-                    return Err(ApiError::ServiceUnavailable(
-                        "adaptive peer refused original Adopt status".into(),
+                    return Err(original_adopt_unproven(
+                        "adaptive peer refused original Adopt status",
                     ));
                 }
                 Ok(_)
@@ -527,8 +528,8 @@ async fn adopt_adaptive_origin(
                     | crate::http::peer_transport::PeerTransportError::Unreachable,
                 ) => false,
                 Err(_) => {
-                    return Err(ApiError::ServiceUnavailable(
-                        "adaptive original Adopt status could not be verified".into(),
+                    return Err(original_adopt_unproven(
+                        "adaptive original Adopt status could not be verified",
                     ));
                 }
             }
@@ -569,8 +570,8 @@ async fn adopt_adaptive_origin(
         .await;
     }
     if !attached {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive original Adopt remains durably owned and unpublished".into(),
+        return Err(original_adopt_unproven(
+            "adaptive original Adopt remains durably owned and unpublished",
         ));
     }
     // An ownership proof before the route is served: an authority read,
@@ -581,15 +582,15 @@ async fn adopt_adaptive_origin(
         &activation.session_id,
     )
     .await
-    .map_err(|error| session_store_error("reading adaptive adopted route", error))?
-    .ok_or_else(|| ApiError::ServiceUnavailable("adaptive adopted route is absent".into()))?;
+    .map_err(|error| original_adopt_unproven(format!("reading adaptive adopted route: {error}")))?
+    .ok_or_else(|| original_adopt_unproven("adaptive adopted route is absent"))?;
     // The original worker publishes its own Adopt after attaching, before
     // it reports `adopted`; the route carries the attempt's ordinal epoch.
     if !route_matches_adoption(&route, &activation, &selected.claim.key)
         || route.publication_ready_at_ms != 0
     {
-        return Err(ApiError::ServiceUnavailable(
-            "adaptive adopted route differs from original activation".into(),
+        return Err(original_adopt_unproven(
+            "adaptive adopted route differs from original activation",
         ));
     }
     state.media_sessions.cache_route(route).await;
@@ -685,6 +686,7 @@ pub(super) async fn prepare_adaptive_origin(
     funded.recipe.incarnation_id = route_id.to_string();
     funded.recipe.request.request_id = Some(funded.recipe.incarnation_id.clone());
     if !funded.recipe.is_valid()
+        || !purpose.accepts_recipe(&funded.recipe)
         || funded.recipe.source_size != source.size
         || funded.recipe.source_mtime != source.mtime
     {
@@ -714,10 +716,7 @@ pub(super) async fn prepare_adaptive_origin(
     }
     if context.is_none() {
         let source_scope = if supports_source_scope
-            && matches!(
-                purpose,
-                crate::media_sessions::AdaptivePreparePurpose::Create
-            )
+            && purpose.is_create()
             && funded.recipe.finite_service_request(snapshot).is_some()
         {
             Some(
@@ -6448,6 +6447,8 @@ async fn create_with_purpose_attempt(
         if !start_plan
             .as_deref()
             .is_some_and(super::start_plan::StartPlan::bounded_origin)
+            || !crate::media_sessions::AdaptivePreparePurpose::WholePlannerCreate
+                .accepts_recipe(&remote_request)
         {
             return false;
         }
@@ -6693,9 +6694,13 @@ async fn create_with_purpose_attempt(
         #[cfg(target_os = "linux")]
         let software_offer = adaptive_software_offers.get(&candidate);
         #[cfg(target_os = "linux")]
+        let whole_planner_offer = software_offer
+            .filter(|_| !exact_fel && cfg!(all(target_arch = "x86_64", target_env = "gnu")))
+            .and_then(Option::as_ref);
+        #[cfg(target_os = "linux")]
         let adaptive_quote =
             if initial_hardware_cutoff.is_none() && (exact_fel || software_offer.is_some()) {
-                if let Some(Some(quote)) = software_offer.filter(|_| !exact_fel) {
+                if let Some(quote) = whole_planner_offer {
                     Some(quote.clone())
                 } else {
                     tokio::time::timeout_at(
@@ -6724,6 +6729,12 @@ async fn create_with_purpose_attempt(
         }
         #[cfg(target_os = "linux")]
         if let Some(quote) = adaptive_quote {
+            use crate::media_sessions::AdaptivePreparePurpose;
+            let purpose = if whole_planner_offer.is_some() {
+                AdaptivePreparePurpose::WholePlannerCreate
+            } else {
+                AdaptivePreparePurpose::Create
+            };
             // A peer this create could never grant is passed over BEFORE
             // Claim or Register, so no remote P/M is charged and the next
             // candidate -- local included -- places exactly as it would
@@ -6761,7 +6772,7 @@ async fn create_with_purpose_attempt(
                         recorded_ask_revision,
                         original_claim_deadline_ms,
                         placement_deadline,
-                        crate::media_sessions::AdaptivePreparePurpose::Create,
+                        purpose,
                     ),
                 )
                 .await;

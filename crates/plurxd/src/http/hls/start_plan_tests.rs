@@ -82,6 +82,11 @@ async fn bounded_create_capacity_fallback_keeps_the_ordinary_plan_out_of_adaptiv
         )
         .await
         .expect("persist input outside this planner projection");
+    let stale = confirm_unbound_remote(&applied, &plan)
+        .await
+        .expect_err("oversized Authority input cannot confirm the original view");
+    assert_eq!(stale.code(), Some("quality_catalog_unavailable"));
+    assert!(applied.floor_noted(AppliedTable::Files));
     let fallback = bounded_ingress_plan(&applied, file, None)
         .await
         .expect("ordinary planning after bounded capacity refusal")
@@ -95,6 +100,14 @@ async fn bounded_create_capacity_fallback_keeps_the_ordinary_plan_out_of_adaptiv
     assert!(!fallback.bounded_origin());
     assert!(!fallback.allows_exact_fel());
     assert!(ordinary.allows_exact_fel());
+
+    let unavailable_funding = ordinary_after_bounded_refusal(&applied, file)
+        .await
+        .expect("ordinary planning after origin funding refusal")
+        .expect("existing source");
+    assert_eq!(unavailable_funding.binding, ordinary.binding);
+    assert!(!unavailable_funding.bounded_origin());
+    assert!(!unavailable_funding.allows_exact_fel());
 }
 
 /// The ingress plans once from its view; an owner at the same revision

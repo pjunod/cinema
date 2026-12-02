@@ -3231,7 +3231,6 @@ fn ready_adaptive_worker_quote(state: &AppState) -> Option<AdaptiveWorkerQuote> 
             owner_id: runtime.owner().owner_id,
             serving_generation: serving.loss_generation,
         })
-        .filter(AdaptiveWorkerQuote::valid)
 }
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
@@ -3676,7 +3675,7 @@ async fn base_local_offer(
             .as_ref()
             .is_some_and(|runtime| runtime.whole_planner_capable(request.decoder == "hevc"))
     {
-        ready_adaptive_worker_quote(state)
+        ready_adaptive_worker_quote(state).filter(AdaptiveWorkerQuote::valid)
     } else {
         None
     };

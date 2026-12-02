@@ -4336,8 +4336,8 @@ impl LiveTvManager {
             .await?;
         }
         // A refused replay is not authority to fail the original operation.
-        // Spawned workers close their own claim; reservations that never
-        // spawned expire through the ledger's bounded pending-start window.
+        // The original reservation keeps custody until a tuner worker takes
+        // it or the node settles its exact never-open ingest.
         if result.is_err() {
             self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
         }
@@ -4415,12 +4415,21 @@ impl LiveTvManager {
             .acquire_protected_playback_lane((started + STARTUP_TIMEOUT).into_std())
             .await
             .map_err(|reason| LiveTvError::OwnerUnavailable(reason.into()))?;
-        self.resource_start(
-            &request,
-            &device_id,
-            config.max_sessions.min(snapshot.device.tuner_count),
+        let (admission, viewer_reservation, ingest_id, ingest_epoch) = tokio::time::timeout_at(
+            started + STARTUP_TIMEOUT,
+            self.resource_start_original(
+                &request,
+                &device_id,
+                config.max_sessions.min(snapshot.device.tuner_count),
+                started + STARTUP_TIMEOUT,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| {
+            LiveTvError::StartupTimeout(
+                "the tuner reservation exceeded the live-TV startup deadline".into(),
+            )
+        })??;
 
         let random = uuid::Uuid::new_v4().to_string();
         let capability = format!(
@@ -4627,6 +4636,7 @@ impl LiveTvManager {
             let _ = tokio::time::timeout_at(budget, leaving.closed()).await;
         };
         if let Some(existing) = raced_session {
+            drop((admission, viewer_reservation));
             if !same_start(&existing.request, &request) {
                 return Err(LiveTvError::Conflict(
                     "the live-TV request id was replayed with different fields".into(),
@@ -4646,9 +4656,13 @@ impl LiveTvManager {
             self.spawn_transport_worker(
                 &transport,
                 client,
+                (admission, Some(viewer_reservation)),
+                (&ingest_id, ingest_epoch),
                 #[cfg(target_os = "linux")]
                 transport_protection,
             );
+        } else {
+            drop((admission, viewer_reservation));
         }
 
         let manager = Arc::downgrade(self);

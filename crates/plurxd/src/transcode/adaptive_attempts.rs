@@ -357,8 +357,11 @@ pub(crate) struct PreparedAdaptiveWorkerRecipe {
 }
 
 fn preflight_attempt_payload(
-    request: &crate::media_sessions::AdaptiveAttemptPrepareV1,
+    request: &mut crate::media_sessions::AdaptiveAttemptPrepareV1,
 ) -> Result<(), String> {
+    if !request.is_valid() {
+        return Err("invalid original adaptive preparation".into());
+    }
     if claim_requested_heap_bytes(&request.claim).is_none_or(|n| n > attempt_root::CLAIM_BYTES)
         || request
             .recipe
@@ -369,7 +372,7 @@ fn preflight_attempt_payload(
             "adaptive request actual heap capacities exceed the paid pre-P root partitions".into(),
         );
     }
-    Ok(())
+    request.verify_original_intent()
 }
 
 fn checked_caps(capacities: impl IntoIterator<Item = usize>) -> Option<usize> {
@@ -1909,6 +1912,7 @@ impl super::TranscodeManager {
         String,
     > {
         if !envelope.is_valid()
+            || !purpose.accepts_recipe(envelope)
             || envelope.principal != claim.binding.principal
             || envelope.request.file_id <= 0
             || envelope.request.playback_id != claim.binding.playback_id
@@ -1936,36 +1940,48 @@ impl super::TranscodeManager {
         {
             return Err("adaptive local principal is no longer present".into());
         }
-        use plurx_core::store::BoundedPlaybackPlanningSnapshot;
-        let snapshot = match self
-            .store
-            .bounded_playback_planning_snapshot(
-                envelope.request.file_id,
-                &super::QUALITY_PLANNING_KEYS,
-            )
-            .await
-            .map_err(|error| format!("reading adaptive source planning row: {error}"))?
-        {
-            BoundedPlaybackPlanningSnapshot::Found(snapshot) => *snapshot,
-            BoundedPlaybackPlanningSnapshot::Missing => {
-                return Err("adaptive source file is absent".into());
-            }
-            BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
-                if envelope.request.is_exact_adaptive_fel()
-                    || purpose == AdaptivePreparePurpose::DeferredFel
-                {
+        let whole_planner = purpose == AdaptivePreparePurpose::WholePlannerCreate;
+        let processed = envelope.request.is_exact_adaptive_fel()
+            || purpose == AdaptivePreparePurpose::DeferredFel;
+        let read_error = |error| format!("reading adaptive source planning row: {error}");
+        let snapshot = if whole_planner || processed {
+            use plurx_core::store::BoundedPlaybackPlanningSnapshot;
+            match self
+                .store
+                .bounded_playback_planning_snapshot(
+                    envelope.request.file_id,
+                    &super::QUALITY_PLANNING_KEYS,
+                )
+                .await
+                .map_err(read_error)?
+            {
+                BoundedPlaybackPlanningSnapshot::Found(snapshot) => *snapshot,
+                BoundedPlaybackPlanningSnapshot::Missing => {
+                    return Err("adaptive source file is absent".into());
+                }
+                BoundedPlaybackPlanningSnapshot::CapacityExceeded if processed => {
                     return Err(super::vod_refusal_error(
                         crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
                         "adaptive source planning row exceeds the bounded projection",
                     ));
                 }
-                *entry
-                    .trial_refusal
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(plurx_core::resource_policy::TrialRefusal::UnknownBounds);
-                return Err("adaptive source planning row exceeds the bounded projection".into());
+                BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
+                    *entry
+                        .trial_refusal
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(plurx_core::resource_policy::TrialRefusal::UnknownBounds);
+                    return Err(
+                        "adaptive source planning row exceeds the bounded projection".into(),
+                    );
+                }
             }
+        } else {
+            self.store
+                .playback_planning_snapshot(envelope.request.file_id, &super::QUALITY_PLANNING_KEYS)
+                .await
+                .map_err(read_error)?
+                .ok_or("adaptive source file is absent")?
         };
         if snapshot.file.id != envelope.request.file_id
             || snapshot.file.size != envelope.source_size
@@ -1985,7 +2001,21 @@ impl super::TranscodeManager {
         if planning_snapshot_requested_heap_bytes(&snapshot)
             .is_none_or(|bytes| bytes > attempt_root::SNAPSHOT_BYTES)
         {
+            if processed {
+                return Err(super::vod_refusal_error(
+                    crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+                    "adaptive source planning row exceeds the paid pre-P snapshot partition",
+                ));
+            }
             return Err("adaptive planning snapshot exceeds the paid pre-P root partition".into());
+        }
+        #[cfg(all(target_arch = "x86_64", target_env = "gnu"))]
+        if whole_planner
+            && self.resource_runtime.as_ref().is_none_or(|runtime| {
+                !runtime.whole_planner_capable(snapshot.file.video_codec.as_deref() == Some("hevc"))
+            })
+        {
+            return Err("adaptive whole-planner startup capability is unavailable".into());
         }
         let application_metadata_bytes = planning_application_metadata_bytes(
             envelope,
@@ -2009,8 +2039,6 @@ impl super::TranscodeManager {
         // This one call is the P boundary supplied by the core fixed-probe
         // integration. It reserves P/M before opening either original source
         // or executable, and returns the same charged M while retaining P.
-        let use_worker =
-            purpose == AdaptivePreparePurpose::Create && !envelope.request.is_exact_adaptive_fel();
         let (report, requested_bytes) = self
             .admit_adaptive_fixed_probe(
                 entry,
@@ -2019,7 +2047,7 @@ impl super::TranscodeManager {
                 application_metadata_bytes,
                 deadline,
                 remote_grant,
-                use_worker,
+                whole_planner,
             )
             .await?;
         Ok((snapshot, settings, report, requested_bytes))
@@ -2035,9 +2063,9 @@ impl super::TranscodeManager {
     )]
     pub(super) async fn prepare_adaptive_worker_recipe(
         &self,
-        _state: &crate::state::AppState,
         envelope: &mut crate::media_sessions::RemoteStartRequest,
         claim: &AttemptClaim,
+        purpose: AdaptivePreparePurpose,
         entry: &AttemptRef,
         coordinator_frame_bytes: usize,
         deadline: std::time::Instant,
@@ -2047,7 +2075,7 @@ impl super::TranscodeManager {
             .prepare_adaptive_worker_inputs(
                 envelope,
                 claim,
-                AdaptivePreparePurpose::Create,
+                purpose,
                 entry,
                 coordinator_frame_bytes,
                 deadline,
@@ -2066,7 +2094,7 @@ impl super::TranscodeManager {
                 report,
                 envelope.finite_placement_observation_key(&snapshot),
                 #[cfg(target_arch = "x86_64")]
-                if cfg!(target_env = "gnu") {
+                if purpose == AdaptivePreparePurpose::WholePlannerCreate {
                     Some((entry, deadline, &mut copy_video))
                 } else {
                     None
@@ -2115,7 +2143,7 @@ impl super::TranscodeManager {
     /// an entry, start a coordinator, or turn a peer timestamp into permission.
     pub(crate) async fn replay_registered_adaptive_prepare(
         &self,
-        request: &crate::media_sessions::AdaptiveAttemptPrepareV1,
+        request: &mut crate::media_sessions::AdaptiveAttemptPrepareV1,
     ) -> Result<Option<AdaptivePrepareReplay>, AdaptivePrepareError> {
         if !request.is_valid() {
             return Err("invalid original adaptive preparation".into());
@@ -2124,6 +2152,7 @@ impl super::TranscodeManager {
         let Some(existing) = self.adaptive_attempts.get(attempt_id) else {
             return Ok(None);
         };
+        request.verify_original_intent()?;
         if existing.worker_instance_id() != request.claim.worker_instance_id
             || existing.serving_generation() != request.claim.serving_generation
         {
@@ -2150,11 +2179,12 @@ impl super::TranscodeManager {
 
     pub(crate) async fn replay_remote_adaptive_registration(
         &self,
-        request: &crate::media_sessions::AdaptiveAttemptPrepareV1,
+        request: &mut crate::media_sessions::AdaptiveAttemptPrepareV1,
     ) -> Result<Option<AdaptiveRemoteRegistrationStart>, String> {
         let Some(entry) = self.adaptive_attempts.get(request.claim.key.attempt_id) else {
             return Ok(None);
         };
+        request.verify_original_intent()?;
         self.verify_adaptive_claim_for_phases(
             &request.claim,
             &[AttemptPhase::Provisional, AttemptPhase::Prepared],
@@ -2212,10 +2242,10 @@ impl super::TranscodeManager {
     pub(crate) async fn begin_remote_adaptive_registration(
         self: &Arc<Self>,
         state: crate::state::AppState,
-        request: crate::media_sessions::AdaptiveAttemptPrepareV1,
+        mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptiveRemoteRegistrationStart, String> {
-        preflight_attempt_payload(&request)?;
+        preflight_attempt_payload(&mut request)?;
         self.verify_adaptive_claim(&request.claim, request.purpose)
             .await
             .map_err(str::to_owned)?;
@@ -2380,12 +2410,15 @@ impl super::TranscodeManager {
     pub(crate) async fn begin_adaptive_prepare(
         self: &Arc<Self>,
         state: crate::state::AppState,
-        request: crate::media_sessions::AdaptiveAttemptPrepareV1,
+        mut request: crate::media_sessions::AdaptiveAttemptPrepareV1,
         deadline: std::time::Instant,
         restart_admission: crate::serving_fence::RestartAdmission,
     ) -> Result<AdaptivePrepareStart, AdaptivePrepareError> {
-        preflight_attempt_payload(&request)?;
-        if let Some(replay) = self.replay_registered_adaptive_prepare(&request).await? {
+        preflight_attempt_payload(&mut request)?;
+        if let Some(replay) = self
+            .replay_registered_adaptive_prepare(&mut request)
+            .await?
+        {
             return Ok(match replay {
                 AdaptivePrepareReplay::Prepared(reply) => AdaptivePrepareStart::Prepared(reply),
                 AdaptivePrepareReplay::Pending => AdaptivePrepareStart::Pending,
@@ -2537,9 +2570,9 @@ impl super::TranscodeManager {
         // No legacy prepare_vod_encoding_with_source or unowned FFprobe enters.
         let planned_result = self
             .prepare_adaptive_worker_recipe(
-                &state,
                 &mut request.recipe,
                 &request.claim,
+                request.purpose,
                 &entry,
                 coordinator_frame_bytes,
                 deadline,

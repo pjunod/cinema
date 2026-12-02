@@ -431,15 +431,10 @@ pub(crate) async fn confirm_unbound_remote(
             BoundedPlaybackPlanningSnapshot::Found(snapshot) => {
                 PlanningBinding::from_snapshot(&snapshot) == plan.binding
             }
-            BoundedPlaybackPlanningSnapshot::Missing => false,
-            BoundedPlaybackPlanningSnapshot::CapacityExceeded => {
-                close_planning_view(applied);
-                return Err(crate::http::error::ApiError::typed(
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "vod_planning_capacity_exceeded",
-                    "Authority planning inputs exceed the bounded Create capacity",
-                ));
-            }
+            // Authority cannot confirm the view's bounded binding. Use the
+            // established refutation so the next Create can plan at Authority.
+            BoundedPlaybackPlanningSnapshot::Missing
+            | BoundedPlaybackPlanningSnapshot::CapacityExceeded => false,
         }
     } else {
         uncapped().await?

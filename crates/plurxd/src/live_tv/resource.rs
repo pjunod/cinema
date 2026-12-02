@@ -89,27 +89,86 @@ impl LiveTvManager {
         }
     }
 
+    fn prepare_viewer_reserve(
+        &self,
+        request: &LiveTvStartRequest,
+        device_id: &str,
+        limit: u8,
+    ) -> Result<ledger::Reserve, LiveTvError> {
+        Ok(ledger::Reserve {
+            start: start_record(request, device_id, now_ms())?,
+            worker: self.resource_worker(),
+            ingest_id: uuid::Uuid::new_v4().simple().to_string(),
+            limit,
+        })
+    }
+
+    pub(super) async fn resource_start_original(
+        &self,
+        request: &LiveTvStartRequest,
+        device_id: &str,
+        limit: u8,
+        deadline: tokio::time::Instant,
+    ) -> Result<
+        (
+            dvr::capture_owner::TransportAdmission,
+            tokio_util::sync::DropGuard,
+            String,
+            i64,
+        ),
+        LiveTvError,
+    > {
+        let admission = self
+            .capture_owners
+            .transport_admission(&request.channel_id)
+            .await;
+        let reserve = self.prepare_viewer_reserve(request, device_id, limit)?;
+        let authority = CaptureAuthority {
+            store: Arc::clone(&self.store),
+            worker: reserve.worker.clone(),
+            #[cfg(test)]
+            at_ms: None,
+        };
+        let (observe, lease) = self
+            .capture_owners
+            .reserve_viewer_opening(authority, reserve, &admission, deadline)?;
+        let outcome = observe
+            .await
+            .map_err(|_| {
+                LiveTvError::OwnerUnavailable("original viewer reservation is unresolved".into())
+            })?
+            .map_err(store_error)?;
+        let start = self.finish_viewer_reserve(request, outcome).await?;
+        Ok((
+            admission,
+            lease,
+            start.ingest_id.ok_or_else(fenced)?,
+            start.epoch,
+        ))
+    }
+
+    // These tests seed already-authorized sessions with synthetic workers.
+    #[cfg(test)]
     pub(crate) async fn resource_start(
         &self,
         request: &LiveTvStartRequest,
         device_id: &str,
         limit: u8,
     ) -> Result<Start, LiveTvError> {
-        let now = now_ms();
-        let start = start_record(request, device_id, now)?;
+        let reserve = self.prepare_viewer_reserve(request, device_id, limit)?;
         let outcome = self
             .store
-            .live_tv_resource_command(
-                Command::Reserve(ledger::Reserve {
-                    start,
-                    worker: self.resource_worker(),
-                    ingest_id: uuid::Uuid::new_v4().simple().to_string(),
-                    limit,
-                }),
-                now,
-            )
+            .live_tv_resource_command(Command::Reserve(reserve), now_ms())
             .await
             .map_err(store_error)?;
+        self.finish_viewer_reserve(request, outcome).await
+    }
+
+    async fn finish_viewer_reserve(
+        &self,
+        request: &LiveTvStartRequest,
+        outcome: Outcome,
+    ) -> Result<Start, LiveTvError> {
         match outcome {
             Outcome::Record(Record::Start(start)) if !start.phase.terminal() => {
                 if start.worker.as_ref() != Some(&self.resource_worker()) {
@@ -292,7 +351,7 @@ impl TransportAuthority {
         settle_transport(
             self.store.as_ref(),
             &ingest.id,
-            ingest.epoch,
+            Some(ingest.epoch),
             &ingest.worker,
         )
         .await;
@@ -301,6 +360,8 @@ impl TransportAuthority {
     pub(super) async fn resource_transport_ingest(
         &self,
         transport: &dvr::DvrTransport,
+        ingest_id: &str,
+        epoch: i64,
     ) -> Result<(tokio::time::Instant, ledger::Ingest), LiveTvError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ledger::LEASE_MS as u64);
         let snapshot = tokio::time::timeout_at(
@@ -315,7 +376,9 @@ impl TransportAuthority {
             .into_iter()
             .find_map(|r| match r {
                 Record::Ingest(i)
-                    if i.device_id == transport.device_id
+                    if i.id == ingest_id
+                        && i.epoch == epoch
+                        && i.device_id == transport.device_id
                         && i.channel_id == transport.channel.id
                         && i.generation == transport.generation
                         && i.worker == self.worker =>
@@ -410,13 +473,19 @@ impl TransportAuthority {
 async fn settle_transport(
     store: &dyn ledger::LiveTvResourceStore,
     ingest_id: &str,
-    epoch: i64,
+    epoch: Option<i64>,
     worker: &Worker,
 ) {
-    let command = Command::Release {
-        ingest_id: ingest_id.to_owned(),
-        epoch,
-        worker: worker.clone(),
+    let command = match epoch {
+        Some(epoch) => Command::Release {
+            ingest_id: ingest_id.to_owned(),
+            epoch,
+            worker: worker.clone(),
+        },
+        None => Command::ReconcileUnopenedViewer {
+            ingest_id: ingest_id.to_owned(),
+            worker: worker.clone(),
+        },
     };
     let mut log_retry = true;
     loop {
@@ -431,7 +500,11 @@ async fn settle_transport(
             return;
         }
         if log_retry {
-            tracing::warn!(ingest_id, epoch, "retrying closed tuner custody settlement");
+            tracing::warn!(
+                ingest_id,
+                ?epoch,
+                "retrying closed tuner custody settlement"
+            );
             log_retry = false;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -625,7 +698,7 @@ pub(super) struct CaptureAuthority {
     pub(super) at_ms: Option<i64>,
 }
 impl CaptureAuthority {
-    pub(super) async fn settle_unopened_transport(&self, ingest_id: &str, epoch: i64) {
+    pub(super) async fn settle_unopened_transport(&self, ingest_id: &str, epoch: Option<i64>) {
         settle_transport(self.store.as_ref(), ingest_id, epoch, &self.worker).await;
     }
 
@@ -694,7 +767,7 @@ mod tests {
             node_id: "original-node".into(),
             boot_id: "original-boot".into(),
         };
-        settle_transport(&store, ingest_id, 3, &worker).await;
+        settle_transport(&store, ingest_id, Some(3), &worker).await;
 
         let commands = store.0.lock().expect("observed original Release retries");
         assert_eq!(commands.len(), 3);

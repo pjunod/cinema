@@ -2937,7 +2937,17 @@ impl LiveTvManager {
         })?;
         let (authority, command) =
             self.prepare_capture_claim(&effective, dvr, row, &device_id, &base, storage_id);
-        let claim = capture.claim(authority, command).await?;
+        let transport_admission = tokio::time::timeout(
+            super::STARTUP_TIMEOUT,
+            self.capture_owners.transport_admission(&row.channel_id),
+        )
+        .await
+        .map_err(|_| {
+            LiveTvError::OwnerUnavailable("the previous tuner reservation is still settling".into())
+        })?;
+        let claim = capture
+            .claim_with_admission(authority, command, &transport_admission)
+            .await?;
         // Preserve the original post-await current-incarnation fence. Cleanup
         // still retains the old claim's actual worker, not this fresh value.
         self.validate_capture_claim(&claim)?;
@@ -3101,6 +3111,7 @@ impl LiveTvManager {
         // the transport from retiring while the file was opened.
         let attached = transport.attach_sink(Arc::clone(&sink));
         if !attached {
+            drop(transport_admission);
             let _ = settle_sink(&sink).await;
             return Err(LiveTvError::StreamFailed(
                 "this channel's tuner connection closed while the recording file was opened"
@@ -3112,6 +3123,8 @@ impl LiveTvManager {
             self.spawn_transport_worker(
                 &transport,
                 client,
+                (transport_admission, None),
+                (&claim.ingest_id, claim.ingest_epoch),
                 #[cfg(target_os = "linux")]
                 transport_protection,
             );
@@ -3145,10 +3158,15 @@ impl LiveTvManager {
     }
 
     /// Start the one task that owns a transport's tuner response.
-    pub(crate) fn spawn_transport_worker(
+    pub(super) fn spawn_transport_worker(
         self: &Arc<Self>,
         transport: &Arc<DvrTransport>,
         client: reqwest::Client,
+        admission: (
+            capture_owner::TransportAdmission,
+            Option<tokio_util::sync::DropGuard>,
+        ),
+        (ingest_id, ingest_epoch): (&str, i64),
         #[cfg(target_os = "linux")] protection: crate::admission::ProtectedPlaybackLane,
     ) {
         #[cfg(target_os = "linux")]
@@ -3176,6 +3194,7 @@ impl LiveTvManager {
         let scratch_gate = Arc::clone(&self.scratch_sweep_gate);
         let worker_transport = Arc::clone(transport);
         let serving = self.serving.clone();
+        let ingest_id = ingest_id.to_owned();
         let (enter, registered) = tokio::sync::oneshot::channel();
         let worker = async move {
             if registered.await.is_err() {
@@ -3183,14 +3202,19 @@ impl LiveTvManager {
                     "tuner task was not registered".into(),
                 ));
             }
+            let ingest = authority
+                .resource_transport_ingest(&worker_transport, &ingest_id, ingest_epoch)
+                .await;
+            let took_custody = !worker_transport.cancel.is_cancelled()
+                && ingest.as_ref().is_ok_and(|(_, ingest)| {
+                    owners
+                        .upgrade()
+                        .is_some_and(|root| root.take_transport_custody(ingest))
+                });
+            drop(admission);
             let mut released_ingest = None;
-            let result = match authority.resource_transport_ingest(&worker_transport).await {
-                Ok((deadline, ingest))
-                    if !worker_transport.cancel.is_cancelled()
-                        && owners
-                            .upgrade()
-                            .is_some_and(|root| root.take_transport_custody(&ingest)) =>
-                {
+            let result = match ingest {
+                Ok((deadline, ingest)) if took_custody => {
                     let result = match authority.resource_transport_admit(deadline, &ingest).await {
                         Ok(renewed) => {
                             let stream = run_transport(

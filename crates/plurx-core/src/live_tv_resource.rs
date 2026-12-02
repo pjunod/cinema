@@ -203,6 +203,12 @@ pub enum Command {
         epoch: i64,
         worker: Worker,
     },
+    /// Reconcile the fresh UUID proposed by one original viewer Reserve.
+    /// The local owner has fenced opening, but did not receive its epoch.
+    ReconcileUnopenedViewer {
+        ingest_id: String,
+        worker: Worker,
+    },
     ClaimCapture {
         capture: Capture,
         ingest_id: String,
@@ -262,9 +268,9 @@ impl Command {
                 request_id,
                 ..
             } => start_key(*user_id, request_id),
-            Self::Renew { ingest_id, .. } | Self::Release { ingest_id, .. } => {
-                format!("ingest:{ingest_id}")
-            }
+            Self::Renew { ingest_id, .. }
+            | Self::Release { ingest_id, .. }
+            | Self::ReconcileUnopenedViewer { ingest_id, .. } => format!("ingest:{ingest_id}"),
             Self::ClaimCapture { capture, .. } => format!("capture:{}", capture.recording_id),
             Self::StopCapture { recording_id, .. }
             | Self::DetachCapture { recording_id, .. }
@@ -345,7 +351,7 @@ pub(crate) struct Changes {
     pub progress: Option<(String, i64)>,
     pub claim: Option<(String, String, i64, String)>,
     pub capture_closed: Option<(String, i64, Worker)>,
-    pub transport_closed: Option<(String, i64, Worker)>,
+    pub transport_closed: Option<(String, Option<i64>, Worker)>,
 }
 
 #[async_trait]
@@ -684,20 +690,29 @@ pub(crate) fn transition(
             Outcome::Record(Record::Ingest(next))
         }
         Command::Release {
-            ingest_id,
-            epoch,
-            worker,
-        } => {
-            if *epoch <= 0 || !worker_valid(worker) {
+            ingest_id, worker, ..
+        }
+        | Command::ReconcileUnopenedViewer { ingest_id, worker } => {
+            let epoch = match command {
+                Command::Release { epoch, .. } => Some(*epoch),
+                _ => None,
+            };
+            if epoch.is_none() {
+                if !worker_valid(worker) || ingest_id.len() != 32 || !valid_request_id(ingest_id) {
+                    return Err(error("invalid original viewer ingest identity"));
+                }
+            } else if epoch.is_some_and(|epoch| epoch <= 0) || !worker_valid(worker) {
                 return Ok((Outcome::Fenced, changes));
             }
-            // The exact tuner HTTP body closed even if its renewable
-            // canonical record has already expired or been replaced.
-            changes.transport_closed = Some((ingest_id.clone(), *epoch, worker.clone()));
+            // The exact tuner body is closed or never opened. In the
+            // ambiguous viewer case, even absence must commit: it invalidates
+            // the original Reserve's outstanding revision CAS. A committed
+            // Reserve may also have expired and left only its physical receipt.
+            changes.transport_closed = Some((ingest_id.clone(), epoch, worker.clone()));
             let Some(Record::Ingest(i)) = current else {
                 return Ok((Outcome::Absent, changes));
             };
-            if i.epoch != *epoch || i.worker != *worker {
+            if epoch.is_some_and(|epoch| i.epoch != epoch) || i.worker != *worker {
                 return Ok((Outcome::Fenced, changes));
             }
             // Only the exact worker may report its HTTP body closed. Pending
@@ -707,6 +722,8 @@ pub(crate) fn transition(
                 match record {
                     Record::Start(start)
                         if start.ingest_id.as_deref() == Some(ingest_id)
+                            && start.epoch == i.epoch
+                            && start.worker.as_ref() == Some(worker)
                             && !start.phase.terminal() =>
                     {
                         let mut next = start.clone();
@@ -715,7 +732,7 @@ pub(crate) fn transition(
                     }
                     Record::Capture(c)
                         if c.ingest_id == *ingest_id
-                            && c.ingest_epoch == *epoch
+                            && c.ingest_epoch == i.epoch
                             && c.finalizer.is_none() =>
                     {
                         let mut next = c.clone();
@@ -1317,13 +1334,14 @@ fn statements(
         out.push(Statement {
             sql: format!(
                 "DELETE FROM {DVR_CAPTURE_TRANSPORT_CUSTODY_TABLE}
-                WHERE ingest_id=$1 AND ingest_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
+                WHERE ingest_id=$1 AND ($2=0 OR ingest_epoch=$2)
+                AND worker_node_id=$3 AND worker_boot_id=$4
                 AND EXISTS (SELECT 1 FROM live_tv_resource_revision
                     WHERE singleton=1 AND revision=$5 AND nonce=$6)"
             ),
             values: vec![
                 T(ingest),
-                I(epoch),
+                I(epoch.unwrap_or(0)),
                 T(worker.node_id),
                 T(worker.boot_id),
                 I(next),
@@ -1417,4 +1435,78 @@ fn append_event(
         next_sequence=next_sequence+1 WHERE recording_id=$3 AND EXISTS
         (SELECT 1 FROM dvr_events WHERE event_id=$4)".into(),
         values: vec![I(i64::from(actionable)),I(now),T(id.into()),T(event_id)] });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{SettingsStore, SqliteStore};
+
+    #[tokio::test]
+    async fn absent_viewer_reconciliation_fences_a_late_reserve_cas() {
+        let store = SqliteStore::open_in_memory().expect("viewer store");
+        store
+            .put_settings(&[("live_tv.enabled", "1"), ("live_tv.config_generation", "1")])
+            .await
+            .expect("allow Live TV reservation");
+        let id = "aebe00195a954abd8bafb8a46725d93e";
+        let worker = Worker {
+            node_id: "owner".into(),
+            boot_id: "boot-owner".into(),
+        };
+        let reserve = Command::Reserve(Reserve {
+            start: Start {
+                user_id: 1,
+                request_id: "11111111111111111111111111111111".into(),
+                digest: "viewer".into(),
+                generation: 1,
+                device_id: "tuner".into(),
+                channel_id: "2.1".into(),
+                issued_at_ms: 1000,
+                admission_until_ms: 1000 + INTENT_MS,
+                epoch: 0,
+                worker: None,
+                ingest_id: None,
+                phase: StartPhase::Issued,
+                response: None,
+            },
+            ingest_id: id.into(),
+            worker: worker.clone(),
+            limit: 1,
+        });
+        // Construct the real delayed Reserve transaction from its old read.
+        let snapshot = store
+            .read_ledger(reserve.user_id(), &reserve.lookup_key(), 1000, false)
+            .await
+            .expect("original Reserve read")
+            .snapshot;
+        let (outcome, changes) =
+            transition(&snapshot, &reserve, 1000).expect("original Reserve plan");
+        assert!(matches!(outcome, Outcome::Record(Record::Start(_))));
+        let delayed = statements(&snapshot, changes, 1000, reserve.admitting_worker())
+            .expect("original Reserve commit statements");
+
+        assert_eq!(
+            store
+                .live_tv_resource_command(
+                    Command::ReconcileUnopenedViewer {
+                        ingest_id: id.into(),
+                        worker
+                    },
+                    1001,
+                )
+                .await
+                .expect("absent reconciliation committed"),
+            Outcome::Absent
+        );
+        assert!(!store
+            .commit_ledger(delayed)
+            .await
+            .expect("delayed Reserve is fenced"));
+        assert!(store
+            .live_tv_resource_lookup(&format!("ingest:{id}"), 1001)
+            .await
+            .expect("read the exact abandoned ingest")
+            .is_none());
+    }
 }

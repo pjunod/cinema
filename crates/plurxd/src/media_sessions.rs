@@ -2489,7 +2489,10 @@ pub(crate) use adaptive_intent::bounded_digest_bytes as bounded_adaptive_digest_
 pub(crate) struct AdaptiveAttemptPrepareV1 {
     pub version: u16,
     pub claim: plurx_core::store::adaptive_resource_attempts::AttemptClaim,
-    #[serde(default, skip_serializing_if = "AdaptivePreparePurpose::is_create")]
+    #[serde(
+        default,
+        skip_serializing_if = "AdaptivePreparePurpose::is_legacy_create"
+    )]
     pub purpose: AdaptivePreparePurpose,
     pub recipe: RemoteStartRequest,
 }
@@ -2500,18 +2503,44 @@ pub(crate) struct AdaptiveAttemptPrepareV1 {
 pub(crate) enum AdaptivePreparePurpose {
     #[default]
     Create,
+    WholePlannerCreate,
     DeferredFel,
 }
 
 #[cfg(target_os = "linux")]
 impl AdaptivePreparePurpose {
-    fn is_create(&self) -> bool {
+    fn is_legacy_create(&self) -> bool {
         *self == Self::Create
+    }
+
+    pub(crate) fn is_create(self) -> bool {
+        matches!(self, Self::Create | Self::WholePlannerCreate)
+    }
+
+    pub(crate) fn accepts_recipe(self, recipe: &RemoteStartRequest) -> bool {
+        if self != Self::WholePlannerCreate {
+            return true;
+        }
+        let request = &recipe.request;
+        cfg!(all(target_arch = "x86_64", target_env = "gnu"))
+            && request.presentation == crate::transcode::Presentation::Vod
+            && matches!(request.kind, SessionKind::Transcode { .. })
+            && request.start_seconds == 0.0
+            && !request.hdr10
+            && request.subtitle_burn.is_none()
+            && request.dv_processing_destination.is_none()
+            && request.continuous_media.is_none()
+            && request.vod_copy_layout.is_none()
+            && request.rolling_hls_layout.is_none()
+            && recipe.library_channel.is_none()
     }
 
     pub(crate) fn bind_intent(self, recipe_digest: String) -> Result<String, String> {
         match self {
             Self::Create => Ok(recipe_digest),
+            Self::WholePlannerCreate => {
+                bounded_adaptive_digest(&("plurx:whole-planner-create-intent:v1", recipe_digest))
+            }
             Self::DeferredFel => {
                 bounded_adaptive_digest(&("plurx:deferred-fel-intent:v1", recipe_digest))
             }
@@ -2524,6 +2553,7 @@ impl AdaptiveAttemptPrepareV1 {
     pub(crate) fn is_valid(&self) -> bool {
         self.version == ADAPTIVE_ATTEMPT_VERSION
             && self.recipe.is_valid()
+            && self.purpose.accepts_recipe(&self.recipe)
             && (self.purpose.is_create()
                 || (self.recipe.request.is_adaptive_fel()
                     && self.claim.key.validate(&self.claim.binding).is_ok()
@@ -2542,6 +2572,16 @@ impl AdaptiveAttemptPrepareV1 {
             && self.recipe.principal == self.claim.binding.principal
             && self.recipe.request.request_id.as_deref()
                 == Some(self.recipe.incarnation_id.as_str())
+    }
+
+    pub(crate) fn verify_original_intent(&mut self) -> Result<(), String> {
+        let recipe_digest = self
+            .recipe
+            .adaptive_root_intent_digest(self.claim.binding.key.request_incarnation_id)?;
+        if self.purpose.bind_intent(recipe_digest)? != self.claim.binding.intent_digest {
+            return Err("adaptive worker intent digest differs from the original request".into());
+        }
+        Ok(())
     }
 }
 

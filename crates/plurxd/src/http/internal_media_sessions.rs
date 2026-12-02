@@ -460,7 +460,7 @@ pub(crate) async fn adaptive_attempt_prepare(
         drop(body_slot);
         return adaptive_attempt_causal_prepare(&state, control, funding).await;
     }
-    let Some(request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
+    let Some(mut request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
         .ok()
         .filter(AdaptiveAttemptPrepareV1::is_valid)
     else {
@@ -483,7 +483,7 @@ pub(crate) async fn adaptive_attempt_prepare(
     // work may replay its original verdict without new restart admission.
     match state
         .transcode
-        .replay_registered_adaptive_prepare(&request)
+        .replay_registered_adaptive_prepare(&mut request)
         .await
     {
         Ok(Some(crate::transcode::adaptive_attempts::AdaptivePrepareReplay::Prepared(reply))) => {
@@ -520,7 +520,10 @@ async fn adaptive_attempt_causal_prepare(
         AdaptivePrepareReplay, AdaptiveRemoteRegistrationStart,
     };
     match control {
-        AdaptiveAttemptPrepareControlV2::Register { version, prepare } => {
+        AdaptiveAttemptPrepareControlV2::Register {
+            version,
+            mut prepare,
+        } => {
             if version != ADAPTIVE_CAUSAL_PREPARE_VERSION || !prepare.is_valid() {
                 return StatusCode::BAD_REQUEST.into_response();
             }
@@ -536,7 +539,7 @@ async fn adaptive_attempt_causal_prepare(
             // serving authority, including while a drain waits for its owner.
             let started = match state
                 .transcode
-                .replay_remote_adaptive_registration(&prepare)
+                .replay_remote_adaptive_registration(&mut prepare)
                 .await
             {
                 Ok(Some(original)) => Ok(original),
