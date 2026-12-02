@@ -89,7 +89,8 @@ reported remote placement ineligible with protocol 12 and 16 peers. The
 directory reported ready after all three voters ran protocol 16. The
 test kept remote placement disabled. Install the native FEL muxed-retry
 fix on every eligible media owner before enabling the split advertisements
-in a deployed fleet. Both older and fixed owners report protocol 16.
+in a deployed fleet. The worker rollout uses protocol 17 on both the
+older and fixed owners.
 
 Roll back the four ordinary advertisements if the qualifying scope shows a
 repeatable startup, continuity, fallback, or sustained capacity regression.
