@@ -1295,9 +1295,9 @@ async fn cancelled_original_sql_claim_commits_then_detaches_before_admission_rel
 fn viewer_reserve(
     row: &plurx_core::dvr::DvrRecording,
     worker: plurx_core::live_tv_resource::Worker,
+    now: i64,
 ) -> plurx_core::live_tv_resource::Reserve {
     use plurx_core::live_tv_resource::{Reserve, Start, StartPhase};
-    let now = row.capture_start * 1000 + 1;
     Reserve {
         start: Start {
             user_id: 1,
@@ -1358,7 +1358,11 @@ async fn capture_cancel_during_claim_keeps_tuner_ingest_taken_by_shared_worker()
     let (result, viewer_demand) = root
         .reserve_viewer_opening(
             authority,
-            viewer_reserve(&row, manager.resource_worker()),
+            viewer_reserve(
+                &row,
+                manager.resource_worker(),
+                row.capture_start * 1000 + 1,
+            ),
             &viewer_admission,
             tokio::time::Instant::now() + Duration::from_secs(5),
         )
@@ -1447,7 +1451,11 @@ async fn abandoned_viewer_with_pending_capture(worker_takes_custody: bool) {
         ..
     } = sql_fixture().await;
     let viewer_admission = root.transport_admission(&row.channel_id).await;
-    let reserve = viewer_reserve(&row, manager.resource_worker());
+    let reserve = viewer_reserve(
+        &row,
+        manager.resource_worker(),
+        row.capture_start * 1000 + 1,
+    );
     let expected_id = reserve.ingest_id.clone();
     let (result, viewer_demand) = root
         .reserve_viewer_opening(
@@ -1516,11 +1524,14 @@ async fn viewer_reserve_store_outage_reconciles_and_reuses_the_original_capacity
     let SqlFixture {
         manager,
         root,
-        authority,
+        mut authority,
         row,
         ..
     } = sql_fixture().await;
-    let now = row.capture_start * 1000 + 1;
+    // Reconciliation closes the viewer using wall time. Its terminal
+    // history must be read on the same clock as that closure.
+    let now = super::super::super::resource::now_ms();
+    authority.at_ms = Some(now);
     let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
     for fault in [
         ViewerReserveFault::BeforeStore,
@@ -1533,7 +1544,7 @@ async fn viewer_reserve_store_outage_reconciles_and_reuses_the_original_capacity
             .lock()
             .expect("inject one transient Reserve outage") = Some(fault);
         let admission = root.transport_admission(&row.channel_id).await;
-        let reserve = viewer_reserve(&row, manager.resource_worker());
+        let reserve = viewer_reserve(&row, manager.resource_worker(), now);
         let request = start_key(reserve.start.user_id, &reserve.start.request_id);
         let ingest = format!("ingest:{}", reserve.ingest_id);
         let (result, demand) = root
@@ -1574,7 +1585,8 @@ async fn viewer_reserve_store_outage_reconciles_and_reuses_the_original_capacity
             .expect("read the original request after Store recovery");
         if was_committed {
             assert!(
-                matches!(start, Some(Record::Start(start)) if start.phase == StartPhase::Closed)
+                matches!(&start, Some(Record::Start(start)) if start.phase == StartPhase::Closed),
+                "committed viewer reservation after reconciliation: {start:?}",
             );
         } else {
             assert!(
@@ -1585,7 +1597,7 @@ async fn viewer_reserve_store_outage_reconciles_and_reuses_the_original_capacity
     }
 
     let admission = root.transport_admission(&row.channel_id).await;
-    let mut reserve = viewer_reserve(&row, manager.resource_worker());
+    let mut reserve = viewer_reserve(&row, manager.resource_worker(), now);
     reserve.limit = 1;
     let (result, demand) = root
         .reserve_viewer_opening(authority, reserve, &admission, deadline())
