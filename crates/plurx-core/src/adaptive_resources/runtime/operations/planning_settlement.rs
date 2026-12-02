@@ -218,6 +218,12 @@ impl NodeResourceRuntime {
             if role.refunded {
                 return Ok(());
             }
+            #[cfg(target_arch = "x86_64")]
+            role.planning_tasks
+                .as_mut()
+                .ok_or(OperationError::State)?
+                .retry_planner_worker_cleanup(deadline)
+                .await?;
             // Resume the exact retained settlement command; never re-mint it.
             if role
                 .transition
@@ -258,7 +264,7 @@ impl NodeResourceRuntime {
                     }
                 }
                 PlanningNativeState::Pending | PlanningNativeState::Incomplete => {
-                    return Err(OperationError::State)
+                    return Err(OperationError::State);
                 }
             }
             if matches!(

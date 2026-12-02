@@ -13,11 +13,43 @@ use crate::process::fixed_planning_engine::{
 use crate::process::fixed_probe::{
     AdmittedProbeCompletion, AdmittedProbeNativeFailure, DecodeFactError,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::{
+    adaptive_resources::runtime::finite_native::NativeFactoryRef,
+    process::fixed_planning_engine::native::SealedPlannerWorker,
+};
+
+#[cfg(target_arch = "x86_64")]
+pub(in crate::adaptive_resources::runtime) struct PlannedPlannerWorker {
+    factory: NativeFactoryRef,
+    deadline: Instant,
+    pipe_ids: [(Uuid, Uuid); 2],
+    attempted: bool,
+    original: Option<Box<SealedPlannerWorker>>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl PlannedPlannerWorker {
+    pub(in crate::adaptive_resources::runtime) fn new(
+        factory: NativeFactoryRef,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            factory,
+            deadline,
+            pipe_ids: std::array::from_fn(|_| (Uuid::new_v4(), Uuid::new_v4())),
+            attempted: false,
+            original: None,
+        }
+    }
+}
 
 pub(super) struct PlanningTasks {
     sealed_engine_package: Option<Arc<FixedEnginePackage>>,
     #[cfg(target_arch = "x86_64")]
     native_version: Option<crate::process::fixed_probe::VersionNativeLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    planner_worker: Option<PlannedPlannerWorker>,
     continuous_entry_deadline: Option<crate::cluster::clock::ContinuousDeadline>,
     pub(super) probe_plan: v2::FixedProbeDiscoverTaskV1,
     pub(super) refinement_arm: Option<v2::FixedProbeRefinementArmV2>,
@@ -84,6 +116,29 @@ pub(super) enum PlanningNativeState {
     Incomplete,
 }
 impl PlanningTasks {
+    #[cfg(target_arch = "x86_64")]
+    fn planner_worker_pending(&self) -> bool {
+        self.planner_worker
+            .as_ref()
+            .is_some_and(|worker| worker.original.is_some())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) async fn retry_planner_worker_cleanup(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        let Some(worker) = self.planner_worker.as_mut() else {
+            return Ok(());
+        };
+        let Some(original) = worker.original.as_mut() else {
+            return Ok(());
+        };
+        original.retry_cleanup(deadline).await?;
+        worker.original = None;
+        Ok(())
+    }
+
     /// The retained pure inputs, rather than a task status flag, prove that
     /// neither original collector was handed its source/image/native work.
     pub(super) fn never_entered_members(&self) -> Result<[Uuid; 6], OperationError> {
@@ -182,6 +237,10 @@ impl PlanningTasks {
         self.source_spec.is_some()
     }
     pub(super) fn native_state(&self) -> PlanningNativeState {
+        #[cfg(target_arch = "x86_64")]
+        if self.planner_worker_pending() {
+            return PlanningNativeState::Pending;
+        }
         if let Some(proof) = &self.probe_never_entered {
             if self.registered_unentered_members(proof.0.binding).is_ok() {
                 return PlanningNativeState::RegisteredNeverEntered;
@@ -565,6 +624,12 @@ impl NodeResourceRuntime {
                     .original_tasks_pending
                     .checked_add(usize::from(tasks.probe.is_some()))?
                     .checked_add(usize::from(tasks.engine.is_some()))?;
+                #[cfg(target_arch = "x86_64")]
+                {
+                    counts.original_tasks_pending = counts
+                        .original_tasks_pending
+                        .checked_add(usize::from(tasks.planner_worker_pending()))?;
+                }
                 counts.uncertain_native_owners =
                     counts.uncertain_native_owners.checked_add(usize::from(
                         native.phase == Phase::UnknownHeld
@@ -605,6 +670,8 @@ impl PreparedPlanningTasks {
             sealed_engine_package: planned.sealed_engine_package,
             #[cfg(target_arch = "x86_64")]
             native_version: planned.native_version,
+            #[cfg(target_arch = "x86_64")]
+            planner_worker: planned.planner_worker,
             continuous_entry_deadline: None,
             probe_observed: None,
             engine_observed: None,
@@ -827,6 +894,10 @@ impl NodeResourceRuntime {
             return Err(OperationError::Deadline);
         }
         if !task.entered {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(worker) = task.planner_worker.as_mut() {
+                worker.deadline = worker.deadline.min(deadline);
+            }
             let source = role
                 .sources
                 .get_mut(&task.source_member)
@@ -1099,6 +1170,97 @@ impl NodeResourceRuntime {
             .as_mut()
             .ok_or(OperationError::State)?;
         metadata.install(probe, engine, source)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) async fn run_planning_worker(
+        &self,
+        owner: &OwnedPreparation,
+        input: std::fs::File,
+        deadline: Instant,
+    ) -> Result<[u8; super::super::planning_probe::PLANNER_WORKER_REPLY_BYTES], OperationError>
+    {
+        self.validate_preparation(owner)?;
+        let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
+            .await
+            .map_err(|_| OperationError::Deadline)?;
+        if !bundle.installed || bundle.roles.len() != 2 {
+            return Err(OperationError::State);
+        }
+        let metadata = bundle.roles[1]
+            .planning_metadata
+            .as_ref()
+            .ok_or(OperationError::State)?;
+        if !metadata.has_live_payload()
+            || metadata
+                .release
+                .cleanup_requested
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(OperationError::State);
+        }
+        let role = &mut bundle.roles[0];
+        if role.refunded || role.phase != Phase::AcquisitionPossible || role.transition.is_some() {
+            return Err(OperationError::State);
+        }
+        let tasks = role.planning_tasks.as_mut().ok_or(OperationError::State)?;
+        // In the existing journal the original native roots are already
+        // durably armed and LiveOnly. Keep their observations uncommitted
+        // until this additional live-only custody has positively closed.
+        if tasks.native_state() != PlanningNativeState::Joined
+            || tasks
+                .root_observations
+                .iter()
+                .any(|observation| observation.committed)
+            || tasks
+                .refinement_root_observation
+                .is_some_and(|observation| observation.committed)
+            || tasks.probe_task_observation.committed
+            || tasks.engine_task_observation.committed
+        {
+            return Err(OperationError::State);
+        }
+        let worker = tasks.planner_worker.as_mut().ok_or(OperationError::State)?;
+        if worker.attempted {
+            return Err(OperationError::State);
+        }
+        let continuous = tasks.continuous_entry_deadline.as_ref();
+        let mut deadline = deadline.min(worker.deadline);
+        if let Some(continuous) = continuous {
+            deadline = deadline.min(
+                continuous
+                    .monotonic_cutoff()
+                    .map_err(|_| OperationError::Deadline)?,
+            );
+        }
+        if super::entry_window_closed(continuous, deadline) {
+            return Err(OperationError::Deadline);
+        }
+
+        // Registration and gate are synchronous under the original P lock.
+        // Everything after that borrows the original slot; a dropped waiter
+        // cannot take a live child or inherited file out of the supervisor.
+        worker.attempted = true;
+        worker.original = Some(Box::new(SealedPlannerWorker::new(input, worker.pipe_ids)));
+        let (enter, mut entry) = tokio::sync::oneshot::channel();
+        self.release_native_entry(role.binding, continuous, enter)?;
+        entry.try_recv().map_err(|_| OperationError::State)?;
+        let result = worker
+            .original
+            .as_mut()
+            .ok_or(OperationError::State)?
+            .run(&worker.factory, deadline, continuous)
+            .await;
+        match result {
+            Ok(reply) => {
+                worker.original = None;
+                Ok(reply)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Err(OperationError::Deadline)
+            }
+            Err(error) => Err(OperationError::Physical(error)),
+        }
     }
 
     async fn retry_planning_native_failures(

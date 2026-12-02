@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+pub const PLANNER_WORKER_MAX_STORED_BYTES: usize = 2 * 1024 * 1024;
+pub const PLANNER_WORKER_MAX_HELD_BYTES: usize = 16 * 1024 * 1024;
+pub const PLANNER_WORKER_REQUEST_HEADER_BYTES: usize = 12;
+pub const PLANNER_WORKER_REPLY_BYTES: usize = 19;
+
 /// Read-only attestation of one exact executable object. It is data carried
 /// by an admitted report, never a physical receipt or launch capability.
 #[derive(Debug)]
@@ -324,6 +329,11 @@ impl PlanningMetadataRole {
         self.closing = true;
         self.release.application.seal()
     }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn has_live_payload(&self) -> bool {
+        self.issued && !self.closing && self.payload.strong_count() != 0
+    }
 }
 
 pub(in crate::adaptive_resources::runtime) mod plan;
@@ -486,6 +496,7 @@ pub struct FixedPlanningProbeOwner {
     release: Arc<MetadataReleaseState>,
     cleanup_requested: Arc<AtomicBool>,
     known_closed: Arc<AtomicBool>,
+    planner_worker_selected: bool,
 }
 
 /// Compact selector for the SAME retained operations. Its status becomes true
@@ -611,6 +622,34 @@ impl FixedPlanningProbeOwner {
             .await
             .map_err(Into::into)
     }
+    /// Whether this original P reserved the additional planner worker
+    /// profile, sealed input and enforced child ceiling before source entry.
+    pub fn fixed_planner_worker_selected(&self) -> bool {
+        self.planner_worker_selected
+    }
+
+    /// Run the one fixed child after this original P joined its facts. The
+    /// read-only sealed request is transferred to the same supervisor.
+    /// A successful reply follows checked closure of the exact native owner.
+    pub async fn run_fixed_planner_worker(
+        &mut self,
+        input: std::fs::File,
+        deadline: Instant,
+    ) -> Result<[u8; PLANNER_WORKER_REPLY_BYTES], FixedPlanningProbeError> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.runtime
+                .run_planning_worker(self.selection()?, input, deadline)
+                .await
+                .map_err(Into::into)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (input, deadline);
+            Err(OperationError::State.into())
+        }
+    }
+
     pub async fn finish_native(
         &mut self,
         deadline: Instant,

@@ -7,6 +7,11 @@ use std::os::fd::{BorrowedFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::FileExt;
 
+#[cfg(target_arch = "x86_64")]
+mod planner;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use planner::{FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_WORKER_ARG};
+
 const MAX_OBJECTS: usize = 250;
 const INTERPRETER_PATH_LIMIT: usize = 4096;
 const EXECUTABLE: &str = "/proc/self/fd/9";
@@ -94,6 +99,7 @@ impl FiniteNativeProfile {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: std::mem::replace(&mut self.finite_inputs, Vec::with_capacity(2)),
         });
         let spec = self.spec.as_mut().expect("original engine launch profile");
@@ -310,6 +316,7 @@ impl FiniteNativeProfile {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
         });
         let spec = self
             .spec

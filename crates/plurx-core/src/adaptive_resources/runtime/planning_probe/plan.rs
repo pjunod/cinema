@@ -35,6 +35,9 @@ pub(in crate::adaptive_resources::runtime) struct PlanningTaskPlan {
     #[cfg(target_arch = "x86_64")]
     pub(in crate::adaptive_resources::runtime) native_version:
         Option<crate::process::fixed_probe::VersionNativeLaunch>,
+    #[cfg(target_arch = "x86_64")]
+    pub(in crate::adaptive_resources::runtime) planner_worker:
+        Option<super::super::operations::planning_tasks::PlannedPlannerWorker>,
 }
 
 // All callers in this module precede the single initialized preparation
@@ -416,6 +419,56 @@ fn prepare_with_refinement(
     };
     #[cfg(not(target_arch = "x86_64"))]
     let contained_planning = None;
+    #[cfg(target_arch = "x86_64")]
+    let (planner_worker, contained_planning, (worker_bytes, worker_handles, worker_tasks)) = {
+        use crate::process::containment::NativeDomainLimits;
+        use crate::process::fixed_planning_engine::native::{
+            planner_worker_projection, PLANNER_WORKER_LIMITS,
+        };
+        let select = || {
+            let factory = &native_version.as_ref()?.factory;
+            let (profile_bytes, handles) = planner_worker_projection()?;
+            let (memory, tasks) = PLANNER_WORKER_LIMITS;
+            runtime.fixed_planning_native_bound(NativeDomainLimits::new(memory, tasks).ok()?)?;
+            // Worker entry requires the original probe/engine leaves to have
+            // closed. Their enforced cgroup ceilings therefore cannot overlap.
+            // Parent-side profile and IPC storage are charged separately.
+            let (aggregate, newly_charged_memory) = match contained_planning {
+                Some(known) => {
+                    let aggregate = runtime.fixed_planning_native_bound(
+                        NativeDomainLimits::new(
+                            known.memory_bytes().max(memory),
+                            u32::try_from(known.tasks()).ok()?.max(tasks),
+                        )
+                        .ok()?,
+                    )?;
+                    (Some(aggregate), memory.saturating_sub(known.memory_bytes()))
+                }
+                // Preserve the unknown whole claim where the original
+                // source or FFmpeg did not meet the contained aggregate.
+                None => (None, memory),
+            };
+            let worker = super::super::operations::planning_tasks::PlannedPlannerWorker::new(
+                factory.clone(),
+                deadline,
+            );
+            Some((
+                Some(worker),
+                aggregate,
+                (
+                    profile_bytes.checked_add(newly_charged_memory)?,
+                    handles,
+                    u64::from(tasks),
+                ),
+            ))
+        };
+        select().unwrap_or((None, contained_planning, (0, 0, 0)))
+    };
+    #[cfg(target_arch = "x86_64")]
+    let planner_worker_selected = planner_worker.is_some();
+    #[cfg(not(target_arch = "x86_64"))]
+    let (planner_worker_selected, (worker_bytes, worker_handles, worker_tasks)) =
+        (false, (0, 0, 0));
     // File handles are charged for all prearmed slots, including dependency
     // slots that will later prove never entered. Kernel task peaks and native
     // producer memory remain explicitly unknown under P's serialized claim.
@@ -429,6 +482,7 @@ fn prepare_with_refinement(
         multiply(profile.original_root_slots, 2)?,
         native_version_handles,
         sealed_engine_handles,
+        worker_handles,
     ])?;
     let p_memory = add([
         profile.max_probe_image_bytes,
@@ -441,6 +495,7 @@ fn prepare_with_refinement(
         profile.retained_custody_bytes,
         native_version_bytes,
         sealed_engine_bytes,
+        worker_bytes,
         super::super::operations::planning_settlement::registered_planning_preflight_bytes()
             .ok_or_else(invalid)?,
         u64::try_from(request.requested_heap_bytes().ok_or_else(invalid)?)
@@ -467,7 +522,8 @@ fn prepare_with_refinement(
                         profile.original_root_slots,
                         native_version_extra_tasks,
                         sealed_engine_extra_tasks,
-                    ])?,
+                    ])?
+                    .max(worker_tasks),
                     ..ResourceVector::default()
                 }),
                 limit_epoch: epoch,
@@ -582,6 +638,8 @@ fn prepare_with_refinement(
             sealed_engine_package,
             #[cfg(target_arch = "x86_64")]
             native_version,
+            #[cfg(target_arch = "x86_64")]
+            planner_worker,
         },
         request,
     );
@@ -619,6 +677,7 @@ fn prepare_with_refinement(
                 release,
                 cleanup_requested,
                 known_closed,
+                planner_worker_selected,
             }
         },
     ) {

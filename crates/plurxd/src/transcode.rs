@@ -123,6 +123,9 @@ mod adaptive_planning;
 #[cfg(target_os = "linux")]
 #[path = "transcode/background_static.rs"]
 mod background_static;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "transcode/planner_worker.rs"]
+pub(crate) mod planner_worker;
 #[path = "transcode/planning.rs"]
 mod planning;
 #[cfg(test)]

@@ -11,6 +11,11 @@ use crate::process::containment::{
 use std::os::unix::process::ExitStatusExt;
 use tokio::process::{ChildStderr, ChildStdout};
 
+#[cfg(target_arch = "x86_64")]
+mod planner;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use planner::{planner_worker_projection, SealedPlannerWorker, PLANNER_WORKER_LIMITS};
+
 pub(crate) const ENGINE_LEAF_MEMORY: u64 = 128 * 1024 * 1024;
 pub(crate) const ENGINE_LEAF_TASKS: u32 = 16;
 
@@ -97,6 +102,9 @@ impl SealedEngineCustody {
             if let Some(child) = self.child.as_mut() {
                 child.request_kill()?;
                 if child.try_wait()?.is_some() && child.reap_refused_native()? {
+                    // Refused reap can close the controls independently of
+                    // an earlier uncertain setup or output close.
+                    self.close_uncertain |= !matches!(child.try_close_native(), Ok(true));
                     self.child = None;
                 }
             }
@@ -112,7 +120,9 @@ impl SealedEngineCustody {
                 }
             }
             if let Some(failure) = self.failed_domain.as_mut() {
-                if failure.retry_cleanup()? {
+                let checked = failure.close_checked_preclone_setup()?;
+                if checked || failure.retry_cleanup()? {
+                    self.close_uncertain |= !checked;
                     self.failed_domain = None;
                 }
             }
@@ -205,7 +215,7 @@ pub(super) async fn run_sealed_engine_command(
             _ => {
                 return Err(io::Error::other(
                     "original sealed engine identity unavailable",
-                ))
+                ));
             }
         };
         let mut stdout = None;

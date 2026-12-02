@@ -41,6 +41,7 @@ pub(super) struct PreparedChild<'spec> {
     input: RawFd,
     finite_inputs: [RawFd; 2],
     input_count: usize,
+    inherit_executable: bool,
     output: RawFd,
     errors: RawFd,
     error_writer: RawFd,
@@ -72,6 +73,7 @@ impl<'spec> PreparedChild<'spec> {
             executable: scratch.copy(spec.executable.as_raw_fd())?,
             finite_inputs,
             input_count: spec.finite_inputs.len(),
+            inherit_executable: spec.inherit_executable,
             input: scratch.copy(spec.input.as_raw_fd())?,
             output: scratch.copy(scratch.pipe_fd(1)?)?,
             errors: scratch.copy(scratch.pipe_fd(3)?)?,
@@ -96,6 +98,7 @@ impl<'spec> PreparedChild<'spec> {
             input: null,
             finite_inputs: [-1; 2],
             input_count: 0,
+            inherit_executable: false,
             output: scratch.copy(scratch.pipe_fd(1)?)?,
             errors: if probe.has_stderr_pipe() {
                 scratch.copy(scratch.pipe_fd(3)?)?
@@ -243,7 +246,10 @@ impl<'spec> PreparedChild<'spec> {
                 unsafe { fail(error_fd, 8) }
             }
         }
-        if self.input_count != 0 && unsafe { libc::dup3(self.executable, 9, 0) } < 0 {
+        if self.inherit_executable
+            && self.input_count != 0
+            && unsafe { libc::dup3(self.executable, 9, 0) } < 0
+        {
             unsafe { fail(error_fd, 9) }
         }
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {

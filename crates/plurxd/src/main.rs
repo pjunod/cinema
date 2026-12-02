@@ -662,6 +662,10 @@ fn cli_exit(code: i32, message: impl Into<String>) -> anyhow::Error {
 
 #[cfg(not(plurx_dv_segment_probe))]
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(result) = transcode::planner_worker::dispatch() {
+        return result.context("running owned planner worker");
+    }
     if let Some(result) = decode_facts::dispatch_probe_bootstrap() {
         result.context("launching namespace-bound probe")?;
         anyhow::bail!("probe exec unexpectedly returned");

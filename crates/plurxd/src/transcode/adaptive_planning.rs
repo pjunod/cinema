@@ -16,6 +16,10 @@ impl TranscodeManager {
         planning: &plurx_core::store::PlaybackPlanningSnapshot,
         report: FixedProbeMetadataLease,
         placement_request_digest: Option<[u8; 32]>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] worker: Option<(
+            &super::adaptive_attempts::AttemptEntry,
+            std::time::Instant,
+        )>,
     ) -> Result<Arc<crate::vodencode::Encoding>, String> {
         if request.file_id != file.id
             || planning.file.id != file.id
@@ -85,26 +89,29 @@ impl TranscodeManager {
                 "this file has no stored probe; reanalyze it before playback",
             )
         })?;
-        let comparison = crate::ffmpeg::compare_probe_documents(stored, report.document())
-            .map_err(|error| vod_refusal_error("vod_source_rescan_required", error))?;
-        if !comparison.same {
-            return Err(vod_refusal_error("vod_source_rescan_required", format!(
-                "the stored probe differs from the source at {}; reanalyze this item before playback",
-                comparison.rendered_differences(),
-            )));
-        }
-        if comparison.admitted_on_reporter_drift {
-            crate::ffmpeg::note_reporter_drift_admission();
-        }
-        let source_clock =
-            crate::transcode::source_preparation::held_source_clock(report.document())
-                .map_err(|error| vod_refusal_error("vod_source_rescan_required", error))?;
-        let mut grid = crate::vodencode::frame_grid(Some(stored)).ok_or_else(|| {
-            vod_refusal_error(
-                "vod_frame_cadence_unknown",
-                "the source probe has no usable video cadence; rescan the file",
-            )
-        })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let observed = if let Some((entry, deadline)) = worker {
+            entry
+                .run_adaptive_probe_worker(stored, report.document(), deadline)
+                .await?
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (source_clock, mut grid) = match observed {
+            Some(reply) => {
+                if reply.admitted_on_reporter_drift {
+                    crate::ffmpeg::note_reporter_drift_admission();
+                }
+                let facts = reply
+                    .result
+                    .map_err(super::planner_worker::ProbeRefusal::into_recipe_error)?;
+                (facts.source_clock, facts.grid)
+            }
+            None => probe_documents_in_daemon(stored, report.document())?,
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let (source_clock, mut grid) = probe_documents_in_daemon(stored, report.document())?;
         let encoder = Encoder::Software;
         let software_threads = crate::vodencode::frozen_software_threads(
             &Workload::of(file, target_height),
@@ -235,4 +242,39 @@ impl TranscodeManager {
         });
         Ok(encoding)
     }
+}
+
+fn probe_documents_in_daemon(
+    stored: &str,
+    held: &str,
+) -> Result<
+    (
+        plurx_core::transcode::VodSourceClock,
+        plurx_core::transcode::VodFrameGrid,
+    ),
+    String,
+> {
+    let comparison = crate::ffmpeg::compare_probe_documents(stored, held)
+        .map_err(|error| vod_refusal_error("vod_source_rescan_required", error))?;
+    if !comparison.same {
+        return Err(vod_refusal_error(
+            "vod_source_rescan_required",
+            format!(
+            "the stored probe differs from the source at {}; reanalyze this item before playback",
+            comparison.rendered_differences(),
+        ),
+        ));
+    }
+    if comparison.admitted_on_reporter_drift {
+        crate::ffmpeg::note_reporter_drift_admission();
+    }
+    let source_clock = crate::transcode::source_preparation::held_source_clock(held)
+        .map_err(|error| vod_refusal_error("vod_source_rescan_required", error))?;
+    let grid = crate::vodencode::frame_grid(Some(stored)).ok_or_else(|| {
+        vod_refusal_error(
+            "vod_frame_cadence_unknown",
+            "the source probe has no usable video cadence; rescan the file",
+        )
+    })?;
+    Ok((source_clock, grid))
 }

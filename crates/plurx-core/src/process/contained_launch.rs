@@ -24,6 +24,8 @@ mod pipes;
 mod sandbox;
 pub(super) use finite_profile::interpreter_path;
 pub(crate) use finite_profile::{FiniteNativeAllowance, FiniteNativeProfile, FixedEngineCommand};
+#[cfg(target_arch = "x86_64")]
+pub(crate) use finite_profile::{FIXED_PLANNER_INPUT_MAX_BYTES, FIXED_PLANNER_WORKER_ARG};
 pub(crate) use pipes::{install_native_stderr, install_native_stdout};
 
 const MAX_ROOTS: usize = 16;
@@ -46,6 +48,7 @@ pub(super) struct SealedLaunchSpec {
     environment: Vec<CString>,
     sandbox: Option<sandbox::PreparedSandbox>,
     finite_inputs: Vec<File>,
+    inherit_executable: bool,
 }
 
 impl SealedLaunchSpec {
@@ -80,6 +83,7 @@ impl SealedLaunchSpec {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: Vec::new(),
         };
         spec.validate()?;
@@ -117,6 +121,7 @@ impl SealedLaunchSpec {
             arguments,
             environment,
             sandbox: None,
+            inherit_executable: true,
             finite_inputs: inputs,
         };
         spec.validate()?;

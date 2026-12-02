@@ -1340,6 +1340,51 @@ impl AttemptEntry {
         let _ = start_tx.send(());
         Ok(())
     }
+    #[cfg(target_arch = "x86_64")]
+    pub(super) async fn run_adaptive_probe_worker(
+        &self,
+        stored: &str,
+        held: &str,
+        deadline: std::time::Instant,
+    ) -> Result<Option<super::planner_worker::ProbeReply>, String> {
+        use std::os::fd::AsRawFd;
+
+        let mut planning = tokio::time::timeout_at(deadline.into(), self.planning.lock())
+            .await
+            .map_err(|_| "original planner worker deadline elapsed")?;
+        let PlanningState::Original(owner) = &mut *planning else {
+            return Err("original planner worker owner is unavailable".into());
+        };
+        if !owner.fixed_planner_worker_selected() {
+            return Ok(None);
+        }
+        let make_request = async {
+            let mut file = plurx_core::fs_secure::anonymous_memory_file()?
+                .into_std()
+                .await;
+            super::planner_worker::write_request(&mut file, stored, held)?;
+            let file = tokio::fs::File::from_std(file);
+            plurx_core::fs_secure::seal_anonymous_memory_file(&file)?;
+            let read_only = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            Ok::<_, std::io::Error>(read_only)
+        };
+        let input = tokio::time::timeout_at(deadline.into(), make_request)
+            .await
+            .map_err(|_| "original planner input deadline elapsed")?
+            .map_err(|error| format!("sealing original planner input: {error}"))?;
+        let reply = owner
+            .run_fixed_planner_worker(input, deadline)
+            .await
+            .map_err(|error| format!("running original planner worker: {error}"))?;
+        let reply = super::planner_worker::decode_reply(&reply)
+            .map_err(|error| format!("reading original planner worker receipt: {error}"))?;
+        tracing::debug!(
+            attempt_id = %self.attempt_id(),
+            "adaptive planning closed the original probe worker"
+        );
+        Ok(Some(reply))
+    }
+
     async fn finish_adaptive_fixed_planning(
         &self,
         deadline: std::time::Instant,
@@ -1997,6 +2042,8 @@ impl super::TranscodeManager {
                 &snapshot,
                 report,
                 envelope.finite_placement_observation_key(&snapshot),
+                #[cfg(target_arch = "x86_64")]
+                Some((entry, deadline)),
             )
             .await?;
         let mut file = snapshot.file;
