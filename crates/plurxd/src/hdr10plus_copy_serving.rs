@@ -103,6 +103,45 @@ pub(crate) async fn rendition_generated(
     Ok((video, Some(generation)))
 }
 
+/// Select the scan and recipe for a shared Source copy. The live owner and
+/// the rehearsal both keep the plain copy if the scan cannot time its pairs.
+#[cfg(unix)]
+pub(crate) async fn source_generated(
+    store: &dyn Store,
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    probe: Option<&str>,
+    wanted: bool,
+) -> (CopyVideoOptions, Option<Arc<Hdr10PlusGeneration>>) {
+    match rendition_generated(store, file, video, wanted).await {
+        Ok((carrying, Some(generation)))
+            if source_video_time_base(probe) == Some(generation.time_base) =>
+        {
+            (carrying, Some(generation))
+        }
+        Ok(_) => (video.with_hdr10plus_generated(None), None),
+        Err(error) => {
+            tracing::warn!(target: "plurxd::hdr10plus", %error,
+                "reading the generated HDR10+ scan for a Source copy");
+            (video.with_hdr10plus_generated(None), None)
+        }
+    }
+}
+
+/// The first video stream's time base in a probe, as `(num, den)`.
+#[cfg(unix)]
+fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
+    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
+    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
+    let (num, den) = document["streams"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
+}
+
 /// The digest the indexer builds a carrying identity for: the current
 /// scan's, for an eligible file.
 pub(crate) async fn index_digest(

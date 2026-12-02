@@ -3138,7 +3138,7 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
     let session = Uuid::new_v4().to_string();
     let incarnation_id = Uuid::new_v4();
     let incarnation = incarnation_id.to_string();
-    let info = crate::transcode::StartInfo {
+    let mut info = crate::transcode::StartInfo {
         hdr10plus_carried: false,
         hdr10plus_generated: false,
         vod_copy_layout: None,
@@ -3243,6 +3243,22 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
         .start_response(&fixture.state, &info, "not-an-incarnation", 7)
         .await
         .is_err());
+    // The existing Dolby Vision affirmation must not add a local HDR10+
+    // reporting row to the closed shared response, even for generated media.
+    prepared.relay_enhancement();
+    info.hdr10plus_carried = true;
+    info.hdr10plus_generated = true;
+    assert!(matches!(
+        info.kind,
+        crate::transcode::SessionKind::Copy { .. }
+    ));
+    let shared = prepared
+        .start_response(&fixture.state, &info, &incarnation, 7)
+        .await
+        .expect("complete generated Source response");
+    let wire = serde_json::to_value(&shared).expect("serializable Source response");
+    let wire = wire.as_object().expect("Source response fields");
+    assert!(!wire.contains_key("hdr10plus"));
     fixture.shutdown().await;
 }
 /// Every video sample of one delivered media segment, as the Dolby Vision

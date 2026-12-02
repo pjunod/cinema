@@ -683,32 +683,14 @@ impl TranscodeManager {
         // Generated HDR10+ for a stripped copy whose viewer reported no peak:
         // the recipe names the scan, so this range is never the plain copy's.
         *stage = "growing.hdr10plus";
-        let (video, hdr10plus) = if prepared.wants_generated_hdr10plus() {
-            match crate::hdr10plus_copy_serving::rendition_generated(
-                self.store.as_ref(),
-                prepared.file(),
-                video,
-                true,
-            )
-            .await
-            {
-                // The scan must count the source stream's own ticks, or no pair
-                // could be timed: such a scan is never attached.
-                Ok((carrying, Some(generation)))
-                    if source_video_time_base(probe.as_deref()) == Some(generation.time_base) =>
-                {
-                    (carrying, Some(generation))
-                }
-                Ok(_) => (video.with_hdr10plus_generated(None), None),
-                Err(error) => {
-                    tracing::warn!(target: "plurxd::hdr10plus", %error,
-                        "reading the generated HDR10+ scan for a Source copy");
-                    (video.with_hdr10plus_generated(None), None)
-                }
-            }
-        } else {
-            (video, None)
-        };
+        let (video, hdr10plus) = crate::hdr10plus_copy_serving::source_generated(
+            self.store.as_ref(),
+            prepared.file(),
+            video,
+            probe.as_deref(),
+            prepared.wants_generated_hdr10plus(),
+        )
+        .await;
         // The copy's memory is admitted first, before it takes a copy slot or
         // reads its head: a start waiting for memory holds nothing another
         // copy needs and discards no work. A node whose copies hold their
@@ -1412,19 +1394,6 @@ impl TranscodeManager {
         )
         .await;
     }
-}
-
-/// The first video stream's time base in a probe, as `(num, den)`.
-fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
-    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
-    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
-    let (num, den) = document["streams"]
-        .as_array()?
-        .iter()
-        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
-        .as_str()?
-        .split_once('/')?;
-    Some((num.parse().ok()?, den.parse().ok()?))
 }
 
 #[cfg(test)]

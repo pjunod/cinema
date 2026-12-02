@@ -358,6 +358,7 @@ pub(crate) const SOURCE_START_STAGES: &[&str] = &[
     "growing.existing_route",
     "growing.head_dispatch",
     "growing.head_input",
+    "growing.hdr10plus",
     "growing.native_tracks",
     "growing.normalization_contract",
     "growing.object_version",

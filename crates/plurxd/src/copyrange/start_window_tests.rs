@@ -93,6 +93,7 @@ async fn rehearse(
     video: CopyVideoOptions,
     start_seconds: f64,
     forward_ms: u64,
+    hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
 ) -> Result<StartWindow, String> {
     let bytes = std::fs::read(&file.path).expect("bounded fixture bytes");
     let cache = crate::test_tempdir().expect("runtime cache");
@@ -151,6 +152,7 @@ async fn rehearse(
             recipe: &recipe,
             contract,
             census: &census,
+            hdr10plus,
             memory,
             start_seconds,
             forward_ms,
@@ -192,9 +194,15 @@ async fn an_sdr_title_reaches_its_first_window() {
         ],
     );
     let file = media_file(path, "h264", "High", 30_000);
-    let window = rehearse(&file, CopyVideoOptions::new(false, false), 0.0, 16_000)
-        .await
-        .expect("an SDR start reaches its window");
+    let window = rehearse(
+        &file,
+        CopyVideoOptions::new(false, false),
+        0.0,
+        16_000,
+        None,
+    )
+    .await
+    .expect("an SDR start reaches its window");
     assert!(window.segments > 0);
     assert!(
         window.media_origin_ms as f64 + window.produced_ms as f64 >= 16_000.0,
@@ -203,9 +211,15 @@ async fn an_sdr_title_reaches_its_first_window() {
     assert!(!window.complete, "a 30 s title is not finished at 16 s");
 
     // A resume after several keyframes must start from its verified landing.
-    let resume = rehearse(&file, CopyVideoOptions::new(false, false), 8.0, 16_000)
-        .await
-        .expect("the same SDR title reaches its window from a resume");
+    let resume = rehearse(
+        &file,
+        CopyVideoOptions::new(false, false),
+        8.0,
+        16_000,
+        None,
+    )
+    .await
+    .expect("the same SDR title reaches its window from a resume");
     assert!(
         (6_000..=8_500).contains(&resume.media_origin_ms),
         "the range starts near the resume: {resume:?}"
@@ -218,6 +232,59 @@ async fn an_sdr_title_reaches_its_first_window() {
         !resume.complete,
         "the resume window precedes EOF: {resume:?}"
     );
+}
+
+/// A generation that cannot time the first observed pair cannot certify
+/// a rehearsal, even though a plain copy of the same title reaches Start.
+#[tokio::test]
+async fn generated_hdr10plus_timing_refusal_reaches_the_rehearsal() {
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::testfixtures;
+    use plurx_core::transcode::hdr10plus_scan::{GeneratedShot, HDR10PLUS_GENERATION_VERSION};
+
+    testfixtures::require_ffmpeg();
+    let fixture = crate::test_tempdir().expect("fixture directory");
+    let path = fixture.path().join("generated.mkv");
+    encode(
+        &path,
+        8,
+        &[
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-x265-params",
+            "keyint=48:min-keyint=48:open-gop=0:bframes=0:scenecut=0:pools=1:frame-threads=1:log-level=none",
+        ],
+    );
+    let file = media_file(path, "hevc", "Main", 8_000);
+    let video = CopyVideoOptions::new(false, false);
+    assert!(rehearse(&file, video, 0.0, 3_000, None).await.is_ok());
+    let generation = Arc::new(Hdr10PlusGeneration {
+        file_id: file.id,
+        size: file.size,
+        mtime: file.mtime,
+        version: HDR10PLUS_GENERATION_VERSION.into(),
+        digest: "03".repeat(32),
+        // Deliberately differs from the Matroska packet clock.
+        time_base: (1, 7),
+        shots: vec![GeneratedShot {
+            first_pts: 0,
+            end_pts: 56,
+            payload: testfixtures::st2094_40(5),
+        }],
+        failure: None,
+    });
+    let refusal = rehearse(
+        &file,
+        video.with_hdr10plus_generated(Some([3; 32])),
+        0.0,
+        3_000,
+        Some(generation),
+    )
+    .await
+    .expect_err("the copied pair proved the timing cannot be used");
+    assert_eq!(refusal, "copy_hdr10plus_untimed:hdr10plus_scan_time_base");
 }
 
 /// The same title asked for more than it holds: a short title's start is
@@ -248,9 +315,15 @@ async fn a_title_shorter_than_the_window_starts_once_complete() {
         ],
     );
     let file = media_file(path, "h264", "High", 8_000);
-    let window = rehearse(&file, CopyVideoOptions::new(false, false), 0.0, 48_000)
-        .await
-        .expect("a short title starts");
+    let window = rehearse(
+        &file,
+        CopyVideoOptions::new(false, false),
+        0.0,
+        48_000,
+        None,
+    )
+    .await
+    .expect("a short title starts");
     assert!(window.complete);
     assert!(window.produced_ms < 48_000);
 }
@@ -315,7 +388,7 @@ async fn a_title_whose_parameter_sets_change_is_refused_hevc_configuration_unsup
         "a Varying census keeps the in-band parameter sets"
     );
     // The change is 12 s in; the hls.js window needs 16 s.
-    let refused = rehearse(&file, video, 0.0, 16_000)
+    let refused = rehearse(&file, video, 0.0, 16_000, None)
         .await
         .expect_err("a configuration change refuses the start");
     assert_eq!(refused, "hevc_configuration_unsupported");

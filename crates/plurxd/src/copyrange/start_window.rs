@@ -30,6 +30,7 @@ pub(crate) struct StartWindowRehearsal<'a> {
     pub(crate) contract: Arc<CopyNormalizationContract>,
     /// The head census of the same held object the primary Input reads.
     pub(crate) census: &'a CopyClockCensus,
+    pub(crate) hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     pub(crate) memory: Arc<crate::admission::CopyMemoryPermit>,
     /// The request's start position, as the Source start reads it.
     pub(crate) start_seconds: f64,
@@ -69,6 +70,7 @@ pub(crate) async fn rehearse_start_window(
         recipe,
         contract,
         census,
+        hdr10plus,
         memory,
         start_seconds,
         forward_ms,
@@ -93,6 +95,10 @@ pub(crate) async fn rehearse_start_window(
             file.video_codec.as_deref() == Some("hevc"),
             memory,
         )?;
+        let mux = match hdr10plus {
+            Some(generation) => mux.with_hdr10plus(generation),
+            None => mux,
+        };
         let args = recipe.args(file, start_seconds).map_err(str::to_owned)?;
         let seek_bootstrap = input.seal_seek_bootstrap_limit(super::SOURCE_SEEK_BOOTSTRAP_BYTES)?;
         Ok((mux, args, seek_bootstrap))

@@ -383,6 +383,15 @@ impl TranscodeManager {
             preserve_dolby_vision,
             convert_dolby_vision,
         );
+        report.stage = "growing.hdr10plus";
+        let (video, hdr10plus) = crate::hdr10plus_copy_serving::source_generated(
+            self.store.as_ref(),
+            file,
+            video,
+            probe.as_deref(),
+            prepared.wants_generated_hdr10plus(),
+        )
+        .await;
         let recipe = crate::copy_analysis::CopyRecipe {
             video,
             audio_index: request.audio_index,
@@ -503,6 +512,7 @@ impl TranscodeManager {
                 recipe: &recipe,
                 contract,
                 census: &census,
+                hdr10plus,
                 memory,
                 start_seconds: request.start_seconds,
                 forward_ms,

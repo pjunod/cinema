@@ -212,11 +212,10 @@ no peak (the shared Start carries the viewer's caps), the Source:
 - stops for good, leaving the pair untouched, if a pair cannot be timed
   (another time base, no video track).
 
-The receiver needs no change: the message travels inside the samples. Its
-viewer's Playback info shows no HDR10+ row for such a copy, because the
-Source sends Playback info rows only to receivers that affirmed Dolby
-Vision, and those never get the stripped copy. That is an omission, never a
-wrong claim.
+The HDR10+ message travels inside the shared samples. The shared Start
+response keeps its existing shape and the HDR10+ Playback info row remains
+available on local playback. The qualifier uses the same scan, recipe and
+sample timing as the Source when it rehearses a generated copy.
 
 **Live TV** needs none: its sources are broadcast transport streams with no
 title scan, and its split path refuses Dolby Vision.

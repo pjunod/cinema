@@ -324,6 +324,18 @@ mod tests {
         );
     }
     #[test]
+    fn sharing_start_decoder_rejects_unnegotiated_hdr10plus_rows() {
+        let (expected, good) = fixture();
+        assert!(decode(&good, &expected).is_ok());
+        let mut with_row = good;
+        use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
+        let rows = hdr10plus_rows(true, Hdr10PlusDelivery::Copied, Some(true)).expect("local rows");
+        assert!(rows.is_well_formed());
+        with_row["response"]["hdr10plus"] = serde_json::to_value(rows).expect("serializable rows");
+        assert!(decode(&with_row, &expected).is_err());
+    }
+
+    #[test]
     fn sharing_start_decoder_accepts_only_the_processed_offer_literal() {
         let (expected, good) = fixture();
         assert!(decode(&good, &expected).is_ok(), "absence is legacy wire");

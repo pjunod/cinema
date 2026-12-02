@@ -46,7 +46,7 @@ pub struct StartResponse {
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
     /// The Playback info `HDR10+ metadata` row of an HDR10+ title: whether
     /// its dynamic metadata reached this stream, and whether the display says
-    /// it uses it. Relayed under the same gate as `enhancement`.
+    /// it uses it. Shared Start omits this local reporting row.
     #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows>,
     #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]

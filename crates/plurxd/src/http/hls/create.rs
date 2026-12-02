@@ -9138,25 +9138,9 @@ impl PreparedSourcePlayback {
                     )
                 })
                 .flatten(),
-            hdr10plus: self
-                .relays_enhancement
-                .then(|| {
-                    session_hdr10plus_rows(
-                        Some(&self.file),
-                        &info.kind,
-                        info.grade,
-                        Some(info.hdr10plus_carried),
-                        Some(info.hdr10plus_generated),
-                        self.resolved
-                            .request
-                            .candidate_context
-                            .as_ref()
-                            .and_then(|context| context.canonical_caps.as_ref())
-                            .and_then(|caps| caps.display.as_ref())
-                            .and_then(|display| display.hdr10plus),
-                    )
-                })
-                .flatten(),
+            // Shared Start keeps its closed response shape. HDR10+ still
+            // travels in the samples and local playback reports the row.
+            hdr10plus: None,
             effective_processing: None,
             delivered_audio: info.audio_delivery.clone(),
             measured_candidate_outputs: None,
