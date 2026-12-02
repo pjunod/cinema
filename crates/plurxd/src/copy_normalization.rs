@@ -77,16 +77,28 @@ impl CopyNormalizationContract {
         canonical_init: Init,
         av_init: Init,
     ) -> Result<CopyNormalizers, CopyNormalizationError> {
-        let canonical = self.pipe(canonical_init, None)?;
-        // The AV output carries audio too, and its audio may add file-type
-        // brands the video-only head and canonical outputs lack. It must name
-        // the canonical output's video, not repeat the persisted bytes.
-        let companion = fmp4::copy_video_companion_init_sha256(&canonical.served_init)
+        let canonical = self.begin_canonical(canonical_init)?;
+        // The AV output may carry additional file-type brands. Match its
+        // video to the normalized canonical output's companion digest.
+        let companion = fmp4::copy_video_companion_init_sha256(canonical.canonical_init())
             .map_err(|error| CopyNormalizationError::Init(error.to_string()))?;
         let av = self.pipe(av_init, Some(&companion))?;
         Ok(CopyNormalizers {
             canonical,
             av,
+            failed: false,
+        })
+    }
+
+    /// The canonical half alone, for an observer that reads only the
+    /// video-only output: the same init check and the same per-fragment
+    /// normalization [`Self::begin`] gives the canonical pipe of a pair.
+    pub(crate) fn begin_canonical(
+        &self,
+        canonical_init: Init,
+    ) -> Result<CanonicalNormalizer, CopyNormalizationError> {
+        Ok(CanonicalNormalizer {
+            canonical: self.pipe(canonical_init, None)?,
             raw_parameters: self.raw_parameters.clone(),
             failed: false,
         })
@@ -163,14 +175,13 @@ struct PipeNormalizer {
     converter: Option<crate::dvpipe::Converter>,
 }
 pub(crate) struct CopyNormalizers {
-    canonical: PipeNormalizer,
+    canonical: CanonicalNormalizer,
     av: PipeNormalizer,
-    raw_parameters: PromotionInputs,
     failed: bool,
 }
 impl CopyNormalizers {
     pub(crate) fn canonical_init(&self) -> &Init {
-        &self.canonical.served_init
+        self.canonical.canonical_init()
     }
     pub(crate) fn av_init(&self) -> &Init {
         &self.av.served_init
@@ -187,20 +198,58 @@ impl CopyNormalizers {
         if self.failed {
             return Err(CopyNormalizationError::Failed);
         }
-        let kept = canonical.kept_mut();
-        let result = match normalize_fragment(&mut self.canonical, kept, &self.raw_parameters) {
-            Ok(()) => normalize_fragment(&mut self.av, av, &self.raw_parameters),
+        let canonical_result = self.canonical.normalize(canonical.kept_mut());
+        let raw_parameters = &self.canonical.raw_parameters;
+        let result = match canonical_result {
+            Ok(()) => normalize_fragment(&mut self.av, av, raw_parameters),
             // A conversion refusal names a byte offset in its sample, and the
             // canonical one counts only what was kept. The AV twin refuses
             // the same sample at its real offset, so that is the one reported.
-            Err(CopyNormalizationError::Conversion(canonical)) => Err(
-                match normalize_fragment(&mut self.av, av, &self.raw_parameters) {
+            Err(CopyNormalizationError::Conversion(canonical)) => {
+                Err(match normalize_fragment(&mut self.av, av, raw_parameters) {
                     Err(av @ CopyNormalizationError::Conversion(_)) => av,
                     _ => CopyNormalizationError::Conversion(canonical),
-                },
-            ),
+                })
+            }
             Err(other) => Err(other),
         };
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+}
+/// [`CopyNormalizers`] without the AV companion. Errors latch, as a pair's do.
+pub(crate) struct CanonicalNormalizer {
+    canonical: PipeNormalizer,
+    raw_parameters: PromotionInputs,
+    failed: bool,
+}
+impl CanonicalNormalizer {
+    pub(crate) fn canonical_init(&self) -> &Init {
+        &self.canonical.served_init
+    }
+    pub(crate) fn normalize(
+        &mut self,
+        canonical: &mut Fragment,
+    ) -> Result<(), CopyNormalizationError> {
+        if self.failed {
+            return Err(CopyNormalizationError::Failed);
+        }
+        let result = normalize_fragment(&mut self.canonical, canonical, &self.raw_parameters);
+        self.failed = result.is_err();
+        result
+    }
+    /// Admit one fragment its reader has already converted, where this
+    /// identity converts: the parameter-set check a pair's normalization
+    /// makes, without the conversion. Conversion rewrites RPU NAL units
+    /// only, so the parameter sets checked are the ones the muxer wrote.
+    pub(crate) fn admit(&mut self, canonical: &Fragment) -> Result<(), CopyNormalizationError> {
+        if self.failed {
+            return Err(CopyNormalizationError::Failed);
+        }
+        let result =
+            check_parameter_sets(&self.canonical.raw_init, canonical, &self.raw_parameters);
         if result.is_err() {
             self.failed = true;
         }
@@ -212,15 +261,24 @@ fn normalize_fragment(
     fragment: &mut Fragment,
     expected: &PromotionInputs,
 ) -> Result<(), CopyNormalizationError> {
-    let mut observed = PromotionInputs::from_fragment(fragment, &pipe.raw_init);
-    observed.hdr10_sei.clear();
-    if !expected.matches_later_parameter_sets(&observed) {
-        return Err(CopyNormalizationError::ParameterSetsChanged);
-    }
+    check_parameter_sets(&pipe.raw_init, fragment, expected)?;
     if let Some(converter) = &mut pipe.converter {
         converter
             .convert(fragment)
             .map_err(|error| CopyNormalizationError::Conversion(error.to_string()))?;
+    }
+    Ok(())
+}
+
+fn check_parameter_sets(
+    raw_init: &Init,
+    fragment: &Fragment,
+    expected: &PromotionInputs,
+) -> Result<(), CopyNormalizationError> {
+    let mut observed = PromotionInputs::from_fragment(fragment, raw_init);
+    observed.hdr10_sei.clear();
+    if !expected.matches_later_parameter_sets(&observed) {
+        return Err(CopyNormalizationError::ParameterSetsChanged);
     }
     Ok(())
 }

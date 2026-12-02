@@ -4,7 +4,7 @@
 #[cfg(unix)]
 mod census;
 #[cfg(unix)]
-pub(crate) use census::{run_source_census, CopyClockCensus};
+pub(crate) use census::{head_origin, run_source_census, CopyClockCensus};
 #[cfg(unix)]
 pub(crate) mod pipes;
 #[cfg(unix)]
@@ -14,7 +14,10 @@ pub(crate) use pipes::{CopyPipeEvent, CopyPipeKind};
 #[cfg(unix)]
 mod observed;
 #[cfg(unix)]
-pub(crate) use observed::{CopyMuxEvent, ObservedCopyMux, ObservedCopySegment};
+pub(crate) use observed::{
+    copy_cut_policy, inspect_canonical_row, CopyMuxEvent, ObservedCopyMux, ObservedCopySegment,
+    MAX_PACKETS,
+};
 #[cfg(unix)]
 mod census_format;
 #[cfg(unix)]

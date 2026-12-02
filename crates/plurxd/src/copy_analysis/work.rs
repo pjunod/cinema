@@ -10,7 +10,7 @@
 //! serving or a Source grant; every physical read is a phase's exact custody.
 use super::{
     physical, CompletedCopyRange, CopyAnalysisMessage, CopyIndexDefect, CopyIndexDefectKind,
-    CopyIndexDemand, CopyObservationAuthority, CopyObservationSet,
+    CopyIndexDemand, CopyObservationAuthority, CopyObservationSet, PassCopyObservation,
 };
 use plurx_core::store::analysis_coordination::{
     AnalysisCoordinationClaim, AnalysisCoordinationSource,
@@ -88,6 +88,8 @@ pub(crate) struct PendingSource {
     /// Whether this demand came back from a previous process and still has
     /// the recipe rebuilt for it rather than a playback's own.
     recovered: bool,
+    /// The held rows came entirely from the background index pass.
+    ridden: bool,
     observed: Instant,
     /// Not before this instant: a busy source domain or a contended claim
     /// waits for the next dispatch wake after it, never a private timer.
@@ -117,6 +119,15 @@ impl PendingSource {
     }
     fn is_complete(&self) -> bool {
         self.set().is_some_and(CopyObservationSet::is_complete)
+    }
+    #[cfg(test)]
+    pub(super) fn held_rows(&self) -> (Vec<plurx_core::segplan::IndexRow>, bool) {
+        (
+            self.set()
+                .map(|set| set.rows.rows().to_vec())
+                .unwrap_or_default(),
+            self.ridden,
+        )
     }
     /// Fold the rows of one Analysis generation. The first rows of a source
     /// that was only asked for establish its set.
@@ -173,6 +184,7 @@ impl PendingSources {
         match message {
             CopyAnalysisMessage::Range(range) => self.observe(*range),
             CopyAnalysisMessage::Demand(demand) => self.demand(*demand, retry),
+            CopyAnalysisMessage::Pass(pass) => self.observe_pass(*pass),
             CopyAnalysisMessage::Defect(defect) => {
                 if self.defects.len() < MAX_PENDING_DEFECTS
                     || self.defects.contains_key(&defect.source_key)
@@ -258,6 +270,7 @@ impl PendingSources {
                 // A request taken up from a previous process already exists.
                 persist_tried: demand.durable_request.is_some(),
                 recovered: demand.durable_request.is_some(),
+                ridden: false,
                 request_id: demand.durable_request,
                 held: Held::Demand {
                     catalog_namespace: demand.catalog_namespace,
@@ -338,11 +351,28 @@ impl PendingSources {
         }
         let interest = source_interest(&message.authority);
         if let Some(pending) = self.sources.get_mut(&key) {
-            let folded = match &mut pending.held {
-                Held::Rows(set) => set.observe(&message),
-                // The first rows of a source so far only asked for.
-                held @ Held::Demand { .. } => {
-                    CopyObservationSet::new(&message).map(|set| *held = Held::Rows(Box::new(set)))
+            let folded = if pending.ridden {
+                let set = match CopyObservationSet::new(&message) {
+                    Ok(set) => set,
+                    Err(error) => {
+                        tracing::warn!(
+                            file_id = message.source.file_id,
+                            range_id = %message.range_id,
+                            ?error,
+                            "invalid playback range left the copy index observation intact"
+                        );
+                        return;
+                    }
+                };
+                pending.held = Held::Rows(Box::new(set));
+                pending.retry_after = None;
+                Ok(())
+            } else {
+                match &mut pending.held {
+                    Held::Rows(set) => set.observe(&message),
+                    // The first rows of a source so far only asked for.
+                    held @ Held::Demand { .. } => CopyObservationSet::new(&message)
+                        .map(|set| *held = Held::Rows(Box::new(set))),
                 }
             };
             if let Err(error) = folded {
@@ -356,6 +386,7 @@ impl PendingSources {
                     self.dropped.extend(dropped_request(&discarded));
                 }
             } else {
+                pending.ridden = false;
                 pending.observed = Instant::now();
                 pending.interest = interest;
                 pending.recipe = message.recipe;
@@ -377,6 +408,7 @@ impl PendingSources {
                         persist_tried: false,
                         request_id: None,
                         recovered: false,
+                        ridden: false,
                         observed: Instant::now(),
                         retry_after: None,
                     },
@@ -389,6 +421,64 @@ impl PendingSources {
                 "copy observation refused"
             ),
         }
+    }
+
+    /// Whole-title rows may satisfy a queued demand or seed a new set.
+    /// A range from playback always replaces a set seeded by this path.
+    fn observe_pass(&mut self, observation: PassCopyObservation) {
+        let Ok(key) = plurx_core::store::copy_index_v3_source_key(
+            &observation.catalog_namespace,
+            &observation.source,
+        ) else {
+            return;
+        };
+        if self.working.contains_key(&key)
+            || self
+                .sources
+                .get(&key)
+                .is_some_and(|pending| pending.set().is_some())
+        {
+            return;
+        }
+        let set = match CopyObservationSet::from_pass(&observation) {
+            Ok(set) => set,
+            Err(error) => {
+                tracing::debug!(
+                    file_id = observation.source.file_id,
+                    job_id = observation.custody.job_id(),
+                    ?error,
+                    "the copy observer could not establish whole-title rows"
+                );
+                return;
+            }
+        };
+        if let Some(pending) = self.sources.get_mut(&key) {
+            pending.held = Held::Rows(Box::new(set));
+            pending.ridden = true;
+            pending.observed = Instant::now();
+            pending.retry_after = None;
+            return;
+        }
+        if self.sources.len() + self.working.len() >= MAX_PENDING_SOURCES {
+            return;
+        }
+        self.sources.insert(
+            key,
+            PendingSource {
+                file: observation.file,
+                held: Held::Rows(Box::new(set)),
+                recipe: observation.recipe,
+                interest: None,
+                asked_by: None,
+                demanded: false,
+                persist_tried: false,
+                request_id: None,
+                recovered: false,
+                ridden: true,
+                observed: Instant::now(),
+                retry_after: None,
+            },
+        );
     }
 
     /// Hand every set that may be attempted now to its own unit. An
@@ -840,6 +930,9 @@ pub(super) fn publish_source<'a>(
             Ok(HeadDecision::Discard(reason)) => return Attempt::Discard(reason.into()),
             Err(error) => return Attempt::Retry(error),
         };
+        if pending.ridden && contradicted.is_some() {
+            return Attempt::Discard("background rows disagree with the healthy copy index".into());
+        }
         let source = pending.source().clone();
         // An incomplete set needs a physical phase, which the store admits only
         // while the source domain is idle. While a viewer holds it, a read-only

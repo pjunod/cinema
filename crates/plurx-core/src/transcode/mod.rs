@@ -3289,7 +3289,20 @@ pub fn copy_pipe_args_with_index_and_packet_clock(
         return Err("packet clock and measurement require different descriptors");
     }
     args.insert(0, "-copyts".to_owned());
-    args.extend(["-map", "0:v:0?", "-an", "-sn"].map(str::to_owned));
+    args.extend(copy_packet_clock_output_args(source, video, clock_url));
+    Ok(args)
+}
+
+/// The selected-video framecrc output block. A caller can append it after
+/// its existing outputs without modifying their options. When the caller
+/// omits global `-copyts`, it must project the resulting FFmpeg clock back
+/// to source time with the input's format start.
+pub fn copy_packet_clock_output_args(
+    source: &MediaFile,
+    video: CopyVideoOptions,
+    clock_url: &str,
+) -> Vec<String> {
+    let mut args = ["-map", "0:v:0?", "-an", "-sn"].map(str::to_owned).to_vec();
     let mut clock_video = strip_plurx_markers(&copy_video_args(source, video));
     if let Some(timescale) = video.packet_clock_timescale() {
         // The clock is written in the MP4 track's own time base, so a
@@ -3315,7 +3328,7 @@ pub fn copy_pipe_args_with_index_and_packet_clock(
         ]
         .map(str::to_owned),
     );
-    Ok(args)
+    args
 }
 
 /// A bounded head census using the identical measured recipe. All three

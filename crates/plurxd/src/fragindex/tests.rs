@@ -855,6 +855,7 @@ async fn hevc_incomplete_stderr_cannot_publish_a_proofless_index() {
         FailedRead,
         None,
         Some(plurx_core::hevc_configuration::Trace::default()),
+        None,
     )
     .await;
     assert!(trace.is_none());

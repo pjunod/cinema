@@ -1364,3 +1364,290 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
     pending.settle_for_test(key, source, &Attempt::Discard("dropped".into()));
     assert_eq!(pending.take_dropped(), vec![made[0].0.clone()]);
 }
+
+fn pass_rows(
+    origin: &str,
+    custody: IndexPassCustody,
+    init: &Arc<Init>,
+    rows: Vec<IndexRow>,
+    eof: bool,
+) -> CopyAnalysisMessage {
+    let timescale = init.video().expect("video track").timescale;
+    let mut source = source();
+    source.origin_node_id = origin.into();
+    let file = media_file();
+    let recipe = CopyRecipe::playback_default(
+        &file,
+        plurx_core::transcode::CopyVideoOptions::new(false, false),
+    );
+    CopyAnalysisMessage::Pass(Box::new(PassCopyObservation {
+        file: Arc::new(file),
+        catalog_namespace: NAMESPACE.into(),
+        source,
+        custody,
+        recipe,
+        rows: AnalysisCopyRows {
+            init: Arc::clone(init),
+            source_origin: SourceTimestamp {
+                dts: 0,
+                time_base_num: 1,
+                time_base_den: timescale,
+            },
+            canonical_title_start: 0,
+            boundaries: RangeBoundaries {
+                begins_title: true,
+                eof,
+            },
+            inspection: Some(plurx_core::hevc_configuration::RangeInspection {
+                packets: 2 * rows.len() as u64,
+                slices: 3 * rows.len() as u64,
+                configuration_sha256: hex64('d'),
+            }),
+            row_inspections: inspections(&rows),
+            promotion: PromotionInputs::default(),
+            rows,
+        },
+    }))
+}
+
+/// The custody of a pass this node ran over the fixture's file and object.
+fn pass_custody() -> IndexPassCustody {
+    IndexPassCustody::for_test(NODE, 100, "dev:1:ino:2")
+}
+
+fn pass_observation(init: &Arc<Init>, rows: Vec<IndexRow>) -> CopyAnalysisMessage {
+    pass_rows(NODE, pass_custody(), init, rows, true)
+}
+
+/// One committed range of a local viewer's own playback over the fixture's
+/// source, holding `rows` from the title's first tick.
+fn viewer_range(init: &Arc<Init>, rows: &[IndexRow], eof: bool) -> CopyAnalysisMessage {
+    let timescale = init.video().expect("video track").timescale;
+    let file = media_file();
+    let recipe = CopyRecipe::playback_default(
+        &file,
+        plurx_core::transcode::CopyVideoOptions::new(false, false),
+    );
+    CopyAnalysisMessage::Range(Box::new(CompletedCopyRange {
+        file: Arc::new(file),
+        catalog_namespace: NAMESPACE.into(),
+        source: source(),
+        authority: CopyObservationAuthority::Local(
+            LocalCopyAuthority::of(&local_viewer(7)).expect("a local user's own playback"),
+        ),
+        range_id: uuid::Uuid::new_v4(),
+        range_epoch: 1,
+        init: Arc::clone(init),
+        checkpoint: Arc::new(CopyRangeCheckpoint {
+            manifest_path: PathBuf::from("/ranges/manifest.json"),
+            manifest_sha256: hex64('a'),
+            timescale,
+            canonical_title_start: 0,
+            source_origin: SourceTimestamp {
+                dts: 0,
+                time_base_num: 1,
+                time_base_den: timescale,
+            },
+            rows: rows.to_vec().into(),
+            boundaries: RangeBoundaries {
+                begins_title: true,
+                eof,
+            },
+            first_frame_rendered: true,
+            inspection: eof.then(|| plurx_core::hevc_configuration::RangeInspection {
+                packets: 2 * rows.len() as u64,
+                slices: 3 * rows.len() as u64,
+                configuration_sha256: hex64('d'),
+            }),
+            row_inspections: inspections(rows).into(),
+            promotion: PromotionInputs::default(),
+        }),
+        recipe,
+    }))
+}
+
+fn ready(pending: &mut PendingSources) -> Vec<(String, super::work::PendingSource)> {
+    pending.start_ready(std::time::Instant::now())
+}
+
+/// The content-analysis pass is a third observation source. Its whole-title
+/// rows establish a complete set under the pass's own custody and turn a
+/// row-less demand into rows. They are dropped, leaving what is held, when
+/// the custody is another node's, another file's or another object's, when
+/// the read was not the whole title, or when the rows disagree with rows
+/// already held. Pure: no store, no source read.
+#[test]
+fn a_pass_observation_folds_as_a_third_source_under_the_pass_custody() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+
+    let mut pending = PendingSources::default();
+    pending.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    let (key, held) = ready(&mut pending).pop().expect("the unit");
+    assert_eq!(
+        key,
+        copy_index_v3_source_key(NAMESPACE, &source()).expect("source key")
+    );
+    assert_eq!(held.held_rows(), (all.clone(), true), "the whole title");
+
+    // A read that is not this source's: another node's custody, a claim
+    // over another file or another object, and one that stopped early.
+    for refused in [
+        pass_rows(
+            NODE,
+            IndexPassCustody::for_test("node-two", 100, "dev:1:ino:2"),
+            &init,
+            all.clone(),
+            true,
+        ),
+        pass_rows(
+            NODE,
+            IndexPassCustody::for_test(NODE, 101, "dev:1:ino:2"),
+            &init,
+            all.clone(),
+            true,
+        ),
+        pass_rows(
+            NODE,
+            IndexPassCustody::for_test(NODE, 100, "dev:1:ino:3"),
+            &init,
+            all.clone(),
+            true,
+        ),
+        pass_rows(NODE, pass_custody(), &init, all.clone(), false),
+    ] {
+        let mut pending = PendingSources::default();
+        pending.fold(refused, NO_WAIT);
+        assert!(ready(&mut pending).is_empty());
+    }
+
+    // A demand waiting out its first interval has its rows at once.
+    let mut asked = PendingSources::default();
+    asked.fold(local_demand(NODE), std::time::Duration::from_secs(60));
+    assert!(ready(&mut asked).is_empty());
+    asked.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    let (_, held) = ready(&mut asked)
+        .pop()
+        .expect("whole now: nothing left to wait for");
+    assert_eq!(held.held_rows(), (all.clone(), true));
+
+    // Rows that disagree with what is held are dropped; the set stands.
+    let mut other = all.clone();
+    other[1].bytes += 1;
+    let mut first = PendingSources::default();
+    first.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    first.fold(pass_observation(&init, other), NO_WAIT);
+    let (_, held) = ready(&mut first).pop().expect("the unit");
+    assert_eq!(held.held_rows(), (all, true));
+}
+
+#[test]
+fn an_invalid_viewer_range_keeps_a_valid_background_observation() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let mut pending = PendingSources::default();
+    pending.fold(pass_observation(&init, all.clone()), NO_WAIT);
+
+    let CopyAnalysisMessage::Range(mut invalid) = viewer_range(&init, &all[..2], false) else {
+        panic!("the viewer fixture should carry a range");
+    };
+    invalid.range_epoch = 0;
+    pending.fold(CopyAnalysisMessage::Range(invalid), NO_WAIT);
+
+    let (_, held) = ready(&mut pending).pop().expect("valid pass remains ready");
+    assert_eq!(held.held_rows(), (all, true));
+}
+
+/// A viewer's own range takes precedence over background observations.
+/// Later reconciliation judges only the rows the viewer's range supplied.
+#[test]
+fn a_viewers_range_makes_a_set_its_own_whatever_a_pass_rode_in_with() {
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let mut other = all.clone();
+    other[1].bytes += 1;
+
+    // A pass, then the viewer's agreeing range.
+    let mut pending = PendingSources::default();
+    pending.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    pending.fold(viewer_range(&init, &all[..2], false), NO_WAIT);
+    let (_, held) = ready(&mut pending).pop().expect("the unit");
+    assert_eq!(held.held_rows(), (all[..2].to_vec(), false));
+
+    // The viewer's range, then a pass over it.
+    let mut pending = PendingSources::default();
+    pending.fold(viewer_range(&init, &all[..2], false), NO_WAIT);
+    pending.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    let (_, held) = ready(&mut pending).pop().expect("the unit");
+    assert_eq!(held.held_rows(), (all[..2].to_vec(), false));
+
+    // A pass, then a viewer's range that disagrees with it: the range wins.
+    let mut pending = PendingSources::default();
+    pending.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    pending.fold(viewer_range(&init, &other[..2], false), NO_WAIT);
+    let (_, held) = ready(&mut pending).pop().expect("the unit");
+    assert_eq!(held.held_rows(), (other[..2].to_vec(), false));
+
+    // The viewer's range first: a disagreeing pass is dropped.
+    let mut pending = PendingSources::default();
+    pending.fold(viewer_range(&init, &other[..2], false), NO_WAIT);
+    pending.fold(pass_observation(&init, all), NO_WAIT);
+    let (_, held) = ready(&mut pending).pop().expect("the unit");
+    assert_eq!(held.held_rows(), (other[..2].to_vec(), false));
+}
+
+#[tokio::test]
+async fn ridden_rows_never_quarantine_a_healthy_head_and_a_viewers_range_still_does() {
+    let fixture = store_fixture().await;
+    let init = muxer_init();
+    let all = rows(4, 4_500);
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let (artifact, blob) = variant(&sealed(&init, all.clone(), 12, true), &engine);
+    fixture.publish(&artifact);
+    fixture.install(&artifact, &blob).await;
+
+    let mut agreeing = PendingSources::default();
+    agreeing.fold(pass_observation(&init, all.clone()), NO_WAIT);
+    let (key, mut held) = ready(&mut agreeing).pop().expect("the unit");
+    assert!(matches!(
+        publish_source(&fixture.context, &key, &mut held).await,
+        Attempt::Done
+    ));
+
+    let mut other = all.clone();
+    other[1].bytes += 1;
+    let mut differing = PendingSources::default();
+    differing.fold(pass_observation(&init, other.clone()), NO_WAIT);
+    let (key, mut held) = ready(&mut differing).pop().expect("the unit");
+    assert!(matches!(
+        publish_source(&fixture.context, &key, &mut held).await,
+        Attempt::Discard(_)
+    ));
+    assert_eq!(fixture.head().await.state, CopyIndexV3HeadState::Healthy);
+    assert_eq!(fixture.quarantine_code(), None);
+    assert_eq!(
+        fixture
+            .sql()
+            .query_row("SELECT count(*) FROM analysis_requests", [], |row| row
+                .get::<_, i64>(0))
+            .expect("requests"),
+        0,
+        "a ride that disagrees costs a read and writes nothing"
+    );
+
+    // The pass's agreeing rows, then the viewer's own contradicting range:
+    // the set is the viewer's, and the head is quarantined under a claim.
+    // What follows the quarantine (the seal's attestation of a file this
+    // fixture does not have) is not this test's.
+    let mut viewer = PendingSources::default();
+    viewer.fold(pass_observation(&init, all), NO_WAIT);
+    viewer.fold(viewer_range(&init, &other, true), NO_WAIT);
+    let (key, mut held) = ready(&mut viewer).pop().expect("the unit");
+    assert_eq!(held.held_rows(), (other, false));
+    let _ = publish_source(&fixture.context, &key, &mut held).await;
+    assert_eq!(
+        fixture.quarantine_code().as_deref(),
+        Some(plurx_core::store::COPY_INDEX_V3_CONTRADICTION_CODE),
+        "a viewer's own range still quarantines"
+    );
+}
