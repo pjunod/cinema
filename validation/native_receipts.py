@@ -119,10 +119,9 @@ BUILD_SPECS = {
     # changes.
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
-    # Reviewed: adds only the pending-enhancement chip test to web-unit-check.
-    # PR #2145 adds the three slow-apply diagnostics tests to cluster-wal-check.
-    # Keep an exact Makefile pin after reviewing the standalone and clustered Rust recipes.
-    'Makefile': 'a00251c51a6b33c1c27c878e3f64a008d4f025b23dc96d1f3304c6b463fda995',
+    # The HDR10+ row and pending-enhancement chip add Node tests.
+    # The reviewed Rust recipes explicitly select cluster support where required.
+    'Makefile': 'ea0b8af05fc5450f9130a485d482ac2ef5c075fb5af446c90669fef3ab0e9706',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

@@ -3272,7 +3272,25 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     } else {
         playlist_url
     };
+    // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
+    // not built yet, so whether it carries it is unknown and it has no row.
+    let hdr10plus = grade.and_then(|grade| {
+        super::create::session_hdr10plus_rows(
+            Some(source),
+            &staged_request.kind,
+            grade,
+            None,
+            None,
+            staged_request
+                .candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref())
+                .and_then(|caps| caps.display.as_ref())
+                .and_then(|display| display.hdr10plus),
+        )
+    });
     let response = StartResponse {
+        hdr10plus,
         processed_upgrade: None,
         enhancement,
         effective_processing: None,

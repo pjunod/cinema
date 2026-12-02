@@ -1041,6 +1041,7 @@ impl TranscodeManager {
                     // here would advertise `dvh1.07.06` for that media.
                     convert_dolby_vision: facts.convert_dolby_vision,
                     dual_layer_as_copied: false,
+                    hdr10plus_generated: false,
                 },
                 probe_json.as_deref(),
             );

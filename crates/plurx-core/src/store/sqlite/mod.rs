@@ -1784,6 +1784,8 @@ impl SqliteStore {
         // Each signed-in device's capability record, owned by its token. The
         // same additive extension shape as the planning keys.
         super::playback_device_caps::install_sqlite(&conn)?;
+        // Generated HDR10+ per file, the same additive extension shape.
+        super::hdr10plus_generated::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             lifecycle,

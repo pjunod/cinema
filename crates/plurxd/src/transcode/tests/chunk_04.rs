@@ -547,6 +547,7 @@ fn a_copy_that_cannot_convert_serves_and_describes_the_hdr10_base() {
         preserve_dolby_vision: true,
         convert_dolby_vision: true,
         dual_layer_as_copied: false,
+        hdr10plus_generated: false,
     };
     let served = served_copy_options(&profile7_file(), asked);
     assert!(
@@ -588,6 +589,7 @@ fn a_copy_hands_dual_layer_over_intact_only_when_the_plan_says_the_client_named_
         preserve_dolby_vision: true,
         convert_dolby_vision: false,
         dual_layer_as_copied: true,
+        hdr10plus_generated: false,
     };
     let served = served_copy_options(&profile7_file(), asked);
     assert!(
@@ -638,6 +640,7 @@ fn a_copy_never_preserves_dual_layer_dolby_vision_it_cannot_convert() {
         preserve_dolby_vision: true,
         convert_dolby_vision: false,
         dual_layer_as_copied: false,
+        hdr10plus_generated: false,
     };
     assert!(
         !served_copy_options(&profile7_file(), asked).preserve_dolby_vision,
@@ -722,6 +725,7 @@ async fn hevc_rolling_copy_keeps_its_parameter_sets_instead_of_refusing() {
                 preserve_dolby_vision: false,
                 convert_dolby_vision: false,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             "user",
             "playback",
@@ -800,6 +804,7 @@ async fn a_converting_session_advertises_the_profile_it_produces() {
             preserve_dolby_vision: true,
             convert_dolby_vision: true,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         },
         Some(probe),
     );
@@ -829,6 +834,7 @@ async fn a_converting_session_advertises_the_profile_it_produces() {
             preserve_dolby_vision: true,
             convert_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         },
         Some(probe),
     );
@@ -869,6 +875,7 @@ async fn hls_codec_metadata_matches_copy_and_audio_conversion() {
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: true,
+                hdr10plus_generated: false,
             },
             Some(
                 r#"{"streams":[{"codec_type":"video","profile":"Main 10","level":150,"side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_level":6,"dv_bl_signal_compatibility_id":1}]}]}"#
@@ -888,6 +895,7 @@ async fn hls_codec_metadata_matches_copy_and_audio_conversion() {
                 dual_layer_as_copied: false,
                 transcode_audio: true,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             None,
         ),
@@ -905,6 +913,7 @@ async fn hls_codec_metadata_matches_copy_and_audio_conversion() {
                 dual_layer_as_copied: false,
                 transcode_audio: true,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             Some(r#"{"streams":[{"codec_type":"video","profile":"High","level":50}]}"#,),
         ),

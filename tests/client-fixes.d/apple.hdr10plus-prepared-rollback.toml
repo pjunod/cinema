@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.hdr10plus-prepared-rollback"
+commits = ["b3ab4ec01f18eea4c171a241fd3207d0182d1272"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "hdr10PlusRows = incumbentState.hdr10PlusRows"
+test = "clients/apple/Tests/PreparedCommitRendezvousTests.swift"
+test_anchor = "restore the incumbent HDR10+ row before observing the restored session"

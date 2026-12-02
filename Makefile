@@ -1683,6 +1683,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# HDR10-E appears only for an accepted current-generation processing report.
 	@node --test tests/web/dv-processing-badge.test.js
 	@node --test tests/web/dv-provenance-rows.test.js
+	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
+	@node --test tests/web/hdr10plus-row.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js

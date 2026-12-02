@@ -2470,6 +2470,143 @@ impl MediaStore for SqliteStore {
         .await
     }
 
+    async fn files_with_plain_hdr10(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(
+                    "SELECT id, path, size, mtime, probe_json FROM files
+                      WHERE hdr = 'hdr10' AND hdr_format = 'HDR10'
+                        AND video_codec IN ('hevc', 'av1')
+                        AND probe_json IS NOT NULL AND id > ?1
+                      ORDER BY id LIMIT ?2",
+                )?
+                .query_map(params![after_id, limit.max(0)], |row| {
+                    Ok(MissingVideoCodecTag {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn set_file_hdr10plus(
+        &self,
+        candidate: &MissingVideoCodecTag,
+    ) -> Result<bool, StoreError> {
+        let candidate = candidate.clone();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                "UPDATE files SET hdr_format = 'HDR10+'
+                  WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime = ?4
+                    AND probe_json = ?5 AND hdr = 'hdr10' AND hdr_format = 'HDR10'",
+                params![
+                    candidate.id,
+                    candidate.path,
+                    candidate.size,
+                    candidate.mtime,
+                    candidate.probe_json
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn hdr10plus_generation_candidates(
+        &self,
+        after_id: i64,
+        version: &str,
+        limit: i64,
+    ) -> Result<Vec<MissingVideoCodecTag>, StoreError> {
+        let version = version.to_owned();
+        self.with_conn(move |conn| {
+            let rows = conn
+                .prepare(crate::store::hdr10plus_generated::CANDIDATES)?
+                .query_map(params![after_id, version, limit.max(0)], |row| {
+                    Ok(MissingVideoCodecTag {
+                        id: row.get(0)?,
+                        path: row.get(1)?,
+                        size: row.get(2)?,
+                        mtime: row.get(3)?,
+                        probe_json: row.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    async fn put_hdr10plus_generation(
+        &self,
+        generation: &crate::store::hdr10plus_generated::Hdr10PlusGeneration,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        let shots = generation.shots_text()?;
+        let generation = generation.clone();
+        self.with_conn(move |conn| {
+            Ok(conn.execute(
+                crate::store::hdr10plus_generated::UPSERT,
+                params![
+                    generation.version,
+                    generation.digest,
+                    generation.time_base_text(),
+                    shots,
+                    generation.failure,
+                    now,
+                    generation.file_id,
+                    generation.size,
+                    generation.mtime
+                ],
+            )? == 1)
+        })
+        .await
+    }
+
+    async fn hdr10plus_generation(
+        &self,
+        file_id: i64,
+        version: &str,
+    ) -> Result<Option<crate::store::hdr10plus_generated::Hdr10PlusGeneration>, StoreError> {
+        let version = version.to_owned();
+        self.with_conn(move |conn| {
+            let row = conn
+                .prepare(crate::store::hdr10plus_generated::CURRENT)?
+                .query_map(params![file_id, version], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
+                })?
+                .next()
+                .transpose()?;
+            row.map(
+                |(id, size, mtime, version, digest, time_base, shots, failure)| {
+                    crate::store::hdr10plus_generated::Hdr10PlusGeneration::from_row(
+                        id, size, mtime, version, digest, &time_base, &shots, failure,
+                    )
+                },
+            )
+            .transpose()
+        })
+        .await
+    }
+
     async fn set_file_frame_luminance(
         &self,
         candidate: &MissingVideoCodecTag,

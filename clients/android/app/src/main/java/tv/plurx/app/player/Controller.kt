@@ -736,6 +736,9 @@ class Controller internal constructor(
     var enhancement: tv.plurx.app.data.PlaybackEnhancement?
         get() = baseEnhancement?.explainingSkip(processingSkip, effectiveProcessingGeneration)
         private set(value) { baseEnhancement = value; processingSkip = null }
+    /** This session's HDR10+ metadata row; null for any other title, and between sessions. */
+    var hdr10plus: tv.plurx.app.data.Hdr10PlusTexts? by mutableStateOf(null)
+        private set
 
     var deliveredRange: String? by mutableStateOf(plan.deliveredDynamicRange)
         private set
@@ -2424,6 +2427,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         if (!playbackControlBootstrapFence.isActive()) return
         playbackTelemetry.cancelPending()
         playbackControlBootstrapFence.release()
@@ -3434,6 +3438,7 @@ class Controller internal constructor(
         // Both halves, for the same reason they are adopted together.
         effectiveProcessing = null
         effectiveProcessingGeneration = null
+        hdr10plus = null
         enhancement = if (restoreDirectEnhancement) {
             directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement)
         } else null
@@ -3640,6 +3645,7 @@ class Controller internal constructor(
         // not consider controllable; a processed delivery's badges stay hidden
         // there anyway because no effective-processing report can arrive.
         enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(hls.enhancement)
+        hdr10plus = tv.plurx.app.data.Hdr10PlusTexts.fromJson(hls.hdr10plus)
         val bootstrap = hls.control
         if (bootstrap == null || !bootstrap.isValid) {
             return
@@ -3725,6 +3731,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
@@ -4978,6 +4985,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         playbackTelemetry.cancelPending()
         val attached = mediaMutationEpoch
         if (refusal != null && refusal.source == SurfaceSources.MEDIA_OWNER_LOST_410) {
@@ -5382,6 +5390,7 @@ class Controller internal constructor(
         val deliveredRange: String?,
         val deliveredDolbyVisionProfile: Int?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
+        val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
         val encoder: String?,
         val sessionStatus: PlaybackSessionStatus?,
         val sessionStatusObservedAtMs: Long?,
@@ -5977,6 +5986,7 @@ class Controller internal constructor(
             deliveredRange = deliveredRange,
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
             enhancement = enhancement,
+            hdr10plus = hdr10plus,
             encoder = encoder,
             sessionStatus = sessionStatus,
             sessionStatusObservedAtMs = sessionStatusObservedAtMs,
@@ -6055,6 +6065,8 @@ class Controller internal constructor(
             // null when the server sent none. Still gated by `shown`, so a
             // processed delivery's pills wait for a current report.
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(action.enhancement)
+            // A prepare action carries no HDR10+ row; the predecessor's is not this one's.
+            hdr10plus = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
         }
@@ -6212,6 +6224,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = predecessor.enhancement
+        hdr10plus = predecessor.hdr10plus
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
         encoder = predecessor.encoder
