@@ -139,6 +139,68 @@ pub(crate) fn record_stream_placement(
     placements.push_back(placement);
 }
 
+/// The ingress's notes on one placement loop: each candidate it passed over
+/// and why, then the worker that took the stream. Nothing is kept unless the
+/// stream left this node or a candidate was passed over.
+#[derive(Default)]
+pub(crate) struct PlacementLog {
+    attempts: Vec<PlacementAttempt>,
+    current: Option<String>,
+}
+
+impl PlacementLog {
+    /// The loop moves to `candidate`. The candidate before it, if any, did
+    /// not take the stream; `last_error` says why.
+    pub(crate) fn next_candidate(
+        &mut self,
+        candidate: &str,
+        last_error: Option<&crate::http::error::ApiError>,
+    ) {
+        self.pass_over(last_error);
+        self.current = Some(candidate.to_owned());
+    }
+
+    fn pass_over(&mut self, last_error: Option<&crate::http::error::ApiError>) {
+        use crate::http::error::ApiError;
+        let Some(node_id) = self.current.take() else {
+            return;
+        };
+        let (outcome, detail) = match last_error {
+            Some(ApiError::Internal(_)) => ("worker_failed", None),
+            Some(ApiError::ServiceUnavailable(message) | ApiError::Conflict(message)) => {
+                ("admission_refused", Some(message.clone()))
+            }
+            _ => ("admission_refused", None),
+        };
+        if self.attempts.len() == MAX_PLACEMENT_ATTEMPTS {
+            self.attempts.remove(0);
+        }
+        self.attempts.push(PlacementAttempt {
+            unix: unix_ms() / 1000,
+            node_id,
+            outcome: outcome.to_owned(),
+            detail,
+        });
+    }
+
+    /// The current candidate took the stream as `session_id`.
+    pub(crate) fn placed(mut self, session_id: &str, local_node_id: &str) {
+        let Some(worker) = self.current.take() else {
+            return;
+        };
+        if worker == local_node_id && self.attempts.is_empty() {
+            return;
+        }
+        self.attempts.push(PlacementAttempt {
+            unix: unix_ms() / 1000,
+            node_id: worker.clone(),
+            outcome: "placed".to_owned(),
+            detail: None,
+        });
+        record_stream_placement(session_id, &worker, self.attempts);
+    }
+}
+
 pub(crate) fn recent_stream_placements() -> Vec<StreamPlacement> {
     STREAM_PLACEMENTS
         .lock()
@@ -618,19 +680,21 @@ fn record_aggregation(path: usize) {
     ACTIVITY_AGGREGATIONS[path].fetch_add(1, Ordering::Relaxed);
 }
 
-fn record_peer_outcome(outcome: &PeerActivityOutcome) {
-    let slot = match outcome {
-        PeerActivityOutcome::Answered(_) => 0,
-        PeerActivityOutcome::Unhealthy => 1,
-        PeerActivityOutcome::Unsupported => 2,
-        PeerActivityOutcome::Unreachable => 3,
-        PeerActivityOutcome::TimedOut => 4,
-        PeerActivityOutcome::Refused => 5,
-        PeerActivityOutcome::HttpError => 6,
-        PeerActivityOutcome::InvalidResponse => 7,
-        PeerActivityOutcome::LocalUnavailable => 8,
+fn record_peer_outcome(peer_node_id: &str, outcome: &PeerActivityOutcome) {
+    use crate::cluster_features::{Feature, Reason};
+    let (slot, reason, detail) = match outcome {
+        PeerActivityOutcome::Answered(_) => (0, Reason::Reported, "answered"),
+        PeerActivityOutcome::Unhealthy => (1, Reason::Unreachable, "peer is not healthy"),
+        PeerActivityOutcome::Unsupported => (2, Reason::Unreachable, "peer has no Activity snapshot"),
+        PeerActivityOutcome::Unreachable => (3, Reason::Unreachable, "peer did not accept the connection"),
+        PeerActivityOutcome::TimedOut => (4, Reason::Unreachable, "peer did not answer in time"),
+        PeerActivityOutcome::Refused => (5, Reason::Unreachable, "peer refused the request"),
+        PeerActivityOutcome::HttpError => (6, Reason::Unreachable, "peer answered with an HTTP error"),
+        PeerActivityOutcome::InvalidResponse => (7, Reason::Unreachable, "peer answer was not a valid snapshot"),
+        PeerActivityOutcome::LocalUnavailable => (8, Reason::Unreachable, "this node could not ask peers"),
     };
     ACTIVITY_PEER_OUTCOMES[slot].fetch_add(1, Ordering::Relaxed);
+    crate::cluster_features::record_peer(Feature::ActivityAggregation, reason, detail, peer_node_id);
 }
 
 /// Render process-lifetime Activity fanout and peer-outcome counters.
@@ -735,8 +799,8 @@ impl PeerActivityClient {
                     fetch_peer_activity(client.clone(), peer, deadline)
                 })
                 .await;
-                for (_, outcome) in &outcomes {
-                    record_peer_outcome(outcome);
+                for (peer_node_id, outcome) in &outcomes {
+                    record_peer_outcome(peer_node_id, outcome);
                 }
                 outcomes
             },
@@ -773,7 +837,7 @@ impl PeerActivityClient {
             }
             None => PeerActivityOutcome::Unsupported,
         };
-        record_peer_outcome(&outcome);
+        record_peer_outcome(owner_node_id, &outcome);
         gate.clear();
         gate.insert(
             owner_node_id.to_owned(),
@@ -1731,7 +1795,6 @@ pub(crate) fn vod_route(
     }
 }
 
-#[allow(dead_code)]
 fn unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2999,6 +3062,61 @@ mod tests {
             "node-b",
         );
         assert_eq!(placed_vod.via, Some(ActivityVia::RemotePlacement), "a placed VOD is not local");
+    }
+
+    #[test]
+    fn placement_log_records_who_was_asked_and_why() {
+        use crate::http::error::ApiError;
+        let recorded = |session: &str| {
+            let id = crate::transcode::session_log_id(session);
+            recent_stream_placements()
+                .into_iter()
+                .find(|placement| placement.session_id == id)
+        };
+
+        let mut local_first_try = PlacementLog::default();
+        local_first_try.next_candidate("node-a", None);
+        local_first_try.placed("placement-log-local", "node-a");
+        assert!(recorded("placement-log-local").is_none(), "nothing to explain");
+
+        let mut log = PlacementLog::default();
+        log.next_candidate("node-c", None);
+        let refused = ApiError::ServiceUnavailable("memory capacity unknown".into());
+        log.next_candidate("node-a", Some(&refused));
+        let failed = ApiError::Internal("worker task panicked".into());
+        log.next_candidate("node-b", Some(&failed));
+        log.placed("placement-log-remote", "node-a");
+        let placement = recorded("placement-log-remote").expect("recorded");
+        assert_eq!(placement.worker_node_id, "node-b");
+        let steps: Vec<_> = placement
+            .attempts
+            .iter()
+            .map(|attempt| (attempt.node_id.as_str(), attempt.outcome.as_str(), attempt.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("node-c", "admission_refused", Some("memory capacity unknown")),
+                ("node-a", "worker_failed", None),
+                ("node-b", "placed", None),
+            ],
+            "an internal error's text never reaches the page"
+        );
+    }
+
+    #[test]
+    fn each_peer_read_is_an_activity_aggregation_outcome() {
+        use crate::cluster_features::{count, Feature, Reason};
+        let reported = count(Feature::ActivityAggregation, Reason::Reported);
+        let unreachable = count(Feature::ActivityAggregation, Reason::Unreachable);
+        record_peer_outcome(
+            "node-b",
+            &PeerActivityOutcome::Answered(Box::new(empty_snapshot("node-b".into()))),
+        );
+        record_peer_outcome("node-c", &PeerActivityOutcome::TimedOut);
+        record_peer_outcome("node-c", &PeerActivityOutcome::InvalidResponse);
+        assert!(count(Feature::ActivityAggregation, Reason::Reported) > reported);
+        assert!(count(Feature::ActivityAggregation, Reason::Unreachable) >= unreachable + 2);
     }
 
     #[test]

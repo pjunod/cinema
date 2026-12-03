@@ -176,9 +176,12 @@ reports only streams whose `worker_node_id` is itself. The worker's transcode
 or VOD session records the authenticated peer whose remote START created it
 (`via: remote_placement`, that peer as ingress), or the takeover that
 reproduced it; neither touches the START wire. The attempts are known only to
-the coordinator: the placement loop calls
+the coordinator: the HLS create placement loop keeps a `PlacementLog` (each
+candidate passed over: `admission_refused` with the code-written refusal, or
+`worker_failed`; then `placed`) and records it with
 `internal_activity::record_stream_placement(session_id, worker_node_id,
-attempts)` once the worker answers, the coordinator's activity snapshot
+attempts)` once the worker answers. A stream placed locally on the first try
+records nothing. The coordinator's activity snapshot
 carries its 32 most recent as an optional `placements: [{session_id,
 worker_node_id, attempts}]` (`session_id` is the one-way log id), and the
 aggregating node joins them onto the worker's row with the same session id and
@@ -191,8 +194,9 @@ the stream's cluster events. A row from a peer without these fields keeps the
 single "Serving node". Not yet produced: `source_forward` (a sharing source
 session does not record which node accepted the share, so its row carries no
 path rather than a false `local`) and `receiver_forward` (receiver starts are
-not deliveries); the placement loop's call to `record_stream_placement` lands
-after the server PR that owns that loop.
+not deliveries). Each peer snapshot read during Activity aggregation is
+recorded as `activity_aggregation`: `reported` when the peer answered,
+`unreachable` with the reason otherwise.
 
 *System capacity.* Settings › System gains an "Admission capacity" card above
 Resource ownership from the existing `resource_ownership.accounting.capacity`

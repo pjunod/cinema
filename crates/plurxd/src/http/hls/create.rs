@@ -6492,7 +6492,11 @@ async fn create_with_purpose_attempt(
             None
         };
     let mut pending_candidates = std::collections::VecDeque::from(owner_candidates);
+    // Activity shows who was asked and why each one passed (cluster feature
+    // visibility, "Activity roles").
+    let mut placement_log = crate::http::internal_activity::PlacementLog::default();
     while let Some(candidate) = pending_candidates.pop_front() {
+        placement_log.next_candidate(&candidate, last_error.as_ref());
         if tokio::time::Instant::now() >= placement_deadline {
             last_error = Some(create_still_starting(
                 "media worker placement exceeded its common deadline",
@@ -7025,6 +7029,7 @@ async fn create_with_purpose_attempt(
         return Err(last_error
             .unwrap_or_else(|| create_owner_transition("no eligible media worker was available")));
     };
+    placement_log.placed(&info.session_id, &state.node_id);
     #[cfg(target_os = "linux")]
     let adaptive_selected = adaptive_selection.is_some();
     #[cfg(not(target_os = "linux"))]
