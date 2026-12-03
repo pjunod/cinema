@@ -1,6 +1,6 @@
 //! Negative original-constructor boundaries; no probe or engine is entered.
 use super::*;
-use crate::process::fixed_probe::{DecodeFactCache, ProbeStreamSelection};
+use crate::process::fixed_probe::{AdmittedProbePurpose, DecodeFactCache, ProbeStreamSelection};
 use crate::resource_custody::InstallationContext;
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ fn request(root: &std::path::Path) -> FixedPlanningProbeRequest {
         )
         .expect("catalog"),
         selected_stream: ProbeStreamSelection::FirstPlayable,
+        purpose: AdmittedProbePurpose::Decoder,
         work: crate::process::ChildWork::background("negative planning constructor fixture"),
         application_metadata_bytes: 4096,
     }

@@ -126,12 +126,16 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # Adaptive fixtures retain the bound static FFprobe and checkout-backed
 # scratch directory from the previous recipe. JUnit outcomes and positive
 # coverage still use the reviewed current-main continuation contract.
+# rust-units.yml and rust_units.py re-reviewed for shards of about 700 tests:
+# the shard cap, the gate's bound on the shard matrix and the selector's
+# request budget change; every compile and test command, filter, image and
+# resource bound is unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': '82fd109fd1d782e42afbda7464b142e4fc27cbb34218aff24e3cb05ca5cc195f',
+ '.github/workflows/rust-units.yml': 'f253a739e20a59d6563c476e716a6408d16fb1b14f4b0510a26f8b6461d5da6e',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': '7d2eba726a0c6d90b19c47500a65b70f715c5f64836dcca676693349d5de8fb6'}
+ 'validation/rust_units.py': 'cafcd5f57c16e5a9bb2efe8bec5a7115dbf2a8e962b31349eeb439d2fcd5a0d6'}
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

@@ -1301,7 +1301,9 @@ pub(crate) async fn worker_pass(
         .await?;
         let fence = active.fence();
         let cancel = fence.loss_token().child_token();
-        let operation = async {
+        // Keep the claimed job's inference and verification futures out of the
+        // worker frame that also polls receipt reads and lease heartbeats.
+        let operation = crate::state::box_background_work(|| async {
             if let JobPayload::SubtitleModelOperation { action, .. } = &payload {
                 if !fence
                     .observe_subtitle(if *action == ModelAction::Install {
@@ -1475,7 +1477,7 @@ pub(crate) async fn worker_pass(
             } else {
                 Ok(false)
             }
-        };
+        });
         let operation = admitted_work::scope(admission.as_ref(), operation);
         let operation = plurx_core::process::bounded::cancellable(cancel.clone(), operation);
         let operation = async {
@@ -1686,6 +1688,20 @@ mod tests {
             std::sync::Arc::new(crate::logbuf::LogBuffer::new(64)),
         )
     }
+    #[tokio::test]
+    async fn managed_worker_keeps_claim_execution_off_its_poll_frame() {
+        let root = tempfile::tempdir().expect("subtitle worker fixture");
+        let state = state(root.path());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let pass = crate::state::box_background_work(|| worker_pass(&state, &shutdown));
+        let bytes = std::mem::size_of_val(pass.as_ref().get_ref());
+        eprintln!("managed worker future: {bytes} bytes");
+        assert!(
+            bytes < 64 * 1024,
+            "managed worker future holds {bytes} bytes before the first receipt read"
+        );
+    }
+
     fn persistent_state(root: &Path, database: &Path) -> AppState {
         let mut state = state(root);
         state.store = std::sync::Arc::new(SqliteStore::open(database).expect("persistent SQLite"));

@@ -242,6 +242,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    # About 700 tests: 10 to 16 minutes of tests on a 3-CPU runner and up to
+    # about 55 on the slowest general runner (2-CPU quota, slower cores), plus
+    # two minutes to fetch the archive. The rest is room for one hung test,
+    # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -638,7 +642,7 @@ jobs:
           import json, os
           try:
               shards = json.loads(os.environ["SHARDS"])
-              if (type(shards) is not list or len(shards) > 6
+              if (type(shards) is not list or len(shards) > 20
                       or any(type(index) is not int for index in shards)
                       or shards != list(range(1, len(shards) + 1))):
                   raise ValueError("invalid shard indices")

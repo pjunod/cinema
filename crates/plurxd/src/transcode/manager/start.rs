@@ -941,12 +941,13 @@ impl TranscodeManager {
         let application_bytes = snapshot_bytes
             .checked_add(crate::transcode::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES)
             .ok_or("rolling copy planning application charge overflows")?;
-        let request = crate::transcode::adaptive_attempts::fixed_planning_request(
+        let mut request = crate::transcode::adaptive_attempts::fixed_planning_request(
             self,
             &snapshot,
             &recipe_binding,
             application_bytes,
         )?;
+        request.purpose = plurx_core::process::fixed_probe::AdmittedProbePurpose::StreamCopy;
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         let mut planning = runtime
             .prepare_fixed_planning_probe(request, deadline)
