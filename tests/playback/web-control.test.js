@@ -4610,7 +4610,9 @@ async function main() {
         qualityProtocol:"route-v1",qualityCandidateId:previous,curSub:1,burnedSub:null,aoffset:0,
         subs:[{index:1,native:true,codec:"subrip"}],
         qualityCandidates:[{id:requested,route:"encode",target_height:480,grade:"sdr"}],
-        abr:{requestedCandidateId:requested,catalogSelectionKey:JSON.stringify([0,1,null,0])},
+        abr:{requestedCandidateId:requested,catalogSelectionKey:JSON.stringify([0,1,null,0]),
+          qualityPressureTransfer:{bps:1400000,mediaBps:4000000},
+          candidateState:{previousRunwayMs:8000,mildSamples:2,lastCliffMs:17}},
         directedChange:{intentGeneration:0,tappedAt:0,settled:false,
           autoMove:{from:720,to:480,candidateId:requested,previousCandidateId:previous}}}));
       const selection=h.selection(),intent=h.intent(),change=p.directedChange,attachment=p.mediaAttachment;
@@ -4626,6 +4628,10 @@ async function main() {
       assert.deepEqual(h.intent(),intent,"reattachment preserves the media-intent recipe revision");
       assert.equal(staged.subtitleTrack,0,"the selected native subtitle is attached to the new HLS instance");
       assert.equal(p.mediaAttachment,attachment);
+      assert.equal(p.abr.qualityPressureTransfer,null,"exposure cannot carry the incumbent's link demand");
+      assert.equal(p.abr.candidateState.previousRunwayMs,null,"the successor samples its own starting runway");
+      assert.equal(p.abr.candidateState.mildSamples,0);
+      assert.equal(p.abr.candidateState.lastCliffMs,17,"the viewer still remembers the measured cliff");
       h.spare.frameCallback(0,{mediaTime:4/30,presentedFrames:5});
       assert.equal(change.outcome,"committed");
       assert.deepEqual(h.selection(),selection,"the committed acknowledgement carries the same requested recipe");

@@ -1452,6 +1452,15 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.hls=state.hls;
   p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
+  // A prepared swap can retain the reporter attachment. Its new session
+  // still owns a new media demand and runway history.
+  if(p.abr){
+    p.abr.qualityPressureTransfer=null;
+    if(p.abr.candidateState){
+      p.abr.candidateState.previousRunwayMs=null;
+      p.abr.candidateState.mildSamples=0;
+    }
+  }
   p.probeUrl=state.playlistUrl;
   p.offset=state.mediaOriginMs/1000;
   p.vod=!!state.vod&&state.mediaOriginMs===0;
