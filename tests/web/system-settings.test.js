@@ -296,12 +296,14 @@ test('Admission capacity sits above Resource ownership in the System panel',()=>
   assert.ok(html.indexOf('Admission capacity')<html.indexOf('Resource ownership'));
 });
 test('Admission refusals come from this node only and tolerate an absent endpoint',async()=>{
-  const report={features:[
-    {id:'remote_placement',nodes:[{node_id:'node-a',outcomes:{placed:0,admission_refused:170},recent_refusals:[{unix:1764789720,reason:'admission_refused'},{unix:1764789000,reason:'admission_refused'}]},{node_id:'node-b',outcomes:{admission_refused:99},recent_refusals:[{unix:1,reason:'admission_refused'}]}]},
-    {id:'source_forward',nodes:[{node_id:'node-a',outcomes:{started:2,admission_refused:26},recent_refusals:[{unix:1764789500,reason:'failed'},{unix:1764789600,reason:'admission_refused'}]}]},
-  ]};
+  const report={nodes:[
+    {node_id:'node-a',reachable:true,admission:{can_admit:false,unknown_dimensions:['memory'],refusals_window:43,first_refusal_unix:1764789000,last_refusal_unix:1764789720}},
+    {node_id:'node-b',reachable:true,admission:{can_admit:true,unknown_dimensions:[],refusals_window:99,first_refusal_unix:1,last_refusal_unix:2}},
+  ],features:[]};
   const h=harness();
-  assert.equal(JSON.stringify(h.admissionRefusalSummary(report,'node-a')),'{"count":3,"since":1764789000}','count and time come from the same ring entries');
+  assert.equal(JSON.stringify(h.admissionRefusalSummary(report,'node-a')),'{"count":43,"since":1764789000}');
+  assert.equal(h.admissionRefusalSummary({nodes:[{node_id:'node-a',admission:{can_admit:false,unknown_dimensions:['memory']}}]},'node-a'),null,'an older server without the fields shows no line');
+  assert.equal(h.admissionRefusalSummary({nodes:[{node_id:'node-a',admission:{refusals_window:0,first_refusal_unix:null}}]},'node-a'),null);
   assert.equal(h.admissionRefusalSummary(report,'node-c'),null);
   assert.equal(h.admissionRefusalSummary(null,'node-a'),null);
   const line=h.admissionRefusalsHtml({count:43,since:1764789000},1764789000*1000);
@@ -316,8 +318,8 @@ test('Admission refusals come from this node only and tolerate an absent endpoin
   page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls,['/cluster/features'],'one read per render generation');
-  assert.match(mount.innerHTML,/3 refusals/);
-  assert.match(page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')})),/id="system-admission-refusals">Seen since [^<]+· 3 refusals/,'a repaint keeps the line');
+  assert.match(mount.innerHTML,/43 refusals/);
+  assert.match(page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')})),/id="system-admission-refusals">Seen since [^<]+· 43 refusals/,'a repaint keeps the line');
   const quiet={innerHTML:''};
   const absent=harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,document:{getElementById:()=>quiet},
     api:async()=>{const error=new Error('Not Found');error.status=404;throw error;},queueMicrotask:fn=>fn()});

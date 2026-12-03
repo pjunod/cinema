@@ -435,20 +435,13 @@ function admissionList(names){
   return names.length<2?names.join(""):`${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`;
 }
 // Admission refusals this node recorded, from the cluster features endpoint's
-// bounded recent-refusal rings: the count and the time describe the same
-// entries, so "since" never claims more than the rings still hold.
+// per-node admission summary (refusals in its window, first and last time).
+// Absent fields (an older server) show no line rather than a guessed one.
 function admissionRefusalSummary(report,nodeId){
-  let count=0,since=null;
-  for(const feature of report&&Array.isArray(report.features)?report.features:[])
-    for(const cell of Array.isArray(feature.nodes)?feature.nodes:[]){
-      if(cell.node_id!==nodeId)continue;
-      for(const refusal of Array.isArray(cell.recent_refusals)?cell.recent_refusals:[]){
-        if(refusal.reason!=="admission_refused"||!Number.isFinite(refusal.unix))continue;
-        count++;
-        since=since===null?refusal.unix:Math.min(since,refusal.unix);
-      }
-    }
-  return count?{count,since}:null;
+  const node=(report&&Array.isArray(report.nodes)?report.nodes:[]).find(entry=>entry&&entry.node_id===nodeId);
+  const admission=node&&node.admission;
+  const count=Number(admission&&admission.refusals_window), since=Number(admission&&admission.first_refusal_unix);
+  return Number.isSafeInteger(count)&&count>0&&Number.isFinite(since)&&since>0?{count,since}:null;
 }
 function admissionRefusalsHtml(summary,now=Date.now()){
   if(!summary)return "";
