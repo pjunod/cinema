@@ -1159,10 +1159,10 @@ async fn required_cra_resume_does_not_publish_muxed_media_on_opening_refusal() {
     fragments.push(&init.bytes);
     fragments.push(&opening.segment.bytes);
     assert!(matches!(
-        fragments.next_unit().unwrap(),
+        fragments.next_unit().expect("parse fixture initialization"),
         Some(Unit::Init(_))
     ));
-    let Some(Unit::Fragment(fragment)) = fragments.next_unit().unwrap() else {
+    let Some(Unit::Fragment(fragment)) = fragments.next_unit().expect("parse fixture media") else {
         panic!("fixture media fragment");
     };
     assert_eq!(
@@ -1175,7 +1175,10 @@ async fn required_cra_resume_does_not_publish_muxed_media_on_opening_refusal() {
         .retire_reader_for_muxed_retry(RollingMuxedRetry::Fragmented)
         .await
         .is_err());
-    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+    assert!(std::fs::read_dir(root.path())
+        .expect("read unpublished Resume directory")
+        .next()
+        .is_none());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

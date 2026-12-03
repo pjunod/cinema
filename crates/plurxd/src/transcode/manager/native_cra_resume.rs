@@ -503,8 +503,16 @@ mod tests {
         use std::time::Duration;
 
         let slots = Arc::new(tokio::sync::Semaphore::new(2));
-        let first = Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap());
-        let second = Arc::new(Arc::clone(&slots).try_acquire_owned().unwrap());
+        let first = Arc::new(
+            Arc::clone(&slots)
+                .try_acquire_owned()
+                .expect("reserve the registration slot"),
+        );
+        let second = Arc::new(
+            Arc::clone(&slots)
+                .try_acquire_owned()
+                .expect("reserve the revalidation slot"),
+        );
         let pending = |permit| {
             let (complete, blocked) = tokio::sync::oneshot::channel::<()>();
             let (started, entered) = tokio::sync::oneshot::channel();
@@ -542,7 +550,7 @@ mod tests {
         let _reusable = tokio::time::timeout(Duration::from_secs(1), slots.acquire_many_owned(2))
             .await
             .expect("both completed operations release their slots")
-            .unwrap();
+            .expect("the preview semaphore remains open");
     }
 
     #[test]
