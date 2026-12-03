@@ -100,12 +100,6 @@ async fn expired_invalid_and_overflow_planning_requests_are_before_reservation()
 async fn expired_continuous_original_p_closes_without_source_and_waits_for_actual_m_alias() {
     let root = tempfile::tempdir().expect("original durable runtime");
     let runtime = fixture_runtime(root.path());
-    let mut capacity = runtime.accounting().expect("fixture capacity").capacity;
-    capacity.memory_bytes = Metric::Unknown(crate::process::observation::UnknownReason::Unbounded);
-    runtime
-        .ledger
-        .update_capacity(2, capacity)
-        .expect("ordinary Linux node without a cgroup memory maximum");
     let mut owner = runtime
         .prepare_fixed_planning_probe(
             request(root.path()),

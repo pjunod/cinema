@@ -264,10 +264,11 @@ job/memory constraints and vendor engine counters. See the
 [Linux PSI contract](https://docs.kernel.org/accounting/psi.html) for stall-time
 semantics. Linux-specific counters are never prerequisites on other platforms.
 
-Detect effective CPU quotas/affinity and memory limits rather than host totals.
-Where a backend cannot bound peak memory, permit no speculative overcommit of
-its memory domain: use the existing conservative serialized cold path and
-report unknown capacity. A successful prior allocation is not a hard maximum.
+Detect effective CPU quotas/affinity and memory limits (`memory.high`
+included). An unset limit is the machine's: its RAM, not swap. An
+unreadable limit is Unknown (E-A9CF3DE326). Where a backend cannot bound
+peak memory, permit no speculative overcommit of its memory domain: use the
+existing conservative serialized cold path. A successful prior allocation is not a hard maximum.
 Telemetry failure disables expansion, not existing ownership or cleanup.
 
 ### 5.3 Learning identity and persistence

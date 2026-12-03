@@ -659,7 +659,7 @@ impl State {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),
             Metric::Unknown(_) => TaskClaim::UnknownProducerPeak,
         };
-        self.assess_claim(demand, MemoryClaim::default(), tasks, false, false)
+        self.assess_claim(demand, MemoryClaim::default(), tasks, false)
     }
     fn assess_claim(
         &self,
@@ -667,7 +667,6 @@ impl State {
         claim: MemoryClaim,
         task_claim: TaskClaim,
         contained_trial: bool,
-        uncapped_planning_pair: bool,
     ) -> Result<ResourceVector, AdmissionRefusal> {
         if self.invalid || self.draining {
             return Err(AdmissionRefusal::Unavailable);
@@ -705,9 +704,8 @@ impl State {
             .used
             .checked_add(resources)
             .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
-        let serialized_cold = claim == MemoryClaim::UnknownProducerPeak
-            || (claim == MemoryClaim::PlanningMetadata && uncapped_planning_pair);
-        self.cap.check(total, resources, serialized_cold)?;
+        self.cap
+            .check(total, resources, claim == MemoryClaim::UnknownProducerPeak)?;
         Ok(resources)
     }
 
@@ -1067,27 +1065,11 @@ impl ResourceLedger {
         {
             return Err(AdmissionRefusal::LedgerFull);
         }
-        // The fixed probe's heap-only metadata can share its serialized
-        // producer's admission on an explicitly uncapped node. This owner can
-        // outlive the producer, so never accumulate a second metadata charge
-        // through this exception. Reservations and refunds hold the same lock.
-        let uncapped_planning_pair = fixed_planning_pair
-            && state.cap.memory_bytes == Metric::Unknown(UnknownReason::Unbounded)
-            && !state
-                .entries
-                .values()
-                .any(|entry| entry.memory_claim == MemoryClaim::PlanningMetadata);
         let resources: Vec<_> = missing
             .iter()
             .zip(&pairs)
             .map(|((_, demand), (claim, task_claim))| {
-                state.assess_claim(
-                    *demand,
-                    *claim,
-                    *task_claim,
-                    contained_trial,
-                    uncapped_planning_pair,
-                )
+                state.assess_claim(*demand, *claim, *task_claim, contained_trial)
             })
             .collect::<Result<_, _>>()?;
         state.task_claims_fit(&pairs)?;

@@ -1,5 +1,10 @@
-//! Effective constraints are dimensions, not a mixed "spare" score. Unknown
-//! containment limits stay unknown; host totals cannot authorize expansion.
+//! Effective constraints are dimensions, not a mixed "spare" score. A limit
+//! that cannot be read stays unknown. A limit that is not set is the
+//! machine's: with no cgroup ceiling the kernel's ceiling is physical RAM,
+//! as it is the host's CPUs and task count. Memory is the lowest of every
+//! `memory.max` and `memory.high` on the process's cgroup path and
+//! `MemTotal`; swap is not counted. A stricter limit above a private cgroup
+//! namespace's root cannot be seen from inside it and is not applied.
 
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +20,9 @@ pub struct EffectiveLimits {
     pub available_threads: Metric<u64>,
     /// Aggregate CPU nanoseconds that may be consumed per wall second.
     pub cpu_ns_per_second: Metric<u64>,
-    /// Effective containment memory ceiling; not current free memory.
+    /// Effective memory ceiling: the lowest cgroup `memory.max`/`memory.high`
+    /// on this process's path, or physical RAM when none is set (and never
+    /// above it). Not current free memory; swap is not counted.
     pub memory_ceiling_bytes: Metric<u64>,
     pub open_file_ceiling: Metric<u64>,
     pub age_ms: u64,
@@ -118,9 +125,94 @@ fn file_limit() -> Metric<u64> {
         return Metric::Unknown(UnknownReason::Inaccessible);
     }
     if limits.rlim_cur == libc::RLIM_INFINITY {
-        return Metric::Unknown(UnknownReason::Unbounded);
+        return unlimited_file_ceiling();
     }
     Metric::Known(limits.rlim_cur)
+}
+
+/// An unlimited NOFILE soft limit is bounded by the kernel's per-process
+/// maximum, `fs.nr_open`, which no process can exceed. Linux refuses a NOFILE
+/// limit above `nr_open`, so this is a defensive reading, not a common path.
+#[cfg(target_os = "linux")]
+fn unlimited_file_ceiling() -> Metric<u64> {
+    std::fs::read_to_string("/proc/sys/fs/nr_open")
+        .ok()
+        .and_then(|value| parse_nr_open(&value))
+        .map(Metric::Known)
+        .unwrap_or(Metric::Unknown(UnknownReason::Inaccessible))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unlimited_file_ceiling() -> Metric<u64> {
+    Metric::Unknown(UnknownReason::Unbounded)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_nr_open(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok().filter(|limit| *limit > 0)
+}
+
+/// This node's memory in bytes: the published memory ceiling on Linux (see
+/// [`EffectiveLimits::memory_ceiling_bytes`]), `hw.memsize` on macOS, and
+/// `None` anywhere else or whenever a read fails. This and
+/// [`snapshot`] are the one place plurx reads its memory. The admission
+/// ledger's measured capacity is Linux-only: on macOS this sizes the copy
+/// budget and subtitle installs, while [`snapshot`] reports Unsupported.
+pub fn node_memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        match snapshot().memory_ceiling_bytes {
+            Metric::Known(bytes) => Some(bytes),
+            Metric::Unknown(_) => None,
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        // SAFETY: hw.memsize is a u64; the buffer and its size describe one.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && size == std::mem::size_of::<u64>() && bytes > 0).then_some(bytes)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Physical RAM from `/proc/meminfo`.
+#[cfg(target_os = "linux")]
+fn host_memory_total() -> Option<u64> {
+    meminfo_total_bytes(&read_bounded(std::path::Path::new("/proc/meminfo"))?)
+}
+
+/// `MemTotal` from `/proc/meminfo`, which reports kibibytes.
+#[cfg(any(target_os = "linux", test))]
+fn meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    meminfo.lines().find_map(|line| {
+        let rest = line.strip_prefix("MemTotal:")?;
+        let kib = rest.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+        kib.checked_mul(1024).filter(|bytes| *bytes > 0)
+    })
+}
+
+/// The memory ceiling from physical RAM and the lowest cgroup limit, if any.
+/// Unreadable RAM is unknown even under a cgroup limit: the limit alone
+/// cannot say whether the machine has that much.
+#[cfg(any(target_os = "linux", test))]
+fn memory_ceiling(host: Option<u64>, cgroup: Option<u64>) -> Metric<u64> {
+    match host {
+        Some(host) => Metric::Known(cgroup.map_or(host, |limit| limit.min(host))),
+        None => Metric::Unknown(UnknownReason::Inaccessible),
+    }
 }
 
 #[cfg(not(unix))]
@@ -131,37 +223,37 @@ fn file_limit() -> Metric<u64> {
 #[cfg(target_os = "linux")]
 fn containment(threads: Metric<u64>, view: Option<&LinuxView>) -> (Metric<u64>, Metric<u64>) {
     let unknown = Metric::Unknown(UnknownReason::Inaccessible);
-    let result = (|| {
-        let view = view?;
-        if !view.matches_current() {
-            return None;
-        }
-        let threads = match threads {
-            Metric::Known(value) => value,
-            _ => return None,
-        };
-        let read = |path: &std::path::Path| view.native.read_controller(path);
-        let (cpu, memory) = match view.native.boundary {
-            RootBoundary::True => hierarchy_limits(&view.root, &view.leaf, threads, read)?,
-            RootBoundary::Visible => visible_hierarchy_limits(
-                &view.root,
-                &view.leaf,
-                threads,
-                &calling_thread_cpus()?,
-                read,
-            )?,
-        };
-        if !view.matches_current() {
-            return None;
-        }
-        Some((
-            Metric::Known(cpu),
-            memory
-                .map(Metric::Known)
-                .unwrap_or(Metric::Unknown(UnknownReason::Unbounded)),
-        ))
-    })();
-    result.unwrap_or((unknown, unknown))
+    let Some(view) = view.filter(|view| view.matches_current()) else {
+        return (unknown, unknown);
+    };
+    // Each dimension fails on its own: an unreadable CPU interface does not
+    // erase a readable memory ceiling, nor the reverse.
+    let threads = match threads {
+        Metric::Known(value) => Some(value),
+        Metric::Unknown(_) => None,
+    };
+    let read = |path: &std::path::Path| view.native.read_controller(path);
+    let (cpu, memory) = match view.native.boundary {
+        RootBoundary::True => hierarchy_limits(&view.root, &view.leaf, threads.unwrap_or(0), read),
+        RootBoundary::Visible => visible_hierarchy_limits(
+            &view.root,
+            &view.leaf,
+            threads.unwrap_or(0),
+            &calling_thread_cpus().unwrap_or_default(),
+            read,
+        ),
+    };
+    if !view.matches_current() {
+        return (unknown, unknown);
+    }
+    (
+        cpu.filter(|_| threads.is_some())
+            .map(Metric::Known)
+            .unwrap_or(unknown),
+        memory
+            .map(|limit| memory_ceiling(host_memory_total(), limit))
+            .unwrap_or(unknown),
+    )
 }
 
 // Cache identity is observed only from retained native descriptors and the
@@ -229,8 +321,9 @@ impl LinuxView {
 
 #[cfg(not(target_os = "linux"))]
 fn containment(_threads: Metric<u64>) -> (Metric<u64>, Metric<u64>) {
-    // Windows job constraints and macOS containment are not inferred from host
-    // CPU/RAM. Their adapters must establish an effective hard bound first.
+    // No adapter observes Windows job objects or macOS containment yet, so
+    // CPU and memory are unsupported here, not inferred. Once one reads them,
+    // an absent limit is the machine's total, as on Linux.
     (
         Metric::Unknown(UnknownReason::Unsupported),
         Metric::Unknown(UnknownReason::Unsupported),
@@ -274,6 +367,7 @@ impl UnifiedRoot {
         let name: &[u8] = match path.file_name()?.to_str()? {
             "cpu.max" => b"cpu.max\0",
             "memory.max" => b"memory.max\0",
+            "memory.high" => b"memory.high\0",
             "cgroup.controllers" => b"cgroup.controllers\0",
             "cgroup.type" => b"cgroup.type\0",
             "cpuset.cpus.effective" => b"cpuset.cpus.effective\0",
@@ -486,39 +580,40 @@ fn visible_hierarchy_limits(
     threads: u64,
     affinity: &[usize],
     mut read: impl FnMut(&std::path::Path) -> Option<String>,
-) -> Option<(u64, Option<u64>)> {
-    let leaf_controllers = read(&leaf.join("cgroup.controllers"))?;
+) -> Folded {
+    let Some(leaf_controllers) = read(&leaf.join("cgroup.controllers")) else {
+        return (None, None);
+    };
     let width = if leaf_controllers
         .split_whitespace()
         .any(|name| name == "cpuset")
     {
-        let effective = parse_cpu_list(&read(&leaf.join("cpuset.cpus.effective"))?)?;
-        affinity
-            .iter()
-            .filter(|cpu| effective.contains(cpu))
-            .count()
+        read(&leaf.join("cpuset.cpus.effective"))
+            .and_then(|value| parse_cpu_list(&value))
+            .map(|effective| {
+                affinity
+                    .iter()
+                    .filter(|cpu| effective.contains(cpu))
+                    .count()
+            })
     } else {
         // Without the cpuset controller here, the kernel still confines the
         // thread's affinity to the CPUs its cpuset grants.
-        affinity.len()
+        Some(affinity.len())
     };
-    let width = u64::try_from(width).ok().filter(|width| *width > 0)?;
-    let (mut cpu, mut memory) = hierarchy_limits(root, leaf, threads.min(width), &mut read)?;
+    let width = width
+        .and_then(|width| u64::try_from(width).ok())
+        .filter(|width| *width > 0);
+    let (cpu, memory) = hierarchy_limits(root, leaf, width.map_or(0, |w| threads.min(w)), &mut read);
+    let mut cpu = cpu.filter(|_| width.is_some());
+    let mut memory = memory;
     if read(&root.join("cgroup.type")).is_some() {
-        let controllers = read(&root.join("cgroup.controllers"))?;
-        let listed = |name: &str| controllers.split_whitespace().any(|entry| entry == name);
-        if listed("cpu") {
-            if let Some(quota) = parse_cpu_max(&read(&root.join("cpu.max"))?)? {
-                cpu = cpu.min(quota);
-            }
-        }
-        if listed("memory") {
-            if let Some(limit) = parse_memory_max(&read(&root.join("memory.max"))?)? {
-                memory = Some(memory.map_or(limit, |old: u64| old.min(limit)));
-            }
-        }
+        let Some(controllers) = read(&root.join("cgroup.controllers")) else {
+            return (None, None);
+        };
+        fold_level(&controllers, root, &mut cpu, &mut memory, &mut read);
     }
-    Some((cpu, memory))
+    (cpu, memory)
 }
 
 /// The kernel's cpu list format: comma-separated CPUs and inclusive ranges.
@@ -561,6 +656,45 @@ fn calling_thread_cpus() -> Option<Vec<usize>> {
     )
 }
 
+/// Per-dimension fold result. `None` is unreadable; memory's inner `None`
+/// is "no limit on this path" (the machine's RAM bounds it).
+#[cfg(any(target_os = "linux", test))]
+type Folded = (Option<u64>, Option<Option<u64>>);
+
+/// Fold one cgroup level's own limits into the running ceilings. A
+/// controller's interface files exist only where it is enabled for this
+/// level, and a level without it sets no limit of its own, so only listed
+/// controllers are read. A listed controller whose file cannot be read
+/// leaves that dimension, and only that one, unknown.
+#[cfg(any(target_os = "linux", test))]
+fn fold_level(
+    controllers: &str,
+    level: &std::path::Path,
+    cpu: &mut Option<u64>,
+    memory: &mut Option<Option<u64>>,
+    read: &mut impl FnMut(&std::path::Path) -> Option<String>,
+) {
+    let listed = |name: &str| controllers.split_whitespace().any(|entry| entry == name);
+    if listed("cpu") {
+        *cpu = cpu.and_then(|cpu| {
+            Some(match parse_cpu_max(&read(&level.join("cpu.max"))?)? {
+                Some(quota) => cpu.min(quota),
+                None => cpu,
+            })
+        });
+    }
+    if listed("memory") {
+        for file in MEMORY_LIMIT_FILES {
+            *memory = memory.and_then(|memory| {
+                Some(match parse_memory_max(&read(&level.join(file))?)? {
+                    Some(limit) => Some(memory.map_or(limit, |old: u64| old.min(limit))),
+                    None => memory,
+                })
+            });
+        }
+    }
+}
+
 /// Fold controller data only. The caller must first retain a verified true
 /// root and must revalidate its native identity and current membership after
 /// this fold. Unit data fixtures cannot publish capacity or fabricate that proof.
@@ -570,28 +704,31 @@ fn hierarchy_limits(
     leaf: &std::path::Path,
     threads: u64,
     mut read: impl FnMut(&std::path::Path) -> Option<String>,
-) -> Option<(u64, Option<u64>)> {
-    leaf.strip_prefix(root).ok()?;
-    let mut cpu = threads.checked_mul(1_000_000_000)?;
-    let mut memory = None;
+) -> Folded {
+    if leaf.strip_prefix(root).is_err() {
+        return (None, None);
+    }
+    let mut cpu = threads.checked_mul(1_000_000_000);
+    let mut memory = Some(None);
     let mut current = leaf;
     let mut ancestors = 1_u8; // Includes the independently verified root.
     while current != root {
-        ancestors = ancestors.checked_add(1)?;
+        ancestors = ancestors.saturating_add(1);
         if ancestors > 64 {
-            return None;
+            return (None, None);
         }
-        // All NON-ROOT ancestors remain mandatory; leaf 'max' cannot hide a
-        // stricter parent. The true root has no controller max interfaces.
-        if let Some(quota) = parse_cpu_max(&read(&current.join("cpu.max"))?)? {
-            cpu = cpu.min(quota);
-        }
-        if let Some(limit) = parse_memory_max(&read(&current.join("memory.max"))?)? {
-            memory = Some(memory.map_or(limit, |old: u64| old.min(limit)));
-        }
-        current = current.parent()?;
+        // Every NON-ROOT ancestor is read; leaf 'max' cannot hide a stricter
+        // parent. The true root has no controller max interfaces.
+        let Some(controllers) = read(&current.join("cgroup.controllers")) else {
+            return (None, None);
+        };
+        fold_level(&controllers, current, &mut cpu, &mut memory, &mut read);
+        let Some(parent) = current.parent() else {
+            return (None, None);
+        };
+        current = parent;
     }
-    Some((cpu, memory))
+    (cpu, memory)
 }
 
 #[cfg(target_os = "linux")]
@@ -618,6 +755,12 @@ fn parse_cpu_max(value: &str) -> Option<Option<u64>> {
     let budget = u128::from(quota) * 1_000_000_000 / u128::from(period);
     Some(Some(u64::try_from(budget).ok()?))
 }
+
+/// The cgroup v2 memory ceilings. `memory.high` counts: past it the kernel
+/// throttles and reclaims the group hard, so work sized above it does not
+/// run as planned. `memory.low`/`memory.min` are protections, not ceilings.
+#[cfg(any(target_os = "linux", test))]
+const MEMORY_LIMIT_FILES: [&str; 2] = ["memory.max", "memory.high"];
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_memory_max(value: &str) -> Option<Option<u64>> {
@@ -821,10 +964,14 @@ mod tests {
         use std::path::Path;
         let root = Path::new("/hierarchy");
         let values = [
+            ("/hierarchy/team/job/cgroup.controllers", "cpu memory pids"),
             ("/hierarchy/team/job/cpu.max", "250000 100000"),
             ("/hierarchy/team/job/memory.max", "15032385536"),
+            ("/hierarchy/team/job/memory.high", "max"),
+            ("/hierarchy/team/cgroup.controllers", "cpu memory"),
             ("/hierarchy/team/cpu.max", "100000 100000"),
             ("/hierarchy/team/memory.max", "10737418240"),
+            ("/hierarchy/team/memory.high", "max"),
         ];
         let result = hierarchy_limits(root, Path::new("/hierarchy/team/job"), 8, |path| {
             assert_ne!(path.parent(), Some(root), "root has no max interfaces");
@@ -833,25 +980,66 @@ mod tests {
                 .find(|(name, _)| path == Path::new(name))
                 .map(|(_, text)| (*text).into())
         });
-        assert_eq!(result, Some((1_000_000_000, Some(10_737_418_240))));
+        assert_eq!(result, (Some(1_000_000_000), Some(Some(10_737_418_240))));
     }
 
     #[test]
     fn missing_nonroot_controller_stays_unknown_even_with_other_finite_limits() {
         use std::path::Path;
-        for missing in ["cpu.max", "memory.max"] {
-            assert!(
+        // A listed controller's unreadable file leaves only its own
+        // dimension unknown; unreadable controllers leave both.
+        for (missing, expected) in [
+            ("cpu.max", (None, Some(Some(15_032_385_536)))),
+            ("memory.max", (Some(2_000_000_000), None)),
+            ("memory.high", (Some(2_000_000_000), None)),
+            ("cgroup.controllers", (None, None)),
+        ] {
+            assert_eq!(
                 hierarchy_limits(Path::new("/h"), Path::new("/h/job"), 8, |path| {
                     match path.file_name()?.to_str()? {
                         name if name == missing => None,
+                        "cgroup.controllers" => Some("cpu memory".into()),
                         "cpu.max" => Some("200000 100000".into()),
                         "memory.max" => Some("15032385536".into()),
+                        "memory.high" => Some("max".into()),
                         _ => None,
                     }
-                })
-                .is_none()
+                }),
+                expected,
+                "{missing}"
             );
         }
+    }
+
+    /// A level whose parent does not enable a controller has no interface
+    /// files for it and sets no limit of its own; a stricter level that does
+    /// enable it still binds.
+    #[test]
+    fn a_level_without_a_controller_sets_no_limit_of_its_own() {
+        use std::path::Path;
+        let values = [
+            ("/h/system.slice/plurxd.service/cgroup.controllers", "pids"),
+            ("/h/system.slice/cgroup.controllers", "cpu memory pids"),
+            ("/h/system.slice/cpu.max", "max 100000"),
+            ("/h/system.slice/memory.max", "8589934592"),
+            ("/h/system.slice/memory.high", "max"),
+        ];
+        let result = hierarchy_limits(
+            Path::new("/h"),
+            Path::new("/h/system.slice/plurxd.service"),
+            4,
+            |path| {
+                values
+                    .iter()
+                    .find(|(name, _)| path == Path::new(name))
+                    .map(|(_, text)| (*text).into())
+            },
+        );
+        assert_eq!(result, (Some(4_000_000_000), Some(Some(8_589_934_592))));
+        let none_enabled = hierarchy_limits(Path::new("/h"), Path::new("/h/job"), 2, |path| {
+            (path.file_name()? == "cgroup.controllers").then(String::new)
+        });
+        assert_eq!(none_enabled, (Some(2_000_000_000), Some(None)));
     }
 
     #[test]
@@ -862,7 +1050,102 @@ mod tests {
         // No verified native root is constructed by this parser/data test.
         assert_eq!(
             hierarchy_limits(&root, &leaf, 2, |_| panic!("no nonroot interface")),
-            Some((2_000_000_000, None))
+            (Some(2_000_000_000), Some(None))
+        );
+    }
+
+    /// No limit anywhere is the machine's RAM, as the kernel enforces it; a
+    /// limit is taken only below it, and unreadable RAM stays unknown.
+    #[test]
+    fn an_uncapped_node_has_its_physical_memory() {
+        let total = meminfo_total_bytes("MemTotal:       65536000 kB\nMemFree: 1 kB\n");
+        assert_eq!(total, Some(65_536_000 * 1024));
+        assert_eq!(meminfo_total_bytes("MemFree: 3 kB\n"), None);
+        assert_eq!(meminfo_total_bytes("MemTotal: 0 kB\n"), None);
+        // Every level says max: the ceiling is MemTotal.
+        let all_max = hierarchy_limits(
+            std::path::Path::new("/h"),
+            std::path::Path::new("/h/system.slice/plurxd.service"),
+            8,
+            |path| match path.file_name()?.to_str()? {
+                "cgroup.controllers" => Some("cpu memory pids".into()),
+                "cpu.max" => Some("max 100000".into()),
+                "memory.max" | "memory.high" => Some("max".into()),
+                _ => None,
+            },
+        );
+        assert_eq!(all_max, (Some(8_000_000_000), Some(None)));
+        assert_eq!(memory_ceiling(total, None), Metric::Known(65_536_000 * 1024));
+        // A limit above physical RAM (a lazy container default) clamps to it.
+        assert_eq!(
+            memory_ceiling(Some(8 << 30), Some(64 << 30)),
+            Metric::Known(8 << 30)
+        );
+        assert_eq!(
+            memory_ceiling(Some(64 << 30), Some(20 << 30)),
+            Metric::Known(20 << 30)
+        );
+        // RAM that cannot be read is unknown, limit or not.
+        assert_eq!(
+            memory_ceiling(None, None),
+            Metric::Unknown(UnknownReason::Inaccessible)
+        );
+        assert_eq!(
+            memory_ceiling(None, Some(20 << 30)),
+            Metric::Unknown(UnknownReason::Inaccessible)
+        );
+    }
+
+    /// memory.high is a ceiling at any level, below a looser memory.max.
+    #[test]
+    fn memory_high_bounds_the_ceiling() {
+        use std::path::Path;
+        let values = [
+            ("/h/team/job/cgroup.controllers", "cpu memory"),
+            ("/h/team/job/cpu.max", "max 100000"),
+            ("/h/team/job/memory.max", "max"),
+            ("/h/team/job/memory.high", "12884901888"),
+            ("/h/team/cgroup.controllers", "cpu memory"),
+            ("/h/team/cpu.max", "max 100000"),
+            ("/h/team/memory.max", "17179869184"),
+            ("/h/team/memory.high", "max"),
+        ];
+        let result = hierarchy_limits(Path::new("/h"), Path::new("/h/team/job"), 4, |path| {
+            values
+                .iter()
+                .find(|(name, _)| path == Path::new(name))
+                .map(|(_, text)| (*text).into())
+        });
+        assert_eq!(result, (Some(4_000_000_000), Some(Some(12_884_901_888))));
+
+        let hierarchy = tempfile::tempdir().expect("visible hierarchy");
+        let root = hierarchy.path();
+        cgroup_files(
+            root,
+            &[
+                ("", "cgroup.type", "domain\n"),
+                ("", "cgroup.controllers", "cpu memory\n"),
+                ("", "cpu.max", "max 100000\n"),
+                ("", "memory.max", "max\n"),
+                ("", "memory.high", "4294967296\n"),
+            ],
+        );
+        assert_eq!(
+            visible_hierarchy_limits(root, root, 2, &[0, 1], read_file),
+            (Some(2_000_000_000), Some(Some(4_294_967_296)))
+        );
+    }
+
+    /// An unlimited NOFILE soft limit is bounded by fs.nr_open.
+    #[test]
+    fn unlimited_open_files_fall_back_to_nr_open() {
+        assert_eq!(parse_nr_open("1048576\n"), Some(1_048_576));
+        assert_eq!(parse_nr_open("0"), None);
+        assert_eq!(parse_nr_open("garbage"), None);
+        #[cfg(target_os = "linux")]
+        assert!(
+            matches!(unlimited_file_ceiling(), Metric::Known(limit) if limit > 0),
+            "fs.nr_open is readable on Linux"
         );
     }
 
@@ -903,12 +1186,13 @@ mod tests {
                 ("", "cgroup.controllers", "cpuset cpu io memory pids\n"),
                 ("", "cpu.max", "150000 100000\n"),
                 ("", "memory.max", "2147483648\n"),
+                ("", "memory.high", "max\n"),
                 ("", "cpuset.cpus.effective", "0-1,3\n"),
             ],
         );
         assert_eq!(
             visible_hierarchy_limits(root, root, 4, &[0, 1, 2, 3], read_file),
-            Some((1_500_000_000, Some(2_147_483_648)))
+            (Some(1_500_000_000), Some(Some(2_147_483_648)))
         );
     }
 
@@ -925,15 +1209,17 @@ mod tests {
                 ("", "cgroup.controllers", "cpuset cpu memory\n"),
                 ("", "cpu.max", "max 100000\n"),
                 ("", "memory.max", "1073741824\n"),
+                ("", "memory.high", "max\n"),
                 ("job", "cgroup.controllers", "cpuset cpu memory\n"),
                 ("job", "cpu.max", "max 100000\n"),
                 ("job", "memory.max", "max\n"),
+                ("job", "memory.high", "max\n"),
                 ("job", "cpuset.cpus.effective", "2-3\n"),
             ],
         );
         assert_eq!(
             visible_hierarchy_limits(root, &root.join("job"), 8, &[0, 1, 2, 3], read_file),
-            Some((2_000_000_000, Some(1_073_741_824)))
+            (Some(2_000_000_000), Some(Some(1_073_741_824)))
         );
     }
 
@@ -955,13 +1241,13 @@ mod tests {
         );
         assert_eq!(
             visible_hierarchy_limits(root, root, 4, &[0, 1, 2, 3], read_file),
-            Some((2_000_000_000, None))
+            (Some(2_000_000_000), Some(None))
         );
         cgroup_files(root, &[("", "cpuset.cpus.effective", "\n")]);
         assert_eq!(
             visible_hierarchy_limits(root, root, 4, &[0, 1, 2, 3], read_file),
-            None,
-            "no granted CPU is no capacity"
+            (None, Some(None)),
+            "no granted CPU is no CPU capacity; memory is unaffected"
         );
     }
 
@@ -975,12 +1261,12 @@ mod tests {
         cgroup_files(root, &[("", "cgroup.controllers", "cpu memory pids\n")]);
         assert_eq!(
             visible_hierarchy_limits(root, root, 8, &[0, 1, 2], read_file),
-            Some((3_000_000_000, None))
+            (Some(3_000_000_000), Some(None))
         );
     }
 
     /// Every file the visible fold needs is mandatory once its controller is
-    /// listed; an unreadable one leaves capacity unknown.
+    /// listed; an unreadable one leaves that dimension unknown.
     #[test]
     fn an_unreadable_visible_interface_stays_unknown() {
         let complete = [
@@ -988,13 +1274,17 @@ mod tests {
             ("", "cgroup.controllers", "cpuset cpu memory\n"),
             ("", "cpu.max", "200000 100000\n"),
             ("", "memory.max", "max\n"),
+            ("", "memory.high", "max\n"),
             ("", "cpuset.cpus.effective", "0-3\n"),
         ];
-        for missing in [
-            "cgroup.controllers",
-            "cpu.max",
-            "memory.max",
-            "cpuset.cpus.effective",
+        // Each listed file is required for its own dimension only.
+        let (cpu, memory) = (Some(2_000_000_000), Some(None));
+        for (missing, expected) in [
+            ("cgroup.controllers", (None, None)),
+            ("cpu.max", (None, memory)),
+            ("memory.max", (cpu, None)),
+            ("memory.high", (cpu, None)),
+            ("cpuset.cpus.effective", (None, memory)),
         ] {
             let hierarchy = tempfile::tempdir().expect("visible hierarchy");
             let root = hierarchy.path();
@@ -1002,8 +1292,8 @@ mod tests {
             std::fs::remove_file(root.join(missing)).expect("drop interface");
             assert_eq!(
                 visible_hierarchy_limits(root, root, 4, &[0, 1, 2, 3], read_file),
-                None,
-                "{missing} is required"
+                expected,
+                "{missing} is required for its dimension"
             );
         }
     }
@@ -1065,6 +1355,39 @@ mod tests {
         );
     }
 
+    /// The production reader admits every interface the folds read: a name
+    /// missing from its allow-list would silently blank a dimension.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_production_reader_reads_every_folded_interface() {
+        let Some(view) = LinuxView::capture(available_threads()) else {
+            return; // No verifiable cgroup2 view on this host.
+        };
+        let controllers = view
+            .native
+            .read_controller(&view.leaf.join("cgroup.controllers"))
+            .expect("cgroup.controllers is always readable");
+        // Pick a non-root level where the memory controller is enabled.
+        let mut level = view.leaf.as_path();
+        let mut listed = controllers;
+        while level != view.root && !listed.split_whitespace().any(|name| name == "memory") {
+            level = level.parent().expect("level below the root");
+            listed = view
+                .native
+                .read_controller(&level.join("cgroup.controllers"))
+                .unwrap_or_default();
+        }
+        if level == view.root {
+            return; // Memory is not delegated below this root.
+        }
+        for file in MEMORY_LIMIT_FILES {
+            assert!(
+                view.native.read_controller(&level.join(file)).is_some(),
+                "{file} must be readable through the production reader"
+            );
+        }
+    }
+
     /// Actual controlled finite-container observation, not an injected cap.
     #[cfg(all(target_os = "linux", feature = "fixtures"))]
     #[test]
@@ -1074,9 +1397,10 @@ mod tests {
             matches!(limits.cpu_ns_per_second, Metric::Known(value) if value > 0),
             "actual containment CPU remains unknown: {limits:?}"
         );
+        let total = host_memory_total().expect("MemTotal is readable");
         assert!(
-            matches!(limits.memory_ceiling_bytes, Metric::Known(value) if value > 0),
-            "actual containment memory remains unknown: {limits:?}"
+            matches!(limits.memory_ceiling_bytes, Metric::Known(value) if value > 0 && value <= total),
+            "actual memory ceiling must be Known and at most MemTotal: {limits:?}"
         );
         let root = tempfile::tempdir().expect("owned capacity fixture directory");
         let observed = super::admission::snapshot(root.path());

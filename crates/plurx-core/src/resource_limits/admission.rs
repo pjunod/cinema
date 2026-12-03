@@ -179,15 +179,21 @@ fn hierarchy_task_headroom(
             .checked_add(1)
             .filter(|count| *count <= 64)
             .ok_or(UnknownReason::IncompleteTree)?;
-        let limit = read(&current.join("pids.max")).ok_or(UnknownReason::Inaccessible)?;
-        let used = read(&current.join("pids.current")).ok_or(UnknownReason::Inaccessible)?;
-        let used = parse_decimal(&used).ok_or(UnknownReason::InvalidCounter)?;
-        if let Some(limit) = parse_limit(&limit).ok_or(UnknownReason::InvalidCounter)? {
-            available = available.min(
-                limit
-                    .checked_sub(used)
-                    .ok_or(UnknownReason::InvalidCounter)?,
-            );
+        // A level whose parent does not enable pids has no pids files and
+        // sets no task limit of its own.
+        let controllers =
+            read(&current.join("cgroup.controllers")).ok_or(UnknownReason::Inaccessible)?;
+        if controllers.split_whitespace().any(|name| name == "pids") {
+            let limit = read(&current.join("pids.max")).ok_or(UnknownReason::Inaccessible)?;
+            let used = read(&current.join("pids.current")).ok_or(UnknownReason::Inaccessible)?;
+            let used = parse_decimal(&used).ok_or(UnknownReason::InvalidCounter)?;
+            if let Some(limit) = parse_limit(&limit).ok_or(UnknownReason::InvalidCounter)? {
+                available = available.min(
+                    limit
+                        .checked_sub(used)
+                        .ok_or(UnknownReason::InvalidCounter)?,
+                );
+            }
         }
         current = current.parent().ok_or(UnknownReason::IncompleteTree)?;
     }
@@ -310,8 +316,10 @@ mod hierarchy_tests {
     #[test]
     fn task_headroom_keeps_parent_limit_and_never_reads_true_root_interfaces() {
         let values = [
+            ("/h/team/job/cgroup.controllers", "cpu memory pids"),
             ("/h/team/job/pids.max", "100"),
             ("/h/team/job/pids.current", "5"),
+            ("/h/team/cgroup.controllers", "pids"),
             ("/h/team/pids.max", "20"),
             ("/h/team/pids.current", "7"),
         ];
@@ -324,15 +332,22 @@ mod hierarchy_tests {
                     .map(|(_, value)| (*value).into())
             });
         assert_eq!(result, Ok(13));
+        // A level without the pids controller sets no limit of its own.
+        let unlisted =
+            hierarchy_task_headroom(Path::new("/h"), Path::new("/h/job"), 1000, |path| {
+                (path.file_name()? == "cgroup.controllers").then(|| "cpu memory".into())
+            });
+        assert_eq!(unlisted, Ok(1000));
     }
 
     #[test]
     fn missing_or_malformed_nonroot_task_interface_stays_unknown() {
-        for missing in ["pids.max", "pids.current"] {
+        for missing in ["cgroup.controllers", "pids.max", "pids.current"] {
             assert_eq!(
                 hierarchy_task_headroom(Path::new("/h"), Path::new("/h/job"), 1000, |path| {
                     match path.file_name()?.to_str()? {
                         name if name == missing => None,
+                        "cgroup.controllers" => Some("pids".into()),
                         "pids.max" => Some("100".into()),
                         "pids.current" => Some("5".into()),
                         _ => None,
@@ -345,6 +360,8 @@ mod hierarchy_tests {
             hierarchy_task_headroom(Path::new("/h"), Path::new("/h/job"), 1000, |path| Some(
                 if path.ends_with("pids.max") {
                     "invalid"
+                } else if path.ends_with("cgroup.controllers") {
+                    "pids"
                 } else {
                     "5"
                 }
