@@ -11,6 +11,13 @@ impl VodServe {
         let _ = self.shared.copy_analysis.set(registry);
     }
 
+    #[cfg(unix)]
+    pub(crate) fn copy_analysis_registry(
+        &self,
+    ) -> Option<Arc<crate::copy_analysis::CopyAnalysisRegistry>> {
+        self.shared.copy_analysis.get().cloned()
+    }
+
     pub(crate) fn set_source_identity(&self, identity: crate::source_custody::SourceIdentity) {
         *self.shared.source_identity.lock().expect("source identity") = Some(identity);
     }

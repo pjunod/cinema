@@ -124,6 +124,7 @@ impl TranscodeManager {
             identity,
             file: Arc::new(file.clone()),
             recipe,
+            analysis: self.vod.copy_analysis_registry(),
             memory,
             start_seconds,
             session: &session_id,

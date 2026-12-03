@@ -374,6 +374,7 @@ mod engine {
                     transcode_audio: false,
                     audio_delivery: None,
                 },
+                analysis: None,
                 memory: memory().await,
                 start_seconds: 0.0,
                 session: SESSION,
@@ -595,6 +596,7 @@ mod engine {
                 seek_bootstrap,
                 crate::copyrange::production::ReadBankRule::Rolling,
                 &memory().await,
+                None,
             ),
             source: head.source,
             file: Arc::new(file.clone()),
@@ -775,6 +777,7 @@ mod engine {
                 .expect("a seek bootstrap"),
             crate::copyrange::production::ReadBankRule::Rolling,
             &memory().await,
+            None,
         );
         let task = {
             let production = Arc::clone(&production);
@@ -870,7 +873,10 @@ mod engine {
         use crate::playback_control::RenderState;
         plurx_core::testfixtures::require_ffmpeg();
         let session = Session::on(&plurx_core::testfixtures::source("clean-cra"), 12_000).await;
-        let started = within(LocalCopyRange::start(session.start().await)).await;
+        let analysis = Arc::new(crate::copy_analysis::CopyAnalysisRegistry::default());
+        let mut start = session.start().await;
+        start.analysis = Some(Arc::clone(&analysis));
+        let started = within(LocalCopyRange::start(start)).await;
         let Some(started) = started else {
             // The stop token ends the head census; a primary generation that
             // had started belongs to a range this test never received, which
@@ -948,11 +954,44 @@ mod engine {
             .current()
             .expect("a committed checkpoint");
         assert!(!checkpoint.first_frame_rendered);
+        assert!(analysis.take_pending().is_empty());
 
+        for epoch in 1..=2 {
+            assert!(
+                analysis.notify_defect(crate::copy_analysis::CopyIndexDefect {
+                    source_key: "fixture".into(),
+                    head_epoch: epoch,
+                    blob_sha256: String::new(),
+                    kind: crate::copy_analysis::CopyIndexDefectKind::SealedInit,
+                })
+            );
+        }
         lease.startup.phase = RollingStartupPhase::Presented;
         crate::transcode::apply_test_local_rolling_lease(Arc::clone(&range), &lease)
             .await
-            .expect("flow after presentation");
+            .expect("presentation commits even with a full inbox");
+        assert_eq!(analysis.take_pending().len(), 2);
+        crate::transcode::apply_test_local_rolling_lease(Arc::clone(&range), &lease)
+            .await
+            .expect("maintenance retries the retained checkpoint");
+        let offered = analysis.take_pending();
+        let [crate::copy_analysis::CopyAnalysisMessage::Range(observation)] = offered.as_slice()
+        else {
+            panic!("expected one committed rendered observation");
+        };
+        assert!(observation.checkpoint.first_frame_rendered);
+        assert!(matches!(
+            &observation.authority,
+            crate::copy_analysis::CopyObservationAuthority::Local(authority)
+                if authority.user_id() == 7 && authority.playback_id() == "playback-1"
+        ));
+        crate::transcode::apply_test_local_rolling_lease(Arc::clone(&range), &lease)
+            .await
+            .expect("another maintenance pass");
+        assert!(
+            analysis.take_pending().is_empty(),
+            "the same manifest is submitted once"
+        );
         let rendered = range
             .production
             .files
@@ -971,11 +1010,24 @@ mod engine {
             .await
             .expect("the session's maintenance");
 
-        // The session retires.
+        // The final observation is folded even if the inbox stays full
+        // through Stop and the rolling maintenance loop never runs again.
+        for epoch in 3..=4 {
+            assert!(
+                analysis.notify_defect(crate::copy_analysis::CopyIndexDefect {
+                    source_key: "fixture".into(),
+                    head_epoch: epoch,
+                    blob_sha256: String::new(),
+                    kind: crate::copy_analysis::CopyIndexDefectKind::SealedInit,
+                })
+            );
+        }
         within(range.settle_for_rolling())
             .await
             .expect("settlement is bounded")
             .expect("a range that ended well settles well");
+        assert_eq!(analysis.take_pending().len(), 2);
+        assert!(analysis.holds_retired_range_for_test(observation).await);
         assert!(!range.is_live().await);
         assert!(range.physical_fence().await.is_err());
         released(&session.store).await;
@@ -1033,6 +1085,7 @@ mod engine {
                     .expect("a seek bootstrap"),
                 crate::copyrange::production::ReadBankRule::Rolling,
                 &memory().await,
+                None,
             ),
             source,
             file: Arc::new(session.file.clone()),

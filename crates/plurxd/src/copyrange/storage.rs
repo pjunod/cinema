@@ -478,6 +478,41 @@ impl CopyRangeFiles {
     pub(crate) fn canonical_init(&self) -> Option<Arc<Init>> {
         self.canonical_init.clone()
     }
+    /// Build a notification only from a rendered, committed local checkpoint.
+    pub(super) fn local_observation(
+        &self,
+        file: &Arc<plurx_core::domain::MediaFile>,
+        recipe: &crate::copy_analysis::CopyRecipe,
+        owner: &LocalPlaybackOwner,
+    ) -> Option<crate::copy_analysis::CompletedCopyRange> {
+        let local = owner.authority();
+        let OwnerBinding::Local {
+            user_id,
+            playback_id,
+            ..
+        } = &self.owner
+        else {
+            return None;
+        };
+        if *user_id != local.user_id() || playback_id != local.playback_id() {
+            return None;
+        }
+        let checkpoint = self
+            .current()
+            .filter(|checkpoint| checkpoint.first_frame_rendered)?;
+        Some(crate::copy_analysis::CompletedCopyRange {
+            file: Arc::clone(file),
+            catalog_namespace: self.catalog_namespace.clone(),
+            source: self.source.clone(),
+            authority: crate::copy_analysis::CopyObservationAuthority::Local(local.clone()),
+            range_id: self.range_id,
+            range_epoch: self.range_epoch,
+            init: self.canonical_init()?,
+            checkpoint,
+            recipe: recipe.clone(),
+        })
+    }
+
     pub(crate) fn current(&self) -> Option<Arc<CopyRangeCheckpoint>> {
         self.current.clone()
     }

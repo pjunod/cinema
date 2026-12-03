@@ -97,6 +97,7 @@ pub(crate) struct LocalCopyRangeStart<'a> {
     pub(crate) identity: &'a SourceIdentity,
     pub(crate) file: Arc<MediaFile>,
     pub(crate) recipe: CopyRecipe,
+    pub(crate) analysis: Option<Arc<crate::copy_analysis::CopyAnalysisRegistry>>,
     /// A copy-memory charge already acquired by the caller within its startup budget.
     /// The range transfers it to its mux without waiting for a second charge.
     pub(crate) memory: Arc<crate::admission::CopyMemoryPermit>,
@@ -297,6 +298,7 @@ impl LocalCopyRange {
         let LocalCopyRangeStart {
             file,
             recipe,
+            analysis,
             memory,
             start_seconds,
             session,
@@ -429,6 +431,14 @@ impl LocalCopyRange {
             crate::transcode::rolling_source_watermarks(1.0),
             seek_bootstrap,
             super::production::ReadBankRule::Rolling,
+            analysis.map(|registry| {
+                super::production::LocalRangeObservation::new(
+                    registry,
+                    Arc::clone(&file),
+                    recipe,
+                    owner,
+                )
+            }),
         );
         let range = Arc::new(Self {
             production,
@@ -649,6 +659,7 @@ impl LocalCopyRange {
         };
         let (retired, owner_directory) = {
             let mut files = self.production.files.lock().await;
+            self.production.transfer_checkpoint(&files).await;
             (
                 files.retire_payload().await,
                 files.payload_path.parent().map(Path::to_owned),

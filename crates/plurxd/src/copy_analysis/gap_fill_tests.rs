@@ -12,13 +12,10 @@
 //!   value that no store admitted, and each Input is the loopback bridge over
 //!   the fixture's bytes with the test byte budget. The store's phase
 //!   admission and byte service have their own store tests.
-//! - The head is not a `CompletedCopyRange`. That message carries a
-//!   `SourceDispatchAssignment` and an `AnalysisSourceInterestAuthority`,
-//!   which only plurx-core's Source session store can construct (their fields
-//!   are crate-private by design), so building one here needs a whole shared
-//!   Source session. The head is instead an Analysis generation retired
-//!   early, merged through the same `merge` every observation ends in; the
-//!   Source-authority checks of `observe` are not exercised.
+//! - The head's rows come from a retired Analysis generation. The fixture
+//!   feeds those measured rows through a rendered Local checkpoint to
+//!   exercise the observer's binding and the merge with the real gap fill.
+//!   The Local actor's checkpoint publication has its own engine fixture.
 use super::*;
 use crate::copy_normalization::CopyNormalizationContract;
 use crate::copyrange::{
@@ -264,37 +261,6 @@ fn opener(
             Ok(input)
         })
     }
-}
-
-fn observed(rows: &AnalysisCopyRows, timescale: u32) -> ObservedRows<'_> {
-    ObservedRows {
-        init: &rows.init,
-        timescale,
-        source_origin: rows.source_origin,
-        canonical_title_start: rows.canonical_title_start,
-        rows: &rows.rows,
-        boundaries: rows.boundaries,
-        inspection: rows.inspection.as_ref(),
-        row_inspections: &rows.row_inspections,
-        promotion: &rows.promotion,
-    }
-}
-
-fn set_for(
-    source: &AnalysisCoordinationSource,
-    rows: &AnalysisCopyRows,
-    timescale: u32,
-) -> CopyObservationSet {
-    CopyObservationSet::empty(
-        NAMESPACE,
-        source,
-        &rows.init,
-        timescale,
-        rows.source_origin,
-        rows.canonical_title_start,
-        &rows.promotion,
-    )
-    .expect("an empty set of this source")
 }
 
 /// An Analysis generation retired early (the head) and the separately filled
@@ -635,8 +601,36 @@ async fn head_and_gap_equal_the_whole_title(stop: CancellationToken) -> Result<(
         head.rows.len(),
         whole.rows.len()
     );
-    let mut set = set_for(&source, &head, timescale);
-    set.merge(observed(&head, timescale)).expect("head rows");
+    let viewer = crate::state::PlaybackViewerDemand {
+        principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: 7 },
+        playback_id: "local-gap-fixture".into(),
+    };
+    let prefix = CompletedCopyRange {
+        file: Arc::new(file.clone()),
+        catalog_namespace: NAMESPACE.into(),
+        source: source.clone(),
+        authority: CopyObservationAuthority::Local(
+            LocalCopyAuthority::of(&viewer).expect("a named local viewer"),
+        ),
+        range_id: uuid::Uuid::new_v4(),
+        range_epoch: 1,
+        init: Arc::clone(&head.init),
+        checkpoint: Arc::new(CopyRangeCheckpoint {
+            manifest_path: "local-gap-fixture.json".into(),
+            manifest_sha256: "a".repeat(64),
+            timescale,
+            source_origin: head.source_origin,
+            canonical_title_start: head.canonical_title_start,
+            rows: Arc::from(head.rows.clone()),
+            boundaries: head.boundaries,
+            first_frame_rendered: true,
+            inspection: head.inspection.clone(),
+            row_inspections: Arc::from(head.row_inspections.clone()),
+            promotion: head.promotion.clone(),
+        }),
+        recipe: recipe.clone(),
+    };
+    let mut set = CopyObservationSet::new(&prefix).expect("the rendered Local prefix");
     assert!(!set.is_complete());
     let gap = set.first_gap().expect("the unobserved tail");
     assert_eq!(

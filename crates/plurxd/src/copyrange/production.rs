@@ -6,7 +6,9 @@ use super::{
     CopyClockCensus, CopyMuxEvent, CopyRangeFiles, CopyRangePublisher, ObservedCopyMux,
     RunningCopyGeneration,
 };
-use crate::copy_analysis::CopyRangeCheckpoint;
+use crate::copy_analysis::{
+    CopyAnalysisRegistry, CopyRangeCheckpoint, CopyRecipe, LocalPlaybackOwner,
+};
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
@@ -183,10 +185,80 @@ impl CommitProgress for CopyRangeProduction {
     }
 }
 
+/// Publication state of the exact local range. The existing producer and
+/// rolling flow retry a full Analysis inbox with the newest checkpoint.
+pub(crate) struct LocalRangeObservation {
+    registry: Arc<CopyAnalysisRegistry>,
+    file: Arc<plurx_core::domain::MediaFile>,
+    recipe: CopyRecipe,
+    owner: LocalPlaybackOwner,
+    delivery: Mutex<LocalCheckpointDelivery>,
+}
+
+#[derive(Default)]
+struct LocalCheckpointDelivery {
+    notified: Option<String>,
+    transferred: Option<String>,
+}
+
+impl LocalRangeObservation {
+    pub(super) fn new(
+        registry: Arc<CopyAnalysisRegistry>,
+        file: Arc<plurx_core::domain::MediaFile>,
+        recipe: CopyRecipe,
+        owner: LocalPlaybackOwner,
+    ) -> Self {
+        Self {
+            registry,
+            file,
+            recipe,
+            owner,
+            delivery: Mutex::default(),
+        }
+    }
+
+    fn offer(&self, files: &CopyRangeFiles) {
+        let Some(checkpoint) = files.current() else {
+            return;
+        };
+        let mut delivery = self.delivery.lock().expect("local checkpoint delivery");
+        if delivery.notified.as_ref() == Some(&checkpoint.manifest_sha256) {
+            return;
+        }
+        if let Some(message) = files.local_observation(&self.file, &self.recipe, &self.owner) {
+            if self.registry.notify(message) {
+                delivery.notified = Some(checkpoint.manifest_sha256.clone());
+            }
+        }
+    }
+
+    async fn transfer(&self, files: &CopyRangeFiles) {
+        let Some(message) = files.local_observation(&self.file, &self.recipe, &self.owner) else {
+            return;
+        };
+        let digest = message.checkpoint.manifest_sha256.clone();
+        if self
+            .delivery
+            .lock()
+            .expect("local checkpoint delivery")
+            .transferred
+            .as_ref()
+            == Some(&digest)
+        {
+            return;
+        }
+        self.registry.accept_retiring_local_range(message).await;
+        let mut delivery = self.delivery.lock().expect("local checkpoint delivery");
+        delivery.notified = Some(digest.clone());
+        delivery.transferred = Some(digest);
+    }
+}
+
 pub(crate) struct CopyRangeProduction {
     pub(crate) files: AsyncMutex<CopyRangeFiles>,
     pub(crate) changed: Notify,
     publisher: CopyRangePublisher,
+    local_observation: Option<LocalRangeObservation>,
     stop: CancellationToken,
     outcome: Mutex<Option<Result<(), String>>>,
     bank: AsyncMutex<ReadBank>,
@@ -227,6 +299,7 @@ impl CopyRangeProduction {
         watermarks: (u64, u64),
         seek_bootstrap: crate::source_input::SourceSeekBootstrap,
         rule: ReadBankRule,
+        local_observation: Option<LocalRangeObservation>,
     ) -> Arc<Self> {
         let production = Self::new(
             files,
@@ -236,6 +309,7 @@ impl CopyRangeProduction {
             seek_bootstrap,
             rule,
             &mux.memory(),
+            local_observation,
         );
         let task = Arc::clone(&production);
         tokio::spawn(async move {
@@ -253,6 +327,7 @@ impl CopyRangeProduction {
         seek_bootstrap: crate::source_input::SourceSeekBootstrap,
         rule: ReadBankRule,
         memory: &Arc<crate::admission::CopyMemoryPermit>,
+        local_observation: Option<LocalRangeObservation>,
     ) -> Arc<Self> {
         let publisher = files.publisher();
         let memory_peak = memory.peak_handle();
@@ -265,6 +340,7 @@ impl CopyRangeProduction {
             files: AsyncMutex::new(files),
             changed: Notify::new(),
             publisher,
+            local_observation,
             stop: CancellationToken::new(),
             outcome: Mutex::new(None),
             seek_bootstrap,
@@ -326,7 +402,12 @@ impl CopyRangeProduction {
         startup_protected: bool,
     ) -> Result<(), String> {
         self.bank.lock().await.startup_protected = startup_protected;
-        self.refresh_read_bank().await
+        self.refresh_read_bank().await?;
+        if self.local_observation.is_some() {
+            let files = self.files.lock().await;
+            self.notify_checkpoint(&files);
+        }
+        Ok(())
     }
     /// Existing Source IO arbitration closes the same gate checked by every
     /// actual positioned read. Holding retains custody/admission; it never
@@ -536,10 +617,25 @@ impl CopyRangeProduction {
         }
     }
     pub(crate) async fn mark_rendered(&self) -> Result<Option<Arc<CopyRangeCheckpoint>>, String> {
-        let result = self.files.lock().await.mark_rendered(&self.stop).await?;
+        let mut files = self.files.lock().await;
+        let result = files.mark_rendered(&self.stop).await?;
+        self.notify_checkpoint(&files);
+        drop(files);
         self.changed.notify_waiters();
         Ok(result)
     }
+    fn notify_checkpoint(&self, files: &CopyRangeFiles) {
+        if let Some(observation) = &self.local_observation {
+            observation.offer(files);
+        }
+    }
+
+    pub(super) async fn transfer_checkpoint(&self, files: &CopyRangeFiles) {
+        if let Some(observation) = &self.local_observation {
+            observation.transfer(files).await;
+        }
+    }
+
     /// `forward_ms` comes from the existing transport/rate policy. The title
     /// request is measured from the container format start, independently of
     /// the signed AV presentation origin. A short EOF needs no invented media.
@@ -628,6 +724,7 @@ impl CopyRangeProduction {
                             .map(|segment| segment.seconds * 1000.0)
                             .sum::<f64>();
                     files.commit_segment(output, &self.stop).await?;
+                    self.notify_checkpoint(&files);
                     published = Some((
                         index,
                         media_start_ms,
@@ -713,7 +810,11 @@ impl CopyRangeProduction {
             // until after this final atomic commit acknowledges below.
             // The end commits no segment: every count was recorded at its own
             // commit, so only the end itself is recorded here.
-            self.files.lock().await.finish(inspection,&self.stop).await?;
+            {
+                let mut files = self.files.lock().await;
+                files.finish(inspection,&self.stop).await?;
+                self.notify_checkpoint(&files);
+            }
             self.stall.complete_now();
             self.changed.notify_waiters();
             Ok::<(),String>(())
@@ -733,6 +834,10 @@ impl CopyRangeProduction {
         });
         if observed.is_err() {
             self.publisher.retire();
+        }
+        if self.local_observation.is_some() {
+            let files = self.files.lock().await;
+            self.transfer_checkpoint(&files).await;
         }
         let settled = running.settle(observed.is_ok()).await;
         let result = match (observed, settled) {
