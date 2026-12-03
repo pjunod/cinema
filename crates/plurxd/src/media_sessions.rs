@@ -3187,8 +3187,8 @@ impl RemoteStartResponse {
         }
         // Copy starts use Sdr as an encoder-grade sentinel. Their actual
         // dynamic range comes from the delivered source and copy options.
-        let can_carry = self.grade == OutputGrade::Hdr10
-            || matches!(self.kind, SessionKind::Copy { .. });
+        let can_carry =
+            self.grade == OutputGrade::Hdr10 || matches!(self.kind, SessionKind::Copy { .. });
         let (carried, generated) = match state {
             "absent" => (false, false),
             "carried" if can_carry => (true, false),
