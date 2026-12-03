@@ -52,7 +52,7 @@ test('the actual seek boundary clears processing before optional seek machinery'
   assert.equal(badge(context).arrow,'HDR10');
 });
 
-test('accepted controls retain the pending stage only for the owned intent until FEL or retirement',()=>{
+test('accepted current controls adopt late processing and omission clears the same generation',()=>{
   const context=setup();
   Object.assign(context,{window:{},CONTROL_CLIENT_ID:'client',
     stopPlaybackControl:()=>{},playbackOwnsAttachedMedia:()=>true,
