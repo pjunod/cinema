@@ -37,7 +37,7 @@ env:
 
 jobs:
   uncapped:
-    name: uncapped node serves direct play and adaptive creates
+    name: uncapped
     if: ${{ github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main' }}
     runs-on: [ci-fleet-plurx-uncapped-v1]
     container:
