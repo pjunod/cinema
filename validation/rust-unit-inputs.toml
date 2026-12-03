@@ -40,6 +40,8 @@ harness = [
     ".github/actions/rust-native-deps/**",
     "validation/rust_units.py",
     "validation/rust-unit-inputs.toml",
+    # Runs a fanned-out plan's tests: the executor program, its VM image and the CI job's driver.
+    "validation/fanout/**",
 ]
 
 exempt = [

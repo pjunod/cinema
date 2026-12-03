@@ -431,6 +431,50 @@ would add a second way to stop without adding evidence: a shard killed by its
 job limit keeps its passes like any other. Not covered: a run cancelled as a
 whole (a new push) never runs its verdict, so it publishes no receipt.
 
+## 5b. AWS spot fan-out — a large plan as one shard job
+
+With the repository variable `RUST_UNITS_FANOUT=aws`, a plan that would need
+two or more shards (over 700 tests) is planned as **one** shard (`"executor":
+"fanout"` in `plan.json`). `Rust units shard 1` then runs
+`python3 -m validation.fanout.ci` instead of `rust_units shard`. A smaller plan,
+or any plan without the variable, runs exactly as before; switching the
+variable re-keys nothing.
+
+The job:
+
+1. puts the archive (by digest), the listing and `git archive HEAD` in the
+   `plurx-fanout` bucket, and the plan's tests in the DynamoDB queue as batches
+   of about 100;
+2. launches spot executor VMs (`validation/fanout/executor.py` in the baked
+   image named by the committed `validation/fanout/executor-image.json`) as one
+   EC2 Fleet across five zones and about 25 instance types, price-capacity
+   optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
+   (default 8). It waits for room under the account's spot vCPU quota
+   (`RUST_UNITS_FANOUT_VCPU`, default 32) rather than failing, and replaces
+   reclaimed VMs while batches wait;
+3. prints one report frame per finished batch in the format of §5a, built
+   from the executors' results after checking each against the evidence
+   digest its executor computed from nextest's JUnit report. No checkpoint
+   lines are printed, each test is in at most one frame, and a test nextest
+   never reported has no outcome (it stays due). Failing tests' console output
+   is copied into the log, escaped;
+4. writes the shard receipt when every batch has finished. If 80 minutes pass
+   first it fails without a receipt, and the verdict claims the frames already
+   printed (§5a), so a re-run repeats only the rest.
+
+Trust: the evidence is the shard job's log, as before, but its frames now come
+from the executor VMs through DynamoDB. The executor image, the executor role
+and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
+`AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
+`validation/fanout/**` is a harness input, so a change to the fan-out code or
+image re-keys every crate. The AWS side (bucket, table, executor VPC and
+template, roles, the CI user and a guard that ends any fan-out VM older than
+two hours) is `validation/fanout/stack.yaml`.
+
+Measured on 2026-12-03 (10,445 tests, 8 slots of 4 vCPU on spot m7a): 20.5
+minutes from launch to the last result, $0.25 of executor time, 0 failures, 4
+reclaimed VMs replaced without a lost batch.
+
 ## 6. Known constraints carried over
 
 - Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust

@@ -495,6 +495,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan["shards"], 1)
         self.assertNotIn("core", plan["crates"])
 
+    def test_only_a_plan_needing_two_or_more_shards_fans_out_as_one(self):
+        pending = {"crates": {"app": {"key": "1" * 64, "passed": []}}}
+        small = ru.make_plan(self.selection, pending, self.listing, self.config, run=5, fanout=True)
+        self.assertEqual((small["shards"], small["executor"]), (1, "shards"))
+        with unittest.mock.patch.object(ru, "TESTS_PER_SHARD", 1):
+            classic = ru.make_plan(self.selection, pending, self.listing, self.config, run=5)
+            fanned = ru.make_plan(self.selection, pending, self.listing, self.config, run=5, fanout=True)
+        self.assertEqual((classic["shards"], classic["executor"]), (3, "shards"))
+        self.assertEqual((fanned["shards"], fanned["executor"]), (1, "fanout"))
+        self.assertEqual(fanned["crates"], classic["crates"])
+
     def test_ignored_cases_outside_required_ids_do_not_create_gate_failures(self):
         plan = ru.make_plan(self.selection, {"crates": {"app": {"key": "1" * 64, "passed": []}}},
                             self.listing, self.config, run=5)
