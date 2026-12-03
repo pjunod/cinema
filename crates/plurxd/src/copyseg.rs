@@ -1553,19 +1553,25 @@ impl Hdr10Discontinuities {
         }
     }
 
-    fn window(&mut self, first: u64, last: u64) -> Option<(u64, std::collections::BTreeSet<u64>)> {
-        if last < first || first < self.first_retained {
-            return None;
-        }
-        if self.preceding == 0 && self.boundaries.is_empty() {
-            return Some((0, Default::default()));
+    fn advance(&mut self, first: u64) {
+        if first <= self.first_retained || self.preceding == 0 && self.boundaries.is_empty() {
+            return;
         }
         self.first_retained = first;
         let remaining = self.boundaries.split_off(&first);
-        self.preceding = self.preceding.checked_add(self.boundaries.len() as u64)?;
+        self.preceding = self.preceding.saturating_add(self.boundaries.len() as u64);
         self.boundaries = remaining;
+    }
+
+    fn window(&self, first: u64, last: u64) -> Option<(u64, std::collections::BTreeSet<u64>)> {
+        if last < first || first < self.first_retained {
+            return None;
+        }
+        let preceding = self
+            .preceding
+            .checked_add(self.boundaries.range(..first).count() as u64)?;
         let retained = self.boundaries.range(first..=last).copied().collect();
-        Some((self.preceding, retained))
+        Some((preceding, retained))
     }
 }
 
@@ -2179,6 +2185,13 @@ impl NativeSplitInventory {
             .lock()
             .expect("HDR10 video discontinuities")
             .window(first, last)
+    }
+
+    pub(crate) fn advance_hdr10_discontinuities(&self, first: u64) {
+        self.hdr10_discontinuities
+            .lock()
+            .expect("HDR10 video discontinuities")
+            .advance(first);
     }
 
     pub(crate) fn fel_object(&self, index: u64, attempt: u64) -> Option<String> {
@@ -3639,6 +3652,10 @@ mod tests {
         clock.set(7, true);
         assert_eq!(clock.window(4, 8), Some((0, [5, 7].into())));
         assert_eq!(clock.window(6, 8), Some((1, [7].into())));
+        assert_eq!(clock.window(4, 8), Some((0, [5, 7].into())));
+        clock.advance(6);
+        assert_eq!(clock.window(6, 8), Some((1, [7].into())));
+        clock.advance(8);
         assert_eq!(clock.window(8, 9), Some((2, Default::default())));
         assert!(clock.window(7, 8).is_none());
     }

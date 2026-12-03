@@ -1293,10 +1293,23 @@ where
     let hdr10_pictures_only = android_vod
         && state
             .transcode
-            .rolling_split_owns_hdr10_upgrade(&intent.session_id)
-            .await;
+            .rolling_split_hdr10_soundtrack_bps(&intent.session_id)
+            .await
+            .is_some();
     #[cfg(not(target_os = "linux"))]
     let hdr10_pictures_only = false;
+    #[cfg(target_os = "linux")]
+    if hdr10_pictures_only
+        && !state
+            .transcode
+            .rolling_split_has_picture_anchor(&intent.session_id)
+            .await
+    {
+        // The advertised split still has valid media. Replacing it with a
+        // full muxed successor would restart the running soundtrack.
+        run.skipped("the current HDR10 split has no verified source picture anchor");
+        return "not_applicable";
+    }
     let native_split = native_split || hdr10_pictures_only;
     let ids = super::preparation::StagedSuccessorIds::mint();
     let recovery = crate::transcode::SessionRecoveryIdentity {

@@ -3299,15 +3299,30 @@ impl TranscodeManager {
             }
             let facts = Self::quality_facts_from_snapshot(&planning)
                 .ok_or("processed client facts unavailable")?;
-            let candidate = super::manager_candidates::prepared_processed_candidate(
-                digest,
-                &encoding.plan,
-                &encoding.options,
-                caps,
-                &facts,
-                destination,
-                projected.audio_delivery.as_ref(),
-            )?;
+            let candidate = if hdr10_pictures_only {
+                let soundtrack_bps = self
+                    .rolling_split_hdr10_soundtrack_bps(session_id)
+                    .await
+                    .ok_or("the HDR10 picture trial lost its rolling soundtrack")?;
+                super::manager_candidates::prepared_hdr10_picture_candidate(
+                    digest,
+                    &encoding.plan,
+                    &encoding.options,
+                    caps,
+                    &facts,
+                    soundtrack_bps,
+                )?
+            } else {
+                super::manager_candidates::prepared_processed_candidate(
+                    digest,
+                    &encoding.plan,
+                    &encoding.options,
+                    caps,
+                    &facts,
+                    destination,
+                    projected.audio_delivery.as_ref(),
+                )?
+            };
             trial.audio_delivery = encoding.options.audio.clone();
             let mut context = Self::candidate_context(&candidate);
             context.display_target = display_target;
@@ -4453,6 +4468,12 @@ impl TranscodeManager {
                         grid,
                         &planning,
                     ).await?;
+                    let processed_plan = if hdr10_pictures_only {
+                        processed_plan.into_hdr10_splice_video()
+                            .ok_or("completed HDR10 processing has no picture-only recipe")?
+                    } else {
+                        processed_plan
+                    };
                     if destination == plurx_core::transcode::dv_processing::DvDestination::Profile81 {
                         self.reconstruction_qualified(&planning,
                             enhancement_envelope.ok_or("FEL recipe lost its frozen envelope")?,

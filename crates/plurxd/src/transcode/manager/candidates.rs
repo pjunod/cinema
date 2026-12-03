@@ -2352,20 +2352,6 @@ pub(super) fn prepared_processed_candidate(
     destination: plurx_core::transcode::dv_processing::DvDestination,
     expected_audio: Option<&plurx_core::playback::audio::AudioDelivery>,
 ) -> Result<QualityCandidate, String> {
-    use plurx_core::transcode::dv_processing::DvDestination;
-    let contract = plan.output_contract();
-    let (width, height) = contract
-        .effective_width()
-        .zip(contract.effective_height())
-        .ok_or("the processed recipe has no effective geometry")?;
-    if contract.output_codec() != "hevc"
-        || contract.output_profile().map(normalized_profile).as_deref() != Some("main10")
-    {
-        return Err("the processed recipe has no proved HEVC Main10 output contract".into());
-    }
-    if !processed_client_compatible(caps, plan, facts, destination) {
-        return Err("the processed recipe is not one this client can decode".into());
-    }
     let actual_audio = options
         .audio
         .as_ref()
@@ -2380,6 +2366,56 @@ pub(super) fn prepared_processed_candidate(
     } else {
         0
     };
+    prepared_processed_picture(digest, plan, options, caps, facts, destination, audio)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn prepared_hdr10_picture_candidate(
+    digest: [u8; 32],
+    plan: &ResolvedTranscode,
+    options: &TranscodeOptions,
+    caps: &plurx_core::playback::DeviceCaps,
+    facts: &DecodeFacts,
+    soundtrack_bps: u64,
+) -> Result<QualityCandidate, String> {
+    if plan.options().input_has_audio || options.audio.is_some() {
+        return Err("the HDR10 picture-only recipe still owns audio".into());
+    }
+    prepared_processed_picture(
+        digest,
+        plan,
+        options,
+        caps,
+        facts,
+        plurx_core::transcode::dv_processing::DvDestination::Hdr10,
+        soundtrack_bps,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn prepared_processed_picture(
+    digest: [u8; 32],
+    plan: &ResolvedTranscode,
+    options: &TranscodeOptions,
+    caps: &plurx_core::playback::DeviceCaps,
+    facts: &DecodeFacts,
+    destination: plurx_core::transcode::dv_processing::DvDestination,
+    audio: u64,
+) -> Result<QualityCandidate, String> {
+    use plurx_core::transcode::dv_processing::DvDestination;
+    let contract = plan.output_contract();
+    let (width, height) = contract
+        .effective_width()
+        .zip(contract.effective_height())
+        .ok_or("the processed recipe has no effective geometry")?;
+    if contract.output_codec() != "hevc"
+        || contract.output_profile().map(normalized_profile).as_deref() != Some("main10")
+    {
+        return Err("the processed recipe has no proved HEVC Main10 output contract".into());
+    }
+    if !processed_client_compatible(caps, plan, facts, destination) {
+        return Err("the processed recipe is not one this client can decode".into());
+    }
     Ok(QualityCandidate {
         id: CandidateId::for_recipe_digest(digest),
         recipe_digest: digest,
@@ -3006,6 +3042,31 @@ mod snapshot_catalog_regression {
         let audio = u64::from(options.audio_bitrate_kbps) * 1000;
         assert_eq!(prepared.average_bps, Some(80_000_000 + audio));
         assert_eq!(prepared.peak_bps, Some(120_000_000 + audio));
+        let pictures = plan
+            .clone()
+            .into_hdr10_splice_video()
+            .expect("picture-only HDR10");
+        let mut picture_options = options.clone();
+        picture_options.audio = None;
+        let picture_candidate = prepared_hdr10_picture_candidate(
+            [20; 32],
+            &pictures,
+            &picture_options,
+            context.canonical_caps.as_ref().expect("caps"),
+            &facts,
+            audio,
+        )
+        .expect("the rolling audio has a separate owner");
+        assert_eq!(picture_candidate.peak_bps, prepared.peak_bps);
+        assert!(prepared_hdr10_picture_candidate(
+            [20; 32],
+            &plan,
+            &picture_options,
+            context.canonical_caps.as_ref().expect("caps"),
+            &facts,
+            audio,
+        )
+        .is_err());
         let choices = [context.selected_candidate.clone(), prepared.clone()];
         let aspect = DisplayAspect::from_source(3840, 2160, Some((1, 1)), Some(0)).expect("aspect");
         let network = |bytes| {

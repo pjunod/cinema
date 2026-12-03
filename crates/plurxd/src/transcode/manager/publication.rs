@@ -1802,13 +1802,42 @@ impl TranscodeManager {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn rolling_split_owns_hdr10_upgrade(&self, session_id: &str) -> bool {
+    pub(crate) async fn rolling_split_hdr10_soundtrack_bps(&self, session_id: &str) -> Option<u64> {
         self.sessions
             .lock()
             .await
             .get(session_id)
-            .and_then(|session| session.native_split.as_ref())
-            .is_some_and(|inventory| inventory.owns_hdr10_picture_upgrade())
+            .filter(|session| {
+                session
+                    .native_split
+                    .as_ref()
+                    .is_some_and(|inventory| inventory.owns_hdr10_picture_upgrade())
+            })
+            .map(|session| {
+                let budget_kbps = session
+                    .audio_delivery
+                    .as_ref()
+                    .map_or(640, plurx_core::playback::audio::AudioDelivery::budget_kbps);
+                u64::from(budget_kbps) * 1000
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn rolling_split_has_picture_anchor(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|session| {
+                session.start_seconds == 0.0
+                    || session
+                        .native_split
+                        .as_ref()
+                        .and_then(|split| split.source_clock.get())
+                        .is_some_and(|clock| {
+                            clock.attempt == session.control.current_producer_attempt()
+                        })
+            })
     }
 
     #[cfg(target_os = "linux")]
@@ -2304,7 +2333,8 @@ impl TranscodeManager {
         if split.active_ids()?.for_role(role)? != rendition {
             return None;
         }
-        let snapshot = session.publication.lock().await.served.as_ref()?.clone();
+        let publication = session.publication.lock().await;
+        let snapshot = publication.served.as_ref()?.clone();
         if snapshot.producer_attempt != session.control.current_producer_attempt() {
             return None;
         }
@@ -2325,18 +2355,18 @@ impl TranscodeManager {
         {
             let _ = writeln!(playlist, "{start}");
         }
-        let (video_discontinuities_before, video_discontinuities) = if role == "video" {
-            split.hdr10_discontinuities(first, last)?
-        } else {
-            (0, Default::default())
-        };
+        // HLS shares the discontinuity timeline between renditions. The
+        // audio child repeats only the markers; its map and media stay owned
+        // by the original rolling producer.
+        let (discontinuities_before, discontinuities) = split.hdr10_discontinuities(first, last)?;
+        drop(publication);
         let legacy_discontinuity_sequence = legacy
             .lines()
             .find_map(|line| line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:"));
-        if video_discontinuities_before != 0 || !video_discontinuities.is_empty() {
+        if discontinuities_before != 0 || !discontinuities.is_empty() {
             let sequence = legacy_discontinuity_sequence
                 .map_or(Some(0), |sequence| sequence.parse::<u64>().ok())?
-                .checked_add(video_discontinuities_before)?;
+                .checked_add(discontinuities_before)?;
             let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}");
         } else if let Some(sequence) = legacy_discontinuity_sequence {
             let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}");
@@ -2347,7 +2377,7 @@ impl TranscodeManager {
             None
         }
         .unwrap_or_else(|| rendition.to_owned());
-        if video_discontinuities.contains(&first) {
+        if discontinuities.contains(&first) {
             playlist.push_str("#EXT-X-DISCONTINUITY\n");
         }
         let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{previous_init}.mp4\"");
@@ -2365,10 +2395,10 @@ impl TranscodeManager {
                     .then(|| split.fel_video_init(next_index, snapshot.producer_attempt))
                     .flatten();
                 let init = video_init.as_deref().unwrap_or(rendition);
+                if next_index != first && discontinuities.contains(&next_index) {
+                    playlist.push_str("#EXT-X-DISCONTINUITY\n");
+                }
                 if previous_init != init {
-                    if video_discontinuities.contains(&next_index) {
-                        playlist.push_str("#EXT-X-DISCONTINUITY\n");
-                    }
                     let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{init}.mp4\"");
                     previous_init = init.to_owned();
                 }
