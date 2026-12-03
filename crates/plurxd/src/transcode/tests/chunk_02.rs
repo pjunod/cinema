@@ -24,6 +24,7 @@ fn a_converting_copy_fingerprints_apart_from_the_copy_it_replaces() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
