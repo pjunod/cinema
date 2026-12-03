@@ -162,10 +162,16 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
     let mem_total = assert_uncapped();
     let ffmpeg = std::env::var("PLURX_FFMPEG").expect("the uncapped lane sets PLURX_FFMPEG");
 
-    let root = tempfile::tempdir_in(
-        std::fs::canonicalize(std::env::temp_dir()).expect("canonical temporary directory"),
-    )
-    .expect("uncapped node root");
+    // The real custody store needs a durable filesystem, and the job
+    // container's /tmp may be tmpfs. Use the checkout's own volume, as the
+    // real-daemon contracts in ci.yml do.
+    let workspace =
+        std::fs::canonicalize(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+            .expect("canonical checkout");
+    let root = tempfile::Builder::new()
+        .prefix(".plurx-uncapped.")
+        .tempdir_in(workspace)
+        .expect("uncapped node root");
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     write_fixture(&ffmpeg, &media.join("Uncapped Node (2024).mkv"));

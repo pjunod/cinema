@@ -480,7 +480,14 @@ fn typed_prepare_cannot_claim_resident_without_retirement() {
 }
 
 fn legacy_prepare_command(f: &Fixture) -> (QueuedOperation, ResourceReservation) {
-    let (new, reservation) = new_obligation(f.owner, vector(10));
+    legacy_prepare_with(f, vector(10))
+}
+
+fn legacy_prepare_with(
+    f: &Fixture,
+    resources: ResourceVector,
+) -> (QueuedOperation, ResourceReservation) {
+    let (new, reservation) = new_obligation(f.owner, resources);
     let handle = ObligationHandle {
         journal_id: f.storage.witness.journal_id,
         owner_id: f.owner,
@@ -638,4 +645,85 @@ fn v7_unknown_adapter_or_memory_claim_cannot_replace_the_original_prepared_rows(
             .len(),
         1
     );
+}
+
+/// A direct read's domain and source: known bytes, no process.
+fn processless(peak_memory_bytes: u64, cpu_ns_per_second: u64, handles: u64) -> ResourceVector {
+    ResourceVector {
+        cpu_ns_per_second,
+        peak_memory_bytes,
+        handles,
+        ..ResourceVector::default()
+    }
+}
+
+fn obligation_count(f: &Fixture) -> i64 {
+    f.storage
+        .connection
+        .query_row("SELECT count(*) FROM obligations", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// The custody twin of the ledger's rule: a held direct read (domain and
+/// source, bounded_active with no process) has no native peak, so an
+/// unknown producer peak joins it, in either order. Its bytes stay held.
+#[test]
+fn unknown_producer_joins_held_processless_direct_roles_in_either_order() {
+    let mut f = fixture(false);
+    let mut reservations = Vec::new();
+    for resources in [processless(64, 1, 0), processless(32, 0, 1)] {
+        let (direct, reservation) = legacy_prepare_with(&f, resources);
+        assert!(matches!(
+            execute(&mut f.storage, &direct, f.owner).unwrap(),
+            OperationResult::Prepared(_)
+        ));
+        reservations.push(reservation);
+    }
+    let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
+        unreachable!()
+    };
+    batch.obligations[0].memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    prepare(&mut f);
+    assert_eq!(obligation_count(&f), 3);
+
+    let mut f = fixture(false);
+    let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
+        unreachable!()
+    };
+    batch.obligations[0].memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    prepare(&mut f);
+    let (direct, _reservation) = legacy_prepare_with(&f, processless(64, 1, 0));
+    assert!(matches!(
+        execute(&mut f.storage, &direct, f.owner).unwrap(),
+        OperationResult::Prepared(_)
+    ));
+    assert_eq!(obligation_count(&f), 2);
+}
+
+/// A bounded producer with a process still excludes an unknown peak.
+#[test]
+fn unknown_producer_still_excludes_a_bounded_role_with_a_process() {
+    let mut f = fixture(false);
+    let (root, _reservation) = legacy_prepare_with(
+        &f,
+        ResourceVector {
+            processes: 1,
+            ..processless(64, 1, 0)
+        },
+    );
+    assert!(matches!(
+        execute(&mut f.storage, &root, f.owner).unwrap(),
+        OperationResult::Prepared(_)
+    ));
+    let Command::PrepareTyped { batch, .. } = &mut f.command.command else {
+        unreachable!()
+    };
+    batch.obligations[0].memory_claim = crate::adaptive_resources::MemoryClaim::UnknownProducerPeak;
+    assert_eq!(
+        execute(&mut f.storage, &f.command, f.owner)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(obligation_count(&f), 1);
 }

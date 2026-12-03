@@ -685,15 +685,17 @@ actually selected. `hwaccel_requested` is the saved node preference, and
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
 `{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
 unknown is never zero, idle, or permission to expand. Thread width is not measured
-CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings;
-inaccessible, hidden, unsupported or unbounded containment stays Unknown rather
-than falling back to host RAM/core counts. The read-only snapshot is cached for
-one second and does not change admission or configure the host.
-
-On an explicitly unbounded Linux container, the direct-play reader can use a
-320 MiB aggregate budget for charged in-process read owners and buffers.
-Reservations continue to hold their bytes through release. A visible memory
-ceiling takes precedence when the container has one.
+CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings.
+A limit that is not set is the machine's: with no `cpu.max` CPU is the
+scheduling width, and with no `memory.max` or `memory.high` on the cgroup path
+`memory_ceiling_bytes` is `MemTotal` (a set limit is taken only below it; swap
+is not counted). An unlimited NOFILE soft limit reports `fs.nr_open`. Each
+level's own `cgroup.controllers` decides which limits it can set; a
+controller's file that is listed but unreadable leaves only that dimension
+Unknown, as do unsupported platforms and an unreadable `/proc/meminfo`. A
+stricter limit above a private cgroup namespace's root is invisible from
+inside it and is not reported. The read-only snapshot is cached for one second
+and does not change admission or configure the host.
 
 `resource_graphs` contains at most 64 current managed graphs plus `truncated`.
 Each row reports its daemon-local `graph`, `managed_children`, sum of member CPU
