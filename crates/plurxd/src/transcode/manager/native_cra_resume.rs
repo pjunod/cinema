@@ -121,7 +121,10 @@ impl TranscodeManager {
             .map_err(|error| error.to_string())?
             .lines()
         {
-            if let Some(record) = parser.push_line(line).map_err(|error| error.to_string())? {
+            if let Some(record) = parser
+                .push_line(line)
+                .map_err(|error| format!("native CRA Resume video clock is invalid: {error:?}"))?
+            {
                 pictures.push(record);
                 if pictures.len() == count {
                     break;
