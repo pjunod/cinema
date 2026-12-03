@@ -785,10 +785,11 @@
     // when nothing about quorum, maintenance or replication already has it.
     const refusing=clusterFeatureRefusingWarnings(ops);
     if(refusing.length&&(health.tone==="good"||health.tone==="calm")){
+      // One warning per feature and node, so the tile names the nodes; the
+      // Cluster features table says which features.
       const hosts=[...new Set(refusing.map(w=>w.node_id).filter(Boolean))].map(id=>esc(clusterHost(cluster,id)));
-      const features=new Set(refusing.map(w=>w.feature||w.message)).size;
       health={value:"Features refusing",tone:"warn",
-        sub:`${plural(features,"feature refuses","features refuse")} every request${hosts.length?` on ${hosts.join(", ")}`:""}`};
+        sub:`a cluster feature refuses every request${hosts.length?` on ${hosts.join(", ")}`:""}`};
     }
 
     const leader=nodes.find(n=>n.is_leader);
@@ -1377,6 +1378,22 @@
   }
   // What the tick compares: the document minus its own timestamp, so a new
   // sample that says the same thing does not repaint the tab.
+  // What a refresh of the report does with what it got. A failed refresh
+  // (`unavailable`) never replaces a usable report: one peer timing out once
+  // must not take the banner away. Anything else is stored, always, so the
+  // "Observed" age is the newest read's; `changed` says whether the table
+  // and banner need redrawing.
+  function clusterFeaturesUpdate(previous,incoming){
+    if(!incoming) return {store:false,changed:false};
+    const usable=doc=>Boolean(doc&&!doc.unavailable&&!doc.unsupported);
+    if(incoming.unavailable&&usable(previous)) return {store:false,changed:false};
+    return {store:true,changed:clusterFeaturesProjection(previous)!==clusterFeaturesProjection(incoming)};
+  }
+  // An older server answered 404: asking again every gate learns nothing
+  // until it is upgraded, which a reload of the page re-probes.
+  function clusterFeaturesPollable(doc){
+    return !(doc&&doc.unsupported);
+  }
   function clusterFeaturesProjection(doc){
     if(!doc||typeof doc!=="object") return JSON.stringify(doc===undefined?null:doc);
     const copy=Object.assign({},doc);
@@ -1525,5 +1542,8 @@
     clusterPlacementEvidence,
     clusterFeatureRefusingWarnings,
     clusterFeaturesProjection,
+    clusterFeaturesUpdate,
+    clusterFeaturesPollable,
+    clusterFeatureWindowText,
   });
 });

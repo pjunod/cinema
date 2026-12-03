@@ -518,15 +518,16 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
       // The feature report rides the same gate: it fans out to every node
       // the way the status does, so it is not a two-second reading either.
       // A failed read keeps the report on screen; the next gate tries again.
-      // A refused credential is api()'s to act on, not this branch's.
-      if(due){
+      // A refused credential is api()'s to act on, not this branch's. An
+      // older server that answered 404 is not asked again until a reload.
+      if(due&&PlurxClusterPanel.clusterFeaturesPollable(SETTINGS_DATA.clusterFeatures)){
         const previous=SETTINGS_DATA.clusterFeatures;
         const features=await SETTINGS_ENDPOINTS.clusterFeatures().catch(()=>null);
         if(!settingsCurrent(generation,tab)) return;
-        if(features&&PlurxClusterPanel.clusterFeaturesProjection(previous)!==PlurxClusterPanel.clusterFeaturesProjection(features)
-           &&!clusterRepaintDeferred()){
+        const update=PlurxClusterPanel.clusterFeaturesUpdate(previous,features);
+        if(update.store&&!(update.changed&&clusterRepaintDeferred())){
           SETTINGS_DATA.clusterFeatures=features; SETTINGS_LOADED.add("clusterFeatures");
-          patchClusterFeatures();
+          if(update.changed) patchClusterFeatures();
         }
       }
       // One paint for whatever changed, never under a dialog.

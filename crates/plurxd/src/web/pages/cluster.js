@@ -134,6 +134,9 @@ function patchClusterReadingAge(){
   if(cell) cell.innerHTML=PlurxClusterPanel.clusterReadingAge(clenv(),data.cluster,data.clusterOps);
   const sampled=document.getElementById("cl-sampled");
   if(sampled) sampled.textContent=PlurxClusterPanel.clusterSampledText(data.clusterOps);
+  const observed=document.getElementById("clfeat-observed");
+  const features=data.clusterFeatures;
+  if(observed&&features&&features.generated_unix) observed.textContent=`Observed ${fmtAgo(features.generated_unix)}`;
   const cluster=data.cluster;
   if(!cluster||cluster.unavailable) return;
   const converged=document.getElementById("cldb-converged");
@@ -596,7 +599,7 @@ function clusterFeaturesAlert(doc){
   const blocked=banner.blockedNodes.map(id=>esc(clusterFeatureNodeLabel(doc,id)));
   return `<div id="cluster-features-alert"><div class="clalert bad clfeatbanner" role="status"><div><b>${esc(banner.title)}</b>
     <p>${esc(banner.body)}${banner.cause?` ${esc(banner.cause)}`:""}</p>
-    <p><button type="button" class="cllink" onclick='revealClusterFeature(${esc(JSON.stringify(banner.features[0]))})'>Show ${esc(first.toLowerCase())}</button>${
+    <p><button type="button" class="cllink" id="clfeat-banner-show" onclick='revealClusterFeature(${esc(JSON.stringify(banner.features[0]))})'>Show ${esc(first.toLowerCase())}</button>${
       blocked.length?` · <a href="#/settings/system">Open Settings › System</a> on ${blocked.join(", ")}`:""}</p></div></div></div>`;
 }
 function clusterFeatureNodeLabel(doc,nodeId){
@@ -608,7 +611,10 @@ function clusterFeatureDetailHtml(doc,featureId){
   if(!detail) return "";
   const bars=detail.reasons.map(r=>`<div class="clfreason"><span>${esc(r.label)}</span><span class="clfbar" aria-hidden="true"><span class="${r.tone}" style="width:${r.share}%"></span></span><span class="num">${esc(r.n.toLocaleString("en-US"))}</span></div>`).join("");
   const recent=detail.recent.length
-    ? `<ol class="clfrecent">${detail.recent.map(r=>`<li><time datetime="${esc(new Date(r.unix*1000).toISOString())}">${esc(clusterFeatureClock(r.unix))}</time><span>${esc(r.text)}</span></li>`).join("")}</ol>`
+    ? `<ol class="clfrecent">${detail.recent.map(r=>{
+        const at=Number(r.unix)>0?new Date(Number(r.unix)*1000):null;
+        return `<li>${at?`<time datetime="${esc(at.toISOString())}">${esc(clusterFeatureClock(r.unix))}</time>`:`<span class="muted">—</span>`}<span>${esc(r.text)}</span></li>`;
+      }).join("")}</ol>`
     : `<p class="muted">No refusals since start.</p>`;
   const last=detail.lastSuccess
     ? `Last success: <b>${esc(clusterFeatureClock(detail.lastSuccess.unix))}</b> on ${esc(detail.lastSuccess.node)}.`
@@ -628,14 +634,14 @@ function clusterFeaturesSection(doc){
     return `<section class="clcard" id="cluster-features" aria-labelledby="cluster-features-title">${head("")}<div class="clnote">Cluster features are unavailable: ${esc(doc.message||"request failed")}</div></section>`;
   const nodes=doc.nodes||[];
   const reporting=nodes.filter(n=>n.reachable!==false).length;
-  const observed=doc.generated_unix?`Observed ${esc(fmtAgo(doc.generated_unix))} · `:"";
+  const observed=doc.generated_unix?`<span id="clfeat-observed">Observed ${esc(fmtAgo(doc.generated_unix))}</span> · `:"";
   const rows=PlurxClusterPanel.clusterFeatureRows(doc);
   const columns=2+nodes.length;
   const body=rows.map(row=>{
     const open=CLUSTER_OPEN_FEATURES.indexOf(row.id)!==-1;
     const id=esc(row.id);
     return `<tr class="clfeatrow${row.bad?" bad":""}${open?" setopen":""}" id="clfeat-${id}">
-      <th scope="row"><button type="button" class="clfeatbtn" data-feature="${id}" aria-expanded="${open}" aria-controls="clfeatdetail-${id}" onclick="toggleClusterFeature(this)"><span class="clchev" aria-hidden="true">${open?"▾":"▸"}</span><span><span class="t">${esc(row.name)}</span>${row.what?`<span class="d">${esc(row.what)}</span>`:""}</span></button></th>
+      <th scope="row"><button type="button" class="clfeatbtn" id="clfeatbtn-${id}" data-feature="${id}" aria-expanded="${open}" aria-controls="clfeatdetail-${id}" onclick="toggleClusterFeature(this)"><span class="clchev" aria-hidden="true">${open?"▾":"▸"}</span><span><span class="t">${esc(row.name)}</span>${row.what?`<span class="d">${esc(row.what)}</span>`:""}</span></button></th>
       <td data-label="Setting" class="muted">${esc(row.setting)}</td>
       ${row.cells.map((cell,index)=>`<td data-label="${esc(clusterFeatureNodeLabel(doc,nodes[index].node_id))}"><span class="clfpill ${cell.tone}">${esc(cell.label)}</span><span class="clfcount">${esc(cell.counts)}</span></td>`).join("")}</tr>
     <tr class="clfeatdetail" id="clfeatdetail-${id}"${open?"":" hidden"}><td colspan="${columns}">${open?clusterFeatureDetailHtml(doc,row.id):""}</td></tr>`;
@@ -644,7 +650,7 @@ function clusterFeaturesSection(doc){
     <p class="clfeatintro">Every feature that uses more than one node. Each cell is that node’s state now and its outcomes since the node started. Select a feature for reasons and recent refusals.</p>
     <div class="clfeatscroll"><table class="clfeattable"><thead><tr><th scope="col">Feature</th><th scope="col">Setting</th>${
       nodes.map(n=>`<th scope="col">${esc(n.name||n.node_id)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>
-    <p class="clfeatlegend"><span class="clfpill bad">Red</span> on, refusals and no successes in ${esc(doc.window_seconds===3600?"the last hour":"the window")}. <span class="clfpill warn">Amber</span> some refusals, or falling back. <span class="clfpill idle">Idle</span> on and ready, not used since start. <span class="clfpill off">Not reporting</span> the node did not answer.</p></section>`;
+    <p class="clfeatlegend"><span class="clfpill bad">Red</span> on, refusals and no successes in ${esc(PlurxClusterPanel.clusterFeatureWindowText(doc.window_seconds))}. <span class="clfpill warn">Amber</span> some refusals, or falling back. <span class="clfpill idle">Idle</span> on and ready, not used since start. <span class="clfpill off">Not reporting</span> the node did not answer.</p></section>`;
 }
 // Opening a row is state, not a repaint: the detail is drawn in place from the
 // document already held, and the next repaint draws it open again.
@@ -667,7 +673,9 @@ function toggleClusterFeature(button){
 // The banner's and the Maintenance card's "show": open the row and bring it
 // into view, without a route change that would reload the tab.
 function revealClusterFeature(id){
-  const button=id?document.querySelector(`.clfeatbtn[data-feature="${CSS.escape(id)}"]`):null;
+  // A warning that names no feature opens the first refusing row.
+  const button=id?document.querySelector(`.clfeatbtn[data-feature="${CSS.escape(id)}"]`)
+    :document.querySelector(".clfeatrow.bad .clfeatbtn");
   if(button&&button.getAttribute("aria-expanded")!=="true") toggleClusterFeature(button);
   const target=(button&&button.closest("tr"))||document.getElementById("cluster-features");
   if(target&&target.scrollIntoView) target.scrollIntoView({block:"start"});
@@ -678,9 +686,17 @@ function revealClusterFeature(id){
 // unsaved edit stay; only its chips and check text are redrawn.
 function patchClusterFeatures(){
   const data=SETTINGS_DATA||{};
+  // Every control in the redrawn markup has an id, so a keyboard or
+  // screen-reader user on a row or the banner keeps their place.
+  const active=document.activeElement;
+  const focused=active&&active.id&&active.closest&&active.closest("#cluster-features,#cluster-features-alert")?active.id:null;
   const alert=document.getElementById("cluster-features-alert");
   if(alert) alert.outerHTML=clusterFeaturesAlert(data.clusterFeatures);
   const section=document.getElementById("cluster-features");
   if(section) section.outerHTML=clusterFeaturesSection(data.clusterFeatures);
+  if(focused){
+    const again=document.getElementById(focused);
+    if(again&&again.focus) again.focus({preventScroll:true});
+  }
   patchClusterReadiness(data.developerReadiness||DEVELOPER_READINESS);
 }

@@ -283,17 +283,27 @@ test("the health tile and the rollout findings surface cluster_feature_refusing 
   const env = { esc: (s) => String(s), fmtAgo: () => "now", fmtBytes: () => "0 B" };
   const cluster = { local_node_id: "node-a", availability: "single_voter", nodes: [
     { node_id: "node-a", hostname: "node-a", is_voter: true, is_leader: true, reachable: true, apply_lag_entries: 0 }] };
-  const warning = { code: "cluster_feature_refusing", node_id: "node-a", feature: "remote_placement",
+  // The server's RolloutFinding is {code, node_id, message}: no feature id.
+  const warning = { code: "cluster_feature_refusing", node_id: "node-a",
     message: "Remote adaptive placement has refusals and no successes in the last hour" };
   const ops = { nodes: [], verdict: { safe_to_restart_one: true, candidate_node_id: "node-a", blockers: [], warnings: [warning] } };
   const health = PANEL.clusterStripCells(env, cluster, ops)[0];
   assert.deepEqual([health.value, health.tone], ["Features refusing", "warn"]);
-  assert.equal(health.sub, "1 feature refuses every request on node-a");
+  assert.equal(health.sub, "a cluster feature refuses every request on node-a");
+  const twice = { nodes: [], verdict: { safe_to_restart_one: true, blockers: [],
+    warnings: [warning, { ...warning, message: "Sharing source forwarding has refusals" }] } };
+  assert.equal(PANEL.clusterStripCells(env, cluster, twice)[0].sub, "a cluster feature refuses every request on node-a",
+    "two warnings on one node name the node once and count nothing they do not carry");
   const quiet = PANEL.clusterStripCells(env, cluster, { nodes: [], verdict: { safe_to_restart_one: true, blockers: [], warnings: [] } })[0];
   assert.equal(quiet.value, "One node");
   const restart = PANEL.clusterMaintenanceRows(env, cluster, ops).find((r) => r.id === "restart");
   assert.match(restart.text, /The observed voters preserve majority after one restart\./, "a warning never blocks a restart");
-  assert.match(restart.text, /<li><b>cluster feature refusing<\/b> on node-a: Remote adaptive placement has refusals and no successes in the last hour <button type="button" class="cllink" onclick='revealClusterFeature\("remote_placement"\)'>Show in Cluster features<\/button><\/li>/);
+  assert.match(restart.text, /<li><b>cluster feature refusing<\/b> on node-a: Remote adaptive placement has refusals and no successes in the last hour <button type="button" class="cllink" onclick='revealClusterFeature\(""\)'>Show in Cluster features<\/button><\/li>/);
+  // With the shell's own esc, a feature id cannot leave the attribute.
+  const esc = new Function(`${shippedSource("esc")};return esc;`)();
+  const hostile = { ...ops, verdict: { ...ops.verdict, warnings: [{ ...warning, feature: "x');alert(1);('" }] } };
+  const text = PANEL.clusterMaintenanceRows({ ...env, esc }, cluster, hostile).find((r) => r.id === "restart").text;
+  assert.match(text, /onclick='revealClusterFeature\(&quot;x&#39;\);alert\(1\);\(&#39;&quot;\)'>/);
 });
 
 test("a new report that says the same thing does not repaint", () => {
@@ -302,4 +312,34 @@ test("a new report that says the same thing does not repaint", () => {
   assert.equal(PANEL.clusterFeaturesProjection(a), PANEL.clusterFeaturesProjection(b));
   b.features[0].nodes[0].outcomes.admission_refused += 1;
   assert.notEqual(PANEL.clusterFeaturesProjection(a), PANEL.clusterFeaturesProjection(b));
+});
+
+test("a refresh never trades a usable report for a failure, and an older server is not asked again", () => {
+  const good = report();
+  const failed = { unavailable: true, message: "peer timeout" };
+  assert.deepEqual(PANEL.clusterFeaturesUpdate(good, failed), { store: false, changed: false },
+    "one failed fan-out keeps the banner and the table");
+  assert.deepEqual(PANEL.clusterFeaturesUpdate(undefined, failed), { store: true, changed: true },
+    "with nothing to keep, the failure is what there is to say");
+  assert.deepEqual(PANEL.clusterFeaturesUpdate(good, null), { store: false, changed: false });
+  const later = report();
+  later.generated_unix += 15;
+  assert.deepEqual(PANEL.clusterFeaturesUpdate(good, later), { store: true, changed: false },
+    "a same-content read is stored for its age but does not redraw");
+  later.features[0].nodes[0].outcomes.admission_refused += 1;
+  assert.deepEqual(PANEL.clusterFeaturesUpdate(good, later), { store: true, changed: true });
+  assert.equal(PANEL.clusterFeaturesPollable({ unsupported: true }), false);
+  assert.equal(PANEL.clusterFeaturesPollable(good), true);
+  assert.equal(PANEL.clusterFeaturesPollable(undefined), true);
+});
+
+test("a refusal with no time still draws, and the legend names the report's window", () => {
+  const doc = report();
+  doc.window_seconds = 1800;
+  doc.features[0].nodes[0].recent_refusals.push({ reason: "admission_refused", detail: "memory capacity unknown" });
+  const html = page({ clusterFeatures: doc }, ["remote_placement"]).clusterFeaturesSection(doc);
+  assert.match(html, /<li><span class="muted">—<\/span><span>node-a: admission refused — memory capacity unknown<\/span><\/li>/);
+  assert.match(html, /refusals and no successes in the last 30 minutes\./);
+  assert.match(html, /<span id="clfeat-observed">Observed [^<]+<\/span>/);
+  assert.match(html, /id="clfeatbtn-remote_placement"/, "every row button has an id so a redraw can keep focus");
 });

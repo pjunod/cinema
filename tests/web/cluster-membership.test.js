@@ -5075,14 +5075,18 @@ test("open drawers are dropped when the operator leaves the section", async () =
       "shown", "tab",
       `let SETTINGS=null,TRAKT=null,TRAKT_EDIT=false,SETTINGS_DATA={},DV_SETTINGS_POLL_AT=0,CLUSTER_LOADED=true;
        let SETTINGS_PENDING_KEEP=null,SETTINGS_SHOWN_TAB=shown,LIB_DRAWER=null,USER_DRAWER=null,DEVICE_DRAWER=null;
-       let CLUSTER_OPEN_NODES=["node-2"],PAGE_RENDER_GENERATION=1;
+       let CLUSTER_OPEN_NODES=["node-2"],CLUSTER_OPEN_FEATURES=["remote_placement"],PAGE_RENDER_GENERATION=1;
        const SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
        const ME={is_admin:true},location={hash:"#/settings/"+tab},localStorage={setItem(){}};
        const settingsTab=()=>tab,captureSettingsMounts=()=>null,forgetJoinToken=()=>{};
        const layoutChrome=()=>{},settingsShell=()=>"",setPagePhase=()=>{},setPageTimer=()=>{};
        const loadSettingsTab=async()=>false,settingsClusterEnabled=()=>true;
        ${shippedSource("viewSettings")}
-       return async(reset)=>{await viewSettings(1,reset);return CLUSTER_OPEN_NODES;};`,
+       return async(reset)=>{await viewSettings(1,reset);
+         // Open feature rows follow the same rule as open drawers.
+         if(JSON.stringify(CLUSTER_OPEN_FEATURES)!==JSON.stringify(CLUSTER_OPEN_NODES.length?["remote_placement"]:[]))
+           throw new Error("open feature rows did not follow open drawers");
+         return CLUSTER_OPEN_NODES;};`,
     )(shown, tab);
     return view(reset);
   };
