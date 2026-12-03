@@ -850,6 +850,8 @@ impl NodeResourceRuntime {
             return Ok(());
         };
         let captured_acquisition = match transition.effect {
+            #[cfg(target_os = "linux")]
+            Effect::FiniteInputArm => true,
             Effect::Enrich => true,
             Effect::SourceRoot(member) => finite.source_members.contains(&member),
             Effect::FiniteTask(member) => member == finite.task_member,

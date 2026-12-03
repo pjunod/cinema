@@ -721,6 +721,37 @@ async fn finish_same_ticket(
 }
 
 #[tokio::test]
+async fn grouped_finite_input_arm_refunds_before_and_between_native_source_opens() {
+    for open_first in [false, true] {
+        let root = tempfile::tempdir().expect("durable finite input fixture");
+        let (runtime, mut owner) = original_owner(root.path(), false);
+        owner
+            .prepare(deadline())
+            .await
+            .expect("all original source cells registered");
+        runtime
+            .arm_registered_finite_inputs(&owner.preparation, deadline())
+            .await
+            .expect("one known Arm for the whole registered input set");
+        runtime
+            .arm_registered_finite_inputs(&owner.preparation, deadline())
+            .await
+            .expect("reuse original acknowledged Arms");
+        if open_first {
+            runtime
+                .acquire_prepared_source(&owner.preparation, 0, owner.source_members[0], deadline())
+                .await
+                .expect("one original source open with its own durable observation");
+        }
+        let ticket = owner
+            .prepare_cancel(deadline())
+            .await
+            .expect("settle the original unopened and opened inputs without entering root");
+        finish_same_ticket(runtime, owner, ticket).await;
+    }
+}
+
+#[tokio::test]
 async fn accepted_finite_cleanup_ignores_new_admission_epoch_but_waits_for_original_app_aliases() {
     let root = tempfile::tempdir().expect("durable finite fixture");
     let (runtime, owner) = original_owner(root.path(), false);

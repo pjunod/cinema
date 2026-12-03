@@ -1712,6 +1712,12 @@ impl SoftwareVodOwner {
     /// repeated call reuses the same registered source cells and operation IDs.
     pub async fn prepare_inputs(&mut self, deadline: Instant) -> Result<(), FiniteVodError> {
         self.prepare(deadline).await?;
+        #[cfg(target_os = "linux")]
+        if self.control.trial_startup.is_some() {
+            self.runtime
+                .arm_registered_finite_inputs(&self.preparation, deadline)
+                .await?;
+        }
         for member in &self.source_members {
             self.runtime
                 .acquire_prepared_source(&self.preparation, 0, *member, deadline)

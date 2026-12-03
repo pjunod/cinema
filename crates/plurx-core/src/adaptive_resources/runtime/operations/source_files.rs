@@ -1068,6 +1068,81 @@ impl NodeResourceRuntime {
         Ok((lease, length, object_version))
     }
 
+    /// Commit one Arm for the original trial's already registered inputs.
+    /// Each source still opens and records its own original observation.
+    #[cfg(target_os = "linux")]
+    pub(in crate::adaptive_resources::runtime) async fn arm_registered_finite_inputs(
+        &self,
+        owner: &OwnedPreparation,
+        deadline: Instant,
+    ) -> Result<(), OperationError> {
+        self.validate_preparation(owner)?;
+        let mut bundle = tokio::time::timeout_at(deadline.into(), owner.state.lock())
+            .await
+            .map_err(|_| OperationError::Deadline)?;
+        if !bundle.installed {
+            return Err(OperationError::State);
+        }
+        let bundle_id = bundle.id;
+        let role = bundle.roles.first_mut().ok_or(OperationError::State)?;
+        let finite = role.finite_vod.as_ref().ok_or(OperationError::State)?;
+        if role.refunded
+            || !(2..=3).contains(&finite.source_members.len())
+            || role.sources.len() != finite.source_members.len()
+            || finite.registered_source_members.len() != finite.source_members.len()
+            || !finite.source_members.iter().all(|member| {
+                role.sources.contains_key(member)
+                    && finite.registered_source_members.contains(member)
+            })
+        {
+            return Err(OperationError::State);
+        }
+        if let Some(transition) = &role.transition {
+            match transition.effect {
+                Effect::FiniteInputArm => return self.finish_transition(bundle_id, role).await,
+                Effect::Arm(member) | Effect::Source(member)
+                    if finite.source_members.contains(&member) =>
+                {
+                    return self.finish_transition(bundle_id, role).await;
+                }
+                _ => return Err(OperationError::State),
+            }
+        }
+        if finite
+            .source_members
+            .iter()
+            .any(|member| role.armed.contains(member))
+        {
+            // A caller that already entered a source keeps the original
+            // single-member path for any inputs it has yet to acquire.
+            return Ok(());
+        }
+        if !matches!(role.phase, Phase::Prepared | Phase::AcquisitionPossible)
+            || super::entry_window_closed(role.continuous_entry_deadline.as_ref(), deadline)
+        {
+            return Err(OperationError::Deadline);
+        }
+        let members = finite.source_members.clone();
+        self.eligible(&bundle)?;
+        let role = bundle.roles.first_mut().ok_or(OperationError::State)?;
+        let started = Instant::now();
+        start_transition(
+            &self.journal,
+            role,
+            Mutation::Arm { members },
+            Effect::FiniteInputArm,
+            deadline,
+        )?;
+        self.finish_transition(bundle_id, role).await?;
+        tracing::debug!(
+            target: "plurx_core::adaptive_resources::finite_startup",
+            phase = "registered_trial_inputs_armed",
+            elapsed_ms = started.elapsed().as_millis(),
+            "original finite producer startup"
+        );
+        Ok(())
+    }
+
     /// Runs source prepare/arm/open/observe and durable observation, without
     /// exporting the retained File through a lease.
     pub(in crate::adaptive_resources::runtime) async fn acquire_prepared_source(

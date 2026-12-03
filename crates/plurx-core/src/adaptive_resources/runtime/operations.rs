@@ -219,6 +219,8 @@ struct PendingFiniteClose {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Effect {
     Arm(Uuid),
+    #[cfg(target_os = "linux")]
+    FiniteInputArm,
     #[cfg_attr(
         not(test),
         expect(
@@ -1990,8 +1992,16 @@ impl NodeResourceRuntime {
         if transition.effect != Effect::Settle {
             transition.operation.acknowledge(&self.journal)?;
         }
-        if let Effect::Arm(member) = transition.effect {
-            role.armed.insert(member);
+        match transition.effect {
+            Effect::Arm(member) => {
+                role.armed.insert(member);
+            }
+            #[cfg(target_os = "linux")]
+            Effect::FiniteInputArm => {
+                let finite = role.finite_vod.as_ref().ok_or(OperationError::State)?;
+                role.armed.extend(finite.source_members.iter().copied());
+            }
+            _ => {}
         }
         match transition.effect {
             Effect::Scratch(member) => scratch::acknowledge(role, member)?,
@@ -2271,9 +2281,10 @@ fn start_named_transition(
     }
     // No fresh Arm once the original continuous create cutoff has passed. A
     // transition already started still finishes through its original owner.
-    if matches!(effect, Effect::Arm(_))
-        && continuous_window_closed(role.continuous_entry_deadline.as_ref())
-    {
+    let arms_members = matches!(effect, Effect::Arm(_));
+    #[cfg(target_os = "linux")]
+    let arms_members = arms_members || effect == Effect::FiniteInputArm;
+    if arms_members && continuous_window_closed(role.continuous_entry_deadline.as_ref()) {
         return Err(OperationError::Deadline);
     }
     let handle = role.handle.clone().ok_or(OperationError::State)?;
