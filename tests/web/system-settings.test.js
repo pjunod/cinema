@@ -242,8 +242,20 @@ const GIB=1073741824;
 function admissionSys(overrides={},extra={}){
   return {platform:'linux',node_id:'node-a',
     resource_limits:{available_threads:known(8),cpu_ns_per_second:known(8e9),memory_ceiling_bytes:known(31.3*GIB),open_file_ceiling:known(1048576),age_ms:0},
-    resource_ownership:{state:'available',accounting:{held:0,unknown_held:0,used:{peak_memory_bytes:0},capacity:{cpu_ns_per_second:known(8e9),memory_bytes:known(Math.round(31.3*GIB)),handles:known(1048000),processes:known(4096),kernel_tasks:known(61440),scratch_bytes:known(212*GIB),hardware_slots:known(0),tuner_slots:known(0),...overrides}}},...extra};
+    resource_ownership:{state:'available',accounting:{held:0,unknown_held:0,used:{peak_memory_bytes:0},capacity_observation_age_ms:known(200),capacity:{cpu_ns_per_second:known(8e9),memory_bytes:known(Math.round(31.3*GIB)),handles:known(1048000),processes:known(4096),kernel_tasks:known(61440),scratch_bytes:known(212*GIB),hardware_slots:known(0),tuner_slots:known(0),...overrides}}},...extra};
 }
+const ALL_PATHS='direct play · shared-library direct play · software VOD · adaptive streams · work from other nodes · native packaging';
+// A page with a live render generation, a card in the document and an api().
+function admissionPage(api,current=()=>true){
+  const painted=[];
+  const card={querySelectorAll:()=>[],set outerHTML(html){painted.push(html);}};
+  const calls=[];
+  const page=harness({PAGE_RENDER_GENERATION:5,settingsCurrent:current,queueMicrotask:fn=>fn(),
+    document:{getElementById:id=>id==='system-admission-card'?card:null},
+    api:async path=>{calls.push(path);return api(path);}});
+  return {page,painted,calls};
+}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
 test('Admission capacity shows six measured ceilings with sources and admits',()=>{
   const h=harness(),html=h.systemAdmissionCapacityCard(admissionSys());
   assert.equal((html.match(/data-admission-dimension=/g)||[]).length,6);
@@ -253,19 +265,21 @@ test('Admission capacity shows six measured ceilings with sources and admits',()
   assert.doesNotMatch(html,/role="status"|>Unknown<|NaN|undefined/);
   assert.doesNotMatch(html,/hardware|tuner/i);
 });
-test('Admission capacity names an unknown dimension in red and lists every path it blocks',()=>{
+test('Admission capacity names an unknown dimension in red and lists only the paths it blocks',()=>{
   const h=harness(),html=h.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
   assert.match(html,/class="pill bad">Cannot admit: memory unknown</);
   assert.match(html,/data-admission-dimension="memory"><td[^>]*>Memory<\/td><td[^>]*color:var\(--bad\)[^>]*>Unknown<\/td><td[^>]*>could not be read \(inaccessible\)/);
   assert.match(html,/<div role="status"[^>]*><b>Memory is unknown, so this node refuses:<\/b>/);
-  assert.ok(html.includes('direct play · shared-library direct play · software VOD · adaptive streams · work from other nodes · native packaging'));
-  assert.match(html,/id="system-admission-refusals"><\/span>/,'counts only after the endpoint answers');
-  const two=h.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible'),handles:unknown('unbounded')}));
-  assert.match(two,/Cannot admit: memory, file handles unknown/);
-  assert.match(two,/Memory and file handles are unknown, so this node refuses/);
-  const unknownCpu=h.systemAdmissionCapacityCard(admissionSys({cpu_ns_per_second:unknown('stale')}));
-  assert.match(unknownCpu,/Cannot admit: CPU unknown/);
-  assert.match(unknownCpu,/CPU is unknown, so/);
+  assert.ok(html.includes(ALL_PATHS));
+  const cpu=h.systemAdmissionCapacityCard(admissionSys({cpu_ns_per_second:unknown('stale')}));
+  assert.match(cpu,/Cannot admit: CPU unknown/);
+  assert.match(cpu,/CPU is unknown, so this node refuses:<\/b><span>software VOD · adaptive streams · work from other nodes · native packaging<\/span>/,'direct play reserves no CPU');
+  const scratch=h.systemAdmissionCapacityCard(admissionSys({scratch_bytes:unknown('inaccessible')}));
+  assert.match(scratch,/refuses:<\/b><span>work needing scratch space<\/span>/);
+  assert.doesNotMatch(scratch,/direct play/);
+  const two=h.systemAdmissionCapacityCard(admissionSys({handles:unknown('unbounded'),scratch_bytes:unknown('inaccessible')}));
+  assert.match(two,/Cannot admit: file handles, scratch storage unknown/);
+  assert.match(two,/File handles and scratch storage are unknown, so this node refuses:<\/b><span>direct play · [^<]*native packaging · work needing scratch space<\/span>/);
   assert.match(h.systemAdmissionCapacityCard(admissionSys({handles:unknown('incomplete_tree')})),/cgroup view changed while sampling \(incomplete tree\)/);
 });
 test('Admission capacity never says Admitting while the ledger cannot admit',()=>{
@@ -279,6 +293,15 @@ test('Admission capacity never says Admitting while the ledger cannot admit',()=
   const fenced=h.systemAdmissionCapacityCard(sys);
   assert.match(fenced,/Cannot admit: paused after a native overage/);
   assert.doesNotMatch(fenced,/Admitting|All six dimensions measured/);
+});
+test('An old admission sample is not shown as a green verdict',()=>{
+  const h=harness(),sys=admissionSys();
+  sys.resource_ownership.accounting.capacity_observation_age_ms=known(600000);
+  const html=h.systemAdmissionCapacityCard(sys);
+  assert.match(html,/<span class="pill">Admitting at last sample<\/span>/);
+  assert.match(html,/Sampled 10 min ago; the node reads these again before each admission/);
+  assert.doesNotMatch(html,/pill ok|All six dimensions measured/);
+  assert.match(h.systemAdmissionCapacityCard(admissionSys()),/Sampled 0 s ago\.<\/p>/);
 });
 test('Admission capacity is one muted line on macOS and claims nothing without a ledger',()=>{
   const h=harness();
@@ -295,42 +318,60 @@ test('Admission capacity sits above Resource ownership in the System panel',()=>
   assert.ok(html.indexOf('Admission capacity')>0);
   assert.ok(html.indexOf('Admission capacity')<html.indexOf('Resource ownership'));
 });
-test('Admission refusals come from this node only and tolerate an absent endpoint',async()=>{
-  const report={nodes:[
-    {node_id:'node-a',reachable:true,admission:{can_admit:false,unknown_dimensions:['memory'],refusals_window:43,first_refusal_unix:1764789000,last_refusal_unix:1764789720}},
-    {node_id:'node-b',reachable:true,admission:{can_admit:true,unknown_dimensions:[],refusals_window:99,first_refusal_unix:1,last_refusal_unix:2}},
-  ],features:[]};
+const summaryReport={generated_unix:1764790000,window_seconds:3600,nodes:[
+  {node_id:'node-a',reachable:true,admission:{can_admit:false,unknown_dimensions:['memory'],refusals_window:43,first_refusal_unix:1764789000,last_refusal_unix:1764789720}},
+  {node_id:'node-b',reachable:true,admission:{can_admit:true,unknown_dimensions:[],refusals_window:99,first_refusal_unix:1,last_refusal_unix:2}},
+],features:[]};
+const featuresOnlyReport={generated_unix:1764790000,window_seconds:3600,nodes:[{node_id:'node-a',reachable:true,admission:{can_admit:false,unknown_dimensions:['memory']}}],features:[
+  {id:'remote_placement',nodes:[
+    {node_id:'node-a',outcomes:{admission_refused:500},outcomes_window:{placed:0,admission_refused:17},last_refusal_unix:1764789720,recent_refusals:[{unix:1764789720,reason:'admission_refused'},{unix:1764789000,reason:'admission_refused'},{unix:1764700000,reason:'admission_refused'}]},
+    {node_id:'node-b',outcomes_window:{admission_refused:99},recent_refusals:[{unix:1764789999,reason:'admission_refused'}]}]},
+  {id:'source_forward',nodes:[{node_id:'node-a',outcomes_window:{started:2,admission_refused:26},last_refusal_unix:1764789500,recent_refusals:[]}]},
+  {id:'peer_fetch',nodes:[{node_id:'node-a',outcomes_window:{fetched:3},recent_refusals:[{unix:1764788000,reason:'failed'}]}]},
+]};
+test('Admission refusals read the per-node summary and fall back to feature windows',()=>{
   const h=harness();
-  assert.equal(JSON.stringify(h.admissionRefusalSummary(report,'node-a')),'{"count":43,"since":1764789000}');
-  assert.equal(h.admissionRefusalSummary({nodes:[{node_id:'node-a',admission:{can_admit:false,unknown_dimensions:['memory']}}]},'node-a'),null,'an older server without the fields shows no line');
-  assert.equal(h.admissionRefusalSummary({nodes:[{node_id:'node-a',admission:{refusals_window:0,first_refusal_unix:null}}]},'node-a'),null);
-  assert.equal(h.admissionRefusalSummary(report,'node-c'),null);
-  assert.equal(h.admissionRefusalSummary(null,'node-a'),null);
+  assert.equal(JSON.stringify(h.admissionClusterView(summaryReport,'node-a').refusals),'{"count":43,"since":1764789000}');
+  // Fallback: windowed counts summed across features; the time is the oldest
+  // admission refusal inside the window, else the cell's last refusal.
+  assert.equal(JSON.stringify(h.admissionClusterView(featuresOnlyReport,'node-a').refusals),'{"count":43,"since":1764789000}');
+  assert.equal(h.admissionClusterView(featuresOnlyReport,'node-c').refusals,null);
+  assert.equal(h.admissionClusterView({nodes:[{node_id:'node-a',admission:{can_admit:true}}]},'node-a').refusals,null,'no fields, no line');
+  assert.equal(h.admissionClusterView(null,'node-a'),null);
   const line=h.admissionRefusalsHtml({count:43,since:1764789000},1764789000*1000);
   assert.match(line,/^Seen since \d\d:\d\d · 43 refusals\. <a href="#\/settings\/cluster\/cluster-features">Show recent refusals<\/a>$/);
   assert.match(h.admissionRefusalsHtml({count:1,since:1764789000},(1764789000+3*86400)*1000),/^Seen since \S+ \d+ \d\d:\d\d · 1 refusal\./,'an earlier day names the date');
-  assert.equal(h.admissionRefusalsHtml(null),'');
-  const mount={innerHTML:''};
-  const calls=[];
-  const page=harness({PAGE_RENDER_GENERATION:5,settingsCurrent:()=>true,document:{getElementById:id=>id==='system-admission-refusals'?mount:null},
-    api:async path=>{calls.push(path);return report;},queueMicrotask:fn=>fn()});
-  page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
-  page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.deepEqual(calls,['/cluster/features'],'one read per render generation');
-  assert.match(mount.innerHTML,/43 refusals/);
-  assert.match(page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')})),/id="system-admission-refusals">Seen since [^<]+· 43 refusals/,'a repaint keeps the line');
-  const quiet={innerHTML:''};
-  const absent=harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,document:{getElementById:()=>quiet},
-    api:async()=>{const error=new Error('Not Found');error.status=404;throw error;},queueMicrotask:fn=>fn()});
-  absent.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(quiet.innerHTML,'');
-  const stale={innerHTML:''};
-  harness({PAGE_RENDER_GENERATION:2,settingsCurrent:()=>false,document:{getElementById:()=>stale},api:async()=>report,queueMicrotask:fn=>fn()}).systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
-  await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(stale.innerHTML,'','a page that moved on is not painted');
-  const healthy=[];
-  harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,api:async path=>{healthy.push(path);return report;},queueMicrotask:fn=>fn()}).systemAdmissionCapacityCard(admissionSys());
-  assert.deepEqual(healthy,[],'no read when every dimension is known');
+});
+test('The cluster verdict overrides a local sample that reads every dimension',async()=>{
+  for(const report of [summaryReport,featuresOnlyReport]){
+    const {page,painted,calls}=admissionPage(()=>report);
+    const first=page.systemAdmissionCapacityCard(admissionSys());
+    assert.match(first,/pill ok">Admitting/,'before the cluster answers');
+    await settle();
+    assert.deepEqual(calls,['/cluster/features']);
+    const html=painted.at(-1);
+    assert.match(html,/class="pill bad">Cannot admit: memory unknown</);
+    assert.match(html,/Memory is unknown, so this node refuses:/);
+    assert.match(html,/The cluster&#39;s last read of this node found memory unknown/);
+    assert.match(html,/id="system-admission-refusals">Seen since [^<]+· 43 refusals/);
+    assert.doesNotMatch(html,/pill ok|All six dimensions measured/);
+    assert.match(page.systemAdmissionCapacityCard(admissionSys()),/Cannot admit: memory unknown/,'a repaint in the same generation keeps the cluster view');
+    assert.deepEqual(calls,['/cluster/features'],'one read per render generation');
+  }
+  const {page,painted}=admissionPage(()=>({nodes:[{node_id:'node-a',admission:{can_admit:false,unknown_dimensions:[]}}],features:[]}));
+  page.systemAdmissionCapacityCard(admissionSys());
+  await settle();
+  assert.match(painted.at(-1),/Cannot admit: reported by the cluster/);
+  assert.match(painted.at(-1),/The cluster reports that this node cannot admit\./);
+});
+test('An absent endpoint or a page that moved on leaves the local card alone',async()=>{
+  const absent=admissionPage(()=>{const error=new Error('Not Found');error.status=404;throw error;});
+  const html=absent.page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
+  await settle();
+  assert.deepEqual(absent.painted,[]);
+  assert.doesNotMatch(html,/system-admission-refusals|Seen since/,'no counts without the endpoint');
+  const moved=admissionPage(()=>summaryReport,()=>false);
+  moved.page.systemAdmissionCapacityCard(admissionSys());
+  await settle();
+  assert.deepEqual(moved.painted,[]);
 });
