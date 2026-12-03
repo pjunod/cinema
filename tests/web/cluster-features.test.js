@@ -104,7 +104,7 @@ test("a cell words the server's state and counts, and a node that did not answer
   assert.deepEqual(placement.cells.map((c) => [c.label, c.tone, c.counts]), [
     ["Cannot admit", "bad", "0 placed · 17 refused"],
     ["Cannot admit", "bad", "0 placed · 9 refused"],
-    ["Working", "good", "12 placed · 2 refused"],
+    ["Working", "good", "12 placed · 2 failed"],
     ["Not reporting", "off", "—"],
   ]);
   assert.ok(placement.bad);
@@ -115,6 +115,15 @@ test("a cell words the server's state and counts, and a node that did not answer
   assert.deepEqual(row("replica_reads").cells[2], Object.assign({}, row("replica_reads").cells[2],
     { label: "Falling back", tone: "warn", counts: "61% to leader" }));
   assert.equal(row("replica_reads").cells[0].counts, "9,812 reads");
+  // Not every other outcome is a refusal: each reads as what it is.
+  assert.equal(PANEL.clusterFeatureCounts("replica_reads", cell("x", "working", { local: 9812, leader_fallback: 12 })),
+    "9,812 reads · 12 to leader");
+  assert.equal(PANEL.clusterFeatureCounts("activity_aggregation", cell("x", "working", { reported: 5, unreachable: 2 })),
+    "5 reported · 2 unreachable");
+  assert.equal(PANEL.clusterFeatureCounts("activity_aggregation", cell("x", "working", { reported: 5 }, { last_success_unix: NOW - 12 }), NOW),
+    "12s ago", "aggregation reads as the age of its last report");
+  assert.equal(PANEL.clusterFeatureCounts("remote_placement", cell("x", "refusing_some", { placed: 3, admission_refused: 1, grant_refused: 1, worker_failed: 2, clock_skipped: 1 })),
+    "3 placed · 2 refused · 2 failed · 1 clock skipped");
   assert.equal(row("clock_guard").setting, "Enforced");
   assert.deepEqual(row("clock_guard").cells.slice(0, 3).map((c) => c.label), ["Healthy", "Healthy", "Healthy"]);
   assert.equal(row("clock_guard").cells[0].counts, "0 refused");
@@ -153,7 +162,7 @@ test("the section is a real table with row buttons, a status banner and a legend
   assert.match(alert, /^<div id="cluster-features-alert"><div class="clalert bad clfeatbanner" role="status">/);
   assert.match(alert, /<b>2 cluster features are refusing every request<\/b>/);
   assert.match(alert, /onclick='revealClusterFeature\(&quot;remote_placement&quot;\)'>Show remote adaptive placement<\/button>/);
-  assert.match(alert, /<a href="#\/settings\/system">Open Settings › System<\/a> on node-a, node-b/);
+  assert.match(alert, /Check <a href="#\/settings\/system">Settings › System<\/a> on each of node-a, node-b/);
   assert.equal(ui.clusterFeaturesAlert(null), `<div id="cluster-features-alert"></div>`, "the mount exists without a banner");
 
   const html = ui.clusterFeaturesSection(report());
@@ -175,7 +184,7 @@ test("an open row shows outcomes by reason, recent refusals newest first, and th
   assert.match(html, /aria-expanded="true" aria-controls="clfeatdetail-remote_placement"/);
   const detail = PANEL.clusterFeatureDetail(report(), "remote_placement");
   assert.deepEqual(detail.reasons.map((r) => [r.label, r.n, r.tone]), [
-    ["Placed", 12, "good"], ["Admission refused", 26, "bad"], ["Worker failed", 2, "warn"],
+    ["Placed", 12, "good"], ["Admission: memory unknown", 26, "bad"], ["Worker failed", 2, "warn"],
   ]);
   assert.equal(detail.reasons[1].share, 100);
   assert.deepEqual(detail.recent.map((r) => r.text), [
@@ -229,7 +238,7 @@ test("Remote media placement reads 'Not working on N of M nodes' with each node'
   const activity = checks.find((c) => c.title === "Peer placement activity");
   assert.equal(activity.status, "unmet");
   assert.match(activity.evidence,
-    /^12 placed \(all on node-c\) · 26 admission refusals · 2 worker failures · 0 clock skips · 0 grants refused\. Last refusal [^,]+, last success .+\.$/);
+    /^12 placed \(all by node-c\) · 26 admission refusals · 2 worker failures · 0 clock skips · 0 grants refused\. Last refusal [^,]+, last success .+\.$/);
   assert.match(ui.clusterChecksChip(row, checks, { items: [] }), /<span class="clchip bad">Not working on 2 of 3 nodes<\/span>/);
   const more = ui.clusterChecksMore(row, checks);
   assert.match(more, /<b>Worker resources<\/b> <span>— node-a and node-b cannot admit work: memory capacity unknown\. node-c can\.<\/span> <a href="#\/settings\/system">Settings › System<\/a>/);
@@ -261,6 +270,17 @@ test("the operations snapshot's admission feeds Worker resources when the report
   const worker = ui.clusterPlacementChecks(settings, null).find((c) => c.title === "Worker resources");
   assert.equal(worker.status, "unmet");
   assert.equal(worker.evidence, "node-a cannot admit work: memory and scratch capacity unknown. node-b can.");
+});
+
+test("only an explicit can_admit true admits", () => {
+  assert.equal(PANEL.clusterAdmissionText({ can_admit: true, unknown_dimensions: [] }), null);
+  assert.equal(PANEL.clusterAdmissionText({ unknown_dimensions: ["memory"] }), "cannot admit: memory capacity unknown");
+  assert.equal(PANEL.clusterAdmissionText({}), "cannot admit");
+  const evidence = PANEL.clusterPlacementEvidence(
+    { nodes: [{ node_id: "node-a", name: "node-a", admission: { unknown_dimensions: [] } },
+      { node_id: "node-b", name: "node-b", admission: { can_admit: true } }], features: [] }, null, [], () => "");
+  assert.equal(evidence.worker.status, "unmet");
+  assert.equal(evidence.worker.evidence, "node-a cannot admit work. node-b can.");
 });
 
 test("a node that cannot admit says so in its facts, before any eligibility", () => {

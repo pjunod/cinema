@@ -600,7 +600,7 @@ function clusterFeaturesAlert(doc){
   return `<div id="cluster-features-alert"><div class="clalert bad clfeatbanner" role="status"><div><b>${esc(banner.title)}</b>
     <p>${esc(banner.body)}${banner.cause?` ${esc(banner.cause)}`:""}</p>
     <p><button type="button" class="cllink" id="clfeat-banner-show" onclick='revealClusterFeature(${esc(JSON.stringify(banner.features[0]))})'>Show ${esc(first.toLowerCase())}</button>${
-      blocked.length?` · <a href="#/settings/system">Open Settings › System</a> on ${blocked.join(", ")}`:""}</p></div></div></div>`;
+      blocked.length?` · Check <a href="#/settings/system">Settings › System</a> on each of ${blocked.join(", ")}`:""}</p></div></div></div>`;
 }
 function clusterFeatureNodeLabel(doc,nodeId){
   const node=((doc&&doc.nodes)||[]).find(row=>row.node_id===nodeId);
@@ -620,7 +620,7 @@ function clusterFeatureDetailHtml(doc,featureId){
     ? `Last success: <b>${esc(clusterFeatureClock(detail.lastSuccess.unix))}</b> on ${esc(detail.lastSuccess.node)}.`
     : "No success since start.";
   return `<div class="clfdetail"><div><h3>Outcomes since start, by reason</h3>${bars||`<p class="muted">Nothing counted yet.</p>`}
-      <p class="muted">Coordinator and worker sides both count.</p></div>
+      <p class="muted">Each node counts the attempts it made; a refusal names the peer it involved.</p></div>
     <div><h3>Recent refusals</h3>${recent}<p>${last}</p></div></div>`;
 }
 function clusterFeaturesSection(doc){

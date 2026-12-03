@@ -1200,24 +1200,40 @@
   function clusterFeatureCount(n){
     return Number(n||0).toLocaleString("en-US");
   }
-  // The second line of a cell: the success count, then everything else as
-  // "refused". Counts are since the node started, as the section says.
-  function clusterFeatureCounts(featureId,cell){
+  // How a count of a non-success outcome reads. Not every one is a refusal:
+  // a catalogue read that went to the leader fell back, a peer that did not
+  // answer was unreachable. Refusals and failures are summed under one word
+  // each; anything else keeps its own words.
+  function clusterFeatureOutcomeWord(reason){
+    const code=String(reason);
+    if(code==="refused"||/_refused$/.test(code)) return "refused";
+    if(code==="failed"||/_failed$/.test(code)) return "failed";
+    if(code==="leader_fallback") return "to leader";
+    return clusterOperationReason(code);
+  }
+  // The second line of a cell: the success count, then the other outcomes by
+  // what they are. Counts are since the node started, as the section says;
+  // Activity aggregation reads as the age of its last report instead.
+  function clusterFeatureCounts(featureId,cell,generatedUnix){
     if(!cell||cell.state==="not_reporting") return "—";
     if(featureId==="livetv_ownership"&&cell.state==="not_applicable") return "—";
+    if(featureId==="activity_aggregation"&&cell.last_success_unix&&generatedUnix)
+      return clusterOperationAge(Math.max(0,generatedUnix-cell.last_success_unix)*1000);
     const def=clusterFeatureDefinition(featureId);
     const outcomes=cell.outcomes||{};
-    const reasons=Object.keys(outcomes);
-    const total=reasons.reduce((sum,key)=>sum+Number(outcomes[key]||0),0);
-    const success=def.success?Number(outcomes[def.success]||0):0;
-    const other=total-success;
+    const total=Object.keys(outcomes).reduce((sum,key)=>sum+Number(outcomes[key]||0),0);
     if(featureId==="replica_reads"&&cell.state==="falling_back"&&total>0)
       return `${Math.round(Number(outcomes.leader_fallback||0)/total*100)}% to leader`;
-    if(!def.success) return `${clusterFeatureCount(other)} refused`;
+    const parts=new Map();
+    for(const [reason,n] of Object.entries(outcomes)){
+      if(reason===def.success||!Number(n)) continue;
+      const word=clusterFeatureOutcomeWord(reason);
+      parts.set(word,(parts.get(word)||0)+Number(n));
+    }
+    const rest=[...parts].map(([word,n])=>`${clusterFeatureCount(n)} ${word}`);
+    if(!def.success) return rest.length?rest.join(" · "):"0 refused";
     if(!total) return "0 since start";
-    const head=`${clusterFeatureCount(success)} ${def.verb}`;
-    const refusing=cell.state==="cannot_admit"||cell.state==="refusing_some"||other>0;
-    return refusing?`${head} · ${clusterFeatureCount(other)} refused`:head;
+    return [`${clusterFeatureCount(Number(outcomes[def.success]||0))} ${def.verb}`,...rest].join(" · ");
   }
   function clusterFeatureNodeName(doc,nodeId){
     const node=((doc&&doc.nodes)||[]).find(row=>row.node_id===nodeId);
@@ -1227,7 +1243,8 @@
   // dimension words are the contract's; nothing is guessed for a node that
   // cannot admit without naming why.
   function clusterAdmissionText(admission){
-    if(!admission||admission.can_admit!==false) return null;
+    // Only an explicit `true` admits; a report without the verdict is not one.
+    if(!admission||admission.can_admit===true) return null;
     const dims=(admission.unknown_dimensions||[]).map(dim=>clusterOperationReason(dim));
     if(!dims.length) return "cannot admit";
     const list=dims.length===1?dims[0]:`${dims.slice(0,-1).join(", ")} and ${dims[dims.length-1]}`;
@@ -1251,7 +1268,7 @@
     const refusing=(doc.features||[]).filter(f=>(f.nodes||[]).some(cell=>cell.state==="cannot_admit"));
     if(!refusing.length) return null;
     const names=refusing.map(f=>clusterFeatureDefinition(f.id).name);
-    const nodesBlocked=(doc.nodes||[]).filter(n=>n.admission&&n.admission.can_admit===false);
+    const nodesBlocked=(doc.nodes||[]).filter(n=>n.admission&&n.admission.can_admit!==true);
     const byDimension=new Map();
     for(const n of nodesBlocked) for(const dim of n.admission.unknown_dimensions||[]){
       if(!byDimension.has(dim)) byDimension.set(dim,[]);
@@ -1277,7 +1294,7 @@
       const cells=nodes.map(n=>{
         const cell=n.reachable===false?null:(f.nodes||[]).find(c=>c.node_id===n.node_id)||null;
         const shown=cell||{node_id:n.node_id,state:"not_reporting"};
-        return Object.assign({node_id:n.node_id,cell},clusterFeatureState(f.id,shown),{counts:clusterFeatureCounts(f.id,shown)});
+        return Object.assign({node_id:n.node_id,cell},clusterFeatureState(f.id,shown),{counts:clusterFeatureCounts(f.id,shown,doc.generated_unix)});
       });
       return {id:f.id,name:def.name,what:def.what,setting:clusterFeatureSettingText(f.setting),cells,
         bad:cells.some(c=>c.tone==="bad")};
@@ -1301,9 +1318,20 @@
         lastSuccess={unix:cell.last_success_unix,node_id:cell.node_id};
     }
     const max=Math.max(1,...totals.values());
-    const reasons=[...totals].map(([reason,n])=>({reason,label:clusterFeatureReasonLabel(reason),n,
+    // "Admission: memory unknown" when the nodes or the refusals name the
+    // ceiling that could not be read; the counter itself is per reason only.
+    const dims=new Set();
+    for(const n of (doc.nodes||[])) if(n.admission&&n.admission.can_admit!==true)
+      for(const dim of n.admission.unknown_dimensions||[]) dims.add(clusterOperationReason(dim));
+    for(const r of recent){
+      const named=/^(.+?) capacity unknown$/.exec(String(r.detail||""));
+      if(r.reason==="admission_refused"&&named) dims.add(named[1]);
+    }
+    const label=reason=>reason==="admission_refused"&&dims.size
+      ?`Admission: ${clusterFeatureNames([...dims])} unknown`:clusterFeatureReasonLabel(reason);
+    const reasons=[...totals].map(([reason,n])=>({reason,label:label(reason),n,
       share:Math.round(n/max*100),
-      tone:!n?"off":reason===def.success?"good":/fail/.test(reason)?"warn":"bad"}));
+      tone:!n?"off":reason===def.success?"good":/fail|fallback|unreachable|skipped/.test(reason)?"warn":"bad"}));
     recent.sort((a,b)=>Number(b.unix||0)-Number(a.unix||0));
     return {
       reasons,
@@ -1335,13 +1363,13 @@
     const admissions=members.map(n=>({n,admission:clusterNodeAdmission(features,ops,n.node_id)}));
     const reported=admissions.filter(row=>row.admission);
     if(reported.length){
-      const cannot=reported.filter(row=>row.admission.can_admit===false);
-      const can=reported.filter(row=>row.admission.can_admit!==false);
+      const cannot=reported.filter(row=>row.admission.can_admit!==true);
+      const can=reported.filter(row=>row.admission.can_admit===true);
       const names=rows=>clusterFeatureNames(rows.map(row=>row.n.name));
       const silent=members.length-reported.length;
       const tail=silent?` ${silent} node${silent===1?"":"s"} did not report admission.`:"";
       if(cannot.length){
-        const why=[...new Set(cannot.map(row=>clusterAdmissionText(row.admission).replace(/^cannot admit: ?/,"")))].filter(Boolean);
+        const why=[...new Set(cannot.map(row=>clusterAdmissionText(row.admission).replace(/^cannot admit:? ?/,"")))].filter(Boolean);
         out.worker={status:"unmet",
           evidence:`${names(cannot)} cannot admit work${why.length?`: ${why.join("; ")}`:""}.${can.length?` ${names(can)} can.`:""}${tail}`,
           link:true};
@@ -1357,7 +1385,8 @@
       const placedOn=cells.filter(c=>Number((c.outcomes||{}).placed||0)>0);
       const placed=sum("placed");
       const plural=(n,one,many)=>`${clusterFeatureCount(n)} ${n===1?one:many}`;
-      const where=placed&&placedOn.length===1?` (all on ${clusterFeatureNodeName(features,placedOn[0].node_id)})`:"";
+      // Placements are counted once, on the node that offered the work.
+      const where=placed&&placedOn.length===1?` (all by ${clusterFeatureNodeName(features,placedOn[0].node_id)})`:"";
       const last=(key)=>cells.reduce((best,c)=>Math.max(best,Number(c[key]||0)),0)||null;
       const lastRefusal=last("last_refusal_unix"), lastSuccess=last("last_success_unix");
       const times=[lastRefusal?`last refusal ${clockText(lastRefusal)}`:null,
