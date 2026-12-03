@@ -138,3 +138,11 @@ and `resource_limits` fields: each of the six dimensions with its ceiling and
 source, a verdict pill, and for an Unknown ceiling the list of playback paths
 it blocks. On macOS, where the ledger is unsupported by design, it is one line.
 
+*Reading it (operators).* `GET /api/v1/cluster/features` (Cluster › Features)
+shows each feature per node. `cannot_admit` means every attempt there in the
+last hour was refused; the recent refusals name the peer and the reason, and
+the node's `admission.unknown_dimensions` names any capacity it could not
+measure. An Unknown ceiling refuses every new reservation, so placement stops
+offering that node work: fix the measurement (Settings › System, Admission
+capacity), not the feature. The same condition raises the non-blocking rollout
+warning `cluster_feature_refusing`.
