@@ -1377,6 +1377,7 @@ pub(crate) struct NativeSplitInventory {
     reported_presentation: std::sync::atomic::AtomicBool,
     pub(crate) changed: tokio::sync::Notify,
     rendered_fel: std::sync::Mutex<std::collections::BTreeMap<u64, NativeSplitFelReport>>,
+    hdr10_discontinuities: std::sync::Mutex<Hdr10Discontinuities>,
     #[cfg(target_os = "linux")]
     compare_prepared_head: bool,
     #[cfg(target_os = "linux")]
@@ -1533,6 +1534,39 @@ struct NativeSplitFelReport {
     delivered: bool,
     video_init: Option<String>,
     report: plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
+}
+
+#[derive(Default)]
+struct Hdr10Discontinuities {
+    first_retained: u64,
+    preceding: u64,
+    boundaries: std::collections::BTreeSet<u64>,
+}
+
+impl Hdr10Discontinuities {
+    #[cfg(any(test, target_os = "linux"))]
+    fn set(&mut self, index: u64, boundary: bool) {
+        if boundary {
+            self.boundaries.insert(index);
+        } else {
+            self.boundaries.remove(&index);
+        }
+    }
+
+    fn window(&mut self, first: u64, last: u64) -> Option<(u64, std::collections::BTreeSet<u64>)> {
+        if last < first || first < self.first_retained {
+            return None;
+        }
+        if self.preceding == 0 && self.boundaries.is_empty() {
+            return Some((0, Default::default()));
+        }
+        self.first_retained = first;
+        let remaining = self.boundaries.split_off(&first);
+        self.preceding = self.preceding.checked_add(self.boundaries.len() as u64)?;
+        self.boundaries = remaining;
+        let retained = self.boundaries.range(first..=last).copied().collect();
+        Some((self.preceding, retained))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2107,6 +2141,7 @@ impl NativeSplitInventory {
         let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(index) else {
             return false;
         };
+        let hdr10 = video_init.is_some();
         entry.insert(NativeSplitFelReport {
             bytes: prepared.bytes,
             attempt,
@@ -2116,7 +2151,34 @@ impl NativeSplitInventory {
             video_init,
             report: prepared.report,
         });
+        if hdr10 {
+            let id = |sequence| {
+                entries
+                    .get(&sequence)
+                    .filter(|entry| entry.attempt == attempt)
+                    .and_then(|entry| entry.video_init.as_deref())
+            };
+            let mut discontinuities = self
+                .hdr10_discontinuities
+                .lock()
+                .expect("HDR10 video discontinuities");
+            discontinuities.set(index, index.checked_sub(1).and_then(id) != id(index));
+            if let Some(next) = index.checked_add(1) {
+                discontinuities.set(next, id(index) != id(next));
+            }
+        }
         true
+    }
+
+    pub(crate) fn hdr10_discontinuities(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Option<(u64, std::collections::BTreeSet<u64>)> {
+        self.hdr10_discontinuities
+            .lock()
+            .expect("HDR10 video discontinuities")
+            .window(first, last)
     }
 
     pub(crate) fn fel_object(&self, index: u64, attempt: u64) -> Option<String> {
@@ -3566,6 +3628,21 @@ async fn blocking_reserved_write<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hdr10_discontinuity_sequence_survives_a_sliding_video_window() {
+        let mut clock = super::Hdr10Discontinuities::default();
+        clock.set(5, true);
+        clock.set(6, true);
+        // The next unpublished segment uses the same prepared init, so the
+        // return to the ordinary map moves from segment 6 to segment 7.
+        clock.set(6, false);
+        clock.set(7, true);
+        assert_eq!(clock.window(4, 8), Some((0, [5, 7].into())));
+        assert_eq!(clock.window(6, 8), Some((1, [7].into())));
+        assert_eq!(clock.window(8, 9), Some((2, Default::default())));
+        assert!(clock.window(7, 8).is_none());
+    }
+
     #[test]
     fn split_layout_records_why_it_settled_on_the_ordinary_mux() {
         let uninitialized = super::NativeSplitInventory::with_budget(100, u64::MAX);

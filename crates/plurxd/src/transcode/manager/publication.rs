@@ -2325,11 +2325,21 @@ impl TranscodeManager {
         {
             let _ = writeln!(playlist, "{start}");
         }
-        if let Some(sequence) = legacy
+        let (video_discontinuities_before, video_discontinuities) = if role == "video" {
+            split.hdr10_discontinuities(first, last)?
+        } else {
+            (0, Default::default())
+        };
+        let legacy_discontinuity_sequence = legacy
             .lines()
-            .find(|line| line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:"))
-        {
-            let _ = writeln!(playlist, "{sequence}");
+            .find_map(|line| line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:"));
+        if video_discontinuities_before != 0 || !video_discontinuities.is_empty() {
+            let sequence = legacy_discontinuity_sequence
+                .map_or(Some(0), |sequence| sequence.parse::<u64>().ok())?
+                .checked_add(video_discontinuities_before)?;
+            let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}");
+        } else if let Some(sequence) = legacy_discontinuity_sequence {
+            let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}");
         }
         let mut previous_init = if role == "video" {
             split.fel_video_init(first, snapshot.producer_attempt)
@@ -2337,6 +2347,9 @@ impl TranscodeManager {
             None
         }
         .unwrap_or_else(|| rendition.to_owned());
+        if video_discontinuities.contains(&first) {
+            playlist.push_str("#EXT-X-DISCONTINUITY\n");
+        }
         let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{previous_init}.mp4\"");
         let mut entries = entries.into_iter();
         let mut next_index = first;
@@ -2353,6 +2366,9 @@ impl TranscodeManager {
                     .flatten();
                 let init = video_init.as_deref().unwrap_or(rendition);
                 if previous_init != init {
+                    if video_discontinuities.contains(&next_index) {
+                        playlist.push_str("#EXT-X-DISCONTINUITY\n");
+                    }
                     let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{init}.mp4\"");
                     previous_init = init.to_owned();
                 }
