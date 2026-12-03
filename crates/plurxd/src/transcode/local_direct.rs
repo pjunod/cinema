@@ -140,6 +140,7 @@ fn admission_refused(
         |snapshot| snapshot.capacity.describe_unknown(),
     );
     tracing::warn!(
+        target: "plurxd::transcode",
         stage,
         refusal,
         unknown_capacity = %unknown,
