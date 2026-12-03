@@ -1,6 +1,6 @@
 # Plex source connector — import Plex servers as shared libraries
 
-**Status:** open — revision 2 after Fable's plan review (verdict: rework); owner decisions D1/D2 taken; T0 spike pending.
+**Status:** open — revision 3: T0 spike measured (§14); owner decisions D1/D2 taken; Fable re-review of the playback seam pending before T2.
 **Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`).
 
 ## At a glance
@@ -11,7 +11,7 @@
   account and offer Plex servers that account owns, or that are shared with
   it, to assigned local viewers through the existing Shared Libraries viewer
   contract, so web, Apple and Android need no new screens.
-- **Where it stands:** Revision 2 (2026-12-03). Fable's review of revision 1
+- **Where it stands:** Revision 3 (2026-12-03): T0 measured, §14. Revision 2: Fable's review of revision 1
   asked for rework of the playback seam, the account model and entitlement
   handling; dispositions are in §15. Owner decisions D1 and D2 were taken on 2026-12-03 (§2.1). T0
   (spike against a real Plex server) gates T2+; T1 may proceed. Nothing is
@@ -240,6 +240,8 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   whatever plex.tv returns.
 - For a server the account does not own, `local` connections are used only
   when `publicAddressMatches` is true.
+- `*.plex.direct` names are resolved locally from the encoded address (T0
+  F1); the address filters above apply to the decoded IP.
 - Probes: bounded parallelism (4), 2 s each, `GET /identity` **without a
   token**; the returned `machineIdentifier` must equal the import's
   `clientIdentifier`. Preference local → remote → relay, then latency.
@@ -256,14 +258,15 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   (`plurx-core/src/sharing.rs` 21-28); a non-integer key is skipped and
   logged. No id-map table.
 - `source_server_id` = UUIDv5(`PLEX_NS`, `clientIdentifier`).
-- `catalogue_epoch` = UUIDv5(`PLEX_NS`, `clientIdentifier` +
-  `library_identity`), where `library_identity` is a Plex library-database
-  identity signal chosen in T0 (candidates: the sorted section `uuid`s, or
-  the server's database creation stamp). Not the account: re-linking with
-  another account keeps history. When the library identity changes (Plex
-  database rebuilt and `ratingKey`s renumbered), the import gets a new epoch;
-  old history is retained but unreachable, exactly as for a Cinema epoch
-  change, and is never attached to the wrong titles.
+- `catalogue_epoch` comes from a durable per-server record
+  `plex_server_epochs(client_identifier PK, epoch, section_uuids_json)`,
+  independent of the account (T0 F10). The first import of a server creates a
+  random epoch and records `{section key → uuid}` for the sections it sees.
+  Later imports or refreshes, from any account, add newly visible sections;
+  if a recorded key now carries a different `uuid` (Plex database rebuilt,
+  `ratingKey`s renumbered), the epoch rotates. Re-linking or importing with
+  another account keeps history; a rebuilt database gets a new epoch, and old
+  history is retained but unreachable, never attached to the wrong titles.
 - `FileRevision` = SHA-256 over `ratingKey`, `Media.id`, `Part.id`,
   `Part.key`, `Part.size`, `updatedAt`.
 - Cursors: Cinema-signed keyset cursors over container offsets plus the
@@ -315,8 +318,9 @@ Cinema's engine input is a descriptor-bound loopback capability
    `/video/:/transcode/universal/decision` for a fresh Plex `session`, with
    the proposed `directPlay`/`directStream`/target parameters, the playing
    account's token (D1) and the viewer's address (D2).
-3. Cinema proceeds only on Plex's positive decision and with the delivery
-   Plex chose. A refusal is final for that start: it is never retried with
+3. Cinema proceeds only on Plex's positive decision (`generalDecisionCode`
+   1000 or 1001, T0 F4) and with the delivery Plex chose. Direct play is
+   requested with a declared direct-play profile (F5). A refusal is final for that start: it is never retried with
    different parameters to obtain a different answer.
 4. Part bytes (direct play) are fetched only under that accepted decision's
    session identifier. A test asserts no part request without one.
@@ -335,23 +339,20 @@ decoding): `session_id` (B UUID), `playlist_url` on B's namespace,
 planner's Plex-feasible targets. T3b specifies each field and its source in
 a table in this section, and tests it against all three client validators.
 
-- **Timeline anchoring:** `vod: true` anchored at zero if T0 shows Plex's
-  transcode index lists the whole title and serves far segments on demand;
-  otherwise the bounded-range shape (`vod: false`, `media_origin_ms` = the
-  start offset), which the clients already accept.
+- **Timeline anchoring:** `vod: true` anchored at zero (T0 F2: Plex's index
+  lists the whole title and produces far segments on demand).
 - **Status** is B's own six-key envelope with Cinema producer words, from
   B's session state plus Plex `/transcode/sessions` progress.
-- **Control:** seek within the anchored range is a segment request; seek
-  outside it, and audio/subtitle/quality changes, end the Plex session and
-  start a successor through the existing successor path, each with its own
-  Plex decision (§7.2).
+- **Control:** seek is a segment request (F2); audio, subtitle and quality
+  changes end the Plex session and start a successor through the existing
+  successor path, each with its own Plex decision (§7.2).
 - **Playlist normalisation** (`sharing/plex/hls.rs`): Plex master → `Master`,
   Plex index → `Index`, each Plex segment → `MediaSegment{n}` with a
   per-session table from `n` to the Plex path. Unknown `#EXT` tags are
   stripped or refuse the session; never passed through
-  (`validate_sharing_playlist`, `sharing_resources.rs` 665-667). Segment
-  container (TS `seg<n>.ts` or fMP4 `.m4s` + `Init`, both in the grammar at
-  270-273) is fixed by T0's fixtures before T3b.
+  (`validate_sharing_playlist`, `sharing_resources.rs` 665-667). Segments are
+  MPEG-TS (F3): Plex `NNNNN.ts` maps to the grammar's `seg<n>.ts`
+  (270-273); `EXT-X-ALLOW-CACHE` and `EXT-X-START` are stripped.
 - **Direct:** range-proxy `GET {conn}{Part.key}` with the playing token,
   Local's 200/206/416 shape; never a redirect.
 - **End:** `transcode/universal/stop` + `/:/timeline state=stopped`;
@@ -393,7 +394,7 @@ Typed reasons mapped to the existing availability states plus a `reason`:
 | `plex_token_rejected` | 401 from PMS or plex.tv | "Plex sign-in for this server expired." Admin sees *Refresh*; a viewer link shows *Re-link*. |
 | `plex_server_unreachable` | all probes failed | "*Server* is offline or unreachable." |
 | `plex_library_unshared` | the section is missing from `/library/sections` (not item 403/404, which is an item error) | library hidden; admin sees which one disappeared. |
-| `plex_remote_not_allowed` | Plex's refusal, exact shape captured in T0 | "Plex only allows remote streaming when the server owner has Plex Pass or you have a Remote Watch Pass." No retry loop. |
+| `plex_remote_not_allowed` | decision `generalDecisionCode` 2013 (HTTP 200), or 403 on part bytes for a remote viewer (T0 F4, F7) | "Plex only allows remote streaming when the server owner has Plex Pass or you have a Remote Watch Pass." No retry loop. |
 | `plex_viewer_link_required` | D1: shared server, viewer not linked or cannot reach it | "Link your own Plex account to play from *Server*." |
 | `plex_transcoder_busy` | transcoder limit / 503 | existing `busy` with retry. |
 | `plex_protocol` | unexpected shape | logged with endpoint, token redacted. |
@@ -477,7 +478,26 @@ ids, machine/client identifiers, IPs, `plex.direct` hostnames, names, titles,
 paths) behind an automated grep before commit; the authorized devices are
 revoked after T0.
 
-_Measurements: pending._
+Measured 2026-12-03 against PMS 1.43.6 (raw captures on the external drive;
+scrubbed fixtures land with T1/T3). Each row says what it settles.
+
+| # | Question | Observed | Settles |
+|---|---|---|---|
+| F1 | plex.direct DNS | The LAN resolver returned no answer for `*.plex.direct` (rebinding protection). | §5: resolve `a-b-c-d.<hash>.plex.direct` locally to the encoded IPv4 (reqwest `resolve`), TLS still verified against the hostname. The address filters apply to the decoded IP. |
+| F2 | Index anchoring | The transcode index lists the whole title from 0 (46 × 8 s for 6 min) with or without `offset`; `offset` adds `EXT-X-START:TIME-OFFSET` and pre-offset segments are 188-byte stubs; a segment at 75 % was produced on demand (2.4 s). | §7.3: `vod: true` anchored at zero. Seek within the title is a segment request; no successor needed for seek. |
+| F3 | Playlist shape | Master: one `EXT-X-STREAM-INF` → `session/{id}/base/index.m3u8`. Index tags: `EXTM3U`, `EXT-X-TARGETDURATION`, `EXT-X-ALLOW-CACHE`, `EXT-X-MEDIA-SEQUENCE`, `EXT-X-START`, `EXTINF`, `EXT-X-ENDLIST`. Segments `NNNNN.ts`, MPEG-TS. | §7.3: TS container; the normaliser maps `NNNNN.ts` → `seg<n>.ts` and strips `EXT-X-ALLOW-CACHE` and `EXT-X-START` (the offset is carried by `start_seconds`); any other tag refuses the session. |
+| F4 | Decision codes | `1000` direct play OK; `1001` direct play unavailable, conversion OK; `3000` (direct-play sub-code) no direct-play profile; `2013` "Remote playback requires a Remote Watch Pass or Plex Pass." | §7.2 positive = 1000/1001; §10 `plex_remote_not_allowed` = `generalDecisionCode` 2013 (HTTP 200, `size` 0). |
+| F5 | Direct play | Refused (`3000`) unless the request declares a direct-play profile (`add-direct-play-profile(...)` in `X-Plex-Client-Profile-Extra`); with it, `1000`. | §7.2: Cinema's planner emits both the direct-play profile and transcode target from the client capabilities. |
+| F6 | Remote classification | `X-Forwarded-For` with a public address → `2013` regardless of `location`; `location=wan`/`cellular` without it → allowed. PMS honours the forwarded address and ignores the `location` parameter. | D2: forwarding the viewer's address is sufficient; the refusal fallback stays only as a guard should a future PMS stop honouring it (§9). |
+| F7 | Byte enforcement | Part range request without a decision: `206` from a LAN viewer, `403` with a public forwarded address. | §9: PMS enforces the entitlement on part bytes too; Cinema's decision gate remains its own discipline. |
+| F8 | Timeline side effects | Timeline under B's server token (playing → paused → 97 % → stopped) set B's `viewCount` 1 and On Deck; A's state unchanged. | §8: reports move the playing account's history and auto-scrobble near the end. Under D1 that is the intended account in every case. |
+| F9 | End | `transcode/universal/stop` → `200`, repeat → `404`. | §3.3: End confirmed on 2xx or 404. |
+| F10 | Library identity | Every section carries a stable `uuid` (also `librarySectionUUID` on decisions) and `createdAt`; no server-level database id. | §6.1: epoch from a per-server epoch record keyed by section uuids (below). |
+| F11 | Idle transcode expiry | _Measuring._ | §3.3 expiry-confirmed End. |
+
+A truly remote vantage is no longer needed for design: F6/F7 show PMS acts on
+the forwarded address. T6 live validation still exercises a real remote
+viewer.
 
 ## 15. Review findings and dispositions
 
