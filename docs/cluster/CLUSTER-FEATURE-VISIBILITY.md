@@ -1,0 +1,122 @@
+# Cluster feature visibility — shared contract
+
+Status: contract agreed; implementation in progress (effort E-29E7073A4E).
+Parent: [CLUSTER-MEDIA-POOL-PLAN.md §8.9](CLUSTER-MEDIA-POOL-PLAN.md).
+
+## Why
+
+#2186 showed
+the gap the "Not delivered" note leaves: two of three nodes refused every
+remote placement and every shared-source start because memory capacity was
+unknown, and every Settings check still read healthy. This contract closes
+the Settings half of the acceptance sentence. The approved renderings are the
+artifact <https://claude.ai/artifact/64s67vAWND1cPoAePSRtCP>; durable copies
+live outside the repository with the effort. Four PRs build against this
+section, and none of them may change a name here without changing it here.
+
+*Feature registry.* A fixed, code-owned list; ids are stable wire values and
+Prometheus label values.
+
+| id | Name in the UI | Setting column | Outcome reasons (bounded) |
+|---|---|---|---|
+| `remote_placement` | Remote adaptive placement | media-pool remote placement on/off | `placed`, `admission_refused`, `worker_failed`, `clock_skipped`, `grant_refused` |
+| `session_takeover` | Session takeover | takeover policy | `taken_over`, `refused`, `failed` |
+| `control_relay` | Stream control relay | always | `relayed`, `failed` |
+| `source_forward` | Sharing source forwarding | always | `started`, `admission_refused`, `failed` |
+| `receiver_forward` | Sharing receiver forwarding | always | `started`, `refused`, `failed` |
+| `peer_fetch` | Peer cache and index fetches | always | `fetched`, `failed` |
+| `shared_subtitles` | Shared subtitle tracks | setting | `served`, `failed` |
+| `replica_reads` | Local catalogue reads | setting | `local`, `leader_fallback` |
+| `clock_guard` | Clock guard | enforced | `refused` |
+| `job_distribution` | Background job distribution | always | `done`, `failed` |
+| `livetv_ownership` | Live TV ownership | always | `owned` (gauge), `no_tuner` state |
+| `activity_aggregation` | Activity aggregation | always | `reported`, `unreachable` |
+
+`admission_refused` always carries a `dimension` detail
+(`cpu|memory|handles|processes|kernel_tasks|scratch`) and, for an Unknown
+ceiling, `unknown: true`. A reason this table does not list is a code change
+to this table first.
+
+*Outcome recorder.* One process-wide recorder,
+`cluster_features::record(feature, reason, detail)`, holds per (feature,
+reason) a counter, the unix time of the last success and of the last refusal,
+and a 32-entry ring of recent refusals `{unix, reason, detail, peer_node_id?}`.
+`detail` is a short code-written sentence; it never contains a title, path,
+user or session id. Exported as:
+
+```text
+plurx_cluster_feature_outcomes_total{feature,reason}
+plurx_adaptive_remote_placements_total{outcome}   # existing; gains admission_refused
+```
+
+Existing `RemotePlacementOutcome::Failed` is split: admission refusals become
+`AdmissionRefused`; the rest stay `Failed` (exported as `failed`, shown as
+"Worker failed"). Every refusal site that today returns a refusal without
+counting it records one: the adaptive grant/prepare refusals in
+`http/hls/create/adaptive_retry.rs`, `transcode/local_direct.rs`,
+`transcode/manager/start.rs`, `vod/finite_profile.rs` and `source_actor.rs`.
+`adaptive_worker_quote` and `placement_refusal` treat an Unknown admission
+ceiling as "cannot admit", so a coordinator stops offering work to a node that
+will refuse it.
+
+*Endpoint.* `GET /api/v1/cluster/features` (admin). The serving node answers
+for itself and fans out to peers the way `internal_activity.rs` does, through
+`GET /internal/v1/cluster/features/local` (peer-authenticated, local snapshot
+only). One-voter mode answers with its own node only and does no peer polling.
+
+```json
+{
+  "generated_unix": 1764790000,
+  "window_seconds": 3600,
+  "nodes": [{"node_id": "node-a", "name": "node-a", "reachable": true,
+             "admission": {"can_admit": false,
+                           "unknown_dimensions": ["memory"]}}],
+  "features": [{
+    "id": "remote_placement",
+    "setting": {"kind": "toggle", "enabled": true},
+    "nodes": [{
+      "node_id": "node-a",
+      "state": "cannot_admit",
+      "ready": false,
+      "outcomes": {"placed": 0, "admission_refused": 17},
+      "outcomes_window": {"placed": 0, "admission_refused": 17},
+      "last_success_unix": null,
+      "last_refusal_unix": 1764789720,
+      "recent_refusals": [{"unix": 1764789720,
+                           "reason": "admission_refused",
+                           "detail": "memory capacity unknown",
+                           "peer_node_id": "node-b"}]
+    }]
+  }]
+}
+```
+
+`outcomes` are counters since process start; `outcomes_window` are the same
+counters over the last `window_seconds`. A node that did not answer appears
+with `reachable: false` and no feature cells; the UI shows "Not reporting",
+never a guess. `state` is one of `cannot_admit`, `working`, `idle`,
+`refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`,
+computed on the server: `cannot_admit` when the feature is enabled and
+`outcomes_window` holds refusals and no success; `refusing_some` when it holds
+both; `idle` when it holds neither.
+
+*Cluster readiness.* `RolloutVerdict` gains the warning code
+`cluster_feature_refusing` (one per feature and node in `cannot_admit`), and
+the per-node operations snapshot gains `admission: {can_admit,
+unknown_dimensions}`. The Cluster page health tile reads that warning; the
+"Remote media placement" settings row turns its "Worker resources" and "Peer
+placement activity" checks into Met/Unmet with node evidence, and its chip
+reads "Not working on N of M nodes".
+
+*Activity roles.* `ActivityDelivery` gains `ingress_node_id`,
+`worker_node_id` and `via` (`local`, `remote_placement`, `source_forward`,
+`receiver_forward`, `takeover`), all optional for mixed-version peers. The
+Activity page draws them as viewer's node → via → worker, and the expanded row
+lists the stream's placement attempts from the recorder ring.
+
+*System capacity.* Settings › System gains an "Admission capacity" card above
+Resource ownership from the existing `resource_ownership.accounting.capacity`
+and `resource_limits` fields: each of the six dimensions with its ceiling and
+source, a verdict pill, and for an Unknown ceiling the list of playback paths
+it blocks. On macOS, where the ledger is unsupported by design, it is one line.
+
