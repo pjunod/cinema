@@ -5781,7 +5781,11 @@ assert.equal(context.ACT_TIMER, null);
         # pull_request_target.
         gate = "github.server_url != 'https://github.com'"
         checked = 0
-        repository_gated = {".github/workflows/compile.yml", ".github/workflows/validation-marker-units.yml"}
+        repository_gated = {
+            ".github/workflows/compile.yml",
+            ".github/workflows/uncapped-lane.yml",
+            ".github/workflows/validation-marker-units.yml",
+        }
         for path in sorted(
             p for pattern in ("*.yml", "*.yaml") for p in (ROOT / ".github/workflows").glob(pattern)
         ):
