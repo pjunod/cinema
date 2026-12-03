@@ -1284,8 +1284,8 @@ impl FencedPublicationStore for HiqliteAuthStore {
         use crate::store::tmdb_match::{clear_match_ratings, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
 
         let fence = "AND EXISTS (SELECT 1 FROM job_leases
-            WHERE resource = ?5 AND owner_node_id = ?6 AND fence = ?7
-              AND revision = ?8 AND expires_at_ms = ?9)";
+            WHERE resource = $5 AND owner_node_id = $6 AND fence = $7
+              AND revision = $8 AND expires_at_ms = $9)";
         let mut statements = Vec::new();
         for table in [
             "library_annotations_ratings",
@@ -1306,13 +1306,16 @@ impl FencedPublicationStore for HiqliteAuthStore {
                 ],
             ));
         }
+        // Append the UPDATE fence after the shared bindings so Hiqlite sees
+        // every parameter for the first time in binding order.
         let selection = &change.selection;
         let genres = serde_json::to_string(&selection.genres).map_err(database_error)?;
         statements.push((
             format!(
-                "{REPLACE_MATCH} AND EXISTS (SELECT 1 FROM job_leases
-                WHERE resource = ?15 AND owner_node_id = ?16 AND fence = ?17
-                  AND revision = ?18 AND expires_at_ms = ?19){REPLACE_MATCH_UPDATE}"
+                "{REPLACE_MATCH}{REPLACE_MATCH_UPDATE}
+                AND EXISTS (SELECT 1 FROM job_leases
+                WHERE resource = $15 AND owner_node_id = $16 AND fence = $17
+                  AND revision = $18 AND expires_at_ms = $19)"
             ),
             params![
                 change.item_id,
