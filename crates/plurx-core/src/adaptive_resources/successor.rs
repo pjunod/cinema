@@ -137,7 +137,7 @@ pub(super) fn rebind_locked(
                 state,
                 &[(family_role, demand, None)],
                 Some(&[claim]),
-                super::AdmissionPath::Ordinary,
+                false,
                 contained,
             )
             .and_then(|mut owned| owned.pop().ok_or(AdmissionRefusal::InvalidBundle))

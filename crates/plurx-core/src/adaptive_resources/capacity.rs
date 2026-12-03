@@ -50,8 +50,8 @@ impl From<Metric<ResourceVector>> for ResourceCapacity {
     }
 }
 impl ResourceCapacity {
-    /// Unknown RAM requires an explicit admission policy for numeric memory
-    /// components. Those components are charged as bounded allocations.
+    /// Unknown RAM permits only the explicit serialized-cold producer policy.
+    /// Its numeric memory remains a bounded component, never a fictitious peak.
     /// Kernel task headroom independently checks the known minimum process roots;
     /// unknown producer task peaks are serialized in the ledger, which also sums
     /// known contained task ceilings against this headroom.
@@ -59,7 +59,7 @@ impl ResourceCapacity {
         self,
         total: ResourceVector,
         expansion: ResourceVector,
-        allow_uncapped_memory: bool,
+        serialized_cold: bool,
     ) -> Result<(), AdmissionRefusal> {
         for (dimension, cap, held, added) in [
             (
@@ -117,7 +117,7 @@ impl ResourceCapacity {
                 }
                 Metric::Unknown(_)
                     if added != 0
-                        && !(allow_uncapped_memory && dimension == ResourceDimension::Memory) =>
+                        && !(serialized_cold && dimension == ResourceDimension::Memory) =>
                 {
                     return Err(AdmissionRefusal::InsufficientEvidence);
                 }

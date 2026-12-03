@@ -42,27 +42,6 @@ static NEXT_LEDGER: AtomicU64 = AtomicU64::new(1);
 const MAX_RESERVATIONS: usize = 1024;
 const MAX_FAMILY_ROLES: usize = 3;
 const MAX_OVERLAP_FAMILIES: usize = 2;
-// A direct domain holds at most 64 source members. Each normal source uses
-// up to 4 MiB of chunks plus retained response, plan and application owners.
-// Bound the aggregate charged bytes independently of the kernel's RAM limit.
-const UNCAPPED_DIRECT_MEMORY_BYTES: u64 = 64 * 5 * 1024 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AdmissionPath {
-    Ordinary,
-    ContainedTrial,
-    DirectRead,
-}
-
-impl AdmissionPath {
-    fn producer(contained_trial: bool) -> Self {
-        if contained_trial {
-            Self::ContainedTrial
-        } else {
-            Self::Ordinary
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ResourceVector {
@@ -688,7 +667,7 @@ impl State {
         claim: MemoryClaim,
         task_claim: TaskClaim,
         contained_trial: bool,
-        allow_uncapped_bounded_memory: bool,
+        uncapped_planning_pair: bool,
     ) -> Result<ResourceVector, AdmissionRefusal> {
         if self.invalid || self.draining {
             return Err(AdmissionRefusal::Unavailable);
@@ -726,8 +705,8 @@ impl State {
             .used
             .checked_add(resources)
             .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
-        let serialized_cold =
-            claim == MemoryClaim::UnknownProducerPeak || allow_uncapped_bounded_memory;
+        let serialized_cold = claim == MemoryClaim::UnknownProducerPeak
+            || (claim == MemoryClaim::PlanningMetadata && uncapped_planning_pair);
         self.cap.check(total, resources, serialized_cold)?;
         Ok(resources)
     }
@@ -865,21 +844,6 @@ impl ResourceLedger {
         contained_trial: bool,
         contained: Option<ContainedProducerBound>,
     ) -> Result<Vec<(ResourceReservation, CleanupAuthority)>, AdmissionRefusal> {
-        self.reserve_families_on_path(
-            families,
-            claims,
-            AdmissionPath::producer(contained_trial),
-            contained,
-        )
-    }
-
-    fn reserve_families_on_path(
-        &self,
-        families: &[FamilyDemand<'_>],
-        claims: Option<&[MemoryClaim]>,
-        path: AdmissionPath,
-        contained: Option<ContainedProducerBound>,
-    ) -> Result<Vec<(ResourceReservation, CleanupAuthority)>, AdmissionRefusal> {
         if families.is_empty()
             || families.len() > MAX_OVERLAP_FAMILIES
             || families.iter().any(|family| {
@@ -908,7 +872,7 @@ impl ResourceLedger {
                 ));
             }
         }
-        self.reserve_roles_claiming_contained(&roles, claims, path, contained)
+        self.reserve_roles_claiming_contained(&roles, claims, contained_trial, contained)
     }
 
     #[allow(clippy::type_complexity)]
@@ -932,7 +896,7 @@ impl ResourceLedger {
         )],
         claims: Option<&[MemoryClaim]>,
     ) -> Result<Vec<(ResourceReservation, CleanupAuthority)>, AdmissionRefusal> {
-        self.reserve_roles_claiming_contained(roles, claims, AdmissionPath::Ordinary, None)
+        self.reserve_roles_claiming_contained(roles, claims, false, None)
     }
 
     #[allow(clippy::type_complexity)]
@@ -944,14 +908,14 @@ impl ResourceLedger {
             Option<RetainedRole<'_>>,
         )],
         claims: Option<&[MemoryClaim]>,
-        path: AdmissionPath,
+        contained_trial: bool,
         contained: Option<ContainedProducerBound>,
     ) -> Result<Vec<(ResourceReservation, CleanupAuthority)>, AdmissionRefusal> {
         let mut state = self
             .inner
             .lock()
             .map_err(|_| AdmissionRefusal::Unavailable)?;
-        self.reserve_roles_locked(&mut state, roles, claims, path, contained)
+        self.reserve_roles_locked(&mut state, roles, claims, contained_trial, contained)
     }
 
     /// The whole admission transaction under an already held ledger lock.
@@ -966,10 +930,9 @@ impl ResourceLedger {
             Option<RetainedRole<'_>>,
         )],
         claims: Option<&[MemoryClaim]>,
-        path: AdmissionPath,
+        contained_trial: bool,
         contained: Option<ContainedProducerBound>,
     ) -> Result<Vec<(ResourceReservation, CleanupAuthority)>, AdmissionRefusal> {
-        let contained_trial = path == AdmissionPath::ContainedTrial;
         let mut missing = Vec::new();
         if state.invalid {
             return Err(AdmissionRefusal::Unavailable);
@@ -1038,36 +1001,6 @@ impl ResourceLedger {
         }
         let defaults = vec![MemoryClaim::default(); missing.len()];
         let claims = claims.unwrap_or(&defaults);
-        let uncapped_direct = path == AdmissionPath::DirectRead
-            && state.cap.memory_bytes == Metric::Unknown(UnknownReason::Unbounded);
-        if uncapped_direct {
-            let mut bytes = state
-                .entries
-                .values()
-                .filter(|entry| processless_known(entry.memory_claim, entry.task_claim))
-                .try_fold(0_u64, |sum, entry| {
-                    sum.checked_add(entry.resources.peak_memory_bytes)
-                })
-                .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
-            for ((role, demand), claim) in missing.iter().zip(claims) {
-                let Metric::Known(resources) = demand.resources else {
-                    return Err(AdmissionRefusal::InsufficientEvidence);
-                };
-                if !matches!(role, Some((_, FamilyRole::Companion)))
-                    || demand.trial
-                    || !processless_known(*claim, TaskClaim::from_processes(resources.processes))
-                    || resources.peak_memory_bytes == 0
-                {
-                    return Err(AdmissionRefusal::InvalidBundle);
-                }
-                bytes = bytes
-                    .checked_add(resources.peak_memory_bytes)
-                    .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
-            }
-            if bytes > UNCAPPED_DIRECT_MEMORY_BYTES {
-                return Err(AdmissionRefusal::HardLimit(ResourceDimension::Memory));
-            }
-        }
         let fixed_planning_pair = claims
             == [
                 MemoryClaim::UnknownProducerPeak,
@@ -1153,8 +1086,7 @@ impl ResourceLedger {
                     *claim,
                     *task_claim,
                     contained_trial,
-                    uncapped_direct
-                        || (*claim == MemoryClaim::PlanningMetadata && uncapped_planning_pair),
+                    uncapped_planning_pair,
                 )
             })
             .collect::<Result<_, _>>()?;
@@ -1173,7 +1105,7 @@ impl ResourceLedger {
         state.cap.check(
             used,
             total,
-            uncapped_direct || claims.contains(&MemoryClaim::UnknownProducerPeak),
+            claims.contains(&MemoryClaim::UnknownProducerPeak),
         )?;
         let first_id = state.next_reservation;
         let count =
