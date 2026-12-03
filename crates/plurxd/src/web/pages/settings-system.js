@@ -395,8 +395,10 @@ function systemCopyCleanupHtml(holds){
 // (resource_limits). Unknown is not a soft warning: the ledger promises nothing
 // on that dimension, so every path below refuses on this node until it is read.
 const ADMISSION_BLOCKED_PATHS=["direct play","shared-library direct play","software VOD","adaptive streams","work from other nodes","native packaging"];
-const ADMISSION_UNKNOWN_WHY={unsupported:"not measured on this platform",inaccessible:"could not be read",insufficient_evidence:"not yet measured",first_sample:"first sample pending",stale:"sample is stale",unbounded:"no bound could be read"};
-let ADMISSION_REFUSALS_GENERATION=null;
+const ADMISSION_UNKNOWN_WHY={unsupported:"not measured on this platform",inaccessible:"could not be read",insufficient_evidence:"not yet measured",first_sample:"first sample pending",stale:"sample is stale",unbounded:"no bound could be read",incomplete_tree:"cgroup view changed while sampling",invalid_counter:"counter was invalid",identity_changed:"process identity changed",unbound_identity:"process identity not bound",counter_regressed:"counter went backwards"};
+// One read of the cluster features endpoint per page render generation; the
+// result is kept so a repaint in the same generation draws it again.
+let ADMISSION_REFUSALS={generation:null,summary:null};
 function admissionKnown(metric){
   const value=metric&&metric.state==="known"?Number(metric.value):NaN;
   return Number.isFinite(value)&&value>=0?value:null;
@@ -416,12 +418,14 @@ function admissionDimensions(capacity,limits){
   return [
     ["cpu","CPU",capacity.cpu_ns_per_second,admissionCores,`effective CPU ceiling${threads===null?"":`, ${admissionCount(threads)} threads`}`],
     ["memory","Memory",capacity.memory_bytes,admissionBytes,"lowest cgroup memory limit, or MemTotal when none is set"],
-    ["handles","File handles",capacity.handles,admissionCount,"open-file ceiling (NOFILE)"],
-    ["processes","Processes",capacity.processes,admissionCount,"bounded by kernel task headroom"],
-    ["kernel_tasks","Kernel tasks",capacity.kernel_tasks,admissionCount,"kernel task headroom"],
-    ["scratch","Scratch storage",capacity.scratch_bytes,admissionBytes,"scratch volume headroom"],
+    ["handles","File handles",capacity.handles,admissionCount,"NOFILE limit minus files already open"],
+    ["processes","Processes",capacity.processes,admissionCount,"bounded by free kernel tasks"],
+    ["kernel_tasks","Kernel tasks",capacity.kernel_tasks,admissionCount,"free kernel tasks under pids.max and threads-max"],
+    ["scratch","Scratch storage",capacity.scratch_bytes,admissionBytes,"free space on the scratch volume"],
   ].map(([key,name,metric,format,source])=>{
     const value=admissionKnown(metric);
+    // Zero headroom is measured, but nothing more fits on that dimension.
+    if(value===0)return {key,name,known:true,exhausted:true,ceiling:"None free",source};
     if(value!==null)return {key,name,known:true,ceiling:format(value),source};
     const reason=metric&&typeof metric.value==="string"?metric.value:"insufficient_evidence";
     return {key,name,known:false,ceiling:"Unknown",source:`${ADMISSION_UNKNOWN_WHY[reason]||"could not be read"} (${reason.replaceAll("_"," ")})`};
@@ -430,33 +434,38 @@ function admissionDimensions(capacity,limits){
 function admissionList(names){
   return names.length<2?names.join(""):`${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`;
 }
-// Admission refusals this node recorded, from the cluster features endpoint.
-// The earliest time is the oldest refusal the bounded ring still holds.
+// Admission refusals this node recorded, from the cluster features endpoint's
+// bounded recent-refusal rings: the count and the time describe the same
+// entries, so "since" never claims more than the rings still hold.
 function admissionRefusalSummary(report,nodeId){
   let count=0,since=null;
   for(const feature of report&&Array.isArray(report.features)?report.features:[])
     for(const cell of Array.isArray(feature.nodes)?feature.nodes:[]){
       if(cell.node_id!==nodeId)continue;
-      const refused=Number(cell.outcomes&&cell.outcomes.admission_refused);
-      if(Number.isSafeInteger(refused)&&refused>0)count+=refused;
-      for(const refusal of Array.isArray(cell.recent_refusals)?cell.recent_refusals:[])
-        if(refusal.reason==="admission_refused"&&Number.isFinite(refusal.unix))since=since===null?refusal.unix:Math.min(since,refusal.unix);
+      for(const refusal of Array.isArray(cell.recent_refusals)?cell.recent_refusals:[]){
+        if(refusal.reason!=="admission_refused"||!Number.isFinite(refusal.unix))continue;
+        count++;
+        since=since===null?refusal.unix:Math.min(since,refusal.unix);
+      }
     }
   return count?{count,since}:null;
 }
-function admissionRefusalsHtml(summary){
+function admissionRefusalsHtml(summary,now=Date.now()){
   if(!summary)return "";
-  const time=summary.since===null?"":new Date(summary.since*1000).toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
-  return `${time?`Seen since ${esc(time)} · `:""}${esc(admissionCount(summary.count))} refusal${summary.count===1?"":"s"}. <a href="#/settings/cluster/cluster-features">Show recent refusals</a>`;
+  const at=new Date(summary.since*1000);
+  const time=at.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+  const day=at.toDateString()===new Date(now).toDateString()?"":`${at.toLocaleDateString([],{month:"short",day:"numeric"})} `;
+  return `Seen since ${esc(day+time)} · ${esc(admissionCount(summary.count))} refusal${summary.count===1?"":"s"}. <a href="#/settings/cluster/cluster-features">Show recent refusals</a>`;
 }
 // The endpoint may be absent (an older node) or not answer; the warning then
 // stands without counts rather than guessing them.
 async function loadAdmissionRefusals(generation,nodeId){
   try{
     const report=await api("/cluster/features");
-    if(!settingsCurrent(generation,"system"))return;
+    if(ADMISSION_REFUSALS.generation!==generation||!settingsCurrent(generation,"system"))return;
+    ADMISSION_REFUSALS.summary=admissionRefusalSummary(report,nodeId);
     const mount=document.getElementById("system-admission-refusals");
-    if(mount)mount.innerHTML=admissionRefusalsHtml(admissionRefusalSummary(report,nodeId));
+    if(mount)mount.innerHTML=admissionRefusalsHtml(ADMISSION_REFUSALS.summary);
   }catch(_){/* No counts to show; the capacity table above is the evidence. */}
 }
 function systemAdmissionCapacityCard(sys){
@@ -466,15 +475,18 @@ function systemAdmissionCapacityCard(sys){
   if(sys.platform==="macos")return `<section class="card system-card" id="system-admission-card">${head("")}<p class="muted">Not measured on macOS: the resource ledger is Linux-only by design.</p></section>`;
   const capacity=owner.accounting&&owner.accounting.capacity;
   if(!capacity)return `<section class="card system-card" id="system-admission-card">${head("")}<p class="muted">Admission capacity is unavailable (${esc(String(owner.state||"unknown").replaceAll("_"," "))}); no ceiling is implied.</p></section>`;
-  const dims=admissionDimensions(capacity,sys.resource_limits), unknown=dims.filter(dim=>!dim.known);
-  const lower=unknown.map(dim=>dim.key==="cpu"?"CPU":dim.name.toLowerCase());
-  const pill=unknown.length?`<span class="pill bad">Cannot admit: ${esc(lower.join(", "))} unknown</span>`:'<span class="pill ok">Admitting</span>';
+  const dims=admissionDimensions(capacity,sys.resource_limits), unknown=dims.filter(dim=>!dim.known), exhausted=dims.filter(dim=>dim.exhausted);
+  const label=dim=>dim.key==="cpu"?"CPU":dim.name.toLowerCase();
+  const lower=unknown.map(label), fenced=owner.accounting.native_overage_fenced===true;
+  const refusal=unknown.length?`${lower.join(", ")} unknown`:fenced?"paused after a native overage":exhausted.length?`${exhausted.map(label).join(", ")} exhausted`:"";
+  const pill=refusal?`<span class="pill bad">Cannot admit: ${esc(refusal)}</span>`:'<span class="pill ok">Admitting</span>';
   const cell="padding:8px 6px;border-bottom:1px solid var(--line);text-align:left";
-  const rows=dims.map(dim=>`<tr data-admission-dimension="${dim.key}"><td style="${cell}">${esc(dim.name)}</td><td style="${cell};font-variant-numeric:tabular-nums;white-space:nowrap${dim.known?"":";color:var(--bad);font-weight:600"}">${esc(dim.ceiling)}</td><td class="muted" style="${cell}">${esc(dim.source)}</td></tr>`).join("");
+  const rows=dims.map(dim=>`<tr data-admission-dimension="${dim.key}"><td style="${cell}">${esc(dim.name)}</td><td style="${cell};font-variant-numeric:tabular-nums;white-space:nowrap${dim.known&&!dim.exhausted?"":";color:var(--bad);font-weight:600"}">${esc(dim.ceiling)}</td><td class="muted" style="${cell}">${esc(dim.source)}</td></tr>`).join("");
   const subject=admissionList(lower);
-  const warning=unknown.length?`<div role="status" style="border:1px solid var(--bad);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:6px"><b>${esc(subject.charAt(0).toUpperCase()+subject.slice(1))} ${unknown.length===1?"is":"are"} unknown, so this node refuses:</b><span>${esc(ADMISSION_BLOCKED_PATHS.join(" · "))}</span><span id="system-admission-refusals"></span></div>`:'<p class="system-good">All six dimensions measured. This node admits all playback paths.</p>';
-  if(unknown.length&&typeof PAGE_RENDER_GENERATION!=="undefined"&&typeof api==="function"&&ADMISSION_REFUSALS_GENERATION!==PAGE_RENDER_GENERATION){
-    const generation=ADMISSION_REFUSALS_GENERATION=PAGE_RENDER_GENERATION;
+  const warning=unknown.length?`<div role="status" style="border:1px solid var(--bad);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:6px"><b>${esc(subject.charAt(0).toUpperCase()+subject.slice(1))} ${unknown.length===1?"is":"are"} unknown, so this node refuses:</b><span>${esc(ADMISSION_BLOCKED_PATHS.join(" · "))}</span><span id="system-admission-refusals">${typeof PAGE_RENDER_GENERATION!=="undefined"&&ADMISSION_REFUSALS.generation===PAGE_RENDER_GENERATION?admissionRefusalsHtml(ADMISSION_REFUSALS.summary):""}</span></div>`:refusal?"":'<p class="system-good">All six dimensions measured. This node admits all playback paths.</p>';
+  if(unknown.length&&typeof PAGE_RENDER_GENERATION!=="undefined"&&typeof api==="function"&&ADMISSION_REFUSALS.generation!==PAGE_RENDER_GENERATION){
+    const generation=PAGE_RENDER_GENERATION;
+    ADMISSION_REFUSALS={generation,summary:null};
     // The panel's HTML is in the document by the time this microtask runs.
     queueMicrotask(()=>loadAdmissionRefusals(generation,sys.node_id));
   }

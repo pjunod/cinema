@@ -242,12 +242,12 @@ const GIB=1073741824;
 function admissionSys(overrides={},extra={}){
   return {platform:'linux',node_id:'node-a',
     resource_limits:{available_threads:known(8),cpu_ns_per_second:known(8e9),memory_ceiling_bytes:known(31.3*GIB),open_file_ceiling:known(1048576),age_ms:0},
-    resource_ownership:{state:'available',accounting:{held:0,unknown_held:0,used:{peak_memory_bytes:0},capacity:{cpu_ns_per_second:known(8e9),memory_bytes:known(Math.round(31.3*GIB)),handles:known(1048576),processes:known(4096),kernel_tasks:known(61440),scratch_bytes:known(212*GIB),hardware_slots:known(0),tuner_slots:known(0),...overrides}}},...extra};
+    resource_ownership:{state:'available',accounting:{held:0,unknown_held:0,used:{peak_memory_bytes:0},capacity:{cpu_ns_per_second:known(8e9),memory_bytes:known(Math.round(31.3*GIB)),handles:known(1048000),processes:known(4096),kernel_tasks:known(61440),scratch_bytes:known(212*GIB),hardware_slots:known(0),tuner_slots:known(0),...overrides}}},...extra};
 }
 test('Admission capacity shows six measured ceilings with sources and admits',()=>{
   const h=harness(),html=h.systemAdmissionCapacityCard(admissionSys());
   assert.equal((html.match(/data-admission-dimension=/g)||[]).length,6);
-  for(const text of ['8 cores','31.3 GiB','1,048,576','4,096','61,440','212 GiB','8 threads','MemTotal','NOFILE'])assert.ok(html.includes(text),text);
+  for(const text of ['8 cores','31.3 GiB','1,048,000','NOFILE limit minus files already open','4,096','61,440','212 GiB','8 threads','MemTotal','free space on the scratch volume'])assert.ok(html.includes(text),text);
   assert.match(html,/class="pill ok">Admitting</);
   assert.match(html,/All six dimensions measured/);
   assert.doesNotMatch(html,/role="status"|>Unknown<|NaN|undefined/);
@@ -266,6 +266,19 @@ test('Admission capacity names an unknown dimension in red and lists every path 
   const unknownCpu=h.systemAdmissionCapacityCard(admissionSys({cpu_ns_per_second:unknown('stale')}));
   assert.match(unknownCpu,/Cannot admit: CPU unknown/);
   assert.match(unknownCpu,/CPU is unknown, so/);
+  assert.match(h.systemAdmissionCapacityCard(admissionSys({handles:unknown('incomplete_tree')})),/cgroup view changed while sampling \(incomplete tree\)/);
+});
+test('Admission capacity never says Admitting while the ledger cannot admit',()=>{
+  const h=harness();
+  const full=h.systemAdmissionCapacityCard(admissionSys({scratch_bytes:known(0)}));
+  assert.match(full,/class="pill bad">Cannot admit: scratch storage exhausted</);
+  assert.match(full,/data-admission-dimension="scratch"><td[^>]*>Scratch storage<\/td><td[^>]*color:var\(--bad\)[^>]*>None free</);
+  assert.doesNotMatch(full,/All six dimensions measured|role="status"/);
+  const sys=admissionSys();
+  sys.resource_ownership.accounting.native_overage_fenced=true;
+  const fenced=h.systemAdmissionCapacityCard(sys);
+  assert.match(fenced,/Cannot admit: paused after a native overage/);
+  assert.doesNotMatch(fenced,/Admitting|All six dimensions measured/);
 });
 test('Admission capacity is one muted line on macOS and claims nothing without a ledger',()=>{
   const h=harness();
@@ -284,15 +297,16 @@ test('Admission capacity sits above Resource ownership in the System panel',()=>
 });
 test('Admission refusals come from this node only and tolerate an absent endpoint',async()=>{
   const report={features:[
-    {id:'remote_placement',nodes:[{node_id:'node-a',outcomes:{placed:0,admission_refused:17},recent_refusals:[{unix:1764789720,reason:'admission_refused'},{unix:1764789000,reason:'admission_refused'}]},{node_id:'node-b',outcomes:{admission_refused:99},recent_refusals:[{unix:1,reason:'admission_refused'}]}]},
-    {id:'source_forward',nodes:[{node_id:'node-a',outcomes:{started:2,admission_refused:26},recent_refusals:[{unix:1764789500,reason:'failed'}]}]},
+    {id:'remote_placement',nodes:[{node_id:'node-a',outcomes:{placed:0,admission_refused:170},recent_refusals:[{unix:1764789720,reason:'admission_refused'},{unix:1764789000,reason:'admission_refused'}]},{node_id:'node-b',outcomes:{admission_refused:99},recent_refusals:[{unix:1,reason:'admission_refused'}]}]},
+    {id:'source_forward',nodes:[{node_id:'node-a',outcomes:{started:2,admission_refused:26},recent_refusals:[{unix:1764789500,reason:'failed'},{unix:1764789600,reason:'admission_refused'}]}]},
   ]};
   const h=harness();
-  assert.equal(JSON.stringify(h.admissionRefusalSummary(report,'node-a')),'{"count":43,"since":1764789000}');
+  assert.equal(JSON.stringify(h.admissionRefusalSummary(report,'node-a')),'{"count":3,"since":1764789000}','count and time come from the same ring entries');
   assert.equal(h.admissionRefusalSummary(report,'node-c'),null);
   assert.equal(h.admissionRefusalSummary(null,'node-a'),null);
-  const line=h.admissionRefusalsHtml({count:43,since:1764789000});
+  const line=h.admissionRefusalsHtml({count:43,since:1764789000},1764789000*1000);
   assert.match(line,/^Seen since \d\d:\d\d · 43 refusals\. <a href="#\/settings\/cluster\/cluster-features">Show recent refusals<\/a>$/);
+  assert.match(h.admissionRefusalsHtml({count:1,since:1764789000},(1764789000+3*86400)*1000),/^Seen since \S+ \d+ \d\d:\d\d · 1 refusal\./,'an earlier day names the date');
   assert.equal(h.admissionRefusalsHtml(null),'');
   const mount={innerHTML:''};
   const calls=[];
@@ -302,13 +316,18 @@ test('Admission refusals come from this node only and tolerate an absent endpoin
   page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(calls,['/cluster/features'],'one read per render generation');
-  assert.match(mount.innerHTML,/43 refusals/);
+  assert.match(mount.innerHTML,/3 refusals/);
+  assert.match(page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')})),/id="system-admission-refusals">Seen since [^<]+· 3 refusals/,'a repaint keeps the line');
   const quiet={innerHTML:''};
   const absent=harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,document:{getElementById:()=>quiet},
     api:async()=>{const error=new Error('Not Found');error.status=404;throw error;},queueMicrotask:fn=>fn()});
   absent.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(quiet.innerHTML,'');
+  const stale={innerHTML:''};
+  harness({PAGE_RENDER_GENERATION:2,settingsCurrent:()=>false,document:{getElementById:()=>stale},api:async()=>report,queueMicrotask:fn=>fn()}).systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(stale.innerHTML,'','a page that moved on is not painted');
   const healthy=[];
   harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,api:async path=>{healthy.push(path);return report;},queueMicrotask:fn=>fn()}).systemAdmissionCapacityCard(admissionSys());
   assert.deepEqual(healthy,[],'no read when every dimension is known');
