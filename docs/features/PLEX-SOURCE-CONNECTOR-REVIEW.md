@@ -1,6 +1,6 @@
 # Plex source connector: review log
 
-**Status:** open — Fable re-review r3 approve-with-changes; every finding dispositioned below; one owner question open (PF-25).
+**Status:** open — Fable re-review r3 approve-with-changes; every finding dispositioned below; owner decision D3 settled PF-25.
 **Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`) · **Plan:** [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md)
 
 ## Round 1 — revision 1
@@ -45,7 +45,7 @@ and 14 were partial and are carried by the rows below.
 | PF-22 | important | Control and status envelopes unspecified | Accepted: §7.3 — field tables for Start, `ControlResponseV1`, `SharedVodStatus` in T3b; B's timeline clock; lease stop |
 | PF-23 | important | Epoch rotation detected only at refresh; record owner unclear | Accepted: §6.1 — checked on every Libraries/Item read; suspend and retire; T3a owns the record |
 | PF-24 | important | Offset stubs could break backward seek; HEVC in TS; master filtering | Accepted: §7.3 — offset 0, H.264/AAC TS targets, generated master, validator on every output; F12 measured |
-| PF-25 | important | Owned servers pool every viewer's progress in the admin's Plex history | Partly accepted: §8 — `viewOffset` and explicit scrobble only for the viewer's own link. Auto-scrobble of the admin's history is an owner question |
+| PF-25 | important | Owned servers pool every viewer's progress in the admin's Plex history | Accepted: §8 — `viewOffset` and explicit scrobble only for the viewer's own link; owner decision D3 (§2.1) plays linked viewers under their own account on owned servers; F15 measured |
 | PF-26 | important | Make-before-break successors vs "one at a time" | Accepted: §7.3 Concurrency — F13 measured two concurrent transcodes; budget 2 per viewer session |
 | PF-27 | nit | Citation paths; F11 note; viewer-resource TTL | Accepted: paths corrected in §7.3 and T3b; F11 is measured; 60 s TTL in §6.2 |
 | PF-11 (r3) | partial | Missing `SHARING_ENABLED` sites: `shared_receiver_ingress.rs` 244, `shared_library.rs` 50/721/1154/1190 | Accepted: T2's inventory covers them under the per-kind switch (§11) |

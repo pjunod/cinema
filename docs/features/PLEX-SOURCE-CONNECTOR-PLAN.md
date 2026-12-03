@@ -14,8 +14,7 @@
 - **Where it stands:** Revision 4 (2026-12-03): Fable's re-review of
   revision 3 approved with changes (PF-18..PF-27, folded into §3.3, §6, §7.3,
   §8, §9); T0 measured (§14, F1-F13). T1 (account link) is in progress on
-  `effort/plex-source`; T2 may start. One owner question is open (PF-25,
-  §8).
+  `effort/plex-source`; T2 may start. Owner decision D3 (PF-25) taken.
 - **Read further only for:**
   - owner decisions still open: `### 2.1 Owner decisions`
   - the architecture: `## 3. Architecture — Plex is a second source kind behind the shared viewer contract`
@@ -81,6 +80,15 @@ asks A-708CF8B2 and A-5E8FC15B).
   Plex ignores it, Cinema refuses Plex playback for viewers who are not on
   Cinema's own LAN when Plex would see the request as local. Alternative:
   treat Cinema's connection class as the viewer's.
+- **D3 — owned servers and linked viewers (PF-25). Decided 2026-12-03**
+  (ask A-121933D3, answered in chat, Fable's recommendation): a viewer who
+  linked their own Plex account **and** whose account can reach the server
+  plays under their own account on owned servers too; the administrator's
+  account plays an owned server only for unlinked viewers, and Plex then
+  records their progress and watched state on the administrator's account
+  (documented). The playing account is chosen before the decision and never
+  changes after a refusal. Alternative: owned servers always play under the
+  administrator's account.
 
 ## 3. Architecture — Plex is a second source kind behind the shared viewer contract
 
@@ -232,9 +240,9 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   username, token_envelope, linked_at_ms, last_checked_at_ms, last_error)` in
   both backends; `PlexAccountStore` with get/put/delete and
   `delete_if_current` (CAS on the sealed token, as Trakt).
-- Sealing: `CredentialKey::seal_plex(purpose, user_id, account_uuid, ..)`
-  with AAD `plurx.plex.v1\0<purpose>\0<user_id>\0<account_uuid>`; purposes
-  `Account` and `ServerToken`. Per-viewer **server** tokens (D1) are fetched
+- Sealing: `CredentialKey::seal_plex(PlexSecret, ..)`, AAD
+  `plurx.plex.v1\0` + length-prefixed fields: `Account{user_id,
+  account_uuid}` or `ServerToken{import, client_identifier}`. Per-viewer **server** tokens (D1) are fetched
   from that viewer's resources per playback start and held only in the
   actor's sealed capsule for that session; they are not stored elsewhere.
 - Only the linking user's own requests can cause their account token to be
@@ -424,12 +432,13 @@ control position and `render_state`, and stops the Plex session when the
 - T0 measures what an import-token timeline does to Plex state (`viewOffset`,
   On Deck, auto-scrobble near the end). Sessions are never hidden from the
   server owner's dashboard.
-- **PF-25:** on an owned server every viewer plays under the admin's
-  account, so Plex pools their progress there. The `viewOffset` resume
-  fallback and explicit `/:/scrobble`/`/:/unscrobble` are used **only when
-  the playing account is the viewer's own link**; otherwise Cinema history
-  alone decides resume. Whether Plex's own auto-scrobble of the admin's
-  history is acceptable is an owner question (ask recorded on the effort).
+- **PF-25 / D3:** linked viewers play under their own account wherever it
+  reaches the server, so their Plex history stays theirs. Unlinked viewers on
+  an owned server play under the administrator's account and Plex pools
+  their progress there (documented, never falsified). The `viewOffset`
+  resume fallback and explicit `/:/scrobble`/`/:/unscrobble` are used **only
+  when the playing account is the viewer's own link**; otherwise Cinema
+  history alone decides resume.
 
 ## 9. Entitlement
 
@@ -553,12 +562,14 @@ scrubbed fixtures land with T1/T3). Each row says what it settles.
 | F5 | Direct play | Refused (`3000`) unless the request declares a direct-play profile (`add-direct-play-profile(...)` in `X-Plex-Client-Profile-Extra`); with it, `1000`. | §7.2: Cinema's planner emits both the direct-play profile and transcode target from the client capabilities. |
 | F6 | Remote classification | `X-Forwarded-For` with a public address → `2013` regardless of `location`; `location=wan`/`cellular` without it → allowed. PMS honours the forwarded address and ignores the `location` parameter. | D2: forwarding the viewer's address is sufficient; the refusal fallback stays only as a guard should a future PMS stop honouring it (§9). |
 | F7 | Byte enforcement | Part range request without a decision: `206` from a LAN viewer, `403` with a public forwarded address. | §9: PMS enforces the entitlement on part bytes too; Cinema's decision gate remains its own discipline. |
-| F8 | Timeline side effects | Timeline under B's server token (playing → paused → 97 % → stopped) set B's `viewCount` 1 and On Deck; A's state unchanged. | §8: reports move the playing account's history and auto-scrobble near the end. Under D1 that is the intended account in every case. |
+| F8 | Timeline side effects | Timeline under B's server token (playing → paused → 97 % → stopped) set B's `viewCount` 1 and On Deck; A's state unchanged. | §8: reports move the playing account's history and auto-scrobble near the end; D3 picks the viewer's own account whenever it can. |
 | F9 | End | `transcode/universal/stop` → `200`, repeat → `404`. | §3.3: End confirmed on 2xx or 404. |
 | F10 | Library identity | Every section carries a stable `uuid` (also `librarySectionUUID` on decisions) and `createdAt`; no server-level database id. | §6.1: epoch from a per-server epoch record keyed by section uuids (below). |
 | F11 | Idle transcode expiry | A transcode with no requests was gone from `/transcode/sessions` about 3 minutes after its last request. | §3.3: an unconfirmed Plex End is confirmed by expiry after 3 minutes (plus margin); 10 s timeline reports keep a live session well inside it. |
 | F12 | Backward seek | Session started with `offset=120`; after a forward segment request, a pre-offset segment returned a full 1.1 MB segment in 1.7 s. | §7.3: seek either way is a segment request; sessions start at 0 anyway (PF-24). |
 | F13 | Concurrency | Two transcodes from one client identifier and token, distinct `session`s, both produced segments; `/transcode/sessions` listed both. | §7.3: make-before-break successors work; per-session identifier, not per-session client identifier. |
+| F14 | Paused keepalive | A transcode receiving only `state=paused` timelines every 20 s stayed listed for the 405 s measured; one with nothing expired at about 3 min. | §7.3: B's timeline clock keeps paused sessions alive; the 300 s lease, not Plex, ends them. |
+| F15 | Owner remote | The owner's free account, own server, public forwarded address → `2013`, as for the shared viewer. | D3: a linked viewer loses nothing against the administrator's account. |
 
 A truly remote vantage is no longer needed for design: F6/F7 show PMS acts on
 the forwarded address. T6 live validation still exercises a real remote
