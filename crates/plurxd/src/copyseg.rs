@@ -282,7 +282,7 @@ impl NativeFelSegmentProof {
         plan: &plurx_core::transcode::dv_processing::DvProcessingPlan,
         incarnation: &str,
     ) -> Result<plurx_core::transcode::dv_processing::DvEffectiveProcessingReport, String> {
-        use plurx_core::transcode::dv_processing::{DvDigest, DvProductionRegistry};
+        use plurx_core::transcode::dv_processing::{DvDestination, DvDigest, DvProductionRegistry};
         use sha2::Digest;
 
         if hex::encode(sha2::Sha256::digest(bytes)) != self.shape.as_str() {
@@ -296,7 +296,16 @@ impl NativeFelSegmentProof {
             receipt
                 .effective_report(&DvProductionRegistry, plan, incarnation, shape)
                 .map_err(|error| error.to_string())?
-                .filter(|report| report.profile81_reconstructed() && report.fel_contributed())
+                .filter(|report| {
+                    report.fel_contributed()
+                        && match plan.destination() {
+                            DvDestination::Profile81 => report.profile81_reconstructed(),
+                            DvDestination::Hdr10 => {
+                                !report.profile81_reconstructed() && !report.sdr_processed()
+                            }
+                            _ => false,
+                        }
+                })
                 .ok_or_else(|| "native splice did not produce a FEL delivery report".to_owned())
         });
         let report = reports
@@ -367,6 +376,29 @@ impl NativeFelSegment {
             format,
             first_fragment_sequence,
         )?;
+        Self::from_packaged(bytes, output_extent, windows)
+    }
+
+    pub(crate) fn package_hdr10(
+        ordinary_init: &Init,
+        ordinary: &fmp4::Fragment,
+        windows: Vec<crate::vodencode::dv_runtime::NativeFelWindow>,
+        first_fragment_sequence: u32,
+    ) -> Result<(Init, Self), String> {
+        let (init, bytes) = crate::vodencode::dv_runtime::package_hdr10_fel_segment(
+            &windows,
+            ordinary_init,
+            ordinary,
+            first_fragment_sequence,
+        )?;
+        Ok((init, Self::from_packaged(bytes, ordinary, windows)?))
+    }
+
+    fn from_packaged(
+        bytes: Vec<u8>,
+        ordinary: &fmp4::Fragment,
+        windows: Vec<crate::vodencode::dv_runtime::NativeFelWindow>,
+    ) -> Result<Self, String> {
         use plurx_core::transcode::dv_processing::DvDigest;
         use sha2::Digest;
         let shape = DvDigest::new(hex::encode(sha2::Sha256::digest(&bytes)))
@@ -374,7 +406,7 @@ impl NativeFelSegment {
         Ok(NativeFelSegment {
             bytes,
             proof: NativeFelSegmentProof {
-                ordinary_video: sha2::Sha256::digest(&output_extent.bytes).into(),
+                ordinary_video: sha2::Sha256::digest(&ordinary.bytes).into(),
                 shape,
                 receipts: windows.into_iter().map(|window| window.receipt).collect(),
             },
@@ -545,6 +577,7 @@ struct UnprocessedSplitAuthor {
     audio_facts: SplitAudioFacts,
     audio_end: Option<u64>,
     video_end: Option<u64>,
+    source_frames: u64,
 }
 
 enum RollingSplitAuthor {
@@ -569,6 +602,7 @@ impl RollingSplitAuthor {
                 },
                 audio_end: None,
                 video_end: None,
+                source_frames: 0,
             }))
         } else {
             NativeSplitAuthor::with_selected_audio(init, eac3_channels).map(Self::NativeFel)
@@ -639,9 +673,12 @@ impl RollingSplitAuthor {
                         .checked_add(video.duration())
                         .ok_or_else(error)?,
                 );
+                let samples = video.sample_count() as u64;
+                let first_source_frame = author.source_frames;
+                author.source_frames = first_source_frame.checked_add(samples).ok_or_else(error)?;
                 Ok(RollingSplitMedia {
-                    first_source_frame: 0,
-                    samples: video.sample_count() as u64,
+                    first_source_frame,
+                    samples,
                     audio: media.audio,
                     video: media.video,
                 })
@@ -1494,6 +1531,7 @@ struct NativeSplitFelReport {
     object: String,
     incarnation_id: String,
     delivered: bool,
+    video_init: Option<String>,
     report: plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
 }
 
@@ -1648,12 +1686,23 @@ impl NativeSplitInventory {
 
     /// Verify the committed single-track object independently of open files
     /// for the ordinary mux or the other role.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) async fn open_splice_video(
         &self,
         dir: &std::path::Path,
         index: u64,
         format: &fmp4::video_splice::SpliceVideoFormat,
+    ) -> Result<fmp4::Fragment, String> {
+        self.open_splice_video_with_init(dir, index, format.init())
+            .await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_splice_video_with_init(
+        &self,
+        dir: &std::path::Path,
+        index: u64,
+        init: &Init,
     ) -> Result<fmp4::Fragment, String> {
         use sha2::Digest;
         let ids = self
@@ -1671,7 +1720,7 @@ impl NativeSplitInventory {
             return Err("native split video differs from its committed digest".into());
         }
         let mut reader = FragmentReader::new();
-        reader.push(&format.init().bytes);
+        reader.push(&init.bytes);
         let Some(Unit::Init(_)) = reader.next_unit().map_err(|error| error.to_string())? else {
             return Err("native split format lacks its init".into());
         };
@@ -1683,6 +1732,29 @@ impl NativeSplitInventory {
                 Ok(fragment)
             }
             _ => Err("native split video is not one complete video fragment".into()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn open_ordinary_hdr10_init(
+        &self,
+        dir: &std::path::Path,
+        ordinary_name: &str,
+    ) -> Result<Init, String> {
+        use sha2::Digest;
+        let ids = self.active_ids().ok_or("rolling split is not active")?;
+        let object = self.child_object("video", None, ordinary_name);
+        let bytes = tokio::fs::read(dir.join(object))
+            .await
+            .map_err(|error| error.to_string())?;
+        if hex::encode(sha2::Sha256::digest(&bytes)) != ids.video {
+            return Err("rolling HDR10 init differs from the published video identity".into());
+        }
+        let mut reader = FragmentReader::new();
+        reader.push(&bytes);
+        match reader.next_unit().map_err(|error| error.to_string())? {
+            Some(Unit::Init(init)) if reader.buffered() == 0 => Ok(init),
+            _ => Err("rolling HDR10 child has no complete initialization".into()),
         }
     }
 
@@ -1779,6 +1851,7 @@ impl NativeSplitInventory {
                     object: entry.object,
                     incarnation_id: incarnation.to_owned(),
                     delivered: false,
+                    video_init: None,
                     report: entry.report,
                 },
             )
@@ -1904,6 +1977,17 @@ impl NativeSplitInventory {
         self.active_ids().is_some()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn owns_hdr10_picture_upgrade(&self) -> bool {
+        use plurx_core::transcode::split_master::VideoRange;
+        self.project_unprocessed
+            && self.active_ids().is_some_and(|ids| {
+                ids.video_facts.as_ref().is_some_and(|video| {
+                    video.range == VideoRange::Pq && video.codec.starts_with("hvc1.")
+                })
+            })
+    }
+
     pub(crate) fn writer_owns_layout(&self) -> bool {
         self.writer_owns_layout
             .load(std::sync::atomic::Ordering::Acquire)
@@ -2016,21 +2100,21 @@ impl NativeSplitInventory {
         index: u64,
         attempt: u64,
         incarnation_id: String,
-        object: &str,
-        report: plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
-        bytes: i64,
+        prepared: PreparedNativeFelObject,
+        video_init: Option<String>,
     ) -> bool {
         let mut entries = self.rendered_fel.lock().expect("split FEL inventory");
         let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(index) else {
             return false;
         };
         entry.insert(NativeSplitFelReport {
-            bytes,
+            bytes: prepared.bytes,
             attempt,
-            object: object.to_owned(),
+            object: prepared.object,
             incarnation_id,
             delivered: false,
-            report,
+            video_init,
+            report: prepared.report,
         });
         true
     }
@@ -2039,6 +2123,22 @@ impl NativeSplitInventory {
         let entries = self.rendered_fel.lock().expect("split FEL inventory");
         let entry = entries.get(&index)?;
         (entry.attempt == attempt).then(|| entry.object.clone())
+    }
+
+    pub(crate) fn fel_video_init(&self, index: u64, attempt: u64) -> Option<String> {
+        let entries = self.rendered_fel.lock().expect("split FEL inventory");
+        let entry = entries
+            .get(&index)
+            .filter(|entry| entry.attempt == attempt)?;
+        entry.video_init.clone()
+    }
+
+    pub(crate) fn owns_fel_video_init(&self, init: &str, attempt: u64) -> bool {
+        self.rendered_fel
+            .lock()
+            .expect("split FEL inventory")
+            .values()
+            .any(|entry| entry.attempt == attempt && entry.video_init.as_deref() == Some(init))
     }
 
     pub(crate) fn mark_fel_delivered(&self, index: u64, attempt: u64) {
@@ -3144,11 +3244,12 @@ impl CopyPublicationSink for SessionDir {
         fragment: &fmp4::Fragment,
     ) -> Result<(), &'static str> {
         #[cfg(target_os = "linux")]
-        if let Some(split) = self
-            .split_inventory
-            .as_ref()
-            .filter(|split| split.resume_clock_required)
-        {
+        if let Some(split) = self.split_inventory.as_ref().filter(|split| {
+            split.resume_clock_required
+                || (split.project_unprocessed
+                    && self.picture_clock.is_some()
+                    && self.hdr10plus.is_none())
+        }) {
             let clock = match self.picture_clock.take() {
                 Some(mut pipe) => {
                     pipe.observe(init, fragment, split.native_cra_resume.as_ref())
@@ -3173,6 +3274,11 @@ impl CopyPublicationSink for SessionDir {
                     let _ = split.source_clock.set(clock);
                 }
                 Err(reason) => {
+                    if !split.resume_clock_required {
+                        // The ordinary split is already usable. Only its later
+                        // picture upgrade depends on this optional witness.
+                        return Ok(());
+                    }
                     if split.refuse_native_cra(reason) {
                         return Err(reason);
                     }

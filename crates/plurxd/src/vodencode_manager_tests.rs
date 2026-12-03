@@ -1361,7 +1361,7 @@ async fn admit_native_processed_window_control(
         root,
         ..
     } = manager
-        .prepare_processed_upgrade("native-sdr-control", &request, &recovery, false)
+        .prepare_processed_upgrade("native-sdr-control", &request, &recovery, false, false)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("no processed candidate for this actual source and destination")?;

@@ -177,19 +177,11 @@ impl VerifiedWindow {
 
 #[cfg(target_os = "linux")]
 impl NativeFelWindow {
-    fn package_splice_window(
+    fn video_for_splice(
         &self,
-        format: &plurx_core::fmp4::video_splice::SpliceVideoFormat,
-        copy_static: &plurx_core::fmp4::video_splice::CopyStaticMetadata,
-        times: &[plurx_core::fmp4::video_splice::CopyPictureTime],
-        copy_timescale: u32,
-        decode_start: u64,
         sequence: u32,
-    ) -> Result<plurx_core::fmp4::Fragment, String> {
-        use plurx_core::fmp4::{
-            track_projection::CopyTrackProjection, video_splice::SpliceBoundary, FragmentReader,
-            Unit,
-        };
+    ) -> Result<(plurx_core::fmp4::Init, plurx_core::fmp4::Fragment), String> {
+        use plurx_core::fmp4::{track_projection::CopyTrackProjection, FragmentReader, Unit};
         let media_error = |error: plurx_core::fmp4::Fmp4Error| error.to_string();
         let mut reader = FragmentReader::new();
         reader.reject_reinitialization();
@@ -207,16 +199,30 @@ impl NativeFelWindow {
         {
             return Err("FEL splice window contains unexpected objects".into());
         }
-        let (video_init, video) = if init.tracks.len() == 1 {
-            (init, fragment)
+        if init.tracks.len() == 1 {
+            Ok((init, fragment))
         } else {
             let split = CopyTrackProjection::new(init).map_err(media_error)?;
             let video = split
                 .segment(&fragment.bytes, sequence)
                 .map_err(media_error)?
                 .video;
-            (split.video_init().clone(), video)
-        };
+            Ok((split.video_init().clone(), video))
+        }
+    }
+
+    fn package_splice_window(
+        &self,
+        format: &plurx_core::fmp4::video_splice::SpliceVideoFormat,
+        copy_static: &plurx_core::fmp4::video_splice::CopyStaticMetadata,
+        times: &[plurx_core::fmp4::video_splice::CopyPictureTime],
+        copy_timescale: u32,
+        decode_start: u64,
+        sequence: u32,
+    ) -> Result<plurx_core::fmp4::Fragment, String> {
+        use plurx_core::fmp4::video_splice::SpliceBoundary;
+        let media_error = |error: plurx_core::fmp4::Fmp4Error| error.to_string();
+        let (video_init, video) = self.video_for_splice(sequence)?;
         format
             .admit(&video_init)
             .map_err(media_error)?
@@ -231,6 +237,34 @@ impl NativeFelWindow {
             )
             .map_err(media_error)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn matched_fel_picture_times(
+    windows: &[NativeFelWindow],
+    ordinary: &plurx_core::fmp4::Fragment,
+    ordinary_video: &plurx_core::fmp4::Track,
+    sample_count: usize,
+) -> Result<Vec<plurx_core::fmp4::video_splice::CopyPictureTime>, String> {
+    let mut digests = Vec::new();
+    let mut previous: Option<&plurx_core::transcode::dv_processing::DvFrameKey> = None;
+    for (key, witness) in windows.iter().flat_map(|window| &window.pictures) {
+        if let Some(old) = previous {
+            if old.absolute_video_index != key.absolute_video_index
+                || old.continuity_epoch != key.continuity_epoch
+                || old.display_ordinal.checked_add(1) != Some(key.display_ordinal)
+            {
+                return Err("FEL splice windows do not cover consecutive source pictures".into());
+            }
+        }
+        previous = Some(key);
+        digests.push(*witness);
+    }
+    if digests.len() != sample_count {
+        return Err("FEL windows do not cover the whole ordinary video segment".into());
+    }
+    plurx_core::fmp4::video_splice::match_splice_pictures(ordinary, ordinary_video, &digests)
+        .map_err(|error| error.to_string())
 }
 
 /// Author a replacement for one entire unpublished rolling segment. The
@@ -253,26 +287,12 @@ pub(crate) fn package_fel_segment(
         .track(output.id)
         .ok_or("FEL splice has no corresponding ordinary video extent")?;
     let mut decode_start = copy_extent.base_decode_time;
-    let mut digests = Vec::new();
-    let mut previous: Option<&plurx_core::transcode::dv_processing::DvFrameKey> = None;
-    for (key, witness) in windows.iter().flat_map(|window| &window.pictures) {
-        if let Some(old) = previous {
-            if old.absolute_video_index != key.absolute_video_index
-                || old.continuity_epoch != key.continuity_epoch
-                || old.display_ordinal.checked_add(1) != Some(key.display_ordinal)
-            {
-                return Err("FEL splice windows do not cover consecutive source pictures".into());
-            }
-        }
-        previous = Some(key);
-        digests.push(*witness);
-    }
-    if digests.len() != copy_extent.sample_count() {
-        return Err("FEL windows do not cover the whole ordinary video segment".into());
-    }
-    let times =
-        plurx_core::fmp4::video_splice::match_splice_pictures(ordinary, ordinary_video, &digests)
-            .map_err(|error| error.to_string())?;
+    let times = matched_fel_picture_times(
+        windows,
+        ordinary,
+        ordinary_video,
+        copy_extent.sample_count(),
+    )?;
     let copy_static =
         plurx_core::fmp4::video_splice::CopyStaticMetadata::of(ordinary, ordinary_video)
             .map_err(|error| error.to_string())?;
@@ -308,6 +328,66 @@ pub(crate) fn package_fel_segment(
         return Err("FEL replacement moved the ordinary decode end".into());
     }
     Ok(bytes)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn package_hdr10_fel_segment(
+    windows: &[NativeFelWindow],
+    ordinary_init: &plurx_core::fmp4::Init,
+    ordinary: &plurx_core::fmp4::Fragment,
+    sequence: u32,
+) -> Result<(plurx_core::fmp4::Init, Vec<u8>), String> {
+    use plurx_core::fmp4::video_splice::Hdr10SpliceFormat;
+
+    let ordinary_video = ordinary_init
+        .video()
+        .ok_or("HDR10 copy has no video track")?;
+    let extent = ordinary
+        .track(ordinary_video.id)
+        .ok_or("HDR10 splice has no ordinary video extent")?;
+    let times =
+        matched_fel_picture_times(windows, ordinary, ordinary_video, extent.sample_count())?;
+    let mut decode_start = extent.base_decode_time;
+    let mut consumed = 0;
+    let mut bytes = Vec::new();
+    let mut format = None;
+    for (ordinal, window) in windows.iter().enumerate() {
+        let sequence = u32::try_from(ordinal)
+            .ok()
+            .and_then(|ordinal| sequence.checked_add(ordinal))
+            .ok_or("HDR10 splice fragment sequence overflows")?;
+        let (producer, video) = window.video_for_splice(sequence)?;
+        if format.is_none() {
+            format = Some(
+                Hdr10SpliceFormat::new(ordinary_init, &producer)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let format = format
+            .as_ref()
+            .expect("first HDR10 fragment establishes the format");
+        let end = consumed + window.pictures.len();
+        let fragment = format
+            .fragment_at_copy_times(
+                &producer,
+                &video,
+                &times[consumed..end],
+                ordinary_video.timescale,
+                decode_start,
+                sequence,
+            )
+            .map_err(|error| error.to_string())?;
+        decode_start = decode_start
+            .checked_add(fragment.tracks[0].duration())
+            .ok_or("HDR10 splice decode clock overflows")?;
+        bytes.extend_from_slice(&fragment.bytes);
+        consumed = end;
+    }
+    if extent.base_decode_time.checked_add(extent.duration()) != Some(decode_start) {
+        return Err("HDR10 splice moved the ordinary decode end".into());
+    }
+    let format = format.ok_or("HDR10 splice has no verified media")?;
+    Ok((format.init().clone(), bytes))
 }
 
 #[cfg(target_os = "linux")]

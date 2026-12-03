@@ -3,6 +3,7 @@ use crate::vodserve::StagedProcessedPredecessor;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
+    hdr10_pictures_only: bool,
     #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
     #[cfg(target_os = "linux")]
@@ -2812,9 +2813,23 @@ impl TranscodeManager {
         request: &SessionRequest,
         recovery: &SessionRecoveryIdentity,
         hdr10_intent: bool,
+        hdr10_pictures_only: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
-        self.prepare_processed_upgrade_before(session_id, request, recovery, hdr10_intent, None)
-            .await
+        let Some(ask) = request.processed_upgrade_ask() else {
+            return Ok(None);
+        };
+        self.prepare_processed_upgrade_with_source(
+            session_id,
+            request,
+            recovery,
+            hdr10_intent,
+            &ask,
+            None,
+            None,
+            None,
+            hdr10_pictures_only,
+        )
+        .await
     }
 
     /// `peer_cutoff` is an original peer preparation's continuous deadline and
@@ -2843,6 +2858,7 @@ impl TranscodeManager {
             None,
             None,
             peer_cutoff,
+            false,
         )
         .await
     }
@@ -2883,6 +2899,7 @@ impl TranscodeManager {
                 }),
                 Some(deadline),
                 None,
+                false,
             )
             .await?
             .ok_or("Source processed upgrade no longer applies")?;
@@ -2906,6 +2923,7 @@ impl TranscodeManager {
             &plurx_core::cluster::clock::ContinuousDeadline,
             &std::sync::atomic::AtomicBool,
         )>,
+        hdr10_pictures_only: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -2918,6 +2936,7 @@ impl TranscodeManager {
                 source,
                 source_deadline,
                 peer_cutoff,
+                hdr10_pictures_only,
             );
             Ok(None)
         }
@@ -2968,6 +2987,9 @@ impl TranscodeManager {
                 return Ok(None);
             };
             let profile81 = destination == DvDestination::Profile81;
+            if hdr10_pictures_only && destination != DvDestination::Hdr10 {
+                return Ok(None);
+            }
             let caps = original
                 .canonical_caps
                 .as_ref()
@@ -3079,10 +3101,14 @@ impl TranscodeManager {
                 }
             });
             let source_evidence = source.as_ref().map(|input| (input.evidence, input.proof));
-            let reuse_scope = original
-                .catalog_query
-                .as_ref()
-                .and_then(|query| self.processed_hint_key(&planning, query));
+            let reuse_scope = if hdr10_pictures_only {
+                None
+            } else {
+                original
+                    .catalog_query
+                    .as_ref()
+                    .and_then(|query| self.processed_hint_key(&planning, query))
+            };
             let reused = if let Some(scope) = reuse_scope.filter(|_| !peer_preparation) {
                 let captured = if source.is_some() {
                     self.vod
@@ -3168,6 +3194,7 @@ impl TranscodeManager {
                             Some(super::planning_hwaccel_preference(&planning)),
                             Some(PreparedEncodingAdmission {
                                 permit: &mut credit,
+                                hdr10_pictures_only,
                                 deadline,
                                 original_cutoff: continuous,
                             }),
@@ -3561,6 +3588,9 @@ impl TranscodeManager {
         let hwaccel =
             hwaccel.or_else(|| plan.map(|plan| super::planning_hwaccel_preference(&plan.snapshot)));
         let processed_trial = prepared_admission.is_some();
+        let hdr10_pictures_only = prepared_admission
+            .as_ref()
+            .is_some_and(|admission| admission.hdr10_pictures_only);
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
             || processed_work.is_some() && (!processed_trial || source_evidence.is_none())
         {
@@ -4236,6 +4266,13 @@ impl TranscodeManager {
             .await?
         };
         note_phase("execution_decoder_plan", phase_started);
+        let plan = if hdr10_pictures_only {
+            options.audio = None;
+            options.audio_index = None;
+            plan.into_hdr10_splice_video().ok_or("prepared HDR10 trial has no picture-only recipe")?
+        } else {
+            plan
+        };
         // Encoding retains these execution options for publication and
         // diagnostics. Its graph must agree with the immutable plan.
         options.pipeline = plan.options().pipeline;

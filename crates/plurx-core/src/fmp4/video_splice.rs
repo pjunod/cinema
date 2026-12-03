@@ -4,7 +4,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub use super::video_splice_format::{
-    CopyStaticMetadata, SpliceBoundary, SpliceVideoFormat, SpliceVideoRendition,
+    admits_hdr10_splice_return, CopyStaticMetadata, Hdr10SpliceFormat, SpliceBoundary,
+    SpliceVideoFormat, SpliceVideoRendition,
 };
 
 use super::{
