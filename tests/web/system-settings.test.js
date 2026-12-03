@@ -235,3 +235,81 @@ test('Copy cleanup reports actual held charge and preserves unavailable inventor
   assert.match(invalid,/Reserved memory \(bytes\)<\/dt><dd>Unknown/);
   assert.match(card([{preparation_id:'missing'}]),/Reserved handles<\/dt><dd>Unknown/);
 });
+
+const known=value=>({state:'known',value});
+const unknown=value=>({state:'unknown',value});
+const GIB=1073741824;
+function admissionSys(overrides={},extra={}){
+  return {platform:'linux',node_id:'node-a',
+    resource_limits:{available_threads:known(8),cpu_ns_per_second:known(8e9),memory_ceiling_bytes:known(31.3*GIB),open_file_ceiling:known(1048576),age_ms:0},
+    resource_ownership:{state:'available',accounting:{held:0,unknown_held:0,used:{peak_memory_bytes:0},capacity:{cpu_ns_per_second:known(8e9),memory_bytes:known(Math.round(31.3*GIB)),handles:known(1048576),processes:known(4096),kernel_tasks:known(61440),scratch_bytes:known(212*GIB),hardware_slots:known(0),tuner_slots:known(0),...overrides}}},...extra};
+}
+test('Admission capacity shows six measured ceilings with sources and admits',()=>{
+  const h=harness(),html=h.systemAdmissionCapacityCard(admissionSys());
+  assert.equal((html.match(/data-admission-dimension=/g)||[]).length,6);
+  for(const text of ['8 cores','31.3 GiB','1,048,576','4,096','61,440','212 GiB','8 threads','MemTotal','NOFILE'])assert.ok(html.includes(text),text);
+  assert.match(html,/class="pill ok">Admitting</);
+  assert.match(html,/All six dimensions measured/);
+  assert.doesNotMatch(html,/role="status"|>Unknown<|NaN|undefined/);
+  assert.doesNotMatch(html,/hardware|tuner/i);
+});
+test('Admission capacity names an unknown dimension in red and lists every path it blocks',()=>{
+  const h=harness(),html=h.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
+  assert.match(html,/class="pill bad">Cannot admit: memory unknown</);
+  assert.match(html,/data-admission-dimension="memory"><td[^>]*>Memory<\/td><td[^>]*color:var\(--bad\)[^>]*>Unknown<\/td><td[^>]*>could not be read \(inaccessible\)/);
+  assert.match(html,/<div role="status"[^>]*><b>Memory is unknown, so this node refuses:<\/b>/);
+  assert.ok(html.includes('direct play · shared-library direct play · software VOD · adaptive streams · work from other nodes · native packaging'));
+  assert.match(html,/id="system-admission-refusals"><\/span>/,'counts only after the endpoint answers');
+  const two=h.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible'),handles:unknown('unbounded')}));
+  assert.match(two,/Cannot admit: memory, file handles unknown/);
+  assert.match(two,/Memory and file handles are unknown, so this node refuses/);
+  const unknownCpu=h.systemAdmissionCapacityCard(admissionSys({cpu_ns_per_second:unknown('stale')}));
+  assert.match(unknownCpu,/Cannot admit: CPU unknown/);
+  assert.match(unknownCpu,/CPU is unknown, so/);
+});
+test('Admission capacity is one muted line on macOS and claims nothing without a ledger',()=>{
+  const h=harness();
+  const mac=h.systemAdmissionCapacityCard(admissionSys({},{platform:'macos',resource_ownership:{state:'not_installed',accounting:null}}));
+  assert.match(mac,/<p class="muted">Not measured on macOS: the resource ledger is Linux-only by design\.<\/p>/);
+  assert.doesNotMatch(mac,/<table|role="status"|pill/);
+  const missing=h.systemAdmissionCapacityCard({platform:'linux',resource_ownership:{state:'accounting_unavailable',accounting:null}});
+  assert.match(missing,/Admission capacity is unavailable \(accounting unavailable\); no ceiling is implied/);
+  assert.doesNotMatch(missing,/Admitting|Cannot admit/);
+  assert.equal(h.systemAdmissionCapacityCard({platform:'linux'}),'');
+});
+test('Admission capacity sits above Resource ownership in the System panel',()=>{
+  const h=harness(),html=h.systemPanel({...fixture('linux'),...admissionSys()});
+  assert.ok(html.indexOf('Admission capacity')>0);
+  assert.ok(html.indexOf('Admission capacity')<html.indexOf('Resource ownership'));
+});
+test('Admission refusals come from this node only and tolerate an absent endpoint',async()=>{
+  const report={features:[
+    {id:'remote_placement',nodes:[{node_id:'node-a',outcomes:{placed:0,admission_refused:17},recent_refusals:[{unix:1764789720,reason:'admission_refused'},{unix:1764789000,reason:'admission_refused'}]},{node_id:'node-b',outcomes:{admission_refused:99},recent_refusals:[{unix:1,reason:'admission_refused'}]}]},
+    {id:'source_forward',nodes:[{node_id:'node-a',outcomes:{started:2,admission_refused:26},recent_refusals:[{unix:1764789500,reason:'failed'}]}]},
+  ]};
+  const h=harness();
+  assert.equal(JSON.stringify(h.admissionRefusalSummary(report,'node-a')),'{"count":43,"since":1764789000}');
+  assert.equal(h.admissionRefusalSummary(report,'node-c'),null);
+  assert.equal(h.admissionRefusalSummary(null,'node-a'),null);
+  const line=h.admissionRefusalsHtml({count:43,since:1764789000});
+  assert.match(line,/^Seen since \d\d:\d\d · 43 refusals\. <a href="#\/settings\/cluster\/cluster-features">Show recent refusals<\/a>$/);
+  assert.equal(h.admissionRefusalsHtml(null),'');
+  const mount={innerHTML:''};
+  const calls=[];
+  const page=harness({PAGE_RENDER_GENERATION:5,settingsCurrent:()=>true,document:{getElementById:id=>id==='system-admission-refusals'?mount:null},
+    api:async path=>{calls.push(path);return report;},queueMicrotask:fn=>fn()});
+  page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
+  page.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(calls,['/cluster/features'],'one read per render generation');
+  assert.match(mount.innerHTML,/43 refusals/);
+  const quiet={innerHTML:''};
+  const absent=harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,document:{getElementById:()=>quiet},
+    api:async()=>{const error=new Error('Not Found');error.status=404;throw error;},queueMicrotask:fn=>fn()});
+  absent.systemAdmissionCapacityCard(admissionSys({memory_bytes:unknown('inaccessible')}));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(quiet.innerHTML,'');
+  const healthy=[];
+  harness({PAGE_RENDER_GENERATION:1,settingsCurrent:()=>true,api:async path=>{healthy.push(path);return report;},queueMicrotask:fn=>fn()}).systemAdmissionCapacityCard(admissionSys());
+  assert.deepEqual(healthy,[],'no read when every dimension is known');
+});
