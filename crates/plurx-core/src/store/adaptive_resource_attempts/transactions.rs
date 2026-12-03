@@ -291,14 +291,7 @@ async fn readiness_with_trial_domain<B: Backend>(
     check_trial_domain: bool,
 ) -> Result<(AttemptSchemaReadiness, bool), StoreError> {
     let layout = store.attempt_layout().await?;
-    let sql="SELECT json_array(name,sql) AS payload FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*') ORDER BY name".to_owned();
-    let rows = store
-        .attempt_read(sql)
-        .await?
-        .into_iter()
-        .map(|row| serde_json::from_str::<(String, String)>(&row).map_err(|_| invalid()))
-        .collect::<Result<Vec<_>, _>>()?;
-    if !schema::verify_shape_for(&rows, layout, store.attempt_outage_fence()) {
+    if !verify_attempt_shape(store, layout).await? {
         return Ok((AttemptSchemaReadiness::Unavailable, false));
     }
     let ready = if check_trial_domain {
@@ -320,6 +313,21 @@ async fn readiness_with_trial_domain<B: Backend>(
         [value] if value == "1" => Ok((AttemptSchemaReadiness::Ready, false)),
         _ => Ok((AttemptSchemaReadiness::Unavailable, false)),
     }
+}
+
+async fn verify_attempt_shape<B: Backend>(store: &B, layout: Layout) -> Result<bool, StoreError> {
+    let sql="SELECT json_array(name,sql) AS payload FROM sqlite_master WHERE sql IS NOT NULL AND (name GLOB 'media_resource_*' OR tbl_name GLOB 'media_resource_*') ORDER BY name".to_owned();
+    let rows = store
+        .attempt_read(sql)
+        .await?
+        .into_iter()
+        .map(|row| serde_json::from_str::<(String, String)>(&row).map_err(|_| invalid()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(schema::verify_shape_for(
+        &rows,
+        layout,
+        store.attempt_outage_fence(),
+    ))
 }
 
 /// New ordinary claim callers must not reacquire an expired adaptive root.
@@ -567,20 +575,30 @@ impl Operation<'_> {
     }
 }
 
-async fn replay<B: Backend>(
-    store: &B,
-    operation: &Operation<'_>,
-) -> Result<Option<AttemptMutation>, StoreError> {
+fn history_by_id(operation: &Operation<'_>) -> String {
     let id = quote(&operation.context.operation_id.to_string());
-    let rows=store.attempt_read(format!("SELECT json_array(owner_key,request_id,request_incarnation_id,attempt_id,action,payload_digest) AS payload FROM media_resource_operations WHERE operation_id={id} UNION ALL SELECT json_array(owner_key,request_id,request_incarnation_id,attempt_id,action,payload_digest) AS payload FROM media_resource_close_operations WHERE operation_id={id}")).await?;
-    let expected = encode(&(
+    let receipt =
+        "json_array(owner_key,request_id,request_incarnation_id,attempt_id,action,payload_digest)";
+    format!("SELECT {receipt} AS payload FROM media_resource_operations WHERE operation_id={id} UNION ALL SELECT {receipt} AS payload FROM media_resource_close_operations WHERE operation_id={id}")
+}
+
+fn expected_receipt(operation: &Operation<'_>) -> Result<String, StoreError> {
+    encode(&(
         operation.binding.principal.owner_key(),
         &operation.binding.key.request_id,
         operation.binding.key.request_incarnation_id.to_string(),
         operation.key.attempt_id.to_string(),
         operation.durable_action(),
         &operation.payload,
-    ))?;
+    ))
+}
+
+async fn replay<B: Backend>(
+    store: &B,
+    operation: &Operation<'_>,
+) -> Result<Option<AttemptMutation>, StoreError> {
+    let rows = store.attempt_read(history_by_id(operation)).await?;
+    let expected = expected_receipt(operation)?;
     match rows.as_slice() {
         [] => Ok(None),
         [row] if row == &expected => Ok(Some(AttemptMutation::Replay(
@@ -856,6 +874,80 @@ pub(crate) async fn prepared<B: Backend>(
     execute(store, &operation, statements).await
 }
 
+#[derive(PartialEq, Eq)]
+enum WinnerReceipt {
+    Absent,
+    Exact,
+    Conflict,
+}
+
+struct WinnerSnapshot {
+    layout: Layout,
+    receipt: WinnerReceipt,
+    status: Option<RequestStatus>,
+}
+
+/// Read the exact operation receipt and guarded request in the same
+/// authority snapshot, on each side of the original Winner transaction.
+async fn winner_snapshot<B: Backend>(
+    store: &B,
+    operation: &Operation<'_>,
+) -> Result<Option<WinnerSnapshot>, StoreError> {
+    #[derive(serde::Deserialize)]
+    struct Projection {
+        receipt_count: u8,
+        receipt_matches: u8,
+        status: Option<String>,
+    }
+
+    let layout = store.attempt_layout().await?;
+    if !verify_attempt_shape(store, layout).await? {
+        return Ok(None);
+    }
+    let guard = schema::ready_guard_for(layout, store.attempt_outage_fence());
+    let history = history_by_id(operation);
+    let expected = quote(&expected_receipt(operation)?);
+    let request = request_predicate(operation.binding, "r");
+    let status = status_projection();
+    let rows = store.attempt_read(format!(
+        "WITH receipts AS ({history})
+         SELECT CASE WHEN ({guard}) THEN json_object(
+            'receipt_count', (SELECT count(*) FROM receipts),
+            'receipt_matches', EXISTS(SELECT 1 FROM receipts WHERE payload={expected}),
+            'status', nullif(printf('%s', (SELECT {status} FROM media_resource_requests r WHERE {request})), '')
+         ) ELSE 'unavailable' END AS payload"
+    )).await?;
+    let [row] = rows.as_slice() else {
+        return Err(invalid());
+    };
+    if row == "unavailable" {
+        return Ok(None);
+    }
+    let row: Projection = serde_json::from_str(row).map_err(|_| invalid())?;
+    let receipt = match (row.receipt_count, row.receipt_matches) {
+        (0, 0) => WinnerReceipt::Absent,
+        (1, 1) => WinnerReceipt::Exact,
+        (1, 0) => WinnerReceipt::Conflict,
+        _ => return Err(invalid()),
+    };
+    let status = if receipt == WinnerReceipt::Conflict {
+        None
+    } else {
+        row.status.as_deref().map(decode_status).transpose()?
+    };
+    if status.as_ref().is_some_and(|status| {
+        status.binding.key != operation.binding.key
+            || status.binding.principal != operation.binding.principal
+    }) {
+        return Err(invalid());
+    }
+    Ok(Some(WinnerSnapshot {
+        layout,
+        receipt,
+        status,
+    }))
+}
+
 pub(crate) async fn winner<B: Backend>(
     store: &B,
     input: &WinnerSelection,
@@ -868,10 +960,30 @@ pub(crate) async fn winner<B: Backend>(
         action: "winner",
         payload: payload("winner", input)?,
     };
-    if let Some(result) = admit(store, &operation).await? {
-        return Ok(result);
+    operation.validate()?;
+    if !input
+        .binding
+        .principal
+        .local_user_id()
+        .is_some_and(|id| id > 0)
+    {
+        return Ok(AttemptMutation::Refused(
+            AttemptRefusal::UnsupportedPrincipal,
+        ));
     }
-    let Some(current) = status(store, &input.binding.key, &input.binding.principal).await? else {
+    let preflight_started = std::time::Instant::now();
+    let Some(before) = winner_snapshot(store, &operation).await? else {
+        return Ok(AttemptMutation::Refused(AttemptRefusal::UnsupportedSchema));
+    };
+    let preflight_ms = preflight_started.elapsed().as_millis();
+    match before.receipt {
+        WinnerReceipt::Exact => {
+            return Ok(AttemptMutation::Replay(before.status.ok_or_else(invalid)?));
+        }
+        WinnerReceipt::Conflict => return Ok(AttemptMutation::Refused(AttemptRefusal::Conflict)),
+        WinnerReceipt::Absent => {}
+    }
+    let Some(current) = before.status else {
         return Ok(AttemptMutation::Refused(AttemptRefusal::StaleBinding));
     };
     if current.binding != input.binding {
@@ -900,8 +1012,7 @@ pub(crate) async fn winner<B: Backend>(
     if input.context.now_ms >= input.worker.prepared_expires_at_ms {
         return Ok(AttemptMutation::Refused(AttemptRefusal::Expired));
     }
-    let layout = store.attempt_layout().await?;
-    let mut statements = operation.open(layout, store.attempt_outage_fence())?;
+    let mut statements = operation.open(before.layout, store.attempt_outage_fence())?;
     statements.push(schema::assertion(&format!("({}) AND ({}) AND EXISTS(SELECT 1 FROM media_resource_requests r WHERE {} AND r.winner_attempt_id IS NULL AND r.disposition='open') AND EXISTS(SELECT 1 FROM media_resource_attempts WHERE attempt_id={} AND phase='prepared' AND worker_json={}) AND NOT EXISTS(SELECT 1 FROM media_resource_attempts a WHERE {} AND a.sequence=9223372036854775807)",exact_request(&operation)?,exact_attempt(&operation)?,request_predicate(&input.binding,"r"),quote(&input.key.attempt_id.to_string()),quote(&encode(&input.worker)?),request_predicate(&input.binding,"a"))));
     statements.push(advance_request(
         &operation,
@@ -914,7 +1025,25 @@ pub(crate) async fn winner<B: Backend>(
     // Losing is a retained cleanup obligation, not a resource refund.
     statements.push(format!("UPDATE media_resource_attempts AS a SET phase='losing',sequence=sequence+1,last_operation_id={},last_payload_digest={},updated_at_ms={} WHERE {} AND a.attempt_id!={} AND a.phase!='closed'",quote(&input.context.operation_id.to_string()),quote(&operation.payload),input.context.now_ms,request_predicate(&input.binding,"a"),quote(&input.key.attempt_id.to_string())));
     statements.push(schema::assertion(&format!("NOT EXISTS(SELECT 1 FROM media_resource_attempts a WHERE {} AND a.attempt_id!={} AND a.phase NOT IN('losing','closed'))",request_predicate(&input.binding,"a"),quote(&input.key.attempt_id.to_string()))));
-    execute(store, &operation, statements).await
+    operation.finish(&mut statements)?;
+    let transaction_started = std::time::Instant::now();
+    store.attempt_transaction(statements).await?;
+    let transaction_ms = transaction_started.elapsed().as_millis();
+    let readback_started = std::time::Instant::now();
+    let after = winner_snapshot(store, &operation).await?;
+    tracing::debug!(
+        attempt_id = %input.key.attempt_id,
+        preflight_ms,
+        transaction_ms,
+        readback_ms = readback_started.elapsed().as_millis(),
+        "read back the durable adaptive Winner"
+    );
+    let after = after
+        .filter(|snapshot| snapshot.receipt == WinnerReceipt::Exact)
+        .ok_or_else(|| {
+            StoreError::Database("adaptive operation acknowledgement did not settle".into())
+        })?;
+    Ok(AttemptMutation::Applied(after.status.ok_or_else(invalid)?))
 }
 
 pub(crate) async fn fence<B: Backend>(

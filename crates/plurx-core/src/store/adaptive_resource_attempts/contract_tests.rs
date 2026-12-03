@@ -411,6 +411,22 @@ async fn two_attempts_have_one_winner_and_no_partial_activation() {
         );
         assert_eq!(won.winner_attempt_id, Some(fixture.claim.key.attempt_id));
         assert_eq!(won.attempts[1].phase, AttemptPhase::Losing);
+        assert_eq!(
+            store
+                .select_adaptive_winner(&selection)
+                .await
+                .expect("exact Winner retry"),
+            AttemptMutation::Replay(won.clone())
+        );
+        let mut changed = selection.clone();
+        changed.context.now_ms += 1;
+        assert_eq!(
+            store
+                .select_adaptive_winner(&changed)
+                .await
+                .expect("conflicting Winner operation"),
+            AttemptMutation::Refused(AttemptRefusal::Conflict)
+        );
         assert!(store
             .media_session_route_for_playback(
                 &fixture.claim.binding.principal,
