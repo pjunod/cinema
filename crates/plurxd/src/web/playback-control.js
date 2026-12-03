@@ -328,6 +328,7 @@
       this.clearTimer = value.clearTimer || cancelDefault;
       this.now = value.now || defaultNow;
       this.onExchange = typeof value.onExchange === "function" ? value.onExchange : function () {};
+      this.onAuthorityLost = typeof value.onAuthorityLost === "function" ? value.onAuthorityLost : function () {};
       this.sequence = 0;
       this.acceptedSequence = 0;
       this.inFlight = false;
@@ -502,6 +503,7 @@
             || (response.action.type === "terminal"
               && sameAttachment(requestCapture, this.capture()))) {
           this.stop();
+          this.onAuthorityLost();
           return;
         }
       } catch (error) {
@@ -524,6 +526,7 @@
             || (status === 503 && ["control_unavailable", "serving_fenced"].includes(reportedError.code));
           const retryableTransport = status === 408 || status === 0 || !Number.isFinite(status);
           if (ownerChanged) {
+            this.onAuthorityLost();
             this.nextAllowedAt = this.now() + retryDelay(reportedError, MIN_EXCHANGE_MS);
           } else if (!terminalProtocolError && (retryableControl || retryableTransport)) {
             this.retryRequest = request;
@@ -532,6 +535,7 @@
             this.nextAllowedAt = this.now() + retryDelay(reportedError, fallback);
           } else if (status !== 410 || sameAttachment(requestCapture, this.capture())) {
             this.stop();
+            this.onAuthorityLost();
           } else {
             // Definitive death belongs to the old attachment, including any
             // retry it left queued. The successor keeps its whole capture.

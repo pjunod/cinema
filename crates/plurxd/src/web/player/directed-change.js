@@ -755,8 +755,8 @@ async function applyReadySubtitleRevision(player,index,revision){
   track.mode="showing";
   player._subOff=off;
 }
-function startPlaybackControl(v,p,bootstrap){
-  stopPlaybackControl(p);
+function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
+  stopPlaybackControl(p,keepEnhancementStatus);
   p.controlLastRequest=null;
   p.controlLastResponse=null;
   p.controlLastExchangeAt=null;
@@ -784,6 +784,10 @@ function startPlaybackControl(v,p,bootstrap){
       capture,
       send:(url,body,signal)=>sendPlaybackControl(url,body,signal,
         p.controlReporter===reporter&&p.mediaAttachment===attachment?candidateLinkReceipt(p,p.fileId):null),
+      onAuthorityLost:()=>{
+        if(p.controlReporter===reporter&&p.mediaAttachment===attachment)
+          clearEffectiveProcessing(p);
+      },
       onExchange:({request,response,error,capture:captured})=>{
         if(continueStoppingPlaybackControl(p,reporter,v,request,response,captured)) return;
         if(!playbackOwnsAttachedMedia(p,true)||p.controlReporter!==reporter
@@ -821,12 +825,19 @@ function startPlaybackControl(v,p,bootstrap){
           const skip=processingSkipFromWire(response?.processing_skip,reporter.bootstrap.generation);
           const skipChanged=JSON.stringify(p.processingSkip)!==JSON.stringify(skip);
           p.processingSkip=skip;
-          // An active report ends the pending stage even before the owner
-          // drops it: the picture the chip promised is on screen.
-          const status=processing||typeof enhancementStatusFromWire!=="function"?null
-            :enhancementStatusFromWire(response?.enhancement_status,reporter.bootstrap.generation);
+          // A reply can omit a stage while the verified successor is being
+          // handed over. The current reporter still owns the pending chip.
+          const received=typeof enhancementStatusFromWire==="function"
+            ?enhancementStatusFromWire(response?.enhancement_status,reporter.bootstrap.generation):null;
+          const expectsFel=p.enhancement?.el_kind==="fel"||!!p.enhancement?.active?.includes("FEL");
+          const previous=p.enhancementStatusIntent===captured.intentGeneration?p.enhancementStatus:null;
+          const status=response?.action?.type==="terminal"||request.demand==="end"
+            ||Number(error?.status)===410
+            ||typeof nextEnhancementStatus!=="function"?null
+            :nextEnhancementStatus(previous,received,processing,expectsFel,!!response);
           const statusChanged=JSON.stringify(p.enhancementStatus||null)!==JSON.stringify(status);
           p.enhancementStatus=status;
+          p.enhancementStatusIntent=status?captured.intentGeneration:null;
           if((processingChanged||skipChanged||statusChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
         }
         p.controlLastRequest=request;
