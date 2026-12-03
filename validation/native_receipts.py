@@ -120,8 +120,9 @@ BUILD_SPECS = {
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # The HDR10+ row and pending-enhancement chip add Node tests.
-    # The reviewed Rust recipes explicitly select cluster support where required.
-    'Makefile': 'ea0b8af05fc5450f9130a485d482ac2ef5c075fb5af446c90669fef3ab0e9706',
+    # Reviewed Rust recipes select cluster support where required.
+    # PR #2179 also runs the Google TV feature gate in the Android recipes.
+    'Makefile': '79f50faa3ce7da1171b87cc574c995eb77464d8d764c381b3b746458663e3b26',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

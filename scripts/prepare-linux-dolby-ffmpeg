@@ -20,6 +20,14 @@ MAT_PATCH = "0002-preserve-pending-truehd-mat.patch"
 MAT_PATCH_SHA256 = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
 HLS_SEEK_PATCH = "0003-anchor-hls-seeks-to-first-output-packet.patch"
 HLS_SEEK_PATCH_SHA256 = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
+DOVI_SPLIT_PATCHES = {
+    "0004-backport-dovi-split-bitstream-filter.patch":
+        "9afd2adf8d4f1f4dac0d9991ef7071a5343f64ceff1408f5887d2e8d9e8fe1d5",
+    "0005-check-length-of-split-NAL-units.patch":
+        "65960b05916664884e77a40ce2b1f494fffb96468aa1db7f4d56f48da79e861d",
+    "0006-use-upstream-HEVC-configuration-packet-side-data.patch":
+        "8a3c404464b749c8cfc084200efd3bf1f86071306162f07d58dae64817deaf26",
+}
 
 
 def digest(path):
@@ -38,6 +46,10 @@ def prepare(archive, output):
         raise ValueError("pinned TrueHD MAT patch checksum mismatch")
     if digest(hls_seek) != HLS_SEEK_PATCH_SHA256:
         raise ValueError("pinned HLS seek patch checksum mismatch")
+    for name, expected in DOVI_SPLIT_PATCHES.items():
+        if digest(local_patches / name) != expected:
+            raise ValueError(f"pinned Dolby Vision splitter patch checksum mismatch: {name}")
+    cinema_patches = [dolby, mat, hls_seek, *(local_patches / name for name in DOVI_SPLIT_PATCHES)]
     repo = Path(__file__).resolve().parent.parent
     if not output.is_absolute():
         raise ValueError("output must be a new absolute private directory")
@@ -70,9 +82,9 @@ def prepare(archive, output):
     for line in (source / "debian/patches/series").read_text().splitlines():
         if line.strip() and not line.startswith("#"):
             patches.append(source / "debian/patches" / line.split()[0])
-    for patch in (dolby, mat, hls_seek):
+    for patch in cinema_patches:
         shutil.copyfile(patch, offer / patch.name)
-    for patch in [*patches, dolby, mat, hls_seek]:
+    for patch in [*patches, *cinema_patches]:
         subprocess.run(["patch", "-p1", "-E", "--batch", "--forward", "-i", str(patch.resolve())],
                        cwd=source, check=True, stdout=subprocess.DEVNULL)
     entry = output / "build-in-upstream-image.sh"
@@ -122,6 +134,7 @@ esac
              "upstream_quilt": {p.name: digest(p) for p in patches},
              "local_patch_sha256": digest(dolby), "mat_eof_patch_sha256": MAT_PATCH_SHA256,
              "hls_seek_patch_sha256": HLS_SEEK_PATCH_SHA256,
+             "dovi_split_patch_sha256": DOVI_SPLIT_PATCHES,
              "jobs": 2,
              "preparer_sha256": digest(Path(__file__)),
              "strict_contract": ["-xerror", "-strict_dovi 1", "-err_detect explode",

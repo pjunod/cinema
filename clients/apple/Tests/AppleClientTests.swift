@@ -8423,7 +8423,10 @@ final class AppleClientTests: XCTestCase {
                     XCTAssertTrue(document.video.allSatisfy { $0.present == expectedPresent })
                     XCTAssertEqual(document.display.hdr, displayHDR)
                     XCTAssertEqual(document.dvTransport, "hls")
-                    XCTAssertEqual(document.transports, ["progressive", "hls", SharedPlaybackTimeline.capability])
+                    XCTAssertEqual(
+                        document.transports,
+                        ["progressive", "hls", SharedPlaybackTimeline.capability, SplitHLSAudio.capability]
+                    )
                     XCTAssertFalse(document.transports.contains { $0.hasPrefix("plurx-internal-relay-") })
                     XCTAssertEqual(document.progressiveHevcSampleEntries, hevc ? ["hvc1"] : nil)
                     XCTAssertEqual(document.learnedLimits, [])

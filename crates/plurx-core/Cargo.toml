@@ -99,7 +99,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zeroize = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "runtime", "cranelift"] }
+rayon = "1.12"
+wasmtime = { version = "=50.0.0", default-features = false, features = ["std", "runtime", "cranelift", "parallel-compilation"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
