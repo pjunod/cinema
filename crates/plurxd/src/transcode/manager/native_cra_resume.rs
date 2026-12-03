@@ -218,7 +218,11 @@ impl Drop for PreviewInput {
             runtime.spawn(async move {
                 let _permit = permit;
                 if let Err(error) = source.close_and_wait().await {
-                    tracing::warn!(%error, "timed-out native CRA Resume input is still settling");
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        %error,
+                        "timed-out native CRA Resume input is still settling"
+                    );
                 }
             });
         }
