@@ -1281,18 +1281,25 @@ impl FencedPublicationStore for HiqliteAuthStore {
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<bool, StoreError> {
-        use crate::store::tmdb_match::{clear_match_ratings, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
+        use crate::store::tmdb_match::{MATCHED_RATING_ROWS, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
 
-        let fence = "AND EXISTS (SELECT 1 FROM job_leases
-            WHERE resource = $5 AND owner_node_id = $6 AND fence = $7
-              AND revision = $8 AND expires_at_ms = $9)";
         let mut statements = Vec::new();
-        for table in [
-            "library_annotations_ratings",
-            "library_annotations_rating_fetches",
+        for sql in [
+            format!(
+                "{REPLACE_MATCH} AND EXISTS (SELECT 1 FROM job_leases
+                WHERE resource = $5 AND owner_node_id = $6 AND fence = $7
+                  AND revision = $8 AND expires_at_ms = $9))
+                DELETE FROM library_annotations_ratings {MATCHED_RATING_ROWS}"
+            ),
+            format!(
+                "{REPLACE_MATCH} AND EXISTS (SELECT 1 FROM job_leases
+                WHERE resource = $5 AND owner_node_id = $6 AND fence = $7
+                  AND revision = $8 AND expires_at_ms = $9))
+                DELETE FROM library_annotations_rating_fetches {MATCHED_RATING_ROWS}"
+            ),
         ] {
             statements.push((
-                clear_match_ratings(table, fence),
+                sql,
                 params![
                     change.item_id,
                     change.library_id,

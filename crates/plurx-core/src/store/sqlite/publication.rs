@@ -201,7 +201,7 @@ impl FencedPublicationStore for SqliteStore {
         lease: &Lease,
         replacement: &Lease,
     ) -> Result<bool, StoreError> {
-        use crate::store::tmdb_match::{clear_match_ratings, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
+        use crate::store::tmdb_match::{MATCHED_RATING_ROWS, REPLACE_MATCH, REPLACE_MATCH_UPDATE};
 
         let change = change.clone();
         self.with_fenced_conn(lease, replacement, move |conn| {
@@ -211,7 +211,7 @@ impl FencedPublicationStore for SqliteStore {
                 "library_annotations_rating_fetches",
             ] {
                 conn.execute(
-                    &clear_match_ratings(table, ""),
+                    &format!("{REPLACE_MATCH}) DELETE FROM {table} {MATCHED_RATING_ROWS}"),
                     params![
                         change.item_id,
                         change.library_id,
