@@ -913,6 +913,10 @@ pub(super) fn finish_upgrade_run(
     if run.displaced(outcome) {
         outcome = "displaced";
         run.wait_again(intent);
+    } else if outcome == "not_applicable" {
+        // Report the end of this trial while its claim still owns the exact
+        // session. A moved or cancelled claim cannot publish a refusal.
+        run.skipped("the current play did not produce an eligible enhancement stream");
     }
     crate::playback_control::record_processed_upgrade(outcome);
     drop(run);

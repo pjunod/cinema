@@ -308,6 +308,28 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
 
 }
 
+#[tokio::test]
+async fn a_trial_without_an_eligible_stream_reports_its_decline() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-no-stream");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| std::future::ready(Ok(None)),
+    )
+    .await;
+    assert_eq!(outcome, "not_applicable");
+    super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    let status = super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+        .expect("the actual session receives the terminal stage");
+    assert_eq!(status.stage, "declined");
+    assert!(status.reason.is_some());
+    super::processed_upgrade::cancel_for_session(&session_id);
+}
+
 /// A worker whose one reconstruction slot is busy with another playback has
 /// not judged this session. The upgrade waits for a later rendering exchange,
 /// the way a held preparation slot does, instead of being skipped for good.
