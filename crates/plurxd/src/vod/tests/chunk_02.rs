@@ -3160,6 +3160,85 @@ async fn status_describes_vod_without_touching_its_idle_lease() {
 }
 
 #[tokio::test]
+async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_attachment() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let rendition = synthetic_rendition(base.path()).await;
+    let session_id = "prepared-interval";
+    let incarnation = "prepared-owner";
+    insert_control_session(&serve, session_id, Arc::clone(&rendition), Instant::now()).await;
+    let owner = serve
+        .hls_facts(session_id)
+        .await
+        .expect("attachment facts")
+        .response_owner;
+    assert!(
+        serve
+            .mark_prepared_incarnation_for_owner(session_id, &owner, incarnation, false)
+            .await
+    );
+    let first = rendition.plan.entry(20).expect("first entry");
+    let last = rendition.plan.entry(22).expect("third entry");
+    let start_ms = (first.start_ticks * 1_000).div_ceil(u64::from(rendition.plan.timescale)) as i64;
+    let end_ms = ticks_to_ms(last.end_ticks(), rendition.plan.timescale);
+    let ready =
+        || serve.prepared_interval_is_ready(session_id, &owner, incarnation, start_ms..end_ms);
+
+    {
+        let mut manifest = rendition.manifest.lock().await;
+        for index in [20, 22] {
+            rendition
+                .dir
+                .materialize(&mut manifest, index, b"fixture-segment", now_ms())
+                .await
+                .expect("write fixture segment");
+        }
+    }
+    rendition
+        .dir
+        .write_init(b"fixture-init")
+        .await
+        .expect("init");
+    assert!(!ready().await, "an island beyond a gap supplies no runway");
+    {
+        let mut manifest = rendition.manifest.lock().await;
+        assert!(manifest.materialize(21, 15, now_ms()));
+    }
+    assert!(!ready().await, "a missing payload cannot prove readiness");
+    tokio::fs::write(
+        rendition.dir.path().join(segment_name(21)),
+        b"fixture-segment",
+    )
+    .await
+    .expect("write missing payload");
+    assert!(ready().await, "no client demand or reads are necessary");
+    tokio::fs::remove_file(rendition.dir.path().join(INIT_NAME))
+        .await
+        .expect("remove init");
+    assert!(!ready().await, "segments require their initialization object");
+    rendition
+        .dir
+        .write_init(b"fixture-init")
+        .await
+        .expect("restore init");
+
+    // Simulate reattachment of the same public ID and cached rendition, even
+    // if a later attachment were marked with the same durable incarnation.
+    insert_control_session(&serve, session_id, Arc::clone(&rendition), Instant::now()).await;
+    let replacement = serve
+        .hls_facts(session_id)
+        .await
+        .expect("replacement facts")
+        .response_owner;
+    assert!(
+        serve
+            .mark_prepared_incarnation_for_owner(session_id, &replacement, incarnation, false)
+            .await
+    );
+    assert!(!ready().await, "readiness cannot follow a replaced owner");
+}
+
+#[tokio::test]
 async fn a_far_seek_reports_the_frontier_the_client_can_actually_fetch() {
     // The two frontiers answer different questions and a far seek pulls
     // them apart. `published_end_ms` is how much of the title exists,

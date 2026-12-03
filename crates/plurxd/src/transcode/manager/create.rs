@@ -6135,6 +6135,25 @@ impl TranscodeManager {
         ready
     }
 
+    /// Probe local VOD bytes after prime and before publishing the reservation.
+    pub(crate) async fn prepared_vod_interval_is_ready(
+        &self,
+        preparation: &plurx_core::domain::MediaSessionPreparation,
+        interval_ms: std::ops::Range<i64>,
+    ) -> bool {
+        let Some(facts) = self.vod.hls_facts(&preparation.session_id).await else {
+            return false;
+        };
+        self.vod
+            .prepared_interval_is_ready(
+                &preparation.session_id,
+                &facts.response_owner,
+                &preparation.incarnation_id,
+                interval_ms,
+            )
+            .await
+    }
+
     /// No public metadata can mint this proof: the exact private output must
     /// already be sealed into the durable reservation and attached locally.
     pub(crate) async fn prepared_cached_recovery_owner(

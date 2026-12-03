@@ -10731,7 +10731,8 @@ extension PlayerController {
 extension PlayerController: PreparedSuccessorHost {
     func acceptsPreparedSuccessor(_ action: PreparedReplacementAction) -> Bool {
         let matches = autoPreparedCandidateMatches(selection: playbackControlSelection().quality,
-            effective: action.effectiveSelection)
+            effective: action.effectiveSelection, processedTransition: action.processedTransition,
+            installedCandidateId: autoActiveCandidateId)
         let safeCandidate = { (id: String?) -> String in
             guard let id, let candidate = self.decision?.qualityCandidates?.first(where: {
                 $0.hasValidIdentity && $0.id == id
@@ -10759,7 +10760,8 @@ extension PlayerController: PreparedSuccessorHost {
         filmPositionMs: Int
     ) -> Bool {
         guard autoPreparedCandidateMatches(selection: playbackControlSelection().quality,
-            effective: action.effectiveSelection) else { return false }
+            effective: action.effectiveSelection, processedTransition: action.processedTransition,
+            installedCandidateId: autoActiveCandidateId) else { return false }
         discardPreparedSuccessor()
         let capturedFilmPositionMs = max(0, filmPositionMs)
         guard let incumbentItem = player.currentItem else { return false }
@@ -11625,6 +11627,17 @@ extension PlayerController: PreparedSuccessorHost {
             }
             autoExposed = false
             return .failedWithoutReopen
+        }
+        if let transition = action.processedTransition,
+           transition.successorCandidate.id == action.effectiveSelection.candidateId,
+           transition.successorCandidate.hasValidIdentity, transition.successorCandidate.decoderCompatible,
+           transition.successorCandidate.processedHdr10 == true {
+            let settled = committedProcessedAutoSelection(transition,
+                catalog: decision?.qualityCandidates ?? [], desired: autoDesiredCandidate)
+            decision?.qualityCandidates = settled.catalog
+            autoDesiredCandidate = settled.desired
+            autoActiveCandidateId = transition.successorCandidate.id
+            installAutoTransferMetrics(for: item)
         }
         if let requested = autoDesiredCandidate, action.effectiveSelection.candidateId == requested.id {
             let now = PlaybackControlSession.monotonicMs()

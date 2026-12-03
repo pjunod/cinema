@@ -47,6 +47,64 @@ final class AutoPreparedCandidateBindingTests: XCTestCase {
             mediaOriginMs: 0, effectiveSelection: effective))!
     }
 
+    func testVerifiedProcessedSuccessorBindsToInstalledNamedAutoCandidate() throws {
+        let incumbent = candidate(2160, recipe: 51, route: "remux", grade: "hdr10")
+        let processed = candidate(2160, recipe: 52, grade: "hdr10", processed: true, codec: "hevc")
+        let staleAsk = candidate(720, recipe: 53)
+        let offer = action(processed, id: "00000000-0000-0000-0000-000000000031")
+        var selection = offer.effectiveSelection
+        selection.dynamicRange = "dolby_vision"
+        var wireAction = ControlAction(type: PlaybackControl.prepareActionType, actionId: offer.actionId,
+            sessionId: offer.sessionId, playlistUrl: offer.playlistUrl, mediaOriginMs: offer.mediaOriginMs,
+            effectiveSelection: selection)
+        wireAction.processedTransition = ProcessedCandidateTransition(predecessorCandidateId: incumbent.id,
+            successorCandidate: processed)
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let decoded = try decoder.decode(ControlAction.self, from: encoder.encode(wireAction))
+        let verified = try XCTUnwrap(PreparedReplacementAction(decoded))
+        func accepts(_ expected: QualityCandidate, installed: QualityCandidate,
+                     effective: EffectiveSelection? = nil,
+                     transition: ProcessedCandidateTransition? = nil) -> Bool {
+            autoPreparedCandidateMatches(selection: .autoCandidate(height: expected.targetHeight,
+                candidateId: expected.id), effective: effective ?? selection, processedTransition: transition,
+                installedCandidateId: installed.id)
+        }
+        XCTAssertTrue(accepts(incumbent, installed: incumbent, transition: verified.processedTransition))
+        XCTAssertFalse(accepts(incumbent, installed: incumbent))
+        XCTAssertFalse(accepts(staleAsk, installed: incumbent, transition: verified.processedTransition))
+        XCTAssertFalse(accepts(incumbent, installed: staleAsk, transition: verified.processedTransition))
+        var wrongOutput = selection
+        wrongOutput.candidateId = staleAsk.id
+        XCTAssertFalse(accepts(incumbent, installed: incumbent, effective: wrongOutput,
+                               transition: verified.processedTransition))
+        wrongOutput = selection
+        wrongOutput.height = staleAsk.height
+        XCTAssertFalse(accepts(incumbent, installed: incumbent, effective: wrongOutput,
+                               transition: verified.processedTransition))
+        XCTAssertFalse(accepts(incumbent, installed: incumbent, effective: offer.effectiveSelection,
+                               transition: verified.processedTransition))
+    }
+
+    func testCommittedProcessingAsksForTheInstalledSuccessorAndPreservesNewerIntent() {
+        let incumbent = candidate(2160, recipe: 54, route: "remux", grade: "hdr10")
+        let processed = candidate(2160, recipe: 55, grade: "hdr10", processed: true, codec: "hevc")
+        let newer = candidate(720, recipe: 56)
+        let transition = ProcessedCandidateTransition(predecessorCandidateId: incumbent.id,
+            successorCandidate: processed)
+        let catalog = [incumbent, newer]
+        let settled = committedProcessedAutoSelection(transition, catalog: catalog, desired: incumbent)
+        XCTAssertEqual(autoControlQualitySelection(desired: settled.desired,
+            installedId: processed.id, candidates: settled.catalog),
+            .autoCandidate(height: 2160, candidateId: processed.id))
+        let newerAsk = committedProcessedAutoSelection(transition, catalog: catalog, desired: newer)
+        XCTAssertEqual(autoControlQualitySelection(desired: newerAsk.desired,
+            installedId: processed.id, candidates: newerAsk.catalog),
+            .autoCandidate(height: 720, candidateId: newer.id))
+    }
+
     func testAbandonedProposalReportsInstalled720InsteadOfUnnamedAuto() {
         let installed = candidate(720, recipe: 1), proposed = candidate(360, recipe: 2)
         let catalog = [installed, proposed]

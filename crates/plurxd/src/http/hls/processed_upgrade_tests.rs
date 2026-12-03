@@ -426,6 +426,22 @@ fn a_processed_successor_begins_at_its_verified_window_unless_the_viewer_passed_
 }
 
 #[test]
+fn android_fel_offer_requires_a_reachable_materialized_switch_interval() {
+    use super::android_fel_offer_interval;
+
+    assert_eq!(android_fel_offer_interval(7_999, 12_000), None);
+    assert_eq!(
+        android_fel_offer_interval(8_000, 12_000),
+        Some(12_000..15_000)
+    );
+    assert_eq!(
+        android_fel_offer_interval(12_000, 12_000),
+        Some(12_000..19_000)
+    );
+    assert_eq!(android_fel_offer_interval(16_001, 12_000), None);
+}
+
+#[test]
 fn a_trial_that_did_not_prove_production_is_never_staged() {
     let mut candidate = processed_candidate_fixture();
     candidate.planned_codec = Some("hevc".into());
