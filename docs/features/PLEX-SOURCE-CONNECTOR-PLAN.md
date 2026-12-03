@@ -141,7 +141,8 @@ upstream state (`DispatchedSource`, `UpstreamCapsule`, `DispatchCapsule` in
   unchanged. For Plex, an End is confirmed when `transcode/universal/stop`
   returns 2xx or 404, or when Plex's `/transcode/sessions` no longer lists the
   session; otherwise retry with backoff, and after Plex's idle transcode
-  expiry (measured in T0) record the End as confirmed by expiry.
+  expiry (about 3 minutes, T0 F11; Cinema waits 5) record the End as
+  confirmed by expiry.
 - **Fallback (decided in T2's inventory, not silently):** if the custody,
   orphan and forwarding invariants cannot be made kind-neutral without
   weakening Cinema's, Plex sessions use a separate `plex` producer kind on the
@@ -493,7 +494,7 @@ scrubbed fixtures land with T1/T3). Each row says what it settles.
 | F8 | Timeline side effects | Timeline under B's server token (playing → paused → 97 % → stopped) set B's `viewCount` 1 and On Deck; A's state unchanged. | §8: reports move the playing account's history and auto-scrobble near the end. Under D1 that is the intended account in every case. |
 | F9 | End | `transcode/universal/stop` → `200`, repeat → `404`. | §3.3: End confirmed on 2xx or 404. |
 | F10 | Library identity | Every section carries a stable `uuid` (also `librarySectionUUID` on decisions) and `createdAt`; no server-level database id. | §6.1: epoch from a per-server epoch record keyed by section uuids (below). |
-| F11 | Idle transcode expiry | _Measuring._ | §3.3 expiry-confirmed End. |
+| F11 | Idle transcode expiry | A transcode with no requests was gone from `/transcode/sessions` about 3 minutes after its last request. | §3.3: an unconfirmed Plex End is confirmed by expiry after 3 minutes (plus margin); 10 s timeline reports keep a live session well inside it. |
 
 A truly remote vantage is no longer needed for design: F6/F7 show PMS acts on
 the forwarded address. T6 live validation still exercises a real remote
