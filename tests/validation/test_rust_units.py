@@ -379,6 +379,16 @@ class ReceiptAuthenticationTests(unittest.TestCase):
         self.assertEqual(self.adopted(self.forge(shard_log=forged)), set())
         self.assertEqual(self.adopted(self.forge(shard_log=proper + forged)), {self.passes[0]})
 
+    def test_a_killed_shards_checkpoints_authenticate_and_its_unfinished_frame_does_not(self):
+        checkpoint = "2026-11-12T10:00:00.2Z " + ru.EVIDENCE_PASS
+        killed = (checkpoint + json.dumps([self.passes[0]]) + "\n"
+                  + "2026-11-12T10:00:00.3Z " + ru.EVIDENCE_CASE + json.dumps([self.passes[1], "PASS"]) + "\n")
+        self.assertEqual(self.adopted(self.forge(shard_log=killed)), {self.passes[0]})
+        # The receipt may not claim more than the log holds, and a checkpoint
+        # the same log's report contradicts rejects the whole log.
+        contradicted = killed.splitlines(keepends=True)[0] + evidence_log({self.passes[0]: "FAIL"}, 100)
+        self.assertEqual(self.adopted(self.forge(shard_log=contradicted)), set())
+
     def test_partial_and_conflicting_evidence_cannot_authenticate(self):
         first_pass = evidence_log({self.passes[0]: "PASS"}, 0)
         for log in (first_pass.splitlines(keepends=True)[0],
@@ -620,6 +630,130 @@ class VerdictTests(unittest.TestCase):
         with self.assertRaises(ru.UnitsError):
             ru.collect(self.plan, [self.receipt(1, ["app t::a"]), self.receipt(2, ["app t::a"])])
 
+    def shard_forge(self, logs, statuses=None, job="shard"):
+        """The forge as the verdict sees its own run: shard jobs by index, and their logs."""
+        task = (f"2026-11-12T10:00:00.0Z Runner 1f (version:v13.2.0) received task 77 of job {job}, "
+                "triggered by event: workflow_dispatch\n")
+        responses = {"/actions/runs/9": {"id": 9, "workflow_id": "rust-units.yml"},
+                     "/actions/runs/9/jobs": [
+                         {"id": 600 + index, "name": ru.JOB_SHARD.format(index=index) + f" ({index})",
+                          "status": (statuses or {}).get(index, "failure")} for index in logs]}
+        for index, log in logs.items():
+            responses[f"/actions/jobs/{600 + index}/logs"] = (task + log).encode()
+
+        class Forge:
+            def bytes(self, path, query=None, limit=0):
+                if path not in responses:
+                    raise ru.NotAdopted(f"HTTP 404 at {path}")
+                value = responses[path]
+                return value if isinstance(value, bytes) else json.dumps(value).encode()
+
+            def get(self, path, query=None):
+                return json.loads(self.bytes(path, query))
+
+        return Forge()
+
+    @staticmethod
+    def checkpoints(*tests):
+        return "".join(f"2026-11-12T10:00:00.2Z {ru.EVIDENCE_PASS}{json.dumps([test])}\n" for test in tests)
+
+    def claimed(self, forge, indexes=(2,), known=frozenset({"app t::a"})):
+        return ru.checkpointed_passes(forge, self.plan, list(indexes), set(known), ru.Config.load(CONFIG))
+
+    def test_a_killed_shards_checkpoints_are_claimed_from_its_log(self):
+        log = self.checkpoints("app t::b", "app t::a", "app t::outside")
+        # Planned and not already reported by a shard's own receipt; nothing else.
+        self.assertEqual(self.claimed(self.shard_forge({2: log})), {2: {"app t::b": "passed"}})
+        # A shard that finished but whose receipt was lost: its frame's failure is a failure.
+        frame = evidence_log({"app t::b": "FAIL", "app s::c": "PASS", "app t::a": "FAIL"}, 100)
+        self.assertEqual(self.claimed(self.shard_forge({2: frame})),
+                         {2: {"app t::b": "failed", "app s::c": "passed"}})
+
+    def test_a_shard_receipts_outcome_is_never_replaced_by_another_shards_log(self):
+        # Shard 1's own receipt failed t::a; shard 2's log claims it passed.
+        forge = self.shard_forge({2: self.checkpoints("app t::a", "app t::b")})
+        receipt, _log = self.verdict([self.receipt(1, failed=["app t::a"])], forge)
+        self.assertEqual((receipt["passed"], receipt["failed"]), (["app t::b"], ["app t::a"]))
+
+    def test_reading_shard_logs_can_never_cost_the_receipts(self):
+        class Broken:
+            def get(self, path, query=None):
+                return ["not a job"] if path.endswith("/jobs") else {"id": 9, "workflow_id": "rust-units.yml"}
+
+            def bytes(self, path, query=None, limit=0):
+                raise RuntimeError("unexpected")
+
+        receipt, log = self.verdict([self.receipt(1, ["app t::a"])], Broken())
+        self.assertEqual(receipt["passed"], ["app t::a"])
+        self.assertIn("complete=false", log)
+        with mock.patch.object(ru, "checkpointed_passes", side_effect=RuntimeError("boom")):
+            receipt, log = self.verdict([self.receipt(1, ["app t::a"])], self.shard_forge({}))
+        self.assertEqual(receipt["passed"], ["app t::a"])
+        self.assertIn("shard logs not read (RuntimeError: boom)", log)
+        # Past its time bound the verdict stops reading logs and publishes what it has.
+        ticks = iter([0, ru.LOG_CLAIM_SECONDS + 1, ru.LOG_CLAIM_SECONDS + 2])
+        forge = self.shard_forge({2: self.checkpoints("app t::b")})
+        self.assertEqual(ru.checkpointed_passes(forge, self.plan, [2], set(), ru.Config.load(CONFIG),
+                                                clock=lambda: next(ticks)), {})
+
+    def test_a_shard_log_that_cannot_be_trusted_claims_nothing_and_costs_nothing(self):
+        good = self.checkpoints("app t::b")
+        for forge in (self.shard_forge({2: good}, statuses={2: "cancelled"}),     # not a terminal result
+                      self.shard_forge({2: good}, statuses={2: "running"}),
+                      self.shard_forge({2: good}, job="verdict"),                 # not the stage's shard job
+                      self.shard_forge({2: good + good}),                         # a repeated checkpoint
+                      self.shard_forge({}),                                       # the job never existed
+                      self.shard_forge({2: evidence_log({"app t::b": "PASS"}, 0) + good})):  # contradicts itself
+            with self.subTest(forge=forge):
+                self.assertEqual(self.claimed(forge), {})
+        # One unreadable shard does not take another shard's checkpoints with it.
+        plan = {**self.plan, "shards": 3}
+        forge = self.shard_forge({2: good, 3: self.checkpoints("app s::c")}, statuses={2: "cancelled"})
+        self.assertEqual(ru.checkpointed_passes(forge, plan, [2, 3], set(), ru.Config.load(CONFIG)),
+                         {3: {"app s::c": "passed"}})
+
+    def verdict(self, receipts, forge=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "plan.json").write_text(json.dumps(self.plan))
+            for receipt in receipts:
+                target = root / "shards" / str(receipt["index"]) / "receipt.json"
+                target.parent.mkdir(parents=True)
+                target.write_text(json.dumps(receipt))
+            (root / "shards").mkdir(exist_ok=True)
+            environment = {"GITHUB_TOKEN": "token"} if forge else {}
+            arguments = mock.MagicMock(plan=root / "plan.json", receipts=root / "shards", output=root / "out")
+            with mock.patch.object(ru, "STATE", root / "state"), mock.patch.dict(os.environ, environment), \
+                    mock.patch.object(ru, "forge_from_environment", return_value=forge), \
+                    mock.patch.object(ru, "CONFIG", root / "config.toml"), \
+                    mock.patch("sys.stdout", io.StringIO()) as out:
+                os.environ.pop("GITHUB_OUTPUT", None)
+                os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                if not forge:
+                    os.environ.pop("GITHUB_TOKEN", None)
+                (root / "config.toml").write_text(CONFIG)
+                ru.command_verdict(arguments)
+            return json.loads((root / "out" / "app" / "receipt.json").read_text()), out.getvalue()
+
+    def test_the_verdict_publishes_a_killed_shards_passes_and_stays_incomplete(self):
+        forge = self.shard_forge({2: self.checkpoints("app t::b")})
+        receipt, log = self.verdict([self.receipt(1, ["app t::a"])], forge)
+        self.assertEqual(receipt["passed"], ["app t::a", "app t::b"])
+        self.assertEqual(receipt["evidence_jobs"], [ru.JOB_SHARD.format(index=1), ru.JOB_SHARD.format(index=2)])
+        # The run is still missing a shard and a test: it stays red.
+        self.assertIn("complete=false", log)
+        self.assertIn("1 of the passed tests ran in shards that left no receipt", log)
+
+    def test_the_verdict_names_only_the_shards_whose_logs_hold_evidence(self):
+        # Shard 2 was never picked up: naming it would void shard 1's passes at adoption.
+        receipt, log = self.verdict([self.receipt(1, ["app t::a"])], self.shard_forge({}))
+        self.assertEqual(receipt["passed"], ["app t::a"])
+        self.assertEqual(receipt["evidence_jobs"], [ru.JOB_SHARD.format(index=1)])
+        self.assertIn("complete=false", log)
+        # Without a token the verdict still publishes what the receipts hold.
+        receipt, _log = self.verdict([self.receipt(1, ["app t::a"])])
+        self.assertEqual(receipt["evidence_jobs"], [ru.JOB_SHARD.format(index=1)])
+
     def test_a_test_outside_the_plan_is_an_integrity_failure(self):
         with self.assertRaises(ru.UnitsError):
             ru.collect(self.plan, [self.receipt(1, ["app t::zzz"]), self.receipt(2)])
@@ -668,13 +802,14 @@ class ShardEvidenceTests(unittest.TestCase):
     def case(name, body=""):
         return f'<testcase classname="app::bin/app" name="{name}">{body}</testcase>'
 
-    def run_report(self, report, exit_code, diagnostics=""):
+    def run_report(self, report, exit_code, diagnostics="", stream="", planned=()):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "rust-units.xml")
             path.write_text(self.report(self.case("stale"), 1))
             process = mock.MagicMock()
             process.__enter__.return_value = process
-            process.stdout = io.StringIO(diagnostics)
+            process.stdout = io.StringIO(stream)
+            process.stderr = io.StringIO(diagnostics)
             process.wait.return_value = exit_code
 
             def start(*_args, **_kwargs):
@@ -686,8 +821,109 @@ class ShardEvidenceTests(unittest.TestCase):
             with mock.patch.object(ru, "JUNIT_REPORT", path), \
                     mock.patch.object(ru.subprocess, "Popen", side_effect=start), \
                     mock.patch("sys.stdout", io.StringIO()) as out:
-                result = ru.run_nextest(["cargo-nextest", "nextest", "run"])
+                try:
+                    result = ru.run_nextest(["cargo-nextest", "nextest", "run"], planned)
+                except ru.UnitsError as error:
+                    error.log = out.getvalue()
+                    raise
                 return result, out.getvalue()
+
+    @staticmethod
+    def event(name, event="ok"):
+        return json.dumps({"type": "test", "event": event, "name": name}) + "\n"
+
+    def test_each_reported_pass_is_checkpointed_before_the_report_exists(self):
+        planned = {"app::bin/app t::one", "app::bin/app t::two", "app t::lib", "app::it t::it"}
+        stream = (self.event("app::app$t::one") + self.event("app::app$t::two", "failed")
+                  + self.event("app::app$t::one") + self.event("app::app$t::unplanned")
+                  + '{"type":"suite","event":"ok"}\n' + "not json\n")
+        cases = self.case("t::one") + self.case("t::two")
+        (code, outcomes), log = self.run_report(self.report(cases, 2), 0, stream=stream, planned=planned)
+        lines = log.splitlines()
+        self.assertEqual(lines.count(ru.EVIDENCE_PASS + '["app::bin/app t::one"]'), 1)
+        self.assertEqual(sum(line.startswith(ru.EVIDENCE_PASS) for line in lines), 1)
+        self.assertLess(lines.index(ru.EVIDENCE_PASS + '["app::bin/app t::one"]'),
+                        min(i for i, line in enumerate(lines) if line.startswith(ru.EVIDENCE_CASE)))
+        self.assertIn('nextest: "not json"', lines)
+        self.assertIn("::warning::1 passed tests had no checkpoint", log)
+        self.assertEqual(ru.logged_outcomes(log), outcomes)
+
+    def test_stream_names_map_to_exactly_one_planned_test_or_to_none(self):
+        index = ru.stream_index({"plurx-core t::a", "plurx-core::it_one t::a", "plurxd::bin/plurxd t::b",
+                                 "plurx-core::it_one t::only", "plurx-core t::lib_only"})
+        for name, expected in (
+                ("plurx-core::it_one$t::only", "plurx-core::it_one t::only"),
+                ("plurx-core::plurx_core$t::lib_only", "plurx-core t::lib_only"),
+                ("plurxd::plurxd$t::b", "plurxd::bin/plurxd t::b"),
+                # The same module compiled into the lib and an integration target (run 11757).
+                ("plurx-core::it_one$t::a", "plurx-core::it_one t::a"),
+                ("plurx-core::plurx_core$t::a", "plurx-core t::a"),
+                ("plurxd::other$t::b", None),
+                ("plurx-core::plurx_core$t::missing", None),
+                ("other::other$t::b", None)):
+            with self.subTest(name=name):
+                self.assertEqual(ru.stream_pass(self.event(name), index), expected)
+        # A lib and a binary of the crate's name with the same test: the name fits two, so neither.
+        twice = ru.stream_index({"app t::x", "app::bin/app t::x"})
+        self.assertIsNone(ru.stream_pass(self.event("app::app$t::x"), twice))
+        for line in (self.event("plurxd::plurxd$t::b", "failed"), self.event("plurxd::plurxd$t::b", "started"),
+                     '{"type":"suite","event":"ok","name":"plurxd::plurxd$t::b"}\n', "PASS plurxd t::b\n",
+                     '["plurxd::plurxd$t::b"]\n', '{"type":"test","event":"ok","name":7}\n'):
+            with self.subTest(line=line):
+                self.assertIsNone(ru.stream_pass(line, index))
+
+    def test_a_checkpoint_the_report_does_not_confirm_fails_the_shard_and_its_log(self):
+        planned = {"app::bin/app t::one", "app::bin/app t::two"}
+        for cases, count, failures, code in (
+                (self.case("t::one"), 1, 0, 0),                                          # two never ran
+                (self.case("t::one") + self.case("t::two", "<failure/>"), 2, 1, 100)):  # two failed
+            stream = self.event("app::app$t::one") + self.event("app::app$t::two")
+            with self.subTest(cases=cases), self.assertRaises(ru.UnitsError) as raised:
+                self.run_report(self.report(cases, count, failures=failures), code, stream=stream, planned=planned)
+            self.assertIn(ru.EVIDENCE_END, raised.exception.log)
+            with self.assertRaises(ru.UnitsError):
+                ru.logged_outcomes(raised.exception.log)
+
+    def test_an_invocation_that_ended_without_a_usable_report_voids_its_checkpoints(self):
+        planned = {"app::bin/app t::one"}
+        stream = self.event("app::app$t::one")
+        for report, code in ((None, 0), ("<testsuites", 0), (self.report(self.case("t::one"), 1), 100),
+                             (self.report(self.case("t::one"), 1), 101)):
+            with self.subTest(report=report, code=code), self.assertRaises(ru.UnitsError) as raised:
+                self.run_report(report, code, stream=stream, planned=planned)
+            self.assertIn(ru.EVIDENCE_PASS + '["app::bin/app t::one"]', raised.exception.log)
+            # Without the closing summary a reader would take these for a killed invocation's passes.
+            with self.assertRaises(ru.UnitsError):
+                ru.logged_outcomes(raised.exception.log)
+
+    def test_a_killed_invocation_keeps_its_checkpoints_and_nothing_else(self):
+        first = evidence_log({"app t::done": "PASS", "app t::bad": "FAIL"}, 100)
+        checkpoint = "2026-11-12T10:00:00.2Z " + ru.EVIDENCE_PASS
+        killed = (checkpoint + '["app t::a"]\n' + checkpoint + '["app t::b"]\n'
+                  + "2026-11-12T10:00:00.3Z " + ru.EVIDENCE_CASE + '["app t::partial","PASS"]\n'
+                  + checkpoint + '["app t::cut')
+        self.assertEqual(ru.logged_outcomes(first + killed),
+                         {"app t::done": "PASS", "app t::bad": "FAIL", "app t::a": "PASS", "app t::b": "PASS"})
+        self.assertEqual(ru.logged_outcomes(killed), {"app t::a": "PASS", "app t::b": "PASS"})
+        for log in (checkpoint + '["app t::a"]\n' + checkpoint + '["app t::a"]\n',   # repeated
+                    first + checkpoint + '["app t::bad"]\n',                           # contradicts a frame
+                    first + checkpoint + '["app t::done"]\n',                          # already in a frame
+                    checkpoint + '["app t::a"]\n' + first,                             # the report lacks it
+                    checkpoint + '["app t::bad"]\n' + first,                           # the report failed it
+                    checkpoint + '"app t::a"\n', checkpoint + '["no-space"]\n',
+                    # Case records with no summary, then a complete frame: the digest covers both.
+                    "2026-11-12T10:00:00.3Z " + ru.EVIDENCE_CASE + '["app t::partial","PASS"]\n' + first):
+            with self.subTest(log=log), self.assertRaises(ru.UnitsError):
+                ru.logged_outcomes(log)
+        # Killed between the report's case lines and its summary: a case that
+        # denies a checkpoint rejects the log; one that agrees changes nothing.
+        case = "2026-11-12T10:00:00.3Z " + ru.EVIDENCE_CASE
+        with self.assertRaises(ru.UnitsError):
+            ru.logged_outcomes(checkpoint + '["app t::a"]\n' + case + '["app t::a","FAIL"]\n')
+        self.assertEqual(ru.logged_outcomes(checkpoint + '["app t::a"]\n' + case + '["app t::a","PASS"]\n'),
+                         {"app t::a": "PASS"})
+        confirmed = checkpoint + '["app t::done"]\n' + first
+        self.assertEqual(ru.logged_outcomes(confirmed), {"app t::done": "PASS", "app t::bad": "FAIL"})
 
     def test_only_the_report_can_supply_current_and_reusable_passes(self):
         forged = evidence_log({"app::bin/app t::failed": "PASS", "app::bin/app t::missing": "PASS"}, 0)
@@ -938,6 +1174,45 @@ class TestDiskTests(unittest.TestCase):
         with mock.patch("sys.stdout", io.StringIO()) as out:
             ru.require_test_disk("/tmp", statvfs=enough)
         self.assertIn("test disk:", out.getvalue())
+
+    def test_shards_slice_the_plan_and_ask_nextest_for_its_event_stream(self):
+        plan = {"run": 9, "head": "a" * 40, "filters": ["all()"], "serial_filters": ["test(=s::c)"],
+                "crates": {"app": {"remaining": ["app t::a"], "serial": ["app s::c"]}}}
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(ru, "STATE", Path(directory)), \
+                mock.patch.object(ru, "EXTRACT", Path(directory, "extract")), \
+                mock.patch.object(ru, "require_test_disk"), mock.patch.object(ru, "bound_cpus"), \
+                mock.patch.object(ru, "run_nextest", return_value=(0, {})) as nextest, \
+                mock.patch("sys.stdout", io.StringIO()):
+            ru.run_shard_tests(plan, "archive.tar.zst", 1, 3, 2, Path(directory))
+        partition, serial = [call.args[0] for call in nextest.call_args_list]
+        self.assertEqual(partition[partition.index("--partition") + 1], "slice:1/3")
+        self.assertNotIn("--partition", serial)
+        # Every test the plan may run is offered to the checkpoint mapping.
+        self.assertEqual(nextest.call_args_list[0].args[1], {"app t::a", "app s::c"})
+        # The stream is run_nextest's own business: a caller that runs the
+        # command itself (the reviewed continuation) gets plain nextest.
+        self.assertNotIn("--message-format", ru.nextest_command("archive.tar.zst", ["all()"], []))
+
+    def test_nextest_gets_the_stream_arguments_with_the_variable_that_enables_them(self):
+        process = mock.MagicMock()
+        process.__enter__.return_value = process
+        process.stdout, process.stderr = io.StringIO(""), io.StringIO("")
+        process.wait.return_value = 4
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(ru, "JUNIT_REPORT", Path(directory, "absent.xml")), \
+                mock.patch.object(ru.subprocess, "Popen", return_value=process) as popen, \
+                mock.patch("sys.stdout", io.StringIO()):
+            ru.run_nextest(["cargo-nextest", "nextest", "run"])
+        command, options = popen.call_args.args[0], popen.call_args.kwargs
+        self.assertEqual(tuple(command[-len(ru.STREAM_ARGUMENTS):]), ru.STREAM_ARGUMENTS)
+        self.assertEqual(options["env"]["NEXTEST_EXPERIMENTAL_LIBTEST_JSON"], "1")
+        self.assertEqual((options["stdout"], options["stderr"]), (ru.subprocess.PIPE, ru.subprocess.PIPE))
+
+    def test_the_verdict_job_can_read_shard_logs(self):
+        workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+        verdict = workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)[0]
+        step = verdict.split("        id: verdict\n", 1)[1].split("      - name:", 1)[0]
+        self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
 
     def test_the_shard_checks_the_disk_before_it_runs_a_test(self):
         with tempfile.TemporaryDirectory() as directory:

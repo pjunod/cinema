@@ -24,7 +24,13 @@ struct SourceProcessedInput<'a> {
 
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
-    req.start_seconds == 0.0 && may_start_native_fel(req)
+    req.start_seconds == 0.0
+        && req
+            .audio_delivery
+            .as_ref()
+            .and_then(crate::copyseg::native_fel_eac3_channels)
+            .is_none()
+        && may_start_native_fel(req)
 }
 
 #[cfg(target_os = "linux")]
@@ -46,10 +52,16 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
         && req.dv_processing_destination.is_none()
         && matches!(
             req.kind,
-            SessionKind::Copy { aac: true, preserve_dolby_vision: true, convert_dolby_vision: true, dual_layer_as_copied: false }
+            SessionKind::Copy {
+                aac: true,
+                preserve_dolby_vision: true,
+                convert_dolby_vision: true,
+                dual_layer_as_copied: false
+            }
         )
         && req.audio_delivery.as_ref().is_none_or(|delivery| {
             matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
+                || crate::copyseg::native_fel_eac3_channels(delivery).is_some()
         })
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
@@ -6133,6 +6145,25 @@ impl TranscodeManager {
             .is_ok_and(|sealed| sealed);
         trace_prepared_capture(&seal, None, ready);
         ready
+    }
+
+    /// Probe local VOD bytes after prime and before publishing the reservation.
+    pub(crate) async fn prepared_vod_interval_is_ready(
+        &self,
+        preparation: &plurx_core::domain::MediaSessionPreparation,
+        interval_ms: std::ops::Range<i64>,
+    ) -> bool {
+        let Some(facts) = self.vod.hls_facts(&preparation.session_id).await else {
+            return false;
+        };
+        self.vod
+            .prepared_interval_is_ready(
+                &preparation.session_id,
+                &facts.response_owner,
+                &preparation.incarnation_id,
+                interval_ms,
+            )
+            .await
     }
 
     /// No public metadata can mint this proof: the exact private output must
