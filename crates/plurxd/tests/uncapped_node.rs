@@ -29,8 +29,8 @@ use serde_json::{json, Value};
 const LANE: &str = "PLURX_UNCAPPED_LANE";
 
 /// The precondition: this process's cgroup path is the namespace root (the
-/// shape of a default Docker install) and no level of it sets a memory
-/// ceiling. Returns MemTotal in bytes.
+/// shape of a default Docker install) and that root sets no memory ceiling.
+/// Returns MemTotal in bytes.
 fn assert_uncapped() -> u64 {
     let own = std::fs::read_to_string("/proc/self/cgroup").expect("own cgroup");
     let path = own
@@ -61,11 +61,12 @@ fn assert_uncapped() -> u64 {
         .expect("MemTotal")
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("free port")
-        .port()
+/// Three distinct free ports: every listener is held until all are bound.
+fn free_ports() -> [u16; 3] {
+    let listeners: Vec<TcpListener> = (0..3)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("free port"))
+        .collect();
+    std::array::from_fn(|index| listeners[index].local_addr().expect("free port").port())
 }
 
 fn toml_path(path: &Path) -> String {
@@ -172,7 +173,7 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
     let data = root.path().join("node");
     std::fs::create_dir_all(&data).expect("node data");
     drop(SqliteStore::open(&data.join("plurx.db")).expect("legacy SQLite source"));
-    let (http, raft, api) = (free_port(), free_port(), free_port());
+    let [http, raft, api] = free_ports();
     let config = root.path().join("node.toml");
     std::fs::write(
         &config,
@@ -196,6 +197,7 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
             .env("NO_COLOR", "1")
             .env("PLURX_NODE_HOSTNAME", "uncapped")
             .env("PLURX_HWACCEL", "software")
+            .env("PLURX_TEST_SCHEDULER_TICK_MS", "250")
             .env("PLURX_LOG", "info")
             .stdin(Stdio::null())
             .stdout(Stdio::from(output))
@@ -228,23 +230,6 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
             daemon.log()
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    // Startup: capacity is Known, and the finalizer and attempt root start.
-    let startup = daemon.log();
-    assert!(
-        startup.contains("node capacity is known in every measured dimension"),
-        "startup did not report Known capacity: {startup}"
-    );
-    for refusal in [
-        "node capacity is unknown",
-        "ordinary finite finalizer is unavailable",
-        "adaptive attempt root is unavailable",
-    ] {
-        assert!(
-            !startup.contains(refusal),
-            "startup logged {refusal:?}: {startup}"
-        );
     }
 
     let setup = client
@@ -339,27 +324,42 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         .await
         .expect("direct read");
     let status = direct.status();
-    assert!(
-        status == StatusCode::PARTIAL_CONTENT || status == StatusCode::OK,
+    assert_eq!(
+        status,
+        StatusCode::PARTIAL_CONTENT,
         "direct read: {status} {}\n{}",
         direct.text().await.unwrap_or_default(),
         daemon.log()
     );
 
-    // Adaptive create, then one listed segment.
-    let created = client
-        .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
-        .bearer_auth(&token)
-        .json(&json!({"playback_id": uuid::Uuid::new_v4().to_string(), "height": 240}))
-        .send()
-        .await
-        .expect("adaptive create");
-    let status = created.status();
-    let body = created.text().await.unwrap_or_default();
+    // An HLS create on the default install's own worker (no cluster media
+    // pool), then one listed segment. A worker still acquiring its serving
+    // authority answers a specific 503 for a moment after startup.
+    let playback = uuid::Uuid::new_v4().to_string();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (status, body) = loop {
+        let created = client
+            .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
+            .bearer_auth(&token)
+            .json(&json!({"playback_id": playback, "height": 240}))
+            .send()
+            .await
+            .expect("HLS create");
+        let status = created.status();
+        let body = created.text().await.unwrap_or_default();
+        if status == StatusCode::SERVICE_UNAVAILABLE
+            && body.contains("local media worker has no serving authority")
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            continue;
+        }
+        break (status, body);
+    };
     assert_eq!(
         status,
         StatusCode::OK,
-        "adaptive create: {body}\n{}",
+        "HLS create: {body}\n{}",
         daemon.log()
     );
     let started: Value = serde_json::from_str(&body).expect("create JSON");
@@ -369,7 +369,7 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         .to_owned();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        daemon.assert_running("reading the adaptive rendition");
+        daemon.assert_running("reading the rendition");
         let response = client
             .get(format!("{base}{playlist}"))
             .bearer_auth(&token)
@@ -408,7 +408,8 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
             let bytes = response.bytes().await.expect("segment body");
             assert!(
                 status.is_success() && !bytes.is_empty(),
-                "segment {segment}: {status}\n{}",
+                "segment {segment}: {status} {}\n{}",
+                String::from_utf8_lossy(&bytes),
                 daemon.log()
             );
             break;
@@ -421,9 +422,20 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
+    // Last, so a run without the fix fails on the behaviour above, not here:
+    // startup reported Known capacity, and the finalizer and attempt root
+    // started.
     let log = daemon.log();
     assert!(
-        !log.contains("local direct read refused by resource admission"),
-        "a direct read was refused: {log}"
+        log.contains("node capacity is known in every measured dimension"),
+        "startup did not report Known capacity: {log}"
     );
+    for refusal in [
+        "node capacity is unknown",
+        "ordinary finite finalizer is unavailable",
+        "adaptive attempt root is unavailable",
+        "local direct read refused by resource admission",
+    ] {
+        assert!(!log.contains(refusal), "logged {refusal:?}: {log}");
+    }
 }

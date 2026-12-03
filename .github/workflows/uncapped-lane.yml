@@ -45,7 +45,8 @@ jobs:
       credentials:
         username: noirr
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
-    timeout-minutes: 90
+    # A cold one-job build on an ephemeral VM is unmeasured; time the first run.
+    timeout-minutes: 150
     steps:
       - name: Check the request
         env:
@@ -53,6 +54,8 @@ jobs:
           COMMIT: ${{ inputs.commit }}
         run: |
           set -eu
+          newline="$(printf '\n_')"; newline="${newline%_}"
+          case "$SOURCE$COMMIT" in *"$newline"*) exit 1 ;; esac
           printf '%s' "$SOURCE" | grep -Eqx 'refs/heads/[A-Za-z0-9._/-]{1,200}'
           printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
       # Fail, never skip: a lane placed on a capped slot proves nothing.
@@ -96,8 +99,11 @@ jobs:
           PLURX_UNCAPPED_LANE: "1"
         run: |
           set -euo pipefail
-          PLURX_FFMPEG="$(command -v ffmpeg)" cargo test -p plurxd \
-            --features cluster-integration-tests --test uncapped_node -- --nocapture
+          # The branch's build scripts run with none of the job's tokens.
+          PLURX_FFMPEG="$(command -v ffmpeg)" \
+            env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN \
+            cargo test --locked -p plurxd --features cluster-integration-tests \
+            --test uncapped_node -- --nocapture
       - name: Enforce persistent Cargo bounds
         if: always() && steps.cargo-cache.outputs.local == 'true'
         continue-on-error: true
