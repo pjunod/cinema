@@ -1,0 +1,55 @@
+[
+  {
+    "accessToken": "fixture-server-token-shared",
+    "clientIdentifier": "0123456789abcdef0123456789abcdef01234567",
+    "connections": [
+      {
+        "IPv6": false,
+        "address": "10.42.0.20",
+        "local": true,
+        "port": 33400,
+        "protocol": "https",
+        "relay": false,
+        "uri": "https://10-42-0-20.00112233445566778899aabbccddeeff.plex.direct:33400"
+      },
+      {
+        "IPv6": false,
+        "address": "10.42.0.21",
+        "local": true,
+        "port": 32400,
+        "protocol": "https",
+        "relay": false,
+        "uri": "https://10-42-0-21.00112233445566778899aabbccddeeff.plex.direct:32400"
+      }
+    ],
+    "createdAt": "2026-12-03T22:58:00Z",
+    "device": "Docker Container",
+    "dnsRebindingProtection": true,
+    "home": false,
+    "httpsRequired": false,
+    "lastSeenAt": "2026-12-03T23:20:00Z",
+    "name": "Fixture Server",
+    "owned": false,
+    "ownerId": 9001,
+    "platform": "Linux",
+    "platformVersion": null,
+    "presence": true,
+    "product": "Plex Media Server",
+    "productVersion": "1.43.6.11212-fa660d0cd",
+    "provides": "server",
+    "publicAddress": "198.51.100.7",
+    "publicAddressMatches": true,
+    "relay": true,
+    "sourceTitle": "fixture-user-1",
+    "synced": false
+  },
+  {
+    "accessToken": null,
+    "clientIdentifier": "player-fixture",
+    "connections": [],
+    "name": "Fixture Player",
+    "owned": true,
+    "product": "Plex Web",
+    "provides": "client,player"
+  }
+]

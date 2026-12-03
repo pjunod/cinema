@@ -1,0 +1,14 @@
+{
+  "authToken": "fixture-account-token-redacted",
+  "clientIdentifier": "11111111-2222-4333-8444-555555555555",
+  "code": "ABCD",
+  "createdAt": "2026-12-03T23:00:00Z",
+  "expiresAt": "2026-12-03T23:15:00Z",
+  "expiresIn": 899,
+  "id": 424242,
+  "location": null,
+  "newRegistration": null,
+  "product": "Cinema",
+  "qr": null,
+  "trusted": false
+}
