@@ -159,6 +159,8 @@ pub(crate) fn fixed_probe_native_profile(arm_hevc_configuration: bool) -> FixedP
 // v5 adds independently collected HEVC progressive/frame-only PTL evidence.
 const PROBE_SCHEMA_VERSION: u32 = 5;
 const IDENTITY_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+const COLD_PARSER_COMPILE_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a bound probe identity is trusted on its `fstat` tuples alone
 /// (DECODE-FACTS-GATE-AND-FALLBACK §3.3, M3).
 ///
@@ -2084,9 +2086,7 @@ impl AdmittedProbeImage {
 struct ExecutableSnapshot {
     file: std::fs::File,
     #[cfg(target_os = "macos")]
-    parser: Option<Arc<macos_wasm::Parser>>,
-    #[cfg(target_os = "macos")]
-    parser_image_digest: Option<String>,
+    parser: OnceLock<Arc<macos_wasm::Parser>>,
     // Non-Linux fixtures execute an owned temporary path. macOS production
     // instead uses the compiled immutable parser above, never this pathname.
     #[cfg(not(target_os = "linux"))]
@@ -2435,18 +2435,24 @@ impl DecodeProbeIdentity {
             None,
         )
         .await?;
-        #[cfg(target_os = "macos")]
-        if launch_mode.is_production()
-            && executable_snapshot.parser_image_digest.as_deref()
-                != Some(before.content_digest.as_str())
-        {
-            return Err(DecodeFactError::ProbeChanged);
-        }
         if snapshot_file.content_digest != before.content_digest {
             return Err(DecodeFactError::ProbeChanged);
         }
         if launch_mode.is_production() {
             require_direct_probe_executable(executable_snapshot.as_file())?;
+            #[cfg(target_os = "macos")]
+            {
+                let snapshot = Arc::clone(&executable_snapshot);
+                let expected_digest = before.content_digest.clone();
+                let compile_budget =
+                    admitted_probe_budget(admitted_custody.as_ref(), COLD_PARSER_COMPILE_DEADLINE)?;
+                let compile_custody = admitted_custody.clone();
+                run_bounded_identity_task(compile_budget, None, move || {
+                    admitted_probe_budget(compile_custody.as_ref(), Duration::MAX)?;
+                    compile_macos_parser(&snapshot, &expected_digest)
+                })
+                .await?;
+            }
         }
         let version = probe_version_recording(
             &executable_snapshot,
@@ -5495,9 +5501,7 @@ fn snapshot_executable_in(
         file,
         _path: path,
         #[cfg(target_os = "macos")]
-        parser: None,
-        #[cfg(target_os = "macos")]
-        parser_image_digest: None,
+        parser: OnceLock::new(),
     };
     #[cfg(target_os = "macos")]
     {
@@ -5511,34 +5515,45 @@ fn snapshot_executable_in(
     }
     snapshot.file = std::fs::File::open(snapshot.path())
         .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::FileExt;
-
-        let size = snapshot
-            .file
-            .metadata()
-            .map_err(|e| DecodeFactError::ProbeIdentity(e.to_string()))?
-            .len();
-        let mut magic = [0; 8];
-        if snapshot.file.read_exact_at(&mut magic, 0).is_ok() && magic == *b"\0asm\x01\0\0\0" {
-            if size > 32 * 1024 * 1024 {
-                return Err(DecodeFactError::ProbeIdentity(
-                    "source parser exceeds image bound".into(),
-                ));
-            }
-            let mut bytes = vec![0; size as usize];
-            snapshot
-                .file
-                .read_exact_at(&mut bytes, 0)
-                .map_err(|e| DecodeFactError::ProbeIdentity(e.to_string()))?;
-            snapshot.parser_image_digest = Some(hex::encode(Sha256::digest(&bytes)));
-            snapshot.parser = Some(Arc::new(
-                macos_wasm::Parser::new(&bytes).map_err(DecodeFactError::ProbeIdentity)?,
-            ));
-        }
-    }
     Ok(snapshot)
+}
+
+#[cfg(target_os = "macos")]
+fn compile_macos_parser(
+    snapshot: &ExecutableSnapshot,
+    expected_digest: &str,
+) -> Result<(), DecodeFactError> {
+    use std::os::unix::fs::FileExt;
+
+    let started = std::time::Instant::now();
+    let size = snapshot
+        .file
+        .metadata()
+        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?
+        .len();
+    if size > 32 * 1024 * 1024 {
+        return Err(DecodeFactError::ProbeIdentity(
+            "source parser exceeds image bound".into(),
+        ));
+    }
+    let mut bytes = vec![0; size as usize];
+    snapshot
+        .file
+        .read_exact_at(&mut bytes, 0)
+        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
+    if hex::encode(Sha256::digest(&bytes)) != expected_digest {
+        return Err(DecodeFactError::ProbeChanged);
+    }
+    let parser = macos_wasm::Parser::new(&bytes).map_err(DecodeFactError::ProbeIdentity)?;
+    snapshot
+        .parser
+        .set(Arc::new(parser))
+        .map_err(|_| DecodeFactError::CacheInvariant)?;
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "compiled the pinned macOS source parser"
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -7749,7 +7764,7 @@ async fn run_macos_parser(
     deadline: std::time::Instant,
     cancelled: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<macos_wasm::Output, DecodeFactError> {
-    let parser = snapshot.parser.as_ref().cloned().ok_or_else(|| {
+    let parser = snapshot.parser.get().cloned().ok_or_else(|| {
         DecodeFactError::ProbeIdentity("packaged source parser was not compiled".into())
     })?;
     let read_cancel = tokio_util::sync::CancellationToken::new();

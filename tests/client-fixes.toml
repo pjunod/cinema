@@ -7111,7 +7111,7 @@ test_anchor = "testMissingMalformedAndOutOfIntervalCadenceCannotAuthorizeHandoff
 id = "apple.acceptance-launch-bearer"
 commits = ["6490e456ed692845c3ea68d33ddff70247466c3b"]
 source = "clients/apple/Sources/SettingsStore.swift"
-source_anchor = "func acceptanceBootstrapToken(active: Bool, argumentDomain: [String: Any]? = nil) -> String? {"
+source_anchor = "func acceptanceBootstrapCredentials("
 test = "clients/apple/Tests/AcceptanceBootstrapTests.swift"
 test_anchor = "testAcceptanceBootstrapUsesArgumentBearerWithoutChangingVault"
 

@@ -113,7 +113,7 @@ class Claims(unittest.TestCase):
         self.assertIn("truehd", caps["audio"])
         self.assertIn("dts", caps["audio"])
         self.assertNotIn("hls_truehd_sample_entry", caps)
-        self.assertNotIn("hls-split-av-v1", caps["transports"])
+        self.assertIn("hls-split-av-v1", caps["transports"])
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
 
     def test_companion_claim_requires_an_explicit_iec958_rate(self):
