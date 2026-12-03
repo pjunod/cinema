@@ -2413,7 +2413,7 @@ fn prepared_processed_picture(
     {
         return Err("the processed recipe has no proved HEVC Main10 output contract".into());
     }
-    if !processed_client_compatible(caps, plan, facts, destination) {
+    if !processed_client_compatible_with_audio(caps, plan, facts, destination, audio) {
         return Err("the processed recipe is not one this client can decode".into());
     }
     Ok(QualityCandidate {
@@ -2451,6 +2451,17 @@ pub(super) fn processed_client_compatible(
     plan: &ResolvedTranscode,
     facts: &DecodeFacts,
     destination: plurx_core::transcode::dv_processing::DvDestination,
+) -> bool {
+    processed_client_compatible_with_audio(caps, plan, facts, destination, encoded_audio_bps(plan))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn processed_client_compatible_with_audio(
+    caps: &plurx_core::playback::DeviceCaps,
+    plan: &ResolvedTranscode,
+    facts: &DecodeFacts,
+    destination: plurx_core::transcode::dv_processing::DvDestination,
+    audio_bps: u64,
 ) -> bool {
     use plurx_core::transcode::dv_processing::DvDestination;
     if !caps.transports.iter().any(|value| value == "hls")
@@ -2491,6 +2502,7 @@ pub(super) fn processed_client_compatible(
         } else {
             OutputGrade::Hdr10
         },
+        audio_bps,
     )
 }
 
@@ -2499,13 +2511,25 @@ pub(super) fn encoded_client_compatible(
     plan: &ResolvedTranscode,
     facts: &DecodeFacts,
 ) -> bool {
-    encoded_client_compatible_for_grade(caps, plan, facts, plan.output_contract().output_grade())
+    encoded_client_compatible_for_grade(
+        caps, plan, facts, plan.output_contract().output_grade(), encoded_audio_bps(plan),
+    )
 }
+
+fn encoded_audio_bps(plan: &ResolvedTranscode) -> u64 {
+    if plan.options().input_has_audio {
+        u64::from(plan.options().audio_bitrate_kbps) * 1000
+    } else {
+        0
+    }
+}
+
 fn encoded_client_compatible_for_grade(
     caps: &plurx_core::playback::DeviceCaps,
     plan: &ResolvedTranscode,
     facts: &DecodeFacts,
     grade: OutputGrade,
+    audio_bps: u64,
 ) -> bool {
     let contract = plan.output_contract();
     let (Some(width), Some(height_px)) = (contract.effective_width(), contract.effective_height())
@@ -2538,15 +2562,10 @@ fn encoded_client_compatible_for_grade(
                 && entry.geometry_admission(width, height_px, rate) != Some(false)
                 && (entry.max_frame_rate.is_none() || rate.is_some())
                 && entry.max_bitrate_bps.is_none_or(|ceiling| {
-                    let audio = if plan.options().input_has_audio {
-                        u64::from(plan.options().audio_bitrate_kbps) * 1000
-                    } else {
-                        0
-                    };
                     plan.enhancement_rate_envelope().map_or_else(
                         || transcode::vbv_maxrate_bps(plan.options().video_bitrate_kbps),
                         |envelope| envelope.peak_bps(),
-                    ) + audio
+                    ) + audio_bps
                         <= u64::try_from(ceiling).unwrap_or(0)
                 })
                 && entry.present.contains(&if grade == OutputGrade::Hdr10 {
@@ -3058,6 +3077,13 @@ mod snapshot_catalog_regression {
         )
         .expect("the rolling audio has a separate owner");
         assert_eq!(picture_candidate.peak_bps, prepared.peak_bps);
+        let mut capped = context.canonical_caps.as_ref().expect("caps").clone();
+        for entry in &mut capped.video {
+            entry.max_bitrate_bps = Some((120_000_000 + audio - 1) as i64);
+        }
+        assert!(prepared_hdr10_picture_candidate(
+            [20; 32], &pictures, &picture_options, &capped, &facts, audio,
+        ).is_err());
         assert!(prepared_hdr10_picture_candidate(
             [20; 32],
             &plan,
