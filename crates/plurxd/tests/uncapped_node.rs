@@ -45,7 +45,11 @@ fn assert_uncapped() -> u64 {
     for file in ["memory.max", "memory.high"] {
         let value = std::fs::read_to_string(Path::new("/sys/fs/cgroup").join(file))
             .unwrap_or_else(|error| panic!("{file} must be readable: {error}"));
-        assert_eq!(value.trim(), "max", "{file} sets a ceiling; this slot is capped");
+        assert_eq!(
+            value.trim(),
+            "max",
+            "{file} sets a ceiling; this slot is capped"
+        );
     }
     let meminfo = std::fs::read_to_string("/proc/meminfo").expect("meminfo");
     meminfo
@@ -140,7 +144,11 @@ async fn get_json(client: &reqwest::Client, base: &str, token: &str, path: &str)
         .send()
         .await
         .unwrap_or_else(|error| panic!("GET {path}: {error}"));
-    assert!(response.status().is_success(), "GET {path}: {}", response.status());
+    assert!(
+        response.status().is_success(),
+        "GET {path}: {}",
+        response.status()
+    );
     response.json().await.expect("JSON body")
 }
 
@@ -214,7 +222,11 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "readiness timed out: {}", daemon.log());
+        assert!(
+            Instant::now() < deadline,
+            "readiness timed out: {}",
+            daemon.log()
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -229,7 +241,10 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         "ordinary finite finalizer is unavailable",
         "adaptive attempt root is unavailable",
     ] {
-        assert!(!startup.contains(refusal), "startup logged {refusal:?}: {startup}");
+        assert!(
+            !startup.contains(refusal),
+            "startup logged {refusal:?}: {startup}"
+        );
     }
 
     let setup = client
@@ -283,7 +298,8 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
             .and_then(|items| items.first())
             .and_then(|item| item["id"].as_i64())
         {
-            let detail = get_json(&client, &base, &token, &format!("/api/v1/items/{item_id}")).await;
+            let detail =
+                get_json(&client, &base, &token, &format!("/api/v1/items/{item_id}")).await;
             if let Some(file_id) = detail["files"]
                 .as_array()
                 .and_then(|files| files.first())
@@ -305,13 +321,19 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
                 }
             }
         }
-        assert!(Instant::now() < deadline, "fixture was not indexed: {}", daemon.log());
+        assert!(
+            Instant::now() < deadline,
+            "fixture was not indexed: {}",
+            daemon.log()
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
 
     // Local direct play.
     let direct = client
-        .get(format!("{base}/api/v1/files/{file_id}/direct?token={token}"))
+        .get(format!(
+            "{base}/api/v1/files/{file_id}/direct?token={token}"
+        ))
         .header("range", "bytes=0-3")
         .send()
         .await
@@ -334,9 +356,17 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
         .expect("adaptive create");
     let status = created.status();
     let body = created.text().await.unwrap_or_default();
-    assert_eq!(status, StatusCode::OK, "adaptive create: {body}\n{}", daemon.log());
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "adaptive create: {body}\n{}",
+        daemon.log()
+    );
     let started: Value = serde_json::from_str(&body).expect("create JSON");
-    let playlist = started["playlist_url"].as_str().expect("playlist URL").to_owned();
+    let playlist = started["playlist_url"]
+        .as_str()
+        .expect("playlist URL")
+        .to_owned();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         daemon.assert_running("reading the adaptive rendition");
@@ -348,7 +378,11 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
             .expect("playlist request");
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
-        assert!(status.is_success(), "playlist: {status} {text}\n{}", daemon.log());
+        assert!(
+            status.is_success(),
+            "playlist: {status} {text}\n{}",
+            daemon.log()
+        );
         if let Some(segment) = text
             .lines()
             .map(str::trim)
@@ -379,7 +413,11 @@ async fn an_uncapped_node_serves_direct_play_and_adaptive_creates() {
             );
             break;
         }
-        assert!(Instant::now() < deadline, "playlist never listed a segment\n{}", daemon.log());
+        assert!(
+            Instant::now() < deadline,
+            "playlist never listed a segment\n{}",
+            daemon.log()
+        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
