@@ -391,6 +391,19 @@ fn dolby_base_channels(mode_and_lfe: u8) -> u16 {
     [2, 1, 2, 3, 3, 4, 4, 5][mode] + u16::from(mode_and_lfe & 1)
 }
 
+fn eac3_48khz_sample_entry_facts(init: &Init) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"ec-3" || sample_rate != (48_000 << 16) {
+        return malformed("split E-AC-3 needs a 48 kHz sample entry");
+    }
+    let dec3 = &init.bytes[only_audio_box(&init.bytes, config, b"dec3")?];
+    let facts = ec3_config_facts(dec3)?;
+    if dec3[2] >> 6 != 0 {
+        return malformed("split E-AC-3 decoder configuration is not 48 kHz");
+    }
+    Ok(facts)
+}
+
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
     // An independent substream can carry a different audio service. Until the
     // rendition can name one explicitly, require a single service.

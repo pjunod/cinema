@@ -207,6 +207,26 @@ const ORDINARY_NEED_MARGIN: f64 = 2.0;
 /// an undecided split holds some: the split yields first.
 const SPLIT_YIELDS: &str = "an undecided native split holds scratch an ordinary write needs";
 
+pub(crate) fn native_fel_eac3_channels(
+    delivery: &plurx_core::playback::audio::AudioDelivery,
+) -> Option<u16> {
+    match &delivery.action {
+        plurx_core::playback::audio::AudioAction::Encode {
+            codec,
+            channels,
+            sample_rate: 48_000,
+            ..
+        } if codec == "eac3" => Some(u16::from(*channels)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SplitAudioFacts {
+    codec: &'static str,
+    channels: u16,
+}
+
 /// Project the existing copy mux, keeping the copy child's audio clock
 /// and the rolling segment's extent. Prepared FEL may replace a video object
 /// only within that same extent before publication.
@@ -214,7 +234,7 @@ pub(crate) struct NativeSplitAuthor {
     tracks: fmp4::track_projection::CopyTrackProjection,
     /// The projected soundtrack's proved sample entry. The split master
     /// writes CODECS and CHANNELS from it, never from a constant.
-    audio_facts: fmp4::AacSampleEntryFacts,
+    audio_facts: SplitAudioFacts,
     pub(crate) video: std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>,
     audio_end: Option<u64>,
     video_end: Option<u64>,
@@ -400,16 +420,41 @@ pub(crate) fn native_fel_windows(
 }
 
 impl NativeSplitAuthor {
+    #[cfg(any(test, target_os = "linux"))]
     pub(crate) fn new(init: Init) -> Result<Self, fmp4::Fmp4Error> {
-        let tracks = fmp4::track_projection::CopyTrackProjection::new(init)?;
+        Self::with_selected_audio(init, None)
+    }
+
+    fn with_selected_audio(
+        init: Init,
+        eac3_channels: Option<u16>,
+    ) -> Result<Self, fmp4::Fmp4Error> {
+        use fmp4::track_projection::CopyTrackProjection;
+
+        let (tracks, audio_facts) = if let Some(channels) = eac3_channels {
+            let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
+            (
+                tracks,
+                SplitAudioFacts {
+                    codec: facts.codec,
+                    channels: facts.channels,
+                },
+            )
+        } else {
+            let tracks = CopyTrackProjection::new(init)?;
+            let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
+            (
+                tracks,
+                SplitAudioFacts {
+                    codec: facts.codec,
+                    channels: facts.channels,
+                },
+            )
+        };
         let video = std::sync::Arc::new(fmp4::video_splice::SpliceVideoFormat::new(
             tracks.video_init(),
             48_000,
         )?);
-        // Only AAC sample entries can be proved today. Any other soundtrack
-        // keeps the ordinary mux rather than a master that names a codec it
-        // cannot attest (P62 S2 rule 6; S3 adds AC-3 and E-AC-3 facts).
-        let audio_facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
         Ok(Self {
             tracks,
             audio_facts,
@@ -497,7 +542,7 @@ impl NativeSplitAuthor {
 
 struct UnprocessedSplitAuthor {
     tracks: fmp4::track_projection::CopyTrackProjection,
-    audio_facts: fmp4::AacSampleEntryFacts,
+    audio_facts: SplitAudioFacts,
     audio_end: Option<u64>,
     video_end: Option<u64>,
 }
@@ -508,32 +553,37 @@ enum RollingSplitAuthor {
 }
 
 impl RollingSplitAuthor {
-    fn new(init: Init, unprocessed: bool) -> Result<Self, fmp4::Fmp4Error> {
+    fn new(
+        init: Init,
+        unprocessed: bool,
+        eac3_channels: Option<u16>,
+    ) -> Result<Self, fmp4::Fmp4Error> {
         if unprocessed {
             let tracks = fmp4::track_projection::CopyTrackProjection::new(init)?;
-            let audio_facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
+            let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
             Ok(Self::Unprocessed(UnprocessedSplitAuthor {
                 tracks,
-                audio_facts,
+                audio_facts: SplitAudioFacts {
+                    codec: facts.codec,
+                    channels: facts.channels,
+                },
                 audio_end: None,
                 video_end: None,
             }))
         } else {
-            NativeSplitAuthor::new(init).map(Self::NativeFel)
+            NativeSplitAuthor::with_selected_audio(init, eac3_channels).map(Self::NativeFel)
         }
     }
 
-    fn inits(&self) -> (&Init, &Init, fmp4::AacSampleEntryFacts) {
+    fn inits(&self) -> (&Init, &Init, SplitAudioFacts) {
         match self {
-            Self::NativeFel(author) => (
-                author.video.init(),
-                author.audio_init(),
-                author.audio_facts.clone(),
-            ),
+            Self::NativeFel(author) => {
+                (author.video.init(), author.audio_init(), author.audio_facts)
+            }
             Self::Unprocessed(author) => (
                 author.tracks.video_init(),
                 author.tracks.audio_init(),
-                author.audio_facts.clone(),
+                author.audio_facts,
             ),
         }
     }
@@ -842,6 +892,74 @@ pub(crate) async fn write_native_fel_opening_for_http_test(
         .active_ids()
         .expect("sealed split identities")
         .clone()
+}
+
+#[cfg(test)]
+#[test]
+fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
+    let Some(Unit::Init(mut init)) = reader.next_unit().expect("E-AC-3 fixture init") else {
+        panic!("missing fixture init");
+    };
+    let record = fmp4::DolbyVisionRecord::new(8, 6, false, true, true, 1).expect("Profile 8.1");
+    fmp4::set_dolby_vision_record(&mut init, &record).expect("author fixture DV init");
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("E-AC-3 fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join the fixture tracks");
+
+    assert!(
+        NativeSplitAuthor::new(init.clone()).is_err(),
+        "AAC-only route"
+    );
+    assert!(NativeSplitAuthor::with_selected_audio(init.clone(), Some(2)).is_err());
+    let entry = init
+        .bytes
+        .windows(4)
+        .position(|tag| tag == b"ec-3")
+        .expect("E-AC-3 entry");
+    let dec3 = init
+        .bytes
+        .windows(4)
+        .position(|tag| tag == b"dec3")
+        .expect("decoder configuration");
+    let mut wrong_entry_rate = init.clone();
+    wrong_entry_rate.bytes[entry + 28..entry + 32]
+        .copy_from_slice(&(44_100_u32 << 16).to_be_bytes());
+    assert!(NativeSplitAuthor::with_selected_audio(wrong_entry_rate, Some(6)).is_err());
+    let mut wrong_decoder_rate = init.clone();
+    wrong_decoder_rate.bytes[dec3 + 6] |= 1 << 6;
+    assert!(NativeSplitAuthor::with_selected_audio(wrong_decoder_rate, Some(6)).is_err());
+    let mut author =
+        NativeSplitAuthor::with_selected_audio(init, Some(6)).expect("admit the selected encode");
+    let ids = NativeSplitInitIds::of(&author).expect("publish verified split codecs");
+    assert_eq!((ids.audio_codec, ids.audio_channels), ("ec-3", 6));
+
+    let projected = author
+        .segment(&opening.bytes, 1)
+        .expect("project the same E-AC-3 packets");
+    let audio = &projected.audio.tracks[0];
+    assert_eq!(
+        audio.base_decode_time,
+        fragment
+            .track(audio.track_id)
+            .expect("original audio")
+            .base_decode_time
+    );
+    assert!(
+        projected
+            .audio
+            .samples_with_bytes(audio.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))
+            .eq(fragment
+                .samples_with_bytes(audio.track_id)
+                .into_iter()
+                .map(|(sample, bytes)| (sample.duration, bytes))),
+        "split playback must preserve the selected audio packets and times"
+    );
 }
 
 #[cfg(test)]
@@ -1204,6 +1322,7 @@ pub(crate) struct NativeSplitInventory {
     /// The source audio stream the copy carries, for the master's NAME,
     /// LANGUAGE and stable rendition id.
     audio_index: Option<i64>,
+    eac3_channels: Option<u16>,
     project_unprocessed: bool,
     init_ids: std::sync::OnceLock<NativeSplitInitIds>,
     #[cfg(target_os = "linux")]
@@ -1323,7 +1442,7 @@ impl NativeSplitInitIds {
         Ok(Self::from_pair(
             author.video.init(),
             author.audio_init(),
-            author.audio_facts.clone(),
+            author.audio_facts,
             Some(RollingSplitVideoFacts::of_native(author)?),
         ))
     }
@@ -1331,7 +1450,7 @@ impl NativeSplitInitIds {
     fn from_pair(
         video: &Init,
         audio: &Init,
-        facts: fmp4::AacSampleEntryFacts,
+        facts: SplitAudioFacts,
         video_facts: Option<RollingSplitVideoFacts>,
     ) -> Self {
         use sha2::Digest;
@@ -1402,6 +1521,11 @@ impl NativeSplitInventory {
     /// Name the source audio stream the copy carries.
     pub(crate) fn with_audio_index(mut self, audio_index: Option<i64>) -> Self {
         self.audio_index = audio_index;
+        self
+    }
+
+    pub(crate) fn with_eac3_channels(mut self, channels: Option<u16>) -> Self {
+        self.eac3_channels = channels;
         self
     }
 
@@ -2498,22 +2622,26 @@ impl SessionDir {
             inventory
                 .writer_owns_layout
                 .store(true, std::sync::atomic::Ordering::Release);
-            let author = RollingSplitAuthor::new(init.clone(), inventory.project_unprocessed)
-                .and_then(|author| {
-                    let ids = match &author {
-                        RollingSplitAuthor::NativeFel(native) => NativeSplitInitIds::of(native)?,
-                        RollingSplitAuthor::Unprocessed(_) => {
-                            let (video, audio, audio_facts) = author.inits();
-                            NativeSplitInitIds::from_pair(
-                                video,
-                                audio,
-                                audio_facts,
-                                Some(RollingSplitVideoFacts::of(video)?),
-                            )
-                        }
-                    };
-                    Ok((author, ids))
-                });
+            let author = RollingSplitAuthor::new(
+                init.clone(),
+                inventory.project_unprocessed,
+                inventory.eac3_channels,
+            )
+            .and_then(|author| {
+                let ids = match &author {
+                    RollingSplitAuthor::NativeFel(native) => NativeSplitInitIds::of(native)?,
+                    RollingSplitAuthor::Unprocessed(_) => {
+                        let (video, audio, audio_facts) = author.inits();
+                        NativeSplitInitIds::from_pair(
+                            video,
+                            audio,
+                            audio_facts,
+                            Some(RollingSplitVideoFacts::of(video)?),
+                        )
+                    }
+                };
+                Ok((author, ids))
+            });
             match author {
                 Ok((author, ids)) => {
                     if let Some(crate::transcode::RollingHlsLayout::SplitV1 {

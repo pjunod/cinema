@@ -279,7 +279,7 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
         .expect("staged recipe");
     assert_eq!(playlist_url, &start.playlist_url);
     assert_eq!(
-        effective_selection,
+        effective_selection.as_ref(),
         &crate::playback_control::EffectiveSelection::from_recipe(
             &recipe,
             start.height,

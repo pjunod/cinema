@@ -2953,6 +2953,7 @@ impl TranscodeManager {
             && audio_offset_ms == 0
             && options.convert_dolby_vision
             && takeover.is_none();
+        let native_fel_eac3_channels = audio_delivery.and_then(copyseg::native_fel_eac3_channels);
         #[cfg(target_os = "linux")]
         let preferred_native = prepared_native_fel.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -2960,7 +2961,11 @@ impl TranscodeManager {
         #[cfg(target_os = "linux")]
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
-        } else if native_split_requested && start_seconds == 0.0 && recovery.is_some() {
+        } else if native_split_requested
+            && native_fel_eac3_channels.is_none()
+            && start_seconds == 0.0
+            && recovery.is_some()
+        {
             self.note_native_fel_head_target(&file);
             let head = self
                 .warm_native_fel_head(&file, planning_generation, stored_probe.as_deref())
@@ -3910,7 +3915,11 @@ impl TranscodeManager {
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
                 .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
                 .with_expected_layout(expected_layout.cloned());
-                let split = if options.convert_dolby_vision { split } else { split.with_unprocessed_projection() };
+                let split = if options.convert_dolby_vision {
+                    split.with_eac3_channels(native_fel_eac3_channels)
+                } else {
+                    split.with_unprocessed_projection()
+                };
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
                 #[cfg(target_os = "linux")]

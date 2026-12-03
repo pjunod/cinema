@@ -3,9 +3,10 @@
 
 use super::video_splice::{check_track_boxes, unsupported, write_single_track_fragment};
 use super::{
-    aac_lc_sample_entry_facts, be_u32, children, malformed, mp4_box, parse_moof, peek_box_before,
-    replace_dolby_file_type_brand, track_id_in_trak, Fmp4Error, Fragment, FragmentReader, Init,
-    Plan, TrackFragment, TrackKind, Unit, MAX_BOX_BYTES,
+    aac_lc_sample_entry_facts, be_u32, children, eac3_48khz_sample_entry_facts, malformed, mp4_box,
+    parse_moof, peek_box_before, replace_dolby_file_type_brand, track_id_in_trak,
+    DolbyAudioSampleEntryFacts, Fmp4Error, Fragment, FragmentReader, Init, Plan, TrackFragment,
+    TrackKind, Unit, MAX_BOX_BYTES,
 };
 
 pub struct CopyTrackProjection {
@@ -39,6 +40,28 @@ impl CopyTrackProjection {
     /// Split the single-video/single-AAC rolling copy output. Preserve track
     /// IDs and each track's original initialization data.
     pub fn new(multiplexed: Init) -> Result<Self, Fmp4Error> {
+        let projection = Self::project(multiplexed)?;
+        aac_lc_sample_entry_facts(projection.audio_init())?;
+        Ok(projection)
+    }
+
+    /// Preserve the E-AC-3 encode selected before the native FEL writer started.
+    pub fn new_with_eac3(
+        multiplexed: Init,
+        channels: u16,
+    ) -> Result<(Self, DolbyAudioSampleEntryFacts), Fmp4Error> {
+        let projection = Self::project(multiplexed)?;
+        let audio = projection.audio_init();
+        let facts = eac3_48khz_sample_entry_facts(audio)?;
+        if facts.joc || facts.channels != channels || audio.tracks[0].timescale != 48_000 {
+            return Err(unsupported(
+                "split E-AC-3 init differs from the selected encode",
+            ));
+        }
+        Ok((projection, facts))
+    }
+
+    fn project(multiplexed: Init) -> Result<Self, Fmp4Error> {
         let [first, second] = multiplexed.tracks.as_slice() else {
             return Err(unsupported("split copy needs exactly two tracks"));
         };
@@ -55,7 +78,6 @@ impl CopyTrackProjection {
 
         let mut audio = project_init(&multiplexed, audio_id)?;
         replace_dolby_file_type_brand(&mut audio.bytes);
-        aac_lc_sample_entry_facts(&audio)?;
         let video = project_init(&multiplexed, video_id)?;
         Ok(Self {
             multiplexed,
