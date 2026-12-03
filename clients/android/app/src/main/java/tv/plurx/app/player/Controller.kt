@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import tv.plurx.app.data.PlaybackFileContext
 import tv.plurx.app.data.Caps
 import tv.plurx.app.data.HlsStart
@@ -5566,7 +5567,20 @@ class Controller internal constructor(
         preparedOrigin = built.progressiveMediaOrigin
         val successorListener = object : Player.Listener {
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                val unresolved = preparedAcquisition == null
                 resolvePreparedAcquisition(built.player, action)
+                if (unresolved && preparedAcquisition?.kind == PreparedAcquisitionKind.Hint &&
+                    shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)) {
+                    scope.launch {
+                        // Run outside Media3's listener dispatch. The owner may
+                        // have changed while the seek was queued.
+                        yield()
+                        if (currentPreparedTimelineOwner(built.player, action) != null &&
+                            shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)) {
+                            parkPreparedSuccessor(built.player, action)
+                        }
+                    }
+                }
                 autoStagedObservation?.takeIf { it.player === built.player }?.let(::captureAutoStagedVodPlaylist)
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -5704,25 +5718,38 @@ class Controller internal constructor(
             abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.READINESS_OVERLAP)
             return
         }
-        preparedLedger.action?.let { resolvePreparedAcquisition(successor, it) }
-        if (preparedAcquisition == null || successor.playbackState != Player.STATE_READY) return
-        // Tracks known is what separates "playable" from "prepared": a player
-        // at STATE_READY with no published tracks has nothing to switch to.
-        if (successor.currentTracks.groups.isEmpty()) return
-        publishAcknowledgement(preparedLedger.metadataReady())
         val action = preparedLedger.action ?: return
+        resolvePreparedAcquisition(successor, action)
+        parkPreparedSuccessor(successor, action)
+    }
+
+    private fun parkPreparedSuccessor(successor: ExoPlayer, action: ControlAction) {
         val originMs = action.mediaOriginMs ?: return
-        if (rendezvous != null) return
-        // From here the rendezvous owns this preparation. This tick keeps the
-        // readiness bound and the terminal failures; it is far too coarse for
-        // anything measured against a 250 ms window.
-        val hold = RendezvousHold(floorFilmMs = preparedAcquisition?.floorFilmMs ?: originMs)
+        val acquisition = preparedAcquisition ?: return
+        if (rendezvous != null || monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) return
+        val optionalEnhancement = shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)
+        val privateVod = optionalEnhancement && acquisition.kind == PreparedAcquisitionKind.Hint
+        if (privateVod && currentPreparedTimelineOwner(successor, action) == null) return
+        // The owned VOD manifest names a verified entry. Seek to the first
+        // meeting point while Media3 is loading, before it spends its byte
+        // budget on the entry behind the incumbent. Wait for real tracks,
+        // runway and a decoded frame at the meeting point before committing.
+        if (!privateVod && !acknowledgePreparedMetadata(successor)) return
+        // From here the rendezvous owns the sub-frame observation cadence.
+        val hold = RendezvousHold(floorFilmMs = acquisition.floorFilmMs)
         rendezvous = hold
         // The incumbent is *not* touched here, and that is the change. It keeps
         // playing all the way to the meeting point.
-        parkSuccessor(hold.park(monotonicNowMs(), realPosition(), player.playbackParameters.speed.toDouble()), originMs, successor)
-        val optionalEnhancement = shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)
+        val lead = if (privateVod) PROCESSED_VOD_INITIAL_LEAD_MS else RENDEZVOUS_LEAD_MS
+        parkSuccessor(hold.park(monotonicNowMs(), realPosition(),
+            player.playbackParameters.speed.toDouble(), initialLeadMs = lead), originMs, successor)
         beginRendezvous(hold, originMs, optionalEnhancement)
+    }
+
+    private fun acknowledgePreparedMetadata(successor: ExoPlayer): Boolean {
+        if (successor.playbackState != Player.STATE_READY || successor.currentTracks.groups.isEmpty()) return false
+        publishAcknowledgement(preparedLedger.metadataReady())
+        return true
     }
 
     /** Native seek settlement is separate from the later three-second runway proof. */
@@ -5787,7 +5814,9 @@ class Controller internal constructor(
                 preparedLedger.action?.let { notePreparedSeekReady(successor, it) }
                 if (!hold.isReady) {
                     delay(RENDEZVOUS_READY_POLL_MS)
+                    if (rendezvous !== hold || preparedPlayer !== successor || !preparedLedger.isLive) return@launch
                     val target = hold.rendezvousFilmMs ?: return@launch
+                    if (!acknowledgePreparedMetadata(successor)) continue
                     // Two separate requirements, both measured at the
                     // rendezvous rather than at the moving playhead: the seek
                     // has landed there, and there is contiguous runway through

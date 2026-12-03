@@ -243,6 +243,8 @@ internal class DirectedChange(
  * two pipelines at the same rate keep whatever gap the seek landed with.
  */
 internal const val RENDEZVOUS_LEAD_MS = 1_500L
+/** The private VOD seek also needs time to fetch and decode its first picture. */
+internal const val PROCESSED_VOD_INITIAL_LEAD_MS = 5_000L
 
 /**
  * Identifies an optional processed offer that can wait for the next retry's
@@ -343,8 +345,8 @@ internal class RendezvousHold(
     private var seekReadyObserved = false
 
     /** Pick the first rendezvous and send the successor to it, parked. */
-    fun park(nowMs: Long, incumbentFilmMs: Long, speed: Double = 1.0): Park =
-        repark(nowMs, parkTarget(incumbentFilmMs, speed))
+    fun park(nowMs: Long, incumbentFilmMs: Long, speed: Double = 1.0, initialLeadMs: Long = leadMs): Park =
+        repark(nowMs, parkTarget(incumbentFilmMs, speed, initialLeadMs))
 
     /** First owner-fenced native READY at this park; later buffer waits do not overwrite it. */
     fun seekReady(nowMs: Long) {
@@ -420,12 +422,12 @@ internal class RendezvousHold(
         return Step.Repark(repark(nowMs, retryTarget))
     }
 
-    private fun parkTarget(incumbentFilmMs: Long, speed: Double): Long {
+    private fun parkTarget(incumbentFilmMs: Long, speed: Double, minimumLeadMs: Long = leadMs): Long {
         // Seek latency is wall time. Convert the larger of the estimate and
         // observed latency plus margin to film time at the incumbent's rate.
         // Retain the physical overlap deadline in the controller.
         val measuredWallLead = observedSeekMs.coerceAtMost(Long.MAX_VALUE - slackMs) + slackMs
-        val wallLead = maxOf(leadMs, measuredWallLead)
+        val wallLead = maxOf(minimumLeadMs, measuredWallLead)
         val rate = speed.takeIf { it.isFinite() && it > 0 }?.coerceAtMost(16.0) ?: 1.0
         val filmLead = kotlin.math.ceil(wallLead.toDouble() * rate).toLong().coerceAtLeast(1)
         return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)
