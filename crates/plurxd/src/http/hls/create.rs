@@ -662,7 +662,7 @@ pub(super) async fn prepare_adaptive_origin(
                 Err(_) => {
                     if owner_node_id != state.node_id {
                         adaptive_retry::record_worker_failure(
-                            &owner_node_id,
+                            owner_node_id,
                             "Prepare exceeded its original deadline",
                         );
                     }

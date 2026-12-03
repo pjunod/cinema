@@ -317,13 +317,14 @@ impl Recorder {
         detail: &str,
         peer_node_id: Option<&str>,
     ) {
-        let Some(slot) = feature.reason_slot(reason) else {
-            debug_assert!(
-                false,
-                "{} is not a {} outcome in the contract",
-                reason.label(),
-                feature.id()
-            );
+        let slot = feature.reason_slot(reason);
+        debug_assert!(
+            slot.is_some(),
+            "{} is not a {} outcome in the contract",
+            reason.label(),
+            feature.id()
+        );
+        let Some(slot) = slot else {
             return;
         };
         let index = feature.index();
