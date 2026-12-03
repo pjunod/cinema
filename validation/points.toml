@@ -517,6 +517,7 @@ paths = [
   "crates/plurx-core/src/content_analysis.rs",
   "crates/plurx-core/src/resource_limits.rs",
   "crates/plurx-core/src/resource_limits/admission.rs",
+  "crates/plurxd/tests/uncapped_node.rs",
   "crates/plurx-core/src/resource_history.rs",
   "crates/plurx-core/src/resource_observation.rs",
   "crates/plurx-core/src/resource_policy.rs",
