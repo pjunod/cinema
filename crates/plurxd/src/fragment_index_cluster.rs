@@ -785,6 +785,14 @@ pub(crate) async fn open_source_playback_fence_classified(
     file: &MediaFile,
     expected_object_version: Option<&str>,
 ) -> Result<SourceFence, SourceFenceError> {
+    open_source_playback_fence_with_queue_deadline(file, expected_object_version, None).await
+}
+
+pub(crate) async fn open_source_playback_fence_with_queue_deadline(
+    file: &MediaFile,
+    expected_object_version: Option<&str>,
+    queue_deadline: Option<tokio::time::Instant>,
+) -> Result<SourceFence, SourceFenceError> {
     // Install observation BEFORE the existing job starts. A deadline/Stop can
     // discard its JoinHandle but cannot release the same admitted keeper from
     // its actual queued input, worker, or unclaimed File result.
@@ -800,7 +808,21 @@ pub(crate) async fn open_source_playback_fence_classified(
     // The open reaches the media server, so the admitted job holds a media
     // I/O slot for it (media_io; A-0A22BF6A). The slot is taken before the
     // job so a queued open holds no blocking thread.
-    let media_slot = plurx_core::media_io::slot().await;
+    let media_slot = match queue_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(deadline, plurx_core::media_io::slot()).await {
+                Ok(slot) => slot,
+                Err(_) => {
+                    // The queued caller expired before launching the native job.
+                    observation.native_result_observed = true;
+                    return Err(SourceFenceError::Unreachable(
+                        "Source file open queue deadline elapsed".into(),
+                    ));
+                }
+            }
+        }
+        None => plurx_core::media_io::slot().await,
+    };
     let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
         let _media_slot = media_slot;
         let source = opened(

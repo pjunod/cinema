@@ -131,8 +131,8 @@ BUILD_SPECS = {
     # spec closure through APPLE_PROJECT_SHAPE; actual Git blobs still bind
     # fingerprints and case compatibility. Resource, script, or flag changes
     # require a newly reviewed boundary, not counter normalization.
-    # release: v0.10.1 changes only MARKETING_VERSION "0.10.0" -> "0.10.1".
-    'clients/apple/project.yml': '3b81cdfa486950170fa60f8b9a49950f7eff30703f565ff9680845628d4c2bdf',
+    # release: v0.11.0 changes only MARKETING_VERSION "0.10.1" -> "0.11.0".
+    'clients/apple/project.yml': '2b70729ffce29cfeed7e0b50a0069bc938cda4bb398912e69d08fb9aaac78cca',
     'validation/apple_simulator_runtime.py': '76b4169a6c3dab2dbf32c28ee5f765f0c0b09a24ca9d83abce5cfa2e7ec95a32',
     'scripts/apple-tv-navigation-test': 'c758a25eb73a8991508d5ed165e615dd12c49b5e8edbb990f97826ddc1dc0b4e',
     'clients/server-tray/macos/Package.swift': '8e5ac76e4b9bece61bd85f3f92ecdceca2482bd99cfbd23bbdf4e0b6dee0c322',
@@ -172,7 +172,7 @@ def producer(commit, current):
 # The reviewed input closure is unchanged by the generated positive integer
 # build counter. Actual input fingerprints and case compatibility still use
 # complete Git blobs, so this does not transfer passes between build numbers.
-APPLE_PROJECT_SHAPE = "eaebf06c8ea93767ceca6b0a7012f5be49d4fed0b3077fe477f40df5f9a67a83"
+APPLE_PROJECT_SHAPE = "f0bfdfbaa7d711becc7c57ad4d26164ef9e0b84aed93caf967780f7e83d85b55"
 APPLE_BUILD_COUNTER = re.compile(rb'(?m)^(    CURRENT_PROJECT_VERSION: ")[1-9][0-9]*(")$')
 
 

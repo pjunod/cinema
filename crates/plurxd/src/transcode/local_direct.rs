@@ -128,6 +128,27 @@ pub(crate) enum LocalDirectFailure {
     NotFound,
     LengthMismatch,
 }
+/// A refused direct read is logged with the refusal and every capacity
+/// dimension the node could not measure, so a 503 names its cause.
+fn admission_refused(
+    runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
+    stage: &'static str,
+    refusal: &str,
+) -> LocalDirectFailure {
+    let unknown = runtime.accounting().map_or_else(
+        |error| format!("ledger unavailable: {error:?}"),
+        |snapshot| snapshot.capacity.describe_unknown(),
+    );
+    tracing::warn!(
+        target: "plurxd::transcode",
+        stage,
+        refusal,
+        unknown_capacity = %unknown,
+        "local direct read refused by resource admission"
+    );
+    LocalDirectFailure::Unavailable
+}
+
 impl From<()> for LocalDirectFailure {
     fn from(_: ()) -> Self {
         Self::Unavailable
@@ -243,9 +264,7 @@ impl TranscodeManager {
         let epoch = runtime
             .refresh_admission_capacity(deadline)
             .await
-            .map_err(|error| {
-                tracing::debug!(target: "plurxd::transcode", ?error, "local direct capacity observation refused");
-            })?;
+            .map_err(|refusal| admission_refused(runtime, "capacity", &format!("{refusal:?}")))?;
         let request = Self::local_direct_request(binding, file, epoch).ok_or(())?;
         let mut protection = self
             .admissions()
@@ -258,12 +277,9 @@ impl TranscodeManager {
         let (owner, entry) = {
             let mut entries = self.local_direct_owners.entries.lock().map_err(|_| ())?;
             let slot = entries.iter_mut().find(|slot| slot.is_none()).ok_or(())?;
-            let (owner, lease) =
-                runtime
-                    .prepare_direct_source(request, deadline)
-                    .map_err(|error| {
-                        tracing::debug!(target: "plurxd::transcode", ?error, "local direct source reservation refused");
-                    })?;
+            let (owner, lease) = runtime
+                .prepare_direct_source(request, deadline)
+                .map_err(|error| admission_refused(runtime, "reserve", &error.to_string()))?;
             let owner = Arc::new(owner);
             let service_generation = if observe_service {
                 self.local_direct_owners

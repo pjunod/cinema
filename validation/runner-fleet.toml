@@ -94,6 +94,15 @@ job = "compile"
 label = "ci-fleet-plurx-compile-v1"
 trust = "same_repository"
 
+# The uncapped node lane: plurxd in a job container with no cgroup limit, the
+# default install's shape. Its CI Fleet policy sets `uncapped_container` and
+# places it only on non-voter Firecracker slots; the VM size bounds it.
+[[ephemeral_jobs]]
+workflow = ".github/workflows/uncapped-lane.yml"
+job = "uncapped"
+label = "ci-fleet-plurx-uncapped-v1"
+trust = "same_repository"
+
 # A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
 # before offering this job to an ephemeral Firecracker runner.
 [[ephemeral_jobs]]

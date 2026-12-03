@@ -5770,6 +5770,23 @@ assert.equal(context.ACT_TIMER, null);
                 continue  # GitHub-hosted by design; see the GitHub-only contract
             self.assertNotRegex(workflow, r"(?m)^ +runs-on: (?:ubuntu|macos)-")
 
+    def test_utility_compile_runs_tokenless_with_verified_durable_scratch(self):
+        job = raw_job_blocks(".github/workflows/compile.yml")["compile"]
+        step = workflow_step_blocks(job)["Run the command"]
+        commands = workflow_step_literal(step, "run")
+
+        self.assertIn('workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"', commands)
+        self.assertIn('scratch="$(mktemp -d -- "$workspace/.plurx-compile.XXXXXXXX")"', commands)
+        self.assertIn("""trap 'rm -rf --one-file-system -- "$scratch"' EXIT""", commands)
+        self.assertIn("""read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")""", commands)
+        self.assertIn("  ef53|58465342|9123683e|2fc12fc1) ;;", commands)
+        self.assertIn('  *) echo "::error::The job volume cannot hold durable compile scratch"; exit 1 ;;', commands)
+        self.assertEqual(
+            commands[-1],
+            'TMPDIR="$scratch" env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN '
+            '-u ACTIONS_RUNTIME_TOKEN bash -eo pipefail -c "$COMMAND"',
+        )
+
     def test_every_forgejo_job_is_skipped_on_the_public_github_mirror(self):
         # The mirror is a verbatim push of every ref, so each file here also
         # exists on github.com, where a workflow file can be edited by anyone
@@ -5783,7 +5800,11 @@ assert.equal(context.ACT_TIMER, null);
         # pull_request_target.
         gate = "github.server_url != 'https://github.com'"
         checked = 0
-        repository_gated = {".github/workflows/compile.yml", ".github/workflows/validation-marker-units.yml"}
+        repository_gated = {
+            ".github/workflows/compile.yml",
+            ".github/workflows/uncapped-lane.yml",
+            ".github/workflows/validation-marker-units.yml",
+        }
         for path in sorted(
             p for pattern in ("*.yml", "*.yaml") for p in (ROOT / ".github/workflows").glob(pattern)
         ):

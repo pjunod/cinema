@@ -905,7 +905,7 @@ struct SubtitleTrack: Codable, Identifiable {
 }
 
 /// Server-owned route catalog. Missing limits remain unknown.
-struct QualityCandidate: Codable, Identifiable {
+struct QualityCandidate: Codable, Equatable, Identifiable {
     let id: String
     let recipeDigest: [UInt8]
     let route: String

@@ -3319,6 +3319,35 @@ async fn candidate_snapshot_current(
     })
 }
 
+pub(super) fn processed_candidate_transition(
+    predecessor: &RemoteStartRequest,
+    successor: &RemoteStartRequest,
+    effective: &crate::playback_control::EffectiveSelection,
+    profile: Option<u8>,
+    enhancement: Option<&plurx_core::playback::enhancement::PlaybackEnhancement>,
+) -> Option<Box<crate::playback_control::ProcessedCandidateTransition>> {
+    let incumbent = &predecessor.candidate_catalog.as_ref()?.candidate;
+    let replacement = &successor.candidate_catalog.as_ref()?.candidate;
+    if !predecessor.request.automatic
+        || predecessor.candidate_id != Some(incumbent.id)
+        || !incumbent.identity_matches()
+        || incumbent.processed_dv
+        || incumbent.target_height != replacement.target_height
+        || predecessor.request.file_id != successor.request.file_id
+        || predecessor.source_size != successor.source_size
+        || predecessor.source_mtime != successor.source_mtime
+    {
+        return None;
+    }
+    let transition = crate::playback_control::ProcessedCandidateTransition {
+        predecessor_candidate_id: incumbent.id,
+        successor_candidate: replacement.clone(),
+    };
+    transition
+        .matches_delivery(effective, profile, enhancement)
+        .then(|| Box::new(transition))
+}
+
 async fn staged_successor_action(
     state: &AppState,
     predecessor: &MediaSessionRoute,
@@ -3353,8 +3382,10 @@ async fn staged_successor_action(
                 "staged playback generation has no media-session route"
             );
         })?;
+    let active = super::preparation::active_preparation(&successor.incarnation_id);
     let remote_fel = successor.owner_node_id != state.node_id
-        && super::preparation::active_preparation(&successor.incarnation_id)
+        && active
+            .as_ref()
             .is_some_and(|stage| stage.matches_deferred_fel_stage(&successor));
     if successor.incarnation_id != staged.staged_incarnation_id
         || successor.principal != predecessor.principal
@@ -3423,6 +3454,30 @@ async fn staged_successor_action(
         )
         .await
     };
+    let effective_selection = crate::playback_control::EffectiveSelection::from_recipe(
+        &recipe,
+        start.height,
+        start.delivered_dynamic_range,
+    )
+    .started_as(&start.playlist_url);
+    let processed_transition = active
+        .filter(|stage| {
+            stage.matches_verified_fel_upgrade(&successor)
+                && stage.preparation.expected_predecessor_incarnation_id
+                    == predecessor.incarnation_id
+                && stage.preparation.expected_predecessor_owner_node_id == predecessor.owner_node_id
+                && stage.preparation.expected_predecessor_owner_epoch == predecessor.owner_epoch
+        })
+        .and_then(|_| serde_json::from_str::<RemoteStartRequest>(&predecessor.recipe_json).ok())
+        .and_then(|predecessor| {
+            processed_candidate_transition(
+                &predecessor,
+                &recipe,
+                &effective_selection,
+                start.delivered_dolby_vision_profile,
+                enhancement.as_ref(),
+            )
+        });
     let prepared = crate::playback_control::PreparedSuccessorAction {
         staged_incarnation_id: staged.staged_incarnation_id,
         deadline_ms: staged.deadline_ms,
@@ -3430,14 +3485,10 @@ async fn staged_successor_action(
         playlist_url: start.playlist_url.clone(),
         control: start.control.map(Box::new),
         media_origin_ms: successor.media_origin_ms,
-        effective_selection: crate::playback_control::EffectiveSelection::from_recipe(
-            &recipe,
-            start.height,
-            start.delivered_dynamic_range,
-        )
-        .started_as(&start.playlist_url),
+        effective_selection,
         enhancement,
         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+        processed_transition,
     };
     if !crate::playback_control::prepared_payload_is_valid(
         None,

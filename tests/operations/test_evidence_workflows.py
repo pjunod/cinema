@@ -565,10 +565,11 @@ class EvidenceWorkflowCase(unittest.TestCase):
         )[0]
         # The first park converts the wall-time lead at the incumbent's own
         # rate; the default 1.0 would mis-place the rendezvous off 1x.
-        self.assertIn(
-            "parkSuccessor(hold.park(monotonicNowMs(), realPosition(), "
-            "player.playbackParameters.speed.toDouble()), originMs, successor)",
+        self.assertRegex(
             android_poll,
+            r"parkSuccessor\(\s*hold\.park\(\s*monotonicNowMs\(\),\s*realPosition\(\),"
+            r"\s*player\.playbackParameters\.speed\.toDouble\(\),"
+            r"\s*initialLeadMs\s*=\s*lead\s*\),\s*originMs,\s*successor\s*\)",
         )
         self.assertIn("successor.seekTo(successorAttachPositionMs", android_poll)
         self.assertIn("val restored = rollbackSwitchedReplacement()", android_poll)

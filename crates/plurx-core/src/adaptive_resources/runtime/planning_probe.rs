@@ -226,6 +226,7 @@ pub struct FixedPlanningProbeRequest {
     pub cache: Arc<crate::process::fixed_probe::DecodeFactCache>,
     pub catalog: crate::transcode::DecodeCatalogMetadata,
     pub selected_stream: crate::process::fixed_probe::ProbeStreamSelection,
+    pub purpose: crate::process::fixed_probe::AdmittedProbePurpose,
     pub work: crate::process::ChildWork,
     pub ffmpeg_program: String,
     /// The original daemon planning/control frames and P-to-R handoff payload.
