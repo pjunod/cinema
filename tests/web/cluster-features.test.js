@@ -169,7 +169,7 @@ test("the section is a real table with row buttons, a status banner and a legend
   assert.match(html, /<section class="clcard" id="cluster-features" aria-labelledby="cluster-features-title">/);
   assert.match(html, /3 of 4 nodes reporting/);
   assert.match(html, /<thead><tr><th scope="col">Feature<\/th><th scope="col">Setting<\/th><th scope="col">node-a<\/th><th scope="col">node-b<\/th><th scope="col">node-c<\/th><th scope="col">node-d<\/th><\/tr><\/thead>/);
-  assert.match(html, /<tr class="clfeatrow bad" id="clfeat-remote_placement">\s*<th scope="row"><button type="button" class="clfeatbtn" data-feature="remote_placement" aria-expanded="false" aria-controls="clfeatdetail-remote_placement"/);
+  assert.match(html, /<tr class="clfeatrow bad" id="clfeat-remote_placement">\s*<th scope="row"><button type="button" class="clfeatbtn" id="clfeatbtn-remote_placement" data-feature="remote_placement" aria-expanded="false" aria-controls="clfeatdetail-remote_placement"/);
   assert.match(html, /<td data-label="node-a"><span class="clfpill bad">Cannot admit<\/span><span class="clfcount">0 placed · 17 refused<\/span><\/td>/);
   assert.match(html, /<td data-label="node-d"><span class="clfpill off">Not reporting<\/span>/);
   assert.match(html, /<tr class="clfeatdetail" id="clfeatdetail-remote_placement" hidden><td colspan="6"><\/td><\/tr>/,
@@ -304,24 +304,39 @@ test("the health tile and the rollout findings surface cluster_feature_refusing 
   const cluster = { local_node_id: "node-a", availability: "single_voter", nodes: [
     { node_id: "node-a", hostname: "node-a", is_voter: true, is_leader: true, reachable: true, apply_lag_entries: 0 }] };
   // The server's RolloutFinding is {code, node_id, message}: no feature id.
-  const warning = { code: "cluster_feature_refusing", node_id: "node-a",
-    message: "Remote adaptive placement has refusals and no successes in the last hour" };
-  const ops = { nodes: [], verdict: { safe_to_restart_one: true, candidate_node_id: "node-a", blockers: [], warnings: [warning] } };
+  // The ids are the node's own status.refusing_features, one warning per
+  // entry, in that order.
+  const warning = (feature) => ({ code: "cluster_feature_refusing", node_id: "node-a",
+    message: `${feature} refused every attempt in the last hour on this node; capacity unknown: memory` });
+  const row = (ids) => ({ membership: { node_id: "node-a" }, observation: "answered",
+    status: { node_id: "node-a", ...(ids ? { refusing_features: ids } : {}) } });
+  const verdict = (warnings) => ({ safe_to_restart_one: true, candidate_node_id: "node-a", blockers: [], warnings });
+
+  const ops = { nodes: [row(["remote_placement", "source_forwarding"])],
+    verdict: verdict([warning("remote_placement"), warning("source_forwarding")]) };
   const health = PANEL.clusterStripCells(env, cluster, ops)[0];
   assert.deepEqual([health.value, health.tone], ["Features refusing", "warn"]);
-  assert.equal(health.sub, "a cluster feature refuses every request on node-a");
-  const twice = { nodes: [], verdict: { safe_to_restart_one: true, blockers: [],
-    warnings: [warning, { ...warning, message: "Sharing source forwarding has refusals" }] } };
-  assert.equal(PANEL.clusterStripCells(env, cluster, twice)[0].sub, "a cluster feature refuses every request on node-a",
-    "two warnings on one node name the node once and count nothing they do not carry");
-  const quiet = PANEL.clusterStripCells(env, cluster, { nodes: [], verdict: { safe_to_restart_one: true, blockers: [], warnings: [] } })[0];
+  assert.equal(health.sub, "2 cluster features refuse every request on node-a");
+  const one = { nodes: [row(["remote_placement"])], verdict: verdict([warning("remote_placement")]) };
+  assert.equal(PANEL.clusterStripCells(env, cluster, one)[0].sub, "1 cluster feature refuses every request on node-a");
+
+  // An older peer sends no refusing_features: the tile names the node and
+  // counts nothing it was not told.
+  const older = { nodes: [row(null)], verdict: verdict([warning("remote_placement"), warning("source_forwarding")]) };
+  assert.equal(PANEL.clusterStripCells(env, cluster, older)[0].sub, "a cluster feature refuses every request on node-a");
+  const quiet = PANEL.clusterStripCells(env, cluster, { nodes: [], verdict: verdict([]) })[0];
   assert.equal(quiet.value, "One node");
+
   const restart = PANEL.clusterMaintenanceRows(env, cluster, ops).find((r) => r.id === "restart");
   assert.match(restart.text, /The observed voters preserve majority after one restart\./, "a warning never blocks a restart");
-  assert.match(restart.text, /<li><b>cluster feature refusing<\/b> on node-a: Remote adaptive placement has refusals and no successes in the last hour <button type="button" class="cllink" onclick='revealClusterFeature\(""\)'>Show in Cluster features<\/button><\/li>/);
+  assert.match(restart.text, /<li><b>cluster feature refusing<\/b> on node-a: remote_placement refused every attempt in the last hour on this node; capacity unknown: memory <button type="button" class="cllink" onclick='revealClusterFeature\("remote_placement"\)'>Show in Cluster features<\/button><\/li>/);
+  assert.match(restart.text, /onclick='revealClusterFeature\("source_forwarding"\)'/, "the second warning on a node is its second feature");
+  const olderRestart = PANEL.clusterMaintenanceRows(env, cluster, older).find((r) => r.id === "restart");
+  assert.match(olderRestart.text, /onclick='revealClusterFeature\(""\)'>Show in Cluster features/, "no id opens the first refusing row");
+
   // With the shell's own esc, a feature id cannot leave the attribute.
   const esc = new Function(`${shippedSource("esc")};return esc;`)();
-  const hostile = { ...ops, verdict: { ...ops.verdict, warnings: [{ ...warning, feature: "x');alert(1);('" }] } };
+  const hostile = { nodes: [row(["x');alert(1);('"])], verdict: verdict([warning("x")]) };
   const text = PANEL.clusterMaintenanceRows({ ...env, esc }, cluster, hostile).find((r) => r.id === "restart").text;
   assert.match(text, /onclick='revealClusterFeature\(&quot;x&#39;\);alert\(1\);\(&#39;&quot;\)'>/);
 });

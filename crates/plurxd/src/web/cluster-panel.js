@@ -788,8 +788,15 @@
       // One warning per feature and node, so the tile names the nodes; the
       // Cluster features table says which features.
       const hosts=[...new Set(refusing.map(w=>w.node_id).filter(Boolean))].map(id=>esc(clusterHost(cluster,id)));
+      const pairs=clusterFeatureRefusingPairs(ops);
+      const known=new Set(pairs.values()).size;
+      // Count features only when every warning names one: a partial count
+      // from a mixed-version cluster would undercount.
+      const what=known&&pairs.size===refusing.length
+        ?`${plural(known,"cluster feature refuses","cluster features refuse")}`
+        :"a cluster feature refuses";
       health={value:"Features refusing",tone:"warn",
-        sub:`a cluster feature refuses every request${hosts.length?` on ${hosts.join(", ")}`:""}`};
+        sub:`${what} every request${hosts.length?` on ${hosts.join(", ")}`:""}`};
     }
 
     const leader=nodes.find(n=>n.is_leader);
@@ -1082,9 +1089,10 @@
     const verdict=ops&&!ops.unavailable&&ops.verdict;
     // Every finding the server reported, blockers and warnings alike: a
     // warning on a safe verdict is still something to read before restarting.
+    const refusingIds=clusterFeatureRefusingPairs(ops);
     const findingList=findings=>findings.length?`<ul class="clopsblockers">${findings.map(f=>`<li><b>${esc(clusterOperationReason(f.code))}</b>${
       f.node_id?` on ${esc(clusterHost(cluster,f.node_id))}`:""}: ${esc(f.message)}${
-      f.code==="cluster_feature_refusing"?` <button type="button" class="cllink" onclick='revealClusterFeature(${esc(JSON.stringify(f.feature||""))})'>Show in Cluster features</button>`:""}</li>`).join("")}</ul>`:"";
+      f.code==="cluster_feature_refusing"?` <button type="button" class="cllink" onclick='revealClusterFeature(${esc(JSON.stringify(refusingIds.get(f)||""))})'>Show in Cluster features</button>`:""}</li>`).join("")}</ul>`:"";
     const prepare=ready=>`<button class="ghost sm" ${ready?`onclick='prepareLocalRestart(this,${esc(JSON.stringify(cluster.local_node_id))})'`:"disabled"}>Prepare</button>`;
     if(!ops) rows.push({id:"restart",title:"Rolling restart",text:"Collecting the direct rollout verdict…",action:prepare(false)});
     else if(!verdict) rows.push({id:"restart",title:"Rolling restart",
@@ -1405,6 +1413,29 @@
     const verdict=ops&&!ops.unavailable&&ops.verdict;
     return ((verdict&&verdict.warnings)||[]).filter(w=>w&&w.code==="cluster_feature_refusing");
   }
+  // Which feature each of those warnings is about. The finding carries only
+  // {code, message, node_id}; the ids are the node's own
+  // `status.refusing_features`, and the server writes one warning per entry,
+  // in that order, node by node. So the k-th warning on a node is that node's
+  // k-th refusing feature. An older peer sends neither list: no id, and the
+  // reader falls back to the first refusing row.
+  function clusterFeatureRefusingPairs(ops){
+    const pairs=new Map();
+    const seen=new Map();
+    const rows=(ops&&!ops.unavailable&&ops.nodes)||[];
+    const idsOf=nodeId=>{
+      const row=rows.find(r=>r&&r.status&&(r.status.node_id||(r.membership&&r.membership.node_id))===nodeId);
+      const ids=row&&row.status.refusing_features;
+      return Array.isArray(ids)?ids:[];
+    };
+    for(const w of clusterFeatureRefusingWarnings(ops)){
+      const k=seen.get(w.node_id)||0;
+      seen.set(w.node_id,k+1);
+      const id=w.feature||idsOf(w.node_id)[k];
+      if(typeof id==="string"&&id) pairs.set(w,id);
+    }
+    return pairs;
+  }
   // What the tick compares: the document minus its own timestamp, so a new
   // sample that says the same thing does not repaint the tab.
   // What a refresh of the report does with what it got. A failed refresh
@@ -1570,6 +1601,7 @@
     clusterNodeAdmission,
     clusterPlacementEvidence,
     clusterFeatureRefusingWarnings,
+    clusterFeatureRefusingPairs,
     clusterFeaturesProjection,
     clusterFeaturesUpdate,
     clusterFeaturesPollable,
