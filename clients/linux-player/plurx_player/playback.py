@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from concurrent.futures import Future
 from threading import Thread
 
-from .caps import control_capabilities
+from .caps import MUXED_AUDIO_ENTRIES, control_capabilities
 from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
@@ -292,6 +292,25 @@ class Playback:
         else:
             self.notice = "Image subtitles are not available in plurx Player yet"
 
+    def muxed_source_audio_codec(self):
+        # Split playback preserves the in-player soundtrack picker. Native FEL
+        # conversion also owns its transport selection.
+        if (self.mode != "remux" or self.burn is not None
+                or self.audio is None or self.audio < 0
+                or self.decision.get("convert_dolby_vision") is not False):
+            return None
+        tracks = self.decision.get("audio")
+        if not isinstance(tracks, list) or len(tracks) != 1:
+            return None
+        track = tracks[0]
+        if not isinstance(track, dict) or track.get("index") != self.audio:
+            return None
+        codec = track.get("codec")
+        entry = MUXED_AUDIO_ENTRIES.get(codec) if isinstance(codec, str) else None
+        if entry and entry in self.caps.get("hls_audio_sample_entries", ()):
+            return codec
+        return None
+
     def create_session(self, start_ms):
         # Every session opened by this controller is consumed by the selected mpv.
         body = {"playback_id": self.playback_id, "request_id": str(uuid.uuid4()), "caps": self.caps,
@@ -309,13 +328,29 @@ class Playback:
         if self.burn is not None:
             body["subtitle_burn"] = self.burn
         try:
-            status, created = self._call("POST", self.delivery.get("sessions_url"), body)
+            url = self.delivery.get("sessions_url")
+            muxed_codec = self.muxed_source_audio_codec()
+            if muxed_codec:
+                status, created = self._call("POST", url, {**body, "audio": self.audio, "split_audio": False})
+                if status in (200, 201) and isinstance(created, dict) and created.get("session_id"):
+                    delivery = created.get("delivered_audio")
+                    action = delivery.get("action") if isinstance(delivery, dict) else None
+                    if (isinstance(action, dict) and action.get("kind") == "copy" and action.get("codec") == muxed_codec
+                            and created.get("playlist_url")):
+                        return created
+                    # Older servers can accept the transport but encode the
+                    # soundtrack. Reuse their ordinary split selection.
+                    self.delete_session(created)
+                elif status not in (400, 422):
+                    raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
+                body["request_id"] = str(uuid.uuid4())
+            status, created = self._call("POST", url, body)
             if status == 422 and self.burn is not None:
                 self.burn = None
                 body.pop("subtitle_burn")
                 body["request_id"] = str(uuid.uuid4())
                 self.notice = "This image subtitle cannot be burned into HDR; playing without it"
-                status, created = self._call("POST", self.delivery.get("sessions_url"), body)
+                status, created = self._call("POST", url, body)
         except ApiError as error:
             raise PlaybackError(f"Could not start the stream: {error}") from None
         if status not in (200, 201) or not isinstance(created, dict) \
