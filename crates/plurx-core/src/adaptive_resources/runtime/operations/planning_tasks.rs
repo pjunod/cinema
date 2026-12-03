@@ -317,6 +317,7 @@ async fn original_probe_task(
             ));
         }
         let FixedPlanningProbeRequest {
+            purpose,
             probe_program_locator,
             cache,
             catalog,
@@ -325,6 +326,7 @@ async fn original_probe_task(
             ..
         } = input.request;
         planning_collector::run_fixed_probe(
+            purpose,
             input.source,
             input.observed,
             probe_program_locator,

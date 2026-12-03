@@ -196,6 +196,40 @@ impl FixedProbeMetadataLease {
     }
 }
 
+/// Copy planning uses the validated source and engine evidence. No decoder
+/// scan verdict is exposed because the selected video command stream-copies.
+#[derive(Clone)]
+pub struct FixedCopySourceLease(FixedProbeMetadataLease);
+
+impl FixedCopySourceLease {
+    pub fn document(&self) -> &str {
+        self.0.document()
+    }
+
+    pub fn engine(&self) -> &FixedPlanningEngineAttestation {
+        self.0.engine()
+    }
+
+    pub fn matches_scanner_source(&self, file: &crate::domain::MediaFile) -> bool {
+        let source = &self.0.contents().source;
+        source.media_file_id == file.id.to_string()
+            && source.path == file.path
+            && source.scanner_size == file.size
+            && source.scanner_mtime == file.mtime
+    }
+
+    pub fn finite_source_request(&self) -> super::finite_vod::FiniteSourceRequest {
+        self.0.finite_source_request()
+    }
+}
+
+/// Select the planning result before the original probe task enters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FixedPlanningProbePurpose {
+    Decode,
+    CopySourceDocument,
+}
+
 /// Initial name used at the planning bridge. Clones remain the same M alias.
 pub type FixedPlanningProbeReport = FixedProbeMetadataLease;
 
@@ -218,6 +252,7 @@ struct FixedObservedSource {
 }
 
 pub struct FixedPlanningProbeRequest {
+    pub purpose: FixedPlanningProbePurpose,
     pub source: FixedPlanningSourceRequest,
     pub recipe_source_binding: String,
     /// Plan-only locator. The admitted collector discovers and seals the
@@ -478,6 +513,7 @@ impl PlanningMetadataRole {
 /// Original selector, registered by the application before the first await.
 /// Drop requests cleanup from the existing supervisor and never refunds.
 pub struct FixedPlanningProbeOwner {
+    purpose: FixedPlanningProbePurpose,
     runtime: Arc<NodeResourceRuntime>,
     preparation: Option<OwnedPreparation>,
     release: Arc<MetadataReleaseState>,
@@ -603,9 +639,25 @@ impl FixedPlanningProbeOwner {
         &mut self,
         deadline: Instant,
     ) -> Result<FixedProbeMetadataLease, FixedPlanningProbeError> {
+        if self.purpose != FixedPlanningProbePurpose::Decode {
+            return Err(OperationError::State.into());
+        }
         self.runtime
             .collect_planning_tasks(self.selection()?, deadline)
             .await
+            .map_err(Into::into)
+    }
+    pub async fn collect_copy_source(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<FixedCopySourceLease, FixedPlanningProbeError> {
+        if self.purpose != FixedPlanningProbePurpose::CopySourceDocument {
+            return Err(OperationError::State.into());
+        }
+        self.runtime
+            .collect_planning_tasks(self.selection()?, deadline)
+            .await
+            .map(FixedCopySourceLease)
             .map_err(Into::into)
     }
     pub async fn finish_native(

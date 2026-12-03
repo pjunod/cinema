@@ -1,6 +1,9 @@
 //! Actual installed-tool positive P closure. Authored/compiled only; execution
 //! belongs to the complete-candidate batch after independent final review.
 use super::*;
+use crate::adaptive_resources::runtime::planning_probe::{
+    FixedPlanningProbeOwner, FixedPlanningProbePurpose,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
@@ -52,20 +55,24 @@ fn bound_ffprobe() -> PathBuf {
     path
 }
 
-pub(super) async fn actual_owner(
-    root: &std::path::Path,
-) -> (
+type ActualOwner = (
     Arc<NodeResourceRuntime>,
-    crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbeOwner,
+    FixedPlanningProbeOwner,
     OwnedPreparation,
     Instant,
-) {
+);
+
+pub(super) async fn actual_owner(root: &std::path::Path) -> ActualOwner {
     let ffmpeg = native_tool("PLURX_TEST_FFMPEG", "/usr/bin/ffmpeg");
-    let ffprobe = bound_ffprobe();
+    write_avc_fixture(root, &ffmpeg, &[]).await;
+    existing_source_owner(root, &ffmpeg, FixedPlanningProbePurpose::Decode)
+}
+
+async fn write_avc_fixture(root: &std::path::Path, ffmpeg: &std::path::Path, scan_args: &[&str]) {
     let source = root.join("never-opened.mp4");
     // Fixture creation precedes the admitted operation. Every planning source,
     // probe root and engine/dependency root below uses its real original owner.
-    let fixture = tokio::process::Command::new(&ffmpeg)
+    let fixture = tokio::process::Command::new(ffmpeg)
         .args([
             "-nostdin",
             "-hide_banner",
@@ -82,8 +89,9 @@ pub(super) async fn actual_owner(
             "libx264",
             "-pix_fmt",
             "yuv420p",
-            "-y",
         ])
+        .args(scan_args)
+        .arg("-y")
         .arg(&source)
         .kill_on_drop(true)
         .output()
@@ -95,12 +103,21 @@ pub(super) async fn actual_owner(
         String::from_utf8_lossy(&fixture.stderr)
     );
     drop(fixture);
+}
+
+fn existing_source_owner(
+    root: &std::path::Path,
+    ffmpeg: &std::path::Path,
+    purpose: FixedPlanningProbePurpose,
+) -> ActualOwner {
+    let ffprobe = bound_ffprobe();
     let runtime = fixture_runtime(root);
-    let request = fixture_request(
+    let mut request = fixture_request(
         root,
         ffprobe.to_string_lossy().into_owned(),
         ffmpeg.to_string_lossy().into_owned(),
     );
+    request.purpose = purpose;
     let native_deadline = Instant::now() + Duration::from_secs(120);
     let owner = runtime
         .prepare_fixed_planning_probe(request, native_deadline)
@@ -211,4 +228,104 @@ async fn joined_planning_native_settles_seven_members_once_and_keeps_m_until_las
         .expect("no original task/selector survives")
         .drain()
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copy_document_settles_without_unowned_video_scan_refinement() {
+    let ffmpeg = native_tool("PLURX_TEST_FFMPEG", "/usr/bin/ffmpeg");
+    for interlaced in [false, true] {
+        for purpose in [
+            FixedPlanningProbePurpose::Decode,
+            FixedPlanningProbePurpose::CopySourceDocument,
+        ] {
+            let root = tempfile::tempdir().expect("durable test scratch");
+            if interlaced {
+                write_avc_fixture(
+                    root.path(),
+                    &ffmpeg,
+                    &["-flags", "+ilme+ildct", "-x264-params", "tff=1"],
+                )
+                .await;
+            } else {
+                // The existing HEVC init supplies codec facts but no frame
+                // evidence or field order to the fresh document collector.
+                std::fs::write(
+                    root.path().join("never-opened.mp4"),
+                    include_bytes!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/tests/fixtures/dv-runtime/hdr10-sei-copy-init.mp4"
+                    )),
+                )
+                .expect("write the HEVC source fixture");
+            }
+            let (runtime, mut owner, selection, deadline) =
+                existing_source_owner(root.path(), &ffmpeg, purpose);
+            assert_eq!(
+                selection.state.lock().await.roles[0]
+                    .typed_members
+                    .as_ref()
+                    .unwrap()
+                    .len(),
+                7
+            );
+            owner
+                .prepare_inputs(deadline)
+                .await
+                .expect("acquire original source");
+
+            let alias = match purpose {
+                FixedPlanningProbePurpose::Decode => {
+                    assert!(owner.collect_copy_source(deadline).await.is_err());
+                    let error = owner
+                        .collect_and_refine(deadline)
+                        .await
+                        .err()
+                        .expect("decoder cannot start unowned refinement");
+                    assert!(
+                        matches!(error.0, OperationError::Planning(DecodeFactError::InvalidFacts(reason))
+                        if reason == "selected source requires additional native probe roots")
+                    );
+                    None
+                }
+                FixedPlanningProbePurpose::CopySourceDocument => {
+                    assert!(owner.collect_and_refine(deadline).await.is_err());
+                    let report = owner
+                        .collect_copy_source(deadline)
+                        .await
+                        .expect("copy needs only the acquired source document");
+                    let document: serde_json::Value =
+                        serde_json::from_str(report.document()).unwrap();
+                    let stream = &document["streams"][0];
+                    if interlaced {
+                        assert_eq!(stream["field_order"], "tt");
+                    } else {
+                        assert_eq!(stream["codec_name"], "hevc");
+                        assert!(
+                            stream["field_order"].is_null() || stream["field_order"] == "unknown"
+                        );
+                    }
+                    Some(report.clone())
+                }
+            };
+
+            owner
+                .finish_native(deadline)
+                .await
+                .expect("settle the same seven native members");
+            assert_only_m_survives(&runtime, &selection).await;
+            drop(selection);
+            let mut cleanup = owner.into_cleanup();
+            if let Some(alias) = alias {
+                assert!(cleanup.finish_retirement(deadline).await.is_err());
+                assert!(!cleanup.known_closed(), "the report alias holds M");
+                drop(alias);
+            }
+            cleanup.finish_retirement(deadline).await.expect("settle M");
+            assert!(cleanup.known_closed());
+            assert_eq!(
+                runtime.accounting().unwrap().used,
+                ResourceVector::default()
+            );
+        }
+    }
 }

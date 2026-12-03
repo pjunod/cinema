@@ -1709,8 +1709,8 @@ impl AdmittedProbeCompletion {
 
 #[cfg(target_os = "linux")]
 impl AdmittedProbeImage {
-    /// The original P task retains the image through both fresh document and
-    /// decoder refinement. No identity or native File is exported afterward.
+    /// The original P task retains the image through fresh document collection
+    /// and any requested decoder refinement. No identity or native File is exported.
     #[expect(
         clippy::too_many_arguments,
         reason = "The admitted source, expected identity and prearmed close ID must reach the same original collector without a separately allocated request."
@@ -1724,6 +1724,7 @@ impl AdmittedProbeImage {
         budget: Duration,
         expected_source_object_version: &str,
         document_close_operation_id: uuid::Uuid,
+        refine_decoder_facts: bool,
     ) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
         let custody = self
             .identity
@@ -1750,13 +1751,14 @@ impl AdmittedProbeImage {
         } = self;
         let held_source = Arc::clone(&source.handle);
         let collected = cache
-            .admitted_source_document_and_refine(
+            .admitted_source_document(
                 &identity,
                 source,
                 catalog,
                 selected_stream,
                 budget,
                 document_close_operation_id,
+                refine_decoder_facts,
             )
             .await;
         let (output, document_root) = match collected {
@@ -6029,7 +6031,11 @@ impl DecodeFactCache {
             reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
         )
     )]
-    pub(crate) async fn admitted_source_document_and_refine(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The original collector receives the exact source, stream, result requirement, deadline and prearmed close ID without allocating another request."
+    )]
+    pub(crate) async fn admitted_source_document(
         &self,
         probe: &DecodeProbeIdentity,
         source: DecodeFactSource,
@@ -6037,6 +6043,7 @@ impl DecodeFactCache {
         selected_stream: ProbeStreamSelection,
         budget: Duration,
         document_close_operation_id: uuid::Uuid,
+        refine_decoder_facts: bool,
     ) -> Result<
         (
             Result<(String, DecodeFacts), DecodeFactError>,
@@ -6075,6 +6082,9 @@ impl DecodeFactCache {
             let Some(key) = collected.key else {
                 return Ok((Err(DecodeFactError::CacheInvariant), document_root));
             };
+            if !refine_decoder_facts {
+                return Ok((Ok((document, facts)), document_root));
+            }
             // The fixed P plan names exactly one document root. Additional
             // HEVC/interlace refinement roots have no prearmed owner here.
             if needs_hevc_scan_refinement(&facts)

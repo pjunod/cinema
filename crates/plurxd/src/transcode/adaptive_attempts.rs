@@ -497,11 +497,12 @@ pub(super) fn fixed_planning_request(
     String,
 > {
     use plurx_core::adaptive_resources::runtime::planning_probe::{
-        FixedPlanningProbeRequest, FixedPlanningSourceRequest,
+        FixedPlanningProbePurpose, FixedPlanningProbeRequest, FixedPlanningSourceRequest,
     };
     let catalog = plurx_core::transcode::DecodeCatalogMetadata::from_media_file(&snapshot.file)
         .map_err(|error| format!("adaptive decoder catalog is invalid: {error}"))?;
     Ok(FixedPlanningProbeRequest {
+        purpose: FixedPlanningProbePurpose::Decode,
         source: FixedPlanningSourceRequest {
             path: snapshot.file.path.clone(),
             media_file_id: snapshot.file.id.to_string(),

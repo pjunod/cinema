@@ -19,6 +19,7 @@ use crate::resource_custody::codec_v2 as v2;
 use crate::transcode::DecodeCatalogMetadata;
 
 use super::source_files::RetainedSourceLease;
+use crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbePurpose;
 
 /// Static native shape derived from the two fixed original collectors. These
 /// are component counts and explicit byte limits, not claims about peak RSS.
@@ -65,6 +66,7 @@ pub(in crate::adaptive_resources::runtime) fn fixed_planning_native_profile(
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
+    purpose: FixedPlanningProbePurpose,
     source_lease: RetainedSourceLease,
     observed_source_object_version: String,
     configured_probe_locator: String,
@@ -115,6 +117,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
             remaining,
             &observed_source_object_version,
             document_close_operation_id,
+            purpose == FixedPlanningProbePurpose::Decode,
         )
         .await?;
     // Drop the task's alias to the SAME File before the book closes the

@@ -20,7 +20,7 @@ pub(super) struct PreparedNativeFelStart {
 struct SelectedCopyPlanning {
     owner: plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeOwner,
     application: plurx_core::adaptive_resources::runtime::finite_vod::FiniteApplicationLease,
-    report: plurx_core::adaptive_resources::runtime::planning_probe::FixedProbeMetadataLease,
+    report: plurx_core::adaptive_resources::runtime::planning_probe::FixedCopySourceLease,
     recipe_binding: String,
 }
 
@@ -896,6 +896,7 @@ impl TranscodeManager {
         audio_override: Option<i64>,
         options: &CopySessionOptions,
     ) -> Result<SelectedCopyPlanning, String> {
+        use plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbePurpose;
         use sha2::Digest as _;
         let runtime = self
             .resource_runtime
@@ -939,12 +940,13 @@ impl TranscodeManager {
         let application_bytes = snapshot_bytes
             .checked_add(crate::transcode::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES)
             .ok_or("rolling copy planning application charge overflows")?;
-        let request = crate::transcode::adaptive_attempts::fixed_planning_request(
+        let mut request = crate::transcode::adaptive_attempts::fixed_planning_request(
             self,
             &snapshot,
             &recipe_binding,
             application_bytes,
         )?;
+        request.purpose = FixedPlanningProbePurpose::CopySourceDocument;
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         let mut planning = runtime
             .prepare_fixed_planning_probe(request, deadline)
@@ -957,14 +959,10 @@ impl TranscodeManager {
             .await
             .map_err(|error| format!("acquiring rolling copy planning inputs: {error}"))?;
         let report = planning
-            .collect_and_refine(deadline)
+            .collect_copy_source(deadline)
             .await
-            .map_err(|error| format!("collecting rolling copy planning facts: {error}"))?;
-        if report.source_file_id() != file.id.to_string()
-            || report.source_path() != file.path
-            || report.scanner_size() != file.size
-            || report.scanner_mtime() != file.mtime
-        {
+            .map_err(|error| format!("collecting rolling copy source document: {error}"))?;
+        if !report.matches_scanner_source(file) {
             return Err("rolling copy admitted source differs from catalog".into());
         }
         let comparison = crate::ffmpeg::compare_probe_documents(stored, report.document())

@@ -2,6 +2,7 @@
 //! for final review; the joined child uses actual installed Linux tools.
 use super::*;
 use crate::adaptive_resources::runtime::planning_probe::plan;
+use crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbePurpose;
 use crate::process::fixed_probe::{DecodeFactCache, ProbeStreamSelection};
 use crate::resource_custody::InstallationContext;
 use std::time::Duration;
@@ -90,6 +91,7 @@ fn fixture_request(
         .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |duration| duration.as_secs() as i64);
     FixedPlanningProbeRequest {
+        purpose: FixedPlanningProbePurpose::Decode,
         source: FixedPlanningSourceRequest {
             path: source_path,
             media_file_id: "fixture-media".into(),

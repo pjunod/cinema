@@ -1,5 +1,6 @@
 //! Negative original-constructor boundaries; no probe or engine is entered.
 use super::*;
+use crate::adaptive_resources::runtime::planning_probe::FixedPlanningProbePurpose;
 use crate::process::fixed_probe::{DecodeFactCache, ProbeStreamSelection};
 use crate::resource_custody::InstallationContext;
 use std::time::Duration;
@@ -30,6 +31,7 @@ fn fixture_runtime(root: &std::path::Path) -> Arc<NodeResourceRuntime> {
 }
 fn request(root: &std::path::Path) -> FixedPlanningProbeRequest {
     FixedPlanningProbeRequest {
+        purpose: FixedPlanningProbePurpose::Decode,
         source: FixedPlanningSourceRequest {
             path: root.join("unopened.mp4"),
             media_file_id: "fixture-media".into(),

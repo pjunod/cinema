@@ -92,6 +92,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
     {
         return Err(invalid());
     }
+    let purpose = request.purpose;
     let path = request.source.path.to_str().ok_or_else(invalid)?;
     if path.len() > 4096 {
         return Err(invalid());
@@ -426,6 +427,7 @@ pub(in crate::adaptive_resources::runtime) fn prepare(
             // Complete the existing Drop-armed selector before publication.
             // Later unwinding signals this SAME original maintenance owner.
             FixedPlanningProbeOwner {
+                purpose,
                 runtime: Arc::clone(runtime),
                 preparation: Some(preparation.clone()),
                 release,
