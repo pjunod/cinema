@@ -468,11 +468,7 @@ pub struct LedgerSnapshot {
 /// unknown producer peak nor finalization support's unknown cohort need
 /// serialize against it.
 fn processless_known(memory: MemoryClaim, task: TaskClaim) -> bool {
-    memory
-        == (MemoryClaim::KnownBounded {
-            active_producer: true,
-        })
-        && task == TaskClaim::NoProducer
+    task == TaskClaim::NoProducer && memory.is_processless_known(0)
 }
 
 /// A producer admitted with its domain's enforced memory and task ceilings.
