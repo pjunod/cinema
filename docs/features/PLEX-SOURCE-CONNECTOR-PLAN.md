@@ -1,6 +1,6 @@
 # Plex source connector — import Plex servers as shared libraries
 
-**Status:** open — revision 2 after Fable's plan review (verdict: rework); T0 spike and two owner decisions pending.
+**Status:** open — revision 2 after Fable's plan review (verdict: rework); owner decisions D1/D2 taken; T0 spike pending.
 **Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`).
 
 ## At a glance
@@ -13,7 +13,7 @@
   contract, so web, Apple and Android need no new screens.
 - **Where it stands:** Revision 2 (2026-12-03). Fable's review of revision 1
   asked for rework of the playback seam, the account model and entitlement
-  handling; dispositions are in §15. Two owner decisions are open (§2.1). T0
+  handling; dispositions are in §15. Owner decisions D1 and D2 were taken on 2026-12-03 (§2.1). T0
   (spike against a real Plex server) gates T2+; T1 may proceed. Nothing is
   implemented.
 - **Read further only for:**
@@ -66,16 +66,16 @@
 Fable's review found that revision 1's account model was itself "one Plex
 login among several people" (PF-4), and that a Cinema server on the Plex
 server's LAN would make remote Cinema viewers look local to Plex (PF-6).
-Both are recorded as registry asks; the plan follows the recommended option
-until the owner answers.
+The owner chose the recommended option for both on 2026-12-03 (registry
+asks A-708CF8B2 and A-5E8FC15B).
 
-- **D1 — whose Plex account plays (PF-4).** Recommended (Fable): the
+- **D1 — whose Plex account plays (PF-4). Decided:** the
   administrator's linked account plays servers **it owns**; a server that is
   merely **shared with** that account plays only for viewers who linked their
   own Plex account and whose account can reach that server. Alternative:
   the administrator's account plays everything for every assigned viewer,
   documented as Plex seeing one account and one device.
-- **D2 — LAN masking (PF-6).** Recommended (Fable): Cinema forwards each
+- **D2 — LAN masking (PF-6). Decided:** Cinema forwards each
   viewer's real client address to Plex on decision, start and timeline
   (`X-Forwarded-For`) so Plex applies its own local/remote rule; if T0 shows
   Plex ignores it, Cinema refuses Plex playback for viewers who are not on
@@ -467,7 +467,17 @@ T2 and T3a/T3b touch `sharing.rs`, `shared_artwork.rs` and
 
 ## 14. T0 findings
 
-_Empty until the spike runs._
+**Topology (owner decision, 2026-12-03, ask A-CF48734D):** a disposable
+Docker Plex Media Server on a lab host with a few sample files, claimed by a
+fresh **free** Plex account A; a second fresh free account B is the shared
+viewer, so Plex's remote refusal can actually occur. A truly remote vantage
+(phone hotspot or VPS) is used for remote-classification tests. No setting
+changes on the owner's real server. Fixtures are scrubbed (tokens, account
+ids, machine/client identifiers, IPs, `plex.direct` hostnames, names, titles,
+paths) behind an automated grep before commit; the authorized devices are
+revoked after T0.
+
+_Measurements: pending._
 
 ## 15. Review findings and dispositions
 
@@ -479,9 +489,9 @@ Fable reviewed revision 1 (83dbacf86): **rework** (§3.2, §3.3, §7, §8, §9,
 | PF-1 | blocking | Playback trait at wrong altitude; T2 not a pure refactor (sealed capsules, durable upstream rows, orphan semantics) | Accepted: §3.3 `Upstream` enum, capsule v2, Plex End confirmation, new tests, fallback producer kind |
 | PF-2 | blocking | Clients strictly validate Start/control/status; plan never said who produces them | Accepted: §7.3, B is control authority; T3b field table tested against all three validators |
 | PF-3 | blocking | Plex HLS shape unverified; TS/fMP4 deferred | Accepted: T0 spike gates T2+; unknown tags refused (§7.3) |
-| PF-4 | blocking | Account model is itself one login among many | Owner decision D1 (§2.1), recommended option adopted pending answer |
+| PF-4 | blocking | Account model is itself one login among many | Owner decided D1 (§2.1): owned servers play under the admin's account, shared servers need the viewer's own link |
 | PF-5 | blocking | Direct play bypassed Plex's decision | Accepted: §7.2 decision gates every start; test asserts it |
-| PF-6 | important | Cinema on Plex's LAN masks remote viewers | Owner decision D2 (§2.1), recommended option adopted pending answer |
+| PF-6 | important | Cinema on Plex's LAN masks remote viewers | Owner decided D2 (§2.1): forward the viewer's address; refuse masked remote viewers if Plex ignores it |
 | PF-7 | important | Account in epoch orphans history; renumbered DB misattaches | Accepted: §6.1 library-identity epoch from T0 |
 | PF-8 | important | No durable item cache; art hash irreversible | Accepted: §6.2 live scope proof; §6.3 reconstructible art token |
 | PF-9 | important | Import-token timeline likely moves the admin's Plex history | Accepted: T0 measures; §8 documents per D1, never hides sessions |
