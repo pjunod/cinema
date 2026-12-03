@@ -1,3 +1,12 @@
+plurx-player (0.5.10-1) stonking; urgency=medium
+
+  * Preserve TrueHD and DTS-family audio in muxed HLS remux sessions for
+    single-soundtrack titles with the Cinema Jellyfin companion.
+  * Keep split playback for soundtrack switching, native Dolby Vision
+    conversion and servers that cannot supply the soundtrack in muxed HLS.
+
+ -- Codex <noreply@openai.com>  Wed, 02 Dec 2026 15:45:04 -0500
+
 plurx-player (0.5.9-1) stonking; urgency=medium
 
   * Use the packaged Cinema Jellyfin runtime for normal playback when it is
