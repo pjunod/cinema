@@ -1,10 +1,12 @@
 # Local copy on the one engine — build plan for the rest of item 6
 
-**Status:** open. Step 1 built on `item6b`. Step 2's publication guard is in
-qualification. Steps 3, 4 and 5 are built on `effort/playback-start-phase2`
-(PRs #1543, #1548, #1555) but are not on `main`; they are being re-landed
-one step at a time (see "Re-land on main"). Step 6a is drafted in #1557.
-Step 2's trigger, step 6b and steps 7-10 are not started.
+**Status:** open. Step 1 was built on `item6b`. Step 2's publication guard
+is in qualification, and its trigger remains open. Steps 3 through 8
+are integrated into `effort/cinema-playback-followups`. Step 8 landed
+as `d0b070ffc` on 2026-12-02. The execution log records the focused
+results. Step 9 still needs a matched fleet window for physical source
+reads and the first presented frame. Main promotion and Step 10 remain
+open.
 
 **Executes:** item 6 of [PLAYBACK-START-STATUS.md](PLAYBACK-START-STATUS.md)
 under the [A1/B1 build contract](PLAYBACK-START-A1-B1-BUILD.md) ·
@@ -574,3 +576,8 @@ session id or URL. **Tests** says whether the step's tests have been run.
 | 2026-11-12 | 5 Local input admission, liveness, control and reaping | claude-fable-5-2 | session_01BCWL9ypnQEiQUyRaZtMhh3 | `step5` (local, on #1548) | Built, with its review fixes (8 findings): `LocalCopyRange` reads under one custody carried from census to primary, presses by the rolling rule (`rolling_source_observation`, shared with maintenance), takes no copy admission, has no lease or timer, retires on drop, survives a panicking run task, and is reaped at boot; nothing starts one yet. The session's calls into it are left to step 6. Clippy `-D warnings` and fmt clean, inventory and pins green | Written, not yet run: the fast lane is their one run |
 | 2026-11-12 | 6 Local serving attachment | claude-opus-5-5 | session_01BCWL9ypnQEiQUyRaZtMhh3 | `step6` (local, on #1555) | 6a built (range serving half: snapshot, A1-N admission, settling refusal). Ruling: Paul delegated to Fable; Fable chose (b). Stopped before the rolling-session seam (step 6, "Next"); nothing serves from a range. Clippy `-D warnings` and fmt clean, inventory and pins green | Written, not yet run: the fast lane is their one run |
 | 2026-11-27 | Re-land plan | claude-opus-5-5 | effort E-BFB7D832E3 | claude/p2-local-copy-plan-revision | Plan revised against main f7c06f0ee; steps 3-5 and 6a to be re-landed per step | No code |
+| 2026-12-02 | 3 Content Analysis reuse | gpt-6.2-sol | `01a221a4-9384-7083-9676-5a25e7a4309d` | [#2063](http://forge.lan:3000/noirr/plurx/pulls/2063) | Landed as `d6a4e8c13` on the temporary effort. | Both focused regressions and effort gate 10275 passed. |
+| 2026-12-02 | 6b Rolling backing | gpt-6.2-sol | `01a221a4-9384-7083-9676-5a25e7a4309d` | [#2061](http://forge.lan:3000/noirr/plurx/pulls/2061) | Landed as `ec68f8356` on the temporary effort. | All 14 focused regressions and effort gate 10272 passed. |
+| 2026-12-02 | 6 Local startup attachment | gpt-6.2-sol | `01a221a4-9384-7083-9676-5a25e7a4309d` | [#2178](http://forge.lan:3000/noirr/plurx/pulls/2178) | Landed as `25616ea4e` on the temporary effort. | Six focused regressions passed on the byte-identical preview tree. Effort gate 11396 passed. |
+| 2026-12-02 | 7 Fold rendered observations | gpt-6.2-sol | `01a221a4-9384-7083-9676-5a25e7a4309d` | [#2180](http://forge.lan:3000/noirr/plurx/pulls/2180) | Landed as `5b24596e` on the temporary effort. | Linux 10312 passed three earlier fixtures. The final tree passed the whole-title gap fixture in run 11397. The runner log preserved its result after artifact collection failed. Effort gate 11418 passed. |
+| 2026-12-02 | 8 Indexed copy and fallback | gpt-6.2-sol | `01a221a4-9384-7083-9676-5a25e7a4309d` | [#2182](http://forge.lan:3000/noirr/plurx/pulls/2182) | Landed as `d0b070ffc` with tested tree `7d84977f`. | Linux 10468 passed two focused cases. The landed-base macOS replay passed three focused cases and eight ownership checks. Effort gate 11436 passed. |
