@@ -171,8 +171,9 @@ node relays it. Optional `placement_attempts: [{unix, node_id, outcome,
 detail}]` (at most 8, oldest first; `outcome` is a `remote_placement` reason
 above) lists the nodes the coordinator asked before the worker.
 
-The worker reports the stream, so the facts live where it does. The worker's
-transcode session records the authenticated peer whose remote START created it
+The worker reports the stream, so the facts live where it does, and a peer
+reports only streams whose `worker_node_id` is itself. The worker's transcode
+or VOD session records the authenticated peer whose remote START created it
 (`via: remote_placement`, that peer as ingress), or the takeover that
 reproduced it; neither touches the START wire. The attempts are known only to
 the coordinator: the placement loop calls

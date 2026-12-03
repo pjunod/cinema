@@ -755,7 +755,7 @@ function activityRoute(de){
     from:de.predecessor_node_id||null,attempts:Array.isArray(de.placement_attempts)?de.placement_attempts:[]};
 }
 function activityViaLabel(route,names){
-  const label=ACTIVITY_VIA_LABELS[route.via]||"cluster path";
+  const label=Object.prototype.hasOwnProperty.call(ACTIVITY_VIA_LABELS,route.via)?ACTIVITY_VIA_LABELS[route.via]:"cluster path";
   return route.via==="takeover"&&route.from?`${label} from ${nodeLabel(names,route.from)}`:label;
 }
 function activityHopsHtml(de,names){
@@ -764,7 +764,9 @@ function activityHopsHtml(de,names){
   const node=(id,work)=>`<span class="activity-hop${work?" work":""}">${esc(nodeLabel(names,id))}</span>`;
   const arrow=`<span class="activity-hop-arrow" aria-hidden="true">→</span>`;
   const via=`<span class="activity-hop-via">${esc(activityViaLabel(route,names))}</span>`;
-  const hops=route.via==="local"&&route.ingress===route.worker
+  // One node when the work never left it, or when no viewer's node was
+  // reported (a takeover successor): the path is not guessed.
+  const hops=!route.ingressKnown||route.via==="local"&&route.ingress===route.worker
     ?`${node(route.worker,true)}${arrow}${via}`
     :`${node(route.ingress,false)}${arrow}${via}${arrow}${node(route.worker,true)}`;
   return `<span class="activity-hops">${hops}</span>`;
@@ -773,8 +775,12 @@ function activityAttemptTime(unix){
   const at=new Date(unix*1000);
   return `${String(at.getHours()).padStart(2,"0")}:${String(at.getMinutes()).padStart(2,"0")}`;
 }
+function activityPlacementOutcome(outcome){
+  return Object.prototype.hasOwnProperty.call(ACTIVITY_PLACEMENT_OUTCOMES,outcome)
+    ?ACTIVITY_PLACEMENT_OUTCOMES[outcome]:String(outcome||"").replace(/_/g," ");
+}
 function activityAttemptText(attempt,route,names){
-  const outcome=ACTIVITY_PLACEMENT_OUTCOMES[attempt.outcome]||String(attempt.outcome||"").replace(/_/g," ");
+  const outcome=activityPlacementOutcome(attempt.outcome);
   return `${nodeLabel(names,route.ingress)} asked ${nodeLabel(names,attempt.node_id)}: ${outcome}${attempt.detail?`, ${attempt.detail}`:""}`;
 }
 // Why the coordinator settled on this worker: every node it asked before it,
@@ -782,7 +788,7 @@ function activityAttemptText(attempt,route,names){
 function activityWhyWorker(route,names){
   const refused=route.attempts.filter(attempt=>attempt.node_id!==route.worker||attempt.outcome!=="placed");
   if(!refused.length)return "";
-  return refused.map(attempt=>`${nodeLabel(names,attempt.node_id)}: ${ACTIVITY_PLACEMENT_OUTCOMES[attempt.outcome]||String(attempt.outcome||"").replace(/_/g," ")}${attempt.detail?`, ${attempt.detail}`:""}.`).join(" ");
+  return refused.map(attempt=>`${nodeLabel(names,attempt.node_id)}: ${activityPlacementOutcome(attempt.outcome)}${attempt.detail?`, ${attempt.detail}`:""}.`).join(" ");
 }
 function activityRouteSpecsHtml(de,names){
   const route=activityRoute(de);

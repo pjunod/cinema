@@ -6035,7 +6035,12 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             delivered_bytes: Some(s.delivered_bytes),
             delivered_bps: s.delivered_bps,
             route: if sharing_sources.contains(&s.id) {
-                super::internal_activity::vod_route(&s.id, &sharing_sources, &state.node_id)
+                super::internal_activity::vod_route(
+                    &s.id,
+                    &s.placement,
+                    &sharing_sources,
+                    &state.node_id,
+                )
             } else {
                 super::internal_activity::ActivityRoute::for_session(&s.placement, &state.node_id)
             },

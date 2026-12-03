@@ -606,8 +606,19 @@ impl TranscodeManager {
         // Only the START that created the worker names who placed it; a
         // replayed START returns the existing session and changes nothing.
         if let (true, Some(node_id)) = (creation.created, placed_by) {
-            if let Some(session) = self.sessions.lock().await.get(&creation.info.session_id) {
-                let _ = session.placed_by.set(node_id.to_owned());
+            let rolling = self
+                .sessions
+                .lock()
+                .await
+                .get(&creation.info.session_id)
+                .map(|session| session.placed_by.set(node_id.to_owned()))
+                .is_some();
+            // A remote START the VOD presentation serves lives in the VOD
+            // registry, not the rolling map.
+            if !rolling {
+                self.vod
+                    .mark_placed_by(&creation.info.session_id, node_id)
+                    .await;
             }
         }
         replacement.publish_fenceable(&creation.info.session_id);

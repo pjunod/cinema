@@ -66,6 +66,7 @@ const BORROWED = [
   "activityViaLabel",
   "activityHopsHtml",
   "activityAttemptTime",
+  "activityPlacementOutcome",
   "activityAttemptText",
   "activityWhyWorker",
   "activityRouteSpecsHtml",

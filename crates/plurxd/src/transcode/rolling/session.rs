@@ -3636,7 +3636,10 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         readrate: 0.0,
         suspended: observation.is_some_and(|o| o.producer() == "held"),
         suspend_count: 0,
-        placement: SessionPlacement::default(),
+        placement: SessionPlacement {
+            placed_by_node_id: info.placed_by_node_id,
+            taken_over_from: None,
+        },
     }
 }
 
@@ -3673,6 +3676,7 @@ mod activity_vod_tests {
             delivered_bytes: 0,
             delivered_bps: None,
             delivered_idle_ms: 100,
+            placed_by_node_id: None,
         };
         let projected = vod_delivery_session_info(info);
         assert_eq!(projected.control_demand, Some("hold"));

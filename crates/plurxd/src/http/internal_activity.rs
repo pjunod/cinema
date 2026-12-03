@@ -1191,7 +1191,13 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                     .is_none_or(|title| title.len() <= 256)
         })
         && snapshot.deliveries.iter().all(|delivery| {
-            delivery.method.len() <= 32
+            // A peer reports only the streams it runs itself.
+            delivery
+                .route
+                .worker_node_id
+                .as_ref()
+                .is_none_or(|worker| *worker == snapshot.node_id)
+                && delivery.method.len() <= 32
                 && delivery.user.len() <= MAX_USER_BYTES
                 && delivery.title.len() <= MAX_TITLE_BYTES
                 && delivery.session_id.as_ref().is_none_or(|id| {
@@ -1322,7 +1328,15 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
             }
             ActivityCandidate::Vod(session) => {
                 let session = *session;
-                let route = vod_route(&session.id, &sharing_sources, &state.node_id);
+                let route = vod_route(
+                    &session.id,
+                    &crate::transcode::SessionPlacement {
+                        placed_by_node_id: session.placed_by_node_id.clone(),
+                        taken_over_from: None,
+                    },
+                    &sharing_sources,
+                    &state.node_id,
+                );
                 deliveries.push(ActivityDelivery {
                     vod_observation: session.observation.clone(),
                     method: session.method.as_str().to_owned(),
@@ -1412,8 +1426,9 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     attach_workers(&mut snapshot, local_workers(state).await);
     attach_live_tv(&mut snapshot, state.live_tv.activities());
     attach_dvr_snapshot(&mut snapshot, state.live_tv.capture_observation_snapshot());
-    attach_placements(&mut snapshot, recent_stream_placements());
     fill_snapshot(&mut snapshot, deliveries, analysis);
+    // Attempts decorate rows; they take only what the rows left.
+    attach_placements(&mut snapshot, recent_stream_placements());
     snapshot
 }
 
@@ -1700,22 +1715,23 @@ fn attach_dvr_snapshot(
     snapshot.dvr = Some(bounded);
 }
 
-#[allow(dead_code)]
 /// A VOD session's path. One that serves a sharing source viewer reached
 /// this node through the share's ingress, which it does not record, so it
 /// carries no path rather than a false "local".
 pub(crate) fn vod_route(
     session_id: &str,
+    placement: &crate::transcode::SessionPlacement,
     sharing_sources: &std::collections::HashSet<String>,
     node_id: &str,
 ) -> ActivityRoute {
     if sharing_sources.contains(session_id) {
         ActivityRoute::default()
     } else {
-        ActivityRoute::local(node_id)
+        ActivityRoute::for_session(placement, node_id)
     }
 }
 
+#[allow(dead_code)]
 fn unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2475,6 +2491,7 @@ mod tests {
             delivered_bytes: 4_096,
             delivered_bps: Some(12_000_000),
             delivered_idle_ms: 250,
+            placed_by_node_id: None,
             id: "vod-session".to_owned(),
             method: crate::delivery::Method::Transcode,
             file_id: 7,
@@ -2969,15 +2986,29 @@ mod tests {
 
         // A sharing source session records no path here, so it claims none.
         let sources = std::collections::HashSet::from(["shared".to_owned()]);
-        assert_eq!(vod_route("shared", &sources, "node-b"), ActivityRoute::default());
-        assert_eq!(vod_route("own", &sources, "node-b"), ActivityRoute::local("node-b"));
+        let none = SessionPlacement::default();
+        assert_eq!(vod_route("shared", &none, &sources, "node-b"), ActivityRoute::default());
+        assert_eq!(vod_route("own", &none, &sources, "node-b"), ActivityRoute::local("node-b"));
+        let placed_vod = vod_route(
+            "own",
+            &SessionPlacement {
+                placed_by_node_id: Some("node-a".into()),
+                taken_over_from: None,
+            },
+            &sources,
+            "node-b",
+        );
+        assert_eq!(placed_vod.via, Some(ActivityVia::RemotePlacement), "a placed VOD is not local");
     }
 
     #[test]
     fn stream_placements_are_bounded_and_join_only_their_worker() {
         let id = crate::transcode::session_log_id("capability-route-test");
+        let long = "x".repeat(400);
         let attempts = (0..12)
-            .map(|index| placement_attempt(&format!("node-{index}"), "admission_refused", Some(&"x".repeat(400))))
+            .map(|index| {
+                placement_attempt(&format!("node-{index}"), "admission_refused", Some(&long))
+            })
             .collect();
         record_stream_placement("capability-route-test", "node-11", attempts);
         let recorded = recent_stream_placements()

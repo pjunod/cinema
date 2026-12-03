@@ -41,6 +41,7 @@ const FUNCTIONS = [
   "activityViaLabel",
   "activityHopsHtml",
   "activityAttemptTime",
+  "activityPlacementOutcome",
   "activityAttemptText",
   "activityWhyWorker",
   "activityRouteSpecsHtml",
@@ -122,7 +123,7 @@ test("a local stream is one highlighted node and a local pill", () => {
 
 test("a takeover names the owner it replaced and does not guess the relay", () => {
   const html = paint(delivery({worker_node_id: "node-b", via: "takeover", predecessor_node_id: "node-c"}));
-  assert.deepEqual(hops(html), ["lab2", "~taken over from lab3", "*lab2"]);
+  assert.deepEqual(hops(html), ["*lab2", "~taken over from lab3"]);
   assert.doesNotMatch(html, /<dt>Viewer’s node<\/dt>/, "no ingress was reported");
   assert.match(html, /<dt>Worker<\/dt>/);
 });
@@ -145,8 +146,12 @@ test("peer text is escaped in the path and the events", () => {
     ingress_node_id: "node-a",
     worker_node_id: "<b>x</b>",
     via: "remote_placement",
-    placement_attempts: [{unix: NOW, node_id: "node-c", outcome: "worker_failed", detail: "<img src=x>"}],
+    placement_attempts: [
+      {unix: NOW, node_id: "node-c", outcome: "worker_failed", detail: "<img src=x>"},
+      {unix: NOW, node_id: "node-a", outcome: "constructor"},
+    ],
   }));
+  assert.doesNotMatch(html, /function|native code/, "peer text never indexes into a prototype");
   assert.doesNotMatch(html, /<b>x<\/b>|<img src=x>/);
   assert.match(html, /&lt;img src=x&gt;/);
 });
