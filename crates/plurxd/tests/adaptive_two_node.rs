@@ -29,7 +29,7 @@ use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ const ADOPT_PATH: &str = "/internal/cluster/media/adaptive-attempts/adopt";
 const CANCEL_PATH: &str = "/internal/cluster/media/adaptive-attempts/cancel";
 const SNAPSHOT_PATH: &str = "/internal/v1/media/snapshot";
 const OFFERS_PATH: &str = "/internal/v1/media/offers";
+const RESPONSE_SIGNATURE_HEADER: &str = "x-plurx-response-signature";
 #[cfg(target_os = "linux")]
 const START_PATH: &str = "/internal/cluster/media/sessions/start";
 // Canonical ladder rungs. Arbitrary requested heights can resolve to the same
@@ -231,6 +232,7 @@ struct ProxyState {
     block_clock: Arc<AtomicBool>,
     hits: Arc<Mutex<HashMap<String, u64>>>,
     preparation: Arc<Mutex<BTreeMap<(PrepareStage, u16, bool), u64>>>,
+    signed_whole_planner_offers: Arc<AtomicU64>,
     #[cfg(target_os = "linux")]
     hardware_start: Arc<Mutex<Option<HardwareStartObservation>>>,
     client: reqwest::Client,
@@ -268,6 +270,7 @@ impl PeerProxy {
             block_clock: Arc::new(AtomicBool::new(false)),
             hits: Arc::new(Mutex::new(HashMap::new())),
             preparation: Arc::new(Mutex::new(BTreeMap::new())),
+            signed_whole_planner_offers: Arc::new(AtomicU64::new(0)),
             #[cfg(target_os = "linux")]
             hardware_start: Arc::new(Mutex::new(None)),
             client: reqwest::Client::builder()
@@ -399,10 +402,23 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
             .entry((stage, status.as_u16(), clock_refused))
             .or_default() += 1;
     }
-    if status.is_success() && state.prefer_worker {
-        // Isolate the clock/ownership scenarios from this shared host's I/O
-        // timing. These are synthetic advisory measurements only: no quote,
-        // eligibility, capacity, identity or control field is changed.
+    let signed = headers.contains_key(RESPONSE_SIGNATURE_HEADER);
+    if signed
+        && status.is_success()
+        && path == OFFERS_PATH
+        && serde_json::from_slice::<Value>(&bytes).is_ok_and(|offer| {
+            offer["whole_planner_quote"].is_object()
+                && offer["finite_service"].is_null()
+                && offer["initial_hardware_vod"].as_bool() != Some(true)
+        })
+    {
+        state
+            .signed_whole_planner_offers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if status.is_success() && state.prefer_worker && !signed {
+        // Only unsigned advisory readings can be adjusted for deterministic
+        // ranking. Forward authenticated offer bytes unchanged.
         if path == SNAPSHOT_PATH || path == OFFERS_PATH {
             let mut value: Value = serde_json::from_slice(&bytes).expect("peer advisory JSON");
             if path == SNAPSHOT_PATH {
@@ -1188,6 +1204,14 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
     let before_a = cluster.metrics(&a_base).await;
     let prepares = cluster.proxy_b.hits(PREPARE_PATH);
     let adopts = cluster.proxy_b.hits(ADOPT_PATH);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let starts = cluster.proxy_b.hits(START_PATH);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    let signed_offers = cluster
+        .proxy_b
+        .state
+        .signed_whole_planner_offers
+        .load(Ordering::Relaxed);
     let mut refused = Vec::new();
     cluster
         .create_for_outcome(file_id, "adaptive-two-node-remote", "placed", &mut refused)
@@ -1208,6 +1232,23 @@ async fn adaptive_create_places_on_a_peer_and_falls_back_when_the_grant_cannot_b
         cluster.proxy_b.hits(ADOPT_PATH) > adopts,
         "B received Adopt"
     );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+    {
+        assert!(
+            cluster
+                .proxy_b
+                .state
+                .signed_whole_planner_offers
+                .load(Ordering::Relaxed)
+                > signed_offers,
+            "B signed a standalone whole-planner quote"
+        );
+        assert_eq!(
+            cluster.proxy_b.hits(START_PATH),
+            starts,
+            "the quoted placement must not fall through to the ordinary remote Start"
+        );
+    }
     for (node, text) in [("A", &after_a), ("B", &after_b)] {
         assert_eq!(
             continuous_refusals(text, "entry"),

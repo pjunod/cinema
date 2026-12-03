@@ -540,13 +540,17 @@ pub(crate) async fn offers(
         .filter(MediaOfferRequest::is_valid)
         .ok_or(StatusCode::BAD_REQUEST)?;
     let mut offer = local_offer(&state, &request).await;
-    if offer.finite_service.is_some() || offer.initial_hardware_vod {
+    if offer.finite_service.is_some()
+        || offer.initial_hardware_vod
+        || offer.whole_planner_quote.is_some()
+    {
         let body = serde_json::to_vec(&offer).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if let Ok(signed) = signed_peer_json(&state, &headers, OFFERS_PATH, body) {
             return Ok(signed);
         }
         offer.finite_service = None;
         offer.initial_hardware_vod = false;
+        offer.whole_planner_quote = None;
     }
     Ok(Json(offer).into_response())
 }
