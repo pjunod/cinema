@@ -855,11 +855,17 @@ class ShardEvidenceTests(unittest.TestCase):
                 ("plurx-core::it_one$t::only", "plurx-core::it_one t::only"),
                 ("plurx-core::plurx_core$t::lib_only", "plurx-core t::lib_only"),
                 ("plurxd::plurxd$t::b", "plurxd::bin/plurxd t::b"),
-                ("plurx-core::it_one$t::a", None),          # the lib has a test of that name too
+                # The same module compiled into the lib and an integration target (run 11757).
+                ("plurx-core::it_one$t::a", "plurx-core::it_one t::a"),
+                ("plurx-core::plurx_core$t::a", "plurx-core t::a"),
+                ("plurxd::other$t::b", None),
                 ("plurx-core::plurx_core$t::missing", None),
                 ("other::other$t::b", None)):
             with self.subTest(name=name):
                 self.assertEqual(ru.stream_pass(self.event(name), index), expected)
+        # A lib and a binary of the crate's name with the same test: the name fits two, so neither.
+        twice = ru.stream_index({"app t::x", "app::bin/app t::x"})
+        self.assertIsNone(ru.stream_pass(self.event("app::app$t::x"), twice))
         for line in (self.event("plurxd::plurxd$t::b", "failed"), self.event("plurxd::plurxd$t::b", "started"),
                      '{"type":"suite","event":"ok","name":"plurxd::plurxd$t::b"}\n', "PASS plurxd t::b\n",
                      '["plurxd::plurxd$t::b"]\n', '{"type":"test","event":"ok","name":7}\n'):

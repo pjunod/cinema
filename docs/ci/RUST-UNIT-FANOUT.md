@@ -368,9 +368,13 @@ reports the tests its own cancellation killed as failed (probe run 11658). A
 test that was running when the shard died has no outcome and runs again.
 
 - **Names.** The stream names a test `<crate>::<target>$<test>`. `stream_index`
-  maps that to a planned test by crate, target and test name (a lib matches
-  any target; `-` and `_` are not told apart). A name that fits no planned
-  test, or two, gets no checkpoint. It is never guessed.
+  maps that to a planned test by crate, target and test name (a lib's target
+  is the crate's own name; `-` and `_` are not told apart). A name that fits
+  no planned test, or two (a lib and a binary of the crate's name with the same
+  test), gets no checkpoint. It is never guessed. The first full run (forge
+  run 11757) showed why the target must be matched exactly: one module is
+  compiled into both the `plurx-core` lib and its `store_contract` target,
+  and a lib that matched any target left those twelve tests without one.
 - **Agreement.** When nextest exits, the shard prints the report frame as
   before and then requires every checkpoint to be a PASS of that report, or
   it fails. If the report itself is unusable it prints a summary no reader

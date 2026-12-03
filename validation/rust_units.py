@@ -1033,16 +1033,18 @@ def stream_index(planned):
     """{(crate, target, test name): planned test id} for nextest's event names.
 
     The stream names a test `<crate>::<target>$<test>`; a binary id is
-    `<crate>` for a lib and `<crate>::<target>`, `<crate>::bin/<target>` and
-    so on for the others, with `-` and `_` not told apart here. A lib matches
-    any target. A name that fits two planned tests maps to neither.
+    `<crate>` for a lib, whose target is the crate's own name, and
+    `<crate>::<target>`, `<crate>::bin/<target>` and so on for the others,
+    with `-` and `_` not told apart here. A name that fits two planned tests
+    (a lib and a binary of the crate's name with the same test) maps to
+    neither.
     """
     index = {}
     for test_id in planned:
         binary_id, name = test_id.split(" ", 1)
         crate, _, target = binary_id.partition("::")
-        target = target.rsplit("/", 1)[-1].replace("-", "_") if target else None
-        key = (crate.replace("-", "_"), target, name)
+        crate = crate.replace("-", "_")
+        key = (crate, target.rsplit("/", 1)[-1].replace("-", "_") if target else crate, name)
         index[key] = None if key in index else test_id
     return index
 
@@ -1063,11 +1065,7 @@ def stream_pass(line, index):
         return None
     prefix, name = event["name"].split("$", 1)
     crate, _, target = prefix.partition("::")
-    exact = (crate.replace("-", "_"), target.rsplit("/", 1)[-1].replace("-", "_"), name)
-    lib = (exact[0], None, name)
-    if exact in index and lib in index:
-        return None
-    return index.get(exact) or index.get(lib)
+    return index.get((crate.replace("-", "_"), target.rsplit("/", 1)[-1].replace("-", "_"), name))
 
 
 def run_nextest(command, planned=()):
