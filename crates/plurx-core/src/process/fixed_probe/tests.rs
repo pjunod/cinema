@@ -687,6 +687,7 @@ async fn admitted_static_probe_fixture(
             Duration::from_secs(5),
             expected,
             document_close,
+            true, // Preserve the fixture's decoder refinement.
         )
         .await?;
     assert_eq!(completion.roots().0.close_operation_id(), version_close);
