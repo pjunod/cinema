@@ -10,9 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = (
-    ".github/workflows/ci.yml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
 )
 
 
@@ -127,9 +127,9 @@ class FormalWorkflowContracts(unittest.TestCase):
 
     def test_final_gate_still_requires_preflight(self) -> None:
         expected = {
-            ".github/workflows/ci.yml": "Main promotion gate",
-            ".github/workflows/effort-ci.yml": "Effort development gate",
-            ".github/workflows/main-fast-lane.yml": "Main promotion gate",
+            ".forgejo/workflows/ci.yml": "Main promotion gate",
+            ".forgejo/workflows/effort-ci.yml": "Effort development gate",
+            ".forgejo/workflows/main-fast-lane.yml": "Main promotion gate",
         }
         for path, name in expected.items():
             with self.subTest(workflow=path):

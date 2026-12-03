@@ -32,7 +32,7 @@ import zlib
 from validation import mirror_guard
 from validation.apple_simulator_runtime import runtime_identifier
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, input_digest,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, input_digest,
     matches_input, reason, terminal_status,
 )
 from validation.native_tv_transcript import case_events, summary_matches_timeouts
@@ -160,8 +160,8 @@ def native_block(workflow):
 
 
 def producer(commit, current):
-    old = native_block(mirror_guard.strip(git('show', commit + ':' + WORKFLOW)))
-    now = native_block(mirror_guard.strip(git('show', current + ':' + WORKFLOW)))
+    old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
+    now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
                                                          RETENTION90_JOB_SHA256) or old == now,
             'Unknown native workflow producer')

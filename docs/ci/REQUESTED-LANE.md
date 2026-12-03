@@ -1,6 +1,6 @@
 # The requested lane — how a pull request lands on `main`
 
-**Status:** built (`.github/workflows/main-fast-lane.yml`, `validation/lane_request.py`; the requesting side is `ci-fleet lane` in [noirr/ci-fleet](http://forge.lan:3000/noirr/ci-fleet)) · **Updated:** 2026-11-25 · **Owner:** Claude session for the batch-lane change
+**Status:** built (`.forgejo/workflows/main-fast-lane.yml`, `validation/lane_request.py`; the requesting side is `ci-fleet lane` in [noirr/ci-fleet](http://forge.lan:3000/noirr/ci-fleet)) · **Updated:** 2026-11-25 · **Owner:** Claude session for the batch-lane change
 
 Any agent — Claude, GPT, OpenRouter — or person can follow this page. It
 replaces the merge train, which is retired.
@@ -44,7 +44,7 @@ same inputs are adopted, not repeated
 **Never add or remove labels in a loop.** Each label change is a run.
 
 **The fold pull request does not take the lane.** `chore(fold):` pull
-requests from `.github/workflows/fold.yml` only move content already on
+requests from `.forgejo/workflows/fold.yml` only move content already on
 `main` into its folded pages. They land on `scripts/fold`'s `verify` instead
 (AGENTS.md, "Landing on main").
 

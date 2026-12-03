@@ -156,7 +156,7 @@ def parse_workflow(file: str, text: str) -> Workflow:
         key = start.group(1)
         name = re.search(r"(?m)^    name: (.+)$", block)
         condition = re.search(r"(?m)^    if: ?(.*)\n((?:      .*\n)*)", block + "\n")
-        uses = re.search(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)", block)
+        uses = re.search(r"(?m)^    uses: \./\.(?:forgejo|github)/workflows/([^\s@]+)", block)
         workflow.jobs.append(
             WorkflowJob(
                 workflow=file,
