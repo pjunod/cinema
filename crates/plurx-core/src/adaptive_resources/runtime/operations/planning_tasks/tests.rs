@@ -2,7 +2,7 @@
 //! for final review; the joined child uses actual installed Linux tools.
 use super::*;
 use crate::adaptive_resources::runtime::planning_probe::plan;
-use crate::process::fixed_probe::{DecodeFactCache, ProbeStreamSelection};
+use crate::process::fixed_probe::{AdmittedProbePurpose, DecodeFactCache, ProbeStreamSelection};
 use crate::resource_custody::InstallationContext;
 use std::time::Duration;
 
@@ -106,6 +106,7 @@ fn fixture_request(
         )
         .unwrap(),
         selected_stream: ProbeStreamSelection::FirstPlayable,
+        purpose: AdmittedProbePurpose::Decoder,
         work: crate::process::ChildWork::background("planning ownership fixture"),
         ffmpeg_program,
         application_metadata_bytes: 4096,

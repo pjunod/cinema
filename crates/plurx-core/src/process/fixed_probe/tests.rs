@@ -651,6 +651,7 @@ async fn production_probe_executes_sealed_bytes_and_collects_bound_json() {
 async fn admitted_static_probe_fixture(
     mode: u8,
     wrong_source_version: bool,
+    purpose: AdmittedProbePurpose,
 ) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
     let root = test_tempdir().expect("admitted probe tempdir");
     let probe = root.path().join("static-ffprobe");
@@ -684,6 +685,7 @@ async fn admitted_static_probe_fixture(
             DecodeFactSource::isolated(source),
             &catalog,
             ProbeStreamSelection::Absolute(4),
+            purpose,
             Duration::from_secs(5),
             expected,
             document_close,
@@ -698,10 +700,11 @@ async fn admitted_static_probe_fixture(
 #[tokio::test]
 async fn admitted_logical_probe_refusals_keep_original_native_close() {
     for mode in [10, 11, 12] {
-        let completion = match admitted_static_probe_fixture(mode, false).await {
-            Ok(completion) => completion,
-            Err(failure) => panic!("logical refusal lost native completion: {}", failure.error),
-        };
+        let completion =
+            match admitted_static_probe_fixture(mode, false, AdmittedProbePurpose::Decoder).await {
+                Ok(completion) => completion,
+                Err(failure) => panic!("logical refusal lost native completion: {}", failure.error),
+            };
         let (version, document) = completion.roots();
         assert!(version.original_native_close_verified());
         assert!(document.original_native_close_verified());
@@ -727,8 +730,25 @@ async fn admitted_logical_probe_refusals_keep_original_native_close() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn admitted_stream_copy_accepts_hevc_without_decoder_scan_facts() {
+    let completion =
+        match admitted_static_probe_fixture(10, false, AdmittedProbePurpose::StreamCopy).await {
+            Ok(completion) => completion,
+            Err(failure) => panic!("copy lost native completion: {}", failure.error),
+        };
+    assert!(completion.roots().0.original_native_close_verified());
+    assert!(completion.roots().1.original_native_close_verified());
+    let (document, facts) = completion.output.expect("verified copy source document");
+    assert!(document.contains("\"hevc\""));
+    assert_eq!(facts.codec(), Some("hevc"));
+    assert_eq!(facts.scan_type(), ScanType::Unknown);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn admitted_source_identity_mismatch_never_yields_positive_completion() {
-    let closed = match admitted_static_probe_fixture(0, false).await {
+    let closed = match admitted_static_probe_fixture(0, false, AdmittedProbePurpose::Decoder).await
+    {
         Ok(completion) => completion,
         Err(failure) => panic!("matching held source lost completion: {}", failure.error),
     };
@@ -736,7 +756,7 @@ async fn admitted_source_identity_mismatch_never_yields_positive_completion() {
     assert!(closed.roots().1.original_native_close_verified());
     assert!(closed.output.is_ok());
     assert!(matches!(
-        admitted_static_probe_fixture(0, true).await,
+        admitted_static_probe_fixture(0, true, AdmittedProbePurpose::Decoder).await,
         Err(AdmittedProbeNativeFailure {
             error: DecodeFactError::SourceChanged,
             ..
@@ -750,10 +770,11 @@ async fn admitted_timeout_retains_original_probe_owners_for_checked_cleanup() {
     // This ELF forks an inherited pipe writer and stalls its leader. The
     // admitted collector times out, then maintenance retries the SAME child,
     // job, pidfd, and pipe owners retained in the native failure.
-    let mut failure = match admitted_static_probe_fixture(9, false).await {
-        Ok(_) => panic!("stalled native probe must remain an original failure"),
-        Err(failure) => failure,
-    };
+    let mut failure =
+        match admitted_static_probe_fixture(9, false, AdmittedProbePurpose::Decoder).await {
+            Ok(_) => panic!("stalled native probe must remain an original failure"),
+            Err(failure) => failure,
+        };
     assert!(matches!(&failure.error, DecodeFactError::Deadline));
     {
         let custody = failure.custody.lock().expect("private custody");
@@ -3181,13 +3202,14 @@ esac
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn admitted_large_document_close_uses_its_original_projection_bound() {
-    let completion = match admitted_static_probe_fixture(13, false).await {
-        Ok(completion) => completion,
-        Err(failure) => panic!(
-            "actual large document lost original native closure: {}",
-            failure.error
-        ),
-    };
+    let completion =
+        match admitted_static_probe_fixture(13, false, AdmittedProbePurpose::Decoder).await {
+            Ok(completion) => completion,
+            Err(failure) => panic!(
+                "actual large document lost original native closure: {}",
+                failure.error
+            ),
+        };
     let (version, document) = completion.roots();
     assert!(version.original_native_close_verified());
     assert!(matches!(
