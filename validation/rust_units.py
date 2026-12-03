@@ -56,13 +56,23 @@ EVIDENCE_CASE = "rust-units case "
 EVIDENCE_END = "rust-units invocation "
 NEXTEST_VERSION = "0.9.151"
 # Partitioning: one shard until a selection is worth splitting, then about this
-# many tests per shard, never more shards than the x64 `general` pool holds.
+# many tests per shard. A shard is the unit a timeout, a lost runner or a spot
+# reclaim costs, so it stays small: a full run (about 10,500 tests) is about
+# 15 shards of 10 to 16 minutes of tests on a 3-CPU runner. More shards than idle
+# x64 `general` runners queue; short shards make that wait short. The cap only
+# bounds the matrix and leaves the suite room to grow to 14,000 tests before
+# shards do (docs/ci/RUST-UNIT-FANOUT.md §8 has the measurements).
 TESTS_PER_SHARD = 700
-MAX_SHARDS = 6
+MAX_SHARDS = 20
 # One argument may not exceed Linux's MAX_ARG_STRLEN (128 KiB).
 MAX_FILTER_BYTES = 96 * 1024
 MAX_RECEIPT_BYTES = 8 * 1024 * 1024
 MAX_CANDIDATES = 6
+# CI API requests one selection may spend on history. Authenticating a
+# candidate run reads its verdict log and every shard log, so the cost of a
+# run grows with the shard count: this covers a listing and MAX_CANDIDATES
+# receipts for each of ten crates, from twenty distinct runs of MAX_SHARDS.
+FORGE_BUDGET = 600
 JOB_SELECT = "Rust units: select"
 JOB_ARCHIVE = "Rust units: build archive"
 JOB_SHARD = "Rust units shard {index}"
@@ -599,7 +609,7 @@ def logged_outcomes(log):
 class Forge:
     """The CI API, read with the job token. Only GETs; bounded responses."""
 
-    def __init__(self, root, repository, token, budget=300):
+    def __init__(self, root, repository, token, budget=FORGE_BUDGET):
         parsed = urllib.parse.urlsplit(root)
         require(parsed.scheme in ("http", "https") and parsed.hostname and not parsed.username
                 and not parsed.query, "invalid CI API origin")

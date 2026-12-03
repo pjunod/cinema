@@ -121,7 +121,8 @@ BUILD_SPECS = {
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # The HDR10+ row and pending-enhancement chip add Node tests.
     # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
-    'Makefile': '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20',
+    # PR #2179 runs the Google TV feature gate in android and android-release.
+    'Makefile': '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

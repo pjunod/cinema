@@ -176,8 +176,9 @@ The stage is six jobs (names are part of receipt authentication):
    `rust-units` Cargo lane, so a warm build costs what changed. It also
    checks the selector's manifest graph against `cargo metadata` and fails if
    they disagree. It then lists the archive and writes the plan: remaining
-   tests per crate and the shard count, `ceil(tests / 700)` capped at 6 (one
-   shard for a small change).
+   tests per crate and the shard count, `ceil(tests / 700)` capped at 20 (one
+   shard for a small change, about 15 for the whole suite; §8 says why shards are
+   this small).
 3. **`Rust units shard i`** (matrix from the plan, any idle x64 `general`
    runner, the same `plurx-ci` image with the general-job cap of 7 GiB +
    7 GiB swap and 3 CPUs, so a shard on a production voter host is bounded
@@ -395,6 +396,46 @@ Dispatched proofs on 2026-11-13 establish the following boundaries:
 | Core change restored to the final lane tree (run 7618) | All six shards and coverage verdict passed. Failure-only merge-base check stopped at the 25 GiB disk guard; this is incomplete qualification, not a green gate. Total54m17s; archive8m13s. |
 | Full corrected harness seed (run 7610) | 8,102 passing cases authenticated in the subsequent PR selector; 30 cases remained unpassed. Baseline capacity prevented classification. |
 
+### Shard size (2026-12-02)
+
+A shard is what a timeout, a lost runner or a reclaimed spot VM costs, so its
+size is a cost decision, not a pool-size one. Until 2026-12-02 the count was
+capped at six, the size of the x64 `general` pool when the stage was built,
+and a full run (10,494 tests, 6.3 hours of test time) put 1,650 to 1,770 tests
+in each shard. Measured over 146 shard logs from 2026-12-01 and 12-02:
+
+| Runner | Six shards (measured) | Fifteen shards (predicted from the same per-test times) |
+|---|---|---|
+| 3-CPU general runners and the AWS overflow VMs | 33 to 57 minutes | 10 to 16 minutes of tests, median 12.5 |
+| The two slowest general runners (2-CPU quota, cores about three times slower per test) | 12 of 12 shards hit the 90-minute limit at 85 to 93% | about 40 minutes, 55 for the heaviest shard |
+
+In the same week 13 running shards died with their spot VM, 3 to 29 minutes
+in, and each lost everything it had run.
+
+The cap is now 20, so `ceil(tests / 700)` sizes a full run (15 shards) and the
+suite can grow to 14,000 tests before shards do. nextest's `hash:i/N` hashes
+the test name alone (xxHash64; reproduced for 10,491 of 10,492 placements in
+the six-shard logs), so the prediction above is the real partition: 656 to 773
+tests per shard, the heaviest carrying 1.28 times the mean test time, because
+the slow tests (`transcode::source_actor`, `http::shared_source_playback`,
+`vodserve::tests`) do not spread evenly by name. That spread does not justify
+replacing `hash:` partitions with duration-balanced ones, which would turn
+the plan's few filter expressions into an explicit list per shard and need a
+duration table kept current. The shard limit stays 90 minutes: the heaviest
+shard on the slowest runner (about 57 minutes with the archive download; shard
+1 also runs the two serial FFmpeg restart tests) plus the 20 minutes nextest
+gives one hung test before it ends it, so a hang is reported as a TIMEOUT case
+in the verdict and not as a lost shard.
+
+Each shard pays about one to two minutes before its first test (checkout,
+the archive download and extraction, nextest), so fifteen shards spend about
+fifteen more runner-minutes than six on a full run, and read the archive from
+the forge fifteen times. Reading a candidate run's evidence costs one request
+per shard log, so the selector's request budget grew with the cap
+(`FORGE_BUDGET`). `rust_units.py` and the workflow are harness inputs of every
+crate's key, so the pull request that changed the count runs the whole suite
+once at the new size; the execution log records what that run measured.
+
 These are execution and reuse proofs, not a measured speedup claim. Concurrent
 main changes require fresh keys for affected crates; receipts remain reusable
 only where the recomputed key matches. The final combined PR's lane must pass
@@ -419,3 +460,4 @@ a session asks for it with the `lane` label
 | Date | Model | Session | Milestone | Commit / PR | Outcome / evidence |
 |---|---|---|---|---|---|
 | 2026-11-12 | claude-opus (subagent) | https://claude.ai/code/session_01BCWLA2XZeAA1hHD47D9JB2 | Rust selection, receipts, nextest fan-out, docs | branch `claude/ci-unit-fanout` | Built; measurements in §8. |
+| 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20 | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |
