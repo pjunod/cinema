@@ -24,7 +24,13 @@ struct SourceProcessedInput<'a> {
 
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
-    req.start_seconds == 0.0 && may_start_native_fel(req)
+    req.start_seconds == 0.0
+        && req
+            .audio_delivery
+            .as_ref()
+            .and_then(crate::copyseg::native_fel_eac3_channels)
+            .is_none()
+        && may_start_native_fel(req)
 }
 
 #[cfg(target_os = "linux")]
@@ -46,10 +52,16 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
         && req.dv_processing_destination.is_none()
         && matches!(
             req.kind,
-            SessionKind::Copy { aac: true, preserve_dolby_vision: true, convert_dolby_vision: true, dual_layer_as_copied: false }
+            SessionKind::Copy {
+                aac: true,
+                preserve_dolby_vision: true,
+                convert_dolby_vision: true,
+                dual_layer_as_copied: false
+            }
         )
         && req.audio_delivery.as_ref().is_none_or(|delivery| {
             matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
+                || crate::copyseg::native_fel_eac3_channels(delivery).is_some()
         })
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()

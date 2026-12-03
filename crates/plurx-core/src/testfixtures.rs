@@ -234,6 +234,43 @@ pub fn source_with_eac3_audio() -> PathBuf {
     path
 }
 
+/// Keep the authored HDR10 video and mux a six-channel 48 kHz E-AC-3 encode.
+pub fn rolling_hdr10_with_eac3() -> Vec<u8> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/dv-runtime/rolling-hdr10-with-aac.mp4");
+    run(Command::new(ffmpeg())
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
+        .arg(source)
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=5.1",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "eac3",
+            "-b:a",
+            "640k",
+            "-ar",
+            "48000",
+            "-shortest",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+            "-use_editlist",
+            "0",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]))
+}
+
 /// The repository's authored PGS track (`scripts/mkpgs 1920 1080`): two
 /// cues, 1–7 s and 9–15 s, on a 1920×1080 canvas.
 const AUTHORED_PGS: &[u8] = include_bytes!("../../../fuzz/corpus/inspect_sup/mkpgs-1920x1080.sup");
