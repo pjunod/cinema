@@ -1369,11 +1369,12 @@ async function main() {
   }
   {
     const h=replacementHarness();
-    const p={fileId:'7',method:'remux',source:{video_codec:'h264'},audio:[{index:0,codec:'aac'}],curAudio:0,
+    const p={fileId:'7',method:'remux',started:true,source:{video_codec:'h264'},audio:[{index:0,codec:'aac'}],curAudio:0,
       controlHasFrameCallbacks:true};h.attach(p);h.beginPlaybackControlSeek(p,90);
     h.rejectWith({code:'vod_index_pending'});
     assert.equal(await h.startCopyHls(h.video,90,()=>true),true);
     assert.equal(p.copyHls,false);
+    assert.equal(p.started,false,'progressive fallback owns a fresh startup');
     assert.equal(p.controlSeek.executed,true,'progressive index fallback must execute the same destination');
   }
   const fullPlayer=()=>({fileId:'7',title:'Film',offset:0,started:true,method:'direct_play',
@@ -1411,6 +1412,7 @@ async function main() {
     assert.equal(p.controlSeek.targetMs,120_000);
     assert.equal(p.controlSeek.executed,true);
     assert.equal(h.media.filter(x=>x.attached).length,1);
+    if(first==='copy-audio')assert.equal(p.started,false,'rolling copy audio owns a fresh startup');
     if(first==='auto-rung'){
       assert.equal(p.abr.switching,false);
       assert.deepEqual(p.abr.switches,[{from:720,to:360,reason:'supply',pos:120,id:'current'}]);
