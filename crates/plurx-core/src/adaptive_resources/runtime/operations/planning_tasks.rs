@@ -1,6 +1,8 @@
 //! Original P task registration. Every native future is installed in the
 //! charged bundle behind a start latch before it can first poll.
-use super::super::planning_probe::{FixedPlanningProbeRequest, FixedPlanningSourceRequest};
+use super::super::planning_probe::{
+    FixedPlanningProbePurpose, FixedPlanningProbeRequest, FixedPlanningSourceRequest,
+};
 use super::*;
 use crate::adaptive_resources::physical_graph::{
     fixed_engine::{FixedEngineKnownClosed, FixedEngineNativeClosure, FixedEngineReportData},
@@ -577,6 +579,14 @@ impl PreparedPlanningTasks {
             never_entered: None,
         })
     }
+    pub(super) fn purpose(&self) -> FixedPlanningProbePurpose {
+        self.0
+            .inputs
+            .as_ref()
+            .expect("fresh fixed planning request")
+            .purpose
+    }
+
     pub(super) fn install(self, role: &mut OwnedRole) {
         assert!(
             !role.refunded && role.planning_tasks.is_none(),

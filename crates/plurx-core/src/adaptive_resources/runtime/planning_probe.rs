@@ -72,14 +72,20 @@ pub(super) struct MetadataReleaseState {
     // and the one-shot coordinator/handoff lease must both leave first.
     pub(super) application: Arc<super::finite_lifetime::FiniteAppState>,
     binding: super::ReservationBinding,
+    purpose: FixedPlanningProbePurpose,
     close_taken: std::sync::atomic::AtomicBool,
     pub(super) cleanup_requested: Arc<std::sync::atomic::AtomicBool>,
     pub(super) known_closed: Arc<std::sync::atomic::AtomicBool>,
 }
 impl MetadataReleaseState {
-    pub(super) fn new(binding: super::ReservationBinding, application_limit: usize) -> Arc<Self> {
+    pub(super) fn new(
+        binding: super::ReservationBinding,
+        application_limit: usize,
+        purpose: FixedPlanningProbePurpose,
+    ) -> Arc<Self> {
         Arc::new(Self {
             binding,
+            purpose,
             close_taken: std::sync::atomic::AtomicBool::new(false),
             cleanup_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             known_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -336,10 +342,11 @@ impl PlanningMetadataRole {
         binding: super::ReservationBinding,
         application_limit: usize,
         book_structural_bytes: u64,
+        purpose: FixedPlanningProbePurpose,
     ) -> Self {
         Self {
             plan,
-            release: MetadataReleaseState::new(binding, application_limit),
+            release: MetadataReleaseState::new(binding, application_limit, purpose),
             book_structural_bytes,
             payload: std::sync::Weak::new(),
             issued: false,
@@ -513,7 +520,6 @@ impl PlanningMetadataRole {
 /// Original selector, registered by the application before the first await.
 /// Drop requests cleanup from the existing supervisor and never refunds.
 pub struct FixedPlanningProbeOwner {
-    purpose: FixedPlanningProbePurpose,
     runtime: Arc<NodeResourceRuntime>,
     preparation: Option<OwnedPreparation>,
     release: Arc<MetadataReleaseState>,
@@ -639,7 +645,7 @@ impl FixedPlanningProbeOwner {
         &mut self,
         deadline: Instant,
     ) -> Result<FixedProbeMetadataLease, FixedPlanningProbeError> {
-        if self.purpose != FixedPlanningProbePurpose::Decode {
+        if self.release.purpose != FixedPlanningProbePurpose::Decode {
             return Err(OperationError::State.into());
         }
         self.runtime
@@ -651,7 +657,7 @@ impl FixedPlanningProbeOwner {
         &mut self,
         deadline: Instant,
     ) -> Result<FixedCopySourceLease, FixedPlanningProbeError> {
-        if self.purpose != FixedPlanningProbePurpose::CopySourceDocument {
+        if self.release.purpose != FixedPlanningProbePurpose::CopySourceDocument {
             return Err(OperationError::State.into());
         }
         self.runtime
@@ -737,6 +743,7 @@ mod tests {
                 allocation_epoch: 3,
             },
             64,
+            FixedPlanningProbePurpose::Decode,
         );
         let application = release
             .application

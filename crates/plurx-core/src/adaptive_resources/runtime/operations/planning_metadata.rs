@@ -78,6 +78,7 @@ impl NodeResourceRuntime {
             role.binding,
             application_bytes,
             book_structural_bytes,
+            tasks.purpose(),
         );
         let release = Arc::clone(&state.release);
         let cleanup = Arc::clone(&release.cleanup_requested);
