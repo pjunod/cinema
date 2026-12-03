@@ -115,6 +115,9 @@ impl FillBatch<'_> {
                 }
                 // The kernel verified this segment's AV companion against its
                 // canonical rows before emitting it. Only now is the AV dropped.
+                CopyMuxEvent::IndexedInit(_) | CopyMuxEvent::IndexedAv(_) => {
+                    return Err("unexpected_indexed_copy_output".into());
+                }
                 CopyMuxEvent::Segment(output) => {
                     if self.rows.len().saturating_add(output.segment.rows.len()) > self.max_rows {
                         return Err("copy_range_row_limit".into());

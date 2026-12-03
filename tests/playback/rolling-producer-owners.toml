@@ -3277,6 +3277,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/transcoder_optimization.rs" = 1
 "crates/plurxd/src/vod/driver.rs" = 3
 "crates/plurxd/src/vod/generation.rs" = 9
+# Indexed VOD supervises its paired pipe and sink through the normal reap.
+# Its joined panic monitor records the failure through the existing rendition.
+"crates/plurxd/src/vod/indexed_generation.rs" = 2
 "crates/plurxd/src/vod/init.rs" = 1
 "crates/plurxd/src/vod/preparation_storage.rs" = 1
 "crates/plurxd/src/vod/retained.rs" = 8
@@ -5153,6 +5156,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/vod/copy_preparation.rs" = 1
 "crates/plurxd/src/vod/driver.rs" = 6
 "crates/plurxd/src/vod/generation.rs" = 4
+# Bounds and observation polling for the isolated real indexed VOD fixture.
+"crates/plurxd/src/vod/indexed_generation.rs" = 4
 "crates/plurxd/src/vod/init.rs" = 1
 "crates/plurxd/src/vod/preparation_storage.rs" = 3
 "crates/plurxd/src/vod/resume_preparation.rs" = 1

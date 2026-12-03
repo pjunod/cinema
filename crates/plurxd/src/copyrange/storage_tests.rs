@@ -565,6 +565,9 @@ mod engine {
                         timescale,
                     )?)?;
                 }
+                CopyMuxEvent::IndexedInit(_) | CopyMuxEvent::IndexedAv(_) => {
+                    return Err("unexpected_indexed_copy_output".into());
+                }
                 CopyMuxEvent::Segment(output) => {
                     files.commit_segment(output, stop).await?;
                 }

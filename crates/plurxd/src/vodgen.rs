@@ -250,11 +250,22 @@ fn session_gone(error: &std::io::Error) -> bool {
 ///
 /// Generic over the source so the tests can drive a whole generation from a
 /// byte slice, exactly as [`crate::copyseg::run`] is.
-pub async fn run<R, S>(
+pub async fn run<R, S>(src: R, generation: Generation, sink: &S, session_log: &str) -> Outcome
+where
+    R: AsyncRead + Unpin,
+    S: Sink,
+{
+    run_with_verified_input(src, generation, sink, session_log, None).await
+}
+
+/// The range engine has proved every row from the exact plan entry, and
+/// attests EOF only after the child and all its output checks are complete.
+pub(crate) async fn run_with_verified_input<R, S>(
     mut src: R,
     mut generation: Generation,
     sink: &S,
     session_log: &str,
+    verified_eof: Option<&std::sync::atomic::AtomicBool>,
 ) -> Outcome
 where
     R: AsyncRead + Unpin,
@@ -265,6 +276,7 @@ where
     let landing_clock = generation.landing_clock.take();
     let mut state = GenerationRun {
         generation,
+        verified_landing: verified_eof.is_some(),
         landing_clock,
         fitted_landing_time: None,
         fitted_init: None,
@@ -341,8 +353,12 @@ where
     // of an entry's media under its real index — a permanent cache hit,
     // which admission can then make durable — while dropping it merely
     // leaves a segment unmaterialized for a later generation to redo. So:
-    // trailer or nothing.
-    let complete = reader.saw_trailer();
+    // trailer or nothing. The indexed engine instead attests that its child
+    // exited cleanly and proved the entire remaining indexed suffix.
+    let complete = verified_eof.map_or_else(
+        || reader.saw_trailer(),
+        |eof| eof.load(std::sync::atomic::Ordering::Acquire),
+    );
     state.finish(complete).await
 }
 
@@ -350,6 +366,7 @@ where
 /// producing — read as methods rather than as one loop with six locals.
 struct GenerationRun<'a, S> {
     generation: Generation,
+    verified_landing: bool,
     sink: &'a S,
     session_log: &'a str,
     /// The served init — muxer init with the stored promotion applied — held
@@ -964,7 +981,9 @@ impl<S: Sink> GenerationRun<'_, S> {
             // Copy's demuxer may land before, but never after, the plan RAP,
             // so the target row bounds every possible landing.
             let readable = !at_end && self.landing_bytes < self.generation.policy.max_bytes;
-            let row = if self.generation.dv_refit.is_some() {
+            let row = if self.verified_landing {
+                target
+            } else if self.generation.dv_refit.is_some() {
                 let index = index.clone();
                 let Some(row) = self.match_fitted_landing(&index, target, readable).await? else {
                     return Ok(());
@@ -2603,6 +2622,38 @@ mod tests {
              film"
         );
         assert_eq!(produced_through, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_verified_range_uses_the_ordinary_vod_plan_and_attested_eof() {
+        use std::sync::atomic::AtomicBool;
+
+        let film = film().await;
+        let regular = MemSink::default();
+        assert!(matches!(
+            run(&film.feed[..], generation(&film, 0), &regular, "reference").await,
+            Outcome::Ran { .. }
+        ));
+        let mut reader = FragmentReader::new();
+        reader.push(&film.feed);
+        let mut verified = Vec::new();
+        while let Some(unit) = reader.next_unit().expect("the fixture parses") {
+            match unit {
+                Unit::Init(init) => verified.extend(init.bytes),
+                Unit::Fragment(fragment) => verified.extend(fragment.bytes),
+                Unit::Trailer => {}
+            }
+        }
+        assert!(verified.len() < film.feed.len());
+        let sink = MemSink::default();
+        assert!(matches!(
+            run_with_verified_input(
+                verified.as_slice(), generation(&film, 0), &sink, "verified",
+                Some(&AtomicBool::new(true)),
+            ).await,
+            Outcome::Ran { produced_through: Some(last) } if last as usize + 1 == film.plan.len()
+        ));
+        assert_eq!(sink.taken(), regular.taken());
     }
 
     #[tokio::test]

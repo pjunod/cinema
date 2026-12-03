@@ -140,6 +140,7 @@ impl ObservedRangeAssembler {
             .saturating_add(self.moof.len())
             .saturating_add(self.trimmer.as_ref().map_or(0, FragmentTrimmer::held))
             .saturating_add(self.fragment.as_ref().map_or(0, TrimmedFragment::held_len))
+            .saturating_add(self.line.len())
             .saturating_add(
                 self.packets
                     .len()

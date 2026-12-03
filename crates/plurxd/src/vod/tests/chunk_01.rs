@@ -1166,6 +1166,8 @@ pub(super) async fn synthetic_rendition(base: &Path) -> Arc<Rendition> {
         wake: Notify::new(),
         hooks: Box::new(RenditionTestHooks::default()),
         gen_epoch: AtomicU64::new(0),
+        #[cfg(unix)]
+        indexed_fallback: AtomicBool::new(false),
         last_child_pid: AtomicU32::new(0),
         dormant_since: StdMutex::new(None),
         closed: AtomicBool::new(false),

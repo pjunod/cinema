@@ -497,6 +497,9 @@ impl TranscodeManager {
         registry: Arc<crate::copy_analysis::CopyAnalysisRegistry>,
     ) {
         self.vod.attach_copy_analysis(registry);
+        #[cfg(unix)]
+        self.vod
+            .attach_indexed_copy_memory(self.admissions.copy_memory());
     }
 
     pub(crate) fn register_playback_cache(
