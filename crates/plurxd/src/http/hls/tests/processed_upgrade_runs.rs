@@ -1487,7 +1487,12 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         assert_eq!(Some(transition.successor_candidate.id), effective.candidate_id);
         assert_ne!(transition.successor_candidate.id, incumbent_id);
         let mut different_rung = named_predecessor.clone();
-        different_rung.candidate_catalog.as_mut().unwrap().candidate.target_height = 1080;
+        different_rung
+            .candidate_catalog
+            .as_mut()
+            .expect("same-title candidate catalogue")
+            .candidate
+            .target_height = 1080;
         assert!(super::control::processed_candidate_transition(
             &different_rung, &serialized, &effective, expected_profile, Some(&enhancement),
         ).is_none());

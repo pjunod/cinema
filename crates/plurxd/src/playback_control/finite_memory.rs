@@ -170,6 +170,7 @@ impl ControlAction {
             } => {
                 let mut bytes = add(action_id.capacity(), session_id.capacity())?;
                 bytes = add(bytes, playlist_url.capacity())?;
+                bytes = add(bytes, std::mem::size_of::<EffectiveSelection>())?;
                 bytes = add(bytes, effective_selection.requested_heap_bytes()?)?;
                 if let Some(control) = control {
                     bytes = add(bytes, std::mem::size_of::<ControlBootstrap>())?;

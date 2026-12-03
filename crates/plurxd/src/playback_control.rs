@@ -2080,7 +2080,7 @@ pub(crate) enum ControlAction {
         /// What the successor will deliver. The client asked for a selection;
         /// this is the server's answer, and a client that no longer wants it
         /// can decline by simply not acknowledging.
-        effective_selection: EffectiveSelection,
+        effective_selection: Box<EffectiveSelection>,
         /// The successor's FEL / RPU / DYN indicator, as its create response
         /// carries it, so a switch does not drop the indicator.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2162,7 +2162,7 @@ impl PreparedSuccessorAction {
             playlist_url: self.playlist_url,
             control: self.control,
             media_origin_ms: self.media_origin_ms,
-            effective_selection: self.effective_selection,
+            effective_selection: Box::new(self.effective_selection),
             enhancement: self.enhancement.map(Box::new),
             delivered_dolby_vision_profile: self.delivered_dolby_vision_profile,
             processed_transition: self.processed_transition,

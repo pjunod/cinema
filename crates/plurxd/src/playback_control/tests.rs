@@ -378,7 +378,7 @@ fn a_switch_onto_media_that_never_published_aborts_the_preparation() {
             session_id: "session".to_owned(),
             playlist_url: "/hls/session/index.m3u8".to_owned(),
             media_origin_ms: 0,
-            effective_selection: selection.clone(),
+            effective_selection: Box::new(selection.clone()),
         },
         acknowledgement: None,
     };
@@ -2377,7 +2377,7 @@ fn a_commit_naming_an_origin_the_offer_did_not_is_refused() {
                     session_id: "session".to_owned(),
                     playlist_url: "/hls/session/index.m3u8".to_owned(),
                     media_origin_ms: offered_origin_ms,
-                    effective_selection: EffectiveSelection {
+                    effective_selection: Box::new(EffectiveSelection {
                         audio_alternates: false,
                         candidate_id: None,
                         quality_auto: true,
@@ -2387,7 +2387,7 @@ fn a_commit_naming_an_origin_the_offer_did_not_is_refused() {
                         audio_offset_ms: 0,
                         codec: "h264".to_owned(),
                         dynamic_range: None,
-                    },
+                    }),
                 },
                 acknowledgement: None,
             }),
@@ -2635,7 +2635,7 @@ fn a_relayed_preparation_cannot_point_a_client_anywhere() {
         session_id: session.clone(),
         playlist_url: format!("/api/v1/hls/{session}/master.m3u8"),
         media_origin_ms: 0,
-        effective_selection: prepared_selection(),
+        effective_selection: Box::new(prepared_selection()),
     };
     assert!(believable(&honest), "a successor addressed by its own id");
 
@@ -2898,7 +2898,7 @@ fn a_relayed_preparation_needs_the_declared_vocabulary() {
         session_id: session.clone(),
         playlist_url: format!("/api/v1/hls/{session}/master.m3u8"),
         media_origin_ms: 0,
-        effective_selection: prepared_selection(),
+        effective_selection: Box::new(prepared_selection()),
     };
     assert!(believable(&action));
     assert!(
@@ -2922,7 +2922,7 @@ fn prepare_action() -> ControlAction {
         session_id: session.clone(),
         playlist_url: format!("/api/v1/hls/{session}/master.m3u8"),
         media_origin_ms: 6_000,
-        effective_selection: prepared_selection(),
+        effective_selection: Box::new(prepared_selection()),
     }
 }
 
@@ -18222,7 +18222,9 @@ fn prepared_processed_transition_survives_relay_and_requires_exact_delivery() {
 
     // A reader that predates the additive action field drops it at relay.
     // The original response shape remains a valid ordinary Prepare.
-    wire.as_object_mut().unwrap().remove("processed_transition");
+    wire.as_object_mut()
+        .expect("serialized Prepare action")
+        .remove("processed_transition");
     let legacy = serde_json::from_value(wire).expect("legacy Prepare shape");
     assert!(believable(&legacy));
 }
