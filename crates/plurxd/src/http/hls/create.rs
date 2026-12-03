@@ -659,12 +659,20 @@ pub(super) async fn prepare_adaptive_origin(
             let (error, may_retry) = match failed {
                 Ok(Err(AdaptivePrepareFailure::Retry(error))) => (error, true),
                 Ok(Err(AdaptivePrepareFailure::Hold(error))) => (error, false),
-                Err(_) => (
-                    ApiError::ServiceUnavailable(
-                        "adaptive Prepare exceeded its original deadline".into(),
-                    ),
-                    false,
-                ),
+                Err(_) => {
+                    if owner_node_id != state.node_id {
+                        adaptive_retry::record_worker_failure(
+                            &owner_node_id,
+                            "Prepare exceeded its original deadline",
+                        );
+                    }
+                    (
+                        ApiError::ServiceUnavailable(
+                            "adaptive Prepare exceeded its original deadline".into(),
+                        ),
+                        false,
+                    )
+                }
                 Ok(Ok(_)) => unreachable!("success handled above"),
             };
             // No legacy fallback or new Claim until the SAME original row is
@@ -818,10 +826,18 @@ async fn prepare_claimed_adaptive_origin(
                     continue;
                 }
                 if receipt.status != reqwest::StatusCode::OK {
-                    return Err(adaptive_retry::prepare_http_refusal(receipt.status));
+                    return Err(adaptive_retry::register_http_refusal(
+                        &owner_node_id,
+                        receipt.status,
+                        &receipt.body,
+                    ));
                 }
                 let receipt: crate::media_sessions::AdaptiveAttemptRegisteredV2 =
                     serde_json::from_slice(&receipt.body).map_err(|_| {
+                        adaptive_retry::record_worker_failure(
+                            &owner_node_id,
+                            "worker's registration receipt is invalid",
+                        );
                         AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
                             "adaptive original registration receipt is invalid".into(),
                         ))
@@ -832,6 +848,10 @@ async fn prepare_claimed_adaptive_origin(
                     || receipt.worker_instance_id != claim.worker_instance_id
                     || receipt.serving_generation != claim.serving_generation
                 {
+                    adaptive_retry::record_worker_failure(
+                        &owner_node_id,
+                        "worker's registration differs from the original attempt",
+                    );
                     return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
                         "adaptive registration differs from the original worker".into(),
                     )));
@@ -840,7 +860,9 @@ async fn prepare_claimed_adaptive_origin(
                 // W0+floor(B_prepare-O2) can only shorten the original window.
                 // Strict original continuous health/epoch remains mandatory.
                 let allowance_ms = crate::media_pool::create_remote_grant(deadline)
-                    .map_err(adaptive_retry::original_grant_refusal)?;
+                    .map_err(|refusal| {
+                        adaptive_retry::original_grant_refusal(&owner_node_id, refusal)
+                    })?;
                 remote_grant = Some(
                     crate::media_sessions::AdaptiveAttemptPrepareControlV2::Grant {
                         version: crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
@@ -6542,6 +6564,8 @@ async fn create_with_purpose_attempt(
                     if candidate != state.node_id {
                         crate::media_pool::record_remote_placement(
                             crate::media_pool::RemotePlacementOutcome::Placed,
+                            &candidate,
+                            "",
                         );
                     }
                     selection

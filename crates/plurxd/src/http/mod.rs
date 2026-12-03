@@ -19,6 +19,7 @@ mod browse;
 pub(crate) use browse::index_refusal_summary;
 pub(crate) mod chapter_thumbs;
 mod cluster;
+pub(crate) mod cluster_features;
 pub(crate) mod cluster_operations;
 pub mod comingsoon;
 pub use comingsoon::ComingSoonCache;
@@ -766,6 +767,7 @@ fn http_route_group(path: &str) -> usize {
         | activity_starts::PEER_PATH
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
+        | cluster_features::INTERNAL_PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -1799,6 +1801,7 @@ pub fn router(state: AppState) -> Router {
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
         .route("/cluster/status", get(cluster_operations::aggregate))
+        .route("/cluster/features", get(cluster_features::features))
         .route("/cluster/jobs", get(background_jobs::list))
         .route(
             "/cluster/work/storage-domains",
@@ -2572,6 +2575,10 @@ pub fn router(state: AppState) -> Router {
             get(cluster_operations::local),
         )
         .route(
+            cluster_features::INTERNAL_PATH,
+            get(cluster_features::local),
+        )
+        .route(
             internal_auth_revocation::PATH,
             post(internal_auth_revocation::receive).layer(DefaultBodyLimit::max(
                 internal_auth_revocation::MAX_REQUEST_BYTES,
@@ -2835,10 +2842,12 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
             "/api/v1/cluster/nodes"
                 | crate::discovery::PATH
                 | "/api/v1/cluster/status"
+                | "/api/v1/cluster/features"
                 | "/api/v1/cluster/support-bundle"
                 | "/api/v1/cluster/media"
                 | "/api/v1/cluster/ingress"
                 | cluster_operations::INTERNAL_PATH
+                | cluster_features::INTERNAL_PATH
                 | internal_clock::PATH
                 | internal_activity::PATH
         )
@@ -2972,8 +2981,10 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             "/api/v1/cluster/nodes"
                 | crate::discovery::PATH
                 | "/api/v1/cluster/status"
+                | "/api/v1/cluster/features"
                 | "/api/v1/cluster/support-bundle"
                 | cluster_operations::INTERNAL_PATH
+                | cluster_features::INTERNAL_PATH
                 | internal_clock::PATH
                 | internal_activity::PATH
         )
@@ -3391,6 +3402,7 @@ async fn desktop_http_admission_gate(
     // diagnostics and authenticated clock sampling usable while fenced.
     let control_plane = path.starts_with("/api/v1/cluster/")
         || path == cluster_operations::INTERNAL_PATH
+        || path == cluster_features::INTERNAL_PATH
         || path == internal_clock::PATH
         || matches!(
             path,

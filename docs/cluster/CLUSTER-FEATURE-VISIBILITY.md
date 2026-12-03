@@ -49,6 +49,22 @@ plurx_cluster_feature_outcomes_total{feature,reason}
 plurx_adaptive_remote_placements_total{outcome}   # existing; gains admission_refused
 ```
 
+Local starts are not registry features: they run whether or not a peer
+asked. A local direct read, copy VOD, finite VOD or shared-source start that
+resource admission refuses is counted as
+
+```text
+plurx_admission_refusals_total{path,dimension,unknown}  # path: local_direct|copy_vod|finite_vod|shared_source
+```
+
+and the node's `admission` verdict is its UI surface. The registry records the
+cluster side: the coordinator's `remote_placement` and the ingress's
+`source_forward` outcomes, each naming the peer.
+
+Features this build does not yet instrument (`receiver_forward`,
+`shared_subtitles`, `replica_reads`, `clock_guard`, `livetv_ownership`)
+report `not_applicable` rather than a guess.
+
 Existing `RemotePlacementOutcome::Failed` is split: admission refusals become
 `AdmissionRefused`; the rest stay `Failed` (exported as `failed`, shown as
 "Worker failed"). Every refusal site that today returns a refusal without
@@ -56,8 +72,10 @@ counting it records one: the adaptive grant/prepare refusals in
 `http/hls/create/adaptive_retry.rs`, `transcode/local_direct.rs`,
 `transcode/manager/start.rs`, `vod/finite_profile.rs` and `source_actor.rs`.
 `adaptive_worker_quote` and `placement_refusal` treat an Unknown admission
-ceiling as "cannot admit", so a coordinator stops offering work to a node that
-will refuse it.
+ceiling as "cannot admit" (`placement_refusal` reason `cannot_admit`), so a
+coordinator stops offering work to a node that will refuse it. The media-pool
+snapshot carries the node's `admission` for this; a node that reports none
+(an older build, or no ledger by design) is not judged on it.
 
 *Endpoint.* `GET /api/v1/cluster/features` (admin). The serving node answers
 for itself and fans out to peers the way `internal_activity.rs` does, through

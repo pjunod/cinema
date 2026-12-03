@@ -238,6 +238,11 @@ fn selected_copy_request(
     )
     .map_err(|error| format!("selected copy command: {error}"))?;
     let Metric::Known(cpu_ns_per_second) = capacity.cpu_ns_per_second else {
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            crate::cluster_features::AdmissionDimension::Cpu,
+            true,
+        );
         return Err("selected copy CPU capacity is unknown".into());
     };
     if cpu_ns_per_second == 0 {

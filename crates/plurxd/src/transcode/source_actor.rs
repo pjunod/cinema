@@ -2758,7 +2758,15 @@ impl TranscodeManager {
         let requested = encoding
             .requested_heap_bytes()
             .and_then(|bytes| bytes.checked_add(refinement_frame))
-            .ok_or_else(|| refused("Source refined recipe capacity is unknown".into()))?;
+            .ok_or_else(|| {
+                // The request's own size is unknown, not this node's ceiling.
+                crate::cluster_features::record_admission_refusal(
+                    crate::cluster_features::AdmissionPath::SharedSource,
+                    crate::cluster_features::AdmissionDimension::Memory,
+                    false,
+                );
+                refused("Source refined recipe capacity is unknown".into())
+            })?;
         if requested > super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES {
             return Err(refused(
                 "Source refined recipe exceeds its explicit P-to-R allowance".into(),

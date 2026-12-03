@@ -2812,6 +2812,19 @@ clients will spend a failover attempt on an address they cannot resolve. It is
 never given to an unauthenticated caller: `/api/v1/server`, which clients probe
 without a credential to identify an unknown server, does not carry it.
 
+**Reading cluster features.** `GET /api/v1/cluster/features` (the Cluster
+page's Features tab) shows, per node, every feature that depends on another
+node and whether it is working there. `cannot_admit` means the feature is on
+and in the last hour every attempt on that node was refused with no success;
+the recent-refusal list names the peer and the reason, and the node's
+`admission.unknown_dimensions` names any capacity it could not measure. An
+Unknown ceiling refuses every new reservation, so placement no longer offers
+that node work; fix the measurement (Settings › System, Admission capacity), not
+the feature. The same condition raises the non-blocking rollout warning
+`cluster_feature_refusing`. `/metrics` carries the counts as
+`plurx_cluster_feature_outcomes_total{feature,reason}` and local starts
+refused by admission as `plurx_admission_refusals_total{path,dimension,unknown}`.
+
 Inspect the media plane directly on each backend before and during a rollout:
 
 ```bash

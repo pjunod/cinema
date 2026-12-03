@@ -1625,11 +1625,52 @@ async fn route(
             } else {
                 response.await?
             };
-            if !response.status.is_success() {
-                return Err(unavailable());
+            let decoded = if response.status.is_success() {
+                decode_control(&response.body)
+            } else {
+                Err(unavailable())
+            };
+            if matches!(op, Operation::Start) {
+                record_forwarded_start(&authority.owner_node_id, &decoded);
             }
-            return decode_control(&response.body);
+            return decoded;
         }
+    }
+}
+
+/// Count a Start this ingress forwarded to the source's owner as a
+/// `source_forward` outcome: the owner's typed capacity refusal is its
+/// admission; any other refusal or a missing answer is a failure.
+fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiError>) {
+    use crate::cluster_features::{record_peer, Feature, Reason};
+    match decoded {
+        Ok(response) if response.status().is_success() => {
+            record_peer(Feature::SourceForward, Reason::Started, "", owner_node_id);
+        }
+        Ok(response) => {
+            let code = response
+                .extensions()
+                .get::<crate::http::error::ApiErrorCode>()
+                .map(|code| code.0);
+            let (reason, detail) = match code {
+                Some("sharing_start_capacity" | "sharing_body_capacity") => (
+                    Reason::AdmissionRefused,
+                    "owner refused the start for capacity".to_owned(),
+                ),
+                Some(code) => (Reason::Failed, format!("owner refused the start: {code}")),
+                None => (
+                    Reason::Failed,
+                    format!("owner answered the start with HTTP {}", response.status().as_u16()),
+                ),
+            };
+            record_peer(Feature::SourceForward, reason, &detail, owner_node_id);
+        }
+        Err(_) => record_peer(
+            Feature::SourceForward,
+            Reason::Failed,
+            "owner did not answer the start",
+            owner_node_id,
+        ),
     }
 }
 async fn authenticate(

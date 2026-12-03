@@ -88,6 +88,15 @@ pub(crate) struct ClusterNodeOperationsStatus {
     /// Node-owned background observation; available for voter and learner workers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workers: Option<Box<super::internal_activity::ActivityWorkers>>,
+    /// Whether this node's resource admission can admit new work, and the
+    /// measured ceilings it could not read. Absent from an older node and
+    /// where the ledger is unsupported by design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::cluster_features::NodeAdmission>,
+    /// Cluster features this node reports in `cannot_admit`: enabled, with
+    /// refusals and no success in the last hour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refusing_features: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1382,6 +1391,10 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         transport: state.cluster.observations().local_transport(),
         media: media_drain_status(active_sessions, owned_work, drain),
         workers: state.peer_status_cache.cached_local_workers().map(Box::new),
+        admission: crate::cluster_features::local_admission(state),
+        refusing_features: crate::cluster_features::refusing_features(
+            &crate::cluster_features::local_features(state),
+        ),
     }
 }
 
@@ -2574,6 +2587,8 @@ fn rollout_verdict_with_pending_drain(
         );
     }
 
+    cluster_feature_warnings(observations, &mut warnings);
+
     let known_leader = leaders.iter().next().copied();
     let candidate_is_eligible = |row: &&ClusterNodeObservation| {
         let Some(status) = row.status.as_ref() else {
@@ -2879,6 +2894,41 @@ fn blocker(findings: &mut Vec<RolloutFinding>, code: &str, message: &str, node_i
         message: message.to_owned(),
         node_id: node_id.map(str::to_owned),
     });
+}
+
+/// One `cluster_feature_refusing` warning per feature and node that only
+/// refuses. A warning never blocks a restart: the refusal is the evidence an
+/// operator needs, not a reason to stop a rollout.
+fn cluster_feature_warnings(
+    observations: &[ClusterNodeObservation],
+    warnings: &mut Vec<RolloutFinding>,
+) {
+    for row in observations {
+        let Some(status) = row.status.as_ref() else {
+            continue;
+        };
+        for feature in &status.refusing_features {
+            let unknown = status
+                .admission
+                .as_ref()
+                .filter(|admission| !admission.unknown_dimensions.is_empty())
+                .map(|admission| {
+                    format!(
+                        "; capacity unknown: {}",
+                        admission.unknown_dimensions.join(", ")
+                    )
+                })
+                .unwrap_or_default();
+            warning(
+                warnings,
+                "cluster_feature_refusing",
+                &format!(
+                    "{feature} refused every attempt in the last hour on this node{unknown}"
+                ),
+                Some(&status.node_id),
+            );
+        }
+    }
 }
 
 fn warning(findings: &mut Vec<RolloutFinding>, code: &str, message: &str, node_id: Option<&str>) {

@@ -342,6 +342,12 @@ pub(crate) struct MediaNodeSnapshot {
     /// Supports later exact attempts under the original deferred FEL request.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adaptive_fel_stage_retry: bool,
+    /// Whether this node's resource admission can admit new work now, and
+    /// which measured ceilings it could not read. Absent from a node that
+    /// predates the field or has no resource ledger (macOS); absence is not
+    /// read as a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::cluster_features::NodeAdmission>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1080,15 +1086,19 @@ pub(crate) enum RemotePlacementOutcome {
     /// Registered, then the grant was refused on cluster-clock evidence; the
     /// original attempt was fenced through its worker and placement moved on.
     GrantRefused,
-    /// Any other refused or uncertain remote attempt.
+    /// The peer's resource admission refused the attempt (a known ceiling
+    /// was full, or a ceiling it could not measure).
+    AdmissionRefused,
+    /// Any other refused or uncertain remote attempt ("Worker failed").
     Failed,
 }
 
 impl RemotePlacementOutcome {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Placed,
         Self::ClockSkipped,
         Self::GrantRefused,
+        Self::AdmissionRefused,
         Self::Failed,
     ];
     const fn label(self) -> &'static str {
@@ -1096,17 +1106,45 @@ impl RemotePlacementOutcome {
             Self::Placed => "placed",
             Self::ClockSkipped => "clock_skipped",
             Self::GrantRefused => "grant_refused",
+            Self::AdmissionRefused => "admission_refused",
             Self::Failed => "failed",
+        }
+    }
+    /// The cluster-feature reason this outcome is recorded under.
+    const fn feature_reason(self) -> crate::cluster_features::Reason {
+        use crate::cluster_features::Reason;
+        match self {
+            Self::Placed => Reason::Placed,
+            Self::ClockSkipped => Reason::ClockSkipped,
+            Self::GrantRefused => Reason::GrantRefused,
+            Self::AdmissionRefused => Reason::AdmissionRefused,
+            Self::Failed => Reason::WorkerFailed,
         }
     }
 }
 
-static REMOTE_PLACEMENTS: [std::sync::atomic::AtomicU64; 4] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static REMOTE_PLACEMENTS: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-#[cfg(target_os = "linux")]
-pub(crate) fn record_remote_placement(outcome: RemotePlacementOutcome) {
+/// Count one remote placement outcome on this coordinator, in
+/// `plurx_adaptive_remote_placements_total` and as a `remote_placement`
+/// cluster-feature outcome naming the peer and why.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "Remote adaptive placement is Linux-only.")
+)]
+pub(crate) fn record_remote_placement(
+    outcome: RemotePlacementOutcome,
+    peer_node_id: &str,
+    detail: &str,
+) {
     REMOTE_PLACEMENTS[outcome as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::cluster_features::record_peer(
+        crate::cluster_features::Feature::RemotePlacement,
+        outcome.feature_reason(),
+        detail,
+        peer_node_id,
+    );
 }
 
 pub(crate) fn remote_placement_count(outcome: RemotePlacementOutcome) -> u64 {
@@ -1824,9 +1862,11 @@ impl MediaPool {
         node_id: &str,
     ) -> Option<AdaptiveWorkerQuote> {
         if node_id == state.node_id {
-            return local_snapshot(state)
-                .await
+            let snapshot = local_snapshot(state).await;
+            return snapshot
                 .adaptive_worker_quote
+                .clone()
+                .filter(|_| admission_permits(&snapshot))
                 .filter(AdaptiveWorkerQuote::valid);
         }
         let now = tokio::time::Instant::now();
@@ -1835,7 +1875,9 @@ impl MediaPool {
             .await
             .get(node_id)
             .filter(|cached| {
-                now <= cached.expires_at && cached.snapshot.protocol_version == PROTOCOL_VERSION
+                now <= cached.expires_at
+                    && cached.snapshot.protocol_version == PROTOCOL_VERSION
+                    && admission_permits(&cached.snapshot)
             })
             .and_then(|cached| cached.snapshot.adaptive_worker_quote.clone())
             .filter(AdaptiveWorkerQuote::valid)
@@ -1990,6 +2032,21 @@ impl MediaPool {
             .iter()
             .filter(|(_, cached)| now <= cached.expires_at)
             .map(|(node_id, cached)| (node_id.clone(), placement_refusal(&cached.snapshot)))
+            .collect()
+    }
+
+    /// Each peer with a fresh advertisement and the admission it reported
+    /// (`None` from a node that predates the field or has no ledger).
+    pub(crate) async fn peer_admissions(
+        &self,
+    ) -> BTreeMap<String, Option<crate::cluster_features::NodeAdmission>> {
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .iter()
+            .filter(|(_, cached)| now <= cached.expires_at)
+            .map(|(node_id, cached)| (node_id.clone(), cached.snapshot.admission.clone()))
             .collect()
     }
 
@@ -3200,6 +3257,7 @@ async fn fetch_offer(
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
+    let admission = crate::cluster_features::local_admission(state);
     #[cfg(target_os = "linux")]
     let adaptive_worker_quote = {
         let accepting = state.cluster.admitting_new_media().await;
@@ -3267,6 +3325,7 @@ pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
         adaptive_fel_prepare,
         adaptive_fel_stage: adaptive_fel_prepare,
         adaptive_fel_stage_retry: adaptive_fel_prepare,
+        admission,
     }
 }
 
@@ -3787,6 +3846,8 @@ fn requested_tracks_exist(
 pub(crate) fn placement_refusal(snapshot: &MediaNodeSnapshot) -> Option<&'static str> {
     if snapshot.protocol_version != PROTOCOL_VERSION {
         Some("protocol_mismatch")
+    } else if !admission_permits(snapshot) {
+        Some("cannot_admit")
     } else if snapshot.egress_pressure == PressureBand::Unavailable {
         Some("egress_unavailable")
     } else if snapshot.encoders.is_empty() {
@@ -3794,6 +3855,17 @@ pub(crate) fn placement_refusal(snapshot: &MediaNodeSnapshot) -> Option<&'static
     } else {
         None
     }
+}
+
+/// A node whose resource admission reports an Unknown ceiling (or an
+/// unreadable ledger) refuses every new reservation, so it is not offered
+/// work it would refuse. A node that reports no admission (older build, or
+/// no ledger by design) is not judged on it.
+pub(crate) fn admission_permits(snapshot: &MediaNodeSnapshot) -> bool {
+    snapshot
+        .admission
+        .as_ref()
+        .is_none_or(|admission| admission.can_admit)
 }
 
 fn snapshot_can_answer(snapshot: &MediaNodeSnapshot, request: &MediaOfferRequest) -> bool {
@@ -4476,6 +4548,7 @@ mod tests {
             adaptive_fel_prepare: false,
             adaptive_fel_stage: false,
             adaptive_fel_stage_retry: false,
+            admission: None,
         }
     }
 
@@ -4651,6 +4724,36 @@ mod tests {
                 version: 1,
                 owner_id: uuid::Uuid::from_u128(1),
                 serving_generation: 7,
+            })
+        })
+        .await;
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, peer)
+            .await
+            .is_some());
+        // A peer reporting an Unknown ceiling would refuse the attempt: it
+        // is not quoted, and placement names why.
+        set(|cached| {
+            cached.snapshot.admission = Some(crate::cluster_features::NodeAdmission {
+                can_admit: false,
+                unknown_dimensions: vec!["memory".into()],
+            })
+        })
+        .await;
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, peer)
+            .await
+            .is_none());
+        assert_eq!(
+            state.media_pool.placement_owner_reasons().await.get(peer),
+            Some(&Some("cannot_admit"))
+        );
+        set(|cached| {
+            cached.snapshot.admission = Some(crate::cluster_features::NodeAdmission {
+                can_admit: true,
+                unknown_dimensions: Vec::new(),
             })
         })
         .await;
@@ -5810,6 +5913,7 @@ mod tests {
                     adaptive_fel_prepare: false,
                     adaptive_fel_stage: false,
                     adaptive_fel_stage_retry: false,
+                    admission: None,
                 },
                 expires_at: tokio::time::Instant::now() + SNAPSHOT_EXPIRY,
             },
