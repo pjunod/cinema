@@ -10,10 +10,23 @@ name: Uncapped node lane
 # bounds it, as physical RAM bounds a default install, and CI Fleet places it
 # only on non-voter hosts.
 #
-# Dispatched by hand on a branch until it has run green on its runner; it then
-# joins the Main promotion gate in main-fast-lane.yml.
+# It is dispatched on main, as CI Fleet trusts this repository's own branches,
+# and tests the branch head named by its inputs: a pull request's head before
+# it merges. Once it has run green on its runner it joins the Main promotion
+# gate in main-fast-lane.yml.
 on:
   workflow_dispatch:
+    inputs:
+      source:
+        description: The branch to test, refs/heads/<name>.
+        required: true
+        type: string
+      commit:
+        description: The full commit that branch must point at.
+        required: true
+        type: string
+
+run-name: "Uncapped node lane ${{ inputs.commit }}"
 
 env:
   CARGO_TERM_COLOR: never
@@ -25,7 +38,7 @@ env:
 jobs:
   uncapped:
     name: uncapped node serves direct play and adaptive creates
-    if: ${{ github.server_url != 'https://github.com' && github.repository == 'noirr/plurx' }}
+    if: ${{ github.repository == 'noirr/plurx' && github.ref == 'refs/heads/main' }}
     runs-on: [ci-fleet-plurx-uncapped-v1]
     container:
       image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
@@ -34,6 +47,14 @@ jobs:
         password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
     timeout-minutes: 90
     steps:
+      - name: Check the request
+        env:
+          SOURCE: ${{ inputs.source }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          set -eu
+          printf '%s' "$SOURCE" | grep -Eqx 'refs/heads/[A-Za-z0-9._/-]{1,200}'
+          printf '%s' "$COMMIT" | grep -Eqx '[0-9a-f]{40}'
       # Fail, never skip: a lane placed on a capped slot proves nothing.
       - name: Require an uncapped private cgroup namespace root
         shell: sh
@@ -54,7 +75,12 @@ jobs:
           grep MemTotal /proc/meminfo
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source }}
           persist-credentials: false
+      - name: Check the source
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$COMMIT"
       - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
       - uses: ./.github/actions/rust-native-deps
       - uses: ./.github/actions/ffmpeg
@@ -80,3 +106,8 @@ jobs:
           cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
           budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
           last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
