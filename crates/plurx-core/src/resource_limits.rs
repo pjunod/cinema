@@ -604,7 +604,8 @@ fn visible_hierarchy_limits(
     let width = width
         .and_then(|width| u64::try_from(width).ok())
         .filter(|width| *width > 0);
-    let (cpu, memory) = hierarchy_limits(root, leaf, width.map_or(0, |w| threads.min(w)), &mut read);
+    let (cpu, memory) =
+        hierarchy_limits(root, leaf, width.map_or(0, |w| threads.min(w)), &mut read);
     let mut cpu = cpu.filter(|_| width.is_some());
     let mut memory = memory;
     if read(&root.join("cgroup.type")).is_some() {
@@ -1075,7 +1076,10 @@ mod tests {
             },
         );
         assert_eq!(all_max, (Some(8_000_000_000), Some(None)));
-        assert_eq!(memory_ceiling(total, None), Metric::Known(65_536_000 * 1024));
+        assert_eq!(
+            memory_ceiling(total, None),
+            Metric::Known(65_536_000 * 1024)
+        );
         // A limit above physical RAM (a lazy container default) clamps to it.
         assert_eq!(
             memory_ceiling(Some(8 << 30), Some(64 << 30)),

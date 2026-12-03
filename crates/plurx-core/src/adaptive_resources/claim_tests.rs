@@ -867,7 +867,11 @@ fn only_the_exact_planning_pair_skips_the_residency_rule() {
         trial: true,
         ..demand(1, 1, 8)
     };
-    assert_eq!(reserve(trial, metadata(heap), false), refused, "trial producer");
+    assert_eq!(
+        reserve(trial, metadata(heap), false),
+        refused,
+        "trial producer"
+    );
     let processless = WorkloadDemand {
         resources: Metric::Known(ResourceVector {
             processes: 0,
