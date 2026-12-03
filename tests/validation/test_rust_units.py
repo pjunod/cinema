@@ -566,6 +566,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(ru.shard_count(ru.TESTS_PER_SHARD + 1), 2)
         self.assertEqual(ru.shard_count(10 ** 6), ru.MAX_SHARDS)
 
+    def test_a_full_run_is_planned_in_shards_of_about_seven_hundred_tests(self):
+        # The whole unit suite on 2026-12-02. A shard is what a timeout or a
+        # lost runner costs, so the cap must not be what sizes a full run.
+        full = 10_494
+        count = ru.shard_count(full)
+        self.assertEqual(count, 15)
+        self.assertLess(count, ru.MAX_SHARDS)
+        self.assertLessEqual(full / count, ru.TESTS_PER_SHARD)
+
 
 class VerdictTests(unittest.TestCase):
     plan = {"run": 9, "shards": 2, "head": "a" * 40, "base": "b" * 40, "crates": {
@@ -820,10 +829,17 @@ class StrictGateTests(unittest.TestCase):
                 with self.subTest(name=name, value=value):
                     result = workflow_gate(**{name: value})
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        for value in (None, "", "null", "{}", "broken", "[0]", "[2]", "[1, true]", "[1, 1]", "[1,2,3,4,5,6,7]"):
+        too_many = json.dumps(list(range(1, ru.MAX_SHARDS + 2)))
+        for value in (None, "", "null", "{}", "broken", "[0]", "[2]", "[1, true]", "[1, 1]", too_many):
             with self.subTest(shards=value):
                 result = workflow_gate(SHARDS=value)
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_the_gate_accepts_every_shard_count_the_plan_can_produce(self):
+        for count in (1, 15, ru.MAX_SHARDS):
+            with self.subTest(count=count):
+                result = workflow_gate(SHARDS=json.dumps(list(range(1, count + 1))))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_missing_partition_and_incomplete_verdict_cannot_authorize(self):
         for fields in ({"SHARD": "failure"}, {"VERDICT": "failure"}, {"COMPLETE": "false"}):

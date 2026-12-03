@@ -126,13 +126,15 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # Adaptive fixtures retain the bound static FFprobe and checkout-backed
 # scratch directory from the previous recipe. JUnit outcomes and positive
 # coverage still use the reviewed current-main continuation contract.
+# Keep the reviewed 700-test shards with explicit cluster features for
+# metadata and unit archives. Older merge bases select cluster only if
+# the checkout defines it.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- # Reviewed explicit cluster metadata and archives, with a feature check for older baselines.
- '.github/workflows/rust-units.yml': 'fc4c14fbcf2df02ef3284eae8b72e6fb350a776d9b40d100bfff426b93a83a28',
+ '.github/workflows/rust-units.yml': '55a40e95d2ce82f14d75214fd40062240258c293926b78a6ca98ea8709d53496',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': '7d2eba726a0c6d90b19c47500a65b70f715c5f64836dcca676693349d5de8fb6'}
+ 'validation/rust_units.py': 'cafcd5f57c16e5a9bb2efe8bec5a7115dbf2a8e962b31349eeb439d2fcd5a0d6'}
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
