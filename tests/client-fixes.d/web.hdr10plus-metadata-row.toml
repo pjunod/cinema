@@ -1,9 +1,0 @@
-# HDR10+ titles' Playback info never said whether the dynamic metadata
-# reached the stream or the display (E-3EDECE2CA6 AC-9).
-[[fixes]]
-id = "web.hdr10plus-metadata-row"
-commits = ["d43b9bc9bbe7cb77f4719d8766869d2624317db0"]
-source = "crates/plurxd/src/web/detail/dynamic-range.js"
-source_anchor = "function playerHdr10PlusRow(p){"
-test = "tests/web/hdr10plus-row.test.js"
-test_anchor = "test('an HDR10+ title shows its row with the contract sub-row labels'"
