@@ -25,6 +25,7 @@ a document to this folder.
 | [DESKTOP-TRAY-REVIEW.md](DESKTOP-TRAY-REVIEW.md) | Independent Astra plan review, R1–R8 dispositions and exact-candidate approval. | done |
 | [REMOTE-DIAGNOSTICS-IMPLEMENTATION.md](REMOTE-DIAGNOSTICS-IMPLEMENTATION.md) | Current archive-attachment contract and historical hosted-delivery design for web, Apple and Android diagnostic capture. | open |
 | [REMOTE-DIAGNOSTICS-STATUS.md](REMOTE-DIAGNOSTICS-STATUS.md) | Canonical ownership, archive qualification, deferred hosted delivery and promotion ledger for diagnostics. | open |
+| [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md) | How Cinema links a Plex account and imports owned and shared Plex servers as Shared Libraries: seam, adapter, playback, entitlement and build order. | open |
 | [SHARED-LIBRARIES-DESIGN.md](SHARED-LIBRARIES-DESIGN.md) | Why Cinema shares selected libraries over private Tailscale; scope and deferred Plex/Watch Together work. | open |
 | [SHARED-LIBRARIES-IMPLEMENTATION.md](SHARED-LIBRARIES-IMPLEMENTATION.md) | Revised S0–S8 build contract, authority, deployment, playback integration and acceptance evidence. | open |
 | [SHARED-LIBRARIES-STATUS.md](SHARED-LIBRARIES-STATUS.md) | Shared-libraries integration, live promotion evidence, failed-only qualification and remaining acceptance. | open |
