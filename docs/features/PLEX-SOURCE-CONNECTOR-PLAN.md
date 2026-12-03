@@ -1,6 +1,6 @@
 # Plex source connector — import Plex servers as shared libraries
 
-**Status:** open — proposed 2026-12-03; Fable plan review pending.
+**Status:** open — revision 2 after Fable's plan review (verdict: rework); T0 spike and two owner decisions pending.
 **Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`).
 
 ## At a glance
@@ -8,498 +8,488 @@
 <!-- agent head: read this section first; the body below is reference. Keep it current when the status changes. -->
 
 - **What this is:** Build plan for letting a Cinema server sign in to a Plex
-  account and offer that account's owned and shared Plex servers to assigned
-  local viewers, browsed and played through the existing Shared Libraries
-  viewer contract so web, Apple and Android need no new screens.
-- **Where it stands:** Proposed 2026-12-03 (effort `E-F9EFF0DDC0`, Claude
-  owns). Awaiting Fable plan review (§13). Nothing is implemented.
+  account and offer Plex servers that account owns, or that are shared with
+  it, to assigned local viewers through the existing Shared Libraries viewer
+  contract, so web, Apple and Android need no new screens.
+- **Where it stands:** Revision 2 (2026-12-03). Fable's review of revision 1
+  asked for rework of the playback seam, the account model and entitlement
+  handling; dispositions are in §15. Two owner decisions are open (§2.1). T0
+  (spike against a real Plex server) gates T2+; T1 may proceed. Nothing is
+  implemented.
 - **Read further only for:**
-  - the decision that shapes everything: `## 3. Architecture — Plex is a second source kind behind the shared viewer contract`
-  - account linking and tokens: `## 4. Linking a Plex account`
-  - catalogue, identity and artwork: `## 6. Catalogue adapter`
-  - playback: `## 7. Playback adapter`
-  - task order and file ownership: `## 11. Build sequence and file ownership`
-  - open questions for the reviewer: `## 13. Review brief — questions for Fable`
+  - owner decisions still open: `### 2.1 Owner decisions`
+  - the architecture: `## 3. Architecture — Plex is a second source kind behind the shared viewer contract`
+  - playback, the part that changed most: `## 7. Playback — B is the control authority for a Plex upstream`
+  - task order and file ownership: `## 12. Build sequence and file ownership`
+  - review findings: `## 15. Review findings and dispositions`
 
 ## 1. Goal and user journey
 
-1. An administrator opens Settings → Sharing → **Plex** and presses *Link
-   Plex account*. Cinema shows a 4-character code and the plex.tv link URL
-   (the same shape as the Trakt card). The administrator approves it on
-   plex.tv. Cinema never sees the Plex password.
-2. Cinema lists the Plex servers that account can reach: servers it owns
-   and servers other people share with it. For each, it shows reachability
-   (local / remote / relay only) and whether remote streaming is allowed.
-3. The administrator imports a Plex server. It becomes a Shared Libraries
-   import of kind `plex`, labelled with the Plex server's name. The
-   administrator assigns its libraries to local viewers with the existing
-   assignment UI. Initially nobody is assigned.
-4. Assigned viewers see the Plex libraries under Shared Libraries on web,
-   Apple and Android. They browse, search, open details and play. Continue
-   Watching and next episode work like any shared library.
-5. Progress is kept in Cinema's own per-viewer shared history. A viewer who
-   links their own Plex account additionally reports progress and watched
-   state to Plex under their own account (§8).
-6. Failures carry a concrete reason: Plex account sign-in expired, server
-   offline or unreachable, library no longer shared, or Plex refused remote
-   playback because neither the server owner nor the viewer has Plex Pass or a
-   Remote Watch Pass (§9).
+1. A Cinema user opens Settings → Account → **Plex** and presses *Link Plex
+   account*. Cinema shows a 4-character code and `plex.tv/link`; the user
+   approves it on plex.tv. Cinema never sees the Plex password.
+2. An administrator with a linked account opens Settings → Sharing → **Plex**
+   and sees the Plex servers that account can reach (owned and shared), with
+   reachability and whether Plex is likely to allow remote playback.
+3. The administrator imports a server. It becomes a Shared Libraries import
+   of kind `plex`, labelled with the Plex server's name, and its libraries are
+   assigned to local viewers with the existing assignment UI (initially
+   nobody).
+4. Assigned viewers browse, search, open details and play under Shared
+   Libraries on web, Apple and Android. Continue Watching and next episode
+   work as for any shared library.
+5. Progress is kept in Cinema's per-viewer shared history and, per §2.1 and
+   §8, reported to Plex under the account Plex should attribute it to.
+6. Failures carry a concrete reason (§10).
 
 ## 2. Constraints and exclusions
 
 - Sign-in uses the plex.tv PIN flow only. No password fields.
-- Plex tokens are sealed with `CredentialKey` (purpose-bound AAD) before any
-  store write. They never go to a client, a log or a URL that leaves the
-  server. Every Plex request is made server-side by Cinema.
-- No feature gate. The feature is in Settings → Sharing like Cinema imports.
-- **Excluded:** sharing one Plex login among several people, and any attempt
-  to get around Plex's remote-streaming entitlement (Plex Pass / Remote Watch
-  Pass). If Plex refuses, Cinema says so and stops.
-- **Excluded (v1):** music, photos, live TV/DVR from Plex, Plex Watch
-  Together, writing to the Plex library (edits, deletes), Plex as a
-  re-exported source to other Cinema servers, and serving Plex imports
-  through Cinema's own Plex compatibility façade.
-- `REQ-PLEX-3` ("never contacts plex.tv") governs the compatibility façade
-  (`plurx-compat-plex`, `http/plex.rs`). This connector is a different
-  feature in a different crate; §10 amends the requirement to say so rather
-  than leaving two documents that disagree.
+- Plex tokens are sealed with `CredentialKey` before any store write; they
+  never go to a client, a log line, or a URL. Every Plex request is made by
+  Cinema server-side.
+- No feature gate, and no dependency on the Cinema-sharing switch: a
+  Plex-only installation never starts the Tailscale listener or claim loops
+  (§11).
+- **Excluded:** any route around Plex's remote-streaming entitlement (Plex
+  Pass / Remote Watch Pass): no forcing relay, no fetching original bytes
+  without Plex's playback decision, no hiding the viewer's real location from
+  Plex (§9). If Plex refuses, Cinema says so and stops.
+- **Excluded (v1):** music, photos, live TV/DVR, Plex Watch Together,
+  writes to the Plex library, re-exporting Plex imports to other Cinema
+  servers, serving Plex imports through Cinema's own Plex compatibility
+  façade, and Cinema's own HDR/Dolby Vision pipeline for Plex media (Plex's
+  transcoder decides; documented quality cost).
+
+### 2.1 Owner decisions
+
+Fable's review found that revision 1's account model was itself "one Plex
+login among several people" (PF-4), and that a Cinema server on the Plex
+server's LAN would make remote Cinema viewers look local to Plex (PF-6).
+Both are recorded as registry asks; the plan follows the recommended option
+until the owner answers.
+
+- **D1 — whose Plex account plays (PF-4).** Recommended (Fable): the
+  administrator's linked account plays servers **it owns**; a server that is
+  merely **shared with** that account plays only for viewers who linked their
+  own Plex account and whose account can reach that server. Alternative:
+  the administrator's account plays everything for every assigned viewer,
+  documented as Plex seeing one account and one device.
+- **D2 — LAN masking (PF-6).** Recommended (Fable): Cinema forwards each
+  viewer's real client address to Plex on decision, start and timeline
+  (`X-Forwarded-For`) so Plex applies its own local/remote rule; if T0 shows
+  Plex ignores it, Cinema refuses Plex playback for viewers who are not on
+  Cinema's own LAN when Plex would see the request as local. Alternative:
+  treat Cinema's connection class as the viewer's.
 
 ## 3. Architecture — Plex is a second source kind behind the shared viewer contract
 
 ### 3.1 Decision
 
-Shared Libraries already owns every hard part of "a library that lives on
-another server": per-viewer assignment, opaque MAC-signed file locators,
-a private per-viewer watch overlay, Continue Watching, artwork proxying, a
-receiver session that relays someone else's direct/HLS delivery on the
-ordinary `/api/v1/hls/{session}` namespace, and native client support on
-three platforms. Its implementation contract (§1.3) says a future Plex
-adapter "must implement this authorization contract".
+Shared Libraries already owns per-viewer assignment, MAC-signed file
+locators, the per-viewer watch overlay, Continue Watching, artwork proxying,
+receiver sessions on the ordinary `/api/v1/hls/{session}` namespace, and
+native support on three platforms. Its implementation contract (§1.3) says a
+future Plex adapter "must implement this authorization contract". So a Plex
+server becomes an import of `kind = plex`. Routes, viewer DTOs, locators,
+watch tables and clients stay as they are.
 
-So a Plex server becomes an **import with `kind = plex`**. Everything a
-viewer touches — routes, DTOs, locators, watch tables, clients — stays the
-same. Below the import, a `SharedSource` dispatch selects either the existing
-Cinema peer path (unchanged) or a new Plex adapter.
+Rejected: a separate `/api/v1/plex/...` namespace (duplicates browse,
+detail, playback and watch state on three clients and re-implements
+qualified security).
 
-**Rejected alternative:** a separate `/api/v1/plex/...` namespace with its
-own DTOs. It would duplicate browse, detail, playback and watch-state on web,
-Apple and Android, and re-implement the assignment and locator security that
-Shared Libraries already qualified.
+This changes SHARED-LIBRARIES-IMPLEMENTATION §7 (playback is no longer
+Cinema-peer-only). T2 records the change there.
 
-### 3.2 The seam
+### 3.2 Catalogue seam
 
-There is no trait boundary today. There are two choke points:
-
-- **Metadata:** `SharingManager::read_catalogue` → `read_catalogue_inner`
-  (`crates/plurxd/src/sharing.rs` ~2566/2586) with the
-  `CatalogueRead`/`CatalogueReply` enums (~2026/2043), plus `fetch_artwork`,
-  `read_file_decision`, `read_file_asset`, `read_admin_libraries` and the
-  body-authority `scope_proof` (~2410).
-- **Playback:** the receiver actor (`http/shared_receiver_playback.rs`
-  `run_owner`, `open_source_resource`, `current_source_status*`), with
-  `shared_receiver_control.rs`, `shared_receiver_direct.rs`,
-  `shared_receiver_assets.rs`, and the `end`/`status` calls used by
-  retirement, orphan recovery and successors.
-
-Introduce in `crates/plurxd/src/sharing/source.rs`:
+Dispatch inside `read_catalogue_inner` (`crates/plurxd/src/sharing.rs`
+~2586) between the existing peer calls and a Plex reader. Everything around
+it stays common: admission, import load, `state == active`, the assignment
+check, the post-read assignment re-filter (~2717-2777), and the 30 s reply
+dedup cache. The same dispatch applies in `read_admin_libraries`,
+`fetch_artwork`, `read_file_asset` and `scope_proof`.
 
 ```rust
-pub enum SourceKind { Cinema, Plex }
-
-/// What the receiver needs from "the server that has the media".
-#[async_trait]
-pub trait SharedSource: Send + Sync {
-    // catalogue
-    async fn libraries(&self, cx: &SourceCx) -> Result<Vec<SourceLibrary>, SourceError>;
-    async fn page(&self, cx: &SourceCx, q: PageQuery) -> Result<CataloguePeerPage, SourceError>;
-    async fn item(&self, cx: &SourceCx, id: SourceId) -> Result<SourceItemDetails, SourceError>;
-    async fn batch(&self, cx: &SourceCx, b: MetadataBatch) -> Result<CataloguePeerBatch, SourceError>;
-    async fn artwork(&self, cx: &SourceCx, art: &SourceArt) -> Result<PeerArtwork, SourceError>;
-    async fn scope_current(&self, cx: &SourceCx, s: &ReceiverSourceScope) -> Result<bool, SourceError>;
-    // playback
-    async fn decision(&self, cx: &SourceCx, d: DecisionQuery) -> Result<SourceDecisionReply, SourceError>;
-    async fn start(&self, cx: &SourceCx, s: SourceStart) -> Result<SourceStarted, SourceError>;
-    async fn resource(&self, h: &SourceSession, r: SharingHlsResource) -> Result<SourcePeerResource, SourceError>;
-    async fn direct(&self, h: &SourceSession, r: DirectByteRequest) -> Result<SourceDirectBody, SourceError>;
-    async fn status(&self, h: &SourceSession) -> Result<SourceStatus, SourceError>;
-    async fn control(&self, h: &SourceSession, c: ControlRequestV1) -> Result<ControlReply, SourceError>;
-    async fn end(&self, h: &SourceSession) -> Result<SourceEndReceipt, SourceError>;
-    async fn asset(&self, cx: &SourceCx, a: FileAssetQuery) -> Result<PeerFileAsset, SourceError>;
-    // optional write-back (Plex only; Cinema returns Ok(()) — B-private history stays authoritative)
-    async fn report_progress(&self, h: &SourceSession, p: ProgressReport) -> Result<(), SourceError>;
-}
+enum CatalogueUpstream<'a> { Cinema(PeerConnection), Plex(PlexReader<'a>) }
 ```
 
-`CinemaSource` wraps the existing `PeerConnection` calls **one-for-one**:
-step T2 is a pure refactor with no behavior change, proven by the existing
-shared-library tests passing unchanged. The custody, retirement, orphan and
-successor machinery keeps its own types; only its calls to the source go
-through the trait. Pairing, claim, rotation, grants, Tailscale endpoint
-pinning and everything under `shared_source_*` stay Cinema-only and are not
-touched.
+`PlexReader` answers `CatalogueRead::{Libraries, Page, Batch, Item}` with the
+existing `CatalogueReply` types (§6).
 
-`SourceError` maps onto the existing `PeerError`-derived API errors
-(`peer_failure`, `page_failure`), plus the Plex-specific reasons in §9.
+### 3.3 Playback seam
 
-### 3.3 Import model
+A stateless trait cannot carry the receiver actor's sealed, cross-node
+upstream state (`DispatchedSource`, `UpstreamCapsule`, `DispatchCapsule` in
+`http/shared_receiver_playback.rs` ~344-535; `sharing_relay_upstream` and
+`sharing_delivery_grants` tables). So:
 
-- Add `kind TEXT NOT NULL DEFAULT 'cinema' CHECK (kind IN ('cinema','plex'))`
-  to `sharing_imports`, with paired SQLite and replicated (hiqlite)
-  migrations in the same task, following the Shared Libraries migration
-  pattern (`store/sharing_schema.sql`, hiqlite durable schema).
-- A Plex import fills the Cinema-shaped columns with stable synthetic
-  values, so the viewer contract, watch tables and clients need no change:
-  - `source_server_id` = UUIDv5(`PLEX_NS`, Plex `clientIdentifier`). Stable
-    across re-imports of the same Plex server, so watch history survives a
-    re-link.
-  - `catalogue_epoch` = UUIDv5(`PLEX_NS`, `clientIdentifier` + Plex account
-    UUID). A different Plex account importing the same server is a different
-    catalogue (its visible libraries differ).
-  - `remote_grant_id`, `claim_id` = synthetic UUIDs (fresh per import), so
-    `receiver_import_scope` stops being Cinema-coupled without a schema
-    exception.
-  - `credential_envelope` holds the sealed Plex **server access token**
-    (`SharingSecretPurpose::PlexServerToken`); `endpoints_json` holds the
-    typed Plex connection list (§5). `claim_envelope` is empty.
-  - `state` goes straight to `active`; there is no claim.
-  - `observed_*` counters stay 0; Cinema-only code ignores Plex imports.
-- Every Cinema-only path (claim loop, rotation, re-pair, endpoint manifest,
-  Tailscale machinery) filters `kind = 'cinema'`, and the admin import UI
-  renders Plex rows with Plex actions (refresh connections, unlink).
+- The actor holds a closed, serde-tagged `Upstream` enum:
+  `Upstream::Cinema(DispatchedSource)` (today's fields, unchanged) and
+  `Upstream::Plex(PlexUpstream)`.
+- The capsule becomes **v2** with a `kind` tag. A v1 capsule decodes as
+  `Cinema`. Writing a v2 capsule is admitted only when every cluster member
+  reports the floor that understands it (§11).
+- Each actor operation that today calls `PeerConnection` (open resource,
+  status, control, direct, assets, end) matches on `Upstream`. The Cinema arm
+  is the existing code, moved, not rewritten.
+- **For Plex, B is the control authority** (§7.3). B already prepares
+  successors itself (`shared_receiver_control.rs` 8-11); for Plex it also
+  answers status and control from its own state instead of translating a
+  source's tuple.
+- Orphan recovery and retirement: for Cinema, "a confirmed Source End" is
+  unchanged. For Plex, an End is confirmed when `transcode/universal/stop`
+  returns 2xx or 404, or when Plex's `/transcode/sessions` no longer lists the
+  session; otherwise retry with backoff, and after Plex's idle transcode
+  expiry (measured in T0) record the End as confirmed by expiry.
+- **Fallback (decided in T2's inventory, not silently):** if the custody,
+  orphan and forwarding invariants cannot be made kind-neutral without
+  weakening Cinema's, Plex sessions use a separate `plex` producer kind on the
+  ordinary HLS namespace with their own small actor, and the shared
+  catalogue/locator/watch layers are still reused.
+
+T2 is therefore not a pure refactor: it changes a sealed durable format and
+orphan/retirement semantics. Proof is the existing Shared Libraries tests
+unchanged **plus** new tests for v1→v2 capsule decoding, a mixed-version
+refusal, and Plex End confirmation.
+
+### 3.4 Import model
+
+- `sharing_imports` gains `kind TEXT NOT NULL DEFAULT 'cinema' CHECK (kind IN
+  ('cinema','plex'))`, surfaced as a typed `ImportKind` enum on
+  `ImportSummary` so the compiler finds every site that assumed a peer
+  (claim loop `sharing.rs` ~1577, `internal_activity.rs` ~112,
+  `http/sharing.rs` ~799/1231, `shared_library.rs` ~2376).
+- Plex transport lives in a side table `sharing_plex_imports(import_id PK
+  FK ON DELETE CASCADE, client_identifier, library_identity, owner_kind
+  ('owned'|'shared'), connections_json, token_envelope, linked_user_id,
+  updated_at_ms)`. Cinema columns of a Plex row stay inert: `endpoints_json =
+  '[]'`, `credential_envelope`/`claim_envelope` empty, synthetic
+  `claim_id`/`remote_grant_id` UUIDs only so existing NOT NULL and
+  comparison sites stay total. No Cinema code path dials a Plex row.
+- Paired SQLite and replicated migrations in the same task; schema floor per
+  §11.
+- `state` goes straight to `active`; there is no claim.
 
 ## 4. Linking a Plex account
 
-Mirrors Trakt (`crates/plurxd/src/trakt.rs` `TraktManager`,
-`http/trakt.rs`, `web/pages/settings-playback.js` `traktCardHtml`).
+### 4.1 Client crate
 
-### 4.1 plex.tv client (`crates/plurx-core/src/plex/tv.rs`)
-
-`PlexTvClient::new(client_identifier, base)` on the shared `reqwest`
-(rustls) stack, base URL injectable for tests. Headers on every call:
-`X-Plex-Client-Identifier` (a stable per-installation UUID stored in
-settings, generated once), `X-Plex-Product: Cinema`, `X-Plex-Version`,
-`X-Plex-Platform`, `X-Plex-Device-Name` (server name), `Accept:
-application/json`.
+A new crate `crates/plurx-plex` holds the plex.tv and Plex Media Server HTTP
+clients and wire types, keeping Plex-isms out of `plurx-core` (REQ-PLEX-3).
+`reqwest` with rustls, base URLs injectable for tests. Headers on every call:
+`X-Plex-Client-Identifier` (a per-installation UUID generated once and stored
+in settings), `X-Plex-Product: Cinema`, `X-Plex-Version`, `X-Plex-Platform`,
+`X-Plex-Device-Name`, `Accept: application/json`; tokens only in the
+`X-Plex-Token` header.
 
 | Call | Purpose |
 |---|---|
-| `POST https://plex.tv/api/v2/pins?strong=false` | Create a 4-character PIN (`id`, `code`, `expiresAt`). `strong=false` so the code is typeable at `plex.tv/link`. |
-| `GET https://plex.tv/api/v2/pins/{id}` | Poll until `authToken` is set or the PIN expires. |
-| `GET https://plex.tv/api/v2/user` | Validate the token; account `uuid`, `username`, `subscription`, `roles`/`entitlements` (for §9 messaging only). |
-| `GET https://plex.tv/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1` | Servers (`provides` contains `server`): `name`, `clientIdentifier`, `owned`, `accessToken`, `connections[]{protocol,address,port,uri,local,relay,IPv6}`, `httpsRequired`, `publicAddressMatches`, `presence`. |
-| `DELETE https://plex.tv/api/v2/tokens/{...}` / sign-out | Best-effort on unlink. |
+| `POST plex.tv/api/v2/pins?strong=false` | PIN (`id`, `code`, `expiresAt`), typeable at `plex.tv/link`. |
+| `GET plex.tv/api/v2/pins/{id}` | Poll until `authToken` or expiry. |
+| `GET plex.tv/api/v2/user` | Validate; account `uuid`, `username`, `subscription` (messaging only). |
+| `GET plex.tv/api/v2/resources?includeHttps=1&includeRelay=1&includeIPv6=1` | Servers: `name`, `clientIdentifier`, `owned`, `accessToken`, `connections[]`, `httpsRequired`, `publicAddressMatches`, `presence`. |
+| sign-out / token revoke | Best-effort on unlink and user deletion. |
 
-These plex.tv endpoints are **not** in Plex's official OpenAPI spec
-(developer.plex.tv documents the Media Server only). They are long-stable
-and used by every third-party Plex client. The client isolates them in one
-module, records real responses as test fixtures (scrubbed), and treats any
-shape change as a typed `PlexTvError::Protocol`, never a panic.
+These plex.tv endpoints are not in Plex's official spec (developer.plex.tv
+covers the Media Server). They are isolated in this crate, tested against
+scrubbed recorded fixtures from T0, and any shape change is a typed
+`PlexError::Protocol`.
 
-### 4.2 Manager, store and routes
+### 4.2 Manager, store, routes
 
 - `PlexAccountManager` (`crates/plurxd/src/plex_account.rs`) on `AppState`:
-  one pending link per user, background poll at Plex's PIN cadence (2 s,
-  stopping at `expiresAt`), `kick: Notify`, status snapshot. It runs on any
-  node; the durable write goes through the replicated store like Trakt.
-- Table `plex_accounts(user_id PK, account_uuid, username, token_envelope,
-  linked_at_ms, last_checked_at_ms, last_error)` in both store backends;
-  `PlexAccountStore` trait in `store/mod.rs` with get / put / delete /
-  `delete_if_current` (compare-and-set on the sealed token, as
-  `delete_trakt_auth_if_current`).
-- `CredentialKey::seal_plex_account(user_id, ..)` / `open_plex_account`
-  with AAD `plurx.plex.account.v1\0<user_id>`; and
-  `SharingSecretPurpose::PlexServerToken` for per-import server tokens.
-- Routes (all `AuthUser`; the account belongs to the signed-in user):
-  `GET /api/v1/plex/account`, `POST /api/v1/plex/account/link`,
-  `DELETE /api/v1/plex/account/link`.
-- Admin-only: `GET /api/v1/plex/servers` (resources for the admin's own
-  linked account, annotated with already-imported state),
-  `POST /api/v1/sharing/imports/plex` `{client_identifier}` (create the
-  import from the admin's account), `POST /api/v1/sharing/imports/{id}/plex/refresh`
-  (re-read resources: new connections, rotated access token).
-  Existing `DELETE /api/v1/sharing/imports/{id}` disconnects.
-- Unlinking the admin's account does not delete imports: they keep working
-  on their own sealed server token until Plex rejects it, at which point the
-  import reports `plex_token_rejected` and offers *Refresh* (which needs a
-  linked account).
+  one pending link per user, a global cap on concurrently polled PINs (8) and
+  a per-user rate limit on link starts, poll at 2 s until `expiresAt`,
+  `kick: Notify`.
+- `plex_accounts(user_id PK REFERENCES users ON DELETE CASCADE, account_uuid,
+  username, token_envelope, linked_at_ms, last_checked_at_ms, last_error)` in
+  both backends; `PlexAccountStore` with get/put/delete and
+  `delete_if_current` (CAS on the sealed token, as Trakt).
+- Sealing: `CredentialKey::seal_plex(purpose, user_id, account_uuid, ..)`
+  with AAD `plurx.plex.v1\0<purpose>\0<user_id>\0<account_uuid>`; purposes
+  `Account` and `ServerToken`. Per-viewer **server** tokens (D1) are fetched
+  from that viewer's resources per playback start and held only in the
+  actor's sealed capsule for that session; they are not stored elsewhere.
+- Only the linking user's own requests can cause their account token to be
+  used: their own link status, and playback they start themselves. No admin
+  route reads or uses another user's Plex account; the admin's server list
+  and imports use the admin's own account.
+- On user deletion and unlink: revoke best-effort, delete the row. On
+  backup restore or clone: Plex tokens are disabled until re-linked, as for
+  sharing secrets (SHARED-LIBRARIES-IMPLEMENTATION §10).
+- Routes: `GET/POST/DELETE /api/v1/plex/account[/link]` (`AuthUser`, self
+  only); admin: `GET /api/v1/plex/servers`, `POST /api/v1/sharing/imports/plex`
+  `{client_identifier}`, `POST /api/v1/sharing/imports/{id}/plex/refresh`;
+  existing `DELETE /api/v1/sharing/imports/{id}` disconnects.
 
 ### 4.3 Web
 
-- Settings → Sharing gains a **Plex** card (`web/pages/plex-settings.js`,
-  new asset: `WEB_ASSETS` row, shell tag and `WEB-SHELL-LAYOUT.md` row in the
-  same commit): link/unlink with the pending code ("this updates by itself"),
-  server list with import buttons, per-import connection state.
-- Settings → Account (per user) gains the optional *Link your Plex account*
-  card for progress write-back (§8), same component.
-- The viewer-facing Shared Libraries pages are unchanged; copy that says
-  "Cinema" for a source becomes the source label (`source_name`), and a Plex
-  import shows a Plex badge from a new optional `source_kind` field the
-  clients ignore if unknown.
+- Settings → Account: Plex link card (`web/pages/plex-settings.js`; new asset
+  row in `WEB_ASSETS`, shell tag and `WEB-SHELL-LAYOUT.md` row in the same
+  commit). Settings → Sharing: Plex server list and import rows.
+- Viewer pages unchanged except source-neutral copy (§10).
 
 ## 5. Connections
 
-- `PlexConnectionSet` (typed `endpoints_json` for Plex): the resource's
-  connection list plus `httpsRequired`.
-- Selection, refreshed on import, on *Refresh*, and lazily after a
-  connection failure: probe every connection in parallel with
-  `GET {uri}/identity` (2 s budget each), require the returned
-  `machineIdentifier` to equal the import's `clientIdentifier`, prefer
-  local → remote → relay, then lowest latency. Cache the winner with a
-  5-minute TTL; on a transport failure re-probe once before failing.
-- TLS: `*.plex.direct` certificates are publicly trusted; verify them with
-  the normal rustls roots. A plain-HTTP local connection is allowed only when
-  the server does not require HTTPS **and** the address is a private LAN
-  literal (the same private-address rule `live_tv.rs` uses), never over the
-  internet.
-- The chosen connection's class (local/remote/relay) is part of the
-  receiver's view of the source and feeds §9's entitlement messaging and
-  §7's bandwidth expectations (relay is capped at ~2 Mbps by Plex).
-- All PMS calls use the import's sealed server `accessToken`, sent in the
-  `X-Plex-Token` header (never as a query parameter in anything Cinema logs).
+- `PlexConnectionSet` from resources, refreshed on import, on *Refresh*, and
+  after a transport failure (once, then fail).
+- **HTTPS only** in v1, normal rustls roots and hostname verification
+  (`*.plex.direct` certificates are publicly trusted). No plain HTTP.
+- Never dial loopback, link-local, unspecified or cloud-metadata addresses,
+  whatever plex.tv returns.
+- For a server the account does not own, `local` connections are used only
+  when `publicAddressMatches` is true.
+- Probes: bounded parallelism (4), 2 s each, `GET /identity` **without a
+  token**; the returned `machineIdentifier` must equal the import's
+  `clientIdentifier`. Preference local → remote → relay, then latency.
+- Relay is used only when it is the only working connection; Cinema then
+  plans for Plex's ~2 Mbps relay cap (§7.2). Connection class is shown in
+  diagnostics.
 
 ## 6. Catalogue adapter (`crates/plurxd/src/sharing/plex/catalogue.rs`)
 
 ### 6.1 Identity
 
-- Library id = Plex section `key`; item id = Plex `ratingKey`; file id =
-  Plex `Part.id`. All are non-negative integers in practice. The adapter
-  rejects (logs, skips the row) any non-integer key, because file locators,
-  watch tables and clients require canonical decimal i64 ids. If live
-  validation finds non-integer keys in normal libraries, add a
-  `plex_id_map(import_id, kind, plex_key, local_id)` table instead — not
-  planned up front.
-- `FileRevision` (64-hex) = SHA-256 over `ratingKey`, `Media.id`,
-  `Part.id`, `Part.key`, `Part.size`, `Part.updatedAt`/item `updatedAt`.
-  A replaced file changes the revision, so a stale locator fails cleanly.
-- Catalogue generations in page replies: `catalogue_revision` = hash of
-  section `updatedAt`s; `scope_generation` / `catalogue_generation` derived
-  from the section list. Cursors are Cinema-signed keyset cursors over
-  `X-Plex-Container-Start` offsets plus the section's `updatedAt`, so a
-  library change mid-scroll yields the existing `sharing_cursor_expired`.
+- Library id = section `key`; item id = `ratingKey`; file id = `Part.id`.
+  `SourceId::parse` requires canonical non-negative i64
+  (`plurx-core/src/sharing.rs` 21-28); a non-integer key is skipped and
+  logged. No id-map table.
+- `source_server_id` = UUIDv5(`PLEX_NS`, `clientIdentifier`).
+- `catalogue_epoch` = UUIDv5(`PLEX_NS`, `clientIdentifier` +
+  `library_identity`), where `library_identity` is a Plex library-database
+  identity signal chosen in T0 (candidates: the sorted section `uuid`s, or
+  the server's database creation stamp). Not the account: re-linking with
+  another account keeps history. When the library identity changes (Plex
+  database rebuilt and `ratingKey`s renumbered), the import gets a new epoch;
+  old history is retained but unreachable, exactly as for a Cinema epoch
+  change, and is never attached to the wrong titles.
+- `FileRevision` = SHA-256 over `ratingKey`, `Media.id`, `Part.id`,
+  `Part.key`, `Part.size`, `updatedAt`.
+- Cursors: Cinema-signed keyset cursors over container offsets plus the
+  section's `updatedAt`; a change mid-scroll yields `sharing_cursor_expired`.
 
 ### 6.2 Reads
 
-| Trait call | PMS request |
+| Read | PMS request |
 |---|---|
-| `libraries` | `GET /library/sections` → movie and show sections only (§2 exclusions). |
-| `page` (top level) | `GET /library/sections/{key}/all?type=1|2&sort=...` with `X-Plex-Container-Start/Size`; `q` → `title=` filter (or `/hubs/search?sectionId=`); sort map: title, added, year, release date; `total` from `totalSize`. |
-| `page` (children) | `GET /library/metadata/{ratingKey}/children` (seasons, episodes) with paging headers (Plex returns 20 without them). |
-| `item` | `GET /library/metadata/{ratingKey}?includeChapters=1&includeMarkers=1` → details, `Media[]/Part[]/Stream[]` → `SourcePlayableFile` (container, codecs, resolution, HDR/DV from `Stream` fields such as `DOVIPresent`/`DOVIProfile`, `colorTrc`; audio/subtitle streams; chapters; intro/credits markers → `skip_regions`). |
-| `batch` | `GET /library/metadata/{k1,k2,...}` (comma-joined, ≤200). |
-| `artwork` | `GET /photo/:/transcode?url={thumb}&width=&height=&minSize=1&upscale=0` with the token header. |
-| `scope_current` | Local only: import active, connection set present, item's section ∈ assigned libraries (the section is recorded on each cached item). No PMS round trip, because PMS itself refuses anything the token cannot see on the next real read. |
+| Libraries | `GET /library/sections` → movie and show sections. |
+| Page (top) | `GET /library/sections/{key}/all?type=1|2&sort=…` with `X-Plex-Container-Start/Size`; `q` → title filter; `total` from `totalSize`. |
+| Page (children) | `GET /library/metadata/{ratingKey}/children` with paging headers. |
+| Item | `GET /library/metadata/{ratingKey}?includeChapters=1&includeMarkers=1` → `SourcePlayableFile` (container, codecs, HDR/DV, streams, chapters, intro/credits markers → `skip_regions`). |
+| Batch | `GET /library/metadata/{k1,…}` (≤200). |
+| Artwork | `GET /photo/:/transcode?url=…&width=&height=` built from the art token (§6.3). |
+| Scope proof | One `GET /library/metadata/{ratingKey}` per item in scope; compare `librarySectionID` to the current assignments. Libraries-only scopes compare against `/library/sections`. Fails closed. |
 
-- Every reply is re-filtered by the existing assignment check in
-  `read_catalogue_inner`, exactly as for Cinema.
-- Metadata `Guid` (`tmdb://`, `imdb://`) → `presentation.tmdb_id/imdb_id`.
+Every reply passes the existing assignment re-filter. `Guid` `tmdb://` /
+`imdb://` fill `presentation`.
 
 ### 6.3 Artwork tokens
 
-The Cinema `SourceArtResource` is issued and MAC-signed by the source. A
-Plex server cannot issue it, so for Plex imports **B issues it** with its own
-receiver art key under a distinct domain (`plurx.sharing.plex-art.v1`),
-binding import, library, item, kind, variant, a hash of the Plex `thumb`
-path and an expiry. `ReceiverArtReference` gains a `source` variant for it;
-`artwork_authority` and the disk cache key on it unchanged. The Plex `thumb`
-path itself never reaches the client.
+A Plex server cannot issue Cinema's `SourceArtResource`, so for Plex imports
+**B issues** a new variant under its own receiver art key and a distinct
+domain (`plurx.sharing.plex-art.v1`) binding `(import, library, ratingKey,
+art kind, variant, version stamp = item updatedAt, expiry)`. B rebuilds the
+Plex path from those fields (`/library/metadata/{ratingKey}/{thumb|art}/{stamp}`)
+— no stored path, no lookup table. The variant has its own fixed decoded
+layout next to the existing one (`sharing_artwork.rs` 139-158); clients
+already treat art URLs as opaque.
 
-## 7. Playback adapter (`crates/plurxd/src/sharing/plex/playback.rs`)
+## 7. Playback — B is the control authority for a Plex upstream
 
 ### 7.1 Model
 
-Matches the Shared Libraries playback contract ("A serves/transcodes; B
-streams the response"): **the Plex server produces the delivery, Cinema
-relays it.** Cinema's receiver session, ownership, control, progress and
-retirement stay as they are; the Plex adapter is the source behind them.
+Plex produces the delivery; Cinema relays it. This is the only model that
+honours Plex's entitlement and the server owner's remote-bitrate and
+transcoder limits. Pulling originals into Cinema's engine is rejected: it
+bypasses Plex's decision, moves full-bitrate files across the internet, and
+Cinema's engine input is a descriptor-bound loopback capability
+(`source_input.rs` 1-3) that has no remote-input path.
 
-**Rejected for v1 (reviewer to confirm, §13 Q2):** pulling Plex's original
-file bytes and running Cinema's own transcoder on them. It would give
-Cinema's HDR/Dolby Vision pipeline, but it moves full-bitrate originals
-across the internet (unusable over relay and most remote links), duplicates
-Plex's transcoder, and risks being a way around Plex's remote-streaming
-entitlement, which §2 excludes.
+### 7.2 Plex decision gates every playback
 
-### 7.2 Decision
+1. Cinema's planner proposes a delivery from the Plex file facts and the
+   client capabilities (direct, direct-stream, or transcode target), bounded
+   by the connection class (relay ⇒ ≤2 Mbps transcode).
+2. Every start — **direct play included** — calls
+   `/video/:/transcode/universal/decision` for a fresh Plex `session`, with
+   the proposed `directPlay`/`directStream`/target parameters, the playing
+   account's token (D1) and the viewer's address (D2).
+3. Cinema proceeds only on Plex's positive decision and with the delivery
+   Plex chose. A refusal is final for that start: it is never retried with
+   different parameters to obtain a different answer.
+4. Part bytes (direct play) are fetched only under that accepted decision's
+   session identifier. A test asserts no part request without one.
 
-`decision` runs Cinema's **own** decision planner over the Plex file facts
-(container, codecs, HDR/DV, bitrate) and the client's capabilities, which
-the receiver already sends. The result is the ordinary decision JSON, so
-`DecodedDecision::parse` and `project_decoded_decision` are unchanged:
+### 7.3 Synthesized Start, status and control
 
-- `direct` when the client can play the file as-is and the connection's
-  bandwidth allows it (relay never direct-plays above 2 Mbps);
-- otherwise `transcode` via Plex's universal transcoder (§7.3), with the
-  planner's target resolution/bitrate/codec translated into Plex
-  parameters. `remux` maps to Plex direct-stream (copy video, convert
-  container/audio).
-- Profile 5 Dolby Vision and other Cinema-refused encodes keep their
-  existing typed refusals.
+B answers the shared Start with the ordinary `StartResponse` the clients
+already validate (`web/core/file-context.js` 319-333, Apple
+`SharedPlaybackControl.swift`, Android `SharedPlaybackModels.kt` 154, strict
+decoding): `session_id` (B UUID), `playlist_url` on B's namespace,
+`control.protocol = "plurx-playback-control-v1"`, `control.url =
+/api/v1/hls/{B}/control`, `control.generation` (B UUID),
+`control.control_epoch` (B-owned, from 1), `next_exchange_ms = 5000`,
+`lease_timeout_ms = 300000`, `duration_ms` from Plex, `start_seconds`, and
+`ladder`/`encoder`/quality candidates/`height` synthesised from the
+planner's Plex-feasible targets. T3b specifies each field and its source in
+a table in this section, and tests it against all three client validators.
 
-### 7.3 Start, resources, control
-
-- **Direct:** `start` returns a direct session; `direct(range)` range-proxies
-  `GET {conn}{Part.key}` with the token header and returns Local's
-  200/206/416 shape. Cinema never redirects the client to Plex (the URL
-  would carry the token).
-- **Transcode:** `start` calls
-  `GET /video/:/transcode/universal/decision` then
-  `/video/:/transcode/universal/start.m3u8` with `path=/library/metadata/{ratingKey}`,
-  `mediaIndex`, `partIndex`, `protocol=hls`, `directPlay=0`,
-  `directStream=0|1`, `videoResolution`, `maxVideoBitrate`, `offset`,
-  `session=<fresh UUID>`, `X-Plex-Session-Identifier`, `X-Plex-Client-Profile-Extra`
-  (codec limits from the plan), `subtitles=burn|none`, `audioStreamID`,
-  `subtitleStreamID` (set first with `PUT /library/parts/{id}?audioStreamID=&subtitleStreamID=`).
-- **Playlist normalisation:** `SharingHlsResource` is a closed grammar and
-  playlists are not rewritten for Cinema sources. Plex playlists are
-  normalised by a new `plex::hls` module into that grammar: the master
-  maps to `Master`, Plex's `session/{id}/base/index.m3u8` to `Index`, and
-  each Plex segment URI to `MediaSegment{n}` (Plex numbers segments
-  sequentially), emitting the same engine-relative URIs Cinema sources emit
-  and passing `validate_sharing_playlist`. The adapter keeps a per-session
-  table from `n` to the Plex segment path. Plex `ts` segments are carried as
-  MPEG-TS media segments; if the validator or a client requires fMP4, the
-  adapter requests Plex's fMP4 HLS (`container=mp4` /
-  `X-Plex-Client-Profile-Extra` `protocol=hls,container=mp4`) — to settle in
-  T4 against a real server.
-- **Status/control:** `status` from Plex `GET /transcode/sessions` (progress,
-  speed) and the receiver's own position; seek, audio/subtitle/quality
-  change = end the Plex transcode session and start a new one at the new
-  offset/selection, presented through the existing successor/selection path
-  (each successor is its own source session, as for Cinema).
-- **End:** `GET /video/:/transcode/universal/stop?session=...` plus a final
-  `/:/timeline state=stopped`; idempotent; `SourceEndReceipt` on success or
-  on 404 (already gone).
-- **Assets:** external/embedded text subtitles via
-  `GET /library/streams/{streamId}` (converted to WebVTT by Cinema's existing
-  subtitle converter); chapter thumbnails via `/photo/:/transcode` on the
-  chapter `thumb`. Image subtitles are burned by Plex in v1.
+- **Timeline anchoring:** `vod: true` anchored at zero if T0 shows Plex's
+  transcode index lists the whole title and serves far segments on demand;
+  otherwise the bounded-range shape (`vod: false`, `media_origin_ms` = the
+  start offset), which the clients already accept.
+- **Status** is B's own six-key envelope with Cinema producer words, from
+  B's session state plus Plex `/transcode/sessions` progress.
+- **Control:** seek within the anchored range is a segment request; seek
+  outside it, and audio/subtitle/quality changes, end the Plex session and
+  start a successor through the existing successor path, each with its own
+  Plex decision (§7.2).
+- **Playlist normalisation** (`sharing/plex/hls.rs`): Plex master → `Master`,
+  Plex index → `Index`, each Plex segment → `MediaSegment{n}` with a
+  per-session table from `n` to the Plex path. Unknown `#EXT` tags are
+  stripped or refuse the session; never passed through
+  (`validate_sharing_playlist`, `sharing_resources.rs` 665-667). Segment
+  container (TS `seg<n>.ts` or fMP4 `.m4s` + `Init`, both in the grammar at
+  270-273) is fixed by T0's fixtures before T3b.
+- **Direct:** range-proxy `GET {conn}{Part.key}` with the playing token,
+  Local's 200/206/416 shape; never a redirect.
+- **End:** `transcode/universal/stop` + `/:/timeline state=stopped`;
+  confirmation per §3.3.
+- **Assets:** text subtitles via `/library/streams/{id}` converted to WebVTT
+  by Cinema's existing converter; chapter thumbs via `/photo/:/transcode`;
+  image subtitles burned by Plex.
 
 ## 8. Progress and watched state
 
-- Cinema's per-viewer shared history (`sharing_watch`, `save_receiver_progress`,
-  `set_remote_watched`) stays authoritative for Continue Watching and the
-  watched badge, exactly as for Cinema imports. No schema change: the
-  synthetic `source_server_id`/`catalogue_epoch` keys it.
-- **Plex session reporting (always):** while a session is live the adapter
-  sends `GET /:/timeline?ratingKey=&key=&state=playing|paused|stopped&time=&duration=`
-  under the **import's server token** at Plex's cadence (10 s). This is
-  required for Plex to keep the transcode session alive and is visible in
-  the Plex owner's dashboard. It is not a watched write.
-- **Per-viewer write-back (opt-in by linking):** if the viewer has linked
-  their own Plex account (§4.2) and that account can reach the same server
-  (its resources include the `clientIdentifier`), timeline and
-  `/:/scrobble` / `/:/unscrobble` are sent with **the viewer's** per-server
-  access token instead, so the watch lands in that viewer's own Plex
-  history. Without a linked account the import token is used for the
-  session-keepalive timeline only and no scrobble is sent, so a household
-  never pollutes the importing administrator's Plex history.
-- Initial resume position: Cinema history first; if empty and the viewer is
-  linked, Plex's `viewOffset` for that viewer.
+- Cinema's per-viewer shared history stays authoritative for Continue
+  Watching and the watched badge; no schema change.
+- Plex timeline reports (10 s while playing; required to keep the transcode
+  alive) and `/:/scrobble`/`/:/unscrobble` are sent with **the playing
+  account's** token (D1). Under the recommended D1, a shared server plays
+  under the viewer's own account, so the viewer's own Plex history moves; an
+  owned server plays under the administrator's account, so its history moves
+  — the plan documents this rather than suppressing it.
+- T0 measures what an import-token timeline does to Plex state (`viewOffset`,
+  On Deck, auto-scrobble near the end). Sessions are never hidden from the
+  server owner's dashboard.
+- Initial resume: Cinema history first; if empty, the playing account's Plex
+  `viewOffset`.
 
-## 9. Failures and entitlement
+## 9. Entitlement
 
-Typed `SourceError` reasons, each with user-facing copy, mapped to the
-existing shared-library availability states (`online|busy|unavailable`)
-plus a `reason` code:
+- Plex's decision decides (§7.2). Cinema never forces relay, never switches
+  delivery after a refusal, never fetches part bytes without an accepted
+  decision, and never presents a remote viewer as local (D2).
+- plex.tv `subscription` fields are used only to explain likely refusals in
+  advance on the admin server list.
+
+## 10. Failures
+
+Typed reasons mapped to the existing availability states plus a `reason`:
 
 | Reason | Detected by | Viewer sees |
 |---|---|---|
-| `plex_token_rejected` | 401 from PMS or plex.tv | "Plex sign-in for this server expired. Ask your administrator to refresh it." Admin sees *Refresh*. |
-| `plex_server_unreachable` | every connection probe failed | "*Server* is offline or unreachable." with last-seen time. |
-| `plex_library_unshared` | 403/404 on a section that was assigned | library hidden; admin sees which library disappeared. |
-| `plex_remote_not_allowed` | PMS refuses a remote (non-local) playback start for entitlement reasons — exact status/body to be captured in T4 against a real server | "Plex only allows remote streaming when the server owner has Plex Pass or you have a Remote Watch Pass." No retry loop. |
-| `plex_transcoder_busy` | PMS transcoder limit / 503 | existing `busy` state with retry. |
-| `plex_protocol` | unexpected shape | "*Server* returned something Cinema doesn't understand"; logged with the endpoint (token redacted). |
+| `plex_token_rejected` | 401 from PMS or plex.tv | "Plex sign-in for this server expired." Admin sees *Refresh*; a viewer link shows *Re-link*. |
+| `plex_server_unreachable` | all probes failed | "*Server* is offline or unreachable." |
+| `plex_library_unshared` | the section is missing from `/library/sections` (not item 403/404, which is an item error) | library hidden; admin sees which one disappeared. |
+| `plex_remote_not_allowed` | Plex's refusal, exact shape captured in T0 | "Plex only allows remote streaming when the server owner has Plex Pass or you have a Remote Watch Pass." No retry loop. |
+| `plex_viewer_link_required` | D1: shared server, viewer not linked or cannot reach it | "Link your own Plex account to play from *Server*." |
+| `plex_transcoder_busy` | transcoder limit / 503 | existing `busy` with retry. |
+| `plex_protocol` | unexpected shape | logged with endpoint, token redacted. |
 
-Entitlement rule: Cinema **never** routes around a Plex refusal — no forcing
-relay, no switching to original bytes, no rewriting connection class. The
-plex.tv `subscription`/entitlement fields are used only to explain the
-refusal in advance on the server list ("remote playback needs Plex Pass or a
-Remote Watch Pass"); Plex's own answer decides.
+Copy that names "Cinema" for an unreachable source (`shared-libraries.js` 72,
+249, and the Apple and Android equivalents) uses the source label and kind.
 
-## 10. Documentation and requirements
+## 11. Cluster, switches, budgets, observability
 
-- `docs/REQUIREMENTS.md` §8: add `REQ-PLEX-4 — Plex source connector`
-  (Cinema as a Plex *client* importing Plex servers via Shared Libraries) and
-  scope `REQ-PLEX-3` to the compatibility façade explicitly.
-- `docs/API.md`: new routes (§4.2), `source_kind` field, new error reasons.
-- `docs/features/SHARED-LIBRARIES-IMPLEMENTATION.md` §1.3: point the "future
-  adapter" sentence at this plan.
-- `docs/FEATURES.md` and the operator guide: linking, importing, the
-  entitlement limit, privacy (what Plex sees: the server owner sees the
-  session in their dashboard).
-- Backlog row P65.
+- **Switch:** Plex imports do not depend on `SHARING_ENABLED`
+  (`sharing.rs` 134-149, `shared_playback.rs` 123/192/314,
+  `shared_artwork.rs` 232/275). Those checks become per-kind; a Plex-only
+  install never starts Cinema sharing's listener or claim loops.
+- **Owner eligibility:** a receiver actor for a Plex upstream may run on any
+  member with internet egress and the credential key (Cinema upstreams keep
+  their Tailscale-egress rule). A lost owner yields the existing honest
+  reopen with position; the old Plex transcode is stopped (or expired, §3.3)
+  before a successor's start, never two at once silently.
+- **Schema/protocol floor:** no Plex row is admitted, and no v2 capsule
+  written, while any member runs a binary without `ImportKind`
+  (SHARED-LIBRARIES-IMPLEMENTATION §10 pattern).
+- **Budgets:** per import, ≤N concurrent Plex transcodes (default 2) and ≤M
+  direct proxies (default 4); per Plex server, a request budget for catalogue
+  reads (default 20 rps) with typed `busy`.
+- **Observability:** metrics `plex_requests_total{endpoint,status}`,
+  `plex_sessions{kind}`, `plex_decisions_total{result}`; logs carry import,
+  endpoint and connection class, never tokens; a test asserts token
+  absence.
 
-## 11. Build sequence and file ownership
+## 12. Build sequence and file ownership
 
-One effort branch `effort/plex-source`; each task is a PR into it
-(AGENTS.md "Large efforts"). Tasks are sequential because T2 changes the
-seam T3–T5 build on.
+Effort branch `effort/plex-source`; each task is a PR into it. Before each
+task merge: dispatch `Effort development gate`, record the focused
+regression, `Regression-Test:` lines for `fix(`/`perf(` commits and
+`Changelog:` lines in descriptions. Fable's adversarial review runs on the
+effort branch before it opens into `main`. This effort does not wait for
+Shared Libraries' own S8 live validation; T7 exercises the shared viewer
+paths it relies on.
 
-| Task | Scope | Owns (new or primary edits) | Focused regression |
+| Task | Scope | Owns | Focused regression |
 |---|---|---|---|
-| T1 | plex.tv client, account manager, sealed account store (both backends), account routes, settings card | `plurx-core/src/plex/{mod,tv}.rs`, `secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd/src/plex_account.rs`, `http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-core --features hiqlite-store --lib plex::`; `cargo test -p plurxd --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
-| T2 | `SharedSource` trait + `CinemaSource` pure refactor; `kind` column + migrations; Cinema-only paths filter by kind | `plurxd/src/sharing/source.rs`, `sharing.rs` (dispatch), `shared_receiver_*.rs` (call sites only), `store/sharing_schema.sql` + hiqlite migration | existing `shared_library::tests`, `sharing_client` tests, `sharing_source_adapter_tests` unchanged and green |
-| T3 | Plex imports + connections + catalogue + artwork tokens | `sharing/plex/{mod,connect,catalogue,art}.rs`, `http/sharing.rs` (plex import routes), `shared_artwork.rs` (art variant) | `cargo test -p plurxd --lib sharing::plex` against an in-process fake PMS (axum on 127.0.0.1:0, recorded fixtures) |
-| T4 | Playback: decision, direct proxy, transcode start, HLS normalisation, control/successor, end, assets | `sharing/plex/{playback,hls}.rs` | fake-PMS playback tests incl. playlist normalisation round trip and `validate_sharing_playlist` |
-| T5 | Timeline keepalive, per-viewer write-back, resume from `viewOffset` | `sharing/plex/progress.rs` | fake-PMS timeline/scrobble assertions |
-| T6 | Errors/entitlement copy, web Plex badge, docs/requirements, API.md | `http/error.rs` reasons, `web/pages/shared-libraries.js` (badge/copy only), docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
-| T7 | Live validation (§12) and final integration into `main` | receipts in the status section | — |
+| T0 | Spike against a real PMS + plex.tv: scrubbed fixtures for pins, user, resources, sections/metadata, decision (direct, direct-stream, transcode), master/index with and without `offset`, seek far segment, remote refusal, timeline side effects, `X-Forwarded-For`, idle-transcode expiry, library-identity signal | `crates/plurx-plex/tests/fixtures/`, findings in §14 | fixtures committed; plan updated |
+| T1 | `plurx-plex` plex.tv client; account manager, store (both backends), sealing, account routes, web link card | `crates/plurx-plex/`, `plurx-core/src/secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd/src/plex_account.rs`, `http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-plex`; `cargo test -p plurx-core --features hiqlite-store --lib plex`; `cargo test -p plurxd --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
+| T2 | `ImportKind`, side table, migrations, floor; per-kind sharing switch; catalogue dispatch scaffold; `Upstream` enum + capsule v2 with Cinema arm only; record the SHARED-LIBRARIES §7 change | `sharing.rs`, `shared_receiver_*.rs`, `shared_library.rs` (scope sites), `store/sharing_schema.sql` + replicated migration | existing shared-library suites unchanged + capsule v1→v2, mixed-version refusal |
+| T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `sharing/plex/{mod,connect,catalogue,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
+| T3b | Playback: decision gate, synthesized Start/status/control, HLS normalisation, direct proxy, successors, End, assets | `sharing/plex/{playback,hls,control}.rs`, Plex arm in `shared_receiver_*.rs` | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
+| T4 | Viewer links (D1), timeline/scrobble, resume | `sharing/plex/progress.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
+| T5 | Failure reasons, source-neutral copy on web/Apple/Android, budgets, metrics, docs (REQ-PLEX-3 scope + REQ-PLEX-4, API.md, FEATURES, operator guide) | `http/error.rs`, client copy strings, docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
+| T6 | Live validation (§13), effort → `main` via requested lane and `scripts/land` | receipts | — |
 
-No native-client code changes are planned: Apple and Android already render
-shared libraries and ignore unknown fields. T6 verifies that claim on both.
+T2 and T3a/T3b touch `sharing.rs`, `shared_artwork.rs` and
+`shared_receiver_*.rs`; they are sequential for that reason.
 
-## 12. Validation
+## 13. Validation
 
-- **Unit / contract:** recorded plex.tv and PMS JSON fixtures (scrubbed of
-  tokens and names) drive an in-process fake PMS; tests cover PIN lifecycle
-  and expiry, token sealing/AAD binding, connection selection and identity
-  mismatch, paging/cursor expiry, id/revision derivation, art token
-  verification, decision mapping, playlist normalisation, direct range
-  proxy, session end idempotency, and every §9 reason.
-- **Token hygiene test:** run a full link → import → browse → play cycle on
-  the fake PMS and assert the token string never appears in any response
-  body, header sent to the client, or captured log line.
-- **Seam refactor:** T2 must leave every existing Shared Libraries test
-  green with no test edits.
-- **Live (T7), against a real Plex server reachable from the lab:**
-  1. link via PIN on web; 2. import an owned server and a server shared from
-  a second Plex account; 3. browse, search, detail on web, Apple and
-  Android; 4. direct play on LAN; 5. forced transcode (low quality) on LAN;
-  6. remote connection playback with and without an entitlement, capturing
-  Plex's actual refusal to finalise `plex_remote_not_allowed`;
-  7. seek/audio/subtitle change; 8. progress, Continue Watching, and
-  write-back to a linked viewer's Plex history; 9. unlink/refresh/expired
-  token behavior.
-- Fast lane via the requested lane; land with `scripts/land`.
+- Unit and contract tests against an in-process fake PMS driven by T0's
+  scrubbed fixtures: PIN lifecycle and caps, sealing/AAD, connection
+  selection (identity mismatch, address filtering, `publicAddressMatches`),
+  paging and cursor expiry, identity and epoch derivation, art tokens, the
+  decision gate (no part fetch without acceptance, no retry after refusal),
+  Start synthesis against client validators, normalisation (unknown tags
+  refused), End confirmation, every §10 reason, token absence in responses
+  and logs.
+- T2: existing Shared Libraries tests unchanged and green, plus capsule
+  v1→v2 and mixed-version refusal.
+- Live (T6): link via PIN; import an owned server and a server shared from a
+  second account; browse/search/detail on web, Apple, Android; direct play
+  and forced transcode on LAN; remote playback with and without an
+  entitlement; seek and track changes; progress, Continue Watching and Plex
+  history; unlink/refresh/expired token.
 
-## 13. Review brief — questions for Fable
+## 14. T0 findings
 
-Fable reviews this plan before T1 starts and performs the adversarial code
-review before each merge into the effort and before the effort lands on
-`main`. Please answer:
+_Empty until the spike runs._
 
-1. **Architecture:** Is Plex-as-a-second-`SourceKind` behind the Shared
-   Libraries viewer contract the right fit, versus a separate Plex
-   namespace? Is the `SharedSource` trait at the right altitude, or should
-   the receiver actor's playback calls be abstracted differently (e.g. only
-   catalogue through the trait and a separate Plex producer kind for
-   sessions)?
-2. **Playback model:** Plex-produced delivery relayed by Cinema (§7.1)
-   versus Cinema's own engine fed by Plex original bytes. Which fits the
-   system better, given bandwidth, HDR/DV quality, and the entitlement
-   exclusion?
-3. **Synthetic identity (§3.3, §6.1):** are UUIDv5 `server_id`/`catalogue_epoch`
-   and integer Plex keys sound, or is an id-mapping table needed up front?
-4. **Account model (§4, §8):** admin-linked import token plus optional
-   per-viewer links for write-back — right split? Any privacy concern with
-   the session keepalive under the import token?
-5. **Entitlement (§9):** is "Plex's answer decides, Cinema never routes
-   around it" specified tightly enough?
-6. **Anything missing** for cluster deployments (which node runs the
-   adapter, failover of a live Plex session), budgets (connection and
-   transcode concurrency), or the `REQ-PLEX-3` amendment.
+## 15. Review findings and dispositions
 
-## 14. Review findings and dispositions
+Fable reviewed revision 1 (83dbacf86): **rework** (§3.2, §3.3, §7, §8, §9,
+§11); T1 may start.
 
-_Empty until Fable's review is recorded._
+| ID | Sev | Finding | Disposition |
+|---|---|---|---|
+| PF-1 | blocking | Playback trait at wrong altitude; T2 not a pure refactor (sealed capsules, durable upstream rows, orphan semantics) | Accepted: §3.3 `Upstream` enum, capsule v2, Plex End confirmation, new tests, fallback producer kind |
+| PF-2 | blocking | Clients strictly validate Start/control/status; plan never said who produces them | Accepted: §7.3, B is control authority; T3b field table tested against all three validators |
+| PF-3 | blocking | Plex HLS shape unverified; TS/fMP4 deferred | Accepted: T0 spike gates T2+; unknown tags refused (§7.3) |
+| PF-4 | blocking | Account model is itself one login among many | Owner decision D1 (§2.1), recommended option adopted pending answer |
+| PF-5 | blocking | Direct play bypassed Plex's decision | Accepted: §7.2 decision gates every start; test asserts it |
+| PF-6 | important | Cinema on Plex's LAN masks remote viewers | Owner decision D2 (§2.1), recommended option adopted pending answer |
+| PF-7 | important | Account in epoch orphans history; renumbered DB misattaches | Accepted: §6.1 library-identity epoch from T0 |
+| PF-8 | important | No durable item cache; art hash irreversible | Accepted: §6.2 live scope proof; §6.3 reconstructible art token |
+| PF-9 | important | Import-token timeline likely moves the admin's Plex history | Accepted: T0 measures; §8 documents per D1, never hides sessions |
+| PF-10 | important | Synthetic Cinema columns + old binaries could dial Plex rows | Accepted: §3.4 side table, typed `ImportKind`, schema floor |
+| PF-11 | important | Hidden dependency on `SHARING_ENABLED` | Accepted: §11 per-kind switch |
+| PF-12 | important | Plain-HTTP/LAN identity spoofing could leak the token | Accepted: §5 HTTPS only, address filters, tokenless probes |
+| PF-13 | important | Per-user route is new surface; broad tokens | Accepted: §4.2 caps, AAD, cascade, self-only use, restore disable |
+| PF-14 | important | No cluster/budget section | Accepted: §11 |
+| PF-15 | important | Missing T0, Start task, copy, merge-policy items, overlap | Accepted: §12 |
+| PF-16 | nit | plex.tv client in `plurx-core` | Accepted: `crates/plurx-plex` |
+| PF-17 | nit | `plex_library_unshared` on item 403/404 | Accepted: keyed on section list (§10) |
