@@ -1,6 +1,6 @@
 # Plex source connector — import Plex servers as shared libraries
 
-**Status:** open — revision 3: T0 spike measured (§14); owner decisions D1/D2 taken; Fable re-review of the playback seam pending before T2.
+**Status:** open — revision 4: Fable re-review r3 approve-with-changes; PF-18..PF-27 folded in (dispositions in [the review log](PLEX-SOURCE-CONNECTOR-REVIEW.md)); T1 in progress.
 **Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`).
 
 ## At a glance
@@ -11,11 +11,11 @@
   account and offer Plex servers that account owns, or that are shared with
   it, to assigned local viewers through the existing Shared Libraries viewer
   contract, so web, Apple and Android need no new screens.
-- **Where it stands:** Revision 3 (2026-12-03): T0 measured, §14. Revision 2: Fable's review of revision 1
-  asked for rework of the playback seam, the account model and entitlement
-  handling; dispositions are in §15. Owner decisions D1 and D2 were taken on 2026-12-03 (§2.1). T0
-  (spike against a real Plex server) gates T2+; T1 may proceed. Nothing is
-  implemented.
+- **Where it stands:** Revision 4 (2026-12-03): Fable's re-review of
+  revision 3 approved with changes (PF-18..PF-27, folded into §3.3, §6, §7.3,
+  §8, §9); T0 measured (§14, F1-F13). T1 (account link) is in progress on
+  `effort/plex-source`; T2 may start. One owner question is open (PF-25,
+  §8).
 - **Read further only for:**
   - owner decisions still open: `### 2.1 Owner decisions`
   - the architecture: `## 3. Architecture — Plex is a second source kind behind the shared viewer contract`
@@ -127,12 +127,37 @@ upstream state (`DispatchedSource`, `UpstreamCapsule`, `DispatchCapsule` in
 - The actor holds a closed, serde-tagged `Upstream` enum:
   `Upstream::Cinema(DispatchedSource)` (today's fields, unchanged) and
   `Upstream::Plex(PlexUpstream)`.
-- The capsule becomes **v2** with a `kind` tag. A v1 capsule decodes as
-  `Cinema`. Writing a v2 capsule is admitted only when every cluster member
-  reports the floor that understands it (§11).
-- Each actor operation that today calls `PeerConnection` (open resource,
-  status, control, direct, assets, end) matches on `Upstream`. The Cinema arm
-  is the existing code, moved, not rewritten.
+- **Capsules (PF-18).** There are two sealed capsules, `UpstreamCapsule` and
+  `DispatchCapsule` (`shared_receiver_playback.rs` 367-413), both
+  `deny_unknown_fields` and checked `version == 1` (:462, `orphans.rs` 78,
+  127). Cinema keeps writing them byte-identical at v1 forever. Only a Plex
+  upstream writes **v2**, which adds `upstream: "plex"` and replaces
+  `endpoint`/`credential`/`source_*` with `PlexUpstream`: `plex_session`
+  (B-generated v4 UUID, also Plex's `session` and
+  `X-Plex-Session-Identifier`), `connection` (the chosen candidate's base URL
+  and pinned address), `server_token` (the per-server token, never the
+  account token), `playing_account` (plex.tv uuid, D1), `rating_key`,
+  `part_key`, `delivery` (`transcode`|`direct`), `viewer_address` (§9). The
+  dispatch v2 capsule is sealed **before** the decision request, so a crash
+  after Plex starts a session still owes a stop. Decoders accept v1 →
+  `Cinema`, v2 → `Plex`; any other version or tag refuses. Writing v2 is
+  admitted only when every cluster member reports the floor that reads it
+  (§11).
+- **Boundary (PF-19)** is the Source exchange in
+  `sharing_playback_client.rs`. The Plex arm is an in-process pseudo-Source
+  that returns the **existing receipt types** through crate-private
+  constructors, so nothing above the exchange learns a new type. The Cinema
+  arm is the existing code, moved, not rewritten.
+
+| Operation (caller) | Cinema call | Plex call | Returns |
+|---|---|---|---|
+| Start (`start_file_source`, `sharing.rs` 203; actor :2074) | Source start | decision → `start.m3u8`; B synthesises the Start (§7.3) | `ReceivedStart::Hls` |
+| Direct (`open_source_direct`, `shared_receiver_direct.rs` 57) | Source direct | decision with direct-play profile → part HEAD | `ReceivedStart::Direct` |
+| Resource: playlist, segment, asset (`file_resource` :1068; `shared_receiver_assets.rs`) | Source resource | index, segment or stream GET, normalised (§7.3) | `SourcePeerResource`; a segment is buffered whole so `length` is known (cap 32 MiB) |
+| Status (`shared_vod_status`, `shared_receiver_control.rs` 103; `file_status` :765) | Source status | none: B's own state plus `/transcode/sessions` | `SourceStatusReceipt` |
+| Control (`file_control` :2120) | Source control | segment request or successor (§7.3) | control outcome |
+| End (`file_end` :352; `refresh_cleanup_capsules` :1145; orphans) | Source end | `stop` + `timeline state=stopped` | `SourceEndReceipt`; settled per the End rule below; a 401/403 on stop is settled (the token can no longer hold a session) |
+
 - **For Plex, B is the control authority** (§7.3). B already prepares
   successors itself (`shared_receiver_control.rs` 8-11); for Plex it also
   answers status and control from its own state instead of translating a
@@ -268,6 +293,11 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   `ratingKey`s renumbered), the epoch rotates. Re-linking or importing with
   another account keeps history; a rebuilt database gets a new epoch, and old
   history is retained but unreachable, never attached to the wrong titles.
+  **PF-23:** rotation is checked on every Libraries read (section uuids) and
+  every Item read (`librarySectionUUID`), not only at refresh. On rotation
+  the import's assignments are suspended until the admin re-confirms them,
+  and live sessions on that server are retired. The record is owned by T3a's
+  catalogue adapter and survives import deletion.
 - `FileRevision` = SHA-256 over `ratingKey`, `Media.id`, `Part.id`,
   `Part.key`, `Part.size`, `updatedAt`.
 - Cursors: Cinema-signed keyset cursors over container offsets plus the
@@ -285,6 +315,9 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
 | Artwork | `GET /photo/:/transcode?url=…&width=&height=` built from the art token (§6.3). |
 | Scope proof | One `GET /library/metadata/{ratingKey}` per item in scope; compare `librarySectionID` to the current assignments. Libraries-only scopes compare against `/library/sections`. Fails closed. |
 
+**PF-21:** on a server shared with the admin, a viewer's visible sections
+are the assignment **intersected** with the sections the viewer's own token
+lists (TTL-cached 60 s); reads still use the playing token per D1.
 Every reply passes the existing assignment re-filter. `Guid` `tmdb://` /
 `imdb://` fill `presentation`.
 
@@ -329,31 +362,47 @@ Cinema's engine input is a descriptor-bound loopback capability
 ### 7.3 Synthesized Start, status and control
 
 B answers the shared Start with the ordinary `StartResponse` the clients
-already validate (`web/core/file-context.js` 319-333, Apple
-`SharedPlaybackControl.swift`, Android `SharedPlaybackModels.kt` 154, strict
+already validate (`crates/plurxd/src/web/core/file-context.js` 319-333,
+Apple `SharedPlaybackModels.swift` 181-189, Android `SharedPlaybackModels.kt` 154, strict
 decoding): `session_id` (B UUID), `playlist_url` on B's namespace,
 `control.protocol = "plurx-playback-control-v1"`, `control.url =
 /api/v1/hls/{B}/control`, `control.generation` (B UUID),
 `control.control_epoch` (B-owned, from 1), `next_exchange_ms = 5000`,
 `lease_timeout_ms = 300000`, `duration_ms` from Plex, `start_seconds`, and
 `ladder`/`encoder`/quality candidates/`height` synthesised from the
-planner's Plex-feasible targets. T3b specifies each field and its source in
-a table in this section, and tests it against all three client validators.
+planner's Plex-feasible targets. T3b writes field tables for `StartResponse`,
+`ControlResponseV1` (`playback_control.rs` 986-1075, `is_valid_for`) and
+`SharedVodStatus` (`sharing_playback_client.rs` 1734) and tests them against
+all three client validators (PF-22). B owns `sequence` and replay;
+`control_epoch` is the route `owner_epoch` (`shared_receiver_control.rs`
+288-296). B sends Plex timelines from its own 10 s clock using the last
+control position and `render_state`, and stops the Plex session when the
+300 s lease lapses.
 
-- **Timeline anchoring:** `vod: true` anchored at zero (T0 F2: Plex's index
-  lists the whole title and produces far segments on demand).
+- **Timeline anchoring (PF-24):** every Plex session starts at `offset=0`;
+  resume and seek are segment requests (F2, F12). `vod: true` anchored at
+  zero; `start_seconds` carries the resume point. Transcode targets are
+  H.264 + AAC in MPEG-TS (HEVC in TS is unreliable on AVPlayer and hls.js);
+  HEVC/HDR reaches a client only by direct play.
+- **Concurrency (PF-26):** successors are make-before-break
+  (`shared_receiver_successor.rs` 1-20). Plex runs two transcodes from one
+  client identifier and token side by side (F13), each under its own
+  `session`/`X-Plex-Session-Identifier`; the old one is stopped after the
+  successor's first segment. Budget per viewer session: 2 Plex sessions.
 - **Status** is B's own six-key envelope with Cinema producer words, from
   B's session state plus Plex `/transcode/sessions` progress.
 - **Control:** seek is a segment request (F2); audio, subtitle and quality
   changes end the Plex session and start a successor through the existing
   successor path, each with its own Plex decision (§7.2).
-- **Playlist normalisation** (`sharing/plex/hls.rs`): Plex master → `Master`,
+- **Playlist normalisation** (`sharing/plex/hls.rs`): B **generates** the
+  master from the accepted decision rather than filtering Plex's. Plex master → `Master`,
   Plex index → `Index`, each Plex segment → `MediaSegment{n}` with a
   per-session table from `n` to the Plex path. Unknown `#EXT` tags are
   stripped or refuse the session; never passed through
   (`validate_sharing_playlist`, `sharing_resources.rs` 665-667). Segments are
   MPEG-TS (F3): Plex `NNNNN.ts` maps to the grammar's `seg<n>.ts`
-  (270-273); `EXT-X-ALLOW-CACHE` and `EXT-X-START` are stripped.
+  (270-273); `EXT-X-ALLOW-CACHE` and `EXT-X-START` are stripped; every
+  output passes `validate_sharing_playlist` before it is served.
 - **Direct:** range-proxy `GET {conn}{Part.key}` with the playing token,
   Local's 200/206/416 shape; never a redirect.
 - **End:** `transcode/universal/stop` + `/:/timeline state=stopped`;
@@ -375,14 +424,27 @@ a table in this section, and tests it against all three client validators.
 - T0 measures what an import-token timeline does to Plex state (`viewOffset`,
   On Deck, auto-scrobble near the end). Sessions are never hidden from the
   server owner's dashboard.
-- Initial resume: Cinema history first; if empty, the playing account's Plex
-  `viewOffset`.
+- **PF-25:** on an owned server every viewer plays under the admin's
+  account, so Plex pools their progress there. The `viewOffset` resume
+  fallback and explicit `/:/scrobble`/`/:/unscrobble` are used **only when
+  the playing account is the viewer's own link**; otherwise Cinema history
+  alone decides resume. Whether Plex's own auto-scrobble of the admin's
+  history is acceptable is an owner question (ask recorded on the effort).
 
 ## 9. Entitlement
 
 - Plex's decision decides (§7.2). Cinema never forces relay, never switches
   delivery after a refusal, never fetches part bytes without an accepted
   decision, and never presents a remote viewer as local (D2).
+- **Viewer address (PF-20):** captured once at B's Start from `client_ip`
+  (`auth.rs` 540-552; `X-Forwarded-For` is honoured only from a trusted
+  proxy, :353) and carried in the sealed dispatch facts and the cluster
+  forward tuple; never re-read per request. It is forwarded on **every**
+  Plex request of the session (decision, playlist, segment, part, stream),
+  and only when globally routable. A non-global viewer address is allowed
+  only when Cinema dials a `Local` connection and the viewer is inside one of
+  Cinema's own attached subnets; otherwise the start is refused
+  (`plex_viewer_address_unverified`).
 - plex.tv `subscription` fields are used only to explain likely refusals in
   advance on the admin server list.
 
@@ -495,6 +557,8 @@ scrubbed fixtures land with T1/T3). Each row says what it settles.
 | F9 | End | `transcode/universal/stop` → `200`, repeat → `404`. | §3.3: End confirmed on 2xx or 404. |
 | F10 | Library identity | Every section carries a stable `uuid` (also `librarySectionUUID` on decisions) and `createdAt`; no server-level database id. | §6.1: epoch from a per-server epoch record keyed by section uuids (below). |
 | F11 | Idle transcode expiry | A transcode with no requests was gone from `/transcode/sessions` about 3 minutes after its last request. | §3.3: an unconfirmed Plex End is confirmed by expiry after 3 minutes (plus margin); 10 s timeline reports keep a live session well inside it. |
+| F12 | Backward seek | Session started with `offset=120`; after a forward segment request, a pre-offset segment returned a full 1.1 MB segment in 1.7 s. | §7.3: seek either way is a segment request; sessions start at 0 anyway (PF-24). |
+| F13 | Concurrency | Two transcodes from one client identifier and token, distinct `session`s, both produced segments; `/transcode/sessions` listed both. | §7.3: make-before-break successors work; per-session identifier, not per-session client identifier. |
 
 A truly remote vantage is no longer needed for design: F6/F7 show PMS acts on
 the forwarded address. T6 live validation still exercises a real remote
@@ -502,25 +566,5 @@ viewer.
 
 ## 15. Review findings and dispositions
 
-Fable reviewed revision 1 (83dbacf86): **rework** (§3.2, §3.3, §7, §8, §9,
-§11); T1 may start.
-
-| ID | Sev | Finding | Disposition |
-|---|---|---|---|
-| PF-1 | blocking | Playback trait at wrong altitude; T2 not a pure refactor (sealed capsules, durable upstream rows, orphan semantics) | Accepted: §3.3 `Upstream` enum, capsule v2, Plex End confirmation, new tests, fallback producer kind |
-| PF-2 | blocking | Clients strictly validate Start/control/status; plan never said who produces them | Accepted: §7.3, B is control authority; T3b field table tested against all three validators |
-| PF-3 | blocking | Plex HLS shape unverified; TS/fMP4 deferred | Accepted: T0 spike gates T2+; unknown tags refused (§7.3) |
-| PF-4 | blocking | Account model is itself one login among many | Owner decided D1 (§2.1): owned servers play under the admin's account, shared servers need the viewer's own link |
-| PF-5 | blocking | Direct play bypassed Plex's decision | Accepted: §7.2 decision gates every start; test asserts it |
-| PF-6 | important | Cinema on Plex's LAN masks remote viewers | Owner decided D2 (§2.1): forward the viewer's address; refuse masked remote viewers if Plex ignores it |
-| PF-7 | important | Account in epoch orphans history; renumbered DB misattaches | Accepted: §6.1 library-identity epoch from T0 |
-| PF-8 | important | No durable item cache; art hash irreversible | Accepted: §6.2 live scope proof; §6.3 reconstructible art token |
-| PF-9 | important | Import-token timeline likely moves the admin's Plex history | Accepted: T0 measures; §8 documents per D1, never hides sessions |
-| PF-10 | important | Synthetic Cinema columns + old binaries could dial Plex rows | Accepted: §3.4 side table, typed `ImportKind`, schema floor |
-| PF-11 | important | Hidden dependency on `SHARING_ENABLED` | Accepted: §11 per-kind switch |
-| PF-12 | important | Plain-HTTP/LAN identity spoofing could leak the token | Accepted: §5 HTTPS only, address filters, tokenless probes |
-| PF-13 | important | Per-user route is new surface; broad tokens | Accepted: §4.2 caps, AAD, cascade, self-only use, restore disable |
-| PF-14 | important | No cluster/budget section | Accepted: §11 |
-| PF-15 | important | Missing T0, Start task, copy, merge-policy items, overlap | Accepted: §12 |
-| PF-16 | nit | plex.tv client in `plurx-core` | Accepted: `crates/plurx-plex` |
-| PF-17 | nit | `plex_library_unshared` on item 403/404 | Accepted: keyed on section list (§10) |
+Fable's reviews (r1 rework, r3 approve-with-changes) and every finding's
+disposition are in [PLEX-SOURCE-CONNECTOR-REVIEW.md](PLEX-SOURCE-CONNECTOR-REVIEW.md).
