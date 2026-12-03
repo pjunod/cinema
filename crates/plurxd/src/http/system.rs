@@ -5206,6 +5206,9 @@ struct ClusterDelivery {
     delivered_bytes: Option<i64>,
     delivered_bps: Option<i64>,
     node_id: String,
+    /// Viewer's node, worker and path; empty from a peer that predates them.
+    #[serde(flatten)]
+    route: super::internal_activity::ActivityRoute,
 }
 
 impl ClusterDelivery {
@@ -5224,6 +5227,7 @@ impl ClusterDelivery {
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id: node_id.to_owned(),
+            route: delivery.route,
         }
     }
 
@@ -5242,6 +5246,7 @@ impl ClusterDelivery {
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id,
+            route: delivery.route,
         }
     }
 }
@@ -5361,6 +5366,24 @@ fn clustered_deliveries(
                     .map(|delivery| ClusterDelivery::peer(delivery, node_id.clone())),
             );
         }
+    }
+    // The worker reports a remote-placed stream; the node that placed it
+    // holds the attempts. Join them here, where both are in hand.
+    let mut placements = super::internal_activity::recent_stream_placements();
+    if let PeerActivityRead::Peers(outcomes) = peers {
+        for (_, outcome) in outcomes.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                placements.extend(snapshot.placements.iter().cloned());
+            }
+        }
+    }
+    for delivery in &mut out {
+        super::internal_activity::join_stream_placements(
+            &mut delivery.route,
+            delivery.session_id.as_deref(),
+            &delivery.node_id,
+            &placements,
+        );
     }
     out.sort_by(|left, right| {
         right
@@ -5979,6 +6002,10 @@ pub struct Delivery {
     /// the bytes leave, and metering it would mean wrapping every 206 body.
     pub delivered_bytes: Option<i64>,
     pub delivered_bps: Option<i64>,
+    /// Viewer's node, worker and how the work got there
+    /// (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
+    #[serde(flatten)]
+    pub route: super::internal_activity::ActivityRoute,
 }
 
 /// Everything currently being delivered, from the three places that know.
@@ -5991,6 +6018,7 @@ pub struct Delivery {
 /// answer onto the other. Here, in an async handler, both can simply be read.
 async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
+    let sharing_sources = state.transcode.source_session_ids();
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {
@@ -6006,6 +6034,11 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             session_id: Some(crate::transcode::session_log_id(&s.id)),
             delivered_bytes: Some(s.delivered_bytes),
             delivered_bps: s.delivered_bps,
+            route: if sharing_sources.contains(&s.id) {
+                super::internal_activity::vod_route(&s.id, &sharing_sources, &state.node_id)
+            } else {
+                super::internal_activity::ActivityRoute::for_session(&s.placement, &state.node_id)
+            },
         })
         .collect();
 
@@ -6029,6 +6062,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             session_id: None,
             delivered_bytes: Some(stream.delivered_bytes),
             delivered_bps: stream.delivered_bps,
+            route: super::internal_activity::ActivityRoute::local(&state.node_id),
         });
     }
     for play in state.direct_plays.list() {
@@ -6045,6 +6079,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             session_id: None,
             delivered_bytes: None,
             delivered_bps: None,
+            route: super::internal_activity::ActivityRoute::local(&state.node_id),
         });
     }
     // Newest first, with a total order so a two-second poll does not reshuffle

@@ -366,6 +366,9 @@ pub(super) struct Session {
     pub(super) suspend_count: AtomicU64,
     /// Fenced successor coordinates for URI and playlist continuity.
     pub(super) takeover: Option<SessionTakeoverStart>,
+    /// The peer whose remote START created this session, set once when the
+    /// START handler creates it (never by a replayed START).
+    pub(super) placed_by: std::sync::OnceLock<String>,
     /// The first retained-prefix advance gets one operational log line. A
     /// playlist reload may observe that state hundreds of times; only the
     /// transition records retention starting to advance the visible window.
@@ -3090,6 +3093,21 @@ pub(super) async fn delivery_wedge_signature(session: &Session) -> bool {
     )
 }
 
+impl Session {
+    /// How this session reached this node. A takeover outranks the remote
+    /// START that created it: the successor exists because the original
+    /// owner stopped answering, which is the fact the page must say.
+    pub(super) fn placement(&self) -> SessionPlacement {
+        SessionPlacement {
+            placed_by_node_id: self.placed_by.get().cloned(),
+            taken_over_from: self
+                .takeover
+                .as_ref()
+                .map(|takeover| takeover.predecessor_node_id.clone()),
+        }
+    }
+}
+
 /// One live session as the activity page and the stats overlay see it.
 pub(super) async fn session_info(
     id: &str,
@@ -3503,6 +3521,7 @@ pub(super) async fn session_info_owned(
         readrate: s.readrate,
         suspended,
         suspend_count: s.suspend_count.load(Relaxed),
+        placement: s.placement(),
     };
     #[cfg(target_os = "linux")]
     if let Some(allocation) = allocation.as_ref() {
@@ -3617,6 +3636,7 @@ pub(super) fn vod_delivery_session_info(info: crate::vodserve::VodDeliveryInfo) 
         readrate: 0.0,
         suspended: observation.is_some_and(|o| o.producer() == "held"),
         suspend_count: 0,
+        placement: SessionPlacement::default(),
     }
 }
 

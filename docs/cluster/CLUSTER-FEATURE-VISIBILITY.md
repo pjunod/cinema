@@ -163,9 +163,35 @@ reads "Not working on N of M nodes".
 
 *Activity roles.* `ActivityDelivery` gains `ingress_node_id`,
 `worker_node_id` and `via` (`local`, `remote_placement`, `source_forward`,
-`receiver_forward`, `takeover`), all optional for mixed-version peers. The
-Activity page draws them as viewer's node → via → worker, and the expanded row
-lists the stream's placement attempts from the recorder ring.
+`receiver_forward`, `takeover`), all optional for mixed-version peers; a `via`
+this build does not know reads as `other` rather than failing the snapshot.
+For `takeover` it also carries `predecessor_node_id` (the owner whose lease
+expired) and no `ingress_node_id`, since the successor does not know which
+node relays it. Optional `placement_attempts: [{unix, node_id, outcome,
+detail}]` (at most 8, oldest first; `outcome` is a `remote_placement` reason
+above) lists the nodes the coordinator asked before the worker.
+
+The worker reports the stream, so the facts live where it does. The worker's
+transcode session records the authenticated peer whose remote START created it
+(`via: remote_placement`, that peer as ingress), or the takeover that
+reproduced it; neither touches the START wire. The attempts are known only to
+the coordinator: the placement loop calls
+`internal_activity::record_stream_placement(session_id, worker_node_id,
+attempts)` once the worker answers, the coordinator's activity snapshot
+carries its 32 most recent as an optional `placements: [{session_id,
+worker_node_id, attempts}]` (`session_id` is the one-way log id), and the
+aggregating node joins them onto the worker's row with the same session id and
+worker. A takeover row never inherits the original placement's attempts.
+
+The Activity page draws each row as viewer's node → via → worker (worker
+highlighted), and the selected row lists Viewer's node, Worker, Why this
+worker (when attempts are known), Control (when the two differ), Started and
+the stream's cluster events. A row from a peer without these fields keeps the
+single "Serving node". Not yet produced: `source_forward` (a sharing source
+session does not record which node accepted the share, so its row carries no
+path rather than a false `local`) and `receiver_forward` (receiver starts are
+not deliveries); the placement loop's call to `record_stream_placement` lands
+after the server PR that owns that loop.
 
 *System capacity.* Settings › System gains an "Admission capacity" card above
 Resource ownership from the existing `resource_ownership.accounting.capacity`
