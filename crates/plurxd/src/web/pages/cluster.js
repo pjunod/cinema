@@ -42,6 +42,9 @@ let CLUSTER_RAIL_EXPANDED=[];
 // expansions, so a status repaint redraws them open; never written to storage,
 // and dropped when the operator leaves the section.
 let CLUSTER_OPEN_NODES=[];
+// Which Cluster features rows are expanded. Module state for the same reason:
+// a repaint redraws them open, and nothing is written to storage.
+let CLUSTER_OPEN_FEATURES=[];
 function forgetJoinToken(){ CLUSTER_TOKEN=null; CLUSTER_REFUSAL=null; CLUSTER_RAIL_EXPANDED=[]; }
 async function loadCluster(){
   const generation=PAGE_RENDER_GENERATION;
@@ -208,12 +211,20 @@ function clusterNodeDrawer(n,cluster,ops){
       : [["Snapshot",`<span class="clbad">unavailable</span>`]];
     snapshotRows.push(
       ["Streams owned",`${esc(String(sessions))} · ${media.drained?"drained":"draining"}`],
-      ["Placement",wire.eligible===null?unknown:wire.eligible?`<span class="clgood">eligible owner</span>`:`<span class="clwarn">not an owner: ${esc(wire.reason||"unknown")}</span>`],
+      ["Placement",clusterNodePlacementFact(n,ops,wire,unknown)],
       ["Transport",transportText],
       ["Direct play","unknown here — drain proxy connections separately"]);
     body=`${clusterNodeLedger("Membership",membership)}${clusterNodeLedger("Raft &amp; WAL",raftRows)}${clusterNodeLedger("Snapshot &amp; media",snapshotRows)}`;
   }
   return `<div class="cldrawer">${body}<div class="cldraweract">${clusterNodeActionsHtml(n,cluster,ops)}</div></div>`;
+}
+// A node that cannot admit work refuses every grant however eligible its
+// advertisement looks, so its own admission verdict comes first.
+function clusterNodePlacementFact(n,ops,wire,unknown){
+  const admission=wire.admission||PlurxClusterPanel.clusterNodeAdmission((SETTINGS_DATA||{}).clusterFeatures,ops,n.node_id);
+  const refused=PlurxClusterPanel.clusterAdmissionText(admission);
+  if(refused) return `<span class="clbad">Not an eligible worker: ${esc(refused)}</span>`;
+  return wire.eligible===null?unknown:wire.eligible?`<span class="clgood">eligible owner</span>`:`<span class="clwarn">not an owner: ${esc(wire.reason||"unknown")}</span>`;
 }
 // The action row. A blocked action shows its reason beside it; a blocked
 // expansion renders no expansion (its reason is its whole content).
@@ -365,14 +376,9 @@ function clusterSettingRows(){ return [
     line:"Start new streams on any compatible worker with spare capacity.",
     more:"Existing sessions keep their owner; new sessions can use another worker. Unknown performance measurements affect ranking only. Streams continue through their existing ingress proxy, so ingress bandwidth is still used. Requirements are advisory and never prevent saving.",
     item:"adaptive_remote_placement",reqs:[
-      ["remote_grant_policy","Cluster clock admits a cross-node grant","Adaptive create considers a peer when clock evidence supports the grant."],
-      ["remote_placements","Peer placement activity","Reports peer placements, refusals based on clock evidence, and fenced remote attempts."]],
-    checks:settings=>[
-      {title:"Peer protocol observations",status:settings.cluster_media_pool_ready?"met":"unmet",
-        evidence:settings.cluster_media_pool_ready?"met":"not fully met",
-        detail:"Compatible reachable peers are considered individually. A stale or older peer never disables the other workers."},
-      {title:"Worker resources",status:null,evidence:"checked for each start",
-        detail:"A selected worker needs the requested codecs, readable source, writable scratch space and an available hardware or CPU reservation."}]},
+      ["remote_grant_policy","Cluster clock admits a cross-node grant","Adaptive create considers a peer when clock evidence supports the grant."]],
+    chip:()=>clusterPlacementEvidenceNow().chip,
+    checks:(settings,readiness)=>clusterPlacementChecks(settings,readiness)},
   {id:"cluster-takeover-enabled",key:"cluster_session_takeover_enabled",title:"Session takeover",child:true,
     line:"Let another worker pick up an expired session."},
   {id:"bounded-catalogue-reads",key:"bounded_replica_reads",title:"Local catalogue reads",defaultOn:true,
@@ -407,6 +413,31 @@ function clusterSettingRows(){ return [
       ["cache_revocation_capability","Cache revocation","Every member of the exact committed configuration must prove the capability in its current heartbeat before cache-only recovery authorization opens."],
       ["recovery_receipt","Recovery receipt","Qualify the real-TLS 3 MiB transport matrix, acknowledged writes, and twenty learner plus twenty voter recovery cycles before fleet rollout."]]},
 ]; }
+// The placement row's checks. Worker resources and Peer placement activity
+// carry each node's own evidence from the features report (and, for
+// admission, the operations snapshot); without it they keep what an older
+// server reports — "checked for each start", and the readiness row.
+function clusterPlacementEvidenceNow(){
+  const data=SETTINGS_DATA||{};
+  const nodes=(data.cluster&&!data.cluster.unavailable&&data.cluster.nodes)||[];
+  return PlurxClusterPanel.clusterPlacementEvidence(data.clusterFeatures,data.clusterOps,nodes,clusterFeatureClock);
+}
+function clusterPlacementChecks(settings,readiness){
+  const evidence=clusterPlacementEvidenceNow();
+  const activityTitle="Peer placement activity";
+  const activityDetail="Placements, admission refusals, worker failures, clock skips and refused grants, counted on every node since it started.";
+  const reported=devReadinessRow(readiness,"adaptive_remote_placement","remote_placements");
+  return [
+    {title:"Peer protocol observations",status:settings.cluster_media_pool_ready?"met":"unmet",
+      evidence:settings.cluster_media_pool_ready?"met":"not fully met",
+      detail:"Compatible reachable peers are considered individually. A stale or older peer never disables the other workers."},
+    Object.assign({title:"Worker resources",status:null,evidence:"checked for each start",
+      detail:"A selected worker needs the requested codecs, readable source, writable scratch space, an available hardware or CPU reservation, and known admission capacity."},
+      evidence.worker||{}),
+    evidence.activity?Object.assign({title:activityTitle,detail:activityDetail},evidence.activity)
+      :{title:activityTitle,detail:activityDetail,status:reported?reported.status:null,evidence:devReadinessEvidence(reported,readiness)},
+  ];
+}
 function clusterBackupChecks(){ return {id:"cluster-backup",item:"cluster_backup",
   more:"Builds a consistent, checksummed archive from a voter snapshot. The destination controls scheduling directly: empty means no scheduled run. The checks are advisory and never prevent saving or invoking a backup. Restore first onto an isolated instance — a file that has never been restored is not recovery evidence.",
   reqs:[["destination","Existing absolute destination","The daemon must be able to write the configured directory."],
@@ -419,19 +450,20 @@ function clusterSettingChecks(row,settings,readiness){
     const found=devReadinessRow(readiness,row.item,reqId);
     return {title,detail,status:found?found.status:null,evidence:devReadinessEvidence(found,readiness)};
   });
-  return [...(row.checks?row.checks(settings):[]),...observed];
+  return [...(row.checks?row.checks(settings,readiness):[]),...observed];
 }
 // The chip and the text it opens. Both are drawn from the row definition, so
 // a readiness document arriving later redraws exactly these and never the
 // switches beside them.
 function clusterChecksChip(row,checks,readiness){
-  const chip=PlurxClusterPanel.clusterReadinessChip(row.checks?{}:readiness,checks);
+  const chip=(row.chip&&row.chip())||PlurxClusterPanel.clusterReadinessChip(row.checks?{}:readiness,checks);
   return `<span class="clchip${chip.tone?` ${chip.tone}`:""}">${esc(chip.label)}</span>`;
 }
 function clusterChecksMore(row,checks){
   const mark=status=>status==="met"?`<i class="clgood">✓</i>`:status==="unmet"?`<i class="clwarn">!</i>`:`<i class="muted">·</i>`;
   return `<p>${esc(row.more)}</p>${checks.map(check=>`<div class="clcheck">${mark(check.status)}<div><b>${esc(check.title)}</b>${
-    check.evidence?` <span>— ${esc(check.evidence)}</span>`:""}${check.detail?`<small>${esc(check.detail)}</small>`:""}</div></div>`).join("")}`;
+    check.evidence?` <span>— ${esc(check.evidence)}</span>`:""}${check.link?` <a href="#/settings/system">Settings › System</a>`:""}${
+    check.detail?`<small>${esc(check.detail)}</small>`:""}</div></div>`).join("")}`;
 }
 function clusterChecksHtml(row,settings,readiness){
   if(!row.more) return {chip:"",more:""};
@@ -542,4 +574,113 @@ async function retryClusterSettings(button){
     if(error&&error.status===401) throw error;
     if(settingsCurrent(generation,"cluster")) patchSettingsSecondaryError("cluster","settings",error);
   }
+}
+
+// ---- cluster features ------------------------------------------------------
+// GET /api/v1/cluster/features as a table: one row per cluster feature, one
+// column per node, each cell the server's state for that node now and its
+// counts since the node started (docs/cluster/CLUSTER-FEATURE-VISIBILITY.md).
+// The words and the arithmetic are PlurxClusterPanel's; this draws them and
+// keeps which rows are open. The banner has its own mount in the alert slot,
+// so the page says it before the tables do.
+function clusterFeatureClock(unix){
+  if(!unix) return "";
+  const at=new Date(Number(unix)*1000);
+  const time=at.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});
+  return at.toDateString()===new Date().toDateString()?time:`${at.toLocaleDateString([],{month:"short",day:"numeric"})} ${time}`;
+}
+function clusterFeaturesAlert(doc){
+  const banner=PlurxClusterPanel.clusterFeatureBanner(doc);
+  if(!banner) return `<div id="cluster-features-alert"></div>`;
+  const first=PlurxClusterPanel.clusterFeatureDefinition(banner.features[0]).name;
+  const blocked=banner.blockedNodes.map(id=>esc(clusterFeatureNodeLabel(doc,id)));
+  return `<div id="cluster-features-alert"><div class="clalert bad clfeatbanner" role="status"><div><b>${esc(banner.title)}</b>
+    <p>${esc(banner.body)}${banner.cause?` ${esc(banner.cause)}`:""}</p>
+    <p><button type="button" class="cllink" onclick='revealClusterFeature(${esc(JSON.stringify(banner.features[0]))})'>Show ${esc(first.toLowerCase())}</button>${
+      blocked.length?` · <a href="#/settings/system">Open Settings › System</a> on ${blocked.join(", ")}`:""}</p></div></div></div>`;
+}
+function clusterFeatureNodeLabel(doc,nodeId){
+  const node=((doc&&doc.nodes)||[]).find(row=>row.node_id===nodeId);
+  return (node&&(node.name||node.node_id))||nodeId;
+}
+function clusterFeatureDetailHtml(doc,featureId){
+  const detail=PlurxClusterPanel.clusterFeatureDetail(doc,featureId);
+  if(!detail) return "";
+  const bars=detail.reasons.map(r=>`<div class="clfreason"><span>${esc(r.label)}</span><span class="clfbar" aria-hidden="true"><span class="${r.tone}" style="width:${r.share}%"></span></span><span class="num">${esc(r.n.toLocaleString("en-US"))}</span></div>`).join("");
+  const recent=detail.recent.length
+    ? `<ol class="clfrecent">${detail.recent.map(r=>`<li><time datetime="${esc(new Date(r.unix*1000).toISOString())}">${esc(clusterFeatureClock(r.unix))}</time><span>${esc(r.text)}</span></li>`).join("")}</ol>`
+    : `<p class="muted">No refusals since start.</p>`;
+  const last=detail.lastSuccess
+    ? `Last success: <b>${esc(clusterFeatureClock(detail.lastSuccess.unix))}</b> on ${esc(detail.lastSuccess.node)}.`
+    : "No success since start.";
+  return `<div class="clfdetail"><div><h3>Outcomes since start, by reason</h3>${bars||`<p class="muted">Nothing counted yet.</p>`}
+      <p class="muted">Coordinator and worker sides both count.</p></div>
+    <div><h3>Recent refusals</h3>${recent}<p>${last}</p></div></div>`;
+}
+function clusterFeaturesSection(doc){
+  const head=small=>`<div class="clcardhead"><h2 id="cluster-features-title">Cluster features${small?`<small>${small}</small>`:""}</h2></div>`;
+  if(doc===undefined||doc===null)
+    return `<section class="clcard" id="cluster-features" aria-labelledby="cluster-features-title">${head("")}<div class="empty">Loading cluster features…</div></section>`;
+  // An older server has no report: say so in one line and draw nothing else.
+  if(doc.unsupported)
+    return `<div class="clnote" id="cluster-features">Cluster features are not shown: this server does not report them yet. They appear once every node runs a build with the feature report.</div>`;
+  if(doc.unavailable)
+    return `<section class="clcard" id="cluster-features" aria-labelledby="cluster-features-title">${head("")}<div class="clnote">Cluster features are unavailable: ${esc(doc.message||"request failed")}</div></section>`;
+  const nodes=doc.nodes||[];
+  const reporting=nodes.filter(n=>n.reachable!==false).length;
+  const observed=doc.generated_unix?`Observed ${esc(fmtAgo(doc.generated_unix))} · `:"";
+  const rows=PlurxClusterPanel.clusterFeatureRows(doc);
+  const columns=2+nodes.length;
+  const body=rows.map(row=>{
+    const open=CLUSTER_OPEN_FEATURES.indexOf(row.id)!==-1;
+    const id=esc(row.id);
+    return `<tr class="clfeatrow${row.bad?" bad":""}${open?" setopen":""}" id="clfeat-${id}">
+      <th scope="row"><button type="button" class="clfeatbtn" data-feature="${id}" aria-expanded="${open}" aria-controls="clfeatdetail-${id}" onclick="toggleClusterFeature(this)"><span class="clchev" aria-hidden="true">${open?"▾":"▸"}</span><span><span class="t">${esc(row.name)}</span>${row.what?`<span class="d">${esc(row.what)}</span>`:""}</span></button></th>
+      <td data-label="Setting" class="muted">${esc(row.setting)}</td>
+      ${row.cells.map((cell,index)=>`<td data-label="${esc(clusterFeatureNodeLabel(doc,nodes[index].node_id))}"><span class="clfpill ${cell.tone}">${esc(cell.label)}</span><span class="clfcount">${esc(cell.counts)}</span></td>`).join("")}</tr>
+    <tr class="clfeatdetail" id="clfeatdetail-${id}"${open?"":" hidden"}><td colspan="${columns}">${open?clusterFeatureDetailHtml(doc,row.id):""}</td></tr>`;
+  }).join("");
+  return `<section class="clcard" id="cluster-features" aria-labelledby="cluster-features-title">${head(`${observed}${reporting} of ${nodes.length} node${nodes.length===1?"":"s"} reporting`)}
+    <p class="clfeatintro">Every feature that uses more than one node. Each cell is that node’s state now and its outcomes since the node started. Select a feature for reasons and recent refusals.</p>
+    <div class="clfeatscroll"><table class="clfeattable"><thead><tr><th scope="col">Feature</th><th scope="col">Setting</th>${
+      nodes.map(n=>`<th scope="col">${esc(n.name||n.node_id)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>
+    <p class="clfeatlegend"><span class="clfpill bad">Red</span> on, refusals and no successes in ${esc(doc.window_seconds===3600?"the last hour":"the window")}. <span class="clfpill warn">Amber</span> some refusals, or falling back. <span class="clfpill idle">Idle</span> on and ready, not used since start. <span class="clfpill off">Not reporting</span> the node did not answer.</p></section>`;
+}
+// Opening a row is state, not a repaint: the detail is drawn in place from the
+// document already held, and the next repaint draws it open again.
+function toggleClusterFeature(button){
+  const id=button&&button.getAttribute("data-feature");
+  if(!id) return;
+  const open=CLUSTER_OPEN_FEATURES.indexOf(id)===-1;
+  CLUSTER_OPEN_FEATURES=open?CLUSTER_OPEN_FEATURES.concat([id]):CLUSTER_OPEN_FEATURES.filter(f=>f!==id);
+  const detail=document.getElementById("clfeatdetail-"+id);
+  if(detail){
+    if(open) detail.firstElementChild.innerHTML=clusterFeatureDetailHtml((SETTINGS_DATA||{}).clusterFeatures,id);
+    detail.hidden=!open;
+  }
+  const row=document.getElementById("clfeat-"+id);
+  if(row) row.classList.toggle("setopen",open);
+  button.setAttribute("aria-expanded",String(open));
+  const chev=button.querySelector(".clchev");
+  if(chev) chev.textContent=open?"▾":"▸";
+}
+// The banner's and the Maintenance card's "show": open the row and bring it
+// into view, without a route change that would reload the tab.
+function revealClusterFeature(id){
+  const button=id?document.querySelector(`.clfeatbtn[data-feature="${CSS.escape(id)}"]`):null;
+  if(button&&button.getAttribute("aria-expanded")!=="true") toggleClusterFeature(button);
+  const target=(button&&button.closest("tr"))||document.getElementById("cluster-features");
+  if(target&&target.scrollIntoView) target.scrollIntoView({block:"start"});
+  if(button) button.focus({preventScroll:true});
+}
+// A new report: redraw the banner, the section, and the placement row's
+// evidence in place. The settings card is a kept mount, so its switches and an
+// unsaved edit stay; only its chips and check text are redrawn.
+function patchClusterFeatures(){
+  const data=SETTINGS_DATA||{};
+  const alert=document.getElementById("cluster-features-alert");
+  if(alert) alert.outerHTML=clusterFeaturesAlert(data.clusterFeatures);
+  const section=document.getElementById("cluster-features");
+  if(section) section.outerHTML=clusterFeaturesSection(data.clusterFeatures);
+  patchClusterReadiness(data.developerReadiness||DEVELOPER_READINESS);
 }

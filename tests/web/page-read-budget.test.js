@@ -938,7 +938,8 @@ test("Settings loads only the active tab manifest", () => {
     users: { required: ["settings", "users"], secondary: [] },
     // Resource limits (saved capacity choices) come only from /settings.
     system: { required: ["sys"], secondary: ["https", "sourceLaunch", "settings"] },
-    cluster: { required: ["cluster"], secondary: ["clusterOps", "developerReadiness", "settings"] },
+    // The feature report fans out like the status, so it never holds the board.
+    cluster: { required: ["cluster"], secondary: ["clusterOps", "clusterFeatures", "developerReadiness", "settings"] },
     // Settings → Sharing lists pending invitations (approved redesign, 2026-11-28).
     sharing: { required: ["settings", "sharingStatus", "sharingImports", "sharingExports", "sharingInvitations"], secondary: ["developerReadiness"] },
     integrations: { required: ["settings", "trakt"], secondary: ["developerReadiness"] },
@@ -1771,7 +1772,7 @@ test("Settings executes exact required and secondary waves for every tab", async
     system:{required:["/system"],secondary:["/system/https","/developer/source-launch","/settings"]},
     // The cluster settings cards fill their own mount when /settings lands; the
     // health board never waits for it.
-    cluster:{required:["/cluster/nodes"],secondary:["/cluster/status","/developer/readiness","/settings","cluster-log"]},
+    cluster:{required:["/cluster/nodes"],secondary:["/cluster/status","/cluster/features","/developer/readiness","/settings","cluster-log"]},
     integrations:{required:["/settings","/trakt/status"],secondary:["/developer/readiness"]},
     remotes:{required:["/settings"],secondary:["/developer/readiness"]},
     // The switches paint from the settings snapshot; the advisory prerequisite
@@ -2117,7 +2118,9 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   // roster read was added on the status gate (2026-11-18) so "Nodes
   // reachable", the strip's verdict and the heartbeats follow a voter that
   // stops answering without a Refresh. That is the whole budget: one extra
-  // cheap read per gate, no new timer, no new endpoint.
+  // cheap read per gate, no new timer, no new endpoint. The cluster feature
+  // report (CLUSTER-FEATURE-VISIBILITY.md) rides the same gate: one more
+  // fan-out per fifteen seconds, never between.
   const PANEL = require("../../crates/plurxd/src/web/cluster-panel.js");
   const nodes = ["lab1", "lab2", "lab3"].map((host, index) => ({
     node_id: `node-${index + 1}`, hostname: host, raft_id: index + 1, role: "voter", is_voter: true,
@@ -2140,6 +2143,8 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
      const location={hash:"#/settings/cluster"};
      const settingsTab=()=>"cluster",settingsCurrent=()=>true,refreshLogs=async()=>{},refreshClusterLogs=async()=>{};
      const renderSettings=()=>{},cacheTrakt=(value)=>value,paintTrakt=()=>{};
+     const SETTINGS_ENDPOINTS={clusterFeatures:()=>api("/cluster/features")};
+     const patchClusterFeatures=()=>{};
      ${shippedSource("settingsClusterEnabled")}
      ${shippedSource("isSettingsRoute")}
      ${shippedSource("clusterOpsReceived")}
@@ -2160,7 +2165,8 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   )(
     (url) => {
       reads.push(url);
-      return Promise.resolve(JSON.parse(JSON.stringify(url === "/cluster/nodes" ? cluster : ops)));
+      return Promise.resolve(JSON.parse(JSON.stringify(url === "/cluster/nodes" ? cluster
+        : url === "/cluster/features" ? { generated_unix: clock.now, nodes: [], features: [] } : ops)));
     },
     PANEL,
     clock,
@@ -2175,7 +2181,8 @@ test("a healthy Cluster tab reads the roster and the status once per 15 s gate, 
   const count = (url) => reads.filter((read) => read === url).length;
   assert.equal(count("/cluster/status"), 4, "one fan-out per fifteen seconds");
   assert.equal(count("/cluster/nodes"), 4, "one roster read per gate on a healthy cluster, none between");
-  assert.equal(reads.length, 8, `no other read: ${reads.join(", ")}`);
+  assert.equal(count("/cluster/features"), 4, "one feature report per gate");
+  assert.equal(reads.length, 12, `no other read: ${reads.join(", ")}`);
 });
 
 main().catch((error) => {
