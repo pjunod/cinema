@@ -561,6 +561,8 @@ replacement = "every detached task requires ownership-catalog review; published 
 "crates/plurxd/src/transcode/manager/create.rs" = 2
 "crates/plurxd/src/transcode/manager/describe.rs" = 1
 "crates/plurxd/src/transcode/manager/maintenance.rs" = 1
+# One launch site owns each serial preview phase and retains its slot through settlement.
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd/src/transcode/manager/publication.rs" = 1
@@ -594,6 +596,8 @@ pattern = "\\.spawn\\(async move"
 kind = "structural_task_scan"
 replacement = "every new runtime-owned detached task requires ownership-catalog review; producer recovery moves only to the actor executor"
 [symbols.occurrences]
+# On the runtime, dropping the preview input holds its source and slot until close settles.
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child.rs" = 1
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 1
 "crates/plurxd/src/transcode/rolling/session.rs" = 1
@@ -3139,7 +3143,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurx-core/src/process/bounded/pause.rs" = 2
 "crates/plurx-core/src/process/contained_launch.rs" = 1
 "crates/plurx-core/src/process/fixed_probe.rs" = 7
-"crates/plurx-core/src/process/fixed_probe/tests.rs" = 7
+# One test collector stays gated after timeout to verify that the waiter joins it.
+"crates/plurx-core/src/process/fixed_probe/tests.rs" = 8
 "crates/plurx-core/src/process/observation.rs" = 1
 "crates/plurx-core/src/process/priority.rs" = 2
 "crates/plurx-core/src/scan/mod.rs" = 4
@@ -3369,6 +3374,7 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/transcode/manager/create.rs" = 2
 "crates/plurxd/src/transcode/manager/describe.rs" = 1
 "crates/plurxd/src/transcode/manager/maintenance.rs" = 1
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd/src/transcode/manager/publication.rs" = 1
@@ -4887,6 +4893,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/subtitle_translation/runtime.rs" = 1
 "crates/plurxd/src/telemetry/tests.rs" = 2
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child.rs" = 1
 "crates/plurxd/src/transcode/rolling/prepublication.rs" = 1
@@ -5092,7 +5099,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/fragindex/ride_along_tests.rs" = 8
 "crates/plurxd/src/fragindex/tests.rs" = 2
 # Main 7dfcde82b merge: main's media-pool fence test bounds its wait with one sleep and one timeout.
-"crates/plurxd/src/fragment_index_cluster.rs" = 2
+# The native CRA preview deadline bounds the media slot wait before the source open.
+"crates/plurxd/src/fragment_index_cluster.rs" = 3
 "crates/plurxd/src/fragment_index_cluster/tests/legacy_opener.rs" = 3
 "crates/plurxd/src/fragment_index_cluster/tests/timed_opener.rs" = 5
 "crates/plurxd/src/hdr10plus_generation.rs" = 1
@@ -5313,6 +5321,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/transcode/manager/create.rs" = 11
 "crates/plurxd/src/transcode/manager/describe.rs" = 2
 "crates/plurxd/src/transcode/manager/maintenance.rs" = 1
+# Two waits use the same deadline for the owned phase and clock reads. A test bounds slot reuse.
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 3
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd/src/transcode/manager/produce.rs" = 7
@@ -7740,6 +7750,8 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/subtitles/tests.rs" = 1
 "crates/plurxd/src/telemetry/tests.rs" = 1
 "crates/plurxd/src/transcode/content_encoding.rs" = 1
+# One bounded FFmpeg preview uses the held source and picture-clock descriptor.
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd/src/transcode/media_origin.rs" = 2
@@ -7999,6 +8011,8 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/trakt.rs" = 7
 "crates/plurxd/src/transcode/adaptive_attempts.rs" = 2
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
+# This runtime spawn settles the source. It launches no operating-system process.
+"crates/plurxd/src/transcode/manager/native_cra_resume.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 5
 "crates/plurxd/src/transcode/manager/publication.rs" = 2
 "crates/plurxd/src/transcode/manager/retained_recovery_tests.rs" = 1

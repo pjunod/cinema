@@ -899,6 +899,8 @@ pub struct DecodeFactSource {
     /// The observation delays; see [`DecodeFactSourceHooks`]. Shared by
     /// clones, since a clone is the same source.
     hooks: Arc<dyn DecodeFactSourceHooks>,
+    /// The caller owns an admission that must outlive the collector.
+    join_collection: bool,
 }
 
 impl DecodeFactSource {
@@ -916,6 +918,7 @@ impl DecodeFactSource {
             expected_frame_key: None,
             source_service: None,
             hooks: Arc::new(NoopDecodeFactSourceHooks),
+            join_collection: false,
         }
     }
 
@@ -925,6 +928,21 @@ impl DecodeFactSource {
     ) -> Self {
         self.source_service = service;
         self
+    }
+
+    /// Join the cancelled collector before reporting a collection deadline.
+    /// Use this when the caller owns admission and can bound its own waiter.
+    pub fn with_joined_collection(mut self, join: bool) -> Self {
+        self.join_collection = join;
+        self
+    }
+
+    fn joins_collection(&self) -> bool {
+        self.join_collection
+            || self
+                .source_service
+                .as_ref()
+                .is_some_and(|service| service.must_join())
     }
 
     #[cfg(test)]
@@ -6334,10 +6352,7 @@ impl DecodeFactCache {
         #[cfg(target_os = "linux")]
         let owned_control = session_control.clone();
         let owned_metrics = Arc::clone(&self.metrics);
-        let must_join_source = source
-            .source_service
-            .as_ref()
-            .is_some_and(|service| service.must_join());
+        let must_join_source = source.joins_collection();
         // The task owns both the source descriptor and the singleflight
         // permit. Dropping or aborting this waiter cannot abandon a live child
         // or restore the shared source offset before kill/reap completes.
