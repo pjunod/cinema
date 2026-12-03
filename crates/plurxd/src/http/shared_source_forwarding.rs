@@ -1660,7 +1660,10 @@ fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiErr
                 Some(code) => (Reason::Failed, format!("owner refused the start: {code}")),
                 None => (
                     Reason::Failed,
-                    format!("owner answered the start with HTTP {}", response.status().as_u16()),
+                    format!(
+                        "owner answered the start with HTTP {}",
+                        response.status().as_u16()
+                    ),
                 ),
             };
             record_peer(Feature::SourceForward, reason, &detail, owner_node_id);

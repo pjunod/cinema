@@ -859,8 +859,8 @@ async fn prepare_claimed_adaptive_origin(
                 // O2 follows the actual ACK. W0 preceded that ACK, so fixing
                 // W0+floor(B_prepare-O2) can only shorten the original window.
                 // Strict original continuous health/epoch remains mandatory.
-                let allowance_ms = crate::media_pool::create_remote_grant(deadline)
-                    .map_err(|refusal| {
+                let allowance_ms =
+                    crate::media_pool::create_remote_grant(deadline).map_err(|refusal| {
                         adaptive_retry::original_grant_refusal(&owner_node_id, refusal)
                     })?;
                 remote_grant = Some(

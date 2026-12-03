@@ -62,8 +62,20 @@ fn registry_ids_and_reasons_are_the_contracts() {
 fn window_counts_only_the_last_hour_while_totals_keep_everything() {
     let recorder = Recorder::default();
     let feature = Feature::RemotePlacement;
-    recorder.record_at(T0, feature, Reason::AdmissionRefused, "memory capacity unknown", Some("node-b"));
-    recorder.record_at(T0 + 1800, feature, Reason::AdmissionRefused, "memory capacity unknown", Some("node-b"));
+    recorder.record_at(
+        T0,
+        feature,
+        Reason::AdmissionRefused,
+        "memory capacity unknown",
+        Some("node-b"),
+    );
+    recorder.record_at(
+        T0 + 1800,
+        feature,
+        Reason::AdmissionRefused,
+        "memory capacity unknown",
+        Some("node-b"),
+    );
     let early = recorder.cell(T0 + 1800, feature);
     assert_eq!(early.outcomes_window["admission_refused"], 2);
     // Just past an hour after the first: only the second is in the window.
@@ -72,7 +84,13 @@ fn window_counts_only_the_last_hour_while_totals_keep_everything() {
     assert_eq!(later.outcomes["admission_refused"], 2);
     assert_eq!(later.outcomes["placed"], 0);
     // A bucket reused a full window later restarts rather than accumulates.
-    recorder.record_at(T0 + 2 * WINDOW_SECONDS as i64, feature, Reason::AdmissionRefused, "x", None);
+    recorder.record_at(
+        T0 + 2 * WINDOW_SECONDS as i64,
+        feature,
+        Reason::AdmissionRefused,
+        "x",
+        None,
+    );
     let reused = recorder.cell(T0 + 2 * WINDOW_SECONDS as i64, feature);
     assert_eq!(reused.outcomes_window["admission_refused"], 1);
     assert_eq!(reused.outcomes["admission_refused"], 3);
@@ -83,13 +101,22 @@ fn the_refusal_ring_is_bounded_newest_first_and_skips_successes() {
     let recorder = Recorder::default();
     let feature = Feature::SourceForward;
     for offset in 0..(RING_ENTRIES as i64 + 8) {
-        recorder.record_at(T0 + offset, feature, Reason::Failed, "owner did not answer", Some("node-c"));
+        recorder.record_at(
+            T0 + offset,
+            feature,
+            Reason::Failed,
+            "owner did not answer",
+            Some("node-c"),
+        );
         recorder.record_at(T0 + offset, feature, Reason::Started, "", Some("node-c"));
     }
     let cell = recorder.cell(T0 + 100, feature);
     assert_eq!(cell.recent_refusals.len(), RING_ENTRIES);
     assert_eq!(cell.recent_refusals[0].unix, T0 + RING_ENTRIES as i64 + 7);
-    assert!(cell.recent_refusals.iter().all(|entry| entry.reason == "failed"));
+    assert!(cell
+        .recent_refusals
+        .iter()
+        .all(|entry| entry.reason == "failed"));
     assert_eq!(cell.last_success_unix, Some(T0 + RING_ENTRIES as i64 + 7));
     assert_eq!(cell.last_refusal_unix, Some(T0 + RING_ENTRIES as i64 + 7));
 }
@@ -98,7 +125,13 @@ fn the_refusal_ring_is_bounded_newest_first_and_skips_successes() {
 fn details_and_peer_ids_are_bounded_on_a_char_boundary() {
     let recorder = Recorder::default();
     let long = "é".repeat(MAX_DETAIL_BYTES);
-    recorder.record_at(T0, Feature::PeerFetch, Reason::Failed, &long, Some(&"n".repeat(500)));
+    recorder.record_at(
+        T0,
+        Feature::PeerFetch,
+        Reason::Failed,
+        &long,
+        Some(&"n".repeat(500)),
+    );
     let cell = recorder.cell(T0, Feature::PeerFetch);
     let entry = &cell.recent_refusals[0];
     assert!(entry.detail.len() <= MAX_DETAIL_BYTES);
@@ -120,17 +153,36 @@ fn state_follows_the_contract_rule() {
             .collect::<BTreeMap<_, _>>()
     };
     let rp = Feature::RemotePlacement;
-    assert_eq!(derive_state(rp, &on, true, &window(&[("admission_refused", 17)])), "cannot_admit");
     assert_eq!(
-        derive_state(rp, &on, true, &window(&[("placed", 1), ("worker_failed", 2)])),
+        derive_state(rp, &on, true, &window(&[("admission_refused", 17)])),
+        "cannot_admit"
+    );
+    assert_eq!(
+        derive_state(
+            rp,
+            &on,
+            true,
+            &window(&[("placed", 1), ("worker_failed", 2)])
+        ),
         "refusing_some"
     );
-    assert_eq!(derive_state(rp, &on, true, &window(&[("placed", 3)])), "working");
+    assert_eq!(
+        derive_state(rp, &on, true, &window(&[("placed", 3)])),
+        "working"
+    );
     assert_eq!(derive_state(rp, &on, true, &window(&[])), "idle");
-    assert_eq!(derive_state(rp, &off, true, &window(&[("admission_refused", 1)])), "off");
+    assert_eq!(
+        derive_state(rp, &off, true, &window(&[("admission_refused", 1)])),
+        "off"
+    );
     assert_eq!(derive_state(rp, &on, false, &window(&[])), "not_applicable");
     assert_eq!(
-        derive_state(Feature::ReplicaReads, &on, true, &window(&[("leader_fallback", 4)])),
+        derive_state(
+            Feature::ReplicaReads,
+            &on,
+            true,
+            &window(&[("leader_fallback", 4)])
+        ),
         "falling_back"
     );
     // The clock guard refusing is the guard working, not a broken feature.
@@ -166,7 +218,13 @@ fn an_unknown_ceiling_is_cannot_admit_and_unreadies_gated_features() {
 #[test]
 fn refusing_features_lists_cannot_admit_cells() {
     let recorder = Recorder::default();
-    recorder.record_at(T0, Feature::RemotePlacement, Reason::AdmissionRefused, "memory capacity unknown", Some("node-b"));
+    recorder.record_at(
+        T0,
+        Feature::RemotePlacement,
+        Reason::AdmissionRefused,
+        "memory capacity unknown",
+        Some("node-b"),
+    );
     recorder.record_at(T0, Feature::ControlRelay, Reason::Relayed, "", None);
     let local = local_features_from(&recorder, T0, "node-a".into(), None, facts);
     assert_eq!(refusing_features(&local), ["remote_placement"]);
@@ -181,7 +239,10 @@ fn ledger_refusals_name_their_dimension_and_whether_it_was_unknown() {
         ),
     );
     assert_eq!(
-        classify_ledger_refusal(Some(AdmissionRefusal::HardLimit(ResourceDimension::Cpu)), Some(&capacity)),
+        classify_ledger_refusal(
+            Some(AdmissionRefusal::HardLimit(ResourceDimension::Cpu)),
+            Some(&capacity)
+        ),
         (AdmissionDimension::Cpu, false)
     );
     assert_eq!(
@@ -192,10 +253,14 @@ fn ledger_refusals_name_their_dimension_and_whether_it_was_unknown() {
         plurx_core::process::observation::UnknownReason::InsufficientEvidence,
     );
     assert_eq!(
-        classify_ledger_refusal(Some(AdmissionRefusal::InsufficientEvidence), Some(&capacity)),
+        classify_ledger_refusal(
+            Some(AdmissionRefusal::InsufficientEvidence),
+            Some(&capacity)
+        ),
         (AdmissionDimension::Memory, true)
     );
-    let before = admission_refusal_count(AdmissionPath::LocalDirect, AdmissionDimension::Memory, true);
+    let before =
+        admission_refusal_count(AdmissionPath::LocalDirect, AdmissionDimension::Memory, true);
     record_admission_refusal(AdmissionPath::LocalDirect, AdmissionDimension::Memory, true);
     assert_eq!(
         admission_refusal_count(AdmissionPath::LocalDirect, AdmissionDimension::Memory, true),
@@ -209,14 +274,25 @@ fn ledger_refusals_name_their_dimension_and_whether_it_was_unknown() {
 #[test]
 fn every_registered_outcome_is_exported_with_fixed_labels() {
     let before = count(Feature::RemotePlacement, Reason::AdmissionRefused);
-    record_peer(Feature::RemotePlacement, Reason::AdmissionRefused, "memory capacity unknown", "node-b");
-    assert_eq!(count(Feature::RemotePlacement, Reason::AdmissionRefused), before + 1);
+    record_peer(
+        Feature::RemotePlacement,
+        Reason::AdmissionRefused,
+        "memory capacity unknown",
+        "node-b",
+    );
+    assert_eq!(
+        count(Feature::RemotePlacement, Reason::AdmissionRefused),
+        before + 1
+    );
     let text = prometheus();
     let series = text
         .lines()
         .filter(|line| line.starts_with("plurx_cluster_feature_outcomes_total{"))
         .count();
-    let expected = Feature::ALL.iter().map(|feature| feature.reasons().len()).sum::<usize>();
+    let expected = Feature::ALL
+        .iter()
+        .map(|feature| feature.reasons().len())
+        .sum::<usize>();
     assert_eq!(series, expected);
     assert!(text.contains(
         "plurx_cluster_feature_outcomes_total{feature=\"remote_placement\",reason=\"admission_refused\"}"
@@ -258,7 +334,13 @@ fn the_contract_example_round_trips() {
 #[test]
 fn assembly_keeps_unreachable_nodes_without_cells_and_marks_silent_features() {
     let recorder = Recorder::default();
-    recorder.record_at(T0, Feature::RemotePlacement, Reason::Placed, "", Some("node-b"));
+    recorder.record_at(
+        T0,
+        Feature::RemotePlacement,
+        Reason::Placed,
+        "",
+        Some("node-b"),
+    );
     let node_a = local_features_from(&recorder, T0, "node-a".into(), None, facts);
     let mut node_b = local_features_from(&Recorder::default(), T0, "node-b".into(), None, facts);
     // An older peer that does not know one feature, and knows a newer one.
@@ -280,7 +362,11 @@ fn assembly_keeps_unreachable_nodes_without_cells_and_marks_silent_features() {
     assert_eq!(assembled.window_seconds, WINDOW_SECONDS);
     assert_eq!(assembled.nodes.len(), 3);
     assert!(!assembled.nodes[2].reachable);
-    let ids = assembled.features.iter().map(|row| row.id.as_str()).collect::<Vec<_>>();
+    let ids = assembled
+        .features
+        .iter()
+        .map(|row| row.id.as_str())
+        .collect::<Vec<_>>();
     assert_eq!(ids[..12], Feature::ALL.map(Feature::id));
     assert_eq!(ids[12], "future_feature");
     for row in &assembled.features[..12] {

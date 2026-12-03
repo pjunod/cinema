@@ -294,7 +294,9 @@ pub(crate) fn count_window(feature: Feature, reason: Reason) -> u64 {
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
+        })
 }
 
 fn bounded(text: &str, limit: usize) -> String {
@@ -357,9 +359,9 @@ impl Recorder {
     }
 
     fn total(&self, feature: Feature, reason: Reason) -> u64 {
-        feature
-            .reason_slot(reason)
-            .map_or(0, |slot| self.totals[feature.index()][slot].load(Ordering::Relaxed))
+        feature.reason_slot(reason).map_or(0, |slot| {
+            self.totals[feature.index()][slot].load(Ordering::Relaxed)
+        })
     }
 
     /// This node's counters for one feature, before state derivation.
@@ -615,7 +617,11 @@ impl NodeAdmission {
         let unknown_dimensions = capacity
             .unknown_measured()
             .into_iter()
-            .map(|(dimension, _)| AdmissionDimension::from_resource(dimension).label().to_owned())
+            .map(|(dimension, _)| {
+                AdmissionDimension::from_resource(dimension)
+                    .label()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         Self {
             can_admit: unknown_dimensions.is_empty(),
@@ -799,9 +805,7 @@ fn feature_facts(state: &crate::state::AppState, feature: Feature) -> FeatureFac
     let applicable = match feature {
         // Adaptive placement and its worker grants run only where the
         // resource ledger exists.
-        Feature::RemotePlacement => {
-            cfg!(target_os = "linux") && state.resource_runtime.is_some()
-        }
+        Feature::RemotePlacement => cfg!(target_os = "linux") && state.resource_runtime.is_some(),
         _ => feature.instrumented(),
     };
     FeatureFacts {
@@ -828,7 +832,9 @@ fn local_features_from(
     admission: Option<NodeAdmission>,
     facts: impl Fn(Feature) -> FeatureFacts,
 ) -> LocalClusterFeatures {
-    let can_admit = admission.as_ref().is_none_or(|admission| admission.can_admit);
+    let can_admit = admission
+        .as_ref()
+        .is_none_or(|admission| admission.can_admit);
     let features = Feature::ALL
         .into_iter()
         .map(|feature| {
@@ -838,9 +844,7 @@ fn local_features_from(
             } = facts(feature);
             let counters = recorder.cell(now_unix, feature);
             let state = derive_state(feature, &setting, applicable, &counters.outcomes_window);
-            let ready = applicable
-                && setting.enabled
-                && (!feature.admission_gated() || can_admit);
+            let ready = applicable && setting.enabled && (!feature.admission_gated() || can_admit);
             LocalFeature {
                 id: feature.id().to_owned(),
                 cell: FeatureCell {
@@ -940,7 +944,11 @@ pub(crate) fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatur
     }
     for row in &mut rows {
         for local in &answered {
-            if !row.nodes.iter().any(|cell| cell.node_id == local.node.node_id) {
+            if !row
+                .nodes
+                .iter()
+                .any(|cell| cell.node_id == local.node.node_id)
+            {
                 row.nodes.push(FeatureCell {
                     node_id: local.node.node_id.clone(),
                     state: cell_state::NOT_REPORTING.to_owned(),

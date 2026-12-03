@@ -414,7 +414,10 @@ async fn grant_time_clock_refusal_retries_the_next_candidate_and_other_refusals_
     use axum::response::IntoResponse;
     use plurx_core::cluster::clock::ClockRefusal;
     assert!(matches!(
-        original_grant_refusal("node-b", RemoteGrantRefusal::ClusterClock(ClockRefusal::Unknown)),
+        original_grant_refusal(
+            "node-b",
+            RemoteGrantRefusal::ClusterClock(ClockRefusal::Unknown)
+        ),
         AdaptivePrepareFailure::Retry(_)
     ));
     assert!(matches!(
@@ -756,12 +759,18 @@ fn every_peer_refusal_counts_as_a_remote_placement_outcome() {
     let granted = || count(Feature::RemotePlacement, Reason::GrantRefused);
 
     let trial = br#"{"code":"adaptive_trial_refused","message":"refused"}"#;
-    let (before, metric) = (admission(), remote_placement_count(RemotePlacementOutcome::AdmissionRefused));
+    let (before, metric) = (
+        admission(),
+        remote_placement_count(RemotePlacementOutcome::AdmissionRefused),
+    );
     let _ = register_http_refusal("node-b", reqwest::StatusCode::SERVICE_UNAVAILABLE, trial);
     assert!(admission() > before);
     assert!(remote_placement_count(RemotePlacementOutcome::AdmissionRefused) > metric);
 
-    let (before, metric) = (failed(), remote_placement_count(RemotePlacementOutcome::Failed));
+    let (before, metric) = (
+        failed(),
+        remote_placement_count(RemotePlacementOutcome::Failed),
+    );
     let _ = register_http_refusal("node-b", reqwest::StatusCode::UNAUTHORIZED, b"");
     assert!(failed() > before);
     assert!(remote_placement_count(RemotePlacementOutcome::Failed) > metric);

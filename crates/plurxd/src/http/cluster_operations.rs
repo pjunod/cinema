@@ -2922,9 +2922,7 @@ fn cluster_feature_warnings(
             warning(
                 warnings,
                 "cluster_feature_refusing",
-                &format!(
-                    "{feature} refused every attempt in the last hour on this node{unknown}"
-                ),
+                &format!("{feature} refused every attempt in the last hour on this node{unknown}"),
                 Some(&status.node_id),
             );
         }

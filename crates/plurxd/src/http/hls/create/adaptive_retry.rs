@@ -153,7 +153,8 @@ pub(super) fn grant_http_refusal(
     body: &[u8],
 ) -> AdaptivePrepareFailure {
     let clock = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-        && refusal_code(body).as_deref() == Some(crate::media_sessions::ADAPTIVE_GRANT_CLOCK_REFUSED);
+        && refusal_code(body).as_deref()
+            == Some(crate::media_sessions::ADAPTIVE_GRANT_CLOCK_REFUSED);
     if !clock {
         record_worker_refusal(worker, "Grant", status, body);
     }
