@@ -52,12 +52,53 @@ pub(super) fn prepare_http_refusal(status: reqwest::StatusCode) -> AdaptivePrepa
     }
 }
 
+#[cfg(target_os = "linux")]
+tokio::task_local! {
+    /// Whether this Prepare's remote outcome was already counted.
+    static REMOTE_OUTCOME_RECORDED: std::cell::Cell<bool>;
+}
+
+/// Run one original Prepare and say whether a remote placement outcome was
+/// counted inside it, so the caller counts any other failure exactly once.
+#[cfg(target_os = "linux")]
+pub(in crate::http::hls) async fn tracking_remote_outcome<F: std::future::Future>(
+    prepare: F,
+) -> (F::Output, bool) {
+    REMOTE_OUTCOME_RECORDED
+        .scope(std::cell::Cell::new(false), async move {
+            let output = prepare.await;
+            (output, REMOTE_OUTCOME_RECORDED.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+#[cfg(target_os = "linux")]
+fn record_remote(
+    outcome: crate::media_pool::RemotePlacementOutcome,
+    worker: &str,
+    detail: &str,
+) {
+    let _ = REMOTE_OUTCOME_RECORDED.try_with(|recorded| recorded.set(true));
+    crate::media_pool::record_remote_placement(outcome, worker, detail);
+}
+
 /// The worker's typed refusal code, when its body carries one.
 #[cfg(target_os = "linux")]
 fn refusal_code(body: &[u8]) -> Option<String> {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()?
         .get("code")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The typed trial refusal's reason (`unknown_memory`, `cooldown`, ...), so
+/// an operator sees which policy refused, not only that one did.
+#[cfg(target_os = "linux")]
+fn refusal_reason(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()?
+        .get("reason")?
         .as_str()
         .map(str::to_owned)
 }
@@ -83,15 +124,16 @@ fn record_worker_refusal(worker: &str, stage: &str, status: reqwest::StatusCode,
         RemotePlacementOutcome::Failed
     };
     let detail = match code.as_deref() {
-        Some(crate::media_sessions::ADAPTIVE_TRIAL_REFUSED) => {
-            format!("worker resource admission refused {stage}")
-        }
+        Some(crate::media_sessions::ADAPTIVE_TRIAL_REFUSED) => match refusal_reason(body) {
+            Some(reason) => format!("worker resource admission refused {stage}: {reason}"),
+            None => format!("worker resource admission refused {stage}"),
+        },
         Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED) => {
             format!("worker processed capacity refused {stage}")
         }
         _ => format!("worker answered {stage} with HTTP {}", status.as_u16()),
     };
-    crate::media_pool::record_remote_placement(outcome, worker, &detail);
+    record_remote(outcome, worker, &detail);
 }
 
 /// A peer answered Register with a refusal: counted, then classified by
@@ -110,7 +152,7 @@ pub(super) fn register_http_refusal(
 /// receipt was invalid or the original deadline passed): "Worker failed".
 #[cfg(target_os = "linux")]
 pub(super) fn record_worker_failure(worker: &str, detail: &str) {
-    crate::media_pool::record_remote_placement(
+    record_remote(
         crate::media_pool::RemotePlacementOutcome::Failed,
         worker,
         detail,
@@ -129,7 +171,7 @@ pub(super) fn original_grant_refusal(
     let error = ApiError::ServiceUnavailable(refusal.to_string());
     match refusal {
         crate::media_pool::RemoteGrantRefusal::ClusterClock(_) => {
-            crate::media_pool::record_remote_placement(
+            record_remote(
                 crate::media_pool::RemotePlacementOutcome::GrantRefused,
                 worker,
                 "cluster clock could not grant the original attempt",
@@ -184,7 +226,7 @@ pub(super) fn grant_http_refusal(
     if !clock {
         return prepare_http_refusal(status);
     }
-    crate::media_pool::record_remote_placement(
+    record_remote(
         crate::media_pool::RemotePlacementOutcome::GrantRefused,
         worker,
         "worker could not prove the original grant on its cluster clock",

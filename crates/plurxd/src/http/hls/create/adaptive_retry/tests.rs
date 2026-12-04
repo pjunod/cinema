@@ -799,3 +799,15 @@ fn every_peer_refusal_counts_as_a_remote_placement_outcome() {
     let _ = original_grant_refusal("node-b", crate::media_pool::RemoteGrantRefusal::Spent);
     assert!(failed() > before);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_prepare_counts_its_remote_outcome_exactly_once() {
+    let (_, recorded) = tracking_remote_outcome(async {
+        record_worker_failure("node-b", "worker's registration receipt is invalid");
+    })
+    .await;
+    assert!(recorded, "a classified refusal marks the Prepare as counted");
+    let (_, recorded) = tracking_remote_outcome(async {}).await;
+    assert!(!recorded, "an unclassified failure is left for the caller to count");
+}

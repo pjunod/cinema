@@ -539,6 +539,84 @@ pub(crate) fn record_admission_refusal(
     unknown: bool,
 ) {
     ADMISSION_REFUSALS[admission_slot(path, dimension, unknown)].fetch_add(1, Ordering::Relaxed);
+    ADMISSION_WINDOW.record_at(unix_now());
+}
+
+/// Every local admission refusal on this node, in minute buckets over the
+/// window, with the first and last refusal time each bucket saw.
+#[derive(Clone, Copy, Default)]
+struct RefusalBucket {
+    minute: u64,
+    count: u64,
+    first_unix: i64,
+    last_unix: i64,
+}
+
+#[derive(Default)]
+pub(crate) struct AdmissionWindow {
+    buckets: Mutex<[RefusalBucket; BUCKETS]>,
+}
+
+static ADMISSION_WINDOW: LazyLock<AdmissionWindow> = LazyLock::new(AdmissionWindow::default);
+
+/// Local admission refusals in the window: how many, and the first and
+/// last time one happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RefusalWindow {
+    pub count: u64,
+    pub first_unix: Option<i64>,
+    pub last_unix: Option<i64>,
+}
+
+impl AdmissionWindow {
+    pub(crate) fn record_at(&self, now_unix: i64) {
+        let minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
+        let Ok(mut buckets) = self.buckets.lock() else {
+            return;
+        };
+        let bucket = &mut buckets[(minute % BUCKETS as u64) as usize];
+        if bucket.minute != minute || bucket.count == 0 {
+            *bucket = RefusalBucket {
+                minute,
+                count: 0,
+                first_unix: now_unix,
+                last_unix: now_unix,
+            };
+        }
+        bucket.count += 1;
+        bucket.first_unix = bucket.first_unix.min(now_unix);
+        bucket.last_unix = bucket.last_unix.max(now_unix);
+    }
+
+    pub(crate) fn summary(&self, now_unix: i64) -> RefusalWindow {
+        let now_minute = u64::try_from(now_unix).unwrap_or(0) / BUCKET_SECONDS;
+        let oldest = now_minute.saturating_sub(BUCKETS as u64 - 1);
+        let mut window = RefusalWindow {
+            count: 0,
+            first_unix: None,
+            last_unix: None,
+        };
+        let Ok(buckets) = self.buckets.lock() else {
+            return window;
+        };
+        for bucket in buckets
+            .iter()
+            .filter(|bucket| bucket.count > 0 && bucket.minute >= oldest && bucket.minute <= now_minute)
+        {
+            window.count += bucket.count;
+            window.first_unix = Some(
+                window
+                    .first_unix
+                    .map_or(bucket.first_unix, |first| first.min(bucket.first_unix)),
+            );
+            window.last_unix = Some(
+                window
+                    .last_unix
+                    .map_or(bucket.last_unix, |last| last.max(bucket.last_unix)),
+            );
+        }
+        window
+    }
 }
 
 pub(crate) fn admission_refusal_count(
@@ -550,8 +628,10 @@ pub(crate) fn admission_refusal_count(
 }
 
 /// Classify a ledger refusal against the capacity it was checked against:
-/// a named hard limit is that dimension; anything else on a node with an
-/// Unknown ceiling is the first Unknown dimension; otherwise the ledger.
+/// a named hard limit is that dimension; missing evidence (typed or
+/// untyped) on a node with an Unknown ceiling is the first Unknown
+/// dimension; every other typed refusal (unavailable, full, stale, ...) is
+/// the ledger itself.
 pub(crate) fn classify_ledger_refusal(
     refusal: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
     capacity: Option<&plurx_core::adaptive_resources::ResourceCapacity>,
@@ -565,6 +645,9 @@ pub(crate) fn classify_ledger_refusal(
                 .any(|(unknown, _)| *unknown == dimension)
         });
         return (AdmissionDimension::from_resource(dimension), unknown);
+    }
+    if !matches!(refusal, None | Some(AdmissionRefusal::InsufficientEvidence)) {
+        return (AdmissionDimension::Ledger, false);
     }
     match capacity.and_then(|capacity| capacity.unknown_measured().first().copied()) {
         Some((dimension, _)) => (AdmissionDimension::from_resource(dimension), true),
@@ -608,6 +691,40 @@ pub(crate) struct NodeAdmission {
     pub can_admit: bool,
     #[serde(default)]
     pub unknown_dimensions: Vec<String>,
+    /// Local starts this node's admission refused in the last
+    /// `window_seconds` (all paths of `plurx_admission_refusals_total`).
+    /// Filled only by the features endpoint, never in media-pool snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusals_window: Option<u64>,
+    /// The first of those refusals, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_refusal_unix: Option<i64>,
+    /// The last of those refusals, when there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal_unix: Option<i64>,
+}
+
+/// A short code-written sentence naming why a node cannot admit, for a
+/// refusal's `detail`: `memory capacity unknown`, or the ledger.
+pub(crate) fn admission_detail(admission: &NodeAdmission) -> String {
+    if admission.unknown_dimensions.is_empty() {
+        "resource ledger unreadable".to_owned()
+    } else {
+        format!(
+            "{} capacity unknown",
+            admission.unknown_dimensions.join(", ")
+        )
+    }
+}
+
+impl NodeAdmission {
+    /// This verdict with the node's windowed admission refusals attached.
+    pub(crate) fn with_refusals(mut self, window: RefusalWindow) -> Self {
+        self.refusals_window = Some(window.count);
+        self.first_refusal_unix = window.first_unix;
+        self.last_refusal_unix = window.last_unix;
+        self
+    }
 }
 
 impl NodeAdmission {
@@ -626,9 +743,24 @@ impl NodeAdmission {
         Self {
             can_admit: unknown_dimensions.is_empty(),
             unknown_dimensions,
+            ..Self::default()
         }
     }
 }
+
+/// Bring the ledger's capacity sample up to date before it is advertised.
+/// Admission attempts refresh it too, but a node that is not offered work
+/// (because its last sample was Unknown) would otherwise never re-measure
+/// and stay excluded on a stale verdict. The observer caches a fresh sample,
+/// so this is cheap when one exists; the deadline bounds a slow probe.
+pub(crate) async fn refresh_admission(state: &crate::state::AppState) {
+    if let Some(runtime) = state.resource_runtime.as_ref() {
+        let deadline = std::time::Instant::now() + ADMISSION_REFRESH_BUDGET;
+        let _ = runtime.refresh_admission_capacity(deadline).await;
+    }
+}
+
+const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// This node's admission verdict from its resource ledger.
 pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
@@ -636,10 +768,7 @@ pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmi
     Some(match runtime.accounting() {
         Ok(snapshot) => NodeAdmission::from_capacity(&snapshot.capacity),
         // An unreadable ledger admits nothing; there is no dimension to name.
-        Err(_) => NodeAdmission {
-            can_admit: false,
-            unknown_dimensions: Vec::new(),
-        },
+        Err(_) => NodeAdmission::default(),
     })
 }
 
@@ -669,6 +798,13 @@ impl FeatureSetting {
         Self {
             kind: "always".into(),
             enabled: true,
+            value: None,
+        }
+    }
+    fn toggle(enabled: bool) -> Self {
+        Self {
+            kind: "toggle".into(),
+            enabled,
             value: None,
         }
     }
@@ -797,8 +933,41 @@ struct FeatureFacts {
     applicable: bool,
 }
 
-fn feature_facts(state: &crate::state::AppState, feature: Feature) -> FeatureFacts {
+/// The operator toggles this build has for registry features, read once per
+/// answer. A feature with no toggle is `always` (or `enforced`).
+struct FeatureToggles {
+    remote_placement: bool,
+    session_takeover: bool,
+}
+
+async fn feature_toggles(state: &crate::state::AppState) -> FeatureToggles {
+    let on = |key: &'static str| async move {
+        state
+            .applied
+            .setting(key)
+            .await
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+    };
+    FeatureToggles {
+        remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,
+        session_takeover: on(plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED).await,
+    }
+}
+
+fn feature_facts(
+    state: &crate::state::AppState,
+    toggles: &FeatureToggles,
+    feature: Feature,
+) -> FeatureFacts {
     let setting = match feature {
+        Feature::RemotePlacement => FeatureSetting::toggle(toggles.remote_placement),
+        // Takeover moves a session onto a remote worker, so it needs both.
+        Feature::SessionTakeover => {
+            FeatureSetting::toggle(toggles.session_takeover && toggles.remote_placement)
+        }
         Feature::ClockGuard => FeatureSetting::enforced(),
         _ => FeatureSetting::always(),
     };
@@ -815,13 +984,16 @@ fn feature_facts(state: &crate::state::AppState, feature: Feature) -> FeatureFac
 }
 
 /// This node's answer for itself.
-pub(crate) fn local_features(state: &crate::state::AppState) -> LocalClusterFeatures {
+pub(crate) async fn local_features(state: &crate::state::AppState) -> LocalClusterFeatures {
+    let now = unix_now();
+    let toggles = feature_toggles(state).await;
     local_features_from(
         &RECORDER,
-        unix_now(),
+        now,
         state.node_id.clone(),
-        local_admission(state),
-        |feature| feature_facts(state, feature),
+        local_admission(state)
+            .map(|admission| admission.with_refusals(ADMISSION_WINDOW.summary(now))),
+        |feature| feature_facts(state, &toggles, feature),
     )
 }
 
@@ -843,7 +1015,13 @@ fn local_features_from(
                 applicable,
             } = facts(feature);
             let counters = recorder.cell(now_unix, feature);
-            let state = derive_state(feature, &setting, applicable, &counters.outcomes_window);
+            let mut state = derive_state(feature, &setting, applicable, &counters.outcomes_window);
+            // A node that cannot admit refuses every gated attempt, and peers
+            // stop offering it work, so its counters may stay empty: its own
+            // verdict is the evidence.
+            if feature.admission_gated() && !can_admit && applicable && setting.enabled {
+                state = cell_state::CANNOT_ADMIT;
+            }
             let ready = applicable && setting.enabled && (!feature.admission_gated() || can_admit);
             LocalFeature {
                 id: feature.id().to_owned(),

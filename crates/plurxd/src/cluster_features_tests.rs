@@ -213,6 +213,54 @@ fn an_unknown_ceiling_is_cannot_admit_and_unreadies_gated_features() {
     assert!(!cell_of(&local, Feature::RemotePlacement).ready);
     assert!(!cell_of(&local, Feature::SourceForward).ready);
     assert!(cell_of(&local, Feature::ControlRelay).ready);
+    // With no outcomes yet, the node's own verdict is the evidence.
+    assert_eq!(cell_of(&local, Feature::RemotePlacement).state, "cannot_admit");
+    assert_eq!(cell_of(&local, Feature::SourceForward).state, "cannot_admit");
+    assert_eq!(cell_of(&local, Feature::ControlRelay).state, "idle");
+}
+
+#[test]
+fn admission_refusals_window_counts_the_last_hour_with_first_and_last_times() {
+    let window = AdmissionWindow::default();
+    assert_eq!(
+        window.summary(T0),
+        RefusalWindow {
+            count: 0,
+            first_unix: None,
+            last_unix: None
+        }
+    );
+    window.record_at(T0 - 7200);
+    window.record_at(T0 - 600);
+    window.record_at(T0 - 590);
+    window.record_at(T0);
+    assert_eq!(
+        window.summary(T0),
+        RefusalWindow {
+            count: 3,
+            first_unix: Some(T0 - 600),
+            last_unix: Some(T0)
+        }
+    );
+    // A bucket reused an hour later forgets its earlier minute.
+    window.record_at(T0 + 3600);
+    assert_eq!(window.summary(T0 + 3600).count, 1);
+
+    let mut capacity = plurx_core::adaptive_resources::ResourceCapacity::from(
+        plurx_core::process::observation::Metric::Known(
+            plurx_core::adaptive_resources::ResourceVector::default(),
+        ),
+    );
+    capacity.memory_bytes = plurx_core::process::observation::Metric::Unknown(
+        plurx_core::process::observation::UnknownReason::InsufficientEvidence,
+    );
+    let admission = NodeAdmission::from_capacity(&capacity).with_refusals(window.summary(T0));
+    let json = serde_json::to_value(&admission).expect("admission");
+    assert_eq!(json["refusals_window"], 3);
+    assert_eq!(json["first_refusal_unix"], T0 - 600);
+    assert_eq!(json["last_refusal_unix"], T0);
+    let bare = serde_json::to_value(NodeAdmission::from_capacity(&capacity)).expect("bare");
+    assert!(bare.get("refusals_window").is_none());
 }
 
 #[test]
@@ -247,6 +295,14 @@ fn ledger_refusals_name_their_dimension_and_whether_it_was_unknown() {
     );
     assert_eq!(
         classify_ledger_refusal(Some(AdmissionRefusal::LedgerFull), Some(&capacity)),
+        (AdmissionDimension::Ledger, false)
+    );
+    capacity.memory_bytes = plurx_core::process::observation::Metric::Unknown(
+        plurx_core::process::observation::UnknownReason::InsufficientEvidence,
+    );
+    // An unavailable ledger is the ledger, even beside an Unknown ceiling.
+    assert_eq!(
+        classify_ledger_refusal(Some(AdmissionRefusal::Unavailable), Some(&capacity)),
         (AdmissionDimension::Ledger, false)
     );
     capacity.memory_bytes = plurx_core::process::observation::Metric::Unknown(

@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::{stream, StreamExt};
 
-use super::extract::AdminUser;
+use super::extract::CacheOnlyAdminUser;
 use super::peer_transport::{deadline_after, exact_auth_from_headers, PeerAuthMode};
 use crate::cluster::Purpose;
 use crate::cluster_features::{
@@ -28,8 +28,12 @@ const PEER_CONCURRENCY: usize = 8;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 
 /// `GET /api/v1/cluster/features` (admin).
-pub(crate) async fn features(_admin: AdminUser, State(state): State<AppState>) -> Response {
-    let local = local_features(&state);
+pub(crate) async fn features(
+    _admin: CacheOnlyAdminUser,
+    State(state): State<AppState>,
+) -> Response {
+    crate::cluster_features::refresh_admission(&state).await;
+    let local = local_features(&state).await;
     let peers = match state.cluster.directory().peers(Purpose::Operations).await {
         Ok(peers) => peers.all().to_vec(),
         // Without a roster there is no one to ask; this node still answers.
@@ -115,7 +119,8 @@ pub(crate) async fn local(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    let body = serde_json::to_vec(&local_features(&state))
+    crate::cluster_features::refresh_admission(&state).await;
+    let body = serde_json::to_vec(&local_features(&state).await)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if body.len() > MAX_RESPONSE_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);

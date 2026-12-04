@@ -2035,6 +2035,21 @@ impl MediaPool {
             .collect()
     }
 
+    /// One peer's fresh advertised admission, when it reported one.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn peer_admission(
+        &self,
+        node_id: &str,
+    ) -> Option<crate::cluster_features::NodeAdmission> {
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .filter(|cached| now <= cached.expires_at)
+            .and_then(|cached| cached.snapshot.admission.clone())
+    }
+
     /// Each peer with a fresh advertisement and the admission it reported
     /// (`None` from a node that predates the field or has no ledger).
     pub(crate) async fn peer_admissions(
@@ -3257,6 +3272,7 @@ async fn fetch_offer(
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
+    crate::cluster_features::refresh_admission(state).await;
     let admission = crate::cluster_features::local_admission(state);
     #[cfg(target_os = "linux")]
     let adaptive_worker_quote = {
@@ -4738,6 +4754,7 @@ mod tests {
             cached.snapshot.admission = Some(crate::cluster_features::NodeAdmission {
                 can_admit: false,
                 unknown_dimensions: vec!["memory".into()],
+                ..Default::default()
             })
         })
         .await;
@@ -4754,6 +4771,7 @@ mod tests {
             cached.snapshot.admission = Some(crate::cluster_features::NodeAdmission {
                 can_admit: true,
                 unknown_dimensions: Vec::new(),
+                ..Default::default()
             })
         })
         .await;

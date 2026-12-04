@@ -1620,15 +1620,19 @@ async fn route(
                 &wire,
                 deadline,
             );
-            let response = if clocked {
-                clock.answer(response).await??
+            let answered = if clocked {
+                clock
+                    .answer(response)
+                    .await
+                    .map_err(ApiError::from)
+                    .and_then(|inner| inner)
             } else {
-                response.await?
+                response.await
             };
-            let decoded = if response.status.is_success() {
-                decode_control(&response.body)
-            } else {
-                Err(unavailable())
+            let decoded = match answered {
+                Ok(response) if response.status.is_success() => decode_control(&response.body),
+                Ok(_) => Err(unavailable()),
+                Err(error) => Err(error),
             };
             if matches!(op, Operation::Start) {
                 record_forwarded_start(&authority.owner_node_id, &decoded);
@@ -1640,7 +1644,9 @@ async fn route(
 
 /// Count a Start this ingress forwarded to the source's owner as a
 /// `source_forward` outcome: the owner's typed capacity refusal is its
-/// admission; any other refusal or a missing answer is a failure.
+/// admission; a server-class refusal or a missing answer is a failure. A
+/// client-class answer (the title is unsupported, a conflict) means the
+/// forwarding worked and the owner judged the request, so it is not counted.
 fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiError>) {
     use crate::cluster_features::{record_peer, Feature, Reason};
     match decoded {
@@ -1657,6 +1663,7 @@ fn record_forwarded_start(owner_node_id: &str, decoded: &Result<Response, ApiErr
                     Reason::AdmissionRefused,
                     "owner refused the start for capacity".to_owned(),
                 ),
+                _ if response.status().is_client_error() => return,
                 Some(code) => (Reason::Failed, format!("owner refused the start: {code}")),
                 None => (
                     Reason::Failed,

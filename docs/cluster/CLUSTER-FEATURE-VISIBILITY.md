@@ -32,10 +32,20 @@ Prometheus label values.
 | `livetv_ownership` | Live TV ownership | always | `owned` (gauge), `no_tuner` state |
 | `activity_aggregation` | Activity aggregation | always | `reported`, `unreachable` |
 
-`admission_refused` always carries a `dimension` detail
-(`cpu|memory|handles|processes|kernel_tasks|scratch`) and, for an Unknown
-ceiling, `unknown: true`. A reason this table does not list is a code change
+An `admission_refused` detail names what refused: the node's Unknown
+dimension ("memory capacity unknown") or the worker's typed trial reason
+("worker resource admission refused Grant: unknown_memory"). The local metric
+below labels the dimension `cpu|memory|handles|processes|kernel_tasks|scratch`
+for a ceiling, `hardware` or `tuner` for a device, and `ledger` for a refusal
+by the ledger itself (unavailable, full, stale), with `unknown="true"` when
+that ceiling was Unknown. A reason this table does not list is a code change
 to this table first.
+
+*Settings.* This build reports `remote_placement` as a `toggle` (the
+media-pool remote placement setting) and `session_takeover` as a `toggle`
+(the takeover setting, which also needs remote placement), `clock_guard` as
+`enforced`, and every other feature as `always`. A toggle that is off makes
+the cell `off`.
 
 *Outcome recorder.* One process-wide recorder,
 `cluster_features::record(feature, reason, detail)`, holds per (feature,
@@ -59,7 +69,11 @@ plurx_admission_refusals_total{path,dimension,unknown}  # path: local_direct|cop
 
 and the node's `admission` verdict is its UI surface. The registry records the
 cluster side: the coordinator's `remote_placement` and the ingress's
-`source_forward` outcomes, each naming the peer.
+`source_forward` outcomes, each naming the peer. A forwarded Start that the
+owner answers with a client error (bad request, not found, forbidden) is the
+caller's mistake, not the feature's, and is not counted; the owner's typed
+capacity refusal (`sharing_start_capacity`, `sharing_body_capacity`) is
+`admission_refused`, and a transport error or server error is `failed`.
 
 Features this build does not yet instrument (`receiver_forward`,
 `shared_subtitles`, `replica_reads`, `clock_guard`, `livetv_ownership`)
@@ -88,7 +102,10 @@ only). One-voter mode answers with its own node only and does no peer polling.
   "window_seconds": 3600,
   "nodes": [{"node_id": "node-a", "name": "node-a", "reachable": true,
              "admission": {"can_admit": false,
-                           "unknown_dimensions": ["memory"]}}],
+                           "unknown_dimensions": ["memory"],
+                           "refusals_window": 17,
+                           "first_refusal_unix": 1764786400,
+                           "last_refusal_unix": 1764789720}}],
   "features": [{
     "id": "remote_placement",
     "setting": {"kind": "toggle", "enabled": true},
@@ -116,10 +133,21 @@ never a guess. `state` is one of `cannot_admit`, `working`, `idle`,
 `refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`,
 computed on the server: `cannot_admit` when the feature is enabled and
 `outcomes_window` holds refusals and no success; `refusing_some` when it holds
-both; `idle` when it holds neither.
+both; `idle` when it holds neither. An admission-gated feature
+(`remote_placement`, `source_forward`) on a node whose own `admission.can_admit`
+is false is `cannot_admit` whatever its counters say: peers stop offering it
+work, so its counters may stay empty, and its own verdict is the evidence.
+
+`nodes[].admission` is absent for a node with no resource ledger (macOS) or
+an older build: "not reported", not a refusal. `refusals_window`,
+`first_refusal_unix` and `last_refusal_unix` count this node's local
+admission refusals (every path of `plurx_admission_refusals_total`) in the
+window; they are absent from an older build.
 
 *Cluster readiness.* `RolloutVerdict` gains the warning code
-`cluster_feature_refusing` (one per feature and node in `cannot_admit`), and
+`cluster_feature_refusing` (one per feature and node in `cannot_admit`; the
+finding carries `node_id` and `feature`, the registry id, both optional for
+mixed-version readers), and
 the per-node operations snapshot gains `admission: {can_admit,
 unknown_dimensions}`. The Cluster page health tile reads that warning; the
 "Remote media placement" settings row turns its "Worker resources" and "Peer

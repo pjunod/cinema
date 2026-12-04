@@ -276,6 +276,10 @@ pub(crate) struct RolloutFinding {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_id: Option<String>,
+    /// The cluster-feature registry id a `cluster_feature_refusing` warning
+    /// is about; absent on every other finding and from older nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1391,9 +1395,12 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         transport: state.cluster.observations().local_transport(),
         media: media_drain_status(active_sessions, owned_work, drain),
         workers: state.peer_status_cache.cached_local_workers().map(Box::new),
-        admission: crate::cluster_features::local_admission(state),
+        admission: {
+            crate::cluster_features::refresh_admission(state).await;
+            crate::cluster_features::local_admission(state)
+        },
         refusing_features: crate::cluster_features::refusing_features(
-            &crate::cluster_features::local_features(state),
+            &crate::cluster_features::local_features(state).await,
         ),
     }
 }
@@ -2893,6 +2900,7 @@ fn blocker(findings: &mut Vec<RolloutFinding>, code: &str, message: &str, node_i
         code: code.to_owned(),
         message: message.to_owned(),
         node_id: node_id.map(str::to_owned),
+        feature: None,
     });
 }
 
@@ -2919,12 +2927,14 @@ fn cluster_feature_warnings(
                     )
                 })
                 .unwrap_or_default();
-            warning(
-                warnings,
-                "cluster_feature_refusing",
-                &format!("{feature} refused every attempt in the last hour on this node{unknown}"),
-                Some(&status.node_id),
-            );
+            warnings.push(RolloutFinding {
+                code: "cluster_feature_refusing".to_owned(),
+                message: format!(
+                    "{feature} refused every attempt in the last hour on this node{unknown}"
+                ),
+                node_id: Some(status.node_id.clone()),
+                feature: Some(feature.clone()),
+            });
         }
     }
 }

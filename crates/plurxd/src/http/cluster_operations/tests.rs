@@ -2336,6 +2336,7 @@ fn a_feature_that_only_refuses_warns_per_node_and_never_blocks() {
     status.admission = Some(crate::cluster_features::NodeAdmission {
         can_admit: false,
         unknown_dimensions: vec!["memory".to_owned()],
+        ..Default::default()
     });
     let node_id = status.node_id.clone();
     let healthy = rollout_verdict(&membership, &test_observations(&membership));
@@ -2350,6 +2351,12 @@ fn a_feature_that_only_refuses_warns_per_node_and_never_blocks() {
     assert_eq!(refusing.len(), 1);
     assert_eq!(refusing[0].node_id.as_deref(), Some(node_id.as_str()));
     assert!(refusing[0].message.contains("remote_placement"));
+    assert_eq!(refusing[0].feature.as_deref(), Some("remote_placement"));
+    assert!(verdict
+        .warnings
+        .iter()
+        .filter(|finding| finding.code != "cluster_feature_refusing")
+        .all(|finding| finding.feature.is_none()));
     assert!(refusing[0].message.contains("memory"));
 }
 
