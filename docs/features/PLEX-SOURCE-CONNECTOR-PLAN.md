@@ -318,7 +318,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   is disabled: its lifecycle and assignment generations move, which fences
   every session, locator and cached reply, and the admin imports the server
   again under its new epoch (T3a; simpler and fail-closed compared with
-  suspending assignments until re-confirmed). The record is owned by T3a's
+  suspending assignments until re-confirmed; pending owner review, §15). The record is owned by T3a's
   catalogue adapter and survives import deletion.
 - `FileRevision` = SHA-256 over `ratingKey`, `Media.id`, `Part.id`,
   `Part.key`, `Part.size`, `updatedAt`.
@@ -327,7 +327,9 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   list, yields `sharing_cursor_expired`. They are not signed: a cursor grants
   nothing, because library, parent and query are request fields checked
   against the viewer's assignment on every read, and a forged offset only
-  pages within what the viewer may already list (T3a).
+  pages within what the viewer may already list. The stamp hashes the
+  section's `contentChangedAt`, `scannedAt` and `updatedAt` (T3a; pending
+  owner review, §15).
 
 ### 6.2 Reads
 
@@ -350,11 +352,14 @@ Every reply passes the existing assignment re-filter. `Guid` `tmdb://` /
 ### 6.3 Artwork tokens
 
 A Plex server cannot issue Cinema's `SourceArtResource`, so for Plex imports
-**B issues** a new variant under its own receiver art key and a distinct
-domain (`plurx.sharing.plex-art.v1`) binding `(import, library, ratingKey,
-art kind, variant, version stamp = item updatedAt, expiry)`. B rebuilds the
-Plex path from those fields (`/library/metadata/{ratingKey}/{thumb|art}/{stamp}`)
-— no stored path, no lookup table. The variant has its own fixed decoded
+**B issues** the inner resource itself, in the Source layout, signed with its
+receiver file-locator key under a distinct domain (`plurx.sharing.plex-art.v1`)
+bound to B's identity. It binds the import's stored identity and grant,
+library, `ratingKey`, art kind, variant and expiry, so every existing art
+check applies unchanged. The art read fetches the item again, requires it to
+still be in that library, and transcodes its current
+`/library/metadata/{ratingKey}/{thumb|art}/{stamp}` — no stored path, no
+lookup table (T3a). The variant has its own fixed decoded
 layout next to the existing one (`sharing_artwork.rs` 139-158); clients
 already treat art URLs as opaque.
 

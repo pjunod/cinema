@@ -83,6 +83,12 @@ pub struct Section {
     pub uuid: Option<String>,
     #[serde(default)]
     pub updated_at: Option<i64>,
+    /// When the section was last scanned.
+    #[serde(default)]
+    pub scanned_at: Option<i64>,
+    /// A counter Plex moves when titles are added, changed or removed.
+    #[serde(default)]
+    pub content_changed_at: Option<i64>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]

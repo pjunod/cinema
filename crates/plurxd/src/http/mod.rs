@@ -3613,6 +3613,12 @@ pub(crate) fn source_actor_test_state() -> AppState {
     tests::test_state_without_router()
 }
 
+/// The router-free test state, for tests outside `http`.
+#[cfg(test)]
+pub(crate) fn test_app_state() -> AppState {
+    tests::test_app_with_state().1
+}
+
 /// Create an active Plex import linked to `linked_user_id` through the store,
 /// as the T3 admin route will. It turns Plex serving on.
 #[cfg(test)]

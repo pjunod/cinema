@@ -2391,6 +2391,15 @@ impl SharingManager {
         use crate::sharing_client::{PeerConnection, PeerError};
         tokio::time::timeout(Duration::from_secs(5), async {
             let summary = &import.summary;
+            if summary.kind == plurx_core::sharing::ImportKind::Plex {
+                let reader = crate::plex_source::reader::PlexReader::open(
+                    &self.plex, &self.key, state, import,
+                )
+                .await?;
+                let art = reader.artwork(state, &reference.source).await?;
+                self.ensure_current(state, summary).await?;
+                return Ok(art);
+            }
             let local = state
                 .store
                 .sharing_identity(clock_ms())

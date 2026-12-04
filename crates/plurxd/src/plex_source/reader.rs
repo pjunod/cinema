@@ -21,6 +21,7 @@ use plurx_core::secrets::PlexSecret;
 use plurx_core::sharing::{ImportSummary, SourceId, StoredImport};
 use plurx_core::sharing_catalogue::{
     CataloguePeerBatch, CataloguePeerBatchEntry, CataloguePeerPage, CatalogueSort, MetadataBatch,
+    SourceCatalogueItem,
 };
 use plurx_core::sharing_catalogue_details::{SourceItemDetails, SourceScopeFile, SourceScopeItem};
 use plurx_core::store::sharing_catalogue_source::SourceLibrary;
@@ -185,6 +186,19 @@ pub(crate) struct PageRequest<'r> {
     pub sort: CatalogueSort,
 }
 
+/// What changes when a section's titles do: Plex's content-change counter,
+/// last scan and settings time, hashed into one positive stamp. A section
+/// with none of them has stamp 0, and its cursors never expire.
+fn content_stamp(section: &Section) -> i64 {
+    let digest = Sha256::new()
+        .chain_update(b"plurx.plex.section-stamp.v1")
+        .chain_update(section.content_changed_at.unwrap_or(-1).to_be_bytes())
+        .chain_update(section.scanned_at.unwrap_or(-1).to_be_bytes())
+        .chain_update(section.updated_at.unwrap_or(-1).to_be_bytes())
+        .finalize();
+    i64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) & i64::MAX
+}
+
 /// Reads one Plex import's server with the import's own token.
 pub(crate) struct PlexReader<'a> {
     connections: &'a PlexConnections,
@@ -192,6 +206,10 @@ pub(crate) struct PlexReader<'a> {
     token: PlexToken,
     record: PlexImportRecord,
     summary: ImportSummary,
+    /// This receiver's locator key, which signs the Plex art resources
+    /// (plan §6.3). Absent until sharing purpose keys are installed; items
+    /// then list no art.
+    art_key: Option<plurx_core::sharing_file_locators::FileLocatorKey>,
 }
 
 impl<'a> PlexReader<'a> {
@@ -236,12 +254,159 @@ impl<'a> PlexReader<'a> {
         };
         let client =
             PmsClient::new(&info, &target, PMS_TIMEOUT).map_err(|error| peer(id, error))?;
+        let art_key = Self::art_key(key, state).await;
         Ok(Self {
             connections,
             client,
             token,
             record,
             summary: import.summary.clone(),
+            art_key,
+        })
+    }
+
+    async fn art_key(
+        key: &plurx_core::secrets::CredentialKey,
+        state: &AppState,
+    ) -> Option<plurx_core::sharing_file_locators::FileLocatorKey> {
+        let identity = state
+            .store
+            .sharing_identity(crate::state::clock_ms())
+            .await
+            .ok()?;
+        let envelope = state
+            .store
+            .receiver_file_locator_key(identity.server_id, identity.catalogue_epoch)
+            .await
+            .ok()??;
+        plurx_core::sharing_file_locators::FileLocatorKey::open(key, &identity, &envelope).ok()
+    }
+
+    /// The catalogue item for `m`, with the art resources this receiver
+    /// issues for it: poster variants from `thumb`, backdrops from `art`.
+    fn listed(&self, m: &Metadata, library: &SourceId) -> Option<SourceCatalogueItem> {
+        use plurx_core::sharing_artwork::{
+            artwork_expiry, ArtKind, ArtVariant, SourceArtReference, SourceArtwork,
+        };
+        let mut item = catalogue::item(m, library)?;
+        let (Some(key), Some(grant)) = (&self.art_key, self.summary.remote_grant_id) else {
+            return Some(item);
+        };
+        let now = crate::state::clock_ms();
+        let Ok(expires_at_ms) = artwork_expiry(now) else {
+            return Some(item);
+        };
+        let wanted = [
+            (m.thumb.is_some(), ArtKind::Poster, ArtVariant::W300),
+            (m.thumb.is_some(), ArtKind::Poster, ArtVariant::W500),
+            (m.thumb.is_some(), ArtKind::Poster, ArtVariant::W780),
+            (m.thumb.is_some(), ArtKind::Poster, ArtVariant::Original),
+            (m.art.is_some(), ArtKind::Backdrop, ArtVariant::W780),
+            (m.art.is_some(), ArtKind::Backdrop, ArtVariant::Original),
+        ];
+        for (present, kind, variant) in wanted {
+            if !present {
+                continue;
+            }
+            let reference = SourceArtReference {
+                server_id: self.summary.source_server_id,
+                catalogue_epoch: self.summary.catalogue_epoch,
+                grant_id: grant,
+                library_id: item.library_id.clone(),
+                item_id: item.item_id.clone(),
+                kind,
+                variant,
+                expires_at_ms,
+            };
+            if let Ok(resource) = key.issue_plex_art(&reference, now) {
+                item.art.push(SourceArtwork {
+                    kind,
+                    variant,
+                    resource,
+                });
+            }
+        }
+        Some(item)
+    }
+
+    /// One image for an art resource this receiver issued (plan §6.3). The
+    /// item is read again, so the image is the current one and the item must
+    /// still be in the library the resource names.
+    pub(crate) async fn artwork(
+        &self,
+        state: &AppState,
+        resource: &plurx_core::sharing_artwork::SourceArtResource,
+    ) -> Result<crate::sharing_client::PeerArtwork, PeerError> {
+        use plurx_core::sharing_artwork::{ArtKind, ArtVariant, MAX_ART_BYTES};
+        let key = self.art_key.as_ref().ok_or(PeerError::Unavailable)?;
+        let reference = key
+            .verify_plex_art(
+                resource,
+                self.summary.source_server_id,
+                self.summary.catalogue_epoch,
+                self.summary.remote_grant_id.ok_or(PeerError::Unavailable)?,
+                crate::state::clock_ms(),
+            )
+            .map_err(|_| PeerError::Authentication)?;
+        let page = self
+            .client
+            .item(&self.token, reference.item_id.as_str())
+            .await
+            .map_err(|e| self.fail(e))?
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        self.check_section(state, &page).await?;
+        let m = page
+            .items
+            .first()
+            .filter(|m| m.rating_key == reference.item_id.as_str())
+            .ok_or(PeerError::InvalidResponse)?;
+        if Self::library_of(m, &page).as_ref() != Some(&reference.library_id) {
+            return Err(PeerError::Authentication);
+        }
+        let (plex_kind, path) = match reference.kind {
+            ArtKind::Poster => ("thumb", m.thumb.as_deref()),
+            ArtKind::Backdrop => ("art", m.art.as_deref()),
+        };
+        // Only `/library/metadata/{ratingKey}/{thumb|art}/{stamp}` of this
+        // item is served, never an agent URL or another item's image.
+        let prefix = format!("/library/metadata/{}/{plex_kind}/", m.rating_key);
+        let stamp = path
+            .and_then(|p| p.strip_prefix(prefix.as_str()))
+            .and_then(|stamp| stamp.parse::<i64>().ok())
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        let (width, height) = match (reference.kind, reference.variant) {
+            (ArtKind::Poster, ArtVariant::W300) => (300, 450),
+            (ArtKind::Poster, ArtVariant::W500) => (500, 750),
+            (ArtKind::Poster, ArtVariant::W780) => (780, 1170),
+            (ArtKind::Poster, ArtVariant::Original) => (1000, 1500),
+            (ArtKind::Backdrop, ArtVariant::W300) => (300, 169),
+            (ArtKind::Backdrop, ArtVariant::W500) => (500, 281),
+            (ArtKind::Backdrop, ArtVariant::W780) => (780, 439),
+            (ArtKind::Backdrop, ArtVariant::Original) => (1920, 1080),
+        };
+        let (bytes, content_type) = self
+            .client
+            .artwork(&self.token, &m.rating_key, plex_kind, stamp, width, height)
+            .await
+            .map_err(|e| self.fail(e))?;
+        let mime = match content_type
+            .as_deref()
+            .and_then(|t| t.split(';').next())
+            .map(str::trim)
+        {
+            Some("image/jpeg") => "image/jpeg",
+            Some("image/png") => "image/png",
+            Some("image/webp") => "image/webp",
+            _ => return Err(PeerError::InvalidResponse),
+        };
+        if bytes.is_empty() || bytes.len() > MAX_ART_BYTES {
+            return Err(PeerError::InvalidResponse);
+        }
+        Ok(crate::sharing_client::PeerArtwork {
+            digest: Sha256::digest(&bytes).into(),
+            bytes: bytes.into(),
+            mime,
+            poster_revision: None,
         })
     }
 
@@ -257,10 +422,14 @@ impl<'a> PlexReader<'a> {
     async fn rotated(&self, state: &AppState) -> PeerError {
         tracing::warn!(target: "plurx::sharing", import = %self.summary.id,
             reason = "plex_server_rotated", "Plex server database changed; import disabled");
-        let _ = state
+        if let Err(error) = state
             .store
             .disable_share_import(self.summary.id, crate::state::clock_ms())
-            .await;
+            .await
+        {
+            tracing::warn!(target: "plurx::sharing", import = %self.summary.id, %error,
+                "could not disable the rotated Plex import; the next read retries");
+        }
         PeerError::Unavailable
     }
 
@@ -315,7 +484,7 @@ impl<'a> PlexReader<'a> {
         if observation.rotated || observation.next.epoch != self.summary.catalogue_epoch {
             if observation.rotated {
                 let members = Self::plex_members(state).await?;
-                let _ = state
+                if let Err(error) = state
                     .store
                     .record_plex_server_epoch(
                         client,
@@ -324,7 +493,11 @@ impl<'a> PlexReader<'a> {
                         crate::state::clock_ms(),
                         members.as_ref(),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(target: "plurx::sharing", import = %self.summary.id, %error,
+                        "could not record the rotated Plex server epoch");
+                }
             }
             return Err(self.rotated(state).await);
         }
@@ -353,8 +526,10 @@ impl<'a> PlexReader<'a> {
 
     /// A PMS answer's section is still the one recorded for this epoch.
     async fn check_section(&self, state: &AppState, page: &MetadataPage) -> Result<(), PeerError> {
+        // An answer that does not name its section cannot be checked against
+        // the epoch: fold the sections in, which still refuses a rotation.
         let (Some(section), Some(uuid)) = (page.section_id, page.section_uuid.as_deref()) else {
-            return Ok(());
+            return self.sections(state).await.map(|_| ());
         };
         let recorded = state
             .store
@@ -435,11 +610,15 @@ impl<'a> PlexReader<'a> {
             .chain_update([0])
             .chain_update(q)
             .chain_update([0])
-            .chain_update(format!("{plex_sort:?}"))
+            .chain_update(match plex_sort {
+                ListSort::Title => "title",
+                ListSort::AddedDesc => "added",
+                ListSort::YearDesc => "year",
+            })
             .finalize()[..8]
             .try_into()
             .expect("eight bytes");
-        let stamp = section.updated_at.unwrap_or(0);
+        let stamp = content_stamp(section);
         let start = cursor_in
             .map(|c| parse_cursor(c, &query, stamp))
             .transpose()?
@@ -481,7 +660,7 @@ impl<'a> PlexReader<'a> {
             items: page
                 .items
                 .iter()
-                .filter_map(|m| catalogue::item(m, library))
+                .filter_map(|m| self.listed(m, library))
                 .collect(),
             next_cursor: more.then(|| cursor(&query, next, stamp)),
             catalogue_revision: stamp,
@@ -515,8 +694,12 @@ impl<'a> PlexReader<'a> {
             .filter(|m| m.rating_key == item.as_str())
             .ok_or(PeerError::InvalidResponse)?;
         let library = Self::library_of(m, &page).ok_or(PeerError::InvalidResponse)?;
-        catalogue::details(m, &library)
-            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))
+        let mut details = catalogue::details(m, &library)
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        if let Some(listed) = self.listed(m, &library) {
+            details.item.art = listed.art;
+        }
+        Ok(details)
     }
 
     pub(crate) async fn batch(
@@ -530,21 +713,9 @@ impl<'a> PlexReader<'a> {
             .items(&self.token, &keys)
             .await
             .map_err(|e| self.fail(e))?;
-        // Each item names its own section; fold any unseen one first.
-        let recorded = state
-            .store
-            .plex_server_epoch(&self.record.client_identifier)
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
-        if found.iter().any(|m| {
-            m.library_section_id.is_some_and(|s| {
-                !recorded
-                    .as_ref()
-                    .is_some_and(|r| r.sections.contains_key(&s.to_string()))
-            })
-        }) {
-            self.sections(state).await?;
-        }
+        // Batch answers carry no section UUID per item: fold the sections in,
+        // which refuses a rotated server before any item is mapped.
+        self.sections(state).await?;
         Ok(CataloguePeerBatch {
             items: batch
                 .item_ids
@@ -557,7 +728,7 @@ impl<'a> PlexReader<'a> {
                         .and_then(|m| {
                             let library =
                                 SourceId::parse(&m.library_section_id?.to_string()).ok()?;
-                            catalogue::item(m, &library)
+                            self.listed(m, &library)
                         }),
                 })
                 .collect(),
@@ -663,6 +834,20 @@ mod tests {
         let fake = Fake::default();
         let app =
             axum::Router::new()
+                .without_v07_checks()
+                .route(
+                    "/photo/:/transcode",
+                    get(|h: HeaderMap| async move {
+                        if h.get("x-plex-token").is_none_or(|v| v != "server-token") {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        (
+                            [("content-type", "image/jpeg")],
+                            vec![0xff, 0xd8, 0xff, 0xd9],
+                        )
+                            .into_response()
+                    }),
+                )
                 .route(
                     "/library/sections",
                     get(|State(f): State<Fake>, h: HeaderMap| async move {
@@ -709,7 +894,37 @@ mod tests {
 
     #[tokio::test]
     async fn plex_imports_answer_catalogue_reads_and_disable_on_a_rebuilt_server() {
-        let state = crate::http::source_actor_test_state();
+        // A file-backed store, so the receiver's locator key (which signs
+        // Plex art) can be installed as coordinated activation would.
+        let directory = tempfile::tempdir().expect("fixture directory");
+        let path = directory.path().join("receiver.sqlite");
+        let store: Arc<dyn plurx_core::store::Store> =
+            Arc::new(plurx_core::store::SqliteStore::open(&path).expect("store"));
+        let mut state = crate::http::test_app_state();
+        state.store = store.clone();
+        state.catalogue = plurx_core::store::CatalogueReader::authority(store);
+        let local = state.store.sharing_identity(1000).await.expect("identity");
+        let envelope = plurx_core::sharing_file_locators::FileLocatorKey::generate_sealed(
+            &state.sharing.key,
+            &local,
+        )
+        .expect("key");
+        let writer = rusqlite::Connection::open(&path).expect("writer");
+        writer
+            .execute_batch(
+                plurx_core::store::sharing_file_locators::CANDIDATE_FILE_LOCATOR_KEY_SCHEMA,
+            )
+            .expect("key schema");
+        writer
+            .execute(
+                "INSERT INTO sharing_file_locator_keys VALUES(1,?1,?2,?3)",
+                rusqlite::params![
+                    local.server_id.to_string(),
+                    local.catalogue_epoch.to_string(),
+                    envelope.as_stored()
+                ],
+            )
+            .expect("install key");
         let viewer = state
             .store
             .create_user("plex-catalogue-viewer", "fixture-hash", false)
@@ -807,6 +1022,55 @@ mod tests {
         };
         assert_eq!(details.item.library_id, movies);
         assert!(!details.files.is_empty());
+
+        // Art: this receiver issues the inner resources and serves them from
+        // the item's current image.
+        let poster = details
+            .item
+            .art
+            .iter()
+            .find(|a| {
+                a.kind == plurx_core::sharing_artwork::ArtKind::Poster
+                    && a.variant == plurx_core::sharing_artwork::ArtVariant::W300
+            })
+            .expect("poster")
+            .resource
+            .clone();
+        let current = state
+            .store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present");
+        let art_reference = plurx_core::sharing_artwork::ReceiverArtReference {
+            item: plurx_core::sharing_catalogue::SharedReference {
+                import_id: id,
+                server_id: current.summary.source_server_id,
+                catalogue_epoch: current.summary.catalogue_epoch,
+                library_id: movies.clone(),
+                item_id: SourceId::parse("1").expect("id"),
+            },
+            user_id: viewer.id,
+            lifecycle_generation: current.summary.lifecycle_generation,
+            source: poster,
+        };
+        let art = state
+            .sharing
+            .fetch_artwork(&state, &art_reference, &current)
+            .await
+            .expect("art");
+        assert_eq!(art.mime, "image/jpeg");
+        assert_eq!(art.bytes.as_ref(), [0xff, 0xd8, 0xff, 0xd9]);
+        // A resource issued for another grant does not verify.
+        let mut other = current.clone();
+        other.summary.remote_grant_id = Some(uuid::Uuid::new_v4());
+        assert!(matches!(
+            state
+                .sharing
+                .fetch_artwork(&state, &art_reference, &other)
+                .await,
+            Err(PeerError::Authentication)
+        ));
 
         let Ok((_, CatalogueReply::Batch(batch))) = read(CatalogueRead::Batch(MetadataBatch {
             item_ids: vec![
