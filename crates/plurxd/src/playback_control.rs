@@ -1147,14 +1147,25 @@ impl ControlResponseV1 {
                     playlist_url,
                     media_origin_ms,
                     effective_selection,
+                    enhancement,
+                    delivered_dolby_vision_profile,
+                    processed_transition,
                     ..
-                } => prepared_payload_is_valid(
-                    Some(action_id),
-                    session_id,
-                    playlist_url,
-                    *media_origin_ms,
-                    effective_selection,
-                ),
+                } => {
+                    prepared_payload_is_valid(
+                        Some(action_id),
+                        session_id,
+                        playlist_url,
+                        *media_origin_ms,
+                        effective_selection,
+                    ) && processed_transition.as_ref().is_none_or(|transition| {
+                        transition.matches_delivery(
+                            effective_selection,
+                            *delivered_dolby_vision_profile,
+                            enhancement.as_deref(),
+                        )
+                    })
+                }
             }
     }
 }
@@ -2069,7 +2080,7 @@ pub(crate) enum ControlAction {
         /// What the successor will deliver. The client asked for a selection;
         /// this is the server's answer, and a client that no longer wants it
         /// can decline by simply not acknowledging.
-        effective_selection: EffectiveSelection,
+        effective_selection: Box<EffectiveSelection>,
         /// The successor's FEL / RPU / DYN indicator, as its create response
         /// carries it, so a switch does not drop the indicator.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -2078,7 +2089,43 @@ pub(crate) enum ControlAction {
         /// The PQ base candidate grade cannot distinguish HDR10 from P81.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivered_dolby_vision_profile: Option<u8>,
+        /// The ordinary named Auto candidate this verified FEL offer upgrades.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        processed_transition: Option<Box<ProcessedCandidateTransition>>,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct ProcessedCandidateTransition {
+    pub predecessor_candidate_id: plurx_core::playback::candidate::CandidateId,
+    pub successor_candidate: plurx_core::playback::candidate::QualityCandidate,
+}
+
+impl ProcessedCandidateTransition {
+    pub(crate) fn matches_delivery(
+        &self,
+        effective: &EffectiveSelection,
+        profile: Option<u8>,
+        enhancement: Option<&plurx_core::playback::enhancement::PlaybackEnhancement>,
+    ) -> bool {
+        use plurx_core::playback::{candidate::CandidateRoute, enhancement::EnhancementBadge};
+
+        effective.quality_auto
+            && profile == Some(8)
+            && effective.dynamic_range.as_deref() == Some("dolby_vision")
+            && enhancement.is_some_and(|row| row.active.contains(&EnhancementBadge::Fel))
+            && self.successor_candidate.identity_matches()
+            && self.successor_candidate.processed_dv
+            && self.successor_candidate.route == CandidateRoute::Encode
+            && self.successor_candidate.planned_codec.as_deref() == Some("hevc")
+            && self.successor_candidate.decoder_compatible
+            && (1..=16_384).contains(&self.successor_candidate.width)
+            && (1..=16_384).contains(&self.successor_candidate.height)
+            && i64::from(self.successor_candidate.target_height) == effective.height
+            && effective.height > 0
+            && Some(self.successor_candidate.id) == effective.candidate_id
+            && self.predecessor_candidate_id != self.successor_candidate.id
+    }
 }
 
 /// The durable successor an exchange may announce to its client.
@@ -2104,6 +2151,7 @@ pub(crate) struct PreparedSuccessorAction {
     pub effective_selection: EffectiveSelection,
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
     pub delivered_dolby_vision_profile: Option<u8>,
+    pub processed_transition: Option<Box<ProcessedCandidateTransition>>,
 }
 
 impl PreparedSuccessorAction {
@@ -2114,9 +2162,10 @@ impl PreparedSuccessorAction {
             playlist_url: self.playlist_url,
             control: self.control,
             media_origin_ms: self.media_origin_ms,
-            effective_selection: self.effective_selection,
+            effective_selection: Box::new(self.effective_selection),
             enhancement: self.enhancement.map(Box::new),
             delivered_dolby_vision_profile: self.delivered_dolby_vision_profile,
+            processed_transition: self.processed_transition,
         }
     }
 }

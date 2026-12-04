@@ -24,14 +24,15 @@ SPDIF_ORDER = ("ac3", "eac3", "dts", "dts-hd", "truehd", "aac", "mp3")
 class Route:
     """The default sink's abilities: PCM channels and encoded formats."""
 
-    def __init__(self, sink=None, pcm_channels=None, encoded=()):
+    def __init__(self, sink=None, pcm_channels=None, encoded=(), encoded_rates=()):
         self.sink = sink
         self.pcm_channels = pcm_channels
         self.encoded = tuple(c for c in encoded if c in CODECS)
+        self.encoded_rates = tuple(sorted(set(encoded_rates)))
 
     def __eq__(self, other):
-        return isinstance(other, Route) and (self.sink, self.pcm_channels, self.encoded) == \
-            (other.sink, other.pcm_channels, other.encoded)
+        return isinstance(other, Route) and (self.sink, self.pcm_channels, self.encoded, self.encoded_rates) == \
+            (other.sink, other.pcm_channels, other.encoded, other.encoded_rates)
 
     def __repr__(self):
         return f"Route({self.sink!r}, {self.pcm_channels!r}, {self.encoded!r})"
@@ -88,13 +89,19 @@ def route_from_dump(objects):
             continue
         channels = None
         encoded = []
+        encoded_rates = []
         for fmt in ((obj.get("info") or {}).get("params") or {}).get("EnumFormat") or []:
-            if fmt.get("mediaSubtype") == "raw" and channels is None:
-                counts = [c for c in _choices(fmt.get("channels")) if isinstance(c, int)]
-                channels = max(counts) if counts else None
+            if fmt.get("mediaSubtype") == "raw":
+                counts = [c for c in _choices(fmt.get("channels")) if type(c) is int and c > 0]
+                if counts:
+                    channels = max(channels or 0, max(counts))
             elif fmt.get("mediaSubtype") == "iec958":
-                encoded += [c for c in _choices(fmt.get("iec958Codec")) if c != "PCM" and c not in encoded]
-        return Route(name, channels, encoded)
+                formats = [codec for codec in _choices(fmt.get("iec958Codec")) if codec in CODECS]
+                encoded += [codec for codec in formats if codec not in encoded]
+                rates = [rate for rate in _choices(fmt.get("rate"))
+                         if type(rate) is int and rate > 0]
+                encoded_rates.extend((CODECS[codec], rate) for codec in formats for rate in rates)
+        return Route(name, channels, encoded, encoded_rates)
     return NO_ROUTE
 
 

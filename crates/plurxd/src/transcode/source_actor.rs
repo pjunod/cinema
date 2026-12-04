@@ -3598,8 +3598,16 @@ fn source_native_presentation(
                 preserve_dolby_vision: facts.preserve_dolby_vision,
                 convert_dolby_vision: facts.convert_dolby_vision,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             probe,
+        );
+        let codecs = super::ladder::audio_delivery_hls_codecs(
+            codecs,
+            facts
+                .audio_delivery
+                .as_ref()
+                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
         );
         let context = HlsContext {
             codec_facts: Some(super::response::FrozenHlsCodecFacts::audio(

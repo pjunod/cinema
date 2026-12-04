@@ -1417,15 +1417,41 @@ pub(super) fn operations_readiness(state: &AppState) -> ReadinessEvaluation {
     }
 }
 
-pub(crate) async fn local_owned_media_sessions(state: &AppState) -> usize {
-    let (hls, offline) = tokio::join!(
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LocalMediaSessions {
+    pub(crate) transcodes: usize,
+    pub(crate) direct_streams: usize,
+    pub(crate) offline_preparations: usize,
+    pub(crate) live_tv: usize,
+    pub(crate) recordings: usize,
+}
+
+impl LocalMediaSessions {
+    pub(crate) fn total(self) -> usize {
+        self.transcodes
+            .saturating_add(self.direct_streams)
+            .saturating_add(self.offline_preparations)
+            .saturating_add(self.live_tv)
+            .saturating_add(self.recordings)
+    }
+}
+
+async fn local_media_sessions(state: &AppState) -> LocalMediaSessions {
+    let (transcodes, offline_preparations) = tokio::join!(
         state.transcode.active_sessions(),
         state.offline.active_preparations()
     );
-    hls.saturating_add(state.streams.active_count())
-        .saturating_add(offline)
-        .saturating_add(state.live_tv.activities().len())
-        .saturating_add(state.live_tv.recording_activities().len())
+    LocalMediaSessions {
+        transcodes,
+        offline_preparations,
+        direct_streams: state.streams.active_count(),
+        live_tv: state.live_tv.activities().len(),
+        recordings: state.live_tv.recording_activities().len(),
+    }
+}
+
+pub(crate) async fn local_owned_media_sessions(state: &AppState) -> usize {
+    local_media_sessions(state).await.total()
 }
 
 /// These are original registered owners, not sampled CPU/RSS or a refund.
@@ -1477,16 +1503,27 @@ pub(crate) async fn local_media_drain_snapshot(
     OwnedWorkInventory,
     crate::serving_fence::RestartDrainStatus,
 ) {
-    let observed_public_sessions = local_owned_media_sessions(state).await;
-    state
+    let (sessions, owned, drain) = local_media_drain_snapshot_with_sessions(state).await;
+    (sessions.total(), owned, drain)
+}
+
+pub(crate) async fn local_media_drain_snapshot_with_sessions(
+    state: &AppState,
+) -> (
+    LocalMediaSessions,
+    OwnedWorkInventory,
+    crate::serving_fence::RestartDrainStatus,
+) {
+    let mut sessions = local_media_sessions(state).await;
+    let (_, owned, drain) = state
         .cluster
         .operations()
-        .drain_status_with_owned_work(observed_public_sessions, || async {
-            let public_sessions = local_owned_media_sessions(state).await;
-            let owned = local_owned_work_inventory(state);
-            (public_sessions, owned)
+        .drain_status_with_owned_work(sessions.total(), || async {
+            sessions = local_media_sessions(state).await;
+            (sessions.total(), local_owned_work_inventory(state))
         })
-        .await
+        .await;
+    (sessions, owned, drain)
 }
 
 fn media_drain_status(
@@ -2372,6 +2409,24 @@ fn rollout_verdict(
     membership: &MembershipStatus,
     observations: &[ClusterNodeObservation],
 ) -> RolloutVerdict {
+    rollout_verdict_with_pending_drain(membership, observations, None)
+}
+
+/// The upgrade still needs a fresh ordinary verdict after this node drains.
+/// Before it pauses work, ignore only this node's current work counts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn desktop_upgrade_preflight(
+    evidence: &ClusterOperationsAggregate,
+    node_id: &str,
+) -> RolloutVerdict {
+    rollout_verdict_with_pending_drain(&evidence.membership, &evidence.nodes, Some(node_id))
+}
+
+fn rollout_verdict_with_pending_drain(
+    membership: &MembershipStatus,
+    observations: &[ClusterNodeObservation],
+    pending_drain: Option<&str>,
+) -> RolloutVerdict {
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
     let voters = observations
@@ -2524,9 +2579,10 @@ fn rollout_verdict(
         let Some(status) = row.status.as_ref() else {
             return false;
         };
-        status.media.local_active_sessions == 0
-            && status.media.drained
-            && status.media.owned_work.is_empty()
+        (pending_drain == Some(row.membership.node_id.as_str())
+            || (status.media.local_active_sessions == 0
+                && status.media.drained
+                && status.media.owned_work.is_empty()))
             && known_leader != Some(row.membership.raft_id)
             && status.serving.ready
             && wal_is_healthy(&status.wal)

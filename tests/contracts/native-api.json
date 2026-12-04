@@ -1,4 +1,25 @@
 {
+  "picture_response": {
+    "file_id": 9,
+      "picture": {
+        "now": "Dolby Vision 8.1",
+        "next": "Full FEL after a title scan",
+        "state": "can_prepare",
+        "action": "prepare",
+        "stages": [
+          {"id": "title_scan", "label": "Title scan", "state": "todo", "detail": "Not queued"},
+          {"id": "qualify_fel", "label": "Qualify the FEL", "state": "todo", "detail": "Measured during the first play"},
+          {"id": "ready", "label": "Ready", "state": "todo", "detail": "Switches in seconds after Play starts"}
+        ]
+      }
+  },
+  "control_enhancement_status": {
+    "generation": "00000000-0000-0000-0000-000000000004",
+    "stage": "qualifying",
+    "reason_code": "qualification_pending",
+    "reason": "waiting for this title and reconstruction recipe's quality measurement (queued or running)",
+    "blocking": {"type": "job", "kind": "dv_title_scan", "file_id": 9, "job_id": "0b7b2c5e-1f1a-4c3e-9a8f-6f1d2e3c4b5a"}
+  },
   "server": {
     "setup_required": false,
     "name": "Contract server",
@@ -58,11 +79,6 @@
         "dv_el_present": true,
         "dv_el_kind": "fel",
         "dv_facts": "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base",
-        "plays_on": [
-          {"id": "contract", "device": "Living room", "client": "plurx-apple",
-           "label": "EL dropped · plays as 8.1", "method": "remux",
-           "el_dropped": true, "full_quality": false}
-        ],
         "bitrate": 24000000,
         "audio_streams": [
           {

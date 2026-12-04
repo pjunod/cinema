@@ -1993,10 +1993,13 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         video,
         audio,
         audio_sinks,
+        hls_audio_sample_entries,
+        hls_audio_sinks,
         containers,
         transports,
         progressive_hevc_sample_entries,
         hls_hevc_sample_entries,
+        hls_truehd_sample_entry,
         subtitle_overlays,
         dv_transport,
         display,
@@ -2004,7 +2007,10 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         legacy_blanket_dolby_vision: _,
         max_height: _,
     } = caps;
-    let mut bytes = decoder_compaction.as_ref().map_or(0, String::capacity);
+    let mut bytes = decoder_compaction
+        .as_ref()
+        .map_or(0, String::capacity)
+        .checked_add(hls_truehd_sample_entry.as_ref().map_or(0, String::capacity))?;
     if let Some(client) = client {
         let plurx_core::playback::caps::ClientInfo { kind, build, ua } = client;
         bytes = bytes
@@ -2015,6 +2021,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
     if let Some(display) = display {
         let plurx_core::playback::caps::DisplayCaps {
             hdr: _,
+            hdr10plus: _,
             dolby_vision: _,
             max_nits: _,
             peak_source: _,
@@ -2041,17 +2048,20 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
     }
     bytes = bytes
         .checked_add(requested_string_vec_bytes(audio)?)?
-        .checked_add(requested_vec_bytes(audio_sinks)?)?;
-    for sink in audio_sinks {
-        let plurx_core::playback::AudioSink {
-            codec,
-            max_channels: _,
-            passthrough: _,
-            sample_rates_hz,
-        } = sink;
-        bytes = bytes
-            .checked_add(codec.capacity())?
-            .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        .checked_add(requested_string_vec_bytes(hls_audio_sample_entries)?)?;
+    for sinks in [audio_sinks, hls_audio_sinks] {
+        bytes = bytes.checked_add(requested_vec_bytes(sinks)?)?;
+        for sink in sinks {
+            let plurx_core::playback::AudioSink {
+                codec,
+                max_channels: _,
+                passthrough: _,
+                sample_rates_hz,
+            } = sink;
+            bytes = bytes
+                .checked_add(codec.capacity())?
+                .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        }
     }
     for values in [containers, transports, subtitle_overlays] {
         bytes = bytes.checked_add(requested_string_vec_bytes(values)?)?;
@@ -2414,6 +2424,15 @@ pub(crate) struct RemoteStartResponse {
     /// to the owner's effective-processing report for the indicator.
     #[serde(skip)]
     pub processed_fel: Option<bool>,
+    /// Whether the encoding carries the source's HDR10+ messages. Local to
+    /// the node that holds the encoding, like `processed_fel`; `None` at an
+    /// ingress for a remote owner, which then shows no HDR10+ row for a
+    /// re-encode rather than a guessed one.
+    #[serde(skip)]
+    pub hdr10plus_carried: Option<bool>,
+    /// Whether that HDR10+ is generated; local like `hdr10plus_carried`.
+    #[serde(skip)]
+    pub hdr10plus_generated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3125,6 +3144,8 @@ impl From<StartInfo> for RemoteStartResponse {
             rolling_hls_layout: info.rolling_hls_layout,
             processed_dv_profile: info.processed_dv_profile,
             processed_fel: info.processed_fel,
+            hdr10plus_carried: Some(info.hdr10plus_carried),
+            hdr10plus_generated: Some(info.hdr10plus_generated),
             retained_output: info.retained_output,
             audio_delivery: info.audio_delivery,
             session_id: info.session_id,
@@ -3494,6 +3515,21 @@ impl RelayHeaders {
 }
 
 impl RelayResource {
+    pub(crate) fn is_read(&self) -> bool {
+        !matches!(self, Self::Delete | Self::PassivePresence { .. })
+    }
+
+    pub(crate) fn peer_purpose(&self) -> crate::cluster::Purpose {
+        if self.is_read() {
+            // A read already has an exact owner from the durable route.
+            // Placement readiness can drop while that member still owns a
+            // live session. The owner checks authority and the route again.
+            crate::cluster::Purpose::Operations
+        } else {
+            crate::cluster::Purpose::MediaWorkers
+        }
+    }
+
     /// Unknown peers receive the original strict envelope. This changes only
     /// acquisition metadata, never media authority, resources, or deadlines.
     pub(crate) fn for_acquisition_peer(&self, supported: bool) -> Self {
@@ -5408,7 +5444,9 @@ impl MediaSessionCoordinator {
             .transport_budget_at(unix_ms())
             .ok_or(PeerTransportError::TimedOut)?;
         let deadline = now + budget;
-        let base = self.peer_base(owner_node_id, deadline).await?;
+        let base = self
+            .peer_base_for(owner_node_id, deadline, request.resource.peer_purpose())
+            .await?;
         let response = self
             .transport
             .request_stream(
@@ -5787,6 +5825,7 @@ fn validated_control_relay_response(
         .map_err(|_| PeerTransportError::InvalidResponse)?;
     let mut processing_header = None;
     let mut skip_header = None;
+    let mut status_header = None;
     let body = if status.is_success() {
         let parsed =
             serde_json::from_slice::<crate::playback_control::ControlResponseV1>(&response.body)
@@ -5814,6 +5853,16 @@ fn validated_control_relay_response(
                 )
             })
             .and_then(|report| report.owner_header());
+        status_header = response
+            .enhancement_status_header
+            .as_ref()
+            .and_then(|header| {
+                crate::http::hls::processed_upgrade::EnhancementStatus::from_owner_wire(
+                    header.as_bytes(),
+                    &request.generation,
+                )
+            })
+            .and_then(|status| status.owner_header());
         serde_json::to_vec(&parsed).map_err(|_| PeerTransportError::InvalidResponse)?
     } else {
         let parsed =
@@ -5832,6 +5881,12 @@ fn validated_control_relay_response(
     }
     if let Some(report) = skip_header {
         builder = builder.header("x-plurx-processing-skip", report);
+    }
+    if let Some(status) = status_header {
+        builder = builder.header(
+            crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER,
+            status,
+        );
     }
     builder
         .body(Body::from(body))

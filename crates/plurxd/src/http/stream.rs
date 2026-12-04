@@ -949,8 +949,7 @@ pub(super) fn caps_limit_geometry(caps: Option<&playback::DeviceCaps>) -> bool {
 /// limits still in force at `now_ms` ([`Caps::profile`]), this node's
 /// producers narrowed to the transports the document offers
 /// ([`decision_render_caps`]), and the decoder geometry measured from the
-/// source (`geometry`, when the document limits it). Pure: the decision
-/// route and the title page's per-device line both reach their answer here.
+/// source (`geometry`, when the document limits it). Pure.
 fn capability_verdict(
     file: &MediaFile,
     q: &Caps,
@@ -991,40 +990,6 @@ fn capability_verdict(
             "the measured coded frame exceeds the current decoder geometry or cadence".to_owned(),
         );
     }
-    decision
-}
-
-/// What Play's verdict reads besides the file and the device's document.
-pub(super) struct PlayVerdictInputs {
-    /// This node's producers ([`render_caps`]).
-    pub node: playback::RenderCaps,
-    /// The server's language policy, which picks the audio track judged.
-    pub prefs: plurx_core::tracks::LangPrefs,
-    /// The Developer switch for Dolby Vision-enhanced HDR10.
-    pub dv_hdr_processing: bool,
-    pub now_ms: i64,
-}
-
-/// The verdict Play would give a device with `caps` for `file` when the
-/// viewer picks no audio or subtitle track — the same steps
-/// [`decision_for_file`] takes, through the same functions, so a title page
-/// that shows it cannot disagree with Play. `geometry` is the source's
-/// measured decode facts, needed only when [`caps_limit_geometry`].
-pub(super) fn default_play_verdict(
-    file: &MediaFile,
-    caps: &playback::DeviceCaps,
-    inputs: &PlayVerdictInputs,
-    geometry: Option<&plurx_core::transcode::DecodeFacts>,
-) -> Decision {
-    let mut file = file.clone();
-    let audio = policy_audio_index(&file, &inputs.prefs);
-    set_selected_audio_default(&mut file.audio_streams, audio);
-    let q = Caps {
-        caps_v2: Some(caps.clone()),
-        ..Caps::default()
-    };
-    let mut decision = capability_verdict(&file, &q, inputs.node, inputs.now_ms, geometry);
-    apply_processed_hdr10(&mut decision, &file, Some(caps), inputs.dv_hdr_processing);
     decision
 }
 
@@ -2598,6 +2563,43 @@ pub async fn startup_decision_post(
     .await
 }
 
+/// `POST /api/v1/files/{id}/picture`: the item window's Picture row for the
+/// device whose capabilities are in the body (`super::picture`). Planned from
+/// stored evidence like `hls/startup-decision`, with no network prior, so
+/// opening an item never launches a probe; Play's own `/decision` and shared
+/// decisions carry no Picture row.
+pub async fn picture_post(
+    AuthUser(user): AuthUser,
+    State(state): State<AppState>,
+    AxPath(id): AxPath<i64>,
+    Query(q): Query<Caps>,
+    Json(body): Json<DecisionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let caps = decision_document(q, body)?;
+    let device = caps.caps_v2.clone();
+    let file = load_file(&state, id).await?;
+    let answer = decision_for_file(
+        &state,
+        file.clone(),
+        caps,
+        None,
+        Some(&user),
+        (None, None),
+        PlanningReadPolicy::StoredLocalEvidence,
+    )
+    .await?;
+    let probe_json = state.store.get_file_probe_json(id).await?;
+    let picture = super::picture::picture_for_decision(
+        &state,
+        &file,
+        &answer.decision,
+        device.as_ref(),
+        probe_json.as_deref(),
+    )
+    .await;
+    Ok(Json(serde_json::json!({"file_id": id, "picture": picture})))
+}
+
 /// Legacy priors have neither completed-body nor candidate-recipe provenance.
 /// Only legacy policy may read them; catalog negotiation itself is not proof.
 pub(super) fn prior_for_candidate_policy(
@@ -2888,6 +2890,47 @@ async fn decision_for_file(
             vod_video.promotes_parameter_sets(),
         )?;
 
+    let hls_copy_scope = (decision.method != playback::PlaybackMethod::Transcode).then_some((
+        decision.preserve_dolby_vision,
+        decision.convert_dolby_vision,
+    ));
+    let hls_audio_claim = q
+        .caps_v2
+        .as_ref()
+        .map(|caps| {
+            super::hls::muxed_catalog_audio_claim(
+                &file,
+                caps,
+                selected_audio,
+                file.audio_offset_ms,
+                caps.plays_split_av(),
+                hls_copy_scope,
+            )
+        })
+        .transpose()
+        .map_err(|error| ApiError::BadRequest(error.to_owned()))?
+        .flatten();
+    if requires_hls {
+        if let Some(claim) = hls_audio_claim
+            .as_ref()
+            .filter(|claim| claim.muxed_copy.is_some())
+        {
+            decision.delivered_audio = playback::audio::resolve_audio(
+                selected_audio
+                    .and_then(|index| {
+                        file.audio_streams
+                            .iter()
+                            .find(|stream| stream.index == index)
+                    })
+                    .or_else(|| file.audio_streams.first()),
+                &claim.profile(),
+                claim.muxed_copy_route(),
+                file.audio_offset_ms,
+            );
+            decision.transcode_audio = decision.delivered_audio.transcodes();
+        }
+    }
+
     let caps_v2_version = q.caps_v2.as_ref().map(|caps| caps.v);
     let caps_v2_transports = q.caps_v2.as_ref().map(|caps| caps.transports.as_slice());
     let caps_v2_dv_transport = q
@@ -2991,9 +3034,7 @@ async fn decision_for_file(
     let stored_local_evidence = matches!(marker_policy, PlanningReadPolicy::StoredLocalEvidence);
     let quality_candidates = if let Some(caps) = q.caps_v2.as_ref() {
         let request = crate::media_pool::QualityCatalogRequest {
-            audio_claim: plurx_core::playback::audio::AudioClaim::from_caps(caps)
-                .ok()
-                .flatten(),
+            audio_claim: hls_audio_claim,
             audio_delivery: None,
             copy_contract: None,
             file_id: file.id,

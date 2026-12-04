@@ -1436,6 +1436,25 @@ fn source_bootstrap_is_an_explicit_cli_route_with_finite_arguments() {
             command: BootstrapCommand::MacosSource { no_start: true, .. }
         }
     ));
+    let start = [
+        "plurx-control",
+        "bootstrap",
+        "macos-source",
+        "--package",
+        "/owned/source",
+        "--start",
+    ];
+    let cli = Cli::try_parse_from(start).expect("explicit source startup");
+    assert!(matches!(
+        cli.command,
+        ControlCommand::Bootstrap {
+            command: BootstrapCommand::MacosSource { start: true, .. }
+        }
+    ));
+    assert!(Cli::try_parse_from(start.into_iter().chain(["--no-start"])).is_err());
+    let mut release = start;
+    release[2] = "macos";
+    assert!(Cli::try_parse_from(release).is_err());
     assert!(Cli::try_parse_from([
         "plurx-control",
         "bootstrap",

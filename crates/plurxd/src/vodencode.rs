@@ -465,6 +465,68 @@ fn source_audio_copy_requires_contiguous_full_packets_on_the_held_clock() {
     }
 }
 
+/// Whether an encoding writes its source's HDR10+ metadata into its pictures.
+///
+/// No FFmpeg encoder wrapper forwards ST 2094-40 frame side data, so without
+/// this every re-encode of an HDR10+ title delivered plain HDR10. It applies
+/// where the encoded pictures are the source's PQ pictures, re-encoded: the
+/// HDR10 passthrough grade of a source the scan found HDR10+. A tone
+/// map, a Dolby Vision graph or an SDR grade changes the picture the metadata
+/// describes, so those carry none; a soundtrack-only producer has no video.
+/// HEVC sources carry it in SEI and AV1 sources in metadata OBUs; both are
+/// read (`plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec`).
+pub(crate) fn carries_hdr10plus(
+    file: &MediaFile,
+    options: &TranscodeOptions,
+    dv_processing: &plurx_core::transcode::dv_processing::DvSelection,
+    soundtrack_only: bool,
+) -> bool {
+    !soundtrack_only
+        && !matches!(
+            dv_processing,
+            plurx_core::transcode::dv_processing::DvSelection::Selected(_)
+        )
+        && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
+        && file.hdr_format.as_deref() == Some("HDR10+")
+        && plurx_core::transcode::vod_hdr10plus::Hdr10PlusCodec::from_scan(
+            file.video_codec.as_deref(),
+        )
+        .is_some()
+}
+
+/// Whether an encoding may write HDR10+ generated from its Dolby Vision
+/// title's scan (E-3EDECE2CA6 AC-4..AC-6): the HDR10 passthrough grade of
+/// the base layer (Profile 7, or 8 with compatibility 1 or 6), for a display
+/// whose peak is unknown, of a title that carries no HDR10+ of its own (that
+/// one is carried instead, [`carries_hdr10plus`]). A known peak keeps the
+/// delivery it has (AC-6). Whether a scan exists is the caller's read.
+pub(crate) fn generates_hdr10plus(
+    file: &MediaFile,
+    options: &TranscodeOptions,
+    dv_processing: &plurx_core::transcode::dv_processing::DvSelection,
+    soundtrack_only: bool,
+    display_peak_known: bool,
+) -> bool {
+    !soundtrack_only
+        && !display_peak_known
+        && !matches!(
+            dv_processing,
+            plurx_core::transcode::dv_processing::DvSelection::Selected(_)
+        )
+        && options.pipeline == plurx_core::transcode::Pipeline::Hdr10Passthrough
+        && matches!(file.dolby_vision.profile, Some(7 | 8))
+        && matches!(file.dolby_vision.bl_compat_id, Some(1 | 6))
+        && file.hdr_format.as_deref() != Some("HDR10+")
+        && file.video_codec.as_deref() == Some("hevc")
+}
+
+#[cfg(unix)]
+pub(crate) struct PreparedTrueHdPlayback {
+    pub(crate) reader: Arc<crate::copy_analysis::truehd_artifact::ReadyTrueHdReader>,
+    pub(crate) witness: String,
+    pub(crate) plan: Arc<plurx_core::segplan::SegmentPlan>,
+}
+
 /// Resolved once before attachment. A restart cannot silently change encoder,
 /// grade, cadence, rate control, tracks, or burn pixels under an immutable URI.
 pub(crate) struct Encoding {
@@ -487,11 +549,23 @@ pub(crate) struct Encoding {
     pub dv_runtime: Option<Arc<dv_runtime::RuntimeRecipe>>,
     /// A soundtrack producer owns its AAC recipe independently of video.
     pub shared_audio: Option<plurx_core::transcode::VodSharedAudioRecipe>,
+    #[cfg(unix)]
+    pub(crate) prepared_truehd: Option<Arc<PreparedTrueHdPlayback>>,
     pub resources: TranscodeResourceEstimate,
     pub options: TranscodeOptions,
     pub grid: VodFrameGrid,
     /// Saved operator choice, frozen for this rendition and hashed into identity.
     pub reorder_frames: bool,
+    /// Write the source's HDR10+ (ST 2094-40) messages into the encoded
+    /// pictures ([`carries_hdr10plus`]), counting them here for Playback
+    /// info. Hashed into identity when set.
+    pub hdr10plus: Option<Arc<crate::vodgen::Hdr10PlusReport>>,
+    /// The title scan whose per-shot HDR10+ this encoding writes, when the
+    /// metadata is generated rather than carried ([`generates_hdr10plus`]).
+    /// Its version and digest are hashed into identity, so a re-scan is a
+    /// new rendition and a session keeps the scan it started with.
+    pub hdr10plus_generated:
+        Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     pub subtitle: Option<Arc<std::fs::File>>,
     pub subtitle_digest: Option<String>,
     pub ffmpeg_build: String,
@@ -1479,10 +1553,14 @@ impl Encoding {
             #[cfg(target_os = "linux")]
             dv_runtime: self.dv_runtime.clone(),
             shared_audio: self.shared_audio.clone(),
+            #[cfg(unix)]
+            prepared_truehd: self.prepared_truehd.clone(),
             resources: self.resources,
             options: self.options.clone(),
             grid: self.grid,
             reorder_frames: self.reorder_frames,
+            hdr10plus: self.hdr10plus.as_ref().map(|_| Arc::default()),
+            hdr10plus_generated: self.hdr10plus_generated.clone(),
             subtitle: self.subtitle.clone(),
             subtitle_digest: self.subtitle_digest.clone(),
             ffmpeg_build: self.ffmpeg_build.clone(),
@@ -1715,9 +1793,10 @@ impl Encoding {
         }
     }
 
-    /// One real frozen admission before a cold rendition has any reader or
-    /// producer. Return this call's decision without consulting shared
-    /// last-refusal diagnostics that a different consumer can overwrite.
+    /// Admit the frozen recipe before a cold rendition has a reader or producer.
+    /// A background owner can observe foreground demand and yield while this
+    /// call keeps its waiter registered. Genuine live contention still returns
+    /// Busy to the placement owner.
     pub(crate) async fn try_initial_hardware_permit(
         &self,
         start: &crate::vodserve::InitialHardwareStart,
@@ -1735,27 +1814,43 @@ impl Encoding {
         .and_then(Result::ok)
         .ok_or(InitialHardwareRefusal::Unavailable)?;
         let (hardware_limit, software_budget) = Self::admission_limits(hardware, software);
+        let resources = self.resources();
+        let yield_until = start
+            .deadline()
+            .min(tokio::time::Instant::now() + crate::transcode::INITIAL_HARDWARE_BACKGROUND_YIELD);
         if !start.entry_is_live() {
             return Err(InitialHardwareRefusal::Unavailable);
         }
-        let _wait = self.admissions.queue_for_slot();
-        try_admit_frozen_bundle(
-            &self.admissions,
-            hardware_limit,
-            software_budget,
-            &self.resources(),
-            self.admission_software_threads(),
-            Priority::Live,
-            None,
-        )
-        .map(EncodePermit::from)
-        .map_err(|over_budget| {
-            if over_budget {
-                InitialHardwareRefusal::Unavailable
-            } else {
-                InitialHardwareRefusal::Busy
+        let mut waiting = self.admissions.queue_for_slot();
+        loop {
+            if !start.entry_is_live() {
+                return Err(InitialHardwareRefusal::Unavailable);
             }
-        })
+            // No new background permit can enter while this waiter is held.
+            // Observe the holder first so a concurrent release between the
+            // failed attempt and the next poll does not turn into Busy.
+            let background_active = self.admissions.background_is_active();
+            match try_admit_frozen_bundle(
+                &self.admissions,
+                hardware_limit,
+                software_budget,
+                &resources,
+                self.admission_software_threads(),
+                Priority::Live,
+                None,
+            ) {
+                Ok(permit) => return Ok(EncodePermit::from(permit)),
+                Err(true) => return Err(InitialHardwareRefusal::Unavailable),
+                Err(false) if !background_active => return Err(InitialHardwareRefusal::Busy),
+                Err(false) => {}
+            }
+            let now = tokio::time::Instant::now();
+            if now >= yield_until {
+                return Err(InitialHardwareRefusal::Busy);
+            }
+            waiting.mark_capacity_blocked();
+            tokio::time::sleep(crate::transcode::ADMISSION_POLL.min(yield_until - now)).await;
+        }
     }
 
     fn admission_limits(hardware: Option<String>, software: Option<String>) -> (usize, usize) {
@@ -2027,7 +2122,52 @@ impl Encoding {
         self.queued.lock().expect("VOD encoder admission").is_some()
     }
 
+    pub(crate) fn verified_soundtrack(
+        &self,
+        init: &plurx_core::fmp4::Init,
+        rendition: &str,
+    ) -> Result<plurx_core::transcode::VodSharedAudioRendition, plurx_core::fmp4::Fmp4Error> {
+        use plurx_core::transcode::VodSharedAudioRendition;
+        #[cfg(unix)]
+        if let Some(prepared) = &self.prepared_truehd {
+            if init.bytes != prepared.reader.init().bytes {
+                return Err(plurx_core::fmp4::Fmp4Error::Unsupported(
+                    "prepared TrueHD init changed".into(),
+                ));
+            }
+            return VodSharedAudioRendition::from_prepared_truehd(
+                init,
+                rendition,
+                &self.source_object_version,
+                &prepared.witness,
+                Arc::clone(&prepared.plan),
+            );
+        }
+        let recipe = self.shared_audio.as_ref().ok_or_else(|| {
+            plurx_core::fmp4::Fmp4Error::Unsupported("rendition has no soundtrack recipe".into())
+        })?;
+        VodSharedAudioRendition::from_verified_init(
+            &self.plan,
+            recipe,
+            init,
+            rendition,
+            &self.source_object_version,
+        )
+    }
+
+    pub(crate) fn needs_generation_child(&self) -> bool {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn is_source_copy(&self) -> bool {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return true;
+        }
         self.shared_audio
             .as_ref()
             .is_some_and(plurx_core::transcode::VodSharedAudioRecipe::is_source_copy)
@@ -2130,6 +2270,10 @@ impl Encoding {
     }
 
     pub(crate) fn media_plan(&self, duration_ms: i64) -> plurx_core::segplan::SegmentPlan {
+        #[cfg(unix)]
+        if let Some(prepared) = &self.prepared_truehd {
+            return (*prepared.plan).clone();
+        }
         if let Some(audio) = &self.shared_audio {
             audio.plan_on_grid(duration_ms, self.grid)
         } else {
@@ -2153,6 +2297,18 @@ impl Encoding {
         &self,
         plan: &plurx_core::segplan::SegmentPlan,
     ) -> Option<u64> {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return plan
+                .entries
+                .iter()
+                .map(|entry| {
+                    let bits = u128::from(entry.est_bytes) * 8 * u128::from(plan.timescale);
+                    u64::try_from(bits.div_ceil(u128::from(entry.duration_ticks)))
+                        .unwrap_or(u64::MAX)
+                })
+                .max();
+        }
         if self.shared_audio.is_none()
             && (self.plan.options().input_has_audio
                 || self.options.video_sample_envelope
@@ -2215,6 +2371,10 @@ impl Encoding {
     /// split by role. [`Self::continuous_peak_bps`] stays the publication
     /// ceiling; nothing enforces this value, and it is always below it.
     pub(crate) fn continuous_sustained_bps(&self) -> Option<u64> {
+        #[cfg(unix)]
+        if self.prepared_truehd.is_some() {
+            return None;
+        }
         if self.is_source_copy() {
             let recipe = self.shared_audio.as_ref()?;
             return recipe.source_copy_rates().map(|rates| rates.1);
@@ -2403,6 +2563,17 @@ impl Encoding {
     }
 
     pub fn identity(&self, file: &MediaFile, duration_seconds: f64) -> SourceIdentity {
+        #[cfg(unix)]
+        if let Some(prepared) = &self.prepared_truehd {
+            let mut hash = Sha256::new();
+            hash.update(b"immutable-vod-prepared-truehd-v1\0");
+            hash.update(prepared.witness.as_bytes());
+            return SourceIdentity::new(
+                file.size.max(0) as u64,
+                file.mtime,
+                hex::encode(hash.finalize()),
+            );
+        }
         let domain = if self.shared_audio.is_some() {
             b"immutable-vod-shared-aac-v1\0".as_slice()
         } else {
@@ -2466,6 +2637,16 @@ impl Encoding {
         if self.shared_audio.is_none() {
             hash.update(b"vod-reorder-choice-v1\0");
             hash.update([u8::from(self.reorder_frames)]);
+        }
+        if self.hdr10plus.is_some() {
+            // Only a carrying encoding changes its key; every other keeps
+            // the identity it had.
+            hash.update(plurx_core::transcode::vod_hdr10plus::HDR10PLUS_CARRIAGE_IDENTITY);
+        }
+        if let Some(generated) = &self.hdr10plus_generated {
+            hash.update(b"plurx.vod.hdr10plus-generated.v1\0");
+            hash.update(generated.version.as_bytes());
+            hash.update(generated.digest.as_bytes());
         }
         for argument in self.args(file, 0.0, duration_seconds) {
             hash.update((argument.len() as u64).to_le_bytes());

@@ -3302,6 +3302,7 @@ async fn rendition_shipped_shape() {
                 source_object_version: Some(encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&encoding)),
             },
             plan,
@@ -5689,6 +5690,7 @@ fn copy_plan_test_recipe() -> Recipe {
         source_object_version: None,
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: None,
     }
 }

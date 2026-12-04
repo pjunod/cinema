@@ -1,4 +1,6 @@
 pub(super) const NATIVE_FEL_START_UNAVAILABLE: &str = "native_fel_start_unavailable";
+#[cfg(target_os = "linux")]
+pub(super) const NATIVE_CRA_RESUME_RETRY_MUXED: &str = "native_cra_resume_retry_muxed";
 
 fn copy_start_local_failure(preferred_native: bool, error: String) -> String {
     if preferred_native {
@@ -304,6 +306,7 @@ impl TranscodeManager {
             preserve_dolby_vision: false,
             convert_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         };
         let mut planning = self
             .collect_selected_copy_planning(
@@ -553,6 +556,7 @@ impl TranscodeManager {
                     preserve_dolby_vision: false,
                     convert_dolby_vision: false,
                     dual_layer_as_copied: false,
+                    hdr10plus_generated: false,
                 },
                 "actual-copy-quota-test",
                 &uuid::Uuid::new_v4().to_string(),
@@ -603,6 +607,7 @@ impl TranscodeManager {
             preserve_dolby_vision: false,
             convert_dolby_vision: false,
             dual_layer_as_copied: false,
+            hdr10plus_generated: false,
         };
         let mut planning = self
             .collect_selected_copy_planning(
@@ -936,12 +941,13 @@ impl TranscodeManager {
         let application_bytes = snapshot_bytes
             .checked_add(crate::transcode::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES)
             .ok_or("rolling copy planning application charge overflows")?;
-        let request = crate::transcode::adaptive_attempts::fixed_planning_request(
+        let mut request = crate::transcode::adaptive_attempts::fixed_planning_request(
             self,
             &snapshot,
             &recipe_binding,
             application_bytes,
         )?;
+        request.purpose = plurx_core::process::fixed_probe::AdmittedProbePurpose::StreamCopy;
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         let mut planning = runtime
             .prepare_fixed_planning_probe(request, deadline)
@@ -2610,6 +2616,32 @@ impl TranscodeManager {
                 session.control.clone(),
             )
         };
+        // An HDR10+ title's own messages, carried into each re-encoded
+        // picture before segmenting (E-3EDECE2CA6 AC-8).
+        let (hdr10plus_writer, hdr10plus_report) = match rolling_split
+            .then(|| {
+                crate::hdr10plus_rolling::rolling_carriage(
+                    &file,
+                    &plan,
+                    probe_json.as_deref(),
+                    start_seconds,
+                    program,
+                    &self.runtime_cache,
+                )
+            })
+            .flatten()
+        {
+            Some(carriage) => {
+                let (report, carried) = crate::hdr10plus_rolling::report();
+                (
+                    Some(crate::hdr10plus_rolling::RollingHdr10Plus::Carried(
+                        crate::hdr10plus_rolling::RollingCarriedHdr10Plus::new(carriage, report),
+                    )),
+                    Some(carried),
+                )
+            }
+            None => (None, None),
+        };
         let started = if rolling_split {
             session
                 .spawn_and_install_prepublication_pipe_child(generation, |source_input| {
@@ -2670,6 +2702,7 @@ impl TranscodeManager {
                     grants,
                     #[cfg(target_os = "linux")]
                     None,
+                    hdr10plus_writer,
                 )
                 .await
                 {
@@ -2741,8 +2774,23 @@ impl TranscodeManager {
             opts.pipeline.output_grade(),
             Some(opts.pipeline),
         );
+        // Claimed only once a published segment carries it.
+        let hdr10plus_carried = match hdr10plus_report {
+            Some(report) => {
+                crate::hdr10plus_rolling::register(&session_id, &report, false);
+                crate::hdr10plus_rolling::carried_by(
+                    report,
+                    replacement_deadline
+                        .unwrap_or_else(|| tokio::time::Instant::now() + ROLLING_PUBLICATION_HARD),
+                )
+                .await
+            }
+            None => false,
+        };
 
         Ok(StartInfo {
+            hdr10plus_carried,
+            hdr10plus_generated: false,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,
@@ -2905,6 +2953,7 @@ impl TranscodeManager {
             && audio_offset_ms == 0
             && options.convert_dolby_vision
             && takeover.is_none();
+        let native_fel_eac3_channels = audio_delivery.and_then(copyseg::native_fel_eac3_channels);
         #[cfg(target_os = "linux")]
         let preferred_native = prepared_native_fel.is_some();
         #[cfg(not(target_os = "linux"))]
@@ -2912,7 +2961,11 @@ impl TranscodeManager {
         #[cfg(target_os = "linux")]
         let (warm_head, prepared_scratch) = if let Some(prepared) = prepared_native_fel {
             (prepared.head, Some(prepared.scratch))
-        } else if native_split_requested && start_seconds == 0.0 && recovery.is_some() {
+        } else if native_split_requested
+            && native_fel_eac3_channels.is_none()
+            && start_seconds == 0.0
+            && recovery.is_some()
+        {
             self.note_native_fel_head_target(&file);
             let head = self
                 .warm_native_fel_head(&file, planning_generation, stored_probe.as_deref())
@@ -3097,6 +3150,51 @@ impl TranscodeManager {
             preserve,
             options.convert_dolby_vision,
         );
+        // Generated HDR10+ for a stripped copy on a display with no known
+        // peak, from the title's current scan. Its picture clock needs a
+        // timestamped container: `-copyts` passes a transport stream's
+        // timestamp jumps through to the copy.
+        // The picture clock that times it runs only on Linux: elsewhere no
+        // writer is built, and the copy keeps its retained output.
+        let hdr10plus_generation = if options.hdr10plus_generated
+            && cfg!(target_os = "linux")
+            && segmenting
+            && !video_options.preserves_dolby_vision()
+            && crate::hdr10plus_copy_serving::eligible(&file)
+            && matches!(
+                file.container.as_deref(),
+                Some("mkv" | "mp4" | "m4v" | "mov")
+            ) {
+            match crate::hdr10plus_copy_serving::current(self.store.as_ref(), &file).await {
+                Ok(generation) => generation,
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::hdr10plus", file_id, %error,
+                        "reading the generated HDR10+ scan for a rolling copy");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let hdr10plus_video_index = hdr10plus_generation
+            .as_ref()
+            .and(probe_json.as_deref())
+            .and_then(native_copy_video_index);
+        let (hdr10plus_writer, hdr10plus_report) = match hdr10plus_generation {
+            Some(generation) => {
+                let (report, carried) = crate::hdr10plus_rolling::report();
+                (
+                    Some(crate::hdr10plus_rolling::RollingHdr10Plus::Generated(
+                        crate::hdr10plus_rolling::RollingGeneratedHdr10Plus::new(
+                            generation, report,
+                        ),
+                    )),
+                    Some(carried),
+                )
+            }
+            None => (None, None),
+        };
         if video_options.promotes_parameter_sets() && takeover.is_some() && !segmenting {
             return Err(
                 "this HEVC source requires GOP-aware init promotion and cannot use the legacy takeover muxer"
@@ -3162,7 +3260,9 @@ impl TranscodeManager {
         }
         // Only a split with a grant needs a fresh inventory. Keep ordinary
         // retained output eligible when its extra scratch reservation fails.
-        let retained_budget = if native_split {
+        // A copy carrying generated HDR10+ is never retained: its recipe
+        // names no HDR10+, so a later known-peak viewer would replay it.
+        let retained_budget = if native_split || hdr10plus_writer.is_some() {
             None
         } else {
             Self::rolling_retained_budget_from(&settings)
@@ -3349,10 +3449,64 @@ impl TranscodeManager {
             }
         }
         drop(retained_provenance);
+        #[cfg(target_os = "linux")]
+        let resumed_split = native_split
+            && options.convert_dolby_vision
+            && start_seconds > 0.0
+            && !matches!(expected_layout, Some(RollingHlsLayout::FragmentedMuxedV1));
+        #[cfg(target_os = "linux")]
+        let native_cra_resume = if resumed_split
+            && allow_native_split
+            && expected_layout.is_none()
+            && takeover.is_none()
+        {
+            let mut proof = None;
+            if let Some(video_index) = resume_video_index {
+                if let Ok(args) = transcode::copy_pipe_args_with_picture_clock(
+                    &file,
+                    start_seconds,
+                    audio_index,
+                    options.transcode_audio,
+                    pacing,
+                    video_options,
+                    audio_delivery,
+                    "pipe:7",
+                    std::num::NonZeroUsize::new(crate::copyseg::COPY_PICTURE_LIMIT)
+                        .expect("nonzero picture cap"),
+                ) {
+                    let maximum = Duration::from_secs(6);
+                    let stage = crate::media_pool::create_stage_deadline(maximum);
+                    let deadline = replacement_deadline.map_or(stage, |deadline| {
+                        stage.min(crate::media_pool::advisory_share(deadline, maximum))
+                    });
+                    let requested_us = (start_seconds * 1_000_000.0).round() as u64;
+                    match self
+                        .probe_native_cra_resume(&file, video_index, requested_us, &args, deadline)
+                        .await
+                    {
+                        Ok(resume) => proof = Some(resume),
+                        Err(error) => {
+                            tracing::debug!(target: "plurxd::transcode", file_id, %error, "native CRA Resume preflight did not qualify")
+                        }
+                    }
+                }
+            }
+            proof
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let proved_cra_origin = native_cra_resume
+            .as_ref()
+            .map(|proof| proof.media_origin_us as f64 / 1_000_000.0);
+        #[cfg(not(target_os = "linux"))]
+        let proved_cra_origin: Option<f64> = None;
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
-        let media_origin_seconds = if selected_core_copy {
+        let media_origin_seconds = if let Some(origin) = proved_cra_origin {
+            origin
+        } else if selected_core_copy {
             // The only selected seek is exactly zero. The keyframe probe's
             // source-backed implementation returns zero without native entry.
             0.0
@@ -3576,11 +3730,6 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
-        #[cfg(target_os = "linux")]
-        let resumed_split = native_split
-            && options.convert_dolby_vision
-            && start_seconds > 0.0
-            && !matches!(expected_layout, Some(RollingHlsLayout::FragmentedMuxedV1));
         let initial_args = if selected_core_copy {
             None
         } else if segmenting {
@@ -3635,7 +3784,7 @@ impl TranscodeManager {
                 .ok_or("legacy copy upload is absent")?
                 .bind_retained(Arc::clone(collection));
         }
-        let retry = if selected_core_copy {
+        let retry = if selected_core_copy || proved_cra_origin.is_some() {
             None
         } else {
             build_prepublication_copy_retry(
@@ -3766,11 +3915,17 @@ impl TranscodeManager {
                 .with_startup_secs(rolling_startup_media_ms(1.0) as f64 / 1_000.0)
                 .with_audio_index(audio_index.or_else(|| file.audio_streams.first().map(|stream| stream.index)))
                 .with_expected_layout(expected_layout.cloned());
-                let split = if options.convert_dolby_vision { split } else { split.with_unprocessed_projection() };
+                let split = if options.convert_dolby_vision {
+                    split.with_eac3_channels(native_fel_eac3_channels)
+                } else {
+                    split.with_unprocessed_projection()
+                };
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
                 #[cfg(target_os = "linux")]
-                let split = if resumed_split { split.require_resume_clock() } else { split };
+                let split = if resumed_split {
+                    split.require_resume_clock().with_native_cra_resume(native_cra_resume)
+                } else { split };
                 Arc::new(split)
             }),
             publication_worker_started: AtomicBool::new(false),
@@ -3950,33 +4105,33 @@ impl TranscodeManager {
                         .as_deref()
                         .ok_or("legacy copy arguments are absent")?;
                     #[cfg(target_os = "linux")]
-                    let clock_output =
-                        resume_video_index
-                            .filter(|_| resumed_split)
-                            .and_then(|video_index| {
-                                source_input
-                                    .and_then(|input| input.source_object_version())
-                                    .and_then(|version| {
-                                        let (write, read) =
-                                            crate::copyrange::pipes::output_pair().ok()?;
-                                        let args = transcode::copy_pipe_args_with_picture_clock(
-                                            execution_file.as_ref()?,
-                                            start_seconds,
-                                            audio_index,
-                                            options.transcode_audio,
-                                            pacing,
-                                            video_options,
-                                            audio_delivery,
-                                            "pipe:7",
-                                            std::num::NonZeroUsize::new(
-                                                crate::copyseg::COPY_PICTURE_LIMIT,
-                                            )
-                                            .expect("nonzero picture cap"),
+                    let clock_output = resume_video_index
+                        .filter(|_| resumed_split)
+                        .or(hdr10plus_video_index)
+                        .and_then(|video_index| {
+                            source_input
+                                .and_then(|input| input.source_object_version())
+                                .and_then(|version| {
+                                    let (write, read) =
+                                        crate::copyrange::pipes::output_pair().ok()?;
+                                    let args = transcode::copy_pipe_args_with_picture_clock(
+                                        execution_file.as_ref()?,
+                                        start_seconds,
+                                        audio_index,
+                                        options.transcode_audio,
+                                        pacing,
+                                        video_options,
+                                        audio_delivery,
+                                        "pipe:7",
+                                        std::num::NonZeroUsize::new(
+                                            crate::copyseg::COPY_PICTURE_LIMIT,
                                         )
-                                        .ok()?;
-                                        Some((version, video_index, write, read, args))
-                                    })
-                            });
+                                        .expect("nonzero picture cap"),
+                                    )
+                                    .ok()?;
+                                    Some((version, video_index, write, read, args))
+                                })
+                        });
                     #[cfg(target_os = "linux")]
                     let args = clock_output
                         .as_ref()
@@ -4137,6 +4292,7 @@ impl TranscodeManager {
                 grants,
                 #[cfg(target_os = "linux")]
                 picture_clock,
+                hdr10plus_writer,
             )
             .await
             {
@@ -4177,7 +4333,7 @@ impl TranscodeManager {
         {
             Ok(layout) => layout,
             Err(reason) => {
-                let _ = self
+                let retired = self
                     .retire_session_until_with_cause(
                         &session_id,
                         &session,
@@ -4186,6 +4342,24 @@ impl TranscodeManager {
                     )
                     .await;
                 start_settlement.disarm();
+                #[cfg(target_os = "linux")]
+                if proved_cra_origin.is_some() {
+                    let retired = retired?;
+                    if retired.removed
+                        && retired.participation == RollingRetirementParticipation::Won
+                        && retired.cause.as_ref() == "rolling_layout_refused"
+                        && session
+                            .native_split
+                            .as_ref()
+                            .is_some_and(|inventory| inventory.native_cra_refused())
+                        && replacement_deadline
+                            .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+                    {
+                        return Err(vod_refusal_error(NATIVE_CRA_RESUME_RETRY_MUXED, reason));
+                    }
+                    return Err(reason);
+                }
+                let _ = retired;
                 return Err(copy_start_local_failure(preferred_native, reason));
             }
         };
@@ -4197,8 +4371,24 @@ impl TranscodeManager {
             SessionEventFields::default(),
         )
         .await;
+        // Claimed only once the first fragment carries it: the start never
+        // says a stream carries what its writer could not prove.
+        let hdr10plus_generated = match hdr10plus_report {
+            Some(report) => {
+                crate::hdr10plus_rolling::register(&session_id, &report, true);
+                crate::hdr10plus_rolling::carried_by(
+                    report,
+                    replacement_deadline
+                        .unwrap_or_else(|| tokio::time::Instant::now() + ROLLING_PUBLICATION_HARD),
+                )
+                .await
+            }
+            None => false,
+        };
 
         Ok(StartInfo {
+            hdr10plus_carried: hdr10plus_generated,
+            hdr10plus_generated,
             vod_copy_layout: None,
             rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,

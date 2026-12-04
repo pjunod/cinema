@@ -14,60 +14,79 @@ pub(super) fn shipped_policy(timescale: u32) -> CutPolicy {
 /// The rendition key: the copy recipe EXCLUDING `start_seconds` (the cache's
 /// key discipline, plan §2.4), hashed into a directory-safe hex name.
 pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> String {
+    if recipe.audio_excluded && recipe.encoding.is_none() {
+        return split_copy_rendition_key(
+            &recipe.file,
+            recipe.video,
+            identity,
+            recipe.source_object_version.as_deref(),
+            recipe.cluster_cache_key.as_deref(),
+        );
+    }
+    let mut hasher = rendition_source_hash(
+        &recipe.file,
+        identity,
+        recipe.encoding.is_none(),
+        recipe.source_object_version.as_deref(),
+    );
+    hasher.update(recipe.audio_index.unwrap_or(-1).to_le_bytes());
+    hasher.update([
+        u8::from(recipe.aac),
+        u8::from(recipe.video.preserves_dolby_vision()),
+        u8::from(recipe.video.promotes_parameter_sets()),
+    ]);
+    if recipe.encoding.is_none() && !copy_has_audio(recipe) {
+        // Persisted silent copy plans could promise audio beyond video EOF.
+        hasher.update(b"silent-copy-plan-v1\0");
+    }
+    hasher.update(recipe.file.audio_offset_ms.to_le_bytes());
+    if let Some(audio) = &recipe.audio_delivery {
+        hasher.update(b"audio-delivery-v1\0");
+        hasher.update(audio.byte_identity().as_bytes());
+    }
+    finish_rendition_key(hasher, recipe.cluster_cache_key.as_deref())
+}
+
+pub(super) fn split_copy_rendition_key(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    identity: &SourceIdentity,
+    source_object_version: Option<&str>,
+    cluster_cache_key: Option<&str>,
+) -> String {
+    let mut hasher = rendition_source_hash(file, identity, true, source_object_version);
+    // Audio settings select no bytes of a video-only copy. The exact source
+    // object does, including a same-size, same-mtime replacement.
+    hasher.update(b"video-only-v1\0");
+    hasher.update([
+        u8::from(video.preserves_dolby_vision()),
+        u8::from(video.promotes_parameter_sets()),
+    ]);
+    hasher.update(b"split-source-object-v1\0");
+    hasher.update(source_object_version.unwrap_or_default().as_bytes());
+    finish_rendition_key(hasher, cluster_cache_key)
+}
+
+fn rendition_source_hash(
+    file: &MediaFile,
+    identity: &SourceIdentity,
+    copy: bool,
+    source_object_version: Option<&str>,
+) -> Sha256 {
     let mut hasher = Sha256::new();
-    hasher.update(recipe.file.id.to_le_bytes());
+    hasher.update(file.id.to_le_bytes());
     hasher.update(identity.size.to_le_bytes());
     hasher.update(identity.mtime_ms.to_le_bytes());
     hasher.update(identity.argv_fingerprint.as_bytes());
-    if matches!(recipe.file.video_codec.as_deref(), Some("hevc" | "h265"))
-        && recipe.encoding.is_none()
-    {
+    if copy && matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
         hasher.update(b"hevc-source-object\0");
-        hasher.update(
-            recipe
-                .source_object_version
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes(),
-        );
+        hasher.update(source_object_version.unwrap_or_default().as_bytes());
     }
-    if recipe.audio_excluded && recipe.encoding.is_none() {
-        // Language, AAC conversion, offset and audio delivery select no bytes
-        // of a video-only copy; they must not fork the shared video.
-        hasher.update(b"video-only-v1\0");
-        hasher.update([
-            u8::from(recipe.video.preserves_dolby_vision()),
-            u8::from(recipe.video.promotes_parameter_sets()),
-        ]);
-        // Its soundtracks are bound to the exact source object; so is the
-        // shared video, or a same-size, same-mtime replacement would adopt
-        // the old file's pictures (adoption verifies digests, not the source).
-        hasher.update(b"split-source-object-v1\0");
-        hasher.update(
-            recipe
-                .source_object_version
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes(),
-        );
-    } else {
-        hasher.update(recipe.audio_index.unwrap_or(-1).to_le_bytes());
-        hasher.update([
-            u8::from(recipe.aac),
-            u8::from(recipe.video.preserves_dolby_vision()),
-            u8::from(recipe.video.promotes_parameter_sets()),
-        ]);
-        if recipe.encoding.is_none() && !copy_has_audio(recipe) {
-            // Persisted silent copy plans could promise audio beyond video EOF.
-            hasher.update(b"silent-copy-plan-v1\0");
-        }
-        hasher.update(recipe.file.audio_offset_ms.to_le_bytes());
-        if let Some(audio) = &recipe.audio_delivery {
-            hasher.update(b"audio-delivery-v1\0");
-            hasher.update(audio.byte_identity().as_bytes());
-        }
-    }
-    match recipe.cluster_cache_key.as_deref() {
+    hasher
+}
+
+fn finish_rendition_key(mut hasher: Sha256, cluster_cache_key: Option<&str>) -> String {
+    match cluster_cache_key {
         // A v2 artifact key, or `copy-index-v3:` and a v3 contract key.
         Some(cache_key) => {
             hasher.update(b"cluster-v2\0");

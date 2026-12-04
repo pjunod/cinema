@@ -10,13 +10,18 @@ mod m7_settlement_tests;
 mod tests;
 
 use super::{dv_title::TitleScanError, now_ms, snapshot};
-use crate::{background_jobs::ActiveBackgroundJob, dv_tools::ToolSet, state::AppState};
+use crate::{
+    background_jobs::ActiveBackgroundJob,
+    dv_tools::ToolSet,
+    state::{box_background_work, AppState},
+};
 use plurx_core::{
     error::StoreError,
     store::{
         background_jobs::{
             CandidateCursor, CandidateQuery, ClaimJob, ClaimVerdict, EnqueueJob, EnqueueOutcome,
             JobKind, JobPayload, JobPublishOutcome, JobRequest, JobSettlement,
+            PrioritizedEnhancementJob,
         },
         dv_m7_outcomes::M7TitleOutcome,
         dv_title_jobs::{TitleDemand, TitleMaintenanceCursor, TitleOutput},
@@ -26,18 +31,84 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-pub(super) enum TitleDispatch {
+pub(super) enum TitleDispatch<'a> {
     Playback,
     /// Dispatched only by the Linux native FEL prewarm.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     NativePrewarm(i64),
+    /// A viewer's Prepare request (`dv_title_prepared_files`): one targeted
+    /// title like the prewarm, under maintenance's ordinary admission.
+    Prepared(i64),
+    Prioritized(&'a [PrioritizedEnhancementJob]),
     Maintenance,
+}
+
+impl TitleDispatch<'_> {
+    /// Only live viewer demand takes the companion admission class and
+    /// foreground priority. Prepared and prewarm work never does.
+    pub(super) fn viewer(self) -> bool {
+        self == Self::Playback
+    }
+}
+
+/// Whether an ordinary (non-viewer) turn may take `demand`. Live work is
+/// considered independently; an ordinary turn must not acquire its more
+/// permissive companion class or claim a retained FEL head another node owns.
+fn ordinary_turn_may_take(demand: &TitleDemand, node_id: &str) -> bool {
+    !demand.playback_requested
+        && demand
+            .fel_head_target
+            .as_deref()
+            .is_none_or(|node| node == node_id)
+}
+
+/// How long this node leaves a requested title it could not start alone.
+const PREPARED_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Node-local walk over the cluster's Prepare requests, oldest expiry first,
+/// with a short backoff for a title this node could not start (its lane was
+/// busy, another node owns the scan, the index pass reads it next).
+#[derive(Default)]
+pub(super) struct PreparedCursor {
+    after: (i64, i64),
+    deferred: std::collections::HashMap<i64, std::time::Instant>,
+}
+
+impl PreparedCursor {
+    /// The next requested file this node has not deferred.
+    pub(super) async fn next(
+        &mut self,
+        store: &dyn plurx_core::store::Store,
+        now_ms: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        let now = std::time::Instant::now();
+        self.deferred.retain(|_, until| *until > now);
+        let page = store
+            .dv_title_prepared_files(self.after, now_ms, 16)
+            .await?;
+        if page.is_empty() {
+            self.after = (0, 0);
+            return Ok(None);
+        }
+        for title in page {
+            self.after = (title.prepare_until_ms, title.revision);
+            if !self.deferred.contains_key(&title.file_id) {
+                return Ok(Some(title.file_id));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn defer(&mut self, file_id: i64) {
+        self.deferred
+            .insert(file_id, std::time::Instant::now() + PREPARED_BACKOFF);
+    }
 }
 
 pub(super) struct TitleTask {
     pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
     cancel: CancellationToken,
-    job_id: String,
+    pub(super) job_id: String,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
     #[cfg(target_os = "linux")]
@@ -65,9 +136,10 @@ impl TitleTask {
         boot: &str,
         maintenance: &mut TitleMaintenanceCursor,
         #[cfg(target_os = "linux")] live_after: &mut i64,
-        dispatch: TitleDispatch,
+        dispatch: TitleDispatch<'_>,
     ) -> Result<Option<Self>, StoreError> {
-        let playback_only = dispatch == TitleDispatch::Playback;
+        let playback_only = dispatch.viewer();
+        let prioritized = matches!(dispatch, TitleDispatch::Prioritized(_));
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvTitleScan).await {
             return Ok(None);
@@ -158,7 +230,7 @@ impl TitleTask {
         // decides first, so a pass with nothing to carry writes nothing; if
         // the carry cannot be decided, bind nothing this pass rather than
         // rotate.
-        if !playback_only {
+        if !playback_only && !prioritized {
             match state
                 .store
                 .carry_forward_dv_title_verdicts(
@@ -207,6 +279,37 @@ impl TitleTask {
                     .collect();
                 (demands, None)
             }
+            // Targeted like the prewarm, without its FEL head request.
+            TitleDispatch::Prepared(file_id) => {
+                let demands = state
+                    .store
+                    .dv_title_demand_for_file(&scanner, generation, file_id, now_ms())
+                    .await?
+                    .into_iter()
+                    .collect();
+                (demands, None)
+            }
+            TitleDispatch::Prioritized(jobs) => {
+                let mut demands = Vec::new();
+                for job in jobs.iter().filter(|job| job.kind == JobKind::DvTitleScan) {
+                    let demand = state
+                        .store
+                        .dv_title_demand_for_file(&scanner, generation, job.file_id, now_ms())
+                        .await?;
+                    if let Some(demand) = demand.filter(|demand| {
+                        demand.scanner_digest.as_deref() == Some(scanner.as_str())
+                            && demand.scanner_generation == generation
+                            && demand
+                                .active_job_id
+                                .as_ref()
+                                .or(demand.queued_job_id.as_ref())
+                                == Some(&job.id)
+                    }) {
+                        demands.push(demand);
+                    }
+                }
+                (demands, None)
+            }
             TitleDispatch::Maintenance => {
                 let (demands, after) = maintenance
                     .next_page(state.store.as_ref(), &scanner, generation, now_ms())
@@ -235,18 +338,8 @@ impl TitleTask {
                 if !scanner_matches {
                     continue;
                 }
-            } else {
-                // Live work was considered independently above; an ordinary
-                // turn must not acquire its more permissive companion class
-                // or claim a retained FEL head assigned to another node.
-                if demand.playback_requested
-                    || demand
-                        .fel_head_target
-                        .as_deref()
-                        .is_some_and(|node| node != state.node_id)
-                {
-                    continue;
-                }
+            } else if !ordinary_turn_may_take(&demand, &state.node_id) {
+                continue;
             }
             let Some(file) = eligible_file(state, &demand, fel.as_deref()).await? else {
                 continue;
@@ -425,6 +518,11 @@ impl TitleTask {
             let Some(candidate) = state.store.background_job(&id).await? else {
                 continue;
             };
+            if prioritized
+                && candidate.state != plurx_core::store::background_jobs::JobState::Queued
+            {
+                continue;
+            }
             let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
                 state.store.as_ref(),
                 &candidate,
@@ -465,19 +563,23 @@ impl TitleTask {
             let playback_requested = demand.playback_requested;
             #[cfg(target_os = "linux")]
             let task_tools = Arc::clone(&tools);
-            let work = execute(
-                state.clone(),
-                file,
-                demand,
-                reused,
-                tools,
-                admission,
-                job,
-                active,
-                cancel.clone(),
-            );
+            // Idle admission also pays for stack slots in this branch. Keep
+            // construction of the owned job outside the admission poll frame.
+            let work = box_background_work(|| {
+                execute(
+                    state.clone(),
+                    file,
+                    demand,
+                    reused,
+                    tools,
+                    admission,
+                    job,
+                    active,
+                    cancel.clone(),
+                )
+            });
             return Ok(Some(Self {
-                work: Box::pin(work),
+                work,
                 cancel,
                 job_id: id,
                 probe_pipeline,
@@ -973,17 +1075,19 @@ async fn execute(
             ),
         ),
         #[cfg(target_os = "linux")]
-        qualify_owned(
-            &state,
-            &file,
-            &demand,
-            &tools,
-            &admission,
-            &cancel,
-            &shutdown,
-            &fence,
-            &source_version,
-        ),
+        box_background_work(|| {
+            qualify_owned(
+                &state,
+                &file,
+                &demand,
+                &tools,
+                &admission,
+                &cancel,
+                &shutdown,
+                &fence,
+                &source_version,
+            )
+        }),
         #[cfg(not(target_os = "linux"))]
         std::future::ready(()),
     )
@@ -1191,13 +1295,15 @@ async fn qualify_owned(
                 .await;
                 if verdict.is_ok() {
                     if let Some(version) = source_version.as_deref() {
-                        let prepared = Box::pin(state.transcode.prepare_native_fel_head(
-                            file,
-                            version,
-                            Arc::new(tools.clone()),
-                            admission,
-                            &qualification,
-                        ))
+                        let prepared = box_background_work(|| {
+                            state.transcode.prepare_native_fel_head(
+                                file,
+                                version,
+                                Arc::new(tools.clone()),
+                                admission,
+                                &qualification,
+                            )
+                        })
                         .await;
                         if let Err(reason) = prepared {
                             tracing::debug!(target: "plurxd::dv", file_id = file.id, %reason,

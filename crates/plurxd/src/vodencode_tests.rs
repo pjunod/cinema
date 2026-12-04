@@ -291,12 +291,16 @@ async fn encoded_fixture(base: &Path) -> (MediaFile, Arc<crate::vodencode::Encod
         &crate::admission::Workload::of(&file, options.target_height),
     );
     let encoding = Arc::new(crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         #[cfg(target_os = "linux")]
         planning_metadata: None,
         #[cfg(target_os = "linux")]
         placement_request_digest: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         shared_audio: None,
+        #[cfg(unix)]
+        prepared_truehd: None,
         candidate_recipe: None,
         production_proofs: Arc::new(crate::vodencode::CandidateProductionProofs::default()),
         active_production: StdMutex::new(crate::vodencode::ActiveProductionWindow::default()),
@@ -1002,6 +1006,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
         source_object_version: Some(encoding.source_object_version.clone()),
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: Some(Arc::clone(&encoding)),
     };
     let producer_args = recipe_pipe_args(&recipe, 0.0, false);
@@ -2161,6 +2166,7 @@ async fn candidate_vod_cache_requires_exact_complete_present_members() {
                 source_object_version: Some(encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&encoding)),
             },
             encoding.grid.plan(8_000, 428_000),
@@ -2295,6 +2301,7 @@ async fn candidate_vod_cache_requires_exact_complete_present_members() {
                 source_object_version: Some(legacy_encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&legacy_encoding)),
             },
             legacy_encoding.grid.plan(8_000, 428_000),
@@ -2582,12 +2589,16 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
         .expect_err("a captured old source cannot attach a new object");
     assert!(refused.contains("source changed"), "{refused}");
     let fresh = Arc::new(crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         #[cfg(target_os = "linux")]
         planning_metadata: None,
         #[cfg(target_os = "linux")]
         placement_request_digest: None,
         source_clock: plurx_core::transcode::VodSourceClock::ReportedOrigin(0),
         shared_audio: None,
+        #[cfg(unix)]
+        prepared_truehd: None,
         candidate_recipe: None,
         production_proofs: Arc::new(crate::vodencode::CandidateProductionProofs::default()),
         active_production: StdMutex::new(crate::vodencode::ActiveProductionWindow::default()),
@@ -3324,6 +3335,7 @@ async fn encoded_vod_held_capacity_keeps_cached_gets_open_and_rechecks_seek_afte
                 source_object_version: Some(encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&encoding)),
             },
             plan,
@@ -3490,6 +3502,7 @@ async fn an_expired_deadline_without_an_encoder_permit_is_capacity_not_producer_
                 source_object_version: Some(encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&encoding)),
             },
             plan,
@@ -3620,6 +3633,7 @@ async fn an_expired_verdict_waits_for_the_producer_state_instead_of_guessing() {
                 source_object_version: Some(encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&encoding)),
             },
             plan,
@@ -6047,6 +6061,7 @@ async fn an_expired_finite_verdict_reads_its_own_producer_not_a_sibling_permit_w
                 source_object_version: Some(encoding.source_object_version.clone()),
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: Some(Arc::clone(&encoding)),
             },
             encoding.grid.plan(96_000, 0),

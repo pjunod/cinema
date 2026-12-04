@@ -3,7 +3,7 @@
 # docs/cluster/HIQLITE-FORK-AND-DEPENDENCY-CLEANUP.md §5.1 (M0) and §5.6 (M5).
 #
 # Measurement only: nothing here gates a merge, and the workflow that runs it
-# (.github/workflows/k08-build-measure.yml) is dispatch-only. Every "cold"
+# (.forgejo/workflows/k08-build-measure.yml) is dispatch-only. Every "cold"
 # number is a fresh CARGO_TARGET_DIR with the registry already fetched, so it
 # measures compilation rather than downloads; every "warm" number is the same
 # command repeated immediately against that target directory.

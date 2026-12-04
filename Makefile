@@ -254,6 +254,9 @@ hiqlite-baseline: ## Measure the manual M0 one-voter cost gate on a quiet host
 .PHONY: cluster-wal-check
 cluster-wal-check: override CARGO := scripts/require-test-count $(CARGO_RAW)
 cluster-wal-check: ## Run exact Hiqlite and WAL recovery regressions
+	PLURX_EXPECT_TEST_COUNT=3 $(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
+	  --no-default-features --features auto-heal,cache,macros,sqlite \
+	  store::state_machine::sqlite::state_machine::apply_diagnostics::tests:: --lib
 	$(CARGO) test --locked --manifest-path vendor/hiqlite/Cargo.toml \
 	  --no-default-features --features auto-heal,cache,macros,sqlite \
 	  network::frame_io::tests::raw_write_frame_stays_idle_after_transport_recovers_until_an_explicit_flush \
@@ -1627,6 +1630,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/cinema-remote-client.test.js
 	@node --test tests/web/offload.test.js
 	@node --test tests/web/dv-version-facts.test.js
+	@node --test tests/web/enhancement-status.test.js
 	@node --test tests/web/cinema-remote-controller.test.js
 	@node --test tests/web/cinema-remote-guard.test.js
 	@node --test tests/web/cinema-remote-receiver.test.js
@@ -1674,6 +1678,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# HDR10-E appears only for an accepted current-generation processing report.
 	@node --test tests/web/dv-processing-badge.test.js
 	@node --test tests/web/dv-provenance-rows.test.js
+	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
+	@node --test tests/web/hdr10plus-row.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js
@@ -2115,6 +2121,11 @@ android-instrumentation-run: ## Install and run instrumented tests (set PLURX_AN
 .PHONY: android-instrumentation
 android-instrumentation: android-instrumentation-build android-instrumentation-run ## Run UI tests on an explicitly selected disposable device
 
+# The debug build also runs the Google TV feature gate: its merged manifest is
+# the release one plus `debugImplementation` test manifests, so a library that
+# would make Play hide the app from Google TVs fails here, in the lane's fast
+# Android compile, before a release build exists. android-release gates the
+# shipped APK again.
 .PHONY: android
 android: android-image ## Build the Android debug APK for local use (NOT what ships)
 	docker run --rm \
@@ -2122,7 +2133,7 @@ android: android-image ## Build the Android debug APK for local use (NOT what sh
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	  -e GRADLE_USER_HOME=/workspace/clients/android/.gradle-docker \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
-	  $(ANDROID_IMAGE) ./gradlew --no-daemon :app:assembleDebug
+	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleDebug && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/debug/app-debug.apk'
 	@echo "→ clients/android/app/build/outputs/apk/debug/app-debug.apk"
 
 .PHONY: apk
@@ -2175,7 +2186,7 @@ android-release: android-image ## Build the lineage-signed Android release APK (
 	  -v "$$oldkeystore":/signing/old.jks:ro \
 	  -v "$$lineage":/signing/lineage.bin:ro \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
-	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleRelease && python3 /workspace/scripts/sign-android-release'
+	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleRelease && python3 /workspace/scripts/sign-android-release && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/release/app-release.apk'
 	@echo "→ clients/android/app/build/outputs/apk/release/app-release.apk"
 
 # Publishing keeps the R8 mapping of every build it serves (plan

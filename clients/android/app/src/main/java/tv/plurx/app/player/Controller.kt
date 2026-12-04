@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import tv.plurx.app.data.PlaybackFileContext
 import tv.plurx.app.data.Caps
 import tv.plurx.app.data.HlsStart
@@ -714,9 +715,31 @@ class Controller internal constructor(
         directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement),
     )
     private var processingSkip: tv.plurx.app.data.ProcessingSkip? by mutableStateOf(null)
+
+    /**
+     * The pending upgrade's stage from the last control response. It is only
+     * ever shown for the generation [effectiveProcessingGeneration] currently
+     * holds, so every place that clears that generation (a seek, a new
+     * session, a stop) also hides it; [clearEnhancementStatus] drops it too.
+     */
+    private var reportedEnhancementStatus: tv.plurx.app.data.EnhancementStatus? by mutableStateOf(null)
+
+    /**
+     * What the player's one enhancement chip shows: a pending stage for the
+     * current generation while no processing report is current. The chip is
+     * gone once the upgrade is active (a current [effectiveProcessing]) or
+     * declined.
+     */
+    val enhancementStatus: tv.plurx.app.data.EnhancementStatus?
+        get() = reportedEnhancementStatus?.takeIf {
+            it.generation == effectiveProcessingGeneration && effectiveProcessing == null && it.chipWord != null
+        }
     var enhancement: tv.plurx.app.data.PlaybackEnhancement?
         get() = baseEnhancement?.explainingSkip(processingSkip, effectiveProcessingGeneration)
         private set(value) { baseEnhancement = value; processingSkip = null }
+    /** This session's HDR10+ metadata row; null for any other title, and between sessions. */
+    var hdr10plus: tv.plurx.app.data.Hdr10PlusTexts? by mutableStateOf(null)
+        private set
 
     var deliveredRange: String? by mutableStateOf(plan.deliveredDynamicRange)
         private set
@@ -1543,6 +1566,7 @@ class Controller internal constructor(
         }
 
         override fun onTracksChanged(tracks: Tracks) {
+            confirmSplitAudio(tracks)
             applyTextSelection()
             applyAudioSelection()
             completeRecipeExecution()
@@ -2404,6 +2428,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         if (!playbackControlBootstrapFence.isActive()) return
         playbackTelemetry.cancelPending()
         playbackControlBootstrapFence.release()
@@ -2470,21 +2495,86 @@ class Controller internal constructor(
         continuousAttempt = null
     }
 
+    private data class PendingSplitAudio(
+        val epoch: Long,
+        val session: String,
+        val player: ExoPlayer,
+        val authorization: Long,
+        val sequence: Long,
+        val recipe: PlaybackRecipeOwnership.Claim,
+        val option: SplitHlsAudio.Option,
+    )
+    private var pendingSplitAudio: PendingSplitAudio? = null
+    var confirmedSplitAudio by mutableStateOf<Long?>(null)
+        private set
+
+    private fun splitAudioOptions(tracks: Tracks = player.currentTracks): List<SplitHlsAudio.Option>? {
+        val session = sessionId ?: return emptyList()
+        val master = (player.currentManifest as? HlsManifest)?.multivariantPlaylist ?: return emptyList()
+        val origin = Session.playbackAuthorization().origin
+        fun owns(url: String) = preparedPlaylistOwnership(url, origin, session) == PreparedPlaylistOwnership.Owned
+        if (!owns(master.baseUri)) return emptyList()
+        return SplitHlsAudio.options(master, tracks, ::owns)
+    }
+
+    private fun confirmSplitAudio(tracks: Tracks) {
+        val observed = splitAudioOptions(tracks)?.singleOrNull { it.selected }
+        confirmedSplitAudio = observed?.sourceIndex
+        val pending = pendingSplitAudio ?: return
+        if (player !== pending.player || sessionId != pending.session || mediaMutationEpoch != pending.epoch ||
+            pending.authorization != Session.playbackAuthorization().generation ||
+            !playbackIntent.isCurrent(pending.sequence) || currentRecipe() != pending.recipe
+        ) {
+            pendingSplitAudio = null
+            return
+        }
+        if (observed?.sourceIndex != pending.option.sourceIndex ||
+            observed.group != pending.option.group || observed.index != pending.option.index
+        ) return
+        val transport = recipeOwnership.attachedTransport ?: return
+        pendingSplitAudio = null
+        recipeOwnership.attach(pending.recipe, transport)
+        armTrackSelections(pending.recipe)
+        markIntentExecuted(pending.sequence, pending.recipe, inPlace = true)
+    }
+
     fun switchAudio(index: Long) {
         if (!playbackControlBootstrapFence.isActive()) return
         if (index == selectedAudio) return
         val position = positionForPlaybackIntent()
+        val inheritedSeek = playbackIntent.needsSeekForInPlaceSelection()
+        val attached = recipeOwnership.attached
+        val attachedSession = sessionId
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
         progressiveCaptions.off()
         selectedAudio = index
         refreshAutoCatalogForViewerRecipe()
         val pending = playbackIntent.beginSeek(position, position)
-        currentRecipe()
+        val recipe = currentRecipe()
         sampleTargetPresentationDeadline()
         val publicationEpoch = mediaMutationEpoch
+        val incumbent = player
+        val authorization = Session.playbackAuthorization().generation
         scope.launch {
-            if (publishIntent(pending, publicationEpoch = publicationEpoch)) restartAt(position, "audio")
+            if (!publishIntent(pending, publicationEpoch = publicationEpoch) ||
+                authorization != Session.playbackAuthorization().generation
+            ) return@launch
+            val sameMedia = attached?.recipe?.copy(audioIndex = index)?.hasSameMedia(recipe.recipe) == true
+            val alternate = if (!inheritedSeek && sameMedia && attachedSession != null &&
+                sessionId == attachedSession && player === incumbent && recipeOwnership.attached == attached
+            ) splitAudioOptions()?.singleOrNull { it.sourceIndex == index } else null
+            if (alternate == null || attachedSession == null) {
+                restartAt(position, "audio")
+                return@launch
+            }
+            pendingSplitAudio = PendingSplitAudio(publicationEpoch, attachedSession, incumbent, authorization,
+                pending.sequence, recipe, alternate)
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(alternate.group, alternate.index))
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
+            confirmSplitAudio(player.currentTracks)
         }
     }
 
@@ -3271,42 +3361,37 @@ class Controller internal constructor(
         return player.currentTracks.exactTextTrack(formatId)
     }
 
-    /**
-     * Pin the audio track the server said would play.
-     *
-     * Only direct play needs this, and only direct play may have it: the raw
-     * file carries every stream, so ExoPlayer picks one — and it picks with
-     * `setPreferredAudioLanguage`, a client-side language preference that can
-     * disagree with the server's `select_tracks` (the dual-audio anime rule
-     * selects Japanese original audio against an English preference). Leaving
-     * that unpinned would make the detail screen's default marker, and any
-     * pre-play choice the server answered with a `direct` verdict, describe a
-     * track other than the one on the speakers.
-     *
-     * Every other transport already delivers exactly one audio stream — the
-     * one the plan's `?audio=` or the session body's `audio` selected — so an
-     * override there would index into a list of one.
-     */
+    /** Pin the resolved soundtrack using the track identity the attached transport exposes. */
     private fun applyAudioSelection() {
         if (!audioSelectionArmed) return
         val index = selectionRecipe?.recipe?.audioIndex
-        if (index == null || !directTransport) {
-            audioSelectionArmed = false
-            return
+        val target = if (directTransport) {
+            if (index == null) {
+                audioSelectionArmed = false
+                return
+            }
+            val ordinal = embeddedAudioTrackIndex(index, plan.audio, embeddedLanguages(C.TRACK_TYPE_AUDIO))
+            ordinal?.let { trackAt(C.TRACK_TYPE_AUDIO, it) } ?: return
+        } else {
+            if (player.currentManifest == null && player.currentTracks.isEmpty) return
+            val options = splitAudioOptions() ?: return
+            val option = options.singleOrNull { it.sourceIndex == index }
+                ?: options.singleOrNull { it.default }
+            if (option == null) {
+                audioSelectionArmed = false
+                return
+            }
+            option.group to option.index
         }
-        val ordinal = embeddedAudioTrackIndex(index, plan.audio, embeddedLanguages(C.TRACK_TYPE_AUDIO))
-        // Nothing to select yet — the media is still being prepared, or the
-        // player never published this track. Stay armed and let the next
-        // onTracksChanged retry; ExoPlayer's own pick is the honest fallback
-        // for a track that is genuinely not there.
-        val target = ordinal?.let { trackAt(C.TRACK_TYPE_AUDIO, it) } ?: return
         audioSelectionArmed = !player.currentTracks.groups.any {
             it.mediaTrackGroup == target.first && it.isTrackSelected(target.second)
         }
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(target.first, target.second))
-            .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
-            .build()
+        if (audioSelectionArmed) {
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(target.first, target.second))
+                .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+                .build()
+        }
     }
 
     /** The player's tracks of one type, flattened in publication order. */
@@ -3354,6 +3439,7 @@ class Controller internal constructor(
         // Both halves, for the same reason they are adopted together.
         effectiveProcessing = null
         effectiveProcessingGeneration = null
+        hdr10plus = null
         enhancement = if (restoreDirectEnhancement) {
             directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement)
         } else null
@@ -3555,10 +3641,12 @@ class Controller internal constructor(
         val claim = playbackControlBootstrapFence.claim(hls.session_id)
         effectiveProcessing = null
         effectiveProcessingGeneration = null
+        reportedEnhancementStatus = null
         // Session-level, so it is taken even from a session the server does
         // not consider controllable; a processed delivery's badges stay hidden
         // there anyway because no effective-processing report can arrive.
         enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(hls.enhancement)
+        hdr10plus = tv.plurx.app.data.Hdr10PlusTexts.fromJson(hls.hdr10plus)
         val bootstrap = hls.control
         if (bootstrap == null || !bootstrap.isValid) {
             return
@@ -3582,10 +3670,11 @@ class Controller internal constructor(
                 observe = ::playbackControlObservation,
                 linkReceipt = { if (playbackControlBootstrapFence.isCurrent(claim, sessionId)) currentLinkReceipt() else null },
                 onSubtitleReady = ::retryNativeSubtitleAfterReadiness,
-                onProcessingGeneration = { generation, report, skip ->
+                onProcessingGeneration = { generation, report, skip, status ->
                     effectiveProcessing = report?.takeIf { it.matches(generation, deliveredRange) }
                     effectiveProcessingGeneration = generation
                     processingSkip = skip?.takeIf { it.matches(generation) }
+                    reportedEnhancementStatus = status?.takeIf { effectiveProcessing == null && it.generation == generation }
                 },
                 onSubtitleUnavailable = {
                     if (selectedSubtitle != null) raiseDegradedNotice(SUBTITLE_UNAVAILABLE_NOTICE)
@@ -3643,6 +3732,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
@@ -4896,6 +4986,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         playbackTelemetry.cancelPending()
         val attached = mediaMutationEpoch
         if (refusal != null && refusal.source == SurfaceSources.MEDIA_OWNER_LOST_410) {
@@ -5300,6 +5391,7 @@ class Controller internal constructor(
         val deliveredRange: String?,
         val deliveredDolbyVisionProfile: Int?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
+        val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
         val encoder: String?,
         val sessionStatus: PlaybackSessionStatus?,
         val sessionStatusObservedAtMs: Long?,
@@ -5475,7 +5567,20 @@ class Controller internal constructor(
         preparedOrigin = built.progressiveMediaOrigin
         val successorListener = object : Player.Listener {
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                val unresolved = preparedAcquisition == null
                 resolvePreparedAcquisition(built.player, action)
+                if (unresolved && preparedAcquisition?.kind == PreparedAcquisitionKind.Hint &&
+                    shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)) {
+                    scope.launch {
+                        // Run outside Media3's listener dispatch. The owner may
+                        // have changed while the seek was queued.
+                        yield()
+                        if (currentPreparedTimelineOwner(built.player, action) != null &&
+                            shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)) {
+                            parkPreparedSuccessor(built.player, action)
+                        }
+                    }
+                }
                 autoStagedObservation?.takeIf { it.player === built.player }?.let(::captureAutoStagedVodPlaylist)
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -5613,23 +5718,38 @@ class Controller internal constructor(
             abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.READINESS_OVERLAP)
             return
         }
-        preparedLedger.action?.let { resolvePreparedAcquisition(successor, it) }
-        if (preparedAcquisition == null || successor.playbackState != Player.STATE_READY) return
-        // Tracks known is what separates "playable" from "prepared": a player
-        // at STATE_READY with no published tracks has nothing to switch to.
-        if (successor.currentTracks.groups.isEmpty()) return
-        publishAcknowledgement(preparedLedger.metadataReady())
-        val originMs = preparedLedger.action?.mediaOriginMs ?: return
-        if (rendezvous != null) return
-        // From here the rendezvous owns this preparation. This tick keeps the
-        // readiness bound and the terminal failures; it is far too coarse for
-        // anything measured against a 250 ms window.
-        val hold = RendezvousHold(floorFilmMs = preparedAcquisition?.floorFilmMs ?: originMs)
+        val action = preparedLedger.action ?: return
+        resolvePreparedAcquisition(successor, action)
+        parkPreparedSuccessor(successor, action)
+    }
+
+    private fun parkPreparedSuccessor(successor: ExoPlayer, action: ControlAction) {
+        val originMs = action.mediaOriginMs ?: return
+        val acquisition = preparedAcquisition ?: return
+        if (rendezvous != null || monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) return
+        val optionalEnhancement = shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)
+        val privateVod = optionalEnhancement && acquisition.kind == PreparedAcquisitionKind.Hint
+        if (privateVod && currentPreparedTimelineOwner(successor, action) == null) return
+        // The owned VOD manifest names a verified entry. Seek to the first
+        // meeting point while Media3 is loading, before it spends its byte
+        // budget on the entry behind the incumbent. Wait for real tracks,
+        // runway and a decoded frame at the meeting point before committing.
+        if (!privateVod && !acknowledgePreparedMetadata(successor)) return
+        // From here the rendezvous owns the sub-frame observation cadence.
+        val hold = RendezvousHold(floorFilmMs = acquisition.floorFilmMs)
         rendezvous = hold
         // The incumbent is *not* touched here, and that is the change. It keeps
         // playing all the way to the meeting point.
-        parkSuccessor(hold.park(monotonicNowMs(), realPosition(), player.playbackParameters.speed.toDouble()), originMs, successor)
-        beginRendezvous(hold, originMs)
+        val lead = if (privateVod) PROCESSED_VOD_INITIAL_LEAD_MS else RENDEZVOUS_LEAD_MS
+        parkSuccessor(hold.park(monotonicNowMs(), realPosition(),
+            player.playbackParameters.speed.toDouble(), initialLeadMs = lead), originMs, successor)
+        beginRendezvous(hold, originMs, optionalEnhancement)
+    }
+
+    private fun acknowledgePreparedMetadata(successor: ExoPlayer): Boolean {
+        if (successor.playbackState != Player.STATE_READY || successor.currentTracks.groups.isEmpty()) return false
+        publishAcknowledgement(preparedLedger.metadataReady())
+        return true
     }
 
     /** Native seek settlement is separate from the later three-second runway proof. */
@@ -5678,9 +5798,10 @@ class Controller internal constructor(
      * rendezvous does not move, the successor stays parked on it, and the wait
      * resumes from wherever the playhead is when play does.
      */
-    private fun beginRendezvous(hold: RendezvousHold, originMs: Long) {
+    private fun beginRendezvous(hold: RendezvousHold, originMs: Long, optionalEnhancement: Boolean) {
         rendezvousJob?.cancel()
         rendezvousJob = scope.launch {
+            var nextPollDelayMs: Long? = null
             while (true) {
                 if (rendezvous !== hold) return@launch
                 val successor = preparedPlayer ?: return@launch
@@ -5693,7 +5814,9 @@ class Controller internal constructor(
                 preparedLedger.action?.let { notePreparedSeekReady(successor, it) }
                 if (!hold.isReady) {
                     delay(RENDEZVOUS_READY_POLL_MS)
+                    if (rendezvous !== hold || preparedPlayer !== successor || !preparedLedger.isLive) return@launch
                     val target = hold.rendezvousFilmMs ?: return@launch
+                    if (!acknowledgePreparedMetadata(successor)) continue
                     // Two separate requirements, both measured at the
                     // rendezvous rather than at the moving playhead: the seek
                     // has landed there, and there is contiguous runway through
@@ -5714,7 +5837,10 @@ class Controller internal constructor(
                     publishAcknowledgement(preparedLedger.bufferReady(bufferedThrough))
                     continue
                 }
-                delay(hold.delayMs(realPosition(), player.playbackParameters.speed.toDouble()))
+                val pollDelayMs = nextPollDelayMs
+                    ?: hold.delayMs(realPosition(), player.playbackParameters.speed.toDouble())
+                nextPollDelayMs = null
+                delay(pollDelayMs)
                 if (rendezvous !== hold || preparedPlayer !== successor) return@launch
                 if (!preparedLedger.isLive) return@launch
                 val step = hold.fire(
@@ -5725,6 +5851,9 @@ class Controller internal constructor(
                     speed = player.playbackParameters.speed.toDouble(),
                     alignmentWindowMs = preparedVideoSurfaces?.alignmentWindowMs(successor)
                         ?: PREPARED_ALIGNMENT_SLACK_MS.toDouble(),
+                    bufferedThroughForRetryMs = if (optionalEnhancement) {
+                        successorFilmPositionMs(originMs, successor.bufferedPosition)
+                    } else null,
                 )
                 when (step) {
                     is RendezvousHold.Step.Commit -> {
@@ -5738,9 +5867,9 @@ class Controller internal constructor(
                         // the preparation without a rendezvous coroutine.
                         delay(8)
                     }
-                    // Short of the meeting point — still on its way, or paused.
-                    // The loop recomputes the delay from the new reading.
-                    is RendezvousHold.Step.Wait -> Unit
+                    // Either the incumbent is short of the meeting point or
+                    // the optional successor still needs media for the retry.
+                    is RendezvousHold.Step.Wait -> nextPollDelayMs = step.delayMs
                     // Past it: a seek that outran its lead, a forward seek, or a
                     // rate above one. Pick a later point, park again, and wait
                     // for it to land there.
@@ -5895,6 +6024,7 @@ class Controller internal constructor(
             deliveredRange = deliveredRange,
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
             enhancement = enhancement,
+            hdr10plus = hdr10plus,
             encoder = encoder,
             sessionStatus = sessionStatus,
             sessionStatusObservedAtMs = sessionStatusObservedAtMs,
@@ -5954,6 +6084,8 @@ class Controller internal constructor(
             sessionId = successorSession
             startStatusPolling(successorSession)
         }
+        // The staged player may already have selected its tracks before we listened.
+        confirmSplitAudio(successor.currentTracks)
         // MediaSession.setPlayer waits for the successor's own proven frame
         // (settleCommitOnFirstFrame): until then the system transport keeps
         // the predecessor, which stays paused and is the rollback authority.
@@ -5971,6 +6103,8 @@ class Controller internal constructor(
             // null when the server sent none. Still gated by `shown`, so a
             // processed delivery's pills wait for a current report.
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(action.enhancement)
+            // A prepare action carries no HDR10+ row; the predecessor's is not this one's.
+            hdr10plus = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
         }
@@ -6128,6 +6262,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = predecessor.enhancement
+        hdr10plus = predecessor.hdr10plus
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
         encoder = predecessor.encoder
@@ -6154,6 +6289,7 @@ class Controller internal constructor(
         retiredPlayer = failedSuccessor
         retiredParkedAtMs = monotonicNowMs()
         player = predecessor.player
+        confirmSplitAudio(predecessor.player.currentTracks)
         mediaSessionRebindAwaitsFrame = false
         rebindMediaSessionTransport()
         preparedVideoSurfaces?.expose(predecessor.player) { collectRetiredPlayer() }

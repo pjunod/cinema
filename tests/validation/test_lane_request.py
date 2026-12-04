@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 from validation.lane_request import LABEL_ACTIONS, requested, scope  # noqa: E402
 
-WORKFLOW = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+WORKFLOW = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
 SCOPE_LINES = ["rust=true", "apple=false", "web_layout=true", "docs_only=false"]
 HEAVY = ("preflight", "worker_control_proof", "rust_units", "apple_compile")
 CHEAP = ("rust_compile", "web_compile", "android_compile")
@@ -142,7 +142,7 @@ class WorkflowCase(unittest.TestCase):
     def test_the_merge_train_is_gone(self):
         for text in ("MERGE_TRAIN", "merge_train", "train_selected", "run_lane", "train_tests"):
             self.assertNotIn(text, WORKFLOW)
-        self.assertNotIn("inputs.tests", (ROOT / ".github/workflows/rust-units.yml").read_text())
+        self.assertNotIn("inputs.tests", (ROOT / ".forgejo/workflows/rust-units.yml").read_text())
 
     def test_one_run_per_pr_and_a_push_cancels_it(self):
         self.assertIn("group: main-fast-lane-${{ github.event.pull_request.number }}", WORKFLOW)

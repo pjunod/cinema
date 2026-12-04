@@ -349,26 +349,79 @@ impl VodServe {
         // One registry read for the rendition and its owner, so both describe
         // the same incarnation. Same answers as `session_rendition`: a
         // tombstoned or rendition-less session has no facts.
-        let (rendition, owner, vod_copy_layout) = {
+        let (rendition, owner, vod_copy_layout, selected_soundtrack) = {
             let sessions = self.shared.sessions.lock().await;
             let session = sessions.get(session_id)?;
             if session.tombstone.is_some() {
                 return None;
             }
+            let selected = if matches!(
+                session.vod_copy_layout,
+                Some(crate::transcode::VodCopyLayout::SplitV1 { .. })
+            ) {
+                session
+                    .children
+                    .iter()
+                    .map(|child| &child.rendition)
+                    .filter_map(|child| {
+                        let source = child.recipe.audio_index?;
+                        child.recipe.encoding.as_ref()?.shared_audio.as_ref()?;
+                        Some((
+                            source != session.requested_audio_index.unwrap_or(-1),
+                            source,
+                            child,
+                        ))
+                    })
+                    .min_by_key(|(not_preferred, index, _)| (*not_preferred, *index))
+                    .map(|(_, _, child)| Arc::clone(child))
+            } else {
+                None
+            };
             (
                 session.live_rendition().map(Arc::clone)?,
                 session.response_owner(),
                 session.vod_copy_layout.clone(),
+                selected,
             )
         };
+        let audio_recipe = selected_soundtrack
+            .as_ref()
+            .map_or(&rendition.recipe, |child| &child.recipe);
+        let audio_delivery = audio_recipe.audio_delivery.clone();
+        #[cfg(unix)]
+        let audio_delivery = audio_recipe
+            .prepared_truehd()
+            .and_then(|prepared| {
+                use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+                let soundtrack = selected_soundtrack.as_ref()?;
+                let verified = audio_recipe
+                    .encoding
+                    .as_ref()?
+                    .verified_soundtrack(prepared.reader.init(), &soundtrack.key)
+                    .ok()?;
+                Some(AudioDelivery {
+                    action: AudioAction::Copy {
+                        codec: "truehd".into(),
+                        channels: u8::try_from(verified.facts().channels).ok()?,
+                    },
+                    downmix: None,
+                    reason: "prepared_split_soundtrack".into(),
+                })
+            })
+            .or(audio_delivery);
         Some(VodHlsFacts {
             vod_copy_layout,
             file: rendition.recipe.file.clone(),
-            audio_index: rendition.recipe.audio_index,
-            aac: rendition.recipe.aac,
-            audio_delivery: rendition.recipe.audio_delivery.clone(),
+            audio_index: audio_recipe.audio_index,
+            aac: audio_recipe.aac
+                && !audio_recipe
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|encoding| encoding.is_source_copy()),
+            audio_delivery,
             preserve_dolby_vision: rendition.recipe.video.preserves_dolby_vision(),
             convert_dolby_vision: rendition.recipe.video.converts_dolby_vision(),
+            hdr10plus_generated_copy: rendition.recipe.video.hdr10plus_generated().is_some(),
             encoding: rendition.recipe.encoding.clone(),
             response_owner: owner,
         })

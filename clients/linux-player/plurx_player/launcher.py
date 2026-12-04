@@ -23,7 +23,7 @@ from .api import ApiError, Http, error_text
 from .audio_route import RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
-from .mpv import Mpv, MpvError, native_dovi_capable, resolve_binary
+from .mpv import Mpv, MpvError, resolve_renderer
 from .playback import Playback, PlaybackError, Timing
 from .trust import TrustStore, default_config_dir, ensure_trusted, zenity_confirm, zenity_error
 
@@ -141,7 +141,8 @@ def parse_args(argv):
                         help="extra CA certificate for a server with a private certificate; "
                              "remembered for that server")
     parser.add_argument("--mpv", metavar="PATH",
-                        help="mpv binary (default: /usr/bin/mpv, then mpv on PATH)")
+                        help="mpv binary (default: compatible Cinema Jellyfin wrapper when installed, "
+                             "then /usr/bin/mpv, then mpv on PATH)")
     parser.add_argument("--version", action="version", version=f"plurx-player {VERSION}")
     return parser.parse_args(argv)
 
@@ -209,11 +210,13 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         http.token = redeemed.pop("token")
         gate.arm()
         _check_redeemed(redeemed, handoff.server)
-        binary = resolve_binary(args.mpv)
+        binary, native_dovi = resolve_renderer(args.mpv)
         if not binary:
             raise PlaybackError("mpv is not installed")
-        native_dovi = native_dovi_capable(binary)
-        caps = device_caps(VERSION, native_dovi=native_dovi)
+        # Only the fixed companion launcher has verified split TrueHD carriage
+        # with the scoped Jellyfin runtime. The ordinary split transport
+        # also supports mpv builds without that TrueHD sample entry.
+        split_truehd = os.path.abspath(binary) == "/usr/lib/plurx/cinema-jellyfin/mpv"
         routes = deps.audio_routes()
         routes.start()  # Reads the output once, then follows it.
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
@@ -223,6 +226,8 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
+            caps = device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
+                               route=routes.current if split_truehd else None)
             playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
                                 routes=routes)

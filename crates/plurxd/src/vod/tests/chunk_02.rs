@@ -174,6 +174,7 @@ async fn rendition_install_point_precedes_admission() {
         source_object_version: None,
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: None,
     };
     let key = rendition_key(&recipe, &identity);
@@ -275,6 +276,7 @@ async fn cancelled_real_attach_is_accounted_reusable_and_purgeable() {
         source_object_version: None,
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: None,
     };
     let key = rendition_key(&recipe, &identity);
@@ -1919,9 +1921,39 @@ fn a_v3_recipe_serves_only_the_init_contract_its_index_was_sealed_with() {
         source_object_version: None,
         cluster_cache_key: Some("copy-index-v3:fixture".to_owned()),
         copy_index_init_contract: Some(sealed.clone()),
+        split_video_index_artifact: None,
         encoding: None,
     };
     assert_eq!(sealed_init_refusal(&recipe, Some(&index), &muxer), None);
+
+    // FFmpeg adds dby1 when the playback mux carries Dolby audio. The seal
+    // describes video alone, and normalization rewrites the added brand to
+    // an iso6 repeat. All other parts of the video contract still match.
+    assert!(
+        muxer
+            .tracks
+            .iter()
+            .any(|track| track.kind == plurx_core::fmp4::TrackKind::Audio)
+    );
+    let mut av_muxer = muxer.clone();
+    assert_eq!(&av_muxer.bytes[4..8], b"ftyp");
+    let ftyp_size = u32::from_be_bytes(av_muxer.bytes[..4].try_into().expect("ftyp size"));
+    let brand_at = ftyp_size as usize;
+    av_muxer.bytes.splice(brand_at..brand_at, *b"dby1");
+    av_muxer.bytes[..4].copy_from_slice(&(ftyp_size + 4).to_be_bytes());
+    let av_digest = crate::copy_normalization::served_init_contract_sha256(
+        &av_muxer,
+        &index.promotion,
+    )
+    .expect("muxed init contract");
+    assert_ne!(av_digest, sealed);
+    assert_eq!(sealed_init_refusal(&recipe, Some(&index), &av_muxer), None);
+    recipe.audio_excluded = true;
+    assert!(matches!(
+        sealed_init_refusal(&recipe, Some(&index), &av_muxer),
+        Some(SealedInitRefusal::Mismatch(_))
+    ));
+    recipe.audio_excluded = false;
 
     // The publisher's engine sealed another init than this one emits.
     let other = "0".repeat(64);
@@ -3125,6 +3157,85 @@ async fn status_describes_vod_without_touching_its_idle_lease() {
         "a tombstone is not live"
     );
     assert!(serve.status("unknown").await.is_none());
+}
+
+#[tokio::test]
+async fn prepared_interval_requires_readable_contiguous_media_from_the_exact_attachment() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let rendition = synthetic_rendition(base.path()).await;
+    let session_id = "prepared-interval";
+    let incarnation = "prepared-owner";
+    insert_control_session(&serve, session_id, Arc::clone(&rendition), Instant::now()).await;
+    let owner = serve
+        .hls_facts(session_id)
+        .await
+        .expect("attachment facts")
+        .response_owner;
+    assert!(
+        serve
+            .mark_prepared_incarnation_for_owner(session_id, &owner, incarnation, false)
+            .await
+    );
+    let first = rendition.plan.entry(20).expect("first entry");
+    let last = rendition.plan.entry(22).expect("third entry");
+    let start_ms = (first.start_ticks * 1_000).div_ceil(u64::from(rendition.plan.timescale)) as i64;
+    let end_ms = ticks_to_ms(last.end_ticks(), rendition.plan.timescale);
+    let ready =
+        || serve.prepared_interval_is_ready(session_id, &owner, incarnation, start_ms..end_ms);
+
+    {
+        let mut manifest = rendition.manifest.lock().await;
+        for index in [20, 22] {
+            rendition
+                .dir
+                .materialize(&mut manifest, index, b"fixture-segment", now_ms())
+                .await
+                .expect("write fixture segment");
+        }
+    }
+    rendition
+        .dir
+        .write_init(b"fixture-init")
+        .await
+        .expect("init");
+    assert!(!ready().await, "an island beyond a gap supplies no runway");
+    {
+        let mut manifest = rendition.manifest.lock().await;
+        assert!(manifest.materialize(21, 15, now_ms()));
+    }
+    assert!(!ready().await, "a missing payload cannot prove readiness");
+    tokio::fs::write(
+        rendition.dir.path().join(segment_name(21)),
+        b"fixture-segment",
+    )
+    .await
+    .expect("write missing payload");
+    assert!(ready().await, "no client demand or reads are necessary");
+    tokio::fs::remove_file(rendition.dir.path().join(INIT_NAME))
+        .await
+        .expect("remove init");
+    assert!(!ready().await, "segments require their initialization object");
+    rendition
+        .dir
+        .write_init(b"fixture-init")
+        .await
+        .expect("restore init");
+
+    // Simulate reattachment of the same public ID and cached rendition, even
+    // if a later attachment were marked with the same durable incarnation.
+    insert_control_session(&serve, session_id, Arc::clone(&rendition), Instant::now()).await;
+    let replacement = serve
+        .hls_facts(session_id)
+        .await
+        .expect("replacement facts")
+        .response_owner;
+    assert!(
+        serve
+            .mark_prepared_incarnation_for_owner(session_id, &replacement, incarnation, false)
+            .await
+    );
+    assert!(!ready().await, "readiness cannot follow a replaced owner");
 }
 
 #[tokio::test]

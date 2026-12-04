@@ -24,7 +24,7 @@ class ManualQualificationBindingCase(unittest.TestCase):
             GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY="noirr/plurx",
             GITHUB_SHA=head, GITHUB_REF="refs/heads/integration/project-into-main",
             GITHUB_RUN_ID="900", GITHUB_RUN_ATTEMPT="1",
-            GITHUB_WORKFLOW_REF="noirr/plurx/.github/workflows/ci.yml@refs/heads/integration/project-into-main",
+            GITHUB_WORKFLOW_REF="noirr/plurx/.forgejo/workflows/ci.yml@refs/heads/integration/project-into-main",
             PLURX_PROMOTION_PR="42", PLURX_PROMOTION_HEAD_SHA=head,
             PLURX_PROMOTION_BASE_SHA=base,
         )
@@ -103,7 +103,7 @@ class ManualQualificationBindingCase(unittest.TestCase):
                  redirect_stdout(io.StringIO()):
                 self.assertEqual(q.main(["--output", str(output)]), 0)
             self.assertEqual(json.loads(output.read_text())["base_sha"], base)
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text()
         self.assertIn("--bind-manual", workflow)
         self.assertIn("scope_event=effort_qualification", workflow)
         # The mobile job used to compare stored build counters against the bound

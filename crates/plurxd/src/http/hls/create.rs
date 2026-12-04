@@ -1882,7 +1882,8 @@ impl CreateSession {
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
     ) -> crate::media_pool::QualityCatalogRequest {
-        let audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(caps)
+        let audio_claim = self
+            .copy_audio_claim(source, caps, copy_scope)
             .ok()
             .flatten();
         let copy_audio = audio_claim.as_ref().map(|claim| {
@@ -1891,7 +1892,7 @@ impl CreateSession {
                 claim,
                 self.audio,
                 self.audio_offset_ms.unwrap_or(0),
-                plurx_core::playback::audio::AudioRoute::Progressive,
+                claim.muxed_copy_route(),
             )
         });
         crate::media_pool::QualityCatalogRequest {
@@ -1923,6 +1924,54 @@ impl CreateSession {
             subtitle_burn: self.subtitle_burn,
             presentation: crate::transcode::Presentation::Vod,
         }
+    }
+
+    fn copy_audio_claim(
+        &self,
+        source: &MediaFile,
+        caps: &plurx_core::playback::DeviceCaps,
+        copy_scope: Option<(bool, bool)>,
+    ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
+        let split_requested = self.split_audio.unwrap_or_else(|| caps.plays_split_av());
+        muxed_catalog_audio_claim(
+            source,
+            caps,
+            self.audio,
+            self.audio_offset_ms.unwrap_or(0),
+            split_requested,
+            copy_scope,
+        )
+    }
+
+    /// Client evidence for idempotency, before a scan chooses the source track.
+    pub(super) fn muxed_audio_intent(&self) -> Option<serde_json::Value> {
+        let caps = self.caps.as_ref().filter(|caps| {
+            self.copy == Some(true)
+                && caps.v == plurx_core::playback::DeviceCaps::VERSION
+                && !caps.hls_audio_sample_entries.is_empty()
+        })?;
+        let mut entries = caps.hls_audio_sample_entries.clone();
+        entries.sort_unstable();
+        let mut decoders: Vec<_> = caps
+            .audio
+            .iter()
+            .map(|codec| codec.trim().to_ascii_lowercase())
+            .filter(|codec| matches!(codec.as_str(), "truehd" | "dts"))
+            .collect();
+        decoders.sort_unstable();
+        decoders.dedup();
+        let mut sinks = caps.hls_audio_sinks.clone();
+        sinks.sort_unstable_by(|a, b| a.codec.cmp(&b.codec));
+        for sink in &mut sinks {
+            sink.sample_rates_hz.sort_unstable();
+        }
+        Some(serde_json::json!([
+            entries,
+            decoders,
+            sinks,
+            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
+            self.transport,
+        ]))
     }
 
     pub(super) fn candidate_auto_policy(&self) -> bool {
@@ -2227,6 +2276,39 @@ pub(crate) fn normalize_catalog_selection(
     Ok(())
 }
 
+pub(crate) fn muxed_catalog_audio_claim(
+    file: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    audio_index: Option<i64>,
+    offset_ms: i64,
+    split_requested: bool,
+    copy_scope: Option<(bool, bool)>,
+) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
+    use plurx_core::playback::audio::AudioClaim;
+
+    caps.validate_hls_audio()?;
+    // Dolby Vision conversion can negotiate native FEL without the basic
+    // split flag. Decision preview has no per-start transport to prove muxed.
+    if !matches!(copy_scope, Some((_, false))) || split_requested {
+        return AudioClaim::from_caps(caps);
+    }
+    AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
+}
+
+fn selected_copy_audio(
+    file: &MediaFile,
+    audio_index: Option<i64>,
+) -> Option<&plurx_core::domain::AudioStream> {
+    audio_index.map_or_else(
+        || file.audio_streams.first(),
+        |index| {
+            file.audio_streams
+                .iter()
+                .find(|stream| stream.index == index)
+        },
+    )
+}
+
 /// One selected-track/offset resolver for catalog Copy identity and execution.
 fn selected_audio_delivery(
     file: &MediaFile,
@@ -2235,14 +2317,7 @@ fn selected_audio_delivery(
     audio_offset_ms: i64,
     route: plurx_core::playback::audio::AudioRoute,
 ) -> plurx_core::playback::audio::AudioDelivery {
-    let selected = audio_index.map_or_else(
-        || file.audio_streams.first(),
-        |index| {
-            file.audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    );
+    let selected = selected_copy_audio(file, audio_index);
     plurx_core::playback::audio::resolve_audio(selected, &claim.profile(), route, audio_offset_ms)
 }
 
@@ -2252,24 +2327,27 @@ pub(crate) fn reconcile_request_audio(
     source: Option<&MediaFile>,
     request: &mut crate::transcode::SessionRequest,
 ) {
-    if let (Some(file), Some(claim)) = (source, request.audio_claim.as_ref()) {
-        let route = match request.kind {
-            crate::transcode::SessionKind::Copy { .. } => {
-                plurx_core::playback::audio::AudioRoute::Progressive
-            }
-            _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
-        };
+    use plurx_core::playback::audio::AudioClaim;
+
+    let copy = matches!(request.kind, crate::transcode::SessionKind::Copy { .. });
+    if request.split_audio || !copy {
+        request.audio_claim = request
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+    }
+    if let (Some(file), Some(claim), crate::transcode::SessionKind::Copy { aac, .. }) =
+        (source, request.audio_claim.as_ref(), &mut request.kind)
+    {
         let delivery = selected_audio_delivery(
             file,
             claim,
             request.audio_index,
             request.audio_offset_ms,
-            route,
+            claim.muxed_copy_route(),
         );
-        if let crate::transcode::SessionKind::Copy { aac, .. } = &mut request.kind {
-            *aac = delivery.transcodes();
-            request.audio_delivery = Some(delivery);
-        }
+        *aac = delivery.transcodes();
+        request.audio_delivery = Some(delivery);
     }
 }
 
@@ -2288,15 +2366,7 @@ pub(crate) fn claimless_copy_converts_audio(
     asked: bool,
 ) -> bool {
     // The track the copy's `-map 0:a:N?` takes: the selected one, else the first.
-    let selected = audio_index.map_or_else(
-        || source.audio_streams.first(),
-        |index| {
-            source
-                .audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    );
+    let selected = selected_copy_audio(source, audio_index);
     asked
         || selected.is_some_and(|stream| {
             !caps.allows_audio_stream(stream)
@@ -2314,13 +2384,20 @@ pub(crate) fn reconcile_claimless_copy_audio(
     if request.audio_claim.is_some() {
         return;
     }
-    let (Some(file), Some(caps)) = (source, caps) else {
+    let Some(file) = source else {
         return;
     };
     let crate::transcode::SessionKind::Copy { aac, .. } = &mut request.kind else {
         return;
     };
-    *aac = claimless_copy_converts_audio(file, caps, request.audio_index, *aac);
+    *aac = caps.map_or_else(
+        || {
+            *aac || selected_copy_audio(file, request.audio_index).is_some_and(|stream| {
+                !plurx_core::transcode::copy_mp4_carries_audio_codec(&stream.codec)
+            })
+        },
+        |caps| claimless_copy_converts_audio(file, caps, request.audio_index, *aac),
+    );
 }
 
 /// The plan for a build that sends no caps document: its echo, plus the one
@@ -2980,6 +3057,45 @@ pub(crate) async fn session_title_scan_in(
     Some(plurx_core::playback::enhancement::TitleScanFacts::from_probe(probe.as_deref()))
 }
 
+/// The Playback info `HDR10+ metadata` row for a session, from the facts the
+/// session itself holds: what kind of delivery it is, its grade, and whether
+/// its encoding carries the metadata (`None` when this node cannot know).
+/// `display` is the client's
+/// `display.hdr10plus` capability.
+pub(crate) fn session_hdr10plus_rows(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    display: Option<bool>,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
+    use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
+    use plurx_core::transcode::OutputGrade;
+    let file = source?;
+    let delivery = match kind {
+        crate::transcode::SessionKind::Copy { .. } if generated == Some(true) => {
+            Hdr10PlusDelivery::CopiedGenerated
+        }
+        crate::transcode::SessionKind::Copy { .. } => Hdr10PlusDelivery::Copied,
+        crate::transcode::SessionKind::Transcode { .. } => match grade {
+            OutputGrade::Sdr => Hdr10PlusDelivery::ToneMappedSdr,
+            // A remote owner's answer does not say; no row is better than a
+            // guessed one.
+            _ => match (carried?, generated.unwrap_or(false)) {
+                (true, true) => Hdr10PlusDelivery::ReEncodedGenerated,
+                (true, false) => Hdr10PlusDelivery::ReEncodedCarried,
+                (false, _) => Hdr10PlusDelivery::ReEncodedNotCarried,
+            },
+        },
+    };
+    hdr10plus_rows(
+        file.hdr_format.as_deref() == Some("HDR10+"),
+        delivery,
+        display,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is an independent fact of the session being described"
@@ -3454,6 +3570,8 @@ async fn resolve_plan_for_principal_with_local_evidence(
     network_identity: Option<&crate::telemetry::NetworkIdentity>,
     incumbent_receipt: Option<&str>,
 ) -> Result<ResolvedPlan, ApiError> {
+    let requested_audio = body.audio;
+    let muxed_audio_intent = body.muxed_audio_intent();
     let PlanScope {
         continuous,
         auto_bootstrap_ceiling,
@@ -4001,7 +4119,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let audio_claim = body
         .caps
         .as_ref()
-        .map(plurx_core::playback::audio::AudioClaim::from_caps)
+        .map(|caps| match source {
+            Some(source) => body.copy_audio_claim(source, caps, original_copy_scope),
+            None => plurx_core::playback::audio::AudioClaim::from_caps(caps),
+        })
         .transpose()
         .map_err(|error| ApiError::BadRequest(error.to_owned()))?
         .flatten();
@@ -4025,7 +4146,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         None
     };
     let mut request = body.into_request(file_id, height);
-    request.audio_claim = audio_claim;
+    request.audio_claim = audio_claim
+        .clone()
+        .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
     request.candidate_context = candidate_context;
     request.continuous_media = continuous_media;
     if continuous.is_some() && request.continuous_media.is_none() {
@@ -4062,7 +4185,15 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // retry of the same body recover the same session no matter which binary
     // answers it. Only after it is taken does the server's reconciliation
     // apply to the request that will actually be built.
-    let fingerprint = request.durable_intent_fingerprint(principal);
+    let fingerprint = match muxed_audio_intent.as_ref() {
+        Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
+            principal,
+            requested_audio,
+            authority,
+        ),
+        None => request.durable_intent_fingerprint(principal),
+    };
+    request.audio_claim = audio_claim;
     let mut plan_notes = match review {
         Some(review) => apply_plan_review(&mut request, review),
         None => Vec::new(),
@@ -5245,6 +5376,13 @@ async fn create_with_purpose_attempt(
             })
             .ok()
         });
+    // The client's own word on whether its display applies HDR10+, for the
+    // Playback info row only.
+    let hdr10plus_display = req
+        .caps
+        .as_ref()
+        .and_then(|caps| caps.display.as_ref())
+        .and_then(|display| display.hdr10plus);
     let candidate_target = req.caps.as_ref().and_then(|caps| {
         caps.display
             .as_ref()
@@ -6997,10 +7135,11 @@ async fn create_with_purpose_attempt(
     }
     request.split_audio = remote_request.request.split_audio;
     if let Some(layout) = info.rolling_hls_layout.clone() {
-        remote_request.request.rolling_hls_layout = Some(layout);
-        remote_request.request.vod_only = false;
-        remote_request.request.kind = info.kind;
-        remote_request.request.audio_delivery = info.audio_delivery.clone();
+        remote_request.request.seal_rolling_delivery(
+            layout,
+            info.kind,
+            info.audio_delivery.clone(),
+        );
     }
     let native_split_master = request.transport.as_deref() == Some("native")
         && request
@@ -7062,9 +7201,18 @@ async fn create_with_purpose_attempt(
         processing_decline.as_deref(),
         title_scan.as_ref(),
     );
+    let hdr10plus = session_hdr10plus_rows(
+        source.as_ref(),
+        &info.kind,
+        info.grade,
+        info.hdr10plus_carried,
+        info.hdr10plus_generated,
+        hdr10plus_display,
+    );
     let response = StartResponse {
         processed_upgrade: None,
         enhancement,
+        hdr10plus,
         effective_processing,
         delivered_audio: info.audio_delivery.clone(),
         display_aware_auto_protocol: quality_negotiated.then(|| "route-v1".to_owned()),
@@ -8882,6 +9030,14 @@ impl PreparedSourcePlayback {
     pub(crate) fn request(&self) -> &crate::transcode::SessionRequest {
         &self.resolved.request
     }
+    /// The Source copy should carry the title's generated HDR10+: it strips
+    /// Dolby Vision for a viewer whose caps report no peak to target.
+    pub(crate) fn wants_generated_hdr10plus(&self) -> bool {
+        crate::hdr10plus_copy_serving::wants_generated_for(
+            &self.resolved.request.kind,
+            Some(&self.copy_head_caps),
+        )
+    }
     pub(crate) fn file(&self) -> &MediaFile {
         &self.file
     }
@@ -9068,6 +9224,25 @@ impl PreparedSourcePlayback {
                         None,
                         None,
                         title_scan.as_ref(),
+                    )
+                })
+                .flatten(),
+            hdr10plus: self
+                .relays_enhancement
+                .then(|| {
+                    session_hdr10plus_rows(
+                        Some(&self.file),
+                        &info.kind,
+                        info.grade,
+                        Some(info.hdr10plus_carried),
+                        Some(info.hdr10plus_generated),
+                        self.resolved
+                            .request
+                            .candidate_context
+                            .as_ref()
+                            .and_then(|context| context.canonical_caps.as_ref())
+                            .and_then(|caps| caps.display.as_ref())
+                            .and_then(|display| display.hdr10plus),
                     )
                 })
                 .flatten(),

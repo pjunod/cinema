@@ -308,6 +308,28 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
 
 }
 
+#[tokio::test]
+async fn a_trial_without_an_eligible_stream_reports_its_decline() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-no-stream");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| std::future::ready(Ok(None)),
+    )
+    .await;
+    assert_eq!(outcome, "not_applicable");
+    super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    let status = super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+        .expect("the actual session receives the terminal stage");
+    assert_eq!(status.stage, "declined");
+    assert!(status.reason.is_some());
+    super::processed_upgrade::cancel_for_session(&session_id);
+}
+
 /// A worker whose one reconstruction slot is busy with another playback has
 /// not judged this session. The upgrade waits for a later rendering exchange,
 /// the way a held preparation slot does, instead of being skipped for good.
@@ -1389,6 +1411,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         verified.then_some(StagedProcessingDelivery {
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
+            may_wait_for_private_runway: false,
         }),
         None,
     )
@@ -1453,8 +1476,54 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         enhancement.requires_effective_processing,
         !verified || !profile81
     );
+    // The exact processed recipe and proof from this staging can upgrade
+    // the named ordinary Auto recipe at the same rung, but without a live
+    // FEL witness the actual offer must leave the transition absent.
+    let mut named_predecessor = serialized.clone();
+    let incumbent = &mut named_predecessor
+        .candidate_catalog
+        .as_mut()
+        .expect("staged candidate catalog")
+        .candidate;
+    incumbent.recipe_digest = [0x8b; 32];
+    incumbent.id = CandidateId::for_recipe_digest(incumbent.recipe_digest);
+    incumbent.route = CandidateRoute::Remux;
+    incumbent.processed_dv = false;
+    let incumbent_id = incumbent.id;
+    named_predecessor.candidate_id = Some(incumbent_id);
+    let effective = crate::playback_control::EffectiveSelection::from_recipe(
+        &serialized,
+        start.height,
+        start.delivered_dynamic_range.clone(),
+    );
+    let transition = super::control::processed_candidate_transition(
+        &named_predecessor,
+        &serialized,
+        &effective,
+        expected_profile,
+        Some(&enhancement),
+    );
     if profile81 && verified {
+        let transition = transition.expect("verified same-rung processed upgrade");
+        assert_eq!(transition.predecessor_candidate_id, incumbent_id);
+        assert_eq!(Some(transition.successor_candidate.id), effective.candidate_id);
+        assert_ne!(transition.successor_candidate.id, incumbent_id);
+        let mut different_rung = named_predecessor.clone();
+        different_rung
+            .candidate_catalog
+            .as_mut()
+            .expect("same-title candidate catalogue")
+            .candidate
+            .target_height = 1080;
+        assert!(super::control::processed_candidate_transition(
+            &different_rung, &serialized, &effective, expected_profile, Some(&enhancement),
+        ).is_none());
+        assert!(super::control::processed_candidate_transition(
+            &named_predecessor, &serialized, &effective, expected_profile, None,
+        ).is_none());
         tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    } else {
+        assert!(transition.is_none());
     }
     let (status, offer) = control_body(
         control_local_inner(
@@ -1483,6 +1552,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         offer["action"]["enhancement"].is_null(),
         "unprimed staging has no attached successor owner and cannot revive persisted enhancement metadata"
     );
+    assert!(offer["action"]["processed_transition"].is_null());
 
     // The served-window report must bind to the staged generation AND its
     // authoritative delivered carrier when public control projects the owner

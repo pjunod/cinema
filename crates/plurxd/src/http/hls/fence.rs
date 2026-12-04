@@ -154,10 +154,15 @@ pub(crate) fn note_control_error_origin(location: &'static std::panic::Location<
 /// request cannot spend or reset the outage budget the manager owns, and a
 /// node that keeps flapping is accounted for once, there. It is bounded by
 /// [`crate::serving_fence::SERVING_FENCE_SESSION_GRACE`] from arrival and by
-/// the outage's own `expires_at`, whichever is first.
-pub(crate) async fn hold_for_outage_resolution(state: &AppState) {
-    let deadline =
+/// the outage's own `expires_at`. A relayed read also inherits the original
+/// ingress deadline.
+pub(crate) async fn hold_for_outage_resolution(
+    state: &AppState,
+    request_deadline: Option<Instant>,
+) {
+    let grace_deadline =
         tokio::time::Instant::now().into_std() + crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
+    let deadline = request_deadline.map_or(grace_deadline, |deadline| deadline.min(grace_deadline));
     while let Some(baseline) = state.cluster.authority().outage_baseline() {
         match state
             .transcode

@@ -1406,6 +1406,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::OFFLINE_STORED_SUBTITLE_COLUMN,
     // v150: repair installations that activated AI authority before folding old settings.
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
+    // v151: a viewer's Prepare request on the title's demand row.
+    super::dv_title_jobs::MIGRATION_V4,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1713,6 +1715,8 @@ impl SqliteStore {
         // Each signed-in device's capability record, owned by its token. The
         // same additive extension shape as the planning keys.
         super::playback_device_caps::install_sqlite(&conn)?;
+        // Generated HDR10+ per file, the same additive extension shape.
+        super::hdr10plus_generated::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
@@ -2077,6 +2081,7 @@ impl SqliteStore {
         super::adaptive_resource_attempts::schema::install_sqlite_checked(conn)?;
         super::adaptive_resource_attempts::source_scope::install_sqlite(conn)?;
         super::encoded_output_publications::install_sqlite(conn)?;
+        background_jobs::install_enhancement_admin_priority_schema(conn)?;
         super::library_curation_schema::verify_sqlite(conn)?;
         super::dv_title_jobs_schema::verify_sqlite(conn)?;
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;

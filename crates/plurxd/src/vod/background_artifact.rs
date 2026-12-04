@@ -688,6 +688,8 @@ mod tests {
             audio_index: None,
             audio_offset_ms: 0,
             audio_claim: plurx_core::playback::audio::AudioClaim {
+                muxed_copy: None,
+                hls_truehd_sample_entry: None,
                 decoders: vec!["aac".into()],
                 sinks: vec![],
             },
