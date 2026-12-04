@@ -122,7 +122,7 @@ async fn run_now_refuses_a_running_job_and_jobs_without_run_now() {
 
 #[tokio::test]
 async fn a_run_left_open_by_a_stopped_process_is_closed_at_startup() {
-    let (state, admin) = fixture().await;
+    let (state, _admin) = fixture().await;
     let open = format!(
         r#"{{"started_at":100,"trigger":"scheduled","node_id":"{}"}}"#,
         state.node_id
@@ -139,17 +139,123 @@ async fn a_run_left_open_by_a_stopped_process_is_closed_at_startup() {
         .await
         .expect("seed");
     state.jobs.close_interrupted_runs().await;
-    let after = runs(&state, &admin).await;
-    let closed = after.probe_retry.expect("record");
+    let closed: JobRun = serde_json::from_str(
+        &state
+            .store
+            .get_setting(keys::JOB_RUN_PROBE_RETRY)
+            .await
+            .expect("read")
+            .expect("record"),
+    )
+    .expect("parse");
     assert!(closed.finished_at.is_some());
     assert!(closed
         .error
         .as_deref()
         .unwrap_or("")
         .starts_with("Interrupted"));
+    let stored = state
+        .store
+        .get_setting(keys::JOB_RUN_ARTWORK_RETRY)
+        .await
+        .expect("read")
+        .expect("record");
     assert_eq!(
-        after.artwork_retry.expect("record").finished_at,
-        None,
+        stored, elsewhere,
         "another node's run is that node's to close"
     );
+}
+
+/// An open record nothing runs any more must not hold the page at
+/// "Running" (and Run now disabled) until the job next runs, which with the
+/// timer off is never.
+#[tokio::test]
+async fn an_open_run_nothing_is_running_reads_as_interrupted() {
+    let (state, admin) = fixture().await;
+    let mine = format!(
+        r#"{{"started_at":100,"trigger":"manual","node_id":"{}"}}"#,
+        state.node_id
+    );
+    let elsewhere = r#"{"started_at":100,"trigger":"scheduled","node_id":"another-node"}"#;
+    for (key, value) in [
+        (keys::JOB_RUN_PROBE_RETRY, elsewhere),
+        (keys::JOB_RUN_ARTWORK_RETRY, elsewhere),
+        (keys::JOB_RUN_SCAN_ON_STARTUP, mine.as_str()),
+    ] {
+        state.store.put_setting(key, value).await.expect("seed");
+    }
+    // The artwork lease is live, so that run is still someone's.
+    let held = state
+        .jobs
+        .acquire_job("provider:artwork".to_owned())
+        .await
+        .expect("lease read")
+        .expect("lease");
+    let now = runs(&state, &admin).await;
+    let interrupted = |run: Option<JobRun>| {
+        let run = run.expect("record");
+        run.finished_at.is_some()
+            && run
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("Interrupted"))
+    };
+    assert!(interrupted(now.probe_retry), "no live lease: not running");
+    assert!(
+        interrupted(now.scan_on_startup),
+        "this node's record, and this process is not running it"
+    );
+    assert_eq!(
+        now.artwork_retry.expect("record").finished_at,
+        None,
+        "its lease is live"
+    );
+    let _ = held.release().await;
+}
+
+#[tokio::test]
+async fn cleanup_run_now_is_refused_while_a_cleanup_runs_here() {
+    let (state, admin) = fixture().await;
+    let running = state
+        .jobs
+        .mark_running(MaintenanceJob::TranscodeCleanup)
+        .expect("not running yet");
+    assert_eq!(
+        refused(&state, &admin, "transcode_cleanup").await,
+        StatusCode::CONFLICT
+    );
+    drop(running);
+    assert!(state
+        .jobs
+        .mark_running(MaintenanceJob::TranscodeCleanup)
+        .is_some());
+}
+
+/// A run that lost its job to another node, or was overtaken by a later
+/// run, must not write its end over that run's record.
+#[tokio::test]
+async fn a_finished_run_does_not_overwrite_a_newer_run() {
+    let (state, _admin) = fixture().await;
+    let newer = r#"{"started_at":200,"trigger":"scheduled","node_id":"another-node"}"#;
+    state
+        .store
+        .put_setting(keys::JOB_RUN_PROBE_RETRY, newer)
+        .await
+        .expect("seed");
+    let mine: JobRun = serde_json::from_str(&format!(
+        r#"{{"started_at":100,"finished_at":150,"trigger":"manual","node_id":"{}","error":"lease was lost"}}"#,
+        state.node_id
+    ))
+    .expect("parse");
+    state
+        .jobs
+        .finish_run(MaintenanceJob::ProbeRetry, &mine)
+        .await;
+    let stored = state
+        .store
+        .get_setting(keys::JOB_RUN_PROBE_RETRY)
+        .await
+        .expect("read")
+        .expect("record");
+    assert_eq!(stored, newer);
 }

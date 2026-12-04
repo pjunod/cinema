@@ -206,7 +206,7 @@ const CACHE_SIZES=[0,10,25,50,100,250,500,1000];
 //
 // The markup is a function of the loaded data and MAINT_UI, so any repaint
 // draws the same open tables and the same save feedback.
-const MAINT_UI={open:new Set(),feedback:{},pollAt:0};
+const MAINT_UI={open:new Set(),feedback:{},pending:{},runError:{},pollAt:0};
 const MAINT_POLL_MS=2000;
 // Each saved field: its control, how to read it, and its row.
 const MAINT_FIELDS={
@@ -255,12 +255,21 @@ function maintRunFound(run){
   return "finished";
 }
 // The Status cell for a timed job: what its last run did, or that it is off.
-function maintRunStatus(run,on){
-  if(run&&run.finished_at==null) return `<span class="mt-running">Running · started ${esc(maintAgo(run.started_at))}</span>`;
-  if(run&&run.error) return `${esc(maintAgo(run.finished_at))} · <span class="bad">failed: ${esc(run.error)}</span>`;
-  const last=run?`${esc(maintAgo(run.finished_at))} · ${esc(maintRunFound(run))}`:"";
+// `self` is this node's id: a cluster-wide job's last run may be another
+// node's, and the page is headed "Settings for <this node>".
+function maintRunStatus(run,on,self){
+  const where=run&&self&&run.node_id&&run.node_id!==self?" · on another node":"";
+  if(run&&run.finished_at==null) return `<span class="mt-running">Running · started ${esc(maintAgo(run.started_at))}${where}</span>`;
+  if(run&&run.error) return `${esc(maintAgo(run.finished_at))} · <span class="bad">failed: ${esc(run.error)}</span>${where}`;
+  const last=run?`${esc(maintAgo(run.finished_at))} · ${esc(maintRunFound(run))}${where}`:"";
   if(!on) return `<span class="muted">Off</span>${last?` · last ran ${last}`:""}`;
   return last||`<span class="muted">Not run yet</span>`;
+}
+// A refused Run now stays on its row until the next Run now of that job.
+function maintJobStatus(job,run,on,self){
+  const refused=MAINT_UI.runError[job];
+  const status=maintRunStatus(run,on,self);
+  return refused?`<span class="bad">${esc(refused)}</span> · ${status}`:status;
 }
 function maintRuns(){ return (SETTINGS_DATA.maintenance&&SETTINGS_DATA.maintenance.runs)||{}; }
 function maintRunActive(runs){ return Object.values(runs||{}).some(run=>run&&run.finished_at==null); }
@@ -270,12 +279,12 @@ function maintRunButton(job){
 }
 function maintSelect(field,options,value,label){
   const id=MAINT_FIELDS[field].id;
-  return `<select id="${id}" class="every" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)">${
+  return `<select id="${id}" class="every" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${field in MAINT_UI.pending?" disabled":""}>${
     options.map(([v,text])=>`<option value="${v}"${Number(value)===v?" selected":""}>${esc(text)}</option>`).join("")}</select>`;
 }
 function maintSwitch(field,on,label){
   const id=MAINT_FIELDS[field].id;
-  return `<label class="mt-tgl" for="${id}"><input type="checkbox" id="${id}" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${on?" checked":""}><i></i><span>${on?"On":"Off"}</span></label>`;
+  return `<label class="mt-tgl" for="${id}"><input type="checkbox" id="${id}" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${on?" checked":""}${field in MAINT_UI.pending?" disabled":""}><i></i><span>${on?"On":"Off"}</span></label>`;
 }
 // The save feedback under a control: "Saved" for a moment, or why it failed.
 function maintFeedback(field){
@@ -393,31 +402,34 @@ function maintDvTools(dv){
   return c.available?`<span class="good">Conversion tools available</span>`
     :`<span class="bad">Conversion tools unavailable: ${esc(c.reason||"dovi_tool or mkvmerge is unavailable")}</span>`;
 }
-function maintenanceBody(settings,dv,readiness,info){
-  const runs=(info&&info.runs)||{};
+function maintenanceBody(saved,dv,readiness,info){
+  // A change still being saved shows as made (and its control stays
+  // disabled) when another row's save repaints the list.
+  const settings={...saved,...MAINT_UI.pending};
+  const runs=(info&&info.runs)||{}, self=info&&info.node_id;
   const windows=!!(info&&info.platform==="windows");
   const subsrcOn=settings.subtitle_stored_sources!==false;
   const rows=[
     maintGroup("Scheduled jobs"),
     maintRow({name:"Retry unreadable files",what:"Re-probe files that were scanned without codec or duration.",field:"probe_retry_mins",
       control:maintSelect("probe_retry_mins",RETRY_EVERY,settings.probe_retry_mins,"Retry unreadable files"),
-      run:"probe_retry",status:maintRunStatus(runs.probe_retry,Number(settings.probe_retry_mins)>0),action:maintRunButton("probe_retry")}),
+      run:"probe_retry",status:maintJobStatus("probe_retry",runs.probe_retry,Number(settings.probe_retry_mins)>0,self),action:maintRunButton("probe_retry")}),
     maintRow({name:"Retry missing artwork",what:"Re-fetch posters a provider matched but never delivered.",field:"artwork_retry_mins",
       control:maintSelect("artwork_retry_mins",ART_EVERY,settings.artwork_retry_mins,"Retry missing artwork"),
-      run:"artwork_retry",status:maintRunStatus(runs.artwork_retry,Number(settings.artwork_retry_mins)>0),action:maintRunButton("artwork_retry")}),
+      run:"artwork_retry",status:maintJobStatus("artwork_retry",runs.artwork_retry,Number(settings.artwork_retry_mins)>0,self),action:maintRunButton("artwork_retry")}),
     maintRow({name:"Clean transcode cache",what:"Delete working folders a crash or reboot left behind.",field:"transcode_cleanup_mins",
       control:maintSelect("transcode_cleanup_mins",CLEAN_EVERY,settings.transcode_cleanup_mins,"Clean transcode cache"),
-      run:"transcode_cleanup",status:maintRunStatus(runs.transcode_cleanup,Number(settings.transcode_cleanup_mins)>0),action:maintRunButton("transcode_cleanup")}),
+      run:"transcode_cleanup",status:maintJobStatus("transcode_cleanup",runs.transcode_cleanup,Number(settings.transcode_cleanup_mins)>0,self),action:maintRunButton("transcode_cleanup")}),
     maintRow({name:"Scan libraries at startup",what:"Runs about 30 seconds after the server starts.",field:"scan_on_startup",
       control:maintSwitch("scan_on_startup",!!settings.scan_on_startup,"Scan libraries at startup"),
-      run:"scan_on_startup",status:maintRunStatus(runs.scan_on_startup,!!settings.scan_on_startup)}),
+      run:"scan_on_startup",status:maintJobStatus("scan_on_startup",runs.scan_on_startup,!!settings.scan_on_startup,self)}),
     maintGroup("Playback cache",maintCacheLine(settings)),
     maintRow({name:"Disk budget",what:"Shared by renditions, pre-transcodes, subtitles and temporary output.",field:"cache_max_gb",
       control:maintSelect("cache_max_gb",CACHE_SIZES.map(n=>[n,n?`${n} GB`:"Off"]),settings.cache_max_gb,"Playback cache disk budget"),
       status:Number(settings.cache_max_gb)?"Oldest unused files are removed first":"Nothing new is cached"}),
     maintRow({name:"Prepare titles ahead of time",what:"Encodes 4K, HDR and HEVC titles early. Yields when someone presses play.",field:"cache_produce_mins",
       control:maintSelect("cache_produce_mins",PRODUCE_EVERY,settings.cache_produce_mins,"Prepare titles ahead of time"),
-      run:"cache_produce",status:maintRunStatus(runs.cache_produce,Number(settings.cache_produce_mins)>0),
+      run:"cache_produce",status:maintJobStatus("cache_produce",runs.cache_produce,Number(settings.cache_produce_mins)>0,self),
       action:`<button class="ghost sm" type="button" onclick="location.hash='#/activity'">Activity →</button>`}),
     maintRow({id:"subsrccard",name:"Keep PGS subtitle tracks",what:"Saved while a file is indexed, so subtitles never read the whole file again.",field:"subtitle_stored_sources",
       control:maintSwitch("subtitle_stored_sources",subsrcOn,"Keep PGS subtitle tracks"),
@@ -463,11 +475,13 @@ async function saveMaintenanceSetting(control){
   if(!spec) return;
   const value=control.type==="checkbox"?control.checked:spec.num?Number(control.value):control.value;
   control.disabled=true;
+  MAINT_UI.pending[field]=value;
   clearTimeout(MAINT_UI.feedback[field]&&MAINT_UI.feedback[field].timer);
   try{
     const saved=await api("/settings",{method:"PUT",body:{[field]:value}});
-    cacheSettings(saved);
-    SETTINGS_DATA.settings=saved;
+    // Take only this field from the answer: a save that finished earlier but
+    // answered later must not put another row's older value back.
+    cacheSettings({...SETTINGS_DATA.settings,[field]:saved[field]});
     const snapshot=SETTINGS_DATA.dvConversions;
     if(snapshot&&field==="dv_disk_keep_original") snapshot.keep_original=saved.dv_disk_keep_original;
     if(snapshot&&field==="dv_disk_convert_parallel") snapshot.parallel=saved.dv_disk_convert_parallel;
@@ -476,13 +490,14 @@ async function saveMaintenanceSetting(control){
   }catch(e){
     MAINT_UI.feedback[field]={ok:false,text:`Not saved: ${e.message||"the server refused the change"}`};
   }
+  delete MAINT_UI.pending[field];
   control.disabled=false;
   // Drawn from the saved settings, so a refused change is undone here too.
   repaintMaintenance();
 }
 async function runMaintenanceJob(job,btn){
   btn.disabled=true;
-  const cell=document.querySelector(`[data-mrun="${job}"]`);
+  delete MAINT_UI.runError[job];
   try{
     const run=await api(`/maintenance/jobs/${job}/run`,{method:"POST"});
     const info=SETTINGS_DATA.maintenance||(SETTINGS_DATA.maintenance={runs:{}});
@@ -491,8 +506,8 @@ async function runMaintenanceJob(job,btn){
     MAINT_UI.pollAt=Date.now()+MAINT_POLL_MS;
     repaintMaintenance();
   }catch(e){
-    btn.disabled=false;
-    if(cell) cell.innerHTML=`<span class="bad">${esc(e.message||"Couldn't start it")}</span>`;
+    MAINT_UI.runError[job]=e.message||"Couldn't start it";
+    repaintMaintenance();
   }
 }
 // The settings tick: while any run is open, read the records again and
@@ -504,7 +519,7 @@ async function refreshMaintenanceRuns(){
   const settings=SETTINGS_DATA.settings||{};
   const on={probe_retry:Number(settings.probe_retry_mins)>0,artwork_retry:Number(settings.artwork_retry_mins)>0,
     transcode_cleanup:Number(settings.transcode_cleanup_mins)>0,scan_on_startup:!!settings.scan_on_startup,cache_produce:Number(settings.cache_produce_mins)>0};
-  document.querySelectorAll("[data-mrun]").forEach(cell=>{ cell.innerHTML=maintRunStatus(info.runs[cell.dataset.mrun],on[cell.dataset.mrun]); });
+  document.querySelectorAll("[data-mrun]").forEach(cell=>{ const job=cell.dataset.mrun; cell.innerHTML=maintJobStatus(job,info.runs[job],on[job],info.node_id); });
   document.querySelectorAll("[data-mrun-button]").forEach(button=>{ button.outerHTML=maintRunButton(button.dataset.mrunButton); });
   return info;
 }

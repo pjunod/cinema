@@ -52,7 +52,7 @@ function load({ api = async () => ({}), settings = SETTINGS, dv = DV, info = INF
     async (url, opts) => { calls.push([url, opts]); return api(url, opts); },
     document,
     SETTINGS_DATA,
-    (value) => cached.push(value),
+    (value) => { cached.push(value); SETTINGS_DATA.settings = value; },
     (title, summary, tools) => `<h1>${title}</h1><p>${summary}</p>${tools}`,
     (n) => (n ? `${(n / 1024 ** 3).toFixed(1)} GB` : ""),
     { is_admin: true },
@@ -168,6 +168,41 @@ test("a change saves at once; a refusal says so on the row and the control retur
   assert.match(mount.innerHTML, /role="alert">Not saved: budget must be one of the offered sizes</);
   assert.match(mount.innerHTML, /id="job-boot"[^>]*checked>/, "drawn from the saved value, so the switch is back on");
   clearTimeout(panel.MAINT_UI.feedback.cache_max_gb.timer);
+});
+
+test("a save still in flight keeps its value and stays disabled when another row's save repaints", async () => {
+  let release;
+  const slow = new Promise((resolve) => { release = resolve; });
+  const { panel, mount, data } = load({
+    api: async (url, opts) => {
+      if ("cache_max_gb" in opts.body) await slow;
+      // Each answer is the whole settings row as the server saw it then.
+      return { ...SETTINGS, ...opts.body };
+    },
+  });
+  const budget = panel.saveMaintenanceSetting({ dataset: { field: "cache_max_gb" }, type: "select-one", value: "250" });
+  await panel.saveMaintenanceSetting({ dataset: { field: "telemetry_retain_days" }, type: "select-one", value: "90" });
+  assert.match(row(mount.innerHTML, "Disk budget"), /id="cache-gb"[^>]*disabled>/);
+  assert.match(row(mount.innerHTML, "Disk budget"), /<option value="250" selected>/, "the change in flight is still shown");
+  release();
+  await budget;
+  assert.equal(data.settings.cache_max_gb, 250);
+  assert.equal(data.settings.telemetry_retain_days, 90, "the later answer did not put the older value back");
+  assert.doesNotMatch(row(mount.innerHTML, "Disk budget"), /disabled>/);
+  for (const field of ["cache_max_gb", "telemetry_retain_days"]) clearTimeout(panel.MAINT_UI.feedback[field].timer);
+});
+
+test("a run another node made says so, and a refused Run now stays on its row", async () => {
+  const { panel, mount } = load({
+    api: async () => { throw new Error("Already running on n2"); },
+  });
+  const theirs = { ...finished(60, { kind: "artwork_retry", repaired: 1 }), node_id: "n2" };
+  assert.match(panel.maintRunStatus(theirs, true, "n1"), /1 poster fetched · on another node/);
+  assert.doesNotMatch(panel.maintRunStatus(theirs, true, "n2"), /another node/);
+  await panel.runMaintenanceJob("artwork_retry", { disabled: false });
+  assert.match(row(mount.innerHTML, "Retry missing artwork"), /<span class="bad">Already running on n2<\/span> · 12 min ago/);
+  panel.repaintMaintenance();
+  assert.match(row(mount.innerHTML, "Retry missing artwork"), /Already running on n2/, "a repaint keeps it");
 });
 
 test("Status says what each job last did, that it is running, or that it failed", () => {

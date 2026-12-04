@@ -55,9 +55,9 @@ pub(crate) use jellyfin::{
 };
 mod keys;
 mod libraries;
-pub(crate) mod maintenance;
 pub(crate) mod library_channels;
 pub(crate) mod live_tv;
+pub(crate) mod maintenance;
 mod network;
 mod offline;
 pub(crate) mod peer_transport;

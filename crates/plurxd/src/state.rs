@@ -2168,6 +2168,9 @@ pub struct JobManager {
     /// cannot block scans or disk cleanup; this flag is the corresponding
     /// single-flight guarantee when a slow provider outlives its interval.
     retrying_artwork: std::sync::atomic::AtomicBool,
+    /// Maintenance jobs this process is running now. A run record from this
+    /// node that is not here was left by a process that stopped.
+    maintenance_running: Arc<std::sync::Mutex<std::collections::HashSet<MaintenanceJob>>>,
     /// EPUB parsing uses `spawn_blocking`, which cannot be cancelled by the
     /// artwork lease. Keep timed-out reads single-flight until the blocking
     /// worker itself exits so a slow mount cannot accumulate detached reads.
@@ -4527,6 +4530,7 @@ impl JobManager {
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
+            maintenance_running: Arc::default(),
             book_cover_workers: metadata::book::CoverMaterializationWorkers::default(),
             last_genre_backfill: Mutex::new(None),
         }
@@ -7767,8 +7771,12 @@ impl JobManager {
                     tokio::spawn(async move { state.artwork_retry_pass().await });
                 }
                 DueJob::CleanupTranscode => {
-                    let run = self.begin_run(RunTrigger::Scheduled);
-                    self.run_transcode_cleanup(transcode, run).await;
+                    // A Run now still sweeping is this tick's work done; a
+                    // second record would only replace its result.
+                    if let Some(running) = self.mark_running(MaintenanceJob::TranscodeCleanup) {
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_transcode_cleanup(transcode, run, running).await;
+                    }
                 }
                 DueJob::PruneTelemetry => {
                     let removed = self.prune_telemetry(now()).await?;
@@ -8029,6 +8037,7 @@ impl JobManager {
         };
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_CACHE_PRODUCE, &publisher).await;
+        let _running = self.mark_running(MaintenanceJob::CacheProduce);
         let run = self.begin_run(RunTrigger::Scheduled);
         self.record_cache_produce(&run, &publisher, None).await;
         let lost = lease.loss_token();

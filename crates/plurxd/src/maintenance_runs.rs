@@ -15,7 +15,7 @@ use super::*;
 use plurx_core::scan::ReprobeReport;
 
 /// The jobs the Maintenance page reports on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MaintenanceJob {
     ProbeRetry,
@@ -71,6 +71,32 @@ impl MaintenanceJob {
 
     fn node_local(self) -> bool {
         matches!(self, Self::TranscodeCleanup)
+    }
+
+    /// The cluster lease a cluster-wide run holds while it runs. A record
+    /// another node left open is live only while this lease is.
+    fn lease_resource(self) -> Option<&'static str> {
+        match self {
+            Self::ProbeRetry => Some("repair:probe"),
+            Self::ArtworkRetry => Some("provider:artwork"),
+            Self::CacheProduce => Some("candidate:pretranscode"),
+            Self::TranscodeCleanup | Self::ScanOnStartup => None,
+        }
+    }
+}
+
+/// Holds a job in [`JobManager::maintenance_running`] until dropped, however
+/// the run ends.
+pub(crate) struct RunningMark {
+    running: Arc<std::sync::Mutex<HashSet<MaintenanceJob>>>,
+    job: MaintenanceJob,
+}
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock() {
+            running.remove(&self.job);
+        }
     }
 }
 
@@ -210,6 +236,67 @@ impl JobManager {
         }
     }
 
+    /// Mark `job` as running in this process, or `None` when it already is.
+    pub(crate) fn mark_running(&self, job: MaintenanceJob) -> Option<RunningMark> {
+        let mut running = self.maintenance_running.lock().ok()?;
+        running.insert(job).then(|| RunningMark {
+            running: Arc::clone(&self.maintenance_running),
+            job,
+        })
+    }
+
+    fn is_running_here(&self, job: MaintenanceJob) -> bool {
+        self.maintenance_running
+            .lock()
+            .is_ok_and(|running| running.contains(&job))
+    }
+
+    /// Write a run's final record, unless the stored record is no longer
+    /// this run's: another node took the job over, or a later run began.
+    /// Written straight to the store, because the run's own lease may be the
+    /// thing that was lost, and a fenced write would then leave "Running".
+    pub(crate) async fn finish_run(&self, job: MaintenanceJob, finished: &JobRun) {
+        if let Some(current) = self.read_run(job).await {
+            if current.node_id != finished.node_id || current.started_at != finished.started_at {
+                tracing::debug!(
+                    job = job.name(),
+                    "a newer run owns the record; not overwriting it"
+                );
+                return;
+            }
+        }
+        self.write_run(job, finished, RunWriter::Direct).await;
+    }
+
+    /// A record still open that nothing is running any more reads as
+    /// interrupted. This node's own open record is live only while this
+    /// process runs the job; another node's only while its lease is live.
+    /// Nothing is written: the record is closed for good by the owner's next
+    /// startup or the job's next run.
+    async fn settle_open_run(&self, job: MaintenanceJob, run: JobRun) -> JobRun {
+        if run.finished_at.is_some() {
+            return run;
+        }
+        let live = if run.node_id == self.coordinator.node_id() {
+            self.is_running_here(job)
+        } else {
+            match job.lease_resource() {
+                Some(resource) => matches!(
+                    self.store.lease_expiry_hint(resource).await,
+                    Ok(Some(expires_at_ms)) if expires_at_ms > crate::media_sessions::unix_ms()
+                ),
+                None => false,
+            }
+        };
+        if live {
+            run
+        } else {
+            run.finish(Err(
+                "Interrupted: the node running it stopped before it finished".to_owned(),
+            ))
+        }
+    }
+
     pub(super) fn begin_run(&self, trigger: RunTrigger) -> JobRun {
         JobRun {
             started_at: now(),
@@ -223,13 +310,21 @@ impl JobManager {
 
     /// Every job's last run, for `GET /maintenance`.
     pub async fn maintenance_runs(&self) -> MaintenanceRuns {
-        MaintenanceRuns {
-            probe_retry: self.read_run(MaintenanceJob::ProbeRetry).await,
-            artwork_retry: self.read_run(MaintenanceJob::ArtworkRetry).await,
-            transcode_cleanup: self.read_run(MaintenanceJob::TranscodeCleanup).await,
-            scan_on_startup: self.read_run(MaintenanceJob::ScanOnStartup).await,
-            cache_produce: self.read_run(MaintenanceJob::CacheProduce).await,
+        let mut runs = MaintenanceRuns::default();
+        for job in MaintenanceJob::ALL {
+            let run = match self.read_run(job).await {
+                Some(run) => Some(self.settle_open_run(job, run).await),
+                None => None,
+            };
+            *match job {
+                MaintenanceJob::ProbeRetry => &mut runs.probe_retry,
+                MaintenanceJob::ArtworkRetry => &mut runs.artwork_retry,
+                MaintenanceJob::TranscodeCleanup => &mut runs.transcode_cleanup,
+                MaintenanceJob::ScanOnStartup => &mut runs.scan_on_startup,
+                MaintenanceJob::CacheProduce => &mut runs.cache_produce,
+            } = run;
         }
+        runs
     }
 
     /// Close the runs this node left open when its last process stopped.
@@ -244,7 +339,9 @@ impl JobManager {
             let Some(run) = self.read_run(job).await else {
                 continue;
             };
-            if run.finished_at.is_some() || run.node_id != node {
+            // A Run now this process already started is not the last
+            // process's leftover.
+            if run.finished_at.is_some() || run.node_id != node || self.is_running_here(job) {
                 continue;
             }
             let closed = run.finish(Err(
@@ -291,10 +388,17 @@ impl JobManager {
                 Ok(run)
             }
             MaintenanceJob::TranscodeCleanup => {
+                let running = self.mark_running(job).ok_or_else(|| RunNowError::Busy {
+                    owner_node_id: self.coordinator.node_id().to_owned(),
+                })?;
                 let run = self.begin_run(RunTrigger::Manual);
                 let state = Arc::clone(self);
                 let started = run.clone();
-                tokio::spawn(async move { state.run_transcode_cleanup(&transcode, started).await });
+                tokio::spawn(async move {
+                    state
+                        .run_transcode_cleanup(&transcode, started, running)
+                        .await
+                });
                 Ok(run)
             }
             MaintenanceJob::ScanOnStartup | MaintenanceJob::CacheProduce => {
@@ -320,6 +424,7 @@ impl JobManager {
         lease: ActiveJobLease,
         run: JobRun,
     ) -> Result<(), StoreError> {
+        let _running = self.mark_running(MaintenanceJob::ProbeRetry);
         let lost = lease.loss_token();
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_PROBE_RETRY, &publisher).await;
@@ -358,20 +463,7 @@ impl JobManager {
                 })
                 .map_err(ToString::to_string),
         );
-        // The lease may be gone (that can be the very failure being
-        // recorded); a fenced write then refuses, so fall back to a direct
-        // one rather than leave the record saying "running".
-        if lost.is_cancelled() {
-            self.write_run(MaintenanceJob::ProbeRetry, &finished, RunWriter::Direct)
-                .await;
-        } else {
-            self.write_run(
-                MaintenanceJob::ProbeRetry,
-                &finished,
-                RunWriter::Leased(&publisher),
-            )
-            .await;
-        }
+        self.finish_run(MaintenanceJob::ProbeRetry, &finished).await;
         drop(publisher);
         let _ = lease.release().await;
         result.map(|_| ())
@@ -385,6 +477,7 @@ impl JobManager {
         _guard: ArtworkRetryGuard,
         run: JobRun,
     ) {
+        let _running = self.mark_running(MaintenanceJob::ArtworkRetry);
         let lost = lease.loss_token();
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
@@ -419,17 +512,8 @@ impl JobManager {
             }
         };
         let finished = run.finish(outcome);
-        if lost.is_cancelled() {
-            self.write_run(MaintenanceJob::ArtworkRetry, &finished, RunWriter::Direct)
-                .await;
-        } else {
-            self.write_run(
-                MaintenanceJob::ArtworkRetry,
-                &finished,
-                RunWriter::Leased(&publisher),
-            )
+        self.finish_run(MaintenanceJob::ArtworkRetry, &finished)
             .await;
-        }
         drop(publisher);
         let _ = lease.release().await;
     }
@@ -443,7 +527,15 @@ impl JobManager {
     /// is the point: production and eviction are different settings, and a
     /// server whose producer was turned off after filling the cache still has
     /// to be able to get its disk back.
-    pub(super) async fn run_transcode_cleanup(&self, transcode: &TranscodeManager, run: JobRun) {
+    ///
+    /// `_running` is this node's claim on the job: a scheduled tick and Run
+    /// now never sweep at once, so neither replaces the other's record.
+    pub(super) async fn run_transcode_cleanup(
+        &self,
+        transcode: &TranscodeManager,
+        run: JobRun,
+        _running: RunningMark,
+    ) {
         self.stamp_local(keys::JOB_LAST_TRANSCODE_CLEANUP).await;
         self.write_run(MaintenanceJob::TranscodeCleanup, &run, RunWriter::Direct)
             .await;
@@ -466,12 +558,8 @@ impl JobManager {
             None => Err("This node has no playback cache directory".to_owned()),
         };
         let finished = run.finish(outcome);
-        self.write_run(
-            MaintenanceJob::TranscodeCleanup,
-            &finished,
-            RunWriter::Direct,
-        )
-        .await;
+        self.finish_run(MaintenanceJob::TranscodeCleanup, &finished)
+            .await;
     }
 
     /// The startup scan's record: how many libraries it queued.
@@ -481,23 +569,29 @@ impl JobManager {
             .await;
     }
 
-    /// The prepare-ahead pass's record, written through its candidate lease.
+    /// The prepare-ahead pass's record: its start through the candidate
+    /// lease, its end through [`Self::finish_run`].
     pub(super) async fn record_cache_produce(
         &self,
         run: &JobRun,
         publisher: &PublicationStore<'_>,
         outcome: Option<Result<RunResult, String>>,
     ) {
-        let record = match outcome {
-            None => run.clone(),
-            Some(outcome) => run.clone().finish(outcome),
-        };
-        self.write_run(
-            MaintenanceJob::CacheProduce,
-            &record,
-            RunWriter::Leased(publisher),
-        )
-        .await;
+        match outcome {
+            None => {
+                self.write_run(
+                    MaintenanceJob::CacheProduce,
+                    run,
+                    RunWriter::Leased(publisher),
+                )
+                .await;
+            }
+            Some(outcome) => {
+                let finished = run.clone().finish(outcome);
+                self.finish_run(MaintenanceJob::CacheProduce, &finished)
+                    .await;
+            }
+        }
     }
 }
 
