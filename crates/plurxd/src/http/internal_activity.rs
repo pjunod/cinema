@@ -119,8 +119,10 @@ pub(crate) fn record_stream_placement(
     attempts.drain(..skip);
     for attempt in &mut attempts {
         attempt.node_id = bounded_text(std::mem::take(&mut attempt.node_id), MAX_NODE_ID_BYTES);
-        attempt.outcome =
-            bounded_text(std::mem::take(&mut attempt.outcome), MAX_PLACEMENT_OUTCOME_BYTES);
+        attempt.outcome = bounded_text(
+            std::mem::take(&mut attempt.outcome),
+            MAX_PLACEMENT_OUTCOME_BYTES,
+        );
         attempt.detail = attempt
             .detail
             .take()
@@ -139,65 +141,54 @@ pub(crate) fn record_stream_placement(
     placements.push_back(placement);
 }
 
-/// The ingress's notes on one placement loop: each candidate it passed over
-/// and why, then the worker that took the stream. Nothing is kept unless the
-/// stream left this node or a candidate was passed over.
+/// The ingress's notes on one placement loop: each peer it passed over, with
+/// the outcome `media_pool::record_remote_placement` gave that attempt (so the
+/// stream's events and the cluster features table always agree), then the
+/// worker that took the stream. Nothing is kept unless the stream left this
+/// node or a peer was passed over.
 #[derive(Default)]
 pub(crate) struct PlacementLog {
-    attempts: Vec<PlacementAttempt>,
-    current: Option<String>,
+    notes: crate::media_pool::RemotePlacementNotes,
 }
 
 impl PlacementLog {
-    /// The loop moves to `candidate`. The candidate before it, if any, did
-    /// not take the stream; `last_error` says why.
-    pub(crate) fn next_candidate(
-        &mut self,
-        candidate: &str,
-        last_error: Option<&crate::http::error::ApiError>,
-    ) {
-        self.pass_over(last_error);
-        self.current = Some(candidate.to_owned());
+    /// The collector to scope over the calls that record remote placement
+    /// outcomes (`REMOTE_PLACEMENT_NOTES`).
+    pub(crate) fn notes(&self) -> crate::media_pool::RemotePlacementNotes {
+        self.notes.clone()
     }
 
-    fn pass_over(&mut self, last_error: Option<&crate::http::error::ApiError>) {
-        use crate::http::error::ApiError;
-        let Some(node_id) = self.current.take() else {
-            return;
-        };
-        let (outcome, detail) = match last_error {
-            Some(ApiError::Internal(_)) => ("worker_failed", None),
-            Some(ApiError::ServiceUnavailable(message) | ApiError::Conflict(message)) => {
-                ("admission_refused", Some(message.clone()))
-            }
-            _ => ("admission_refused", None),
-        };
-        if self.attempts.len() == MAX_PLACEMENT_ATTEMPTS {
-            self.attempts.remove(0);
-        }
-        self.attempts.push(PlacementAttempt {
-            unix: unix_ms() / 1000,
-            node_id,
-            outcome: outcome.to_owned(),
-            detail,
-        });
-    }
-
-    /// The current candidate took the stream as `session_id`.
-    pub(crate) fn placed(mut self, session_id: &str, local_node_id: &str) {
-        let Some(worker) = self.current.take() else {
-            return;
-        };
-        if worker == local_node_id && self.attempts.is_empty() {
+    /// `worker` took the stream as `session_id`.
+    pub(crate) fn placed(self, session_id: &str, worker: &str, local_node_id: &str) {
+        use crate::cluster_features::Reason;
+        let notes = std::mem::take(
+            &mut *self
+                .notes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        let unix = unix_ms() / 1000;
+        let mut attempts: Vec<PlacementAttempt> = notes
+            .into_iter()
+            // The chosen worker's own `placed` is added below, once.
+            .filter(|(reason, _, _)| *reason != Reason::Placed)
+            .map(|(reason, node_id, detail)| PlacementAttempt {
+                unix,
+                node_id,
+                outcome: reason.label().to_owned(),
+                detail: (!detail.is_empty()).then_some(detail),
+            })
+            .collect();
+        if worker == local_node_id && attempts.is_empty() {
             return;
         }
-        self.attempts.push(PlacementAttempt {
-            unix: unix_ms() / 1000,
-            node_id: worker.clone(),
-            outcome: "placed".to_owned(),
+        attempts.push(PlacementAttempt {
+            unix,
+            node_id: worker.to_owned(),
+            outcome: Reason::Placed.label().to_owned(),
             detail: None,
         });
-        record_stream_placement(session_id, &worker, self.attempts);
+        record_stream_placement(session_id, worker, attempts);
     }
 }
 
@@ -588,7 +579,10 @@ impl ActivityRoute {
                 .as_ref()
                 .is_none_or(|id| id.len() <= MAX_NODE_ID_BYTES)
             && self.placement_attempts.len() <= MAX_PLACEMENT_ATTEMPTS
-            && self.placement_attempts.iter().all(PlacementAttempt::bounded)
+            && self
+                .placement_attempts
+                .iter()
+                .all(PlacementAttempt::bounded)
     }
 }
 
@@ -685,16 +679,33 @@ fn record_peer_outcome(peer_node_id: &str, outcome: &PeerActivityOutcome) {
     let (slot, reason, detail) = match outcome {
         PeerActivityOutcome::Answered(_) => (0, Reason::Reported, "answered"),
         PeerActivityOutcome::Unhealthy => (1, Reason::Unreachable, "peer is not healthy"),
-        PeerActivityOutcome::Unsupported => (2, Reason::Unreachable, "peer has no Activity snapshot"),
-        PeerActivityOutcome::Unreachable => (3, Reason::Unreachable, "peer did not accept the connection"),
+        PeerActivityOutcome::Unsupported => {
+            (2, Reason::Unreachable, "peer has no Activity snapshot")
+        }
+        PeerActivityOutcome::Unreachable => {
+            (3, Reason::Unreachable, "peer did not accept the connection")
+        }
         PeerActivityOutcome::TimedOut => (4, Reason::Unreachable, "peer did not answer in time"),
         PeerActivityOutcome::Refused => (5, Reason::Unreachable, "peer refused the request"),
-        PeerActivityOutcome::HttpError => (6, Reason::Unreachable, "peer answered with an HTTP error"),
-        PeerActivityOutcome::InvalidResponse => (7, Reason::Unreachable, "peer answer was not a valid snapshot"),
-        PeerActivityOutcome::LocalUnavailable => (8, Reason::Unreachable, "this node could not ask peers"),
+        PeerActivityOutcome::HttpError => {
+            (6, Reason::Unreachable, "peer answered with an HTTP error")
+        }
+        PeerActivityOutcome::InvalidResponse => (
+            7,
+            Reason::Unreachable,
+            "peer answer was not a valid snapshot",
+        ),
+        PeerActivityOutcome::LocalUnavailable => {
+            (8, Reason::Unreachable, "this node could not ask peers")
+        }
     };
     ACTIVITY_PEER_OUTCOMES[slot].fetch_add(1, Ordering::Relaxed);
-    crate::cluster_features::record_peer(Feature::ActivityAggregation, reason, detail, peer_node_id);
+    crate::cluster_features::record_peer(
+        Feature::ActivityAggregation,
+        reason,
+        detail,
+        peer_node_id,
+    );
 }
 
 /// Render process-lifetime Activity fanout and peer-outcome counters.
@@ -2965,8 +2976,16 @@ mod tests {
         let delivery: ActivityDelivery = serde_json::from_value(old).expect("old peer");
         assert_eq!(delivery.route, ActivityRoute::default());
         let wire = serde_json::to_value(&delivery).expect("re-encode");
-        for absent in ["ingress_node_id", "worker_node_id", "via", "placement_attempts"] {
-            assert!(wire.get(absent).is_none(), "{absent} stays off an empty route");
+        for absent in [
+            "ingress_node_id",
+            "worker_node_id",
+            "via",
+            "placement_attempts",
+        ] {
+            assert!(
+                wire.get(absent).is_none(),
+                "{absent} stays off an empty route"
+            );
         }
 
         // Every field round-trips, flat on the delivery as the contract names it.
@@ -2977,14 +2996,21 @@ mod tests {
             via: Some(ActivityVia::RemotePlacement),
             predecessor_node_id: None,
             placement_attempts: vec![
-                placement_attempt("node-c", "admission_refused", Some("memory capacity unknown")),
+                placement_attempt(
+                    "node-c",
+                    "admission_refused",
+                    Some("memory capacity unknown"),
+                ),
                 placement_attempt("node-b", "placed", None),
             ],
         };
         let wire = serde_json::to_value(&new).expect("new peer");
         assert_eq!(wire["via"], "remote_placement");
         assert_eq!(wire["ingress_node_id"], "node-a");
-        assert_eq!(wire["placement_attempts"][0]["outcome"], "admission_refused");
+        assert_eq!(
+            wire["placement_attempts"][0]["outcome"],
+            "admission_refused"
+        );
         let back: ActivityDelivery = serde_json::from_value(wire.clone()).expect("round trip");
         assert_eq!(back, new);
 
@@ -3050,8 +3076,14 @@ mod tests {
         // A sharing source session records no path here, so it claims none.
         let sources = std::collections::HashSet::from(["shared".to_owned()]);
         let none = SessionPlacement::default();
-        assert_eq!(vod_route("shared", &none, &sources, "node-b"), ActivityRoute::default());
-        assert_eq!(vod_route("own", &none, &sources, "node-b"), ActivityRoute::local("node-b"));
+        assert_eq!(
+            vod_route("shared", &none, &sources, "node-b"),
+            ActivityRoute::default()
+        );
+        assert_eq!(
+            vod_route("own", &none, &sources, "node-b"),
+            ActivityRoute::local("node-b")
+        );
         let placed_vod = vod_route(
             "own",
             &SessionPlacement {
@@ -3061,12 +3093,18 @@ mod tests {
             &sources,
             "node-b",
         );
-        assert_eq!(placed_vod.via, Some(ActivityVia::RemotePlacement), "a placed VOD is not local");
+        assert_eq!(
+            placed_vod.via,
+            Some(ActivityVia::RemotePlacement),
+            "a placed VOD is not local"
+        );
     }
 
     #[test]
-    fn placement_log_records_who_was_asked_and_why() {
-        use crate::http::error::ApiError;
+    fn placement_log_reuses_the_remote_placement_outcomes() {
+        use crate::media_pool::{
+            record_remote_placement, RemotePlacementOutcome, REMOTE_PLACEMENT_NOTES,
+        };
         let recorded = |session: &str| {
             let id = crate::transcode::session_log_id(session);
             recent_stream_placements()
@@ -3074,33 +3112,47 @@ mod tests {
                 .find(|placement| placement.session_id == id)
         };
 
-        let mut local_first_try = PlacementLog::default();
-        local_first_try.next_candidate("node-a", None);
-        local_first_try.placed("placement-log-local", "node-a");
-        assert!(recorded("placement-log-local").is_none(), "nothing to explain");
+        PlacementLog::default().placed("placement-log-local", "node-a", "node-a");
+        assert!(
+            recorded("placement-log-local").is_none(),
+            "nothing to explain"
+        );
 
-        let mut log = PlacementLog::default();
-        log.next_candidate("node-c", None);
-        let refused = ApiError::ServiceUnavailable("memory capacity unknown".into());
-        log.next_candidate("node-a", Some(&refused));
-        let failed = ApiError::Internal("worker task panicked".into());
-        log.next_candidate("node-b", Some(&failed));
-        log.placed("placement-log-remote", "node-a");
+        let log = PlacementLog::default();
+        REMOTE_PLACEMENT_NOTES.sync_scope(log.notes(), || {
+            record_remote_placement(
+                RemotePlacementOutcome::ClockSkipped,
+                "node-c",
+                "clock out of step",
+            );
+            record_remote_placement(RemotePlacementOutcome::AdmissionRefused, "node-d", "");
+            record_remote_placement(RemotePlacementOutcome::Failed, "node-e", "worker exited");
+            record_remote_placement(RemotePlacementOutcome::Placed, "node-b", "");
+        });
+        // Outside the scope nothing is collected.
+        record_remote_placement(RemotePlacementOutcome::GrantRefused, "node-f", "");
+        log.placed("placement-log-remote", "node-b", "node-a");
         let placement = recorded("placement-log-remote").expect("recorded");
         assert_eq!(placement.worker_node_id, "node-b");
         let steps: Vec<_> = placement
             .attempts
             .iter()
-            .map(|attempt| (attempt.node_id.as_str(), attempt.outcome.as_str(), attempt.detail.as_deref()))
+            .map(|attempt| {
+                (
+                    attempt.node_id.as_str(),
+                    attempt.outcome.as_str(),
+                    attempt.detail.as_deref(),
+                )
+            })
             .collect();
         assert_eq!(
             steps,
             [
-                ("node-c", "admission_refused", Some("memory capacity unknown")),
-                ("node-a", "worker_failed", None),
+                ("node-c", "clock_skipped", Some("clock out of step")),
+                ("node-d", "admission_refused", None),
+                ("node-e", "worker_failed", Some("worker exited")),
                 ("node-b", "placed", None),
-            ],
-            "an internal error's text never reaches the page"
+            ]
         );
     }
 
@@ -3134,7 +3186,10 @@ mod tests {
             .find(|placement| placement.session_id == id)
             .expect("recorded");
         assert_eq!(recorded.attempts.len(), MAX_PLACEMENT_ATTEMPTS);
-        assert_eq!(recorded.attempts[0].node_id, "node-4", "the newest attempts are kept");
+        assert_eq!(
+            recorded.attempts[0].node_id, "node-4",
+            "the newest attempts are kept"
+        );
         assert!(recorded.bounded(), "clipped to the wire bounds");
 
         let mut route = ActivityRoute::for_session(
@@ -3145,7 +3200,10 @@ mod tests {
             "node-11",
         );
         join_stream_placements(&mut route, Some(&id), "node-other", [&recorded]);
-        assert!(route.placement_attempts.is_empty(), "another worker's row stays bare");
+        assert!(
+            route.placement_attempts.is_empty(),
+            "another worker's row stays bare"
+        );
         join_stream_placements(&mut route, Some(&id), "node-11", [&recorded]);
         assert_eq!(route.placement_attempts.len(), MAX_PLACEMENT_ATTEMPTS);
 
@@ -3155,13 +3213,21 @@ mod tests {
             ..ActivityRoute::default()
         };
         join_stream_placements(&mut successor, Some(&id), "node-11", [&recorded]);
-        assert!(successor.placement_attempts.is_empty(), "a takeover inherits no attempts");
+        assert!(
+            successor.placement_attempts.is_empty(),
+            "a takeover inherits no attempts"
+        );
 
         let mut snapshot = empty_snapshot("node-a".into());
         attach_placements(&mut snapshot, vec![recorded]);
         assert_eq!(snapshot.placements.len(), 1);
         assert!(snapshot_is_bounded(&snapshot, "node-a"));
-        snapshot.placements[0].attempts.push(placement_attempt("node-z", "placed", None));
-        assert!(!snapshot_is_bounded(&snapshot, "node-a"), "nine attempts is off the wire");
+        snapshot.placements[0]
+            .attempts
+            .push(placement_attempt("node-z", "placed", None));
+        assert!(
+            !snapshot_is_bounded(&snapshot, "node-a"),
+            "nine attempts is off the wire"
+        );
     }
 }

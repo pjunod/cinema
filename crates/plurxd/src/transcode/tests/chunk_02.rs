@@ -3080,8 +3080,8 @@ async fn stale_offline_source_admission_yields_without_failing_the_durable_packa
 /// The Activity page's cluster path comes from what the session recorded
 /// when it was created: unset is local, a remote START names its placer,
 /// and a takeover outranks both and names the owner it replaced.
-#[test]
-fn session_placement_reports_how_the_session_reached_this_node() {
+#[tokio::test]
+async fn session_placement_reports_how_the_session_reached_this_node() {
     let dir = crate::test_tempdir().expect("tempdir");
     let mut session = test_session(dir.path().join("session"));
     assert_eq!(session.placement(), SessionPlacement::default());

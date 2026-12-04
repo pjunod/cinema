@@ -176,9 +176,12 @@ reports only streams whose `worker_node_id` is itself. The worker's transcode
 or VOD session records the authenticated peer whose remote START created it
 (`via: remote_placement`, that peer as ingress), or the takeover that
 reproduced it; neither touches the START wire. The attempts are known only to
-the coordinator: the HLS create placement loop keeps a `PlacementLog` (each
-candidate passed over: `admission_refused` with the code-written refusal, or
-`worker_failed`; then `placed`) and records it with
+the coordinator: the HLS create placement loop keeps a `PlacementLog` that
+collects, through the `REMOTE_PLACEMENT_NOTES` task-local, the outcome and
+detail `media_pool::record_remote_placement` gives each peer it passed over
+(`admission_refused`, `worker_failed`, `clock_skipped`, `grant_refused`, the
+same values as the `remote_placement` feature), then `placed`, and records it
+with
 `internal_activity::record_stream_placement(session_id, worker_node_id,
 attempts)` once the worker answers. A stream placed locally on the first try
 records nothing. The coordinator's activity snapshot
