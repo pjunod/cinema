@@ -57,17 +57,20 @@ pub async fn run_now(
         .await
     {
         Ok(run) => {
-            tracing::info!(job = job.name(), "maintenance job started by an administrator");
+            tracing::info!(
+                job = job.name(),
+                "maintenance job started by an administrator"
+            );
             Ok((StatusCode::ACCEPTED, Json(run)))
         }
         Err(RunNowError::NotRunnable) => Err(ApiError::NotFound("no such maintenance job")),
-        Err(RunNowError::Busy { owner_node_id }) => Err(ApiError::Conflict(
-            if owner_node_id == state.node_id {
+        Err(RunNowError::Busy { owner_node_id }) => {
+            Err(ApiError::Conflict(if owner_node_id == state.node_id {
                 "Already running on this node".to_owned()
             } else {
                 format!("Already running on {owner_node_id}")
-            },
-        )),
+            }))
+        }
         Err(RunNowError::NotEligible) => Err(ApiError::Conflict(
             "This node is not a voter, so it cannot run cluster-wide jobs. Run it from a voter."
                 .to_owned(),

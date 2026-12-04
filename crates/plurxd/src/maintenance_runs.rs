@@ -157,7 +157,9 @@ pub enum RunNowError {
     /// cluster-wide lease the job runs under.
     NotEligible,
     /// The job is already running, here or on another node.
-    Busy { owner_node_id: String },
+    Busy {
+        owner_node_id: String,
+    },
     Store(StoreError),
 }
 
@@ -321,8 +323,12 @@ impl JobManager {
         let lost = lease.loss_token();
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_PROBE_RETRY, &publisher).await;
-        self.write_run(MaintenanceJob::ProbeRetry, &run, RunWriter::Leased(&publisher))
-            .await;
+        self.write_run(
+            MaintenanceJob::ProbeRetry,
+            &run,
+            RunWriter::Leased(&publisher),
+        )
+        .await;
         let result: Result<ReprobeReport, StoreError> = tokio::select! {
             result = async {
                 let files = self.store.files_missing_probe(None).await?;
@@ -382,8 +388,12 @@ impl JobManager {
         let lost = lease.loss_token();
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
-        self.write_run(MaintenanceJob::ArtworkRetry, &run, RunWriter::Leased(&publisher))
-            .await;
+        self.write_run(
+            MaintenanceJob::ArtworkRetry,
+            &run,
+            RunWriter::Leased(&publisher),
+        )
+        .await;
         let result = tokio::select! {
             result = self.sweep_artwork_with_publication(
                 keys::ARTWORK_RETRY_BACKOFF_SECS,
@@ -456,8 +466,12 @@ impl JobManager {
             None => Err("This node has no playback cache directory".to_owned()),
         };
         let finished = run.finish(outcome);
-        self.write_run(MaintenanceJob::TranscodeCleanup, &finished, RunWriter::Direct)
-            .await;
+        self.write_run(
+            MaintenanceJob::TranscodeCleanup,
+            &finished,
+            RunWriter::Direct,
+        )
+        .await;
     }
 
     /// The startup scan's record: how many libraries it queued.
@@ -478,8 +492,12 @@ impl JobManager {
             None => run.clone(),
             Some(outcome) => run.clone().finish(outcome),
         };
-        self.write_run(MaintenanceJob::CacheProduce, &record, RunWriter::Leased(publisher))
-            .await;
+        self.write_run(
+            MaintenanceJob::CacheProduce,
+            &record,
+            RunWriter::Leased(publisher),
+        )
+        .await;
     }
 }
 
@@ -517,7 +535,10 @@ mod tests {
             .filter(|job| job.runnable())
             .map(MaintenanceJob::name)
             .collect();
-        assert_eq!(runnable, ["probe_retry", "artwork_retry", "transcode_cleanup"]);
+        assert_eq!(
+            runnable,
+            ["probe_retry", "artwork_retry", "transcode_cleanup"]
+        );
         for job in MaintenanceJob::ALL {
             assert_eq!(MaintenanceJob::parse(job.name()), Some(job));
         }

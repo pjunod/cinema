@@ -142,7 +142,11 @@ async fn a_run_left_open_by_a_stopped_process_is_closed_at_startup() {
     let after = runs(&state, &admin).await;
     let closed = after.probe_retry.expect("record");
     assert!(closed.finished_at.is_some());
-    assert!(closed.error.as_deref().unwrap_or("").starts_with("Interrupted"));
+    assert!(closed
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("Interrupted"));
     assert_eq!(
         after.artwork_retry.expect("record").finished_at,
         None,

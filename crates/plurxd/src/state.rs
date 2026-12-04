@@ -6,9 +6,9 @@ mod cache_preparation;
 mod library_work;
 #[path = "maintenance_runs.rs"]
 mod maintenance_runs;
-pub use maintenance_runs::{JobRun, MaintenanceJob, MaintenanceRuns, RunNowError, RunResult};
-use maintenance_runs::RunTrigger;
 pub use library_work::ScanAdmission;
+use maintenance_runs::RunTrigger;
+pub use maintenance_runs::{JobRun, MaintenanceJob, MaintenanceRuns, RunNowError, RunResult};
 #[path = "subtitle_work.rs"]
 mod subtitle_work;
 
