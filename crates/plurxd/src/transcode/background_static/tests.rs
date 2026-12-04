@@ -80,6 +80,7 @@ fn fixture() -> (
         transport: None,
         source_telemetry: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
     };
     let recipe_digest = [7; 32];
     let candidate = QualityCandidate {

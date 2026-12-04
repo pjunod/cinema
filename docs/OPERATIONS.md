@@ -3374,14 +3374,13 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
-- 2026-12-01: protocol 18 carries the selected source audio claim and
-  delivery for muxed fMP4. Workers in this cohort can mux qualified TrueHD.
-  Keep an eligible owner for each protocol. Drain protocol 17 ingress and
-  its sessions before upgrading the last protocol 17 node.
-- 2026-11-30: protocol 17 — the strict split VOD soundtrack identity can
-  bind a prepared TrueHD proof. Keep an eligible owner for each protocol
-  during the rollout. Drain protocol 16 ingress and its sessions before
-  upgrading the last protocol 16 node.
+- 2026-12-03: protocol 19 retains the accepted HDR10+ peak decision for
+  remote starts and recovery. If a reported-peak start conflicts across
+  the upgrade, retry with a fresh playback request ID.
+- 2026-12-01: protocol 18 carries the source audio claim and delivery for
+  muxed fMP4, including qualified TrueHD.
+- 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
+  prepared TrueHD proof.
 - 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
   sequence epochs. Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
