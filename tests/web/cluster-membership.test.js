@@ -2837,6 +2837,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
     [...called].sort(),
     [
       "/cluster/election",
+      "/cluster/features",
       "/cluster/jobs",
       "/cluster/jobs/<id>",
       "/cluster/jobs/<id>/cancel",
