@@ -2143,18 +2143,27 @@ mod tests {
     /// session's rendition is.
     async fn synthetic_cm4plus_film() -> Film {
         testfixtures::require_ffmpeg();
-        let feed = testfixtures::with_synthetic_cm4plus_rpus(&pipe("clean-cra"));
-        let indexed = testfixtures::with_synthetic_cm4plus_rpus(&index_pipe_bytes("clean-cra"));
+        film_from(
+            testfixtures::with_synthetic_cm4plus_rpus(&pipe("clean-cra")),
+            testfixtures::with_synthetic_cm4plus_rpus(&index_pipe_bytes("clean-cra")),
+            "fingerprint+cm4plus",
+        )
+        .await
+    }
+
+    /// A film from a production feed and the video-only index pipe that
+    /// describes it.
+    async fn film_from(feed: Vec<u8>, indexed: Vec<u8>, fingerprint: &str) -> Film {
         let index = match index_stream(
             std::io::Cursor::new(indexed),
-            SourceIdentity::new(1, 1, "fingerprint+cm4plus"),
+            SourceIdentity::new(1, 1, fingerprint),
             None,
             DolbyVisionPass::Untouched,
         )
         .await
         {
             IndexOutcome::Built(index) => *index,
-            other => panic!("the synthetic film must index: {other:?}"),
+            other => panic!("the film must index: {other:?}"),
         };
         let policy = CutPolicy::new(3, 1, 48_000_000, 15, index.timescale);
         let plan = plurx_core::segplan::plan_copy(
@@ -2258,7 +2267,39 @@ mod tests {
     /// extension blocks.
     #[tokio::test]
     async fn a_mid_file_seek_keeps_every_extension_block() {
-        let film = synthetic_cm4plus_film().await;
+        use plurx_core::transcode::{copy_index_pipe_args, copy_pipe_args_with_dolby_vision, CopyVideoOptions};
+        // The synthetic film as a file on disk, and everything production
+        // derives from it: the index pipe, the startup copy pipe that
+        // establishes the rendition, and the repositioned copy pipe.
+        let synthetic = synthetic_cm4plus_film().await;
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("synthetic-cm4plus.mp4");
+        std::fs::write(&path, &synthetic.feed).expect("write the synthetic film");
+        let mut file = MediaFile {
+            path: path.clone(),
+            hdr: Some("dolby_vision".into()),
+            ..synthetic_media_file()
+        };
+        file.dolby_vision.profile = Some(8);
+        file.dolby_vision.bl_compat_id = Some(1);
+        let video = CopyVideoOptions::new(true, true);
+        let pipe_from = |start: f64| {
+            copy_pipe_args_with_dolby_vision(&file, start, None, true, Pacing::unpaced(), video)
+        };
+        let startup = testfixtures::run(std::process::Command::new(testfixtures::ffmpeg()).args(pipe_from(0.0)));
+        let indexed = testfixtures::run(
+            std::process::Command::new(testfixtures::ffmpeg()).args(copy_index_pipe_args(&file, video)),
+        );
+        let film = film_from(startup, indexed, "fingerprint+cm4plus-file").await;
+        // The startup pipe itself already carries every source block.
+        plurx_core::testfixtures::assert_dv_blocks_kept(
+            "copy pipe from the start",
+            &synthetic.feed,
+            &film.feed,
+            None,
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+
         let start_entry = 2u32;
         let entry = film.plan.entry(start_entry).expect("a mid-film entry");
         assert_eq!(entry.kind, PlanEntryKind::Video);
@@ -2272,26 +2313,8 @@ mod tests {
         let mid_ticks = (film.index.rows[target_row - 1].dts + entry.start_ticks) / 2;
         let start_seconds = mid_ticks as f64 / f64::from(film.index.timescale);
 
-        let dir = tempfile::tempdir().expect("scratch");
-        let path = dir.path().join("synthetic-cm4plus.mp4");
-        std::fs::write(&path, &film.feed).expect("write the synthetic film");
-        let mut file = MediaFile {
-            path: path.clone(),
-            hdr: Some("dolby_vision".into()),
-            ..synthetic_media_file()
-        };
-        file.dolby_vision.profile = Some(8);
-        file.dolby_vision.bl_compat_id = Some(1);
-        let args = plurx_core::transcode::copy_pipe_args_with_dolby_vision(
-            &file,
-            start_seconds,
-            None,
-            true,
-            Pacing::unpaced(),
-            plurx_core::transcode::CopyVideoOptions::new(true, true),
-        );
         let mut child = tokio::process::Command::new(testfixtures::ffmpeg())
-            .args(&args)
+            .args(pipe_from(start_seconds))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
