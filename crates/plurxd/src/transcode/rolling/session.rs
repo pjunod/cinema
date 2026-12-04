@@ -183,6 +183,10 @@ pub(super) struct Session {
     pub(super) item_id: i64,
     pub(super) item_title: String,
     pub(super) user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], for the
+    /// Activity row. Process-local: set once the HTTP create answers, never
+    /// persisted, replicated or carried into a remote start.
+    pub(super) client: std::sync::OnceLock<&'static str>,
     /// Namespaced immutable user id for clustered sessions, or the legacy
     /// username scope for process-local callers.
     pub(super) supersession_user: String,
@@ -3673,6 +3677,7 @@ mod activity_vod_tests {
             item_id: 2,
             item_title: "fixture".into(),
             user_name: "viewer".into(),
+            client: None,
             target_height: 720,
             started_unix: 1,
             idle_seconds: 0,

@@ -953,6 +953,18 @@ impl Cluster {
     ) -> Result<plurx_core::cluster::membership::MembershipStatus, MembershipError> {
         self.access.administrative().topology().await
     }
+    /// The node the roster currently names as Raft leader, for display.
+    /// `None` when unclustered, when the roster cannot be read, or during an
+    /// election. Never an authority: nothing may be decided from it.
+    pub(crate) async fn leader_node_id(&self) -> Option<String> {
+        self.membership_status()
+            .await
+            .ok()?
+            .nodes
+            .into_iter()
+            .find(|node| node.is_leader)
+            .map(|node| node.node_id)
+    }
     pub(crate) async fn replication_status(
         &self,
     ) -> plurx_core::cluster::migration::status::ReplicationStatus {

@@ -1560,6 +1560,12 @@ library-rows-browser-check: ## Test grouped library rows with the provisioned Pl
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/library-rows.browser.cjs
 
+.PHONY: activity-browser-check
+activity-browser-check: ## Test that Activity keeps opened rows, filters and scroll through refreshes, in a real browser
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/activity.browser.cjs
+
 .PHONY: subtitle-generation-browser-check
 subtitle-generation-browser-check: ## Run subtitle setup and attached playback regressions in provisioned Chromium
 	@set -eu; \
@@ -1664,6 +1670,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/theme-family.test.js
 	@node tests/web/meridian.test.js
 	@node tests/web/activity-node-names.test.js
+	@node tests/web/activity-controls.test.js
 	# Activity → Watching: viewer's node → via → worker, and who asked whom.
 	@node --test tests/web/activity-cluster-path.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
