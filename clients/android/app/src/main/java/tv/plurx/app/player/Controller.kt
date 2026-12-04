@@ -304,6 +304,13 @@ class Controller internal constructor(
             ) {
                 preparedSwitch.noteAudioUnderrun(monotonicNowMs(), tag)
             }
+
+            override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                if (plan.videoCodec == null && pipeline === player &&
+                    playbackControlBootstrapFence.isActive() && eventTime.timeline == pipeline.currentTimeline &&
+                    eventTime.windowIndex == pipeline.currentMediaItemIndex
+                ) openingDestinationMs = null
+            }
         }
 
     /** Immutable quality of this exact decision; pending intent is separate. */
@@ -1613,7 +1620,6 @@ class Controller internal constructor(
             settleAudioPlaybackIntentIfPresented()
             if (isPlaying && plan.videoCodec == null) {
                 establishedPlayback = true
-                openingDestinationMs = null
                 openStallTracker.reset()
             }
             pgsOverlay.reconcile()
@@ -1912,6 +1918,9 @@ class Controller internal constructor(
     /** The viewer's newest film target, even while the predecessor still renders. */
     fun positionForPlaybackIntent(): Long =
         playbackIntent.positionForPlaybackIntent(realPosition(), openingDestinationMs)
+
+    fun presentedWatchPositionMs(): Long? =
+        if (establishedPlayback && openingDestinationMs == null) realPosition() else null
 
     /** An explicit Retry is a new viewer command, unlike an automatic reopen. */
     fun prepareViewerRetry(): Long {

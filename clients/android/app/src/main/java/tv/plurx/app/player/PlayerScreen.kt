@@ -1393,10 +1393,14 @@ private fun PlayerContent(
         onDispose { lifecycle.removeObserver(observer) }
     }
     DisposableEffect(controller) {
+        fun savePresentedProgress() {
+            val position = controller.presentedWatchPositionMs() ?: return
+            vm.postProgress(itemId, plan.globalPosition(position), plan.progressDurationMs, method = controller.deliveryMode)
+        }
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
-                if (!playing) vm.postProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+                if (!playing) savePresentedProgress()
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -1439,7 +1443,7 @@ private fun PlayerContent(
         controller.startAt(startMs, startReason, attemptOpenedAtMs)
         onDispose {
             controller.reportScreenDisposed()
-            vm.postProgress(itemId, plan.globalPosition(controller.realPosition()), plan.progressDurationMs, method = controller.deliveryMode)
+            savePresentedProgress()
             controller.removePlayerListener(listener)
             controller.removePlayerListener(screenOn)
             controller.release()
