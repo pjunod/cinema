@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.C
+import androidx.media3.common.Timeline
 import androidx.media3.common.Format
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
@@ -1861,6 +1862,7 @@ class Controller internal constructor(
             progressiveTransport = progressiveTransport,
             progressiveOriginMs = progressiveMediaOrigin.currentOriginMs(),
             sessionBaseMs = baseMs,
+            rollingWindowOffsetMs = rollingHlsWindowOffsetMs(player, sessionIsVod),
         )
     }
 
@@ -1879,7 +1881,19 @@ class Controller internal constructor(
             progressiveTransport = progressiveTransport,
             progressiveOriginMs = progressiveMediaOrigin.currentOriginMs(),
             sessionBaseMs = baseMs,
+            rollingWindowOffsetMs = rollingHlsWindowOffsetMs(player, sessionIsVod),
         )
+
+    // Media3 reports positions relative to the current HLS window. Its period
+    // retains the initial window's origin when older segments roll out.
+    private fun rollingHlsWindowOffsetMs(owner: ExoPlayer, isVod: Boolean): Long {
+        if (isVod) return 0L
+        val timeline = owner.currentTimeline
+        val windowIndex = owner.currentMediaItemIndex
+        if (windowIndex !in 0 until timeline.windowCount) return 0L
+        val window = timeline.getWindow(windowIndex, Timeline.Window())
+        return if (window.manifest is HlsManifest) window.positionInFirstPeriodMs else 0L
+    }
 
     /**
      * A refusal Media3 carried, classified.
@@ -3552,6 +3566,7 @@ class Controller internal constructor(
         // failure interrupted, so it is abandoned rather than left to commit
         // over the recovery.
         abandonPreparedReplacement(failed = false)
+        val rollingWindowOffsetMs = rollingHlsWindowOffsetMs(player, sessionIsVod)
         val attachPosition = when {
             progressiveTransport -> 0L
             // The viewer's destination, on this item's own timeline.
@@ -3580,6 +3595,8 @@ class Controller internal constructor(
         if (progressiveTransport) {
             progressiveMediaOrigin.begin(next, realPosition())
         }
+        // The new Media3 source starts its period at the current window.
+        baseMs = rollingWindowOriginMs(baseMs, rollingWindowOffsetMs)
         player.setMediaItem(if (directTransport) directMediaItem(next) else MediaItem.fromUri(next), attachPosition)
         rebindMediaSessionTransport()
         attachRecipe(recipe, transport)
@@ -6237,7 +6254,11 @@ class Controller internal constructor(
         val predecessor = preparedPredecessor ?: return false
         if (retiredPlayer !== predecessor.player) return false
         val failedSuccessor = player
-        val reopenAt = playbackIntent.positionForPlaybackIntent(predecessor.baseMs + predecessor.player.currentPosition)
+        val predecessorWindowOrigin = rollingWindowOriginMs(
+            predecessor.baseMs,
+            rollingHlsWindowOffsetMs(predecessor.player, predecessor.sessionIsVod),
+        )
+        val reopenAt = playbackIntent.positionForPlaybackIntent(predecessorWindowOrigin + predecessor.player.currentPosition)
 
         failedSuccessor.removeListener(this.listener)
         externalListeners.forEach { failedSuccessor.removeListener(it) }

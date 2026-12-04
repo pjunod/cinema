@@ -117,12 +117,13 @@ internal fun realMediaPositionMs(
     progressiveTransport: Boolean,
     progressiveOriginMs: Long,
     sessionBaseMs: Long,
+    rollingWindowOffsetMs: Long = 0L,
 ): Long {
     val local = playerPositionMs.coerceAtLeast(0L)
     return when {
         directTransport || sessionIsVod -> local
         progressiveTransport -> progressiveOriginMs.coerceAtLeast(0L) + local
-        else -> successorFilmPositionMs(sessionBaseMs, local)
+        else -> successorFilmPositionMs(rollingWindowOriginMs(sessionBaseMs, rollingWindowOffsetMs), local)
     }
 }
 
@@ -143,13 +144,19 @@ internal fun playerLocalPositionMs(
     progressiveTransport: Boolean,
     progressiveOriginMs: Long,
     sessionBaseMs: Long,
+    rollingWindowOffsetMs: Long = 0L,
 ): Long {
     val film = filmPositionMs.coerceAtLeast(0L)
     return when {
         directTransport || sessionIsVod -> film
         progressiveTransport -> (film - progressiveOriginMs.coerceAtLeast(0L)).coerceAtLeast(0L)
-        else -> successorAttachPositionMs(sessionBaseMs, film)
+        else -> successorAttachPositionMs(rollingWindowOriginMs(sessionBaseMs, rollingWindowOffsetMs), film)
     }
+}
+
+internal fun rollingWindowOriginMs(sessionBaseMs: Long, windowOffsetMs: Long): Long {
+    val offset = windowOffsetMs.coerceAtLeast(0L)
+    return if (sessionBaseMs > Long.MAX_VALUE - offset) Long.MAX_VALUE else sessionBaseMs + offset
 }
 
 internal fun mediaOriginMsFromHeaders(headers: Map<String, List<String>>): Long? =
