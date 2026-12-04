@@ -90,8 +90,14 @@ public final class TrayController {
         snapshot.trayLogin = environment?.trayLoginStatus() ?? snapshot.trayLogin
         if let transaction = snapshot.activeTransaction {
             if case let .success(.update(update)) = await control.run(.updatesStatus(transaction: transaction)) {
+                // A failure is announced once, when the transaction reaches it;
+                // the poll keeps following it without re-presenting the window
+                // (which takes focus) every cycle. Matches the shared tray core.
+                let changed = snapshot.update?.state != update.state
                 snapshot.update = update
-                if update.state == .failed || update.state == .recoveryRequired { environment?.showUpgrade(update) }
+                if changed && (update.state == .failed || update.state == .recoveryRequired) {
+                    environment?.showUpgrade(update)
+                }
             }
         }
         publish()
