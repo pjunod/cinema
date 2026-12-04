@@ -431,6 +431,50 @@ would add a second way to stop without adding evidence: a shard killed by its
 job limit keeps its passes like any other. Not covered: a run cancelled as a
 whole (a new push) never runs its verdict, so it publishes no receipt.
 
+## 5b. AWS spot fan-out — a large plan as one shard job
+
+With the repository variable `RUST_UNITS_FANOUT=aws`, a plan that would need
+two or more shards (over 700 tests) is planned as **one** shard (`"executor":
+"fanout"` in `plan.json`). `Rust units shard 1` then runs
+`python3 -m validation.fanout.ci` instead of `rust_units shard`. A smaller plan,
+or any plan without the variable, runs exactly as before; switching the
+variable re-keys nothing.
+
+The job:
+
+1. puts the archive (by digest), the listing and `git archive HEAD` in the
+   `plurx-fanout` bucket, and the plan's tests in the DynamoDB queue as batches
+   of about 100;
+2. launches spot executor VMs (`validation/fanout/executor.py` in the baked
+   image named by the committed `validation/fanout/executor-image.json`) as one
+   EC2 Fleet across five zones and about 25 instance types, price-capacity
+   optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
+   (default 8). It waits for room under the account's spot vCPU quota
+   (`RUST_UNITS_FANOUT_VCPU`, default 32) rather than failing, and replaces
+   reclaimed VMs while batches wait;
+3. prints one report frame per finished batch in the format of §5a, built
+   from the executors' results after checking each against the evidence
+   digest its executor computed from nextest's JUnit report. No checkpoint
+   lines are printed, each test is in at most one frame, and a test nextest
+   never reported has no outcome (it stays due). Failing tests' console output
+   is copied into the log, escaped;
+4. writes the shard receipt when every batch has finished. If 80 minutes pass
+   first it fails without a receipt, and the verdict claims the frames already
+   printed (§5a), so a re-run repeats only the rest.
+
+Trust: the evidence is the shard job's log, as before, but its frames now come
+from the executor VMs through DynamoDB. The executor image, the executor role
+and the `plurx-fanout-ci` key (Forgejo secrets `AWS_FANOUT_CI_KEY_ID` and
+`AWS_FANOUT_CI_SECRET`, given only to that step) join the trusted base.
+`validation/fanout/**` is a harness input, so a change to the fan-out code or
+image re-keys every crate. The AWS side (bucket, table, executor VPC and
+template, roles, the CI user and a guard that ends any fan-out VM older than
+two hours) is `validation/fanout/stack.yaml`.
+
+Measured on 2026-12-03 (10,445 tests, 8 slots of 4 vCPU on spot m7a): 20.5
+minutes from launch to the last result, $0.25 of executor time, 0 failures, 4
+reclaimed VMs replaced without a lost batch.
+
 ## 6. Known constraints carried over
 
 - Environment: the `plurx-ci@sha256:6a989b4d…` image (Jellyfin FFmpeg 8, Rust
@@ -541,6 +585,13 @@ a session asks for it with the `lane` label
 | Rust doctests | Not run at PR time. | One `cargo test --doc` job per due crate on the archive host, keyed by the same crate key. |
 | Merge-base outcomes as receipts | Each lane run with failures rebuilds the merge-base and re-runs them, even when the same merge-base was checked before. | Publish the merge-base check's outcomes under the merge-base keys (`selection.json` has them) and consult them before compiling. |
 
+## 10. Proposed: a faster archive and a wider fan-out
+
+[RUST-UNIT-BURST.md](RUST-UNIT-BURST.md) proposes binding the archive to the
+plan by digest, serving it from an object store to cloud shards, building it
+on a large cloud VM, and running about fifty small shards. Nothing in it is
+built.
+
 ## Execution log
 
 | Date | Model | Session | Milestone | Commit / PR | Outcome / evidence |
@@ -549,3 +600,5 @@ a session asks for it with the `lane` label
 | 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Shards of about 700 tests: cap 6 → 20 | branch `claude/rust-unit-smaller-shards` | Prediction in §8 "Shard size"; measured run pending. |
 | 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | First full run at fifteen shards (forge run 11663) | PR 2169, head `695b0aeee` | 10,425 tests in shards of 654 to 769. Thirteen shards on 3-CPU runners took 11 to 17 minutes of tests (672 to 1,032 s); the two on the slowest general runners took 40 and 50 minutes (2,425 and 2,992 s, 41 and 51 minutes as jobs), against 40 and 55 predicted and a 90-minute limit. No shard was lost. Two tests failed, neither from this change: one timing assertion on a slowest runner that passes at the merge-base, one that also fails there. |
 | 2026-12-02 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints, verdict claims from a killed shard's log, sliced partitions (§5a) | branch `claude/rust-unit-checkpoints` | Design reviewed adversarially before code; nextest behaviour from probe run 11658; a measured kill is pending. |
+| 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Per-test checkpoints on the real crates (forge runs 11786, 11810) | PR 2173, head `39bfdeca5` | Fifteen shards of 694 to 696 tests; 10,436 passes and 10,436 distinct checkpoint lines. Two timing-sensitive `plurxd` tests failed on a slowest runner; the same-head rerun ran those two only and adopted the rest. An earlier run (11757) left 12 passed tests without a checkpoint, the §5a "Names" defect, fixed before this one. |
+| 2026-12-03 | claude-fable-5-2 | effort E-1FA51D7D3D | Measured kill of a shard (forge runs 11878, 11909) | throwaway branch, main `82c8ce33f` plus a workflow edit, deleted | Shard 8 of 15 sent itself SIGTERM after 350 of its 696 tests had a checkpoint, about five minutes in, and left no receipt. The verdict accepted the 350 checkpoints. The next run on the same commit planned one shard of 348 tests: the 346 without a pass and two failures from other shards. No test with a checkpoint ran again. Not measured: a VM that disappears without notice, where the log tail may not reach the forge. |

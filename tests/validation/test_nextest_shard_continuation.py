@@ -43,6 +43,29 @@ class NextestShardContinuationTests(unittest.TestCase):
                 proof.authenticate(api, record, binding, commit, 5)
         api.get.assert_not_called()
 
+    def test_original_plan_authenticates_only_the_local_shard_executor(self):
+        original = 'a' * 40
+        plan = {
+            'schema': 1, 'run': 34, 'head': original, 'base': 'b' * 40,
+            'shards': 1, 'crates': {}, 'filters': [], 'serial_filters': [],
+        }
+        record = {'plan_artifact': 10, 'crate_artifacts': {}}
+        api = Mock()
+        api.pages.return_value = [{'id': 10, 'name': 'rust-units-plan-34', 'run_id': 34}]
+        for local_plan in (plan, {**plan, 'executor': 'shards'}):
+            with self.subTest(plan=local_plan), patch.object(proof, 'artifact', return_value=local_plan):
+                with patch.object(proof.units, 'Tree', side_effect=RuntimeError('archive checks reached')):
+                    with self.assertRaisesRegex(RuntimeError, 'archive checks reached'):
+                        proof.authenticate_observed(api, record, 5, original, 34, set())
+
+        for executor in ('fanout', 'unknown'):
+            with self.subTest(executor=executor), patch.object(proof, 'artifact', return_value={**plan, 'executor': executor}):
+                with self.assertRaisesRegex(r.ReceiptError, 'requires the local shard executor'):
+                    proof.authenticate_observed(api, record, 5, original, 34, set())
+        with patch.object(proof, 'artifact', return_value={**plan, 'executor': 'shards', 'unknown': True}):
+            with self.assertRaisesRegex(r.ReceiptError, 'Unknown original nextest plan fields'):
+                proof.authenticate_observed(api, record, 5, original, 34, set())
+
     def test_native_empty_domain_requires_exact_reviewed_source_and_complete_current_additions(self):
         path = next(iter(proof.REVIEWED_NATIVE_FEL_EMPTY))
         before, after = b'old native source', b'new native source'
