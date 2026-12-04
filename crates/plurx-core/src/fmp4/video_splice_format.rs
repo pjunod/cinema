@@ -63,7 +63,9 @@ impl Hdr10SpliceFormat {
                 .zip(&prepared[2..12])
                 .any(|(required, offered)| required & !offered != 0)
         {
-            return Err(unsupported("HDR10 splice exceeds the advertised decoder envelope"));
+            return Err(unsupported(
+                "HDR10 splice exceeds the advertised decoder envelope",
+            ));
         }
         let ordinary_track = ordinary.video().expect("validated ordinary video");
         let producer_track = producer.video().expect("validated producer video");

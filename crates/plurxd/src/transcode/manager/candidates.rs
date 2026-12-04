@@ -2512,7 +2512,11 @@ pub(super) fn encoded_client_compatible(
     facts: &DecodeFacts,
 ) -> bool {
     encoded_client_compatible_for_grade(
-        caps, plan, facts, plan.output_contract().output_grade(), encoded_audio_bps(plan),
+        caps,
+        plan,
+        facts,
+        plan.output_contract().output_grade(),
+        encoded_audio_bps(plan),
     )
 }
 
@@ -3082,8 +3086,14 @@ mod snapshot_catalog_regression {
             entry.max_bitrate_bps = Some((120_000_000 + audio - 1) as i64);
         }
         assert!(prepared_hdr10_picture_candidate(
-            [20; 32], &pictures, &picture_options, &capped, &facts, audio,
-        ).is_err());
+            [20; 32],
+            &pictures,
+            &picture_options,
+            &capped,
+            &facts,
+            audio,
+        )
+        .is_err());
         assert!(prepared_hdr10_picture_candidate(
             [20; 32],
             &plan,

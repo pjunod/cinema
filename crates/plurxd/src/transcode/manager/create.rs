@@ -2991,8 +2991,11 @@ impl TranscodeManager {
                 return Ok(None);
             }
             let hdr10_soundtrack_bps = if hdr10_pictures_only {
-                Some(self.rolling_split_hdr10_soundtrack_bps(session_id).await
-                    .ok_or("the HDR10 picture trial lost its rolling soundtrack")?)
+                Some(
+                    self.rolling_split_hdr10_soundtrack_bps(session_id)
+                        .await
+                        .ok_or("the HDR10 picture trial lost its rolling soundtrack")?,
+                )
             } else {
                 None
             };
@@ -3306,8 +3309,11 @@ impl TranscodeManager {
             let facts = Self::quality_facts_from_snapshot(&planning)
                 .ok_or("processed client facts unavailable")?;
             let candidate = if let Some(soundtrack_bps) = hdr10_soundtrack_bps {
-                if self.rolling_split_hdr10_soundtrack_bps(session_id).await != Some(soundtrack_bps) {
-                    return Err("the rolling soundtrack changed during HDR10 picture verification".into());
+                if self.rolling_split_hdr10_soundtrack_bps(session_id).await != Some(soundtrack_bps)
+                {
+                    return Err(
+                        "the rolling soundtrack changed during HDR10 picture verification".into(),
+                    );
                 }
                 super::manager_candidates::prepared_hdr10_picture_candidate(
                     digest,
