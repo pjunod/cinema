@@ -83,7 +83,7 @@ pub(crate) const REFIT_MODE_SOURCES: &str =
 /// waits for an executable no node has. [`TITLE_SCANNER_SOURCE_HISTORY`]
 /// holds one reviewed source hash per generation, so re-pinning the sources
 /// forces the advance.
-pub(crate) const TITLE_SCANNER_GENERATION: i64 = 2;
+pub(crate) const TITLE_SCANNER_GENERATION: i64 = 3;
 
 /// Title scanner digests whose settled verdicts the scanner built from this
 /// tree reproduces exactly. Title demand holding a complete aggregate such a
@@ -97,23 +97,22 @@ pub(crate) const TITLE_SCANNER_GENERATION: i64 = 2;
 /// [`TITLE_SCANNER_SOURCE_HISTORY`] makes any change to the scanner's
 /// sources fail a test until this list is reviewed against it.
 pub(crate) const TITLE_SCANNER_PREDECESSORS: &[&str] = &[
-    // The scanner on main through d33e7975a (scan_title.c last changed in
-    // 247f43a90). Its successor adds the untagged-Matroska Segment endpoint,
-    // reached only where this one refused "independent complete
-    // selected-video endpoint unavailable"; with a declared endpoint it reads
-    // only the selected video, exactly as before.
-    "5e4c9012fec9fd3087d0cf62ac7819fda7b86f57cb4d21de9f3045c153306953",
-    // Generation 1: the scanner built from cafdfe59e's sources, on main until
-    // 5e2e5fcb8 (#2024). Its successor adds the M7 window census, which runs
-    // only under `--m7-window-census-v3`; a title scan passes no option, so
-    // every check, count and printed field it makes is unchanged.
-    "7e30d39a5c069273d3f3fd5d5b24b88ad0882297adbf575dd651779cd059be3f",
+    // Empty from generation 3. Every earlier scanner linked the upstream
+    // libdovi; generation 3 links the vendored parser (PLURX-PATCH 1-6), which
+    // reads RPUs upstream refused (unknown CM4+ levels, out-of-range values)
+    // and refuses some it accepted (patch 5's mixed mapping_idc). Those change
+    // a title's valid and invalid L1 counts, its peak and its mastering
+    // observations, and carry-forward cannot tell which aggregates they
+    // touched, so every title is read once more by the new scanner.
 ];
 /// One sha256 per generation, oldest first, of the scanner's whole input:
 /// `scan_title.c` and every local header it compiles in (`m7_title_census.h`,
 /// `coded_au.h`, `m7_limits.h`, `movie_source_io.h`, `title_constants.h`),
 /// `build.sh` (its flags) and `build-dependencies.sh` (the FFmpeg and libdovi
-/// it links statically), concatenated in that order. The last entry is the
+/// it links statically), concatenated in that order. From generation 3 the
+/// `PLURX_DV_DEPENDENCY_INPUTS` line of `Dockerfile` follows them: it is the
+/// identity of the vendored parser libdovi is built from, which a contract
+/// keeps in step with `vendor/`, so a parser patch fails this pin too. The last entry is the
 /// current tree, and [`TITLE_SCANNER_PREDECESSORS`] was last reviewed against
 /// it. Append an entry and advance [`TITLE_SCANNER_GENERATION`] together;
 /// never replace one.
@@ -125,6 +124,9 @@ pub(crate) const TITLE_SCANNER_SOURCE_HISTORY: &[&str] = &[
     // Generation 2: #2024's M7 window census, with the two headers it
     // includes, which the generation-1 pin did not cover.
     "f366da244b42babce9a9b2d6e7027c0377abc7ef6a5763848c40494d8fb5e6b5",
+    // Generation 3: libdovi built from the vendored, patched parser, whose
+    // identity this generation adds to the hash.
+    "a587821cda2654543483112b5bc0cda52138fe456b46975de9932bba09eec7a8",
 ];
 
 #[cfg(test)]
@@ -878,6 +880,11 @@ mod title_scanner_identity_tests {
         sources.update(include_bytes!(
             "../../../tools/dv_processing/build-dependencies.sh"
         ));
+        let parser = include_str!("../../../Dockerfile")
+            .lines()
+            .find(|line| line.starts_with("ARG PLURX_DV_DEPENDENCY_INPUTS="))
+            .expect("the Dockerfile pins the DV dependency inputs");
+        sources.update(parser.as_bytes());
         assert_eq!(
             Some(hex::encode(sources.finalize()).as_str()),
             TITLE_SCANNER_SOURCE_HISTORY.last().copied(),
