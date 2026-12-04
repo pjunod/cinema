@@ -127,10 +127,13 @@ the new count:
 
 - the shard size (700 tests);
 - `MAX_SHARDS` (20), which would otherwise hold the count at twenty;
-- the job listing the authenticator reads, which is one page of 50 jobs: a
-  run with fifty shards has more, the shard jobs past the page would not be
-  found, and nothing from them would be adopted (it fails closed, but every
-  retry would rerun everything);
+- the job listing the authenticator reads. It asks for one page of 50 jobs.
+  The forge in use ignores both the page and the limit and returned all 30
+  jobs of a fifteen-shard run (probed 2026-12-04, run 11786), so nothing is
+  missed today; whether it still returns every job of a run with more than
+  fifty must be shown before the count is raised, because a shard job that
+  is not listed is not adopted (it fails closed, but every retry would rerun
+  those shards);
 - `FORGE_BUDGET` (600 requests), sized for twenty candidate runs of twenty
   shard logs.
 
@@ -175,13 +178,14 @@ therefore batched:
 
 1. One pull request: the archive digest and size in the plan with the shard's
    check (section 1), the mirror read with its fallback, inert until a runner
-   exports a prefix (section 2), the peak-memory line (section 3), and the job-listing
-   pagination with a larger request budget (section 4). One full run.
+   exports a prefix (section 2), and the peak-memory line (section 3). One
+   full run.
 2. A measured trial build on a large-memory cloud VM, and a measured warm
    build at home (section 3): owner approval for the VM.
 3. The bucket, its credentials and the runner prefix (section 2): owner approval
    for the account changes.
-4. Archive routing by build size (section 3) and shard size 210 with a higher cap
-   (section 4 step 1), in one pull request, with a burst launch first at twenty
+4. Archive routing by build size (section 3) and shard size 210 with a higher cap,
+   a larger request budget and a proven job listing (section 4 step 1), in one
+   pull request, with a burst launch first at twenty
    VMs: owner approval for the scaler change and the spot limit.
 5. Decide on the work queue from what step 4 measures.
