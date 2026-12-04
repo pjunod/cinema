@@ -916,7 +916,11 @@ mod tests {
         for reserved in ["unlisted", "untyped"] {
             assert!(!api_error_code(reserved) && code_fact(reserved));
         }
-        for code in ["hevc_configuration_unverified", "vod_reopen_required", "drm_unsupported"] {
+        for code in [
+            "hevc_configuration_unverified",
+            "vod_reopen_required",
+            "drm_unsupported",
+        ] {
             assert!(api_error_code(code), "{code}");
         }
         assert!(!code_fact("CANARY_SECRET") && !code_fact("Hevc_configuration_unverified"));

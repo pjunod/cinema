@@ -81,6 +81,9 @@ fn every_candidate_refusal_is_typed_with_a_listed_code() {
         assert_eq!(refusal.code(), Some(code), "{reason}");
         assert_eq!(refusal.http_status(), status, "{reason}");
         assert!(plurx_core::diagnostics::api_error_code(code), "{code}");
-        assert!(!refusal.refusal_text().contains('_'), "{reason}: a sentence");
+        assert!(
+            !refusal.refusal_text().contains('_'),
+            "{reason}: a sentence"
+        );
     }
 }

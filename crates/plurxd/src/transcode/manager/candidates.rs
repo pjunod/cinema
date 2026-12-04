@@ -1368,7 +1368,12 @@ impl TranscodeManager {
             {
                 Ok(resolved) => resolved,
                 Err(error) => {
-                    omissions.note(height, hdr_requested, Omit::EncoderAndGrade, Some(error.as_str()));
+                    omissions.note(
+                        height,
+                        hdr_requested,
+                        Omit::EncoderAndGrade,
+                        Some(error.as_str()),
+                    );
                     #[cfg(test)]
                     if normalized_geometry {
                         note_catalog_omission(height, "encoder_and_grade", &error);
@@ -1442,7 +1447,12 @@ impl TranscodeManager {
             ) {
                 Ok(options) => options,
                 Err(error) => {
-                    omissions.note(height, hdr_requested, Omit::AudioOptions, Some(error.as_str()));
+                    omissions.note(
+                        height,
+                        hdr_requested,
+                        Omit::AudioOptions,
+                        Some(error.as_str()),
+                    );
                     #[cfg(test)]
                     if normalized_geometry {
                         note_catalog_omission(height, "audio_options", &error);
@@ -1524,7 +1534,12 @@ impl TranscodeManager {
                 match self.candidate_recipe_digest(&plan, presentation, reorder_frames) {
                     Ok(digest) => digest,
                     Err(error) => {
-                        omissions.note(height, hdr_requested, Omit::RecipeDigest, Some(error.as_str()));
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::RecipeDigest,
+                            Some(error.as_str()),
+                        );
                         #[cfg(test)]
                         if normalized_geometry {
                             note_catalog_omission(height, "candidate_recipe_digest", &error);

@@ -2145,7 +2145,10 @@ impl SourceStartRefusals {
         let code = response
             .extensions()
             .get::<super::error::ApiErrorCode>()
-            .map_or_else(|| status.as_u16().to_string(), |code| code.code().to_owned());
+            .map_or_else(
+                || status.as_u16().to_string(),
+                |code| code.code().to_owned(),
+            );
         *self
             .counts
             .lock()

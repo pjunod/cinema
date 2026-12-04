@@ -3609,7 +3609,9 @@ async fn serving_gate(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     if let Some(code) = policy.code {
-        response.extensions_mut().insert(error::ApiErrorCode::new(code));
+        response
+            .extensions_mut()
+            .insert(error::ApiErrorCode::new(code));
     }
     response
 }

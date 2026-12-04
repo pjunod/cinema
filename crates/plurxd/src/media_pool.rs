@@ -659,7 +659,11 @@ impl std::fmt::Display for CatalogOmission {
             "{}p{} {} {}",
             self.height,
             if self.hdr { " hdr" } else { "" },
-            if self.stage.failed() { "failed" } else { "excluded" },
+            if self.stage.failed() {
+                "failed"
+            } else {
+                "excluded"
+            },
             self.stage.as_str()
         )
     }
@@ -713,9 +717,18 @@ mod catalog_omission_tests {
         for height in 0..100 {
             record.note(height, false, Stage::UnnormalizedUncached, None);
         }
-        record.note(2160, false, Stage::MoviePlan, Some("CANARY detail stays local"));
+        record.note(
+            2160,
+            false,
+            Stage::MoviePlan,
+            Some("CANARY detail stays local"),
+        );
         assert_eq!(
-            record.omissions.iter().filter(|o| !o.stage.failed()).count(),
+            record
+                .omissions
+                .iter()
+                .filter(|o| !o.stage.failed())
+                .count(),
             32
         );
         assert!(record
@@ -725,8 +738,14 @@ mod catalog_omission_tests {
         let summary = catalog_omission_summary(&record.omissions);
         assert!(summary.starts_with("2160p hdr excluded hdr_grade_unavailable, "));
         assert!(summary.ends_with("2160p failed movie_plan"));
-        assert!(!summary.contains("CANARY"), "free text never joins the closed summary");
-        assert_eq!(record.details, ["2160p failed movie_plan: CANARY detail stays local"]);
+        assert!(
+            !summary.contains("CANARY"),
+            "free text never joins the closed summary"
+        );
+        assert_eq!(
+            record.details,
+            ["2160p failed movie_plan: CANARY detail stays local"]
+        );
     }
 }
 
