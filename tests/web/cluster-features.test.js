@@ -313,11 +313,12 @@ test("the health tile and the rollout findings surface cluster_feature_refusing 
   const env = { esc: (s) => String(s), fmtAgo: () => "now", fmtBytes: () => "0 B" };
   const cluster = { local_node_id: "node-a", availability: "single_voter", nodes: [
     { node_id: "node-a", hostname: "node-a", is_voter: true, is_leader: true, reachable: true, apply_lag_entries: 0 }] };
-  // The server's RolloutFinding is {code, node_id, message}: no feature id.
-  // The ids are the node's own status.refusing_features, one warning per
-  // entry, in that order.
+  // The server's RolloutFinding names the feature in `feature`. A node from
+  // before that field sends only {code, node_id, message}, one warning per
+  // entry of its status.refusing_features, in that order.
   const warning = (feature) => ({ code: "cluster_feature_refusing", node_id: "node-a",
     message: `${feature} refused every attempt in the last hour on this node; capacity unknown: memory` });
+  const typed = (feature) => ({ ...warning(feature), feature });
   const row = (ids) => ({ membership: { node_id: "node-a" }, observation: "answered",
     status: { node_id: "node-a", ...(ids ? { refusing_features: ids } : {}) } });
   const verdict = (warnings) => ({ safe_to_restart_one: true, candidate_node_id: "node-a", blockers: [], warnings });
@@ -334,6 +335,24 @@ test("the health tile and the rollout findings surface cluster_feature_refusing 
   // counts nothing it was not told.
   const older = { nodes: [row(null)], verdict: verdict([warning("remote_placement"), warning("source_forwarding")]) };
   assert.equal(PANEL.clusterStripCells(env, cluster, older)[0].sub, "a cluster feature refuses every request on node-a");
+  // The finding's own feature counts on its own: a node that did not
+  // answer, or answered without the list, takes nothing from the count, and
+  // a typed id wins over the order of the node's list.
+  const named = { nodes: [], verdict: verdict([typed("remote_placement"), typed("source_forwarding")]) };
+  assert.equal(PANEL.clusterStripCells(env, cluster, named)[0].sub, "2 cluster features refuse every request on node-a");
+  const same = { nodes: [row(null)], verdict: verdict([typed("remote_placement"), typed("remote_placement")]) };
+  assert.equal(PANEL.clusterStripCells(env, cluster, same)[0].sub, "1 cluster feature refuses every request on node-a");
+  const reordered = { nodes: [row(["source_forwarding", "remote_placement"])],
+    verdict: verdict([typed("remote_placement"), typed("source_forwarding")]) };
+  const typedRestart = PANEL.clusterMaintenanceRows(env, cluster, reordered).find((r) => r.id === "restart").text;
+  const first = typedRestart.indexOf(`revealClusterFeature("remote_placement")`);
+  assert.ok(first >= 0 && first < typedRestart.indexOf(`revealClusterFeature("source_forwarding")`),
+    "each warning reveals the feature it names");
+  // A malformed feature is no id: the node's list still pairs it.
+  const odd = { nodes: [row(["remote_placement"])], verdict: verdict([{ ...warning("remote_placement"), feature: 7 }]) };
+  assert.equal(PANEL.clusterStripCells(env, cluster, odd)[0].sub, "1 cluster feature refuses every request on node-a");
+  assert.match(PANEL.clusterMaintenanceRows(env, cluster, odd).find((r) => r.id === "restart").text,
+    /revealClusterFeature\("remote_placement"\)/);
   const quiet = PANEL.clusterStripCells(env, cluster, { nodes: [], verdict: verdict([]) })[0];
   assert.equal(quiet.value, "One node");
 
