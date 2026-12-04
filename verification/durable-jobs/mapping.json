@@ -755,7 +755,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/state.rs:6430",
         "scope": "item",
         "item": "impl JobManager > fn artwork_retry_pass",
-        "item_sha256": "d82b4c599e4c99927574a8ebe39278bfd8d692ad9d19592ac39af380e3ec5cf9"
+        "item_sha256": "d7afbe6a310e0d64d194ad67e3832a37add2da3229381c84e786a656f3b0ab3c"
       },
       {
         "anchor": "        let lease = match self.acquire_job(\"provider:genres\".to_owned()).await {",
