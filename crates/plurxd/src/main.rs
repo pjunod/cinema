@@ -3948,6 +3948,10 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
+    tokio::spawn(crate::cluster_features::admission_refresh_loop(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
     tokio::spawn(http::file_grants::prune_loop(
         state.clone(),
         background_shutdown.clone(),

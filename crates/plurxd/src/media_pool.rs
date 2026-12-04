@@ -3292,7 +3292,6 @@ async fn fetch_offer(
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
-    crate::cluster_features::refresh_admission(state).await;
     let admission = crate::cluster_features::local_admission(state);
     #[cfg(target_os = "linux")]
     let adaptive_worker_quote = {
@@ -3893,10 +3892,10 @@ pub(crate) fn placement_refusal(snapshot: &MediaNodeSnapshot) -> Option<&'static
     }
 }
 
-/// A node whose resource admission reports an Unknown ceiling (or an
-/// unreadable ledger) refuses every new reservation, so it is not offered
-/// work it would refuse. A node that reports no admission (older build, or
-/// no ledger by design) is not judged on it.
+/// A node whose ledger would refuse an adaptive worker's reservation on
+/// evidence (an Unknown ceiling the reservation adds to, or an unreadable
+/// ledger) is not offered work it would refuse. A node that reports no
+/// admission (older build, not Linux, or no ledger) is not judged on it.
 pub(crate) fn admission_permits(snapshot: &MediaNodeSnapshot) -> bool {
     snapshot
         .admission

@@ -85,11 +85,17 @@ Existing `RemotePlacementOutcome::Failed` is split: admission refusals become
 counting it records one: the adaptive grant/prepare refusals in
 `http/hls/create/adaptive_retry.rs`, `transcode/local_direct.rs`,
 `transcode/manager/start.rs`, `vod/finite_profile.rs` and `source_actor.rs`.
-`adaptive_worker_quote` and `placement_refusal` treat an Unknown admission
-ceiling as "cannot admit" (`placement_refusal` reason `cannot_admit`), so a
-coordinator stops offering work to a node that will refuse it. The media-pool
-snapshot carries the node's `admission` for this; a node that reports none
-(an older build, or no ledger by design) is not judged on it.
+`admission.can_admit` is the ledger's own evidence rule
+(`ResourceCapacity::admits_by_evidence`) applied to the dimensions an adaptive
+worker's reservation adds to (CPU, memory, handles, processes and kernel
+tasks, scratch): an Unknown ceiling refuses only where the reservation adds to
+it, and `unknown_dimensions` lists every Unknown ceiling for display.
+`adaptive_worker_quote` and `placement_refusal` treat `can_admit: false` as
+"cannot admit" (`placement_refusal` reason `cannot_admit`), so a coordinator
+stops offering work to a node that will refuse it. The media-pool snapshot
+carries the node's `admission` for this; a node that reports none (an older
+build, a node off Linux, or no ledger) is not judged on it. Request paths read
+the ledger's cached sample; a background loop refreshes it every 15 s.
 
 *Endpoint.* `GET /api/v1/cluster/features` (admin). The serving node answers
 for itself and fans out to peers the way `internal_activity.rs` does, through
@@ -138,8 +144,9 @@ both; `idle` when it holds neither. An admission-gated feature
 is false is `cannot_admit` whatever its counters say: peers stop offering it
 work, so its counters may stay empty, and its own verdict is the evidence.
 
-`nodes[].admission` is absent for a node with no resource ledger (macOS) or
-an older build: "not reported", not a refusal. `refusals_window`,
+`nodes[].admission` is absent off Linux (the ledger there cannot measure
+handles, kernel tasks or scratch by design), without a ledger, or from an
+older build: "not reported", not a refusal. `refusals_window`,
 `first_refusal_unix` and `last_refusal_unix` count this node's local
 admission refusals (every path of `plurx_admission_refusals_total`) in the
 window; they are absent from an older build.
@@ -170,7 +177,8 @@ it blocks. On macOS, where the ledger is unsupported by design, it is one line.
 shows each feature per node. `cannot_admit` means every attempt there in the
 last hour was refused; the recent refusals name the peer and the reason, and
 the node's `admission.unknown_dimensions` names any capacity it could not
-measure. An Unknown ceiling refuses every new reservation, so placement stops
-offering that node work: fix the measurement (Settings › System, Admission
+measure. An Unknown ceiling refuses every reservation that adds to it, which
+for adaptive work is every measured dimension, so placement stops offering
+that node work: fix the measurement (Settings › System, Admission
 capacity), not the feature. The same condition raises the non-blocking rollout
 warning `cluster_feature_refusing`.

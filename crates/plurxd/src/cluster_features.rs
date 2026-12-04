@@ -747,34 +747,83 @@ impl NodeAdmission {
             })
             .collect::<Vec<_>>();
         Self {
-            can_admit: unknown_dimensions.is_empty(),
+            can_admit: capacity.admits_by_evidence(ADAPTIVE_WORKER_DEMAND, false),
             unknown_dimensions,
             ..Self::default()
         }
     }
 }
 
-/// Bring the ledger's capacity sample up to date before it is advertised.
-/// Admission attempts refresh it too, but a node that is not offered work
-/// (because its last sample was Unknown) would otherwise never re-measure
-/// and stay excluded on a stale verdict. The observer caches a fresh sample,
-/// so this is cheap when one exists; the deadline bounds a slow probe.
-pub(crate) async fn refresh_admission(state: &crate::state::AppState) {
-    if let Some(runtime) = state.resource_runtime.as_ref() {
+/// The dimensions an adaptive worker's reservation adds to: a producer
+/// process (CPU, memory, handles, one process and its kernel task) and the
+/// segments it writes (scratch); never hardware or tuner slots. Only which
+/// dimensions are non-zero matters to the evidence rule. Memory is not
+/// serialized-cold here: the adaptive trial policy refuses Unknown memory
+/// itself (`TrialRefusal::UnknownMemory`).
+const ADAPTIVE_WORKER_DEMAND: plurx_core::adaptive_resources::ResourceVector =
+    plurx_core::adaptive_resources::ResourceVector {
+        cpu_ns_per_second: 1,
+        peak_memory_bytes: 1,
+        handles: 1,
+        processes: 1,
+        hardware_slots: 0,
+        tuner_slots: 0,
+        scratch_bytes: 1,
+    };
+
+/// Keep the ledger's capacity sample fresh off every request path, so a
+/// stale Unknown reading does not latch the node out of placement and no
+/// reader waits on the observer: request paths read the cached sample.
+pub(crate) async fn admission_refresh_loop(
+    state: crate::state::AppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let Some(runtime) = state.resource_runtime.clone() else {
+        return;
+    };
+    let mut tick = tokio::time::interval(ADMISSION_REFRESH_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
         let deadline = std::time::Instant::now() + ADMISSION_REFRESH_BUDGET;
         let _ = runtime.refresh_admission_capacity(deadline).await;
     }
 }
 
+const ADMISSION_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// This node's admission verdict from its resource ledger.
+/// This node's admission verdict from its resource ledger's cached sample
+/// (kept fresh by [`admission_refresh_loop`], never on a request path).
+/// `None` off Linux: the ledger opens there too, but it cannot measure
+/// handles, kernel tasks or scratch by design and remote adaptive placement
+/// does not run there, so there is no verdict to judge the node on.
 pub(crate) fn local_admission(state: &crate::state::AppState) -> Option<NodeAdmission> {
     let runtime = state.resource_runtime.as_ref()?;
-    Some(match runtime.accounting() {
-        Ok(snapshot) => NodeAdmission::from_capacity(&snapshot.capacity),
+    admission_verdict(
+        cfg!(target_os = "linux"),
+        runtime
+            .accounting()
+            .as_ref()
+            .map(|snapshot| &snapshot.capacity)
+            .map_err(|_| ()),
+    )
+}
+
+fn admission_verdict(
+    linux: bool,
+    capacity: Result<&plurx_core::adaptive_resources::ResourceCapacity, ()>,
+) -> Option<NodeAdmission> {
+    if !linux {
+        return None;
+    }
+    Some(match capacity {
+        Ok(capacity) => NodeAdmission::from_capacity(capacity),
         // An unreadable ledger admits nothing; there is no dimension to name.
-        Err(_) => NodeAdmission::default(),
+        Err(()) => NodeAdmission::default(),
     })
 }
 

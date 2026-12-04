@@ -1395,10 +1395,7 @@ async fn local_snapshot(state: &AppState) -> ClusterNodeOperationsStatus {
         transport: state.cluster.observations().local_transport(),
         media: media_drain_status(active_sessions, owned_work, drain),
         workers: state.peer_status_cache.cached_local_workers().map(Box::new),
-        admission: {
-            crate::cluster_features::refresh_admission(state).await;
-            crate::cluster_features::local_admission(state)
-        },
+        admission: crate::cluster_features::local_admission(state),
         refusing_features: crate::cluster_features::refusing_features(
             &crate::cluster_features::local_features(state).await,
         ),

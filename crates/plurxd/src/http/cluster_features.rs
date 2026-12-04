@@ -32,7 +32,6 @@ pub(crate) async fn features(
     _admin: CacheOnlyAdminUser,
     State(state): State<AppState>,
 ) -> Response {
-    crate::cluster_features::refresh_admission(&state).await;
     let local = local_features(&state).await;
     let peers = match state.cluster.directory().peers(Purpose::Operations).await {
         Ok(peers) => peers.all().to_vec(),
@@ -119,7 +118,6 @@ pub(crate) async fn local(
     {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    crate::cluster_features::refresh_admission(&state).await;
     let body = serde_json::to_vec(&local_features(&state).await)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if body.len() > MAX_RESPONSE_BYTES {

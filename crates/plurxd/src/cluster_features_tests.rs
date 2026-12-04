@@ -439,3 +439,46 @@ fn assembly_keeps_unreachable_nodes_without_cells_and_marks_silent_features() {
     assert_eq!(peer_fetch.nodes[1].state, "not_reporting");
     assert_eq!(assembled.features[0].nodes[0].state, "working");
 }
+
+#[test]
+fn can_admit_is_the_ledgers_evidence_rule_for_an_adaptive_reservation() {
+    use plurx_core::process::observation::{Metric, UnknownReason};
+    let known = || {
+        plurx_core::adaptive_resources::ResourceCapacity::from(Metric::Known(
+            plurx_core::adaptive_resources::ResourceVector::default(),
+        ))
+    };
+    let unknown = Metric::Unknown(UnknownReason::InsufficientEvidence);
+    // Device slots are not part of an adaptive reservation: Unknown there
+    // refuses nothing.
+    let mut capacity = known();
+    capacity.hardware_slots = unknown;
+    capacity.tuner_slots = unknown;
+    assert!(NodeAdmission::from_capacity(&capacity).can_admit);
+    // Every measured dimension is: the producer and the segments it writes.
+    for label in ["cpu", "memory", "handles", "processes", "kernel_tasks", "scratch"] {
+        let mut capacity = known();
+        match label {
+            "cpu" => capacity.cpu_ns_per_second = unknown,
+            "memory" => capacity.memory_bytes = unknown,
+            "handles" => capacity.handles = unknown,
+            "processes" => capacity.processes = unknown,
+            "kernel_tasks" => capacity.kernel_tasks = unknown,
+            _ => capacity.scratch_bytes = unknown,
+        }
+        let admission = NodeAdmission::from_capacity(&capacity);
+        assert!(!admission.can_admit, "{label} Unknown must refuse");
+        assert_eq!(admission.unknown_dimensions, [label]);
+    }
+}
+
+#[test]
+fn a_node_off_linux_reports_no_admission_verdict() {
+    // Off Linux the ledger cannot measure handles, kernel tasks or scratch
+    // by design; that must not read as "cannot admit".
+    let capacity = plurx_core::adaptive_resources::ResourceCapacity::default();
+    assert_eq!(admission_verdict(false, Ok(&capacity)), None);
+    assert_eq!(admission_verdict(false, Err(())), None);
+    assert!(!admission_verdict(true, Ok(&capacity)).expect("linux").can_admit);
+    assert_eq!(admission_verdict(true, Err(())), Some(NodeAdmission::default()));
+}

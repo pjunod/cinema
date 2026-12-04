@@ -237,7 +237,6 @@ fn clock_measurement(state: &AppState, enforced: bool) -> DeveloperEnableItem {
 async fn adaptive_remote_placement(state: &AppState) -> DeveloperEnableItem {
     use crate::cluster_features::{count, count_window, Feature, Reason};
     let policy = state.cluster.clock().check_evidence();
-    crate::cluster_features::refresh_admission(state).await;
     let mut admissions = vec![(
         state.node_id.clone(),
         crate::cluster_features::local_admission(state),
