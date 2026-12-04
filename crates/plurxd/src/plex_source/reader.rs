@@ -1,0 +1,883 @@
+//! The Plex catalogue reader (Plex plan §3.2, §5, §6): answers the Shared
+//! Libraries catalogue reads for a Plex import from its Plex Media Server.
+//!
+//! Everything around a read stays common in `SharingManager`: admission,
+//! import load, `state == active`, assignment checks before and after, and
+//! the reply dedup cache. This module only turns a read into PMS requests and
+//! PMS answers into the existing catalogue types.
+//!
+//! Every read also re-checks the server's epoch (PF-23): each PMS answer
+//! names its section's UUID, and a section whose UUID differs from the one
+//! recorded for the server means the Plex database was rebuilt and its rating
+//! keys now name other titles. The import is then disabled (its generations
+//! fence every session, locator and cached reply) and the admin imports the
+//! server again under its new epoch.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, Instant};
+
+use plurx_core::plex_source::{observe_sections, EpochWrite, PlexImportRecord, PlexServerEpoch};
+use plurx_core::secrets::PlexSecret;
+use plurx_core::sharing::{ImportSummary, SourceId, StoredImport};
+use plurx_core::sharing_catalogue::{
+    CataloguePeerBatch, CataloguePeerBatchEntry, CataloguePeerPage, CatalogueSort, MetadataBatch,
+};
+use plurx_core::sharing_catalogue_details::{SourceItemDetails, SourceScopeFile, SourceScopeItem};
+use plurx_core::store::sharing_catalogue_source::SourceLibrary;
+use plurx_plex::net::stored_candidates;
+use plurx_plex::pms::{select_connection, ListQuery, ListSort, Metadata, MetadataPage, Section};
+use plurx_plex::{ClientInfo, PlexToken, PmsClient, PmsError, ServerTarget};
+use sha2::{Digest, Sha256};
+
+use crate::sharing_client::PeerError;
+use crate::state::AppState;
+
+use super::catalogue;
+
+/// How long a chosen connection is reused before it is probed again.
+const SELECTION_TTL: Duration = Duration::from_secs(300);
+/// One PMS request; the catalogue read around it has its own deadline.
+const PMS_TIMEOUT: Duration = Duration::from_secs(6);
+
+#[derive(Clone)]
+struct Selected {
+    target: ServerTarget,
+    /// The adjunct's `updated_at_ms` the choice was made from: a refreshed
+    /// connection list invalidates it.
+    updated_at_ms: i64,
+    until: Instant,
+}
+
+/// Per-process Plex transport state: this server's Plex client identity and
+/// the connection last chosen for each import. Nothing here is authority.
+#[derive(Default)]
+pub(crate) struct PlexConnections {
+    info: tokio::sync::OnceCell<ClientInfo>,
+    selected: std::sync::Mutex<HashMap<uuid::Uuid, Selected>>,
+}
+
+impl PlexConnections {
+    async fn info(&self, state: &AppState) -> Result<ClientInfo, PeerError> {
+        self.info
+            .get_or_try_init(|| async {
+                let instance = state
+                    .store
+                    .instance_id()
+                    .await
+                    .map_err(|_| PeerError::Unavailable)?;
+                Ok(ClientInfo {
+                    client_identifier: crate::plex_account::client_identifier(&instance),
+                    product: "Cinema".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    platform: std::env::consts::OS.into(),
+                    device_name: "Cinema".into(),
+                })
+            })
+            .await
+            .cloned()
+    }
+
+    fn cached(&self, record: &PlexImportRecord) -> Option<ServerTarget> {
+        let selected = self.selected.lock().expect("plex connections");
+        selected
+            .get(&record.import_id)
+            .filter(|s| s.updated_at_ms == record.updated_at_ms && s.until > Instant::now())
+            .map(|s| s.target.clone())
+    }
+
+    fn remember(&self, record: &PlexImportRecord, target: ServerTarget) {
+        let mut selected = self.selected.lock().expect("plex connections");
+        selected.retain(|_, s| s.until > Instant::now());
+        selected.insert(
+            record.import_id,
+            Selected {
+                target,
+                updated_at_ms: record.updated_at_ms,
+                until: Instant::now() + SELECTION_TTL,
+            },
+        );
+    }
+
+    /// Forget a connection that failed, so the next read probes again.
+    fn forget(&self, import: uuid::Uuid) {
+        self.selected
+            .lock()
+            .expect("plex connections")
+            .remove(&import);
+    }
+
+    /// Test seam: use `target` for `import` without probing (the fake PMS
+    /// listens on plain HTTP loopback, which no stored connection may name).
+    #[cfg(test)]
+    pub(crate) fn pin_for_test(
+        &self,
+        import: uuid::Uuid,
+        updated_at_ms: i64,
+        target: ServerTarget,
+    ) {
+        self.selected.lock().expect("plex connections").insert(
+            import,
+            Selected {
+                target,
+                updated_at_ms,
+                until: Instant::now() + Duration::from_secs(3600),
+            },
+        );
+    }
+}
+
+/// A PMS failure as the catalogue paths report it. Tokens never reach logs.
+fn peer(import: uuid::Uuid, error: PmsError) -> PeerError {
+    let reason = match &error {
+        PmsError::Unauthorized => "plex_token_rejected",
+        PmsError::WrongServer | PmsError::Transport(_) => "plex_server_unreachable",
+        PmsError::Status(429 | 503) => "plex_busy",
+        PmsError::NotFound | PmsError::Status(_) => "plex_status",
+        PmsError::Protocol(_) => "plex_protocol",
+    };
+    tracing::warn!(target: "plurx::sharing", %import, reason, %error, "Plex catalogue read failed");
+    match error {
+        PmsError::Status(429 | 503) => PeerError::Busy {
+            retry_after_secs: 2,
+        },
+        PmsError::Protocol(_) => PeerError::InvalidResponse,
+        _ => PeerError::Unavailable,
+    }
+}
+
+/// A page cursor this server issues for a Plex list. It carries no
+/// authority: library, parent and query are request fields checked against
+/// the viewer's assignment on every read. It binds the query (a cursor from
+/// another list is refused) and the section's `updatedAt`, so a library that
+/// changed mid-scroll answers `sharing_cursor_expired` rather than skipping
+/// or repeating titles.
+fn cursor(query: &[u8; 8], offset: i64, stamp: i64) -> String {
+    format!("plex1.{}.{offset}.{stamp}", hex::encode(query))
+}
+fn parse_cursor(value: &str, query: &[u8; 8], stamp: i64) -> Result<i64, PeerError> {
+    let mut parts = value.split('.');
+    let (Some("plex1"), Some(q), Some(offset), Some(at), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(PeerError::InvalidResponse);
+    };
+    let offset: i64 = offset.parse().map_err(|_| PeerError::InvalidResponse)?;
+    if q != hex::encode(query) || at.parse::<i64>().ok() != Some(stamp) {
+        return Err(PeerError::Rejected(axum::http::StatusCode::GONE));
+    }
+    if !(0..=10_000_000).contains(&offset) {
+        return Err(PeerError::InvalidResponse);
+    }
+    Ok(offset)
+}
+
+/// One list page, as `CatalogueRead::Page` asks for it.
+pub(crate) struct PageRequest<'r> {
+    pub library: &'r SourceId,
+    pub parent: Option<&'r SourceId>,
+    pub q: &'r str,
+    pub cursor: Option<&'r str>,
+    pub limit: usize,
+    pub sort: CatalogueSort,
+}
+
+/// Reads one Plex import's server with the import's own token.
+pub(crate) struct PlexReader<'a> {
+    connections: &'a PlexConnections,
+    client: PmsClient,
+    token: PlexToken,
+    record: PlexImportRecord,
+    summary: ImportSummary,
+}
+
+impl<'a> PlexReader<'a> {
+    /// Open a reader for `import`: its adjunct, its token, and a connection
+    /// that answers as the named server.
+    pub(crate) async fn open(
+        connections: &'a PlexConnections,
+        key: &plurx_core::secrets::CredentialKey,
+        state: &AppState,
+        import: &StoredImport,
+    ) -> Result<Self, PeerError> {
+        let id = import.summary.id;
+        let record = tokio::time::timeout(Duration::from_secs(1), state.store.plex_import(id))
+            .await
+            .map_err(|_| PeerError::Unavailable)?
+            .map_err(|_| PeerError::Unavailable)?
+            .ok_or(PeerError::ProtocolUnsupported)?;
+        let token = key
+            .open_plex(
+                PlexSecret::ServerToken {
+                    import: id,
+                    client_identifier: &record.client_identifier,
+                },
+                &record.token,
+            )
+            .map_err(|_| PeerError::Unavailable)?;
+        let token = PlexToken::new(token.expose()).ok_or(PeerError::Unavailable)?;
+        let info = connections.info(state).await?;
+        let target = match connections.cached(&record) {
+            Some(target) => target,
+            None => {
+                let targets = stored_candidates(&record.connections_json)
+                    .iter()
+                    .map(ServerTarget::from)
+                    .collect();
+                let target = select_connection(&info, targets, &record.client_identifier)
+                    .await
+                    .map_err(|error| peer(id, error))?;
+                connections.remember(&record, target.clone());
+                target
+            }
+        };
+        let client =
+            PmsClient::new(&info, &target, PMS_TIMEOUT).map_err(|error| peer(id, error))?;
+        Ok(Self {
+            connections,
+            client,
+            token,
+            record,
+            summary: import.summary.clone(),
+        })
+    }
+
+    fn fail(&self, error: PmsError) -> PeerError {
+        if matches!(error, PmsError::Transport(_) | PmsError::WrongServer) {
+            self.connections.forget(self.record.import_id);
+        }
+        peer(self.record.import_id, error)
+    }
+
+    /// The import's server rotated (PF-23): disable the import, which bumps
+    /// its generations, and refuse.
+    async fn rotated(&self, state: &AppState) -> PeerError {
+        tracing::warn!(target: "plurx::sharing", import = %self.summary.id,
+            reason = "plex_server_rotated", "Plex server database changed; import disabled");
+        let _ = state
+            .store
+            .disable_share_import(self.summary.id, crate::state::clock_ms())
+            .await;
+        PeerError::Unavailable
+    }
+
+    async fn plex_members(
+        state: &AppState,
+    ) -> Result<Option<plurx_core::plex_source::PlexSourceMembers>, PeerError> {
+        if !state.cluster.sharing().is_clustered() {
+            return Ok(None);
+        }
+        state
+            .cluster
+            .plex_members()
+            .observe()
+            .await
+            .map_err(|_| PeerError::Unavailable)?
+            .ok_or(PeerError::Unavailable)
+            .map(Some)
+    }
+
+    /// The server's sections, folded into its epoch record. Refuses (and
+    /// disables the import) when the server's epoch is no longer the one the
+    /// import was made under.
+    async fn sections(&self, state: &AppState) -> Result<Vec<Section>, PeerError> {
+        let sections = self
+            .client
+            .sections(&self.token)
+            .await
+            .map_err(|e| self.fail(e))?;
+        let observed: BTreeMap<String, String> = sections
+            .iter()
+            .filter_map(|s| Some((s.key.clone(), s.uuid.clone()?)))
+            .collect();
+        let client = &self.record.client_identifier;
+        let previous = state
+            .store
+            .plex_server_epoch(client)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        let observation = match &previous {
+            // The record is written when the server is imported; one that is
+            // missing is recreated under the import's own epoch.
+            None => plurx_core::plex_source::EpochObservation {
+                next: PlexServerEpoch {
+                    epoch: self.summary.catalogue_epoch,
+                    sections: observe_sections(None, &observed).next.sections,
+                },
+                rotated: false,
+                changed: true,
+            },
+            Some(previous) => observe_sections(Some(previous), &observed),
+        };
+        if observation.rotated || observation.next.epoch != self.summary.catalogue_epoch {
+            if observation.rotated {
+                let members = Self::plex_members(state).await?;
+                let _ = state
+                    .store
+                    .record_plex_server_epoch(
+                        client,
+                        previous.as_ref(),
+                        &observation.next,
+                        crate::state::clock_ms(),
+                        members.as_ref(),
+                    )
+                    .await;
+            }
+            return Err(self.rotated(state).await);
+        }
+        if observation.changed {
+            let members = Self::plex_members(state).await?;
+            match state
+                .store
+                .record_plex_server_epoch(
+                    client,
+                    previous.as_ref(),
+                    &observation.next,
+                    crate::state::clock_ms(),
+                    members.as_ref(),
+                )
+                .await
+                .map_err(|_| PeerError::Unavailable)?
+            {
+                EpochWrite::Written => {}
+                // Another node recorded first; the next read folds again.
+                EpochWrite::Conflict => {}
+                EpochWrite::Unsupported => return Err(PeerError::Unavailable),
+            }
+        }
+        Ok(sections)
+    }
+
+    /// A PMS answer's section is still the one recorded for this epoch.
+    async fn check_section(&self, state: &AppState, page: &MetadataPage) -> Result<(), PeerError> {
+        let (Some(section), Some(uuid)) = (page.section_id, page.section_uuid.as_deref()) else {
+            return Ok(());
+        };
+        let recorded = state
+            .store
+            .plex_server_epoch(&self.record.client_identifier)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        match recorded
+            .as_ref()
+            .filter(|r| r.epoch == self.summary.catalogue_epoch)
+            .map(|r| r.sections.get(&section.to_string()))
+        {
+            Some(Some(seen)) if seen == uuid => Ok(()),
+            // Fold the sections in first, so the rotation is recorded; fail
+            // closed even if the section list disagrees with the item.
+            Some(Some(_)) => {
+                self.sections(state).await?;
+                Err(self.rotated(state).await)
+            }
+            // A section not seen yet: fold the sections in, which rotates or
+            // records it.
+            Some(None) | None => self.sections(state).await.map(|_| ()),
+        }
+    }
+
+    pub(crate) async fn libraries(
+        &self,
+        state: &AppState,
+    ) -> Result<Vec<SourceLibrary>, PeerError> {
+        Ok(self
+            .sections(state)
+            .await?
+            .iter()
+            .filter_map(catalogue::library)
+            .collect())
+    }
+
+    /// Shared servers (D1): until viewer links land, only the account that
+    /// linked the server reads it; others are refused rather than shown the
+    /// admin's view (PF-21).
+    pub(crate) fn viewer_allowed(&self, user: i64) -> bool {
+        self.record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned
+            || self.record.linked_user_id == user
+    }
+
+    pub(crate) async fn page(
+        &self,
+        state: &AppState,
+        request: PageRequest<'_>,
+    ) -> Result<CataloguePeerPage, PeerError> {
+        let PageRequest {
+            library,
+            parent,
+            q,
+            cursor: cursor_in,
+            limit,
+            sort,
+        } = request;
+        let sections = self.sections(state).await?;
+        let section = sections
+            .iter()
+            .find(|s| s.key == library.as_str())
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        let plex_type = match section.kind.as_str() {
+            "movie" => 1,
+            "show" => 2,
+            _ => return Err(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND)),
+        };
+        let (plex_sort, honoured) = match sort {
+            CatalogueSort::Title => (ListSort::Title, true),
+            CatalogueSort::Added => (ListSort::AddedDesc, true),
+            CatalogueSort::Year => (ListSort::YearDesc, true),
+            CatalogueSort::Resolution => (ListSort::Title, false),
+        };
+        let query: [u8; 8] = Sha256::new()
+            .chain_update(library.as_str())
+            .chain_update([0])
+            .chain_update(parent.map(SourceId::as_str).unwrap_or(""))
+            .chain_update([0])
+            .chain_update(q)
+            .chain_update([0])
+            .chain_update(format!("{plex_sort:?}"))
+            .finalize()[..8]
+            .try_into()
+            .expect("eight bytes");
+        let stamp = section.updated_at.unwrap_or(0);
+        let start = cursor_in
+            .map(|c| parse_cursor(c, &query, stamp))
+            .transpose()?
+            .unwrap_or(0);
+        let size = i64::try_from(limit).map_err(|_| PeerError::InvalidResponse)?;
+        let page = match parent {
+            None => self
+                .client
+                .section_items(
+                    &self.token,
+                    &ListQuery {
+                        section: &section.key,
+                        plex_type,
+                        sort: plex_sort,
+                        title: (!q.is_empty()).then_some(q),
+                        start,
+                        size,
+                    },
+                )
+                .await
+                .map_err(|e| self.fail(e))?,
+            Some(parent) => self
+                .client
+                .children(&self.token, parent.as_str(), start, size)
+                .await
+                .map_err(|e| self.fail(e))?,
+        };
+        if page.section_id.map(|s| s.to_string()).as_deref() != Some(library.as_str()) {
+            return Err(PeerError::Authentication);
+        }
+        self.check_section(state, &page).await?;
+        let returned = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
+        let next = start.saturating_add(returned);
+        let more = returned > 0
+            && page
+                .total_size
+                .map_or(returned >= size, |total| next < total);
+        Ok(CataloguePeerPage {
+            items: page
+                .items
+                .iter()
+                .filter_map(|m| catalogue::item(m, library))
+                .collect(),
+            next_cursor: more.then(|| cursor(&query, next, stamp)),
+            catalogue_revision: stamp,
+            scope_generation: 0,
+            catalogue_generation: stamp,
+            total: (parent.is_none() && cursor_in.is_none() && honoured)
+                .then_some(page.total_size)
+                .flatten(),
+        })
+    }
+
+    fn library_of(m: &Metadata, page: &MetadataPage) -> Option<SourceId> {
+        SourceId::parse(&m.library_section_id.or(page.section_id)?.to_string()).ok()
+    }
+
+    pub(crate) async fn item(
+        &self,
+        state: &AppState,
+        item: &SourceId,
+    ) -> Result<SourceItemDetails, PeerError> {
+        let page = self
+            .client
+            .item(&self.token, item.as_str())
+            .await
+            .map_err(|e| self.fail(e))?
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        self.check_section(state, &page).await?;
+        let m = page
+            .items
+            .first()
+            .filter(|m| m.rating_key == item.as_str())
+            .ok_or(PeerError::InvalidResponse)?;
+        let library = Self::library_of(m, &page).ok_or(PeerError::InvalidResponse)?;
+        catalogue::details(m, &library)
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))
+    }
+
+    pub(crate) async fn batch(
+        &self,
+        state: &AppState,
+        batch: &MetadataBatch,
+    ) -> Result<CataloguePeerBatch, PeerError> {
+        let keys: Vec<&str> = batch.item_ids.iter().map(SourceId::as_str).collect();
+        let found = self
+            .client
+            .items(&self.token, &keys)
+            .await
+            .map_err(|e| self.fail(e))?;
+        // Each item names its own section; fold any unseen one first.
+        let recorded = state
+            .store
+            .plex_server_epoch(&self.record.client_identifier)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        if found.iter().any(|m| {
+            m.library_section_id.is_some_and(|s| {
+                !recorded
+                    .as_ref()
+                    .is_some_and(|r| r.sections.contains_key(&s.to_string()))
+            })
+        }) {
+            self.sections(state).await?;
+        }
+        Ok(CataloguePeerBatch {
+            items: batch
+                .item_ids
+                .iter()
+                .map(|id| CataloguePeerBatchEntry {
+                    item_id: id.clone(),
+                    item: found
+                        .iter()
+                        .find(|m| m.rating_key == id.as_str())
+                        .and_then(|m| {
+                            let library =
+                                SourceId::parse(&m.library_section_id?.to_string()).ok()?;
+                            catalogue::item(m, &library)
+                        }),
+                })
+                .collect(),
+        })
+    }
+
+    /// The live scope check (plan §6.2): every library is still shared with
+    /// the import's account, every item is still in its library, and every
+    /// file still belongs to its item. Fails closed.
+    pub(crate) async fn scope(
+        &self,
+        state: &AppState,
+        libraries: &[SourceId],
+        items: &[SourceScopeItem],
+        files: &[SourceScopeFile],
+    ) -> Result<bool, PeerError> {
+        let sections = self.sections(state).await?;
+        if !libraries
+            .iter()
+            .all(|l| sections.iter().any(|s| s.key == l.as_str()))
+        {
+            return Ok(false);
+        }
+        let mut keys: Vec<&str> = items
+            .iter()
+            .map(|i| i.item_id.as_str())
+            .chain(files.iter().map(|f| f.item_id.as_str()))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.is_empty() {
+            return Ok(true);
+        }
+        let found = self
+            .client
+            .items(&self.token, &keys)
+            .await
+            .map_err(|e| self.fail(e))?;
+        let in_library = |item: &SourceId, library: &SourceId| {
+            found
+                .iter()
+                .find(|m| m.rating_key == item.as_str())
+                .filter(|m| {
+                    m.library_section_id
+                        .is_some_and(|s| s.to_string() == library.as_str())
+                })
+        };
+        Ok(items
+            .iter()
+            .all(|i| in_library(&i.item_id, &i.library_id).is_some())
+            && files.iter().all(|f| {
+                in_library(&f.item_id, &f.library_id).is_some_and(|m| {
+                    m.media
+                        .iter()
+                        .flat_map(|media| &media.parts)
+                        .any(|part| part.id.to_string() == f.file_id.as_str())
+                })
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::{IntoResponse, Response};
+    use axum::routing::get;
+
+    use crate::sharing::{CatalogueRead, CatalogueReply};
+
+    const MOVIES_UUID: &str = "00000000-0000-4000-8000-000000000001";
+
+    /// A fake Plex Media Server over the scrubbed T0 captures. `rebuilt`
+    /// swaps the Movies section's UUID, as a rebuilt Plex database would.
+    #[derive(Clone, Default)]
+    struct Fake {
+        rebuilt: Arc<Mutex<Option<String>>>,
+    }
+
+    fn fixture(name: &str) -> String {
+        let path = format!(
+            "{}/../plurx-plex/tests/fixtures/pms/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    fn answer(f: &Fake, h: &HeaderMap, name: &str) -> Response {
+        if h.get("x-plex-token").is_none_or(|v| v != "server-token") {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let mut body = fixture(name);
+        if let Some(uuid) = f.rebuilt.lock().expect("lock").as_deref() {
+            body = body.replace(MOVIES_UUID, uuid);
+        }
+        ([("content-type", "application/json")], body).into_response()
+    }
+
+    async fn serve() -> (String, Fake) {
+        let fake = Fake::default();
+        let app =
+            axum::Router::new()
+                .route(
+                    "/library/sections",
+                    get(|State(f): State<Fake>, h: HeaderMap| async move {
+                        answer(&f, &h, "sections-A")
+                    }),
+                )
+                .route(
+                    "/library/sections/{key}/all",
+                    get(
+                        |State(f): State<Fake>, Path(key): Path<String>, h: HeaderMap| async move {
+                            answer(
+                                &f,
+                                &h,
+                                if key == "1" {
+                                    "section-movie-all"
+                                } else {
+                                    "section-show-all"
+                                },
+                            )
+                        },
+                    ),
+                )
+                .route(
+                    "/library/metadata/{keys}",
+                    get(
+                        |State(f): State<Fake>, Path(keys): Path<String>, h: HeaderMap| async move {
+                            match keys.as_str() {
+                                "1" => answer(&f, &h, "metadata-movie-1"),
+                                "2" => answer(&f, &h, "metadata-movie-2"),
+                                "1,2" => answer(&f, &h, "metadata-batch"),
+                                _ => StatusCode::NOT_FOUND.into_response(),
+                            }
+                        },
+                    ),
+                )
+                .with_state(fake.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        (format!("http://{addr}"), fake)
+    }
+
+    #[tokio::test]
+    async fn plex_imports_answer_catalogue_reads_and_disable_on_a_rebuilt_server() {
+        let state = crate::http::source_actor_test_state();
+        let viewer = state
+            .store
+            .create_user("plex-catalogue-viewer", "fixture-hash", false)
+            .await
+            .expect("viewer");
+        let id = crate::http::plex_import_test_fixture(&state, viewer.id).await;
+        let import = state
+            .store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present");
+        let movies = SourceId::parse("1").expect("id");
+        assert!(matches!(
+            state
+                .store
+                .assign_share_viewers(
+                    id,
+                    import.summary.assignment_generation,
+                    vec![plurx_core::sharing::Assignment {
+                        library_id: movies.clone(),
+                        user_id: viewer.id,
+                    }],
+                    crate::state::clock_ms(),
+                )
+                .await
+                .expect("assign"),
+            plurx_core::sharing::MutationOutcome::Applied
+        ));
+        let record = state
+            .store
+            .plex_import(id)
+            .await
+            .expect("record")
+            .expect("present");
+        let (base, fake) = serve().await;
+        state.sharing.plex.pin_for_test(
+            id,
+            record.updated_at_ms,
+            ServerTarget {
+                base_url: base,
+                resolve: None,
+                class: plurx_plex::net::ConnectionClass::Local,
+            },
+        );
+        let read = |request| state.sharing.read_catalogue(&state, id, viewer.id, request);
+
+        // Libraries: the server's movie and show sections, re-filtered to
+        // the viewer's assignment.
+        let Ok((_, CatalogueReply::Libraries(libraries))) = read(CatalogueRead::Libraries).await
+        else {
+            panic!("libraries");
+        };
+        assert_eq!(
+            libraries
+                .iter()
+                .map(|l| l.library_id.as_str())
+                .collect::<Vec<_>>(),
+            ["1"]
+        );
+        // The first read recorded the server's epoch under the import's own.
+        let epoch = state
+            .store
+            .plex_server_epoch(&record.client_identifier)
+            .await
+            .expect("epoch")
+            .expect("recorded");
+        assert_eq!(epoch.epoch, import.summary.catalogue_epoch);
+        assert_eq!(
+            epoch.sections.get("1").map(String::as_str),
+            Some(MOVIES_UUID)
+        );
+
+        let Ok((_, CatalogueReply::Page(page))) = read(CatalogueRead::Page {
+            library: movies.clone(),
+            parent: None,
+            q: String::new(),
+            cursor: None,
+            limit: 50,
+            sort: CatalogueSort::Added,
+        })
+        .await
+        else {
+            panic!("page");
+        };
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|i| i.library_id == movies));
+        assert_eq!(page.total, Some(2));
+        assert!(page.next_cursor.is_none());
+
+        let Ok((_, CatalogueReply::Item(details))) =
+            read(CatalogueRead::Item(SourceId::parse("1").expect("id"))).await
+        else {
+            panic!("item");
+        };
+        assert_eq!(details.item.library_id, movies);
+        assert!(!details.files.is_empty());
+
+        let Ok((_, CatalogueReply::Batch(batch))) = read(CatalogueRead::Batch(MetadataBatch {
+            item_ids: vec![
+                SourceId::parse("1").expect("id"),
+                SourceId::parse("2").expect("id"),
+            ],
+        }))
+        .await
+        else {
+            panic!("batch");
+        };
+        assert!(batch.items.iter().all(|e| e.item.is_some()));
+
+        // The unassigned Shows section is refused before Plex is asked.
+        assert!(matches!(
+            read(CatalogueRead::Page {
+                library: SourceId::parse("2").expect("id"),
+                parent: None,
+                q: String::new(),
+                cursor: None,
+                limit: 50,
+                sort: CatalogueSort::Title,
+            })
+            .await,
+            Err(PeerError::Authentication)
+        ));
+
+        // A rebuilt Plex database: the import is disabled, never read again
+        // under the old rating keys.
+        *fake.rebuilt.lock().expect("lock") = Some("00000000-0000-4000-8000-0000000000ff".into());
+        assert!(matches!(
+            read(CatalogueRead::Item(SourceId::parse("1").expect("id"))).await,
+            Err(PeerError::Unavailable)
+        ));
+        let after = state
+            .store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present");
+        assert_eq!(after.summary.state, "disabled");
+        let rotated = state
+            .store
+            .plex_server_epoch(&record.client_identifier)
+            .await
+            .expect("epoch")
+            .expect("recorded");
+        assert_ne!(rotated.epoch, epoch.epoch);
+    }
+
+    #[test]
+    fn cursors_bind_the_query_and_the_section_stamp() {
+        let query = [7u8; 8];
+        let c = cursor(&query, 50, 1_700);
+        assert_eq!(parse_cursor(&c, &query, 1_700).expect("same list"), 50);
+        assert!(matches!(
+            parse_cursor(&c, &query, 1_701),
+            Err(PeerError::Rejected(axum::http::StatusCode::GONE))
+        ));
+        assert!(matches!(
+            parse_cursor(&c, &[8u8; 8], 1_700),
+            Err(PeerError::Rejected(axum::http::StatusCode::GONE))
+        ));
+        for bad in [
+            "",
+            "plex1",
+            "plex1.x.1.1",
+            "plex1.0707070707070707.-1.1700",
+            "cinema.1",
+        ] {
+            assert!(parse_cursor(bad, &query, 1_700).is_err(), "{bad}");
+        }
+    }
+}

@@ -38612,6 +38612,37 @@ async fn plex_import_and_switch_contract_runs_through_dyn_store() {
             .expect("import")
             .expect("present");
         assert!(stored.claim.is_none(), "backend {backend}");
+        let record = store
+            .plex_import(first)
+            .await
+            .expect("adjunct")
+            .expect("present");
+        assert_eq!(
+            (
+                record.client_identifier.as_str(),
+                record.owner_kind,
+                record.linked_user_id
+            ),
+            ("server-a", PlexOwnerKind::Owned, user.id),
+            "backend {backend}"
+        );
+        assert_eq!(
+            key.open_plex(
+                PlexSecret::ServerToken {
+                    import: first,
+                    client_identifier: "server-a",
+                },
+                &record.token,
+            )
+            .expect("open token")
+            .expose(),
+            "server-token"
+        );
+        assert!(store
+            .plex_import(uuid::Uuid::new_v4())
+            .await
+            .expect("absent")
+            .is_none());
         assert!(
             store.sharing_sealed_census().await.is_ok(),
             "the sealed census stays total with a Plex row on {backend}"

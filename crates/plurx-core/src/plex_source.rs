@@ -95,6 +95,19 @@ pub enum PlexImportOutcome {
     Unsupported,
 }
 
+/// A stored Plex import's transport: its `sharing_plex_imports` adjunct.
+#[derive(Debug, Clone)]
+pub struct PlexImportRecord {
+    pub import_id: Uuid,
+    pub client_identifier: String,
+    pub library_identity: String,
+    pub owner_kind: PlexOwnerKind,
+    pub connections_json: String,
+    pub token: SealedSecret,
+    pub linked_user_id: i64,
+    pub updated_at_ms: i64,
+}
+
 /// The cleartext sealed into a Plex import's `credential_envelope`. It keeps
 /// the sealed-key censuses total, and its version 2 is one the Cinema
 /// credential reader refuses, so no Cinema path can use a Plex import.

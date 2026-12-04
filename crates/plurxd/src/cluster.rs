@@ -1055,6 +1055,11 @@ impl Cluster {
             manager: self.membership.clone(),
         }
     }
+    pub(crate) fn plex_members(&self) -> PlexMembers {
+        PlexMembers {
+            manager: self.membership.clone(),
+        }
+    }
     pub(crate) fn authentication(&self) -> calls::PeerAuthentication {
         calls::PeerAuthentication::new(self.membership.clone())
     }
@@ -1281,6 +1286,22 @@ impl ReceiverMembers {
     > + Send
            + '_ {
         self.manager.observe_ingress_custody_members()
+    }
+}
+
+/// Every member's Plex source capability, for a guarded Plex write.
+#[derive(Clone)]
+pub(crate) struct PlexMembers {
+    manager: MembershipManager,
+}
+impl PlexMembers {
+    pub(crate) fn observe(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<Option<plurx_core::plex_source::PlexSourceMembers>, MembershipError>,
+    > + Send
+           + '_ {
+        self.manager.observe_plex_source_members()
     }
 }
 

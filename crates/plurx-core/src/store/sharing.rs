@@ -323,6 +323,11 @@ pub trait SharingStore: Send + Sync {
         members: Option<&crate::plex_source::PlexSourceMembers>,
     ) -> Result<crate::plex_source::PlexImportOutcome, StoreError>;
     /// A Plex server's durable catalogue epoch, if it was ever imported.
+    /// A Plex import's transport adjunct; `None` for a Cinema import.
+    async fn plex_import(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::plex_source::PlexImportRecord>, StoreError>;
     async fn plex_server_epoch(
         &self,
         client_identifier: &str,
@@ -966,6 +971,47 @@ impl<T: Backend> SharingStore for T {
         } else {
             PlexImportOutcome::Capacity
         })
+    }
+    async fn plex_import(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::plex_source::PlexImportRecord>, StoreError> {
+        use crate::plex_source::{PlexImportRecord, PlexOwnerKind};
+        #[derive(serde::Deserialize)]
+        struct Row {
+            client_identifier: String,
+            library_identity: String,
+            owner_kind: String,
+            connections_json: String,
+            token: String,
+            linked_user_id: i64,
+            updated_at_ms: i64,
+        }
+        let rows = self
+            .sharing_read(
+                "SELECT json_object('client_identifier',client_identifier,'library_identity',library_identity,'owner_kind',owner_kind,'connections_json',connections_json,'token',token_envelope,'linked_user_id',linked_user_id,'updated_at_ms',updated_at_ms) AS payload FROM sharing_plex_imports WHERE import_id=$1",
+                vec![id.into()],
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                let row: Row = decode(row)?;
+                Ok(PlexImportRecord {
+                    import_id: id,
+                    client_identifier: row.client_identifier,
+                    library_identity: row.library_identity,
+                    owner_kind: match row.owner_kind.as_str() {
+                        "owned" => PlexOwnerKind::Owned,
+                        "shared" => PlexOwnerKind::Shared,
+                        _ => return Err(invalid()),
+                    },
+                    connections_json: row.connections_json,
+                    token: SealedSecret::from_stored(row.token),
+                    linked_user_id: row.linked_user_id,
+                    updated_at_ms: row.updated_at_ms,
+                })
+            })
+            .transpose()
     }
     async fn plex_server_epoch(
         &self,

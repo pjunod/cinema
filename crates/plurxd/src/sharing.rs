@@ -81,6 +81,8 @@ pub(crate) struct SharingManager {
     lifetime: Mutex<Option<CancellationToken>>,
     catalogue_admission: Arc<CatalogueAdmission>,
     catalogue_cache: Mutex<CatalogueCache>,
+    /// Plex transport state: the chosen connection per Plex import.
+    pub(crate) plex: crate::plex_source::reader::PlexConnections,
     scope_control: Arc<tokio::sync::Semaphore>,
     wake: SharingWake,
     pub(crate) receiver_recovery: Mutex<ReceiverRecoveryStatus>,
@@ -521,6 +523,7 @@ impl SharingManager {
             lifetime: Mutex::new(None),
             catalogue_admission: Arc::new(CatalogueAdmission::default()),
             catalogue_cache: Mutex::new(CatalogueCache::default()),
+            plex: Default::default(),
             scope_control: Arc::new(tokio::sync::Semaphore::new(32)),
             wake: SharingWake::default(),
             receiver_recovery: Mutex::new(ReceiverRecoveryStatus::default()),
@@ -1350,7 +1353,7 @@ impl SharingManager {
         expected: &plurx_core::sharing::ImportSummary,
     ) -> Result<(), crate::sharing_client::PeerError> {
         use crate::sharing_client::PeerError;
-        if !enabled(state.store.as_ref())
+        if !kind_enabled(state.store.as_ref(), expected.kind)
             .await
             .map_err(|_| PeerError::Unavailable)?
         {
@@ -2469,11 +2472,22 @@ impl SharingManager {
             {
                 return Err(PeerError::Authentication);
             }
-            if !enabled(state.store.as_ref())
+            if !kind_enabled(state.store.as_ref(), s.kind)
                 .await
                 .map_err(|_| PeerError::Unavailable)?
             {
                 return Err(PeerError::Unavailable);
+            }
+            if s.kind == plurx_core::sharing::ImportKind::Plex {
+                let reader = crate::plex_source::reader::PlexReader::open(
+                    &self.plex, &self.key, state, &import,
+                )
+                .await?;
+                let current = reader
+                    .scope(state, &captured.libraries, &items, &files)
+                    .await?;
+                self.ensure_current(state, s).await?;
+                return Ok(current);
             }
             let local = state
                 .store
@@ -2552,24 +2566,30 @@ impl SharingManager {
             {
                 return Err(PeerError::Authentication);
             }
-            let local = state
-                .store
-                .sharing_identity(clock_ms())
-                .await
-                .map_err(|_| PeerError::Unavailable)?;
-            let credentials = self.peer_credential(local.server_id, &import)?;
-            let expected = plurx_core::sharing::SharingIdentity {
-                server_id: summary.source_server_id,
-                catalogue_epoch: summary.catalogue_epoch,
-                created_at_ms: 0,
+            let libraries = if summary.kind == plurx_core::sharing::ImportKind::Plex {
+                crate::plex_source::reader::PlexReader::open(&self.plex, &self.key, state, &import)
+                    .await?
+                    .libraries(state)
+                    .await?
+            } else {
+                let local = state
+                    .store
+                    .sharing_identity(clock_ms())
+                    .await
+                    .map_err(|_| PeerError::Unavailable)?;
+                let credentials = self.peer_credential(local.server_id, &import)?;
+                let expected = plurx_core::sharing::SharingIdentity {
+                    server_id: summary.source_server_id,
+                    catalogue_epoch: summary.catalogue_epoch,
+                    created_at_ms: 0,
+                };
+                let (mut peer, _) =
+                    PeerConnection::verified(self, &summary.endpoints, &expected).await?;
+                self.ensure_current(state, summary).await?;
+                peer.catalogue_libraries(&credentials.credential)
+                    .await?
+                    .libraries
             };
-            let (mut peer, _) =
-                PeerConnection::verified(self, &summary.endpoints, &expected).await?;
-            self.ensure_current(state, summary).await?;
-            let libraries = peer
-                .catalogue_libraries(&credentials.credential)
-                .await?
-                .libraries;
             if libraries
                 .iter()
                 .map(|l| &l.library_id)
@@ -2613,6 +2633,52 @@ impl SharingManager {
             tracing::warn!(phase = "catalogue_deadline", %import_id, "shared catalogue read timed out");
             crate::sharing_client::PeerError::Unavailable
         })?
+    }
+    /// A catalogue read answered by a Plex import's server (Plex plan §3.2).
+    async fn read_plex_catalogue(
+        &self,
+        state: &AppState,
+        import: &plurx_core::sharing::StoredImport,
+        user: i64,
+        request: CatalogueRead,
+    ) -> Result<CatalogueReply, crate::sharing_client::PeerError> {
+        use crate::sharing_client::PeerError;
+        let reader =
+            crate::plex_source::reader::PlexReader::open(&self.plex, &self.key, state, import)
+                .await?;
+        if !reader.viewer_allowed(user) {
+            return Err(PeerError::Authentication);
+        }
+        self.ensure_current(state, &import.summary).await?;
+        Ok(match request {
+            CatalogueRead::Libraries => CatalogueReply::Libraries(reader.libraries(state).await?),
+            CatalogueRead::Page {
+                library,
+                parent,
+                q,
+                cursor,
+                limit,
+                sort,
+            } => CatalogueReply::Page(
+                reader
+                    .page(
+                        state,
+                        crate::plex_source::reader::PageRequest {
+                            library: &library,
+                            parent: parent.as_ref(),
+                            q: &q,
+                            cursor: cursor.as_deref(),
+                            limit,
+                            sort,
+                        },
+                    )
+                    .await?,
+            ),
+            CatalogueRead::Item(item) => CatalogueReply::Item(reader.item(state, &item).await?),
+            CatalogueRead::Batch(batch) => {
+                CatalogueReply::Batch(reader.batch(state, &batch).await?)
+            }
+        })
     }
     async fn read_catalogue_inner(
         &self,
@@ -2676,74 +2742,80 @@ impl SharingManager {
             _ => {}
         }
         let cache_key = catalogue_cache_key(&import.summary, user, &request)?;
-        let local = state
-            .store
-            .sharing_identity(clock_ms())
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
-        let credentials = self.peer_credential(local.server_id, &import)?;
-        let expected = SharingIdentity {
-            server_id: import.summary.source_server_id,
-            catalogue_epoch: import.summary.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let verify_started = std::time::Instant::now();
-        let (mut peer, identity) =
-            PeerConnection::verified(self, &import.summary.endpoints, &expected)
+        let mut reply = if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
+            self.read_plex_catalogue(state, &import, user, request)
+                .await?
+        } else {
+            let local = state
+                .store
+                .sharing_identity(clock_ms())
                 .await
-                .inspect_err(|error| {
-                    tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
+                .map_err(|_| PeerError::Unavailable)?;
+            let credentials = self.peer_credential(local.server_id, &import)?;
+            let expected = SharingIdentity {
+                server_id: import.summary.source_server_id,
+                catalogue_epoch: import.summary.catalogue_epoch,
+                created_at_ms: 0,
+            };
+            let verify_started = std::time::Instant::now();
+            let (mut peer, identity) =
+                PeerConnection::verified(self, &import.summary.endpoints, &expected)
+                    .await
+                    .inspect_err(|error| {
+                        tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
                     elapsed_ms = verify_started.elapsed().as_millis() as u64,
                     "shared catalogue peer verification failed");
-                })?;
-        self.ensure_current(state, &import.summary).await?;
-        let request_started = std::time::Instant::now();
-        let mut reply = async {
-            Ok::<_, PeerError>(match request {
-                CatalogueRead::Libraries => CatalogueReply::Libraries(
-                    peer.catalogue_libraries(&credentials.credential)
-                        .await?
-                        .libraries,
-                ),
-                CatalogueRead::Page {
-                    library,
-                    parent,
-                    q,
-                    cursor,
-                    limit,
-                    sort,
-                } => CatalogueReply::Page(
-                    peer.catalogue_page(
-                        &credentials.credential,
-                        &library,
-                        parent.as_ref(),
-                        crate::sharing_client::PageQuery {
-                            q: &q,
-                            cursor: cursor.as_deref(),
-                            limit,
-                            browse: (parent.is_none()
-                                && identity
-                                    .supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
-                            .then_some(sort),
-                        },
-                    )
-                    .await?,
-                ),
-                CatalogueRead::Item(item) => {
-                    CatalogueReply::Item(peer.catalogue_item(&credentials.credential, &item).await?)
-                }
-                CatalogueRead::Batch(batch) => CatalogueReply::Batch(
-                    peer.catalogue_batch(&credentials.credential, &batch)
+                    })?;
+            self.ensure_current(state, &import.summary).await?;
+            let request_started = std::time::Instant::now();
+            let reply = async {
+                Ok::<_, PeerError>(match request {
+                    CatalogueRead::Libraries => CatalogueReply::Libraries(
+                        peer.catalogue_libraries(&credentials.credential)
+                            .await?
+                            .libraries,
+                    ),
+                    CatalogueRead::Page {
+                        library,
+                        parent,
+                        q,
+                        cursor,
+                        limit,
+                        sort,
+                    } => CatalogueReply::Page(
+                        peer.catalogue_page(
+                            &credentials.credential,
+                            &library,
+                            parent.as_ref(),
+                            crate::sharing_client::PageQuery {
+                                q: &q,
+                                cursor: cursor.as_deref(),
+                                limit,
+                                browse: (parent.is_none()
+                                    && identity
+                                        .supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
+                                .then_some(sort),
+                            },
+                        )
                         .await?,
-                ),
-            })
-        }
-        .await
-        .inspect_err(|error| {
-            tracing::warn!(phase = "catalogue_request", %import_id, ?error,
+                    ),
+                    CatalogueRead::Item(item) => CatalogueReply::Item(
+                        peer.catalogue_item(&credentials.credential, &item).await?,
+                    ),
+                    CatalogueRead::Batch(batch) => CatalogueReply::Batch(
+                        peer.catalogue_batch(&credentials.credential, &batch)
+                            .await?,
+                    ),
+                })
+            }
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(phase = "catalogue_request", %import_id, ?error,
                 elapsed_ms = request_started.elapsed().as_millis() as u64,
                 "shared catalogue request failed");
-        })?;
+            })?;
+            reply
+        };
         let current = state
             .store
             .sharing_import(import_id)

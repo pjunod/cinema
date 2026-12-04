@@ -3620,8 +3620,9 @@ pub(crate) async fn plex_import_test_fixture(state: &AppState, linked_user_id: i
     use plurx_core::plex_source::{
         plex_import_credential, NewPlexImport, PlexImportOutcome, PlexOwnerKind,
     };
-    use plurx_core::secrets::{CredentialKey, PlexSecret, SharingSecretPurpose};
-    let key = CredentialKey::generate();
+    use plurx_core::secrets::{PlexSecret, SharingSecretPurpose};
+    // Sealed under the manager's own key, so the Plex reader can open it.
+    let key = &state.sharing.key;
     let id = uuid::Uuid::new_v4();
     let client = format!("plex-fixture-{id}");
     let created = state

@@ -154,7 +154,7 @@ Cinema's actor, capsules (v1, unchanged), recipe and receipts are untouched.
 - **Separate:**
   - Recipe kind `plex_source`, with its own struct; `RemoteSourceRecipe` is
     unchanged.
-  - The actor and registry in `sharing/plex/playback.rs`.
+  - The actor and registry in `plex_source/playback.rs`.
   - The adjunct `sharing_plex_sessions`, a store module, and a Plex End/orphan
     sweep.
 - **Session row (replaces PF-18's capsule v2).** The `sharing_plex_sessions`
@@ -295,7 +295,7 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   plans for Plex's ~2 Mbps relay cap (§7.2). Connection class is shown in
   diagnostics.
 
-## 6. Catalogue adapter (`crates/plurxd/src/sharing/plex/catalogue.rs`)
+## 6. Catalogue adapter (`crates/plurxd/src/plex_source/{catalogue,reader}.rs`)
 
 ### 6.1 Identity
 
@@ -313,15 +313,21 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   `ratingKey`s renumbered), the epoch rotates. Re-linking or importing with
   another account keeps history; a rebuilt database gets a new epoch, and old
   history is retained but unreachable, never attached to the wrong titles.
-  **PF-23:** rotation is checked on every Libraries read (section uuids) and
-  every Item read (`librarySectionUUID`), not only at refresh. On rotation
-  the import's assignments are suspended until the admin re-confirms them,
-  and live sessions on that server are retired. The record is owned by T3a's
+  **PF-23:** rotation is checked on every catalogue read (each PMS answer
+  carries `librarySectionUUID`), not only at refresh. On rotation the import
+  is disabled: its lifecycle and assignment generations move, which fences
+  every session, locator and cached reply, and the admin imports the server
+  again under its new epoch (T3a; simpler and fail-closed compared with
+  suspending assignments until re-confirmed). The record is owned by T3a's
   catalogue adapter and survives import deletion.
 - `FileRevision` = SHA-256 over `ratingKey`, `Media.id`, `Part.id`,
   `Part.key`, `Part.size`, `updatedAt`.
-- Cursors: Cinema-signed keyset cursors over container offsets plus the
-  section's `updatedAt`; a change mid-scroll yields `sharing_cursor_expired`.
+- Cursors: B-issued cursors over container offsets, bound to the query and
+  to the section's `updatedAt`; a change mid-scroll, or a cursor from another
+  list, yields `sharing_cursor_expired`. They are not signed: a cursor grants
+  nothing, because library, parent and query are request fields checked
+  against the viewer's assignment on every read, and a forged offset only
+  pages within what the viewer may already list (T3a).
 
 ### 6.2 Reads
 
@@ -414,7 +420,7 @@ control position and `render_state`, and stops the Plex session when the
 - **Control:** seek is a segment request (F2); audio, subtitle and quality
   changes end the Plex session and start a successor through the existing
   successor path, each with its own Plex decision (§7.2).
-- **Playlist normalisation** (`sharing/plex/hls.rs`): B **generates** the
+- **Playlist normalisation** (`plex_source/hls.rs`): B **generates** the
   master from the accepted decision rather than filtering Plex's. Plex master → `Master`,
   Plex index → `Index`, each Plex segment → `MediaSegment{n}` with a
   per-session table from `n` to the Plex path. Unknown `#EXT` tags are
@@ -538,9 +544,9 @@ paths it relies on.
 | T0 | Spike against a real PMS + plex.tv: scrubbed fixtures for pins, user, resources, sections/metadata, decision (direct, direct-stream, transcode), master/index with and without `offset`, seek far segment, remote refusal, timeline side effects, `X-Forwarded-For`, idle-transcode expiry, library-identity signal | `crates/plurx-plex/tests/fixtures/`, findings in §14 | fixtures committed; plan updated |
 | T1 | `plurx-plex` plex.tv client; account manager, store (both backends), sealing, account routes, web link card | `crates/plurx-plex/`, `plurx-core/src/secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd/src/plex_account.rs`, `http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-plex`; `cargo test -p plurx-core --features hiqlite-store --lib plex`; `cargo test -p plurxd --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
 | T2 | Cinema goldens first; `sharing_plex_imports`/`sharing_plex_sessions` adjuncts; `PlexSource` floor; `ImportKind`; Plex import insert; Cinema loops skip Plex; `kind_enabled` + `plex_source_enabled`; catalogue/art/asset/scope dispatch scaffold; `plex_source` recipe kind (local exclusions, typed ingress refusal); record the SHARED-LIBRARIES §7 change | `store/plex_*`, `cluster/membership.rs` (floor), `store/sharing.rs` (summary, insert, restore fence), `sharing.rs`, `shared_receiver_ingress.rs`, session stores | Cinema goldens (SQL text, v1 capsule bytes) and shared-library/receiver suites unchanged; floor refusal; census with a Plex row; switch matrix |
-| T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `sharing/plex/{mod,connect,catalogue,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
-| T3b | Playback: `plex_source` session store (activate/renew/retire), decision gate, synthesized Start/status/control, HLS normalisation, direct proxy, successors, End, orphan sweep, assets | `sharing/plex/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
-| T4 | Viewer links (D1), timeline/scrobble, resume | `sharing/plex/progress.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
+| T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `plex_source/{mod,catalogue,reader,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
+| T3b | Playback: `plex_source` session store (activate/renew/retire), decision gate, synthesized Start/status/control, HLS normalisation, direct proxy, successors, End, orphan sweep, assets | `plex_source/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
+| T4 | Viewer links (D1), timeline/scrobble, resume | `plex_source/progress.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
 | T5 | Failure reasons, source-neutral copy on web/Apple/Android, budgets, metrics, docs (REQ-PLEX-3 scope + REQ-PLEX-4, API.md, FEATURES, operator guide) | `http/error.rs`, client copy strings, docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
 | T6 | Live validation (§13), effort → `main` via requested lane and `scripts/land` | receipts | — |
 

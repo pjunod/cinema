@@ -17,10 +17,13 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use serde::{Deserialize, Serialize};
+
 use crate::tv::{Connection, Resource};
 
 /// How a connection reaches the server; also what diagnostics show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ConnectionClass {
     Local,
     Remote,
@@ -29,7 +32,8 @@ pub enum ConnectionClass {
 
 /// A connection Cinema may dial: the URL, and the address its host name must
 /// resolve to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Candidate {
     pub base_url: String,
     pub host: String,
@@ -136,6 +140,35 @@ fn candidate(c: &Connection) -> Option<Candidate> {
     })
 }
 
+impl Candidate {
+    /// The same rules [`candidates`] applied, checked again on a stored
+    /// candidate: HTTPS, a host and port that match the URL, a plex.direct
+    /// name pinned to the address it encodes, and a dialable address.
+    pub fn still_dialable(&self) -> bool {
+        let Ok(url) = reqwest::Url::parse(&self.base_url) else {
+            return false;
+        };
+        url.scheme() == "https"
+            && url.host_str() == Some(self.host.as_str())
+            && url.port_or_known_default() == Some(self.pinned.port())
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.username().is_empty()
+            && decode_plex_direct(&self.host).is_none_or(|ip| ip == self.pinned.ip())
+            && dialable(self.pinned.ip())
+    }
+}
+
+/// Stored connections (an import's `connections_json`), keeping only those
+/// that still pass [`Candidate::still_dialable`], in stored order.
+pub fn stored_candidates(json: &str) -> Vec<Candidate> {
+    serde_json::from_str::<Vec<Candidate>>(json)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(Candidate::still_dialable)
+        .collect()
+}
+
 /// The connections Cinema may try for `server`, best first: local, then
 /// remote, then relay; IPv4 before IPv6 within a class. Duplicates removed.
 pub fn candidates(server: &Resource) -> Vec<Candidate> {
@@ -186,6 +219,35 @@ mod tests {
             dns_rebinding_protection: true,
             connections,
         }
+    }
+
+    #[test]
+    fn stored_candidates_round_trip_and_are_checked_again() {
+        let good = Candidate {
+            base_url: format!("https://10-42-0-20.{HASH}.plex.direct:32400"),
+            host: format!("10-42-0-20.{HASH}.plex.direct"),
+            pinned: "10.42.0.20:32400".parse().expect("addr"),
+            class: ConnectionClass::Local,
+        };
+        let json = serde_json::to_string(&vec![good.clone()]).expect("json");
+        assert_eq!(stored_candidates(&json), vec![good.clone()]);
+        let rebound = Candidate {
+            pinned: "10.42.0.21:32400".parse().expect("addr"),
+            ..good.clone()
+        };
+        let loopback = Candidate {
+            base_url: "https://example.test:32400".into(),
+            host: "example.test".into(),
+            pinned: "127.0.0.1:32400".parse().expect("addr"),
+            ..good.clone()
+        };
+        let plain = Candidate {
+            base_url: format!("http://10-42-0-20.{HASH}.plex.direct:32400"),
+            ..good.clone()
+        };
+        let json = serde_json::to_string(&vec![rebound, loopback, plain]).expect("json");
+        assert!(stored_candidates(&json).is_empty());
+        assert!(stored_candidates("not json").is_empty());
     }
 
     #[test]
