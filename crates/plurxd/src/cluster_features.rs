@@ -320,32 +320,6 @@ impl SampledTotals {
     }
 }
 
-const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Sample the `plurx-core` counters into the recorder every 15 s, so their
-/// window counts carry the minute they happened in (to 15 s), whether or
-/// not anyone is reading.
-pub(crate) async fn sample_loop(
-    state: crate::state::AppState,
-    shutdown: tokio_util::sync::CancellationToken,
-) {
-    let mut totals = SampledTotals::default();
-    let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => return,
-            _ = tick.tick() => {}
-        }
-        totals.sample(
-            &RECORDER,
-            unix_now(),
-            state.catalogue.bounded_read_counts(),
-            &state.cluster.clock().refusals_by_cause(),
-        );
-    }
-}
-
 /// Counter since process start; for tests and the developer evidence.
 pub(crate) fn count(feature: Feature, reason: Reason) -> u64 {
     RECORDER.total(feature, reason)
@@ -858,7 +832,8 @@ const ADAPTIVE_WORKER_DEMAND: plurx_core::adaptive_resources::ResourceVector =
         scratch_bytes: 1,
     };
 
-/// This module's one background loop, every 15 s. It keeps the ledger's
+/// This module's one background loop, every 15 s. It samples the
+/// `plurx-core` counters into the recorder, and it keeps the ledger's
 /// capacity sample fresh off every request path, so a stale Unknown reading
 /// does not latch the node out of placement and no reader waits on the
 /// observer: request paths read the cached sample. It holds no lease and
@@ -867,9 +842,7 @@ pub(crate) async fn background_loop(
     state: crate::state::AppState,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let Some(runtime) = state.resource_runtime.clone() else {
-        return;
-    };
+    let mut totals = SampledTotals::default();
     let mut tick = tokio::time::interval(ADMISSION_REFRESH_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -877,8 +850,19 @@ pub(crate) async fn background_loop(
             () = shutdown.cancelled() => return,
             _ = tick.tick() => {}
         }
-        let deadline = std::time::Instant::now() + ADMISSION_REFRESH_BUDGET;
-        let _ = runtime.refresh_admission_capacity(deadline).await;
+        // The plurx-core counters (replica reads, the clock guard) cannot
+        // call this recorder: sample them, so their window counts carry the
+        // minute they happened in (to 15 s) whether or not anyone reads.
+        totals.sample(
+            &RECORDER,
+            unix_now(),
+            state.catalogue.bounded_read_counts(),
+            &state.cluster.clock().refusals_by_cause(),
+        );
+        if let Some(runtime) = state.resource_runtime.as_ref() {
+            let deadline = std::time::Instant::now() + ADMISSION_REFRESH_BUDGET;
+            let _ = runtime.refresh_admission_capacity(deadline).await;
+        }
     }
 }
 
