@@ -884,9 +884,10 @@ async fn v6_rebuild_preserves_everything() {
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
     // v152 links a Plex account per user (Plex source connector); v153 and
-    // v154 record Plex imports and Plex playback sessions.
+    // v154 record Plex imports and Plex playback sessions; v155 keeps each
+    // Plex server's catalogue epoch.
     assert_eq!(
-        version, 154,
+        version, 155,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

@@ -2686,6 +2686,20 @@ const TABLES: &[TablePlan] = &[
         sealed_columns: &[],
         parent_first: false,
     },
+    TablePlan {
+        name: "plex_server_epochs",
+        columns: &[
+            "client_identifier",
+            "epoch",
+            "sections_json",
+            "updated_at_ms",
+        ],
+        order_by: "client_identifier",
+        minimum_schema: 155,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
     // Preserve unresolved physical debts as diagnostic custody. Imported rows
     // never confer a driver handle or a closure receipt in this process boot.
     TablePlan {

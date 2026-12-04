@@ -20811,6 +20811,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "playback_handoffs",
             "playback_handoffs_tokens",
             "plex_accounts",
+            "plex_server_epochs",
             "pretranscode_jobs",
             "quality_cancellation_receipts",
             "quality_preparation_owners",
@@ -38614,6 +38615,82 @@ async fn plex_import_and_switch_contract_runs_through_dyn_store() {
         assert!(
             store.sharing_sealed_census().await.is_ok(),
             "the sealed census stays total with a Plex row on {backend}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plex_server_epoch_contract_runs_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        use plurx_core::plex_source::{EpochWrite, PlexServerEpoch};
+        let epoch = |sections: &[(&str, &str)]| PlexServerEpoch {
+            epoch: uuid::Uuid::new_v4(),
+            sections: sections
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        assert!(store
+            .plex_server_epoch("server-a")
+            .await
+            .expect("read")
+            .is_none());
+        let first = epoch(&[("1", "uuid-1")]);
+        let written = store
+            .record_plex_server_epoch("server-a", None, &first, 1_000, None)
+            .await
+            .expect("record");
+        if backend.starts_with("hiqlite") {
+            // A cluster write needs the Plex member witness.
+            assert_eq!(written, EpochWrite::Unsupported, "backend {backend}");
+            assert!(store
+                .plex_server_epoch("server-a")
+                .await
+                .expect("read")
+                .is_none());
+            return;
+        }
+        assert_eq!(written, EpochWrite::Written, "backend {backend}");
+        assert_eq!(
+            store.plex_server_epoch("server-a").await.expect("read"),
+            Some(first.clone()),
+            "backend {backend}"
+        );
+        // A second first-sighting loses to the record already there.
+        assert_eq!(
+            store
+                .record_plex_server_epoch("server-a", None, &epoch(&[]), 1_001, None)
+                .await
+                .expect("record"),
+            EpochWrite::Conflict,
+            "backend {backend}"
+        );
+        let joined = PlexServerEpoch {
+            epoch: first.epoch,
+            sections: epoch(&[("1", "uuid-1"), ("2", "uuid-2")]).sections,
+        };
+        assert_eq!(
+            store
+                .record_plex_server_epoch("server-a", Some(&first), &joined, 2_000, None)
+                .await
+                .expect("join"),
+            EpochWrite::Written,
+            "backend {backend}"
+        );
+        // A writer holding the stale record loses.
+        assert_eq!(
+            store
+                .record_plex_server_epoch("server-a", Some(&first), &epoch(&[]), 3_000, None)
+                .await
+                .expect("stale"),
+            EpochWrite::Conflict,
+            "backend {backend}"
+        );
+        assert_eq!(
+            store.plex_server_epoch("server-a").await.expect("read"),
+            Some(joined),
+            "backend {backend}"
         );
     })
     .await;

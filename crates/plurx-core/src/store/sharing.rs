@@ -322,6 +322,22 @@ pub trait SharingStore: Send + Sync {
         import: crate::plex_source::NewPlexImport,
         members: Option<&crate::plex_source::PlexSourceMembers>,
     ) -> Result<crate::plex_source::PlexImportOutcome, StoreError>;
+    /// A Plex server's durable catalogue epoch, if it was ever imported.
+    async fn plex_server_epoch(
+        &self,
+        client_identifier: &str,
+    ) -> Result<Option<crate::plex_source::PlexServerEpoch>, StoreError>;
+    /// Compare-and-set a server's epoch record: `expected` is what was read
+    /// (`None` for a server never seen). Gated on `plex_source_v1` like every
+    /// Plex write.
+    async fn record_plex_server_epoch(
+        &self,
+        client_identifier: &str,
+        expected: Option<&crate::plex_source::PlexServerEpoch>,
+        next: &crate::plex_source::PlexServerEpoch,
+        now_ms: i64,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::EpochWrite, StoreError>;
     /// Rename this recipient's display label without changing sharing authority.
     async fn rename_share_import(
         &self,
@@ -949,6 +965,91 @@ impl<T: Backend> SharingStore for T {
             PlexImportOutcome::Unsupported
         } else {
             PlexImportOutcome::Capacity
+        })
+    }
+    async fn plex_server_epoch(
+        &self,
+        client_identifier: &str,
+    ) -> Result<Option<crate::plex_source::PlexServerEpoch>, StoreError> {
+        if !(1..=128).contains(&client_identifier.len()) {
+            return Err(invalid());
+        }
+        let rows = self
+            .sharing_read(
+                "SELECT json_object('epoch',epoch,'sections',json(sections_json)) AS payload FROM plex_server_epochs WHERE client_identifier=$1",
+                vec![client_identifier.to_owned().into()],
+            )
+            .await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn record_plex_server_epoch(
+        &self,
+        client_identifier: &str,
+        expected: Option<&crate::plex_source::PlexServerEpoch>,
+        next: &crate::plex_source::PlexServerEpoch,
+        now_ms: i64,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::EpochWrite, StoreError> {
+        use crate::plex_source::EpochWrite;
+        if !(1..=128).contains(&client_identifier.len())
+            || client_identifier.chars().any(char::is_control)
+            || !next.valid()
+            || expected.is_some_and(|e| !e.valid())
+            || now_ms < 0
+        {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(EpochWrite::Unsupported);
+        }
+        // BTreeMap serialises in key order, so the stored text is canonical
+        // and the compare below is exact.
+        let sections = json(&next.sections)?;
+        let mut values: Vec<Value> = vec![
+            client_identifier.to_owned().into(),
+            next.epoch.into(),
+            sections.into(),
+            now_ms.into(),
+        ];
+        let floor = |values: &mut Vec<Value>, first: usize| match members {
+            Some(members) => {
+                let Ok((guard, roster, cutoff, observed)) =
+                    members.write_guard(now_ms, first, first + 1, first + 2)
+                else {
+                    return None;
+                };
+                values.extend([roster.into(), cutoff.into(), observed.into()]);
+                Some(guard)
+            }
+            None => Some("1".into()),
+        };
+        let statement = match expected {
+            None => {
+                let Some(guard) = floor(&mut values, 5) else {
+                    return Ok(EpochWrite::Unsupported);
+                };
+                format!("INSERT INTO plex_server_epochs(client_identifier,epoch,sections_json,updated_at_ms) SELECT $1,$2,$3,$4 WHERE ({guard}) ON CONFLICT(client_identifier) DO NOTHING")
+            }
+            Some(expected) => {
+                values.push(expected.epoch.into());
+                values.push(json(&expected.sections)?.into());
+                let Some(guard) = floor(&mut values, 7) else {
+                    return Ok(EpochWrite::Unsupported);
+                };
+                format!("UPDATE plex_server_epochs SET epoch=$2,sections_json=$3,updated_at_ms=$4 WHERE client_identifier=$1 AND epoch=$5 AND sections_json=$6 AND ({guard})")
+            }
+        };
+        let counts = self.sharing_txn(vec![(statement, values)]).await?;
+        if counts.first() == Some(&1) {
+            return Ok(EpochWrite::Written);
+        }
+        // Zero rows: either another writer won, or a member is below the
+        // floor. Tell them apart by reading.
+        let current = self.plex_server_epoch(client_identifier).await?;
+        Ok(if current.as_ref() != expected {
+            EpochWrite::Conflict
+        } else {
+            EpochWrite::Unsupported
         })
     }
     async fn rename_share_import(

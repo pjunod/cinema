@@ -1292,16 +1292,17 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
 /// Rewind the Plex source connector tables (v152 accounts, v153 imports, v154
-/// sessions). They are newest and independent of every older extension, so
+/// sessions, v155 server epochs). They are newest and independent of every older extension, so
 /// the fixture drops them only when they are empty.
 fn rewind_empty_plex_to_v151(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(152..=154).contains(&version) {
+    if !(152..=155).contains(&version) {
         return;
     }
     let tables = [
+        (155, "plex_server_epochs"),
         (154, "sharing_plex_sessions"),
         (153, "sharing_plex_imports"),
         (152, "plex_accounts"),
@@ -1557,7 +1558,7 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the Plex tables (v152-v154)
+    // Rewind appended extensions in reverse order: the Plex tables (v152-v155)
     // are the newest, then the title Prepare request (v151), the AI authority
     // overlay and older ones.
     rewind_empty_plex_to_v151(conn);

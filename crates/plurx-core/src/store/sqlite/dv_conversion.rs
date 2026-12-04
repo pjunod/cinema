@@ -1821,6 +1821,8 @@ mod tests {
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
+            // v155: Plex server epochs, also dropped while empty.
+            "CREATE TABLE plex_server_epochs",
         ];
 
         assert!(
