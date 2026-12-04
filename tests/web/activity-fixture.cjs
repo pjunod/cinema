@@ -60,7 +60,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
   function deliveries(now,tick){
     const nowS=S(now);
     const rows=[
-      {method:"transcode",presentation:"hls",user:"Dana",file_id:101,item_id:201,title:"The Long Meridian",session_id:"sess-meridian",stop_kind:"session",stop_id:"sess-meridian",
+      {method:"transcode",presentation:"hls",user:"Dana",client:"Apple TV",file_id:101,item_id:201,title:"The Long Meridian",session_id:"sess-meridian",stop_kind:"session",stop_id:"sess-meridian",
         started_unix:nowS-2530,idle_seconds:0,delivered_bytes:2.6e9+tick*3e6,delivered_bps:8200000+tick*300000,node_id:ID.atlas,
         ingress_node_id:ID.atlas,worker_node_id:ID.atlas,via:"local",placement_attempts:[{unix:nowS-2530,node_id:ID.atlas,outcome:"placed"}]},
       {method:"hls-copy",presentation:"hls",user:"Lee",file_id:103,item_id:203,title:"Paper Moons",session_id:"sess-paper",stop_kind:"session",stop_id:"sess-paper",

@@ -50,6 +50,15 @@ async function activityLoadWork(generation,force){
   try{
     const page=await api(`/cluster/jobs?${url}`);
     let want=ACTIVITY_UI.work.limit-(page.jobs||[]).length;
+    // Pages past the first are re-read every 15 s, not on every refresh; in
+    // between, the rows already read stay, each job once.
+    const prev=s.work,deep=force||s.workKey!==url||Date.now()-(s.workDeepAt||0)>=15000;
+    if(want>0&&!deep&&prev&&prev.deep){
+      const seen=new Set((page.jobs||[]).map(j=>j.id));
+      page.jobs=(page.jobs||[]).concat(prev.deep.filter(j=>!seen.has(j.id)).slice(0,want));
+      page.next_cursor=prev.deepCursor;page.deep=prev.deep;page.deepCursor=prev.deepCursor;want=0;
+    }
+    const firstLen=(page.jobs||[]).length;
     while(want>0&&page.next_cursor&&epoch===ACTIVITY_EPOCH&&url===activityWorkQuery()){
       const more=await api(`/cluster/jobs?${url}&cursor=${encodeURIComponent(page.next_cursor)}`);
       // The queue moves between pages: a job seen on an earlier page is kept
@@ -58,6 +67,7 @@ async function activityLoadWork(generation,force){
       page.jobs=(page.jobs||[]).concat(fresh);page.next_cursor=more.next_cursor;want-=fresh.length;
       if(!fresh.length)break;
     }
+    if(deep&&firstLen<(page.jobs||[]).length){page.deep=page.jobs.slice(firstLen);page.deepCursor=page.next_cursor;s.workDeepAt=Date.now();}
     if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation)||url!==activityWorkQuery())return;
     s.work=page;s.workKey=url;s.workAt=Date.now();s.workError=null;
   }catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.workError=e.message||String(e);}
@@ -274,12 +284,15 @@ function activityJobProgressHtml(j){
   const p=activityJobProgressRow(j);
   if(j.state==="running"&&p){
     const pct=p.total_bytes?Math.round(p.bytes_read/p.total_bytes*100):null;
-    return actProgress(pct,[pct!=null?`${pct}%`:String(p.stage||"").replace(/_/g," "),p.throughput_bps?`${fmtBytes(p.throughput_bps)}/s`:"",p.eta_ms!=null?`about ${actSpan(p.eta_ms)} left`:""].filter(Boolean).join(" · "));
+    // Any job in the shared progress registry (matched by its durable id and
+    // fence) shows here; one with a stage and no total reads "stage · elapsed".
+    const elapsed=pct==null&&Number.isFinite(p.elapsed_ms)&&p.elapsed_ms>0?`${actSpan(p.elapsed_ms)} so far`:"";
+    return actProgress(pct,[pct!=null?`${pct}%`:String(p.stage||"").replace(/_/g," "),elapsed,p.throughput_bps?`${fmtBytes(p.throughput_bps)}/s`:"",p.eta_ms!=null?`about ${actSpan(p.eta_ms)} left`:""].filter(Boolean).join(" · "));
   }
   const scan=j.state==="running"?activityScanFor(j):null;
   if(scan){const pr=scan.status.progress,pct=pr&&pr.found?Math.round(pr.processed/pr.found*100):null;
     return pct!=null?actProgress(pct,`${actNum(pr.processed)} of ${actNum(pr.found)} files`):`<div class="d">${esc(scan.status.phase==="enriching"?"Fetching metadata":"Finding files")}</div>`;}
-  if(j.state==="running")return `<div class="d">${esc(j.observation&&j.observation.stage?String(j.observation.stage).replace(/_/g," "):"Running · no progress reported")}</div>`;
+  if(j.state==="running")return '<div class="d">Running · no progress reported</div>';
   if(j.state==="failed")return `<div class="d bad">${esc(analysisErrorInfo(j.error_code).title)}${j.owner_node_id?` on ${esc(activityNodeName(j.owner_node_id))}`:""}</div>`;
   if(j.state==="queued")return `<div class="d">${esc(j.reason||activityJobWaitText(j))}</div>`;
   return `<div class="d">${esc(j.updated_at_ms?`Finished ${actAgo(j.updated_at_ms)}`:"")}</div>`;

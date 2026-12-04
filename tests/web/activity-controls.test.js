@@ -87,11 +87,24 @@ test("a repair shows the rows it will change, and nothing runs until its own but
   assert.deepEqual(buttons(html).filter((b) => b !== "Copy details"), ["Re-create these 2", "Cancel"]);
 });
 
-test("a pre-transcode is stopped where it runs: Stop pass here, Skip this title on another node", () => {
+test("a pre-transcode is stopped on the node that runs it", () => {
   const h = clustered();
   assert.deepEqual(buttons(h.run(`activityProducerActs({node_id: "${NODE_A}"}, false)`)), ["Stop pass"]);
   assert.deepEqual(buttons(h.run(`activityProducerActs({node_id: "${NODE_A}"}, true)`)), ["Stop pass", "Skip this title"]);
   const remote = h.run(`activityProducerActs({node_id: "${NODE_B}"}, true)`);
-  assert.deepEqual(buttons(remote), ["Skip this title"], "no Stop pass for another node's pass");
-  assert.match(remote, new RegExp(`activitySkipProducer\\(&quot;${NODE_B}&quot;\\)|activitySkipProducer\\("${NODE_B}"\\)`));
+  assert.deepEqual(buttons(remote), ["Stop pass", "Skip this title"]);
+  for (const fn of ["activityStopProducer", "activitySkipProducer"])
+    assert.ok(remote.includes(`${fn}(&quot;${NODE_B}&quot;)`) || remote.includes(`${fn}("${NODE_B}")`), `${fn} names the node that runs the pass`);
+});
+
+test("any job in the shared progress registry shows its stage and elapsed time; without one it says so", () => {
+  const h = clustered();
+  const job = {id: "dv-1", kind: "dv_title_scan", state: "running", fence: 4, owner_node_id: NODE_B};
+  assert.match(h.run(`activityJobProgressHtml(${JSON.stringify(job)})`), /Running · no progress reported/);
+  h.run(`ACTIVITY_DATA.detail.analysis = {now_ms: Date.now(), progress: [{durable_job_id: "dv-1", durable_fence: 4,
+    node_id: "${NODE_B}", stage: "gpu_render_compare", bytes_read: 0, total_bytes: 0, elapsed_ms: 125000,
+    updated_at_ms: Date.now()}]}`);
+  const html = h.run(`activityJobProgressHtml(${JSON.stringify(job)})`);
+  assert.match(html, /gpu render compare · 2 min 5 s so far|gpu render compare · [^<]*so far/);
+  assert.doesNotMatch(html, /no progress reported/);
 });

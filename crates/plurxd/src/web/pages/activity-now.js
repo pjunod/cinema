@@ -137,12 +137,12 @@ function activityProcessedLabel(row){
 // The pre-transcode pass is stopped by a route that acts on the node serving
 // this page only, so Stop pass is offered for that node's producer alone;
 // Skip this title is addressed to the producer's own node wherever it runs.
-function activityProducerLocal(p){return !p.node_id||p.node_id===activityLocalNode();}
 function activityProducerActs(p,inDetail){
-  const node=String(p.node_id||""),local=activityProducerLocal(p);
-  const skip=`<button${activityBusy("producer-skip:"+node)} onclick='activitySkipProducer(${esc(JSON.stringify(node))})'>Skip this title</button>`;
-  const stop=`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button>`;
-  return local?(inDetail?stop+skip:stop):skip;
+  // Both controls go to the node that runs the pass (signed and forwarded).
+  const node=String(p.node_id||""),arg=esc(JSON.stringify(node));
+  const skip=`<button${activityBusy("producer-skip:"+node)} onclick='activitySkipProducer(${arg})'>Skip this title</button>`;
+  const stop=`<button${activityBusy("producer:"+node)} onclick='activityStopProducer(${arg})'>Stop pass</button>`;
+  return inDetail?stop+skip:stop;
 }
 // How to stop a delivery row: a shared stream by its processed-session id on
 // the worker, anything else by the stop handle the server put on the row
@@ -242,7 +242,7 @@ function activityBackgroundHtml(d){
     if(!(o&&(o.running||[]).some(j=>j.library_id===sc.library_id)))rows.get("library").push(actRow({fixedKey:`scan:${sc.node_id||""}:${sc.library_id}`,icon:"work",t:`Scanning ${sc.library}`,d:"Library scan",mid:`<div class="d">${esc(statusText(sc.status))}</div>`,where:"",state:actState("acc","Running")}));
   for(const p of activityNodeWork(d,"producing"))if(activityInScope(p.node_id))rows.get("prep").push(actRow({key:"prep:producer:"+(p.node_id||""),icon:"work",t:p.title,d:`Pre-transcode · ${p.reason} · ${p.index} of ${p.total} this pass`,mid:actProgress(p.percent,`${p.percent!=null?p.percent+"% · ":""}gives up the encoder when someone presses play`),where:actNode(activityNodeName(p.node_id||activityLocalNode())),state:actState("acc","Running"),
     acts:admin?activityProducerActs(p,false):"",
-    det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityNodeName(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot(activityProducerLocal(p)?"Stop pass finishes this title, then stops the pass.":"Skip abandons this title; the pass moves on to the next.",admin?activityProducerActs(p,true):""))}));
+    det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityNodeName(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot("Stop pass finishes this title, then stops the pass. Skip abandons this title; the pass moves on to the next.",admin?activityProducerActs(p,true):""))}));
   for(const ow of activityNodeWork(d,"offline"))if(activityInScope(ow.node_id))rows.get("prep").push(activityOfflineRow(ow,admin));
   const counts=g=>o&&o.groups.find(x=>x.id===g);
   const lanes=[],idle=[];

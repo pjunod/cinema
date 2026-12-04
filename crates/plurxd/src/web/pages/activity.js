@@ -165,7 +165,7 @@ function activityStopProcess(node,pid,purpose){
   return activityAct(`proc:${node}:${pid}`,"Process stopped",()=>api("/activity/processes/stop",{method:"POST",body:{node_id:node||null,pid:Number(pid)}}));
 }
 function activityStopRecording(id,title){return liveTvStopRecording(id,title);}
-function activityStopProducer(){return activityAct("producer","Stopping after this title",()=>api("/activity/producer",{method:"DELETE"}));}
+function activityStopProducer(node){return activityAct("producer:"+(node||""),"Stopping after this title",()=>api("/activity/producer/stop",{method:"POST",body:{node_id:node||null}}));}
 function activitySkipProducer(node){return activityAct("producer-skip:"+(node||""),"Skipped this title",()=>api("/activity/producer/skip",{method:"POST",body:{node_id:node||null}}));}
 // One per-node list (scans, offline, processes…) or value (producing) from every
 // node that answered, each row tagged with its node. Before the detail carries

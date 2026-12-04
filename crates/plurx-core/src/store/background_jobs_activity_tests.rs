@@ -636,7 +636,7 @@ async fn failed_listing_pages_by_keyset_and_skips_live_retries() {
         seen.push(row.job.id);
         assert!(seen.len() <= 3, "the keyset walk ends");
     }
-    let mut tied = vec![failed[0].clone(), failed[1].clone()];
+    let mut tied = [failed[0].clone(), failed[1].clone()];
     tied.sort();
     let expected = vec![failed[2].clone(), tied[0].clone(), tied[1].clone()];
     assert_eq!(seen, expected, "newest first, ties by id, each once");

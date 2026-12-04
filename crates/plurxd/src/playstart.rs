@@ -1021,6 +1021,7 @@ pub fn note_playback_started(
 /// the `start_attempt` row (route `direct` or `progressive`), so a start
 /// that fell back from HLS (`vod_index_pending` → progressive remux) shows
 /// as the second start it is. `client_build` is the request's own label.
+#[allow(clippy::too_many_arguments)]
 pub fn note_request_started(
     state: &crate::state::AppState,
     user_id: i64,
