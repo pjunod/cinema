@@ -3,6 +3,227 @@
 // (`staging_fixture_for_playback`), with the trial supplied by the test so no
 // renderer is needed.
 
+#[tokio::test]
+async fn remote_owned_original_arms_on_publication_and_waits_for_its_rendering_exchange() {
+    use super::processed_upgrade::{
+        is_waiting, register_confirmed_remote, take_on_first_frame, take_on_rendering,
+        RemoteUpgrade, RemoteUpgradeStart,
+    };
+    use plurx_core::{
+        domain::CredentialGeneration,
+        store::{PlaybackPlanningSnapshot, ViewSource},
+        transcode::OutputGrade,
+    };
+
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("remote-original-upgrade");
+    let session = uuid::Uuid::new_v4().to_string();
+    let fixture = HlsDeliveryFixture::publish(dir.path(), &session).await;
+    let (fixture, session, mut route) =
+        staging_route_with_recovery_on(fixture, session, &playback, None, true).await;
+    let user_id = route.principal.local_user_id().expect("local viewer");
+    let mut user = fixture
+        .store
+        .get_user(user_id)
+        .await
+        .expect("read the staging user")
+        .expect("staging user exists");
+    let mut file = fixture
+        .store
+        .get_file(fixture.file_id())
+        .await
+        .expect("read the staging source")
+        .expect("staging source exists");
+    file.height = Some(2160);
+    let plan = super::start_plan::StartPlan::new(
+        PlaybackPlanningSnapshot {
+            file: file.clone(),
+            probe_json: None,
+            settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
+            generation: 1,
+            item_title: None,
+        },
+        ViewSource::Authority,
+    );
+    let mut start: RemoteStartRequest =
+        serde_json::from_str(&route.recipe_json).expect("decode the ordinary route recipe");
+    let caps = caps_v2(r#"{"v":2,"video":[{"codec":"hevc","dv_profiles":[8],"present":["pq"]}],"transports":["hls"],"dv_transport":"hls"}"#);
+    start.request.accepted_processed_ask = Some(Box::new(crate::transcode::ProcessedUpgradeAsk::accepted(
+        caps.clone(),
+        2160,
+        OutputGrade::Sdr,
+        true,
+        crate::media_pool::QualityCatalogRequest {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            caps,
+            audio_index: None,
+            audio_offset_ms: 0,
+            audio_claim: None,
+            audio_delivery: None,
+            subtitle_burn: None,
+            presentation: start.request.presentation,
+            copy_contract: Some((false, true, true)),
+        },
+    )));
+    let generation = CredentialGeneration::derive(user.id, user.created_at, &user.password_hash);
+    let network = crate::telemetry::NetworkIdentity {
+        client_class: "android".to_owned(),
+        network_fingerprint: "192.0.2.0/24".to_owned(),
+        credential_generation: Some(generation.clone()),
+        user_id: Some(user_id),
+    };
+    let upgrade = RemoteUpgrade::from_ingress(&start.request, false, false, Some(&network), None, None)
+        .expect("ingress keeps the accepted Original upgrade");
+    let wire = serde_json::to_string(&RemoteUpgradeStart { start: &start, upgrade })
+        .expect("encode the signed START body");
+    assert!(!wire.contains(generation.as_str()), "worker derives the actual credential key");
+    assert!(!route.recipe_json.contains(&network.network_fingerprint));
+    let decoded: RemoteUpgradeStart =
+        serde_json::from_str(&wire).expect("decode the signed START body");
+    assert!(decoded.start.request.processed_upgrade_ask().is_none(), "legacy START omits the ask");
+    let mut pending = Some(decoded.upgrade.clone().for_owner(&decoded.start, &plan, &user, &session)
+        .expect("owner restores the bound ask before confirming the route"));
+    user.password_hash.push_str("-replaced");
+    assert!(decoded.upgrade.for_owner(&decoded.start, &plan, &user, &session).is_none());
+    let owner = fixture.state.node_id.clone();
+    route.publication_ready_at_ms = plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED;
+    register_confirmed_remote(&mut pending, &route, &owner);
+    assert!(pending.is_some() && !is_waiting(&session));
+    route.publication_ready_at_ms = 0;
+    register_confirmed_remote(&mut pending, &route, "another-owner");
+    assert!(pending.is_some() && !is_waiting(&session));
+    register_confirmed_remote(&mut pending, &route, &owner);
+    assert!(pending.is_none() && is_waiting(&session));
+    assert!(take_on_first_frame(user_id, &session).is_none(), "an ingress TTFF is not owner presentation");
+    assert!(take_on_rendering(user_id, &session, "stale").is_none());
+    let (intent, run) = take_on_rendering(user_id, &session, &route.incarnation_id)
+        .expect("exact owner rendering takes the Original upgrade");
+    assert_eq!(intent.request.processed_ask_target_height(), Some(2160));
+    assert_eq!(intent.network.as_ref(), Some(&network));
+    register_confirmed_remote(&mut pending, &route, &owner);
+    assert!(take_on_rendering(user_id, &session, &route.incarnation_id).is_none());
+    drop(run);
+}
+
+#[tokio::test]
+async fn original_processed_upgrade_reads_bound_recovery_without_an_incumbent_candidate() {
+    use super::candidate_recovery::{
+        incumbent, processed_candidate_recovery_evidence, ProcessedRecoveryEvidence,
+    };
+    use plurx_core::{
+        playback::candidate::{CandidateId, CandidateRoute, QualityCandidate},
+        store::{CandidateRecoveryCause, CandidateRecoveryObservation},
+        transcode::OutputGrade,
+    };
+
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("original-processed-recovery");
+    let session = uuid::Uuid::new_v4().to_string();
+    let fixture = HlsDeliveryFixture::publish(dir.path(), &session).await;
+    let (fixture, session, route) =
+        staging_route_with_recovery_on(fixture, session, &playback, None, true).await;
+    let user_id = route.principal.local_user_id().expect("local viewer");
+    let user = fixture
+        .store
+        .get_user(user_id)
+        .await
+        .expect("user query")
+        .expect("user");
+    let file = fixture
+        .store
+        .get_file(fixture.file_id())
+        .await
+        .expect("file query")
+        .expect("file");
+    let socket = "192.0.2.8:12345".parse().expect("peer");
+    let mut network =
+        crate::http::network::identity(&HeaderMap::new(), Some(socket)).expect("network");
+    network.user_id = Some(user_id);
+    network.client_class = "android".to_owned();
+    network.credential_generation = Some(plurx_core::domain::CredentialGeneration::derive(
+        user_id,
+        user.created_at,
+        &user.password_hash,
+    ));
+    let recipe_digest = [0x8a; 32];
+    let processed = QualityCandidate {
+        id: CandidateId::for_recipe_digest(recipe_digest),
+        recipe_digest,
+        route: CandidateRoute::Encode,
+        planned_codec: Some("hevc".into()),
+        processed_dv: true,
+        normalized_geometry: true,
+        width: 3840,
+        height: 2160,
+        target_height: 2160,
+        average_bps: Some(12_000_000),
+        peak_bps: Some(18_000_000),
+        grade: OutputGrade::Hdr10,
+        decoder_compatible: true,
+        complete_cache: false,
+        sustainable: true,
+    };
+    let deadline = || tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    let evidence = || {
+        processed_candidate_recovery_evidence(
+            &fixture.state,
+            Some(&network),
+            &file,
+            &playback,
+            &processed,
+            Some(&route),
+            deadline(),
+        )
+    };
+
+    assert!(matches!(
+        evidence().await,
+        ProcessedRecoveryEvidence::Admissible
+    ));
+    assert!(
+        incumbent(
+            &fixture.state,
+            &network,
+            &file,
+            &playback,
+            Some(&session),
+            deadline()
+        )
+        .await
+        .is_none(),
+        "candidate-based callers still require a selected candidate"
+    );
+
+    let scope = super::link_receipts::SourceLinkIdentity::capture(&network, &file)
+        .await
+        .expect("source fence")
+        .recovery_scope(&playback, &route.recovery_epoch);
+    let memory = fixture
+        .store
+        .observe_candidate_recovery(
+            &CandidateRecoveryObservation {
+                scope,
+                route: route.clone(),
+                recipe_digest,
+                event_id: "processed-recipe-rejected".to_owned(),
+                cause: CandidateRecoveryCause::Decode,
+                quality_step: false,
+            },
+            unix_ms(),
+        )
+        .await
+        .expect("write recovery observation")
+        .expect("recovery observation stored");
+    assert!(memory.rejected_recipes.contains(&recipe_digest));
+    assert!(matches!(
+        evidence().await,
+        ProcessedRecoveryEvidence::Rejected
+    ));
+}
+
 /// A taken upgrade for the fixture's session, as a first frame would take it,
 /// after one accepted control exchange reporting the viewer at `position_ms`.
 async fn upgrade_after_playing_to(
@@ -85,6 +306,28 @@ async fn the_upgrade_positions_its_trial_and_stage_at_the_viewer_not_the_start()
          the create's start: {asked} s"
     );
 
+}
+
+#[tokio::test]
+async fn a_trial_without_an_eligible_stream_reports_its_decline() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("upgrade-no-stream");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (intent, run, _) = upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| std::future::ready(Ok(None)),
+    )
+    .await;
+    assert_eq!(outcome, "not_applicable");
+    super::processed_upgrade::finish_upgrade_run(intent, run, outcome);
+    let status = super::processed_upgrade::enhancement_status(&session_id, &route.incarnation_id)
+        .expect("the actual session receives the terminal stage");
+    assert_eq!(status.stage, "declined");
+    assert!(status.reason.is_some());
+    super::processed_upgrade::cancel_for_session(&session_id);
 }
 
 /// A worker whose one reconstruction slot is busy with another playback has
@@ -235,6 +478,77 @@ async fn a_failed_trial_leaves_the_predecessors_route_and_actor_untouched() {
         public["processing_skip"]["reason"],
         "the renderer refused the window"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn auto_fel_refusal_reports_when_peer_selection_never_started() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback = unique_playback_id("fel-peer-not-checked");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback).await;
+    let (mut intent, run, _) =
+        upgrade_after_playing_to(&fixture, &session_id, &route, 30_000).await;
+    let mut create = bare_create();
+    create.intent = Some(envelope(
+        1,
+        plurx_core::playback::DesiredQuality::Auto {
+            height: None,
+            candidate_id: None,
+        },
+    ));
+    intent.auto_policy = create.candidate_auto_policy();
+    assert!(intent.auto_policy);
+    let before = fixture
+        .state
+        .store
+        .media_session_route_by_incarnation(&route.incarnation_id)
+        .await
+        .expect("route read");
+    let local_reason = crate::transcode::TranscodeManager::reconstruction_slot_busy();
+    let refusal = crate::transcode::vod_refusal_error(
+        crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED,
+        &local_reason,
+    );
+    let outcome = super::processed_upgrade::run_upgrade_with(
+        &fixture.state,
+        &intent,
+        &run,
+        |_request, _recovery| {
+            let refusal = refusal.clone();
+            async move {
+                tokio::time::pause();
+                tokio::time::advance(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET).await;
+                tokio::time::resume();
+                Err(refusal)
+            }
+        },
+    )
+    .await;
+    assert_eq!(outcome, "declined");
+    let skip = super::processed_upgrade::processing_skip(&session_id, &route.incarnation_id)
+        .expect("the current ordinary generation has the viewer-safe reason");
+    assert_eq!(
+        skip.reason,
+        format!(
+            "{local_reason}. No same-quality peer was checked under the original preparation deadline."
+        )
+    );
+    assert_eq!(
+        fixture
+            .state
+            .store
+            .media_session_route_by_incarnation(&route.incarnation_id)
+            .await
+            .expect("ordinary route read after the refusal"),
+        before
+    );
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("prepared route read")
+        .is_none());
 }
 
 /// A pending first-frame trial leaves only a bounded continuation. A later
@@ -436,6 +750,7 @@ async fn a_description_without_production_proof_still_reaches_the_trial() {
             authority_refused: false,
             complete: true,
             causes: Vec::new(),
+            local_measurements: None,
         },
     ));
     assert!(
@@ -1038,6 +1353,36 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         .remember_processed_candidate(&processed);
     let decoder = crate::playback_control::DecoderCapsSnapshot::from_device_caps(&caps, 1)
         .expect("decoder snapshot");
+    let mut request = control_request(route.incarnation_id.clone());
+    request.supported_actions = Some(vec![
+        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
+    ]);
+    let capabilities = request.capabilities.as_mut().expect("dynamic capabilities");
+    capabilities.decoder_caps = Some(decoder.clone());
+    capabilities.max_height = 2160;
+    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
+    capabilities.dynamic_ranges = vec![
+        crate::playback_control::DynamicRangePolicy::Hdr10,
+        crate::playback_control::DynamicRangePolicy::DolbyVision,
+    ];
+    capabilities.dual_player_preparation = true;
+    if profile81 && verified {
+        capabilities.platform = crate::playback_control::ClientPlatform::Android;
+        let mut first = request.clone();
+        first.supported_actions = None;
+        let (status, reply) = control_body(
+            control_local_inner(
+                &fixture.state,
+                &route,
+                first,
+                unix_ms().saturating_add(4_000),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        request.sequence += 1;
+    }
     let mut predecessor = staged_predecessor_recipe(&route);
     predecessor.decoder_caps = Some(decoder.clone());
     let ids = StagedSuccessorIds::mint();
@@ -1066,7 +1411,9 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         verified.then_some(StagedProcessingDelivery {
             dolby_vision_profile: profile81.then_some(8),
             fel: Some(true),
+            may_wait_for_private_runway: false,
         }),
+        None,
     )
     .await;
     assert_eq!(outcome, PreparationStageOutcome::Staged);
@@ -1104,6 +1451,17 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
     );
     let stored: serde_json::Value =
         serde_json::from_str(&successor.response_json).expect("raw durable StartResponse");
+    if profile81 && verified {
+        assert_eq!(
+            stored[super::PREPARED_PLAYLIST_SHAPE_FIELD],
+            super::PREPARED_SINGLE_VARIANT_SHAPE,
+            "automatic processing stages the Android wrapper from the accepted predecessor platform"
+        );
+        assert!(start.playlist_url.ends_with(&format!(
+            "?native={}",
+            crate::media_sessions::PREPARED_VOD_NATIVE_MODE
+        )));
+    }
     let enhancement: plurx_core::playback::enhancement::PlaybackEnhancement =
         serde_json::from_value(stored["enhancement"].clone())
             .expect("persisted DV enhancement metadata");
@@ -1118,19 +1476,55 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         enhancement.requires_effective_processing,
         !verified || !profile81
     );
-    let mut request = control_request(route.incarnation_id.clone());
-    request.supported_actions = Some(vec![
-        crate::playback_control::PREPARE_REPLACEMENT_ACTION.to_owned(),
-    ]);
-    let capabilities = request.capabilities.as_mut().expect("dynamic capabilities");
-    capabilities.decoder_caps = Some(decoder);
-    capabilities.max_height = 2160;
-    capabilities.codecs = vec![crate::playback_control::CodecPolicy::Hevc];
-    capabilities.dynamic_ranges = vec![
-        crate::playback_control::DynamicRangePolicy::Hdr10,
-        crate::playback_control::DynamicRangePolicy::DolbyVision,
-    ];
-    capabilities.dual_player_preparation = true;
+    // The exact processed recipe and proof from this staging can upgrade
+    // the named ordinary Auto recipe at the same rung, but without a live
+    // FEL witness the actual offer must leave the transition absent.
+    let mut named_predecessor = serialized.clone();
+    let incumbent = &mut named_predecessor
+        .candidate_catalog
+        .as_mut()
+        .expect("staged candidate catalog")
+        .candidate;
+    incumbent.recipe_digest = [0x8b; 32];
+    incumbent.id = CandidateId::for_recipe_digest(incumbent.recipe_digest);
+    incumbent.route = CandidateRoute::Remux;
+    incumbent.processed_dv = false;
+    let incumbent_id = incumbent.id;
+    named_predecessor.candidate_id = Some(incumbent_id);
+    let effective = crate::playback_control::EffectiveSelection::from_recipe(
+        &serialized,
+        start.height,
+        start.delivered_dynamic_range.clone(),
+    );
+    let transition = super::control::processed_candidate_transition(
+        &named_predecessor,
+        &serialized,
+        &effective,
+        expected_profile,
+        Some(&enhancement),
+    );
+    if profile81 && verified {
+        let transition = transition.expect("verified same-rung processed upgrade");
+        assert_eq!(transition.predecessor_candidate_id, incumbent_id);
+        assert_eq!(Some(transition.successor_candidate.id), effective.candidate_id);
+        assert_ne!(transition.successor_candidate.id, incumbent_id);
+        let mut different_rung = named_predecessor.clone();
+        different_rung
+            .candidate_catalog
+            .as_mut()
+            .expect("same-title candidate catalogue")
+            .candidate
+            .target_height = 1080;
+        assert!(super::control::processed_candidate_transition(
+            &different_rung, &serialized, &effective, expected_profile, Some(&enhancement),
+        ).is_none());
+        assert!(super::control::processed_candidate_transition(
+            &named_predecessor, &serialized, &effective, expected_profile, None,
+        ).is_none());
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    } else {
+        assert!(transition.is_none());
+    }
     let (status, offer) = control_body(
         control_local_inner(
             &fixture.state,
@@ -1158,6 +1552,7 @@ async fn staged_processing_delivery_round_trip(profile81: bool, verified: bool) 
         offer["action"]["enhancement"].is_null(),
         "unprimed staging has no attached successor owner and cannot revive persisted enhancement metadata"
     );
+    assert!(offer["action"]["processed_transition"].is_null());
 
     // The served-window report must bind to the staged generation AND its
     // authoritative delivered carrier when public control projects the owner

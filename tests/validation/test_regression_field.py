@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import os
+import sys
+from unittest import mock
 from pathlib import Path
 import subprocess
 import tempfile
@@ -144,8 +148,8 @@ class RegressionFieldCase(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            (root / ".github" / "workflows").mkdir(parents=True)
-            (root / ".github" / "workflows" / "main-fast-lane.yml").write_text(
+            (root / ".forgejo" / "workflows").mkdir(parents=True)
+            (root / ".forgejo" / "workflows" / "main-fast-lane.yml").write_text(
                 textwrap.dedent(
                     """\
                     jobs:
@@ -179,7 +183,7 @@ class RegressionFieldCase(unittest.TestCase):
         self.assertIn("tests/operations", directories)
         self.assertIn("tests/playback/web-policy.test.js", files)
         lane = (
-            REPO_ROOT / ".github" / "workflows" / "main-fast-lane.yml"
+            REPO_ROOT / ".forgejo" / "workflows" / "main-fast-lane.yml"
         ).read_text(encoding="utf-8")
         from validation.main_preflight_adoption import NODE, run_commands
 
@@ -250,8 +254,8 @@ class RegressionFieldCase(unittest.TestCase):
                 encoding="utf-8",
             )
             (root / "app.py").write_text("A = 1\n", encoding="utf-8")
-            (root / ".github" / "workflows").mkdir(parents=True)
-            (root / ".github" / "workflows" / "main-fast-lane.yml").write_text(
+            (root / ".forgejo" / "workflows").mkdir(parents=True)
+            (root / ".forgejo" / "workflows" / "main-fast-lane.yml").write_text(
                 "jobs:\n  preflight:\n    steps:\n      - run: python3 -m unittest discover -s tests\n",
                 encoding="utf-8",
             )
@@ -310,7 +314,7 @@ class RegressionFieldCase(unittest.TestCase):
         sets the boundary -- and must not block anyone before it.
         """
 
-        lane = (REPO_ROOT / ".github" / "workflows" / "main-fast-lane.yml").read_text(
+        lane = (REPO_ROOT / ".forgejo" / "workflows" / "main-fast-lane.yml").read_text(
             encoding="utf-8"
         )
         # The field is checked by the lane's first job, `paperwork`, which
@@ -331,6 +335,73 @@ class RegressionFieldCase(unittest.TestCase):
             "validation/merge-errata.toml's enforce_after and the lane step's "
             "continue-on-error must change together",
         )
+
+
+class PrDescriptionTransportCase(unittest.TestCase):
+    def test_large_unicode_event_body_reaches_real_validator_without_exec_environment_payload(self):
+        from validation.regression_field import description_from_environment
+
+        field = "Regression-Test: tests/validation/test_regression_field.py::test_a_field_naming_a_test_this_tree_defines_passes"
+        body = "λ" * 150_000 + "\n" + field + "\n" + field + "\n"
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps({"pull_request": {"body": body, "title": "fix(ci): event title"}}),
+                             encoding="utf-8")
+            env = {k: v for k, v in os.environ.items() if k not in {"PR_BODY", "PR_BASE_SHA", "PR_HEAD_SHA", "PR_TITLE"}}
+            env.update(PR_BODY_FROM_EVENT="1", GITHUB_EVENT_PATH=str(event))
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(description_from_environment(), body)
+            result = subprocess.run([sys.executable, "-m", "validation.regression_field", "--landing-lines"],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, field + "\n" + field + "\n")
+            self.assertNotIn("PR_BODY", env)
+            validation = subprocess.run([sys.executable, "-m", "validation.regression_field"],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(validation.returncode, 0, validation.stderr)
+            self.assertIn("pull request subject prefix: 'fix(ci)'", validation.stdout)
+
+    def test_selected_event_body_fails_closed_for_missing_or_malformed_payload(self):
+        from validation.regression_field import description_from_environment
+
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            with mock.patch.dict(os.environ, {"PR_BODY_FROM_EVENT": "1", "GITHUB_EVENT_PATH": str(event)}, clear=True):
+                with self.assertRaises(OSError): description_from_environment()
+                for payload in ["not JSON", "[]", '{}', '{"pull_request":{"body":7}}']:
+                    event.write_text(payload, encoding="utf-8")
+                    with self.assertRaises(ValueError): description_from_environment()
+                event.write_text('{"pull_request":{"body":null}}', encoding="utf-8")
+                self.assertEqual(description_from_environment(), "")
+            with mock.patch.dict(os.environ, {"PR_BODY_FROM_EVENT": "1"}, clear=True):
+                with self.assertRaises(ValueError): description_from_environment()
+
+    def test_explicit_environment_body_remains_verbatim_and_event_loading_is_opt_in(self):
+        from validation.regression_field import description_from_environment
+
+        with mock.patch.dict(os.environ, {"PR_BODY": "actual\nfields", "PR_BODY_FROM_EVENT": "1", "GITHUB_EVENT_PATH": "/missing"}, clear=True):
+            self.assertEqual(description_from_environment(), "actual\nfields")
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": "/missing"}, clear=True):
+            self.assertEqual(description_from_environment(), "")
+
+    def test_all_pr_description_consumers_select_event_file_instead_of_large_environment_value(self):
+        for name in ("paperwork.yml", "main-fast-lane.yml"):
+            with self.subTest(workflow=name):
+                source = (REPO_ROOT / ".forgejo" / "workflows" / name).read_text(encoding="utf-8")
+                self.assertNotIn("github.event.pull_request.body", source)
+                self.assertNotIn("PR_TITLE:", source)
+                step = source.split("- name: Check index rows, release counters, names and Regression-Test fields", 1)[1]
+                step = step.split("\n      - ", 1)[0]
+                self.assertIn("scripts/paperwork", step)
+                self.assertIn("--body-env", step)
+                # main-fast-lane.yml is owned by main's reviewed HARNESS pin
+                # (validation/nextest_shard_continuation.py) and must stay
+                # byte-equal to main; it reads the event file through
+                # pr_event's default path. The fail-closed opt-in is
+                # paperwork.yml's.
+                if name == "paperwork.yml":
+                    self.assertIn('PR_BODY_FROM_EVENT: "1"', step)
+
 
 
 if __name__ == "__main__":

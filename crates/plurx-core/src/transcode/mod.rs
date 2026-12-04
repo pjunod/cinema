@@ -17,6 +17,8 @@ mod decode;
 pub mod decoder_inventory;
 mod dolby;
 pub mod dv_fel_qualification;
+pub mod dv_m7_receipt;
+pub mod dv_m7_scoring;
 pub mod dv_processing;
 pub mod dv_refit;
 pub mod dv_refit_serve;
@@ -24,6 +26,7 @@ pub mod dv_refit_title;
 pub mod dvconvert;
 mod encoder;
 mod enhancement_rate;
+pub mod hdr10plus_scan;
 pub mod health;
 pub mod hevc_census;
 mod hevc_scan;
@@ -32,7 +35,12 @@ pub mod manifest;
 mod pipeline;
 pub mod progress;
 mod recipe;
+pub mod rolling_hdr10plus;
+pub mod split_master;
+pub mod truehd;
 mod vod;
+mod vod_copy_layout;
+pub mod vod_hdr10plus;
 
 pub use avc_qualification::QualifiedSdrAvc;
 pub use decode::{
@@ -74,15 +82,18 @@ pub use macos::{
 };
 pub use pipeline::{Pipeline, ReconstructedPqInput, CANDIDATES as PIPELINE_CANDIDATES};
 pub use recipe::{PipelineDigest, Recipe, CACHE_RECIPE_VERSION};
+pub(crate) use vod::VOD_AAC_MAX_SEGMENT_TICKS;
 pub use vod::{
     vod_audio_anchor, vod_completed_reconstructed_pipe_args, vod_pipe_args,
     vod_pipe_args_with_reorder, vod_pipe_args_with_source_clock, vod_reconstructed_pipe_args,
     vod_reconstructed_video_origin, vod_shared_audio_args, vod_shared_audio_plan,
-    VodCopyVideoRendition, VodFrameGrid, VodPresentationFamily, VodRenditionBandwidth,
-    VodSharedAudioRecipe, VodSharedAudioRendition, VodSourceClock, VodSplitCopyFamily,
-    VodSplitSoundtrack, VodVideoFamily, VodVideoRung, VOD_AAC_FRAME_SAMPLES, VOD_AUDIO_RATE,
-    VOD_HEVC_SAMPLE_ENTRY, VOD_SHARED_AUDIO_CPU_THREADS,
+    vod_split_media_playlist, VodCopyVideoRendition, VodFrameGrid, VodPresentationFamily,
+    VodRenditionBandwidth, VodSharedAudioRecipe, VodSharedAudioRendition, VodSourceAudio,
+    VodSourceClock, VodSplitCopyFamily, VodSplitSoundtrack, VodVideoFamily, VodVideoRung,
+    VOD_AAC_FRAME_SAMPLES, VOD_AUDIO_RATE, VOD_HEVC_SAMPLE_ENTRY, VOD_SHARED_AUDIO_CPU_THREADS,
 };
+
+pub use vod_copy_layout::{VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity};
 
 use crate::domain::MediaFile;
 use std::path::PathBuf;
@@ -493,6 +504,7 @@ pub struct CopyVideoOptions {
     promote_hevc_parameter_sets: bool,
     dv_convert: bool,
     dv_refit_digest: Option<[u8; 32]>,
+    hdr10plus_generated_digest: Option<[u8; 32]>,
     retain_hevc_parameter_sets: bool,
     packet_clock_timescale: Option<u32>,
 }
@@ -505,6 +517,7 @@ impl CopyVideoOptions {
             promote_hevc_parameter_sets: false,
             dv_convert: false,
             dv_refit_digest: None,
+            hdr10plus_generated_digest: None,
             retain_hevc_parameter_sets: false,
             packet_clock_timescale: None,
         }
@@ -582,6 +595,7 @@ impl CopyVideoOptions {
         }
         if convert {
             self.preserve_dolby_vision = true;
+            self.hdr10plus_generated_digest = None;
         }
         self
     }
@@ -599,6 +613,25 @@ impl CopyVideoOptions {
 
     pub const fn dolby_vision_refit(self) -> Option<[u8; 32]> {
         self.dv_refit_digest
+    }
+
+    /// Write the per-shot HDR10+ a Dolby Vision title's scan generated
+    /// (`store::hdr10plus_generated`) into a stripped copy's samples, for a
+    /// display with no known peak. Only a stripping copy takes it: one that
+    /// keeps or converts the RPUs is Dolby Vision, not HDR10. Like the refit
+    /// digest it is an output-affecting fact, so it reaches the index
+    /// identity and gives the carrying copy its own index.
+    pub const fn with_hdr10plus_generated(mut self, digest: Option<[u8; 32]>) -> Self {
+        self.hdr10plus_generated_digest = if self.preserve_dolby_vision || self.dv_convert {
+            None
+        } else {
+            digest
+        };
+        self
+    }
+
+    pub const fn hdr10plus_generated(self) -> Option<[u8; 32]> {
+        self.hdr10plus_generated_digest
     }
 
     pub fn from_probe(
@@ -827,8 +860,51 @@ pub enum ToneMap {
 pub struct SubtitleBurn {
     /// 0-based index among the file's subtitle streams.
     pub subtitle_index: i64,
-    /// Whether the sub is a bitmap format (PGS/VobSub) → overlay, vs text.
+    /// Whether the sub is a bitmap format (PGS/VobSub/DVB) → overlay, vs text.
     pub bitmap: bool,
+}
+
+/// A burn was asked for a subtitle no filter graph can draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndeliverableSubtitle {
+    /// The scanned codec name, for the refusal's message.
+    pub codec: String,
+}
+
+impl std::fmt::Display for UndeliverableSubtitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the selected subtitle ({}) cannot be shown: this server has no decoder for it",
+            self.codec
+        )
+    }
+}
+
+impl SubtitleBurn {
+    /// The one way production code turns a selected track into a burn.
+    ///
+    /// The graph is chosen by the shared [`crate::tracks::SubtitleKind`]:
+    /// bitmaps (PGS included) are composited with `overlay`, text is drawn
+    /// with libass, and a codec of neither kind is refused here — once — so
+    /// no caller can build a libass filter over an image stream or a graph
+    /// over a stream nothing decodes.
+    pub fn for_codec(subtitle_index: i64, codec: &str) -> Result<Self, UndeliverableSubtitle> {
+        use crate::tracks::SubtitleKind;
+        let bitmap = match crate::tracks::subtitle_kind(codec) {
+            SubtitleKind::Pgs | SubtitleKind::Bitmap => true,
+            SubtitleKind::NativeText | SubtitleKind::Text | SubtitleKind::StyledText => false,
+            SubtitleKind::Undeliverable => {
+                return Err(UndeliverableSubtitle {
+                    codec: codec.to_owned(),
+                })
+            }
+        };
+        Ok(Self {
+            subtitle_index,
+            bitmap,
+        })
+    }
 }
 
 /// Everything needed to build a transcode command.
@@ -894,6 +970,23 @@ pub struct TranscodeOptions {
     /// to a viewer — and on any one box the same workload computes the same
     /// budget anyway.
     pub software_threads: Option<u32>,
+}
+
+impl TranscodeOptions {
+    /// Requested capacities of path/string values retained by the options.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .subtitle_file
+            .as_ref()
+            .map_or(0, std::path::PathBuf::capacity);
+        if let Some(audio) = &self.audio {
+            bytes = bytes.checked_add(audio.requested_heap_bytes()?)?;
+        }
+        if let Some(policy) = &self.strict_dolby {
+            bytes = bytes.checked_add(policy.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
 }
 
 /// Attempt-local values consumed by the HLS command builder after semantic
@@ -1699,6 +1792,51 @@ pub fn hls_args(plan: &ResolvedTranscode, execution: &TranscodeExecution) -> Vec
 /// Explicit name retained so core unit tests can exercise the plan builder
 /// while their baseline-only helper keeps freezing the pre-M2 token vectors.
 pub fn hls_args_for_plan(plan: &ResolvedTranscode, execution: &TranscodeExecution) -> Vec<String> {
+    rolling_args_for_plan(plan, execution, RollingMuxer::Hls)
+}
+
+/// The rolling fMP4 re-encode recipe for a fixture title, without a resolved
+/// plan: the same builder, the same timestamps and muxer flags.
+#[cfg(any(test, feature = "fixtures"))]
+pub fn fixture_rolling_fmp4_args(
+    source: &MediaFile,
+    encoder: Encoder,
+    options: &TranscodeOptions,
+) -> Vec<String> {
+    hls_args_inner(
+        Some(source),
+        &source.path.to_string_lossy(),
+        encoder,
+        options,
+        Pacing::unpaced(),
+        "unused",
+        Some(false),
+        None,
+        DiagnosticLogging::Legacy,
+        RollingMuxer::FragmentedMp4,
+    )
+}
+
+/// Preserve the admitted movie graph and keyframe cadence while sending whole
+/// fMP4 fragments to the rolling writer, which owns HLS publication.
+pub fn rolling_fmp4_pipe_args(
+    plan: &ResolvedTranscode,
+    execution: &TranscodeExecution,
+) -> Vec<String> {
+    rolling_args_for_plan(plan, execution, RollingMuxer::FragmentedMp4)
+}
+
+#[derive(Clone, Copy)]
+enum RollingMuxer {
+    Hls,
+    FragmentedMp4,
+}
+
+fn rolling_args_for_plan(
+    plan: &ResolvedTranscode,
+    execution: &TranscodeExecution,
+    muxer: RollingMuxer,
+) -> Vec<String> {
     let media = plan.options();
     let options = TranscodeOptions {
         output_codec: media.output_codec,
@@ -1732,6 +1870,7 @@ pub fn hls_args_for_plan(plan: &ResolvedTranscode, execution: &TranscodeExecutio
         None,
         Some(plan),
         execution.diagnostics,
+        muxer,
     )
 }
 
@@ -1754,6 +1893,7 @@ fn hls_args_with_compatibility(
         Some(force_software_decode),
         None,
         DiagnosticLogging::Legacy,
+        RollingMuxer::Hls,
     )
 }
 
@@ -1768,6 +1908,7 @@ fn hls_args_inner(
     legacy_force_software_decode: Option<bool>,
     plan: Option<&ResolvedTranscode>,
     diagnostics: DiagnosticLogging,
+    muxer: RollingMuxer,
 ) -> Vec<String> {
     let source_path = source_path.to_owned();
     let mut args: Vec<String> = vec![
@@ -2172,6 +2313,24 @@ fn hls_args_inner(
             args.push("-ar".into());
             args.push(crate::playback::audio::AUDIO_SAMPLE_RATE.to_string());
         }
+    }
+
+    if matches!(muxer, RollingMuxer::FragmentedMp4) {
+        // A rolling child begins at the held seek's decode origin. Each
+        // projected track inherits that clock, with no per-track edit list.
+        args.extend(
+            [
+                "-use_editlist",
+                "0",
+                "-movflags",
+                "+empty_moov+delay_moov+default_base_moof+frag_keyframe+write_colr",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]
+            .map(str::to_owned),
+        );
+        return args;
     }
 
     // Start the MPEG-TS timeline at zero.
@@ -2967,6 +3126,10 @@ pub fn copy_mp4_carries_audio_codec(codec: &str) -> bool {
     !matches!(codec.to_ascii_lowercase().as_str(), "truehd" | "mlp")
 }
 
+fn truehd_copy(audio: Option<&crate::playback::audio::AudioDelivery>) -> bool {
+    audio.and_then(crate::playback::audio::AudioDelivery::muxed_fmp4_copy_codec) == Some("truehd")
+}
+
 pub fn copy_pipe_args(
     source: &MediaFile,
     start_seconds: f64,
@@ -3023,6 +3186,9 @@ pub fn copy_pipe_args_with_audio_delivery(
         video,
         audio,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output(&mut args, "pipe:1");
     args
 }
@@ -3176,6 +3342,9 @@ fn copy_pipe_args_with_index_measurement_timeline(
         audio,
         CopyAudioOffsetMode::SingleInputPacketTimestamps,
     );
+    if truehd_copy(audio) {
+        args.extend(["-strict".to_owned(), "experimental".to_owned()]);
+    }
     append_copy_mp4_output_with_timeline(&mut args, "pipe:1", timeline);
     if args.iter().filter(|arg| arg.as_str() == "-i").count() != 1 {
         return Err("index measurement requires a single production input");
@@ -3415,6 +3584,13 @@ pub fn hls_copy_args_with_audio_delivery(
         dolby_vision,
         audio,
     );
+
+    if truehd_copy(audio) {
+        args.extend([
+            "-hls_segment_options".to_owned(),
+            "strict=experimental".to_owned(),
+        ]);
+    }
 
     // fMP4 HLS. Segments split at existing keyframes (copy can't force them), so
     // a normally-GOP'd source segments cleanly; the init segment is `init.mp4`.

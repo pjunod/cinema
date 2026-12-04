@@ -316,6 +316,8 @@ pub(super) fn valid_start_request() -> RemoteStartRequest {
         library_channel: None,
         request: SessionRequest {
             split_audio: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             source_telemetry: None,
             dv_processing_destination: None,
             retain_output: None,
@@ -347,6 +349,91 @@ pub(super) fn valid_start_request() -> RemoteStartRequest {
             transport: None,
         },
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn remote_adaptive_replay_cannot_register_missing_original_or_mint_a_window() {
+    use plurx_core::store::adaptive_resource_attempts::{
+        AttemptClaim, AttemptKey, MutationContext, RequestBinding, RequestKey,
+    };
+    let state = crate::http::internal_media_sessions::output_capture_test_state();
+    let recipe = valid_start_request();
+    let request_key = RequestKey {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        request_incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let attempt_id = uuid::Uuid::new_v4();
+    let claim = AttemptClaim {
+        context: MutationContext {
+            operation_id: uuid::Uuid::new_v4(),
+            expected_request_sequence: 0,
+            expected_attempt_sequence: 0,
+            now_ms: unix_ms(),
+        },
+        binding: RequestBinding {
+            version: 1,
+            key: request_key.clone(),
+            principal: recipe.principal.clone(),
+            request_fingerprint: "a".repeat(64),
+            playback_id: recipe.request.playback_id.clone(),
+            recovery_epoch: uuid::Uuid::new_v4(),
+            planning_generation: 1,
+            planning_source_digest: "b".repeat(64),
+            source_scope: None,
+            settings_digest: "c".repeat(64),
+            intent_digest: "d".repeat(64),
+            original_deadline_ms: unix_ms().saturating_add(60_000),
+            expected_predecessor_incarnation_id: None,
+            expected_predecessor_owner_epoch: None,
+            expected_desired_revision: None,
+        },
+        key: AttemptKey {
+            request: request_key,
+            attempt_id,
+            route_incarnation_id: uuid::Uuid::parse_str(&recipe.incarnation_id).expect("route"),
+            session_id: uuid::Uuid::new_v4(),
+            worker_node_id: state.node_id.clone(),
+            owner_epoch: 1,
+            ordinal: 1,
+        },
+        worker_instance_id: uuid::Uuid::new_v4(),
+        serving_generation: 0,
+        domains: vec!["processing:test-node".into()],
+    };
+    claim
+        .validate()
+        .expect("well-formed control claim; not a native permit");
+    let request = AdaptiveAttemptPrepareV1 {
+        purpose: AdaptivePreparePurpose::Create,
+        version: ADAPTIVE_ATTEMPT_VERSION,
+        claim,
+        recipe,
+    };
+    assert!(request.is_valid());
+    for _ in 0..2 {
+        assert_eq!(
+            state
+                .transcode
+                .adaptive_attempt_local_status(attempt_id)
+                .await,
+            "not_registered"
+        );
+        assert!(state
+            .transcode
+            .replay_registered_adaptive_prepare(&request)
+            .await
+            .expect("read-only original registry lookup")
+            .is_none());
+        assert_eq!(
+            state
+                .transcode
+                .adaptive_attempt_local_status(attempt_id)
+                .await,
+            "not_registered"
+        );
+    }
+    state.shutdown.cancel();
 }
 
 #[test]
@@ -549,6 +636,10 @@ fn remote_prepare_names_only_an_exact_reserved_identity() {
 fn valid_start_response() -> RemoteStartResponse {
     let session_id = "00000000-0000-4000-8000-0000000000b1".to_owned();
     RemoteStartResponse {
+        hdr10plus_carried: None,
+        hdr10plus_generated: None,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         processed_fel: None,
         processed_dv_profile: None,
         retained_output: None,
@@ -569,11 +660,48 @@ fn valid_start_response() -> RemoteStartResponse {
 }
 
 #[test]
+fn rolling_split_layout_is_bound_to_the_issued_master_and_durable_takeover() {
+    use crate::transcode::RollingHlsLayout;
+    let layout = RollingHlsLayout::SplitV1 {
+        video: "a".repeat(64),
+        audio: "b".repeat(64),
+        audio_index: 3,
+    };
+    let mut response = valid_start_response();
+    response.vod = false;
+    response.control_lease_timeout_ms = crate::playback_control::ROLLING_LEASE_TIMEOUT_MS;
+    response.rolling_hls_layout = Some(layout.clone());
+    assert!(
+        !response.is_valid(),
+        "split cannot advertise the scalar root"
+    );
+    response.playlist_url = format!("/api/v1/hls/{}/master.m3u8", response.session_id);
+    assert!(response.is_valid());
+    response.vod = true;
+    assert!(!response.is_valid(), "rolling layouts are not VOD verdicts");
+
+    let mut durable = valid_start_request();
+    assert!(durable.is_valid());
+    durable.request.rolling_hls_layout = Some(layout.clone());
+    assert!(
+        !durable.is_valid(),
+        "only the owner can issue a rolling layout"
+    );
+    assert!(takeover_recipe_is_valid(&durable));
+    let encoded = serde_json::to_vec(&durable).expect("rolling recipe serializes");
+    let recovered: RemoteStartRequest = serde_json::from_slice(&encoded).expect("rolling recipe");
+    assert_eq!(recovered.request.rolling_hls_layout, Some(layout));
+    durable.protocol_version -= 1;
+    assert!(!takeover_recipe_is_valid(&durable));
+}
+
+#[test]
 fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let body = serde_json::to_vec(&valid_start_response()).expect("start response JSON");
     let created = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::CREATED,
         body: body.clone(),
@@ -588,6 +716,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let recovered = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::ALREADY_REPORTED,
         body: body.clone(),
@@ -605,6 +734,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let legacy = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::OK,
         body: serde_json::to_vec(&legacy_info).expect("legacy start response JSON"),
@@ -743,6 +873,53 @@ fn relay_resource_deadlines_are_bounded_by_the_public_request_class() {
         playlist.owner_budget_at(now),
         Some(RELAY_PLAYLIST_MAX_LIFETIME)
     );
+    for (name, budget) in [
+        ("prepared.m3u8", RELAY_PLAYLIST_MAX_LIFETIME),
+        ("prepared-seg00000.vtt", RELAY_SHORT_MAX_LIFETIME),
+    ] {
+        let request = relay_request(
+            RelayResource::SubtitleSegment {
+                index: 0,
+                segment: name.into(),
+            },
+            now + 60_000,
+        );
+        assert_eq!(request.transport_budget_at(now), Some(budget));
+    }
+    for ms in [0, 1125, i64::MAX] {
+        let name = format!("prepared-video-{ms}.m3u8");
+        assert_eq!(prepared_video_relay_anchor(&name), Some(ms));
+        let request = relay_request(RelayResource::Segment { segment: name }, now + 60_000);
+        assert!(request.deadline_is_plausible_at(now));
+        assert_eq!(
+            request.transport_budget_at(now),
+            Some(RELAY_PLAYLIST_MAX_LIFETIME)
+        );
+    }
+    for name in [
+        "prepared-video.m3u8",
+        "prepared-video-.m3u8",
+        "prepared-video-01.m3u8",
+        "prepared-video-+1.m3u8",
+        "prepared-video--1.m3u8",
+        "prepared-video-１.m3u8",
+        "prepared-video-9223372036854775808.m3u8",
+        "prepared-video-1.m3u8?x=2",
+        "seg00001.ts",
+    ] {
+        assert_eq!(prepared_video_relay_anchor(name), None);
+        let request = relay_request(
+            RelayResource::Segment {
+                segment: name.into(),
+            },
+            now + 60_000,
+        );
+        assert!(!request.deadline_is_plausible_at(now));
+        assert_eq!(
+            request.transport_budget_at(now),
+            Some(RELAY_SEGMENT_MAX_LIFETIME)
+        );
+    }
     let segment = relay_request(
         RelayResource::Segment {
             segment: "segment-1.m4s".to_owned(),
@@ -1933,6 +2110,58 @@ fn eligible_recipe(route: &MediaSessionRoute) -> RemoteStartRequest {
     serde_json::from_str(&route.recipe_json).expect("the eligible fixture parses")
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_deferred_fel_preserves_incumbent_raster_and_requires_a_new_processed_candidate() {
+    use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+    use plurx_core::transcode::dv_processing::DvDestination;
+
+    let mut request = valid_start_request().request;
+    request.dv_processing_destination = Some(DvDestination::Profile81);
+    request.hdr10 = true;
+    request.kind = SessionKind::Transcode { height: 2160 };
+    let incumbent = QualityCandidate {
+        id: CandidateId::for_recipe_digest([1; 32]),
+        recipe_digest: [1; 32],
+        route: CandidateRoute::Remux,
+        planned_codec: Some("hevc".into()),
+        processed_dv: false,
+        normalized_geometry: false,
+        width: 3840,
+        height: 2160,
+        target_height: 2160,
+        average_bps: None,
+        peak_bps: None,
+        grade: OutputGrade::Hdr10,
+        decoder_compatible: true,
+        complete_cache: false,
+        sustainable: false,
+    };
+    let mut actual = QualityCandidate {
+        id: CandidateId::for_recipe_digest([2; 32]),
+        recipe_digest: [2; 32],
+        route: CandidateRoute::Encode,
+        processed_dv: true,
+        average_bps: Some(24_000_000),
+        peak_bps: Some(30_000_000),
+        sustainable: true,
+        ..incumbent.clone()
+    };
+    assert!(deferred_fel_output_matches(&request, &incumbent, &actual));
+    assert!(!deferred_fel_output_matches(
+        &request, &incumbent, &incumbent
+    ));
+
+    actual.target_height = 1080;
+    assert!(!deferred_fel_output_matches(&request, &incumbent, &actual));
+    actual.target_height = 2160;
+    actual.width = 4000;
+    assert!(!deferred_fel_output_matches(&request, &incumbent, &actual));
+    actual.width = 3840;
+    actual.peak_bps = None;
+    assert!(!deferred_fel_output_matches(&request, &incumbent, &actual));
+}
+
 /// §7.3 requires a candidate to prove the source snapshot rather than
 /// assume a replicated row implies a mount. A session whose file row could
 /// not be read at creation records an impossible `0/0` snapshot, so it is
@@ -2879,6 +3108,98 @@ fn service_vod_only_policy_survives_worker_and_durable_recipe_without_native_ide
 }
 
 #[test]
+fn split_vod_worker_seals_the_owner_layout_and_legacy_recipes_keep_their_shape() {
+    use crate::transcode::{VodCopyLayout, VodSoundtrackIdentity, VodSplitVideoIdentity};
+
+    let mut request = valid_start_request();
+    request.request.kind = SessionKind::Copy {
+        aac: false,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    request.request.split_audio = true;
+    let legacy_protocol = 13;
+    request.protocol_version = legacy_protocol;
+    let legacy = serde_json::to_value(&request).expect("legacy envelope");
+    assert!(legacy["request"].get("vod_copy_layout").is_none());
+    let legacy: RemoteStartRequest = serde_json::from_value(legacy).expect("legacy durable recipe");
+    assert!(legacy.request.split_audio);
+    assert_eq!(legacy.request.vod_copy_layout, None);
+    assert!(!legacy.is_valid(), "legacy worker is a different cohort");
+
+    request.protocol_version = crate::media_pool::PROTOCOL_VERSION;
+    request.request.prepare_vod_copy_layout();
+    assert_eq!(
+        request.request.vod_copy_layout,
+        Some(VodCopyLayout::PendingV1)
+    );
+    assert!(request.is_valid());
+    let mut fallback = request.request.clone();
+    assert!(fallback.seal_vod_copy_layout(Some(VodCopyLayout::Muxed), true));
+    assert!(!fallback.split_audio);
+    assert!(fallback.vod_copy_layout_valid());
+
+    let copied = VodCopyLayout::SplitV1 {
+        video: VodSplitVideoIdentity {
+            rendition_id: "a".repeat(64),
+            index_key: Some(format!("copy-index-v3:{}", "b".repeat(64))),
+        },
+        soundtracks: (0..4)
+            .map(|source_index| VodSoundtrackIdentity {
+                source_index,
+                rendition_id: format!("{source_index:064x}"),
+                init_id: "c".repeat(64),
+                source_copy: source_index != 0,
+                prepared_truehd: None,
+            })
+            .collect(),
+    };
+    let mut response = valid_start_response();
+    response.kind = request.request.kind;
+    response.vod_copy_layout = Some(copied.clone());
+    assert!(
+        !response.is_valid(),
+        "a split receipt requires a master URL"
+    );
+    response.playlist_url = format!("/api/v1/hls/{}/master.m3u8", response.session_id);
+    assert!(response.is_valid());
+    assert!(request
+        .request
+        .seal_vod_copy_layout(response.vod_copy_layout.clone(), true));
+    assert!(request.request.split_audio);
+    let recovered: RemoteStartRequest =
+        serde_json::from_value(serde_json::to_value(&request).expect("sealed recipe JSON"))
+            .expect("sealed recipe reopens");
+    assert_eq!(recovered.request.vod_copy_layout, Some(copied));
+    assert!(!request
+        .request
+        .seal_vod_copy_layout(Some(VodCopyLayout::Muxed), true));
+    if let Some(VodCopyLayout::SplitV1 { video, .. }) = &mut response.vod_copy_layout {
+        video.index_key = None;
+    }
+    assert!(
+        response.is_valid(),
+        "local indexes have no shared cache key"
+    );
+    if let Some(VodCopyLayout::SplitV1 { video, .. }) = &mut response.vod_copy_layout {
+        video.index_key = Some("b".repeat(64));
+    }
+    assert!(response.is_valid(), "v2 uses the bare shared cache key");
+    if let Some(VodCopyLayout::SplitV1 { video, .. }) = &mut response.vod_copy_layout {
+        video.index_key = Some("copy-index-v3:../untrusted".to_owned());
+    }
+    assert!(!response.is_valid(), "malformed shared index key");
+    if let Some(VodCopyLayout::SplitV1 { video, .. }) = &mut response.vod_copy_layout {
+        video.index_key = None;
+    }
+    if let Some(VodCopyLayout::SplitV1 { soundtracks, .. }) = &mut response.vod_copy_layout {
+        soundtracks.push(soundtracks[0].clone());
+    }
+    assert!(!response.is_valid(), "duplicate tracks cannot be sealed");
+}
+
+#[test]
 fn remote_start_contract_rejects_unfenced_or_noncanonical_inputs() {
     let request = valid_start_request();
     assert!(request.is_valid());
@@ -3117,6 +3438,7 @@ fn owner_answer(status: u16, body: &[u8]) -> PeerResponse {
     PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::from_u16(status).expect("status"),
         body: body.to_vec(),
@@ -3567,6 +3889,123 @@ async fn a_cache_hit_and_a_store_read_are_counted_separately() {
     }
 }
 
+/// The prune histogram counts entries the insertion walks at capacity. A
+/// lookup also removes a stale applied-view entry and updates the gauge
+/// before fetching its replacement.
+#[tokio::test]
+async fn each_route_sweep_counts_the_entries_it_walked_and_an_expired_lookup_lowers_the_gauge() {
+    use plurx_core::cluster::membership::MembershipManager;
+    use plurx_core::store::SqliteStore;
+
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let coordinator = MediaSessionCoordinator::new(MembershipManager::unavailable(), store);
+    let metrics = coordinator.route_cache_metrics();
+    let metric = |metrics: &RouteCacheMetrics, name: &str| -> u64 {
+        let exposition = metrics.prometheus();
+        let prefix = format!("{name} ");
+        exposition
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .unwrap_or_else(|| panic!("{name} missing in\n{exposition}"))
+            .parse()
+            .expect("integer sample")
+    };
+    let sum = "plurx_media_session_route_prune_entries_sum";
+    let entries = "plurx_media_session_route_cache_entries";
+    let id = |n: usize| format!("00000000-0000-4000-8000-{n:012x}");
+
+    for n in 0..MAX_ROUTE_CACHE_ENTRIES {
+        coordinator.cache_route(media_route(&id(n))).await;
+    }
+    assert_eq!(metric(&metrics, entries), MAX_ROUTE_CACHE_ENTRIES as u64);
+    assert_eq!(metric(&metrics, sum), 0, "no insertion walk below capacity");
+    let inserted = id(MAX_ROUTE_CACHE_ENTRIES);
+    coordinator.cache_route(media_route(&inserted)).await;
+    assert_eq!(metric(&metrics, sum), MAX_ROUTE_CACHE_ENTRIES as u64);
+
+    let queried = id(MAX_ROUTE_CACHE_ENTRIES + 1);
+    assert!(coordinator
+        .cache_queried_route_result(
+            &queried,
+            None,
+            coordinator.observed_now(),
+            coordinator.route_generation(&queried)
+        )
+        .await
+        .is_none());
+    assert_eq!(metric(&metrics, sum), 2 * MAX_ROUTE_CACHE_ENTRIES as u64);
+
+    let published = id(MAX_ROUTE_CACHE_ENTRIES + 2);
+    assert!(
+        coordinator
+            .cache_route_if_generation(
+                media_route(&published),
+                coordinator.route_generation(&published)
+            )
+            .await
+    );
+    assert_eq!(metric(&metrics, sum), 3 * MAX_ROUTE_CACHE_ENTRIES as u64);
+    assert_eq!(metric(&metrics, entries), MAX_ROUTE_CACHE_ENTRIES as u64);
+
+    let (coordinator, replica, _store) = super::route_view_tests::coordinator_over_replica(true);
+    let metrics = coordinator.route_cache_metrics();
+    assert!(coordinator.route(&id(1)).await.expect("lookup").is_none());
+    assert!(coordinator.route(&id(2)).await.expect("lookup").is_none());
+    assert_eq!(metric(&metrics, entries), 2);
+    replica.apply(media_route(&id(3)));
+    assert!(matches!(
+        coordinator.cached_route(&id(1), false).await,
+        CachedLookup::View
+    ));
+    assert_eq!(
+        metric(&metrics, entries),
+        1,
+        "stale lookup removes one entry"
+    );
+}
+
+/// A standalone Store is also the applied view. Concurrent misses use one
+/// local read, and the followers get the result within its observation lease.
+#[tokio::test]
+async fn concurrent_lookups_of_one_session_produce_one_store_read() {
+    use plurx_core::cluster::membership::MembershipManager;
+    use plurx_core::store::SqliteStore;
+
+    const LOOKUPS: u64 = 8;
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let coordinator = MediaSessionCoordinator::new(MembershipManager::unavailable(), store);
+    let metrics = coordinator.route_cache_metrics();
+    let (entered, gate) = coordinator.hold_route_store_for_test();
+    let session_id = "00000000-0000-4000-8000-0000000000d4";
+    let lookups = (0..LOOKUPS)
+        .map(|_| {
+            let coordinator = Arc::clone(&coordinator);
+            tokio::spawn(async move { coordinator.route(session_id).await })
+        })
+        .collect::<Vec<_>>();
+    tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        .await
+        .expect("the first reader entered the Store path");
+    for _ in 0..256 {
+        tokio::task::yield_now().await;
+    }
+    let shard = route_hash(session_id) % coordinator.route_queries.len();
+    assert!(coordinator.route_queries[shard].try_lock().is_err());
+    assert_eq!(metrics.lookups(RouteLookup::View), 0);
+    gate.close();
+    for lookup in lookups {
+        assert!(lookup
+            .await
+            .expect("lookup task")
+            .expect("lookup")
+            .is_none());
+    }
+    assert_eq!(metrics.lookups(RouteLookup::View), 1);
+    assert_eq!(metrics.lookups(RouteLookup::Observed), LOOKUPS - 1);
+    assert_eq!(metrics.lookups(RouteLookup::CacheHit), 0);
+    assert_eq!(metrics.lookups(RouteLookup::Store), 0);
+}
+
 /// The route-cache exposition has a fixed series count whatever traffic
 /// it has seen (no id, no path, no node in a label), and each lock
 /// bucket's `le` label is the bound it is counted against.
@@ -3955,6 +4394,8 @@ async fn relay_total_lifetime_fires_while_body_is_unpolled_and_backpressured() {
         Some(Arc::clone(&upstream_pulls)),
         None,
         None,
+        #[cfg(target_os = "linux")]
+        None,
     )
     .expect("build independently pumped relay");
 
@@ -4029,6 +4470,8 @@ async fn bounded_relay_rejects_declared_and_chunked_oversize_bodies() {
             None,
             None,
             Some(5),
+            #[cfg(target_os = "linux")]
+            None,
         ),
         Err(PeerTransportError::InvalidResponse)
     ));
@@ -4046,6 +4489,8 @@ async fn bounded_relay_rejects_declared_and_chunked_oversize_bodies() {
         None,
         None,
         Some(5),
+        #[cfg(target_os = "linux")]
+        None,
     )
     .expect("build bounded chunked relay");
     // HTTP framing may coalesce the source chunks before reqwest exposes
@@ -4055,6 +4500,100 @@ async fn bounded_relay_rejects_declared_and_chunked_oversize_bodies() {
         .await
         .expect_err("chunked body crosses the byte ceiling");
     assert!(error.to_string().contains("byte ceiling"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn relay_pump_observes_downstream_queue_and_upstream_body_deadlines_separately() {
+    let app = Router::new()
+        .route(
+            "/queue",
+            get(|| async {
+                Body::from_stream(
+                    stream::unfold(0, |index| async move {
+                        if index >= 4 {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Some((Ok::<_, Infallible>(Bytes::from_static(b"chunk")), index + 1))
+                    })
+                    .chain(stream::pending::<Result<Bytes, Infallible>>()),
+                )
+            }),
+        )
+        .route(
+            "/upstream",
+            get(|| async {
+                Body::from_stream(
+                    stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"first"))])
+                        .chain(stream::pending::<Result<Bytes, Infallible>>()),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind relay timing fixture");
+    let address = listener.local_addr().expect("relay fixture address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve relay timing fixture");
+    });
+    let client = reqwest::Client::new();
+    for blocked_leg in ["queue", "upstream"] {
+        let peer = client
+            .get(format!("http://{address}/{blocked_leg}"))
+            .send()
+            .await
+            .expect("request peer body");
+        let (completed, observed) = tokio::sync::oneshot::channel();
+        let response = relay_response_with_limits_observed(
+            peer,
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+            Some(completed),
+            None,
+            None,
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .expect("build timed relay body");
+        let mut body = response.into_body().into_data_stream();
+        if blocked_leg == "upstream" {
+            assert_eq!(
+                body.next()
+                    .await
+                    .expect("first body item")
+                    .expect("forwarded chunk"),
+                Bytes::from_static(b"first"),
+            );
+        }
+        // The queue fixture leaves the body unpolled. The upstream fixture
+        // drains its only chunk, so the next pull owns available queue space.
+        let observation = tokio::time::timeout(Duration::from_secs(2), observed)
+            .await
+            .expect("original pump observes its existing step deadline")
+            .expect("pump completion");
+        let (blocked, other) = if blocked_leg == "queue" {
+            (observation.downstream_queue, observation.upstream_body)
+        } else {
+            (observation.upstream_body, observation.downstream_queue)
+        };
+        assert!(blocked.waits > 0 && blocked.waited_micros > 0);
+        assert_eq!(blocked.no_progress_deadlines, 1);
+        assert_eq!(other.no_progress_deadlines, 0);
+        assert_eq!(observation.network_capacity_bytes_per_second, None);
+        let error = body
+            .next()
+            .await
+            .expect("terminal body item")
+            .expect_err("timeout");
+        assert_eq!(
+            error.to_string().contains("downstream"),
+            blocked_leg == "queue"
+        );
+    }
     server.abort();
 }
 
@@ -4084,6 +4623,14 @@ async fn dropping_relay_body_cancels_its_network_pump() {
         .send()
         .await
         .expect("request peer stream");
+    #[cfg(target_os = "linux")]
+    let protection = Arc::new(
+        crate::admission::Admissions::new()
+            .try_acquire_protected_playback_lane()
+            .expect("no competing trial"),
+    );
+    #[cfg(target_os = "linux")]
+    let original = Arc::downgrade(&protection);
     let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
     let relayed = relay_response_with_limits_observed(
         peer,
@@ -4093,13 +4640,118 @@ async fn dropping_relay_body_cancels_its_network_pump() {
         None,
         None,
         None,
+        #[cfg(target_os = "linux")]
+        Some(protection),
     )
     .expect("build cancellable relay");
     drop(relayed);
+    #[cfg(target_os = "linux")]
+    assert!(
+        original.upgrade().is_some(),
+        "the original pump still owns its lane"
+    );
     tokio::time::timeout(Duration::from_millis(250), settled_rx)
         .await
         .expect("body Drop cancels the sole network owner")
         .expect("relay pump completion signal");
+    #[cfg(target_os = "linux")]
+    assert!(
+        original.upgrade().is_none(),
+        "the original pump has settled"
+    );
+    server.abort();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn relay_restart_admission_waits_for_the_pump_and_last_connection_frame() {
+    use crate::serving_fence::ServingFence;
+    use plurx_core::cluster::migration::status::ReplicationMonitor;
+
+    let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+    fence
+        .begin_restart_preparation_until(u64::try_from(unix_ms()).expect("wall time") + 60_000)
+        .await
+        .expect("original rolling preparation");
+    let app = Router::new().route(
+        "/media",
+        get(|| async {
+            Body::from_stream(
+                stream::once(async { Ok::<_, Infallible>(Bytes::from_static(b"queued media")) })
+                    .chain(stream::pending()),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind real peer fixture");
+    let address = listener.local_addr().expect("peer fixture address");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("serve real peer fixture");
+    });
+
+    for retain_frame in [false, true] {
+        let admission = fence
+            .try_desktop_http_admission()
+            .await
+            .expect("continuing read allowed during rolling preparation");
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel();
+        let mut original = None;
+        let response = crate::http::with_http_restart_admission(admission, async {
+            original = crate::http::retain_relay_restart_admission()
+                .as_ref()
+                .map(Arc::downgrade);
+            let peer = reqwest::Client::new()
+                .get(format!("http://{address}/media"))
+                .send()
+                .await
+                .expect("read original peer response");
+            relay_response_with_limits_observed(
+                peer,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                Some(settled_tx),
+                None,
+                None,
+                None,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+            .expect("start real detached relay")
+        })
+        .await;
+        let mut body = response.into_body().into_data_stream();
+        let frame = if retain_frame {
+            Some(
+                body.next()
+                    .await
+                    .expect("connection data")
+                    .expect("relay frame"),
+            )
+        } else {
+            None
+        };
+        let pending = fence.restart_drain_status(0).await;
+        assert_eq!(pending.admissions_in_flight, 1, "same original admission");
+        assert!(!pending.drained);
+        drop(body);
+        assert!(original
+            .expect("original relay admission")
+            .upgrade()
+            .is_some());
+        tokio::time::timeout(Duration::from_secs(2), settled_rx)
+            .await
+            .expect("body cancellation stops the local network pump")
+            .expect("original pump completion");
+        let settled = fence.restart_drain_status(0).await;
+        assert_eq!(settled.drained, !retain_frame);
+        assert_eq!(settled.admissions_in_flight, u64::from(retain_frame));
+        drop(frame);
+        assert!(fence.restart_drain_status(0).await.drained);
+    }
+
     server.abort();
 }
 
@@ -4121,6 +4773,7 @@ async fn terminal_control_relay_accepts_and_replays_the_exact_ended_response() {
             PeerResponse {
                 dv_processing_header: None,
                 processing_skip_header: None,
+                enhancement_status_header: None,
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
                 body: body.clone(),
@@ -4152,6 +4805,7 @@ async fn processing_owner_header_preserves_old_control_body_and_refuses_wrong_in
             PeerResponse {
                 dv_processing_header: Some(header),
                 processing_skip_header: None,
+                enhancement_status_header: None,
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
                 body: body.clone(),
@@ -4170,6 +4824,26 @@ async fn processing_owner_header_preserves_old_control_body_and_refuses_wrong_in
             serde_json::from_slice(&bytes).expect("old strict body still decodes");
         assert_eq!(parsed, expected);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn adaptive_settlement_guards_preserve_overlapping_ordinary_protection() {
+    let id = Uuid::new_v4();
+    let session = id.to_string();
+    let ordinary = SessionSettlementGuard::begin(&session);
+    let first = AdaptiveSessionSettlementGuard::try_begin(id).expect("bounded adaptive slot");
+    let second = AdaptiveSessionSettlementGuard::try_begin(id).expect("same UUID shares its slot");
+    drop(first);
+    assert!(settlement_protected_ids().contains(&session));
+    drop(ordinary);
+    assert!(
+        settlement_protected_ids().contains(&session),
+        "adaptive overlap still owns protection"
+    );
+    drop(second);
+    assert!(!settlement_protected_ids().contains(&session));
+    assert!(AdaptiveSessionSettlementGuard::try_begin(Uuid::nil()).is_none());
 }
 
 /// Review 1, S4 (D2: a dropped remote reply). A start whose reply was lost
@@ -4465,6 +5139,11 @@ async fn skipped_processing_owner_reason_survives_relay_only_for_its_generation(
                 "reason": "the title is being measured"})
                     .to_string(),
                 ),
+                enhancement_status_header: Some(
+                    serde_json::json!({"generation": generation, "stage": "qualifying",
+                "blocking": {"type": "job", "kind": "dv_title_scan", "file_id": 7}})
+                    .to_string(),
+                ),
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
                 body: serde_json::to_vec(&expected).expect("legacy body"),
@@ -4474,6 +5153,12 @@ async fn skipped_processing_owner_reason_survives_relay_only_for_its_generation(
         .expect("compatible relay");
         assert_eq!(
             response.headers().contains_key("x-plurx-processing-skip"),
+            generation == &request.generation
+        );
+        assert_eq!(
+            response
+                .headers()
+                .contains_key(crate::http::hls::processed_upgrade::ENHANCEMENT_STATUS_HEADER),
             generation == &request.generation
         );
         let bytes = axum::body::to_bytes(response.into_body(), 65536)
@@ -4709,6 +5394,8 @@ fn a_split_copy_route_is_reopened_not_taken_over_and_its_wire_keeps_the_split() 
             finite_bitrate_limit_bps: None,
             presentation: crate::transcode::Presentation::Vod,
             split_audio: true,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             ..eligible.request.clone()
         },
         ..eligible.clone()

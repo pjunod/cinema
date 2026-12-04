@@ -332,6 +332,12 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             state: "active".into(),
                             programme_title: Some("City Beat".into()),
                             delivery: None,
+                            output_service: Some(crate::live_tv::LiveTvOutputService {
+                                generation: 2,
+                                phase: plurx_core::resource_observation::WorkPhase::InputPaced,
+                                committed_segment_bytes: 4_096,
+                                sample_age_ms: 500,
+                            }),
                         }],
                         dvr: None,
                     },
@@ -355,6 +361,11 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
     assert_eq!(live_tv.len(), 1);
     assert_eq!(live_tv[0].owner_node_id, "node-b");
     assert_eq!(live_tv[0].channel_name, "Remote TV");
+    let output = live_tv[0]
+        .output_service
+        .expect("remote owner output service");
+    assert_eq!(output.generation, 2);
+    assert_eq!(output.committed_segment_bytes, 4_096);
     let rows = rows.as_array().expect("delivery array");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["node_id"], "node-b");
@@ -1671,6 +1682,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         pending_fetched_segment: None,
         speed: Some(2.0),
         recent_speed: Some(1.7),
+        resource_service: None,
         out_time_ms: Some(10_000),
         progress_idle_ms: 15,
         producer_exit_success: Some(false),

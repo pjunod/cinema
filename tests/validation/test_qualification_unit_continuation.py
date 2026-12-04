@@ -900,6 +900,34 @@ class HistoricalRetentionExecutorCase(unittest.TestCase):
                 with self.subTest(altered=altered[:400]), self.assertRaises(receipts.ReceiptError):
                     q.authenticate_scope(api, 42, run, altered, {}, source, 1)
 
+    def test_historical_promotion_scope_accepts_an_unused_predecessor_input(self):
+        source = '5843e64033d2d1eb1b490341fe442ccc8a59c866'
+        workflow = q.retention.git_bytes(source, '.github/workflows/ci.yml').decode()
+        predecessor = '          PLURX_PREDECESSOR_RUN: ${{ inputs.predecessor_run }}\n'
+        base = '37d85e72d2f8ba71a4fdff2f7bb1c1cec067525f'
+        api = Mock()
+        api.pages.return_value = [
+            {'name': 'validation scope', 'status': 'success', 'attempt': 1, 'run_id': 42, 'repo_id': 1},
+        ]
+        inputs = {'promotion_pr': '2011', 'promotion_head_sha': source, 'promotion_base_sha': base}
+
+        def run(**extra):
+            return {'event_payload': json.dumps({'inputs': {**inputs, **extra}})}
+
+        self.assertEqual(q.authenticate_scope(api, 42, run(), workflow, {}, source, 1), base)
+        self.assertEqual(q.authenticate_scope(api, 42, run(predecessor_run=''), workflow, {}, source, 1), base)
+        for invalid_run, invalid_workflow in (
+            (run(predecessor_run='8816'), workflow),
+            (run(predecessor_run=None), workflow),
+            (run(), workflow.replace(predecessor, '', 1)),
+            (run(), workflow.replace(predecessor, predecessor * 2, 1)),
+            (run(), workflow.replace(" || inputs.predecessor_run != ''", '', 1)),
+            (run(), workflow.replace('        shell: bash', '        shell: sh', 1)),
+        ):
+            with self.subTest(run=invalid_run, same_workflow=invalid_workflow == workflow):
+                with self.assertRaises(receipts.ReceiptError):
+                    q.authenticate_scope(api, 42, invalid_run, invalid_workflow, {}, source, 1)
+
     def test_actual_conditional_rust_executors_keep_the_make_branch_available(self):
         workflow = self.workflow()
         for kind in ('store_contract', 'wal', 'topology', 'transport'):

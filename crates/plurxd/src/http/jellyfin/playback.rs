@@ -188,7 +188,7 @@ pub(super) async fn activate(
         .map_err(|_| ApiError::Conflict("play selection changed; renegotiate".into()))?;
     if let Some(vod) = selection.get("vod").filter(|v| !v.is_null()) {
         let started = Box::pin(super::startup::create(state, &play, vod)).await?;
-        let outcome = bind_native_start(state, &play, &started.session_id).await;
+        let outcome = bind_native_start(state, &play, started.session_id()).await;
         if let Ok(Some(bound)) = outcome {
             release_superseded(state, &bound).await;
             return Ok(bound);
@@ -197,12 +197,12 @@ pub(super) async fn activate(
         // this waiter releases the start only when no binding claims it, and
         // leaves it to native idle expiry when that cannot be established.
         if matches!(
-            unclaimed_native_start(state, &play, &started.session_id).await,
+            unclaimed_native_start(state, &play, started.session_id()).await,
             Ok(true)
         ) {
             super::super::hls::release_with_terminal(
                 state.clone(),
-                started.session_id,
+                started.session_id().to_owned(),
                 crate::vodserve::Terminal::Deleted,
                 "compatibility activation refused",
             )
@@ -424,7 +424,7 @@ fn wire_track(stream: &wire::MediaStream) -> TrackFacts<'_> {
     TrackFacts {
         codec: &stream.codec,
         language: stream.language.as_deref(),
-        text: !plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
+        text: plurx_core::tracks::is_text_subtitle(&stream.codec),
     }
 }
 fn profiles(
@@ -1023,7 +1023,7 @@ async fn info(
     if !direct && vod.is_none() {
         return Ok(not_supported());
     }
-    let selection=json!({"audio":request.audio_stream_index,"subtitle":request.subtitle_stream_index,"source":{"size":file.size,"mtime":file.mtime,"probe":snapshot.probe_json},"vod":vod.as_ref().map(|v| json!({"body":v.body,"bitrate":v.bitrate,"inline_init":v.inline_init}))}).to_string();
+    let selection=json!({"audio":request.audio_stream_index,"subtitle":request.subtitle_stream_index,"source":{"size":file.size,"mtime":file.mtime,"probe":snapshot.probe_json},"vod":vod.as_ref().map(|v| json!({"body":v.body,"bitrate":v.bitrate,"inline_init":v.inline_init,"split_av":v.split_av}))}).to_string();
     let profile_json = serde_json::to_string(&request.device_profile)
         .map_err(|_| ApiError::BadRequest("invalid device profile".into()))?;
     let fresh = state

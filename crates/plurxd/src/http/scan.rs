@@ -1,26 +1,27 @@
-//! `POST /api/v1/scan` — "scan exactly this path", for other applications.
+//! On-demand indexing of a library path.
 //!
-//! The fast path in the Curator pipeline: when Curator finishes importing into
-//! a library folder it says so, instead of plurx discovering it on the next
-//! scheduled sweep. Key-scoped, never user-token: see
-//! [`crate::http::extract::ScopedKey`] for why the wall runs both ways.
+//! Integrations use the scoped-key endpoint at `/api/v1/scan`. Cinema admins
+//! use the library-scoped Add File endpoint with their web session. Both
+//! submit work through the durable targeted-scan queue.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::request::Parts;
+use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use plurx_core::domain::scopes;
+use plurx_core::domain::{scopes, Library, LibraryKind};
 use plurx_core::scan::containment::{self, PathClass};
 use plurx_core::scan::TargetError;
-use plurx_core::store::scan_request_v2::{ExpectedFile, ScanRequestV2Seed};
+use plurx_core::store::scan_request_v2::{ExpectedFile, PlacedReport, ScanRequestV2Seed};
 use serde::{Deserialize, Serialize};
 
 use super::error::ApiError;
-use super::extract::ScopedKey;
+use super::extract::{AdminUser, ScopedKey};
 use crate::state::{AppState, BookHints, IdHints, ScanAdmission, ScanRequest};
 
 #[derive(Debug, Deserialize, Default)]
@@ -233,7 +234,7 @@ pub async fn scan(
             .scan_request_by_key(&seed.key_hash, &seed.request_key)
             .await?
         {
-            return answer(&state, &existing, wait, body.correlation_id.clone()).await;
+            return answer(&state, &existing, wait, body.correlation_id.clone(), None).await;
         }
     }
     if body
@@ -318,6 +319,147 @@ pub async fn scan(
         source: body.source.clone(),
     };
 
+    submit_scan(&state, req, seed, wait, None).await
+}
+
+const ADMIN_FILE_REQUEST_PREFIX: &str = "sr-manual-";
+
+#[derive(Deserialize)]
+pub struct AddFileBody {
+    path: String,
+}
+
+/// POST /api/v1/libraries/{id}/files (admin)
+pub async fn add_file(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    UrlPath(library_id): UrlPath<i64>,
+    Json(body): Json<AddFileBody>,
+) -> Result<Response, ApiError> {
+    let path = PathBuf::from(body.path);
+    if !path.is_absolute() {
+        return Err(ApiError::BadRequest(
+            "Enter an absolute path to a file on the Cinema server.".into(),
+        ));
+    }
+
+    let libraries = state.store.list_libraries().await?;
+    let library = libraries
+        .iter()
+        .find(|library| library.id == library_id)
+        .ok_or(ApiError::NotFound("library"))?;
+    if library.kind == LibraryKind::Recordings {
+        return Err(ApiError::BadRequest(
+            "Use the DVR to add media to a Recordings library.".into(),
+        ));
+    }
+    let path = containment::lexical(&path);
+    let file = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || inspect_admin_file(&libraries, library_id, &path))
+            .await
+            .map_err(|error| ApiError::Internal(format!("manual file validation: {error}")))??
+    };
+
+    let seed = ScanRequestV2Seed::admin_file(admin.id, file);
+    seed.validate()
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    let request = ScanRequest {
+        id: format!(
+            "{ADMIN_FILE_REQUEST_PREFIX}{}",
+            uuid::Uuid::new_v4().simple()
+        ),
+        library_id,
+        path,
+        ids: None,
+        book: None,
+        correlation_id: None,
+        source: Some("cinema-web".into()),
+    };
+    submit_scan(
+        &state,
+        request,
+        seed,
+        Duration::from_secs(1),
+        Some(library_id),
+    )
+    .await
+}
+
+fn inspect_admin_file(
+    libraries: &[Library],
+    library_id: i64,
+    path: &Path,
+) -> Result<ExpectedFile, ApiError> {
+    let outside_library = || {
+        ApiError::typed(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "path_outside_library",
+            "Choose a file under a configured path for this library.",
+        )
+    };
+    let (library, root) = containment::lexical_root(libraries, path).ok_or_else(outside_library)?;
+    if library.id != library_id {
+        return Err(outside_library());
+    }
+    let io_error = |error: std::io::Error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => ApiError::NotFound("file"),
+        _ => ApiError::ServiceUnavailable(format!("Cinema cannot read this file: {error}")),
+    };
+    if containment::symlink_below_root(&root, path).map_err(io_error)? {
+        return Err(ApiError::BadRequest(
+            "Choose a file path without symbolic links below the library root.".into(),
+        ));
+    }
+    let canonical = match containment::classify_path(libraries, path) {
+        PathClass::Inside { canonical, .. } => canonical,
+        PathClass::Outside { .. } => return Err(outside_library()),
+        PathClass::Unreadable { error, .. } => {
+            return Err(ApiError::ServiceUnavailable(format!(
+                "Cinema cannot read this file: {error}"
+            )))
+        }
+    };
+    let metadata = std::fs::metadata(canonical).map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(ApiError::BadRequest(
+            "Choose a single file inside the library.".into(),
+        ));
+    }
+    Ok(ExpectedFile {
+        path: path.to_string_lossy().into_owned(),
+        bytes: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+        mtime_ns: metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
+            .unwrap_or_default(),
+    })
+}
+
+/// GET /api/v1/libraries/{id}/files/requests/{request_id} (admin)
+pub async fn add_file_status(
+    State(state): State<AppState>,
+    _: AdminUser,
+    UrlPath((library_id, request_id)): UrlPath<(i64, String)>,
+    Query(query): Query<RequestStatusQuery>,
+) -> Result<Response, ApiError> {
+    if !request_id.starts_with(ADMIN_FILE_REQUEST_PREFIX) {
+        return Err(ApiError::NotFound("scan request"));
+    }
+    let wait = Duration::from_millis(query.wait_ms.unwrap_or_default().min(MAX_WAIT_MS));
+    answer(&state, &request_id, wait, None, Some(library_id)).await
+}
+
+async fn submit_scan(
+    state: &AppState,
+    req: ScanRequest,
+    seed: ScanRequestV2Seed,
+    wait: Duration,
+    manual_library: Option<i64>,
+) -> Result<Response, ApiError> {
+    let correlation_id = req.correlation_id.clone();
     // The sidecar is written in the admission transaction itself, so even a
     // worker that claims and finishes this request before the response is
     // built probes the expected files (contract v2 §5.1).
@@ -335,7 +477,7 @@ pub async fn scan(
         }
         Err(TargetError::Store(e)) => return Err(ApiError::from(e)),
     };
-    answer(&state, &request_id, wait, body.correlation_id).await
+    answer(state, &request_id, wait, correlation_id, manual_library).await
 }
 
 /// The answer for one request: `200 scanned` with its result and per-file
@@ -346,13 +488,16 @@ async fn answer(
     request_id: &str,
     wait: Duration,
     correlation_id: Option<String>,
+    manual_library: Option<i64>,
 ) -> Result<Response, ApiError> {
     let record = if wait.is_zero() {
         state.jobs.scan_request(request_id).await
     } else {
         state.jobs.await_scan_request(request_id, wait).await
     };
-    let record = record.ok_or(ApiError::NotFound("scan request"))?;
+    let record = record
+        .filter(|record| manual_library.is_none_or(|id| record.library_id == id))
+        .ok_or(ApiError::NotFound("scan request"))?;
     let correlation_id = record.correlation_id.clone().or(correlation_id);
     match record.status.as_str() {
         "done" => {
@@ -362,19 +507,21 @@ async fn answer(
                 .await?
                 .map(|row| row.files)
                 .unwrap_or_default();
-            Ok((
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "status": "scanned",
-                    "library_id": record.library_id,
-                    "request_id": record.request_id,
-                    "report": record.report,
-                    "items": record.items,
-                    "files": files,
-                    "correlation_id": correlation_id,
-                })),
-            )
-                .into_response())
+            let mut payload = serde_json::json!({
+                "status": "scanned",
+                "library_id": record.library_id,
+                "request_id": record.request_id,
+                "report": record.report,
+                "items": record.items,
+                "files": files,
+                "correlation_id": correlation_id,
+            });
+            if let (Some(_), [PlacedReport::Placed { item_id, .. }]) =
+                (manual_library, files.as_slice())
+            {
+                payload["item_id_text"] = serde_json::Value::String(item_id.to_string());
+            }
+            Ok((StatusCode::OK, Json(payload)).into_response())
         }
         // A finished failure answers with the request it is — the same
         // `request_id`, `status` and `error` the GET record carries — so a
@@ -607,14 +754,20 @@ fn validate_book_hints(body: &BookMetadataBody) -> Result<BookHints, ApiError> {
     })
 }
 
+#[derive(Deserialize)]
+pub struct RequestStatusQuery {
+    wait_ms: Option<u64>,
+}
+
 /// GET /api/v1/scan/requests/{id} — scope `status:read` for any request, or
-/// `scan:trigger` for a request this same key created (contract v2 §4.2): a
-/// caller can read back what it asked for without holding a wider scope.
+/// `scan:trigger` for a request this same key created (contract v2 §4.2).
+/// A bounded wait returns the same durable receipt as an immediate read.
 pub async fn request_status(
     State(state): State<AppState>,
     parts: Parts,
     UrlPath(id): UrlPath<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    Query(query): Query<RequestStatusQuery>,
+) -> Result<Response, ApiError> {
     let mut parts = parts;
     let key = ScopedKey::require_any(
         &mut parts,
@@ -622,6 +775,9 @@ pub async fn request_status(
         &[scopes::STATUS_READ, scopes::SCAN_TRIGGER],
     )
     .await?;
+    if id.starts_with(ADMIN_FILE_REQUEST_PREFIX) {
+        return Err(ApiError::Forbidden);
+    }
     if !key.0.allows(scopes::STATUS_READ)
         && state.jobs.scan_request_creator(&id).await? != Some(key.0.key_hash)
     {
@@ -630,8 +786,24 @@ pub async fn request_status(
         // key cannot probe which request ids exist (review #1407, 12).
         return Err(ApiError::Forbidden);
     }
-    match state.jobs.scan_request(&id).await {
-        Some(rec) => Ok(Json(serde_json::to_value(rec)?)),
-        None => Err(ApiError::NotFound("scan request")),
+    let mut record = state
+        .jobs
+        .scan_request(&id)
+        .await
+        .ok_or(ApiError::NotFound("scan request"))?;
+    let wait = Duration::from_millis(query.wait_ms.unwrap_or_default().min(15_000));
+    if !wait.is_zero() && matches!(record.status.as_str(), "queued" | "running") {
+        record = state
+            .jobs
+            .await_scan_request(&id, wait)
+            .await
+            .ok_or(ApiError::NotFound("scan request"))?;
     }
+    let mut response = Json(serde_json::to_value(record)?).into_response();
+    if !wait.is_zero() {
+        response
+            .headers_mut()
+            .insert("x-cinema-scan-wait", HeaderValue::from_static("1"));
+    }
+    Ok(response)
 }

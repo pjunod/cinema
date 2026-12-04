@@ -1,10 +1,11 @@
 # The Rust gate's image, pool and parallelism
 
 **Status:** built · Added 2026-11-12 (PR #1550) · Owner: `Dockerfile.rust-gate`,
-`.github/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
+`.forgejo/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
 
-Applies to the main fast lane's `fast Rust gate` and the effort lane's
-`effort Rust compile`. For any agent (Claude, GPT, OpenRouter) or person.
+The main fast lane, the full CI workflow, and the effort compile lane
+use this image. Fresh Firecracker workers pull the digest from the fleet
+registry.
 
 ## What the job does now
 
@@ -20,14 +21,14 @@ Applies to the main fast lane's `fast Rust gate` and the effort lane's
 4. **Sizes Cargo from the container.** `scripts/ci-cargo-jobs` reads the
    job's own `cpu.max` and `memory.max` and sets
    `CARGO_BUILD_JOBS = max(1, min(CPUs, memory / 12 GiB))`. The 20 GiB gate
-   runs one Cargo job at a time. On a shared carrier, concurrent Clippy
+   runs one Cargo job at a time. Full CI pins the same single-job limit. On a shared carrier, concurrent Clippy
    drivers exhausted host memory before reaching the container limit.
 5. **Type-checks once.** The fast gate runs `make fast-rust-gate`: format and
    spike-lock checks, one all-target Clippy pass with `-D warnings`, and the
    vendored hiqlite Clippy. It used to run `cargo check --all-targets` first
    and then Clippy over the same targets; Clippy's driver is rustc plus lints,
    so the check pass compiled the workspace a second time for nothing. The
-   effort lane keeps its compile-only `make effort-rust-check`.
+   effort and full CI lanes keep `make effort-rust-check` for their compile stage.
 
 ## Timings
 

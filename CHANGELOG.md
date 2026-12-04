@@ -12,6 +12,175 @@ bump may break compatibility and a **patch** bump never does.
 `Changelog:` field (validation/changelog_field.py); scripts/release-cut collects them
 from the landing commits into the dated section below. -->
 
+## [0.11.0] — 2026-12-02
+<!-- changelog-through: a85084a9bf467b068c572eddce4169d551fb5b48 -->
+
+### Added
+- Prepared native TrueHD audio for compatible scoped Cinema split-HLS sessions.
+- The item window's Picture row says what plays on this device and what a Dolby Vision or HDR enhancement would add, with Prepare to queue the title scan ahead of play
+- During playback one chip shows a pending enhancement's stage, and View job opens the job behind it
+- The Linux Cinema Jellyfin runtime includes its private ffmpeg and ffprobe tools.
+- Install the Cinema Jellyfin runtime on headless Ubuntu amd64 without desktop packages.
+- Administrators can prioritize a queued Dolby Vision title scan or F+ refit from its enhancement job view.
+- Playback info shows whether HDR10+ metadata reached the stream and whether the display reports HDR10+.
+- Dolby Vision titles delivered as HDR10 to a display with no known peak carry HDR10+ metadata generated from the title's own pictures, one set per shot, whether they are re-encoded, stream-copied or relayed from a shared library.
+- Cinema admins can correct a movie or TV series match and index individual files in the web app without Curator.
+
+### Changed
+- Library storage is measured only when an admin asks (Settings → System), not at every start.
+- Video, Dolby Vision and File facts show as labelled values instead of dot-separated lines
+- Slow replicated database applies identify known renewal and indexing writes and report a bounded, value-free SQL shape for follow-up.
+- Web, Apple, Android and Linux can play split HLS and select identified soundtracks on the existing stream.
+
+### Removed
+- The item window's per-device "Plays on" list
+
+### Fixed
+- Shared Dolby Vision Profile 5 titles whose files declare an 8-bit video header over 10-bit pictures now play instead of being refused.
+  Refused shared playback now names its exact cause and offers Convert where a conversion would play.
+- Cold hardware playback starts give background indexing time to yield when it holds the playback CPU budget.
+- Original-quality playback can use a valid video index when Dolby audio adds an MP4 compatibility brand.
+- Joining an existing fragment index request avoids a replicated enqueue that could delay serving authority.
+- Linux Cinema uses its Jellyfin FFmpeg runtime by default when the compatible companion is installed.
+- Transcoding can start sooner when the video and audio demuxers seek independently in the same source file.
+- Original-quality playback can start a serialized planning probe on Linux workers deployed without a cgroup memory ceiling.
+- Dolby Vision metadata scans share one owner per file generation and yield source reads to playback.
+- Cluster status distinguishes normal background drain from serving faults and explains which followers block a restart.
+- Linux daemon startup crash during recovery from interrupted store activation.
+- Shared library posters load faster on repeat visits in web, Apple and Android clients.
+- The Ubuntu amd64 source installer uses the Cinema runtime and preserves a standalone descriptor-bound FFprobe.
+- Existing HLS playback stays connected to its assigned worker during brief cluster recovery.
+- Normal macOS source installs automatically bring a managed server to readiness after a prior shutdown.
+- Honor Safari's explicit muxed retry on eligible native Dolby Vision media owners.
+- HDR10+ titles are recognised as HDR10+ instead of plain HDR10, including titles already in the library.
+- HDR10+ titles that are re-encoded, on demand or for live HLS playback, keep their per-scene HDR10+ metadata instead of falling back to plain HDR10.
+- Retry an interrupted native FEL upgrade and wait for a buffered Android FEL handoff before spending another retry.
+- Cinema's macOS installer pauses background work, continues when the server can restart, and reports the remaining blocker if it cannot proceed.
+- Retain qualified TrueHD and DTS-family tracks in muxed HLS for compatible clients.
+
+## [0.10.1] — 2026-11-30
+<!-- changelog-through: 71119ab35c512942ab3a82577b1126a769cdc6a1 -->
+
+This is the first 0.10 release with GitHub downloads and includes the [0.10.0 changes](https://github.com/pjunod/cinema/blob/v0.10.0/CHANGELOG.md).
+
+### Added
+- Install Cinema and its server from a signed Apple Silicon disk image in Finder.
+- Provide an opt-in Jellyfin FFmpeg runtime for Linux Cinema TrueHD playback.
+
+### Fixed
+- Restore the Windows server release build and limit release compilation concurrency on hosted Linux and Windows runners.
+- Preserve the last TrueHD MAT burst at EOF in the pinned Jellyfin Linux media runtime.
+- Ship the Linux Cinema output-route and PCM fallback fixes in the Debian package.
+- Make macOS upgrade recovery safe to retry and report identity and readiness failures precisely.
+- Live TV startup no longer drops a viewer when small tuner fragments fill the queue before FFmpeg finishes its first write.
+- Preserve backward seek alignment when split HLS audio starts after video.
+
+## [0.10.0] — 2026-11-29
+<!-- changelog-through: 27b9f428e8fba577a6957daaf562ac4afef41653 -->
+
+### Added
+- Record automatic per-title Dolby Vision NP1 comparisons against fitted F+ video.
+- **Choose an HDR display peak on Apple devices.** iOS and tvOS can send a viewer-selected peak for display-targeted HDR10 playback.
+- Generate scoped Cinema API access tokens in Settings → Integrations.
+- Unified AI subtitles settings and controls on web, Apple and Android, with automatic model installation and English subtitle source selection.
+- A signed macOS disk image installs the Cinema server and menu bar app from Finder.
+
+### Changed
+- The Linux player's EL pill names FEL or MEL from the renderer as soon as frames are mapped, with the server's title scan as a cross-check.
+- Split HLS masters come from one writer: every split layout names one `audio` group, stable rendition ids and proved codecs, channels and video range; the native Safari split keeps the muxed copy for audio it cannot prove.
+- Indexed HLS copy can use aligned source soundtracks and fall back to muxed before publishing.
+- VOD transcodes can use split HLS with verified HDR and Dolby Vision signalling and muxed fallback before publication.
+- Rolling HLS can publish verified video and audio renditions with stable takeover identities and muxed fallback before publication.
+- Negotiated split fMP4 playback is available for Live TV, Shared Source, and Jellyfin, with stable media identities and muxed fallback before publication.
+- Settings → Sharing is redesigned: an on/off switch first, one Tailscale status card with steps to fix each problem, invitations with their pending states, Rename and Delete on every share, and activity shown by default.
+- Shared libraries look like your own: Home-style sections, the usual library bar with Sort, Show and a search box, poster cards with resolution and watched marks, and the usual title page with one Play or Resume button.
+- AI subtitle work creates ordinary saved tracks and can complete in the background after the viewer leaves.
+
+### Removed
+- Retired the separate subtitle setup and whole-file generation routes.
+
+### Fixed
+- Dolby Vision titles ripped with MakeMKV or older mkvmerge (no per-track duration tags) are no longer refused by the title scan; published title results are kept when the scanner is upgraded.
+- Display-targeted Dolby Vision processing now evaluates its CM4 transfer functions from tables within 1 ULP of exact on every input, so a 4K processed window renders about 90× faster and can finish within its deadline.
+- Resuming a 4K Dolby Vision title partway through again uses the faster in-place enhancement switch on large remuxes, instead of waiting for a separate upgraded stream.
+- A split copy is placed by its shared video, not the selected soundtrack, so viewers in different languages reuse one packaged video (media-pool protocol 13; upgrade by cohort).
+- A blocked VOD playback can reclaim eligible cache space from other renditions on the same server when its own rendition cannot clear the working-set hold.
+- A shared library's first play of an HEVC title that changes its parameter sets mid-film (some streaming WEB-DLs) now copies with correct colour instead of failing to start; recording that measurement no longer changes the title's shared revision.
+- A processed upgrade on a multi-node server is no longer refused as `candidate_mismatch` when two workers offer the same rendition: the playback's candidate list now names each rendition once.
+- Keep published Dolby Vision title results available during rolling scanner updates.
+- An Original or manual playback can pass processed-upgrade recovery checks when its start had no selected quality candidate, while still honoring prior recipe rejections.
+- Background readers use expiring source leases and configurable per-root capacity, preserving a reader slot for live demand.
+- Shared playback no longer refuses HEVC titles whose live copy transcodes audio, or WEB-DLs whose parameter sets travel only in band; a Source's refusal of a title now reaches the viewer as itself.
+- Recheck HEVC copy refusals recorded by the older configuration reader.
+- Avoid rebuilding the quality catalog during caps-v2 Auto playback start.
+- Prevent a server stack overflow during HLS session creation.
+- Shared Source Start reports HEVC inspection failures by name and exposes Start refusal counts by stage and response code on /metrics.
+- Autofill no longer sends web Settings to search results. Press Enter or use the search button to start a new search.
+- Customize Home now marks a custom row that matches no titles as empty and names the tags nobody has applied yet, instead of the row silently never appearing on Home.
+- Curator can wait for live Cinema import results and recover the same receipt after reconnecting.
+- Eligible Dolby Vision upgrades can start after the remote playback worker confirms the first presented picture.
+- Shared Source playback keeps its original claim and reacquires authority when a healthy heartbeat lands during preparation or renewal.
+- Cluster startup retains its reserved listeners through import and activation, and keeps its storage lease until cancelled startup drains.
+- Active-time budgets account for elapsed time and verified pause credit from the same observation.
+- Keep the playing track selected when Cinema changes audio outputs on Linux.
+- Scan receipts wake Curator when Cinema applies completion from another cluster node.
+- Safari can start and resume rolling Dolby Vision FEL split HLS.
+- A split copy can resume from its saved position after losing its original server.
+- After a Source owner node restarts, it can end a shared playback and free the grant's slot when the replacement can verify that playback custody has cleared.
+- Preserve the rolling native split HLS start position hint in Safari.
+- DVB image subtitles are burned in instead of failing as text, and subtitles no decoder can read are no longer offered (an explicit request is refused plainly instead of returning a server error).
+- The storage probe now measures a library location that has no file of 512 MB or more by writing, reading and removing a temporary test file, instead of reporting "nothing to measure".
+- Android can use the verified frame cadence of a prepared Dolby Vision upgrade when presenting the successor.
+- A shared file no longer stops playing for a friend when the owner's server records a background measurement, such as Dolby Vision levels or an HEVC scan, while the stream is running. After upgrading, each shared file's revision changes once.
+- Dolby Vision titles whose scan was queued under the previous title scanner are scanned again, so their FEL playback upgrade can qualify.
+- A share ended by the other Cinema is now removed on both sides with a notice, instead of staying listed as "Not reachable".
+- An HEVC copy start no longer re-runs the parameter-set check every ten minutes when the check could not finish. A result caused by the file is stored per file version and retried by background indexing a bounded number of times; a check stopped by a stalled mount or a loaded host is tried again by indexing, or by the next start after a restart.
+- Preserve playback when finite VOD replaces a producer during seeking or soundtrack changes.
+- Cancelling a producer that never started still retires its
+  acquired scratch root and sink through their original native owners before
+  releasing charge.
+- Selected finite software and copy starts use valid output
+  generations; malformed zero-generation requests refuse before reserving
+  capacity.
+- Selected copy preparation installs its original response
+  budget and parser work together before acquisition, while retaining its
+  early cleanup owner.
+- Custody startup validates the filesystem-root ancestor
+  without granting a root directory capability or relaxing no-follow and
+  private-storage checks.
+- Copy startup cancellation retains its original process,
+  task and journal operations through cleanup. Unknown outcomes keep their
+  reservation, and System resource ownership reports the held charge and
+  cleanup reason.
+- Finished direct Source sessions release the cached actor's
+  application reference at its original retirement handoff. Active reads and
+  the original retirement ticket continue to retain capacity until they
+  actually finish.
+- Source producer starts use the existing planned-outage
+  admission and retain that same guard through their original cleanup and
+  settlement.
+- Selected Linux finite software VOD retains client controls,
+  terminal replies and HTTP failure bodies within explicit memory partitions
+  until their final owners drop. Cancellation drains the original driver and
+  native jobs before settlement; retained output releases only producer
+  resources. Custody startup streams historical authority and indexes
+  per-asset reconstruction while preserving every historical migration row.
+- Ordinary finite VOD retains its original driver before
+  entry and keeps failed joins unresolved on every cleanup retry.
+- Selected static background planning keeps its original
+  application charge through actual controller, inline future, and escaped
+  entry destruction.
+- Adaptive playback keeps selected work in its owner
+  inventory through cleanup, recovery and producer-to-retained-output
+  transfer.
+- Adaptive VOD preparation retains its original driver
+  through adoption and cancellation, and keeps resource charges when that task
+  cannot be joined.
+- Contained native finite producers are admitted with known
+  memory and kernel-task bounds from their cgroup limits; restored producers
+  keep unknown peaks.
+- Library rows preserve horizontal scroll as later pages arrive.
+
 ## [0.9.3] — 2026-11-27
 <!-- changelog-through: 75990958a9fed06e0fa140da1ff659433d881b7f -->
 
@@ -4566,7 +4735,10 @@ a hundred commits of history.
   binary is stamped with the git commit it was built from, and `/api/v1/server`
   reports both. See [docs/RELEASING.md](docs/RELEASING.md).
 
-[Unreleased]: https://github.com/pjunod/plurx/compare/v0.9.3...HEAD
+[Unreleased]: https://github.com/pjunod/plurx/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/pjunod/plurx/compare/v0.10.1...v0.11.0
+[0.10.1]: https://github.com/pjunod/plurx/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/pjunod/plurx/compare/v0.9.3...v0.10.0
 [0.9.3]: https://github.com/pjunod/plurx/compare/v0.9.2...v0.9.3
 [0.9.2]: https://github.com/pjunod/plurx/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/pjunod/plurx/compare/v0.7.0...v0.9.1

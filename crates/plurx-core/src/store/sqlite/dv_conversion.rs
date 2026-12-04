@@ -1280,6 +1280,9 @@ mod tests {
         let connection = rusqlite::Connection::open(&path).expect("downgrade fixture");
         crate::queue_fixture::remove_jellyfin_compatibility_schema(&connection);
         crate::queue_fixture::remove_common_queue_schema(&connection);
+        // v43 predates the session columns and queue tables that the
+        // post-migration extensions guard; the reopen reinstalls them.
+        crate::queue_fixture::remove_empty_post_migration_extensions(&connection);
         connection
             .execute_batch(
                 "DROP TRIGGER IF EXISTS playback_settings_insert;
@@ -1774,7 +1777,8 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS background_storage_domain_pending",
             // v132: exact title-v2 triggers and marker are removed by the shared title teardown.
             "INSERT INTO dv_title_jobs_schema VALUES(1,2)",
-            // v133: the empty delegation tail is removed first by the shared title rewind.
+            // v133: the empty delegation tail is removed after the source
+            // lease rewind by the shared title rewind.
             "CREATE TABLE IF NOT EXISTS delegation_schema",
             // v136: the test rewind restores the exact v124 dispatch definitions.
             "DROP TRIGGER dispatch_turn_job",
@@ -1786,6 +1790,32 @@ mod tests {
             // v6 view and marker and the original analysis view, first.
             "INSERT INTO subtitle_managed_schema VALUES(1,7)",
             "CREATE TABLE IF NOT EXISTS analysis_source_scope_schema",
+            // v139: the shared title rewind restores the exact v2 trigger
+            // definitions and marker before removing the authority columns.
+            "INSERT INTO dv_title_jobs_schema VALUES(1,3)",
+            // v140/v141: the shared source-extension fixture drops the empty
+            // lease table and restores the v1 owners and replaced dependents.
+            "CREATE TABLE source_leases",
+            "UPDATE source_lease_schema SET version=3",
+            // v142–v144: the shared title rewind removes the three empty M7
+            // tables and the two outcome triggers before rewinding source leases.
+            "CREATE TABLE dv_m7_candidate_attempts_v1",
+            "CREATE TABLE dv_m7_title_outcomes_v1",
+            "CREATE TABLE dv_m7_rate_supersessions_v1",
+            // v145/v146 are reversed before the shared source-lease rewind.
+            "DROP VIEW dispatch_turn_translation_viewer",
+            "DROP TRIGGER subtitle_translation_capture_continuity",
+            // v147 restores the predecessor mutation trigger and drops only empty tables.
+            "CREATE TABLE subtitle_translation_finish_demands(",
+            // v148 replaces two lease definitions removed by the lease rewind.
+            "DROP TRIGGER IF EXISTS source_lease_resume_admission;",
+            // v149 adds the offline subtitle receipt column stripped above.
+            "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity",
+            // v150 repairs rolling AI settings. The shared rewind removes its bridge.
+            "The checked legacy settings bridge is installed by apply_migration_step",
+            // v151 adds the Prepare column and its index to the title demand
+            // table. The guarded title rewind removes the entire v4 extension.
+            "ADD COLUMN prepare_until_ms",
         ];
 
         assert!(

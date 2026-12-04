@@ -5,7 +5,7 @@
 // the rail's order and the chip strip's order.
 const SET_GROUPS=[
   ["Content",[["libraries","Libraries"],["metadata","Metadata"],["livetv","Live TV"]]],
-  ["Playback",[["playback","Playback"],["analysis","Analysis"]]],
+  ["Playback",[["playback","Playback"],["subtitles","Subtitles"],["analysis","Analysis"]]],
   ["Server",[["maintenance","Maintenance"],["users","Users"],["system","System"],["cluster","Cluster"]]],
   ["Outside",[["integrations","Integrations"],["sharing","Sharing"],["remotes","Remotes & devices"]]],
   ["Developer",[["developer","Developer"]]],
@@ -17,14 +17,14 @@ const DEVELOPER_MOVED={"cinema-sharing-settings":"sharing","jellyfin-compatibili
   "enable-dolby-vision-processing":"playback","enable-display-target-hdr10":"playback","enable-output-preparation":"playback",
   "enable-vod-reorder":"playback","enable-auto-quality":"playback","enable-display-auto":"playback","enable-content-encoding":"playback",
   "enable-sdr-codecs":"playback","enable-indexing-while-serving":"analysis","enable-applied-view":"cluster","create-plan":"playback",
-  "settings-https":"system","settings-source-recovery":"system"};
+  "settings-https":"system","settings-source-launch":"system"};
 // Every section is a route: #/settings/<section>. The bare #/settings (and
 // the older #/admin) land on the last section this browser visited, so the
 // address bar names the section and the back button walks between them.
 function isSettingsRoute(h){ return h==="#/settings"||h==="#/admin"||(typeof h==="string"&&h.startsWith("#/settings/")); }
 function settingsRouteTab(h){
-  if(h==="#/settings/developer/enable-subtitle-transcription") return "maintenance";
-  if(h==="#/settings/developer/enable-subtitle-translation") return "playback";
+  if(/^#\/settings\/(?:developer|maintenance)\/enable-subtitle-transcription$/.test(h||"")
+    ||/^#\/settings\/(?:developer|playback)\/enable-subtitle-translation$/.test(h||""))return "subtitles";
   const moved=/^#\/settings\/developer\/([a-z0-9-]+)$/.exec(h||"");
   if(moved&&Object.hasOwn(DEVELOPER_MOVED,moved[1])) return DEVELOPER_MOVED[moved[1]];
   const m=/^#\/settings\/([a-z]+)(?:\/[a-z0-9-]+)?$/.exec(h||"");
@@ -64,7 +64,7 @@ let SETTINGS_SHOWN_TAB=null;
 // the live DOM node, so an unsaved edit, the Save it enabled, an open readiness
 // disclosure and focus all survive; the card's own Save replaces it from the
 // server's answer, and a fresh visit to the section draws it anew.
-const SETTINGS_KEPT_MOUNTS={playback:["enable-subtitle-translation"],cluster:["cluster-settings","cluster-backup"],analysis:["subbackfillcard"],maintenance:["enable-subtitle-transcription"]};
+const SETTINGS_KEPT_MOUNTS={integrations:["cinema-api-tokens"],subtitles:["subtitle-preferences","ai-subtitle-settings"],cluster:["cluster-settings","cluster-backup"],analysis:["subbackfillcard"]};
 let SETTINGS_PENDING_KEEP=null;
 function captureSettingsMounts(tab){
   const nodes=(SETTINGS_KEPT_MOUNTS[tab]||[]).map(id=>document.getElementById(id))
@@ -113,13 +113,14 @@ function renderSettings(){
 function settingsPanel(tab,d){
   if(tab==="metadata")     return metadataPanel(d.settings,d.developerReadiness);
   if(tab==="playback")     return playbackPanel(d.settings,d.developerReadiness);
+  if(tab==="subtitles")    return aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles);
   if(tab==="livetv")       return liveTvPanel(d.settings,d.developerReadiness);
   if(tab==="analysis")     return analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness);
   if(tab==="maintenance")  return maintenancePanel(d.settings,d.dvConversions,d.developerReadiness);
   if(tab==="users")        return usersPanel(d.users,d.settings);
-  if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https),sourceRecoveryMount(d.sourceRecovery));
+  if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch));
   if(tab==="cluster")      return clusterPanel(d);
-  if(tab==="sharing")      return sharingManagementPanel(d)+cinemaSharingCard(d.settings,d.developerReadiness);
+  if(tab==="sharing")      return sharingManagementPanel(d);
   if(tab==="remotes")      return remotesPanel(d.settings,d.developerReadiness);
   if(tab==="integrations") return integrationsPanel(d.settings,d.trakt);
   if(tab==="developer")    return developerPanel(d.settings,d.developerReadiness);
@@ -203,7 +204,7 @@ function maintenancePanel(settings,dv,readiness){
     ${togRow("job-boot","Scan every library at startup","About 30 seconds after the server starts — a server switched off while files landed doesn't notice them until its next scheduled run.",settings.scan_on_startup)}
     ${setCardFoot("saveMaintenance")}`);
   return `${setHead("Maintenance","Background work this node does on its own: what is scheduled, what it costs, and where to turn it off.")}
-    <div class="setgrid2">${jobs}${precachePanel(settings)}${subtitleStorePanel(settings)}${subtitleStoredSourcesCard(settings,readiness)}${dvDiskPanel(settings,dv)}${windowsServerCard(settings,readiness)}${subtitleTranscriptionCard()}${telemetryPanel(settings)}</div>`;
+    <div class="setgrid2">${jobs}${precachePanel(settings)}${subtitleStorePanel(settings)}${subtitleStoredSourcesCard(settings,readiness)}${dvDiskPanel(settings,dv)}${windowsServerCard(settings,readiness)}${telemetryPanel(settings)}</div>`;
 }
 const PRODUCE_EVERY=[[0,"Never"],[360,"6 hours"],[720,"12 hours"],[1440,"Daily"]];
 const CACHE_SIZES=[0,10,25,50,100,250,500,1000];
@@ -431,9 +432,99 @@ function libRow(l,status,dv){
       <td class="muted" data-label="Status"><div id="st-${l.id}">${statusText(status[l.id],l.last_scan_at)}</div></td>
       <td class="rowactions"><div class="row" style="flex-wrap:wrap;justify-content:flex-end;gap:5px">
         <button class="ghost sm" onclick="scanLib(${l.id})">Scan</button>
+        ${l.kind==="recordings"?"":`<button type="button" class="ghost sm" onclick="openAddLibraryFile(this)"
+          data-library-id="${esc(l.id_text??l.id)}">Add File</button>`}
         <button class="ghost sm" onclick="refreshLib(${l.id})"${provider?"":' disabled title="This kind of library has no metadata provider"'} title="Re-fetch all metadata & artwork (incl. season posters)">Refresh art</button>
         <button class="ghost sm" aria-expanded="${open?"true":"false"}"${open?` aria-controls="libdrawer-${l.id}"`:""} onclick="openLibDrawer(${l.id})">Configure ${open?"⌃":"⌄"}</button></div></td></tr>${open?libDrawerHtml(l,dv):""}`;
 }
+
+function openAddLibraryFile(button){
+  const id=button.dataset.libraryId;
+  const library=SETTINGS_DATA?.libs?.find(l=>String(l.id_text??l.id)===id);
+  if(!library) return;
+  const url=`/libraries/${encodeURIComponent(id)}/files`;
+  const roots=(library.paths||[]).map(path=>`<code>${esc(path)}</code>`).join(", ");
+  const dialog=curationDialog("add-library-file","Add File",`
+    <form>
+      <p class="hint">Add one file to ${esc(library.name)} using its absolute path on the Cinema server.</p>
+      <label>File path <input name="path" type="text" autocomplete="off" spellcheck="false"
+        autocapitalize="off" required autofocus></label>
+      ${roots?`<p class="hint">Library folders: ${roots}</p>`:""}
+      <p data-file-status role="status"></p>
+      <p data-file-error class="err" role="alert"></p>
+      <div class="row" style="justify-content:flex-end">
+        <a data-open-item hidden>Open item</a>
+        <button type="submit" class="primary sm">Add File</button>
+      </div>
+    </form>`);
+  const form=dialog.querySelector("form");
+  const input=/** @type {HTMLInputElement} */(form.elements.namedItem("path"));
+  const submit=/** @type {HTMLButtonElement} */(form.querySelector('button[type="submit"]'));
+  const status=form.querySelector("[data-file-status]");
+  const error=form.querySelector("[data-file-error]");
+  const link=/** @type {HTMLAnchorElement} */(form.querySelector("[data-open-item]"));
+  const controller=new AbortController();
+  const signal=controller.signal;
+  dialog.addEventListener("close",()=>controller.abort(),{once:true});
+  let requestId="";
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    if(submit.disabled) return;
+    const path=input.value;
+    if(!requestId&&!path.trim()){
+      error.textContent="Enter the absolute path as the Cinema server sees it.";
+      return;
+    }
+    submit.disabled=true;
+    input.readOnly=true;
+    status.textContent=requestId?"Checking scan…":"Adding file…";
+    error.textContent="";
+    const check=()=>api(`${url}/requests/${encodeURIComponent(requestId)}?wait_ms=5000`,{signal});
+    try{
+      let result=requestId?await check():await api(url,{method:"POST",body:{path},signal});
+      for(let attempt=0;dialog.open&&result.status==="queued"&&attempt<12;attempt++){
+        requestId=result.request_id;
+        status.textContent="Waiting for Cinema to index the file…";
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        if(!dialog.open) return;
+        result=await check();
+      }
+      if(!dialog.open) return;
+      if(result.status==="queued"){
+        status.textContent="Cinema is still working. You can check again or follow the scan in Activity.";
+        return;
+      }
+      requestId="";
+      const file=result.files?.[0];
+      if(file?.state!=="placed"){
+        status.textContent="";
+        error.textContent=file?.reason||(file?.state==="missing"
+          ?"The file disappeared before Cinema could scan it.":"Cinema could not index this file.");
+        return;
+      }
+      status.textContent="File added to the library.";
+      if(result.item_id_text){
+        link.href=`#/item/${encodeURIComponent(result.item_id_text)}`;
+        link.hidden=false;
+      }
+      submit.hidden=true;
+      settingsTick();
+    }catch(e){
+      if(!dialog.open) return;
+      if(e.status===404||["scan_failed","cancelled","path_unreadable"].includes(e.code)){
+        requestId="";
+      }
+      status.textContent="";
+      error.textContent=e.message;
+    }finally{
+      const added=submit.hidden===true;
+      input.readOnly=!!requestId||added;
+      submit.disabled=added;
+      submit.textContent=requestId?"Check status":"Add File";
+    }
+  });
+}
+
 function librariesPanel(libs,status,settings,dv){
   const rows=libs.map(l=>libRow(l,status,dv)).join("")||(LIB_DRAWER==="new"?"":`<tr><td colspan="5" class="muted">No libraries yet.</td></tr>`);
   const tools=`${libs.length?`<button class="ghost sm" onclick="scanAll()" title="Scan every library for new & changed files">Scan all</button>
@@ -468,14 +559,78 @@ function librariesPanel(libs,status,settings,dv){
     <div class="card" style="padding:8px 10px 4px">
       <table><thead><tr><th>Name</th><th>Kind</th><th>Paths</th><th>Status</th><th></th></tr></thead>
       <tbody>${rows}</tbody></table>
-    </div>${storageDomainsCard()}`;
+    </div>${sourceReadersCard(settings)}${storageDomainsCard()}`;
+}
+// Source readers are admitted per exact library root. Each root defaults to two
+// maintenance readers plus one protected live slot. Domain caps are optional.
+function sourceReadersCard(settings){
+  const s=settings||{};
+  return setCard(cardHead("Background source readers","How many background reads of original media each library root may run at once.",'<span class="pill">'+esc(s.source_readers_per_root||2)+' per root</span>')+
+    '<div class="setfields"><div><label for="source-readers-per-root">Background source readers per library root</label><input id="source-readers-per-root" type="number" min="1" max="16" value="'+esc(s.source_readers_per_root||2)+'"></div></div>'+
+    '<p class="hint">Each library root admits this many maintenance reads across the cluster, with one additional slot reserved for live demand. Playback is separate. Root overrides appear below. Node counts are informational; mapped storage-domain caps are optional and unlimited unless explicitly set. Lowering a cap never stops a reader.</p>'+
+    '<div id="source-readers-nodes"><button type="button" class="ghost sm" onclick="loadSourceReaders(this)">Load roots and domains</button></div>'+
+    '<div id="source-readers-status" role="status"></div><div class="err" id="source-readers-error" role="alert"></div>'+
+    setCardFoot("saveSourceReaders"),{id:"source-readers-card"});
+}
+function sourceReadersRows(settings,capacity,domainIds){
+  const s=settings||{},c=capacity||{},overrides=s.source_readers_root_overrides||{},domainReaders=s.storage_domain_source_readers||{};
+  const roots=(c.roots||[]).map(root=>({...root,root_id:String(root.root_id)}));
+  for(const id of Object.keys(overrides))if(!roots.some(root=>root.root_id===id))roots.push({root_id:id,library_name:"Removed library root",root_path:"",maintenance:0,live:0});
+  const rootRows=roots.sort((a,b)=>a.root_id.localeCompare(b.root_id)).map(root=>{
+    const id=root.root_id,removed=root.library_name==="Removed library root"||!root.root_path,value=removed?"":overrides[id]??"",label=root.root_path?(root.library_name||"Library")+" · "+root.root_path:(root.library_name==="Removed library root"?"Removed library root · Source root":root.library_name||"Source root");
+    return '<tr data-source-reader-root="'+esc(id)+'"'+(removed?' data-source-reader-removed="true"':'')+'><td>'+esc(label)+'</td><td>'+esc(root.maintenance??0)+' maintenance · '+esc(root.live??0)+' live</td><td><input type="number" min="1" max="16" placeholder="'+(removed?"Clears on save":"Use default")+'" aria-label="Background source readers on '+esc(label)+'" value="'+esc(value)+'"'+(removed?" disabled":"")+'></td></tr>';
+  }).join("");
+  const nodes=(c.nodes||[]).map(node=>'<tr><td>'+esc(node.node_id)+'</td><td>'+esc(node.maintenance??0)+' maintenance · '+esc(node.live??0)+' live · '+esc(node.playback??0)+' playback</td></tr>').join("");
+  const domains=[...new Set([...(domainIds||[]),...Object.keys(domainReaders),...(c.domains||[]).map(d=>String(d.domain_id))])].sort();
+  const domainRows=domains.map(id=>{
+    const d=(c.domains||[]).find(row=>String(row.domain_id)===id)||{};
+    return '<tr data-source-reader-domain="'+esc(id)+'"><td>'+esc(id)+'</td><td>'+esc(d.maintenance??0)+' maintenance · '+esc(d.live??0)+' live</td><td><input type="number" min="1" max="16" placeholder="Unlimited" aria-label="Aggregate background source readers on domain '+esc(id)+'" value="'+esc(domainReaders[id]??"")+'"></td></tr>';
+  }).join("");
+  return '<table><thead><tr><th>Library root</th><th>Readers now</th><th>Override</th></tr></thead><tbody>'+(rootRows||'<tr><td colspan="3" class="muted">No library roots are configured.</td></tr>')+'</tbody></table>'+
+    '<table><thead><tr><th>Node (informational)</th><th>Readers now</th></tr></thead><tbody>'+(nodes||'<tr><td colspan="2" class="muted">No node is reading source media.</td></tr>')+'</tbody></table>'+
+    (domains.length?'<table><thead><tr><th>Optional storage-domain aggregate cap</th><th>Readers now</th><th>Limit</th></tr></thead><tbody>'+domainRows+'</tbody></table>':"");
+}
+function sourceReadersEffect(capacity){
+  const c=capacity||{},waiting=[];
+  for(const root of c.roots||[])if(root.waiting_to_apply)waiting.push((root.library_name||"Root")+" "+(root.root_path||root.root_id)+" is running "+root.maintenance+" of "+root.readers);
+  for(const d of c.domains||[])if(d.waiting_to_apply)waiting.push("domain "+d.domain_id+" is running "+d.maintenance+" of "+d.readers);
+  return waiting.length?"Saved — "+waiting.join("; ")+"; applies as readers finish.":"Saved — in effect.";
+}
+async function loadSourceReaders(btn){
+  const mount=document.getElementById("source-readers-nodes"),error=document.getElementById("source-readers-error");
+  if(btn)btn.disabled=true;
+  if(error)error.textContent="";
+  try{
+    const [summary,domains]=await Promise.all([api("/analysis/summary"),api("/cluster/work/storage-domains").catch(()=>({mappings:[]}))]);
+    const ids=(domains.mappings||[]).map(m=>m.domain_id).filter(Boolean);
+    if(mount)mount.innerHTML=sourceReadersRows(SETTINGS_DATA&&SETTINGS_DATA.settings,summary.source_capacity,ids);
+  }catch(e){if(error)error.textContent=e.message;if(btn)btn.disabled=false;}
+}
+async function saveSourceReaders(btn){
+  const error=document.getElementById("source-readers-error"),status=document.getElementById("source-readers-status");
+  if(error)error.textContent="";
+  if(btn)btn.disabled=true;
+  const number=input=>input.value.trim()===""?null:Number(input.value);
+  const body={source_readers_per_root:Number((/** @type {HTMLInputElement} */(document.getElementById("source-readers-per-root"))).value)};
+  const roots=/** @type {NodeListOf<HTMLTableRowElement>} */(document.querySelectorAll("[data-source-reader-root]"));
+  if(roots.length)body.source_readers_root_overrides=Object.fromEntries([...roots].map(row=>[row.dataset.sourceReaderRoot,row.dataset.sourceReaderRemoved==="true"?null:number(row.querySelector("input"))]));
+  const domains=[...document.querySelectorAll("[data-source-reader-domain]")];
+  if(domains.length)body.storage_domain_source_readers=Object.fromEntries(domains.map(row=>[(/** @type {HTMLElement} */(row)).dataset.sourceReaderDomain,number(row.querySelector("input"))]));
+  try{
+    cacheSettings(await api("/settings",{method:"PUT",body}));
+    const summary=await api("/analysis/summary");
+    const line=sourceReadersEffect(summary.source_capacity);
+    if(status)status.textContent=line;
+    setCardSaved(btn,"Saved");
+    toast(line);
+  }catch(e){if(error)error.textContent=e.message;if(btn)btn.disabled=false;}
 }
 // Shared storage budgets. Graduated from Developer on 2026-09-28 under Paul's
 // Developer lifecycle: durable cluster work is deployed and its plan has no
 // fleet receipt to wait for, so the editor lives beside the roots it names.
 function storageDomainsCard(){
-  return setCard(`${cardHead(settingsClusterEnabled()?"Shared storage budgets":"Storage budgets","Give mount paths on the same disk or NAS the same domain name.",'<span class="pill">2 readers per domain</span>')}
-    <p class="hint">An empty domain uses the shared default. A library with multiple roots reserves each domain before starting. Library jobs also share provider concurrency. Maintenance requests are paced${settingsClusterEnabled()?" across nodes":" on this server"}: TMDB at most one dispatch per 100 ms, AniList one per 2.1 seconds, with shared server cooldowns.</p>
+  return setCard(`${cardHead(settingsClusterEnabled()?"Shared storage budgets":"Storage budgets","Give mount paths on the same disk or NAS the same domain name.",'<span class="pill">optional aggregate cap above</span>')}
+    <p class="hint">An unset domain has no aggregate cap. A library with multiple roots reserves each root before starting. Explicit domain caps add an optional aggregate limit. Library jobs also share provider concurrency. Maintenance requests are paced${settingsClusterEnabled()?" across nodes":" on this server"}: TMDB at most one dispatch per 100 ms, AniList one per 2.1 seconds, with shared server cooldowns.</p>
     <div id="storage-domain-roots"><button type="button" class="ghost" onclick="loadStorageDomains(this)">Load library roots</button></div>
     <p class="hint">Changes save at once and take effect as soon as nothing would lose its budget: library jobs on a changed root finish first, and readers on a domain a root is leaving finish first. Playback never has to stop.</p>
     <div id="storage-domain-status" role="status"></div>
@@ -522,7 +677,7 @@ function storageDomainsStatus(data,libraries){
     const total=Number(data.waiting_total??pending.waiting_total??identities.size);
     line=`Saved (revision ${revision}). ${waiting.join(" ")}`;
     if(total>identities.size)line+=` Waiting on ${total} holders in total.`;
-    if(stuckIdentities.size)line+=` ${stuckIdentities.size} of the readers ${stuckIdentities.size===1?"belongs":"belong"} to a process that is no longer running. They clear when source custody recovery settles them (Activity → Source readers).`;
+    if(stuckIdentities.size)line+=` ${stuckIdentities.size} of the readers ${stuckIdentities.size===1?"belongs":"belong"} to a process that is no longer running. They clear within a minute of their lease expiring (Activity → Source readers).`;
     line+=` Playback and jobs keep their current budgets until then.`;
     const kindLabels={job:"Background job",analysis:"Analysis",lease:"Library lease",offline:"Offline download",foreground:"Playback",pause:"Paused job"};
     const visibleRows=rows.slice(0,8).map(holder=>{
@@ -664,7 +819,71 @@ function metadataPanel(settings,readiness){
 // calendar seam; both are the opposite direction of the Metadata providers,
 // which is why they no longer share a page with them.
 function integrationsPanel(settings,trakt){
-  return `${setHead("Integrations","Other services plurx talks to.")}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}<div class="card">${cardHead("OpenSubtitles","Find and download missing movie and episode subtitles.")}<div style="padding:16px"><button class="sm" onclick="openSubtitleProvider(this)">Configure OpenSubtitles</button><div id="subtitle-provider-form"></div></div></div>`;
+  return `${setHead("Integrations","Other services plurx talks to.")}${apiTokenCard()}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
+}
+
+function apiTokenCard(){
+  return `<section class="card" id="cinema-api-tokens">
+    ${cardHead("Cinema API access tokens","Give another application access to the Cinema API.")}
+    <div style="padding:16px">
+      <form onsubmit="event.preventDefault();generateApiToken(this)">
+        <label for="cinema-token-name">Token name</label>
+        <input id="cinema-token-name" name="tokenName" placeholder="e.g. Curator" required autocomplete="off">
+        <fieldset><legend>Permissions</legend>
+          <div><label class="chk"><input type="checkbox" name="scope" value="scan:trigger"> Trigger library scans</label></div>
+          <div><label class="chk"><input type="checkbox" name="scope" value="status:read"> Read status of scans requested by this token</label></div>
+          <div><label class="chk"><input type="checkbox" name="scope" value="playback:read"> Read playback device capabilities</label></div>
+        </fieldset>
+        <button type="submit" class="sm">Generate token</button>
+        <p role="status"></p>
+      </form>
+      <div class="token-result" hidden>
+        <label>API access token · copy it now. Cinema shows it once.
+          <input readonly autocomplete="off" spellcheck="false" onclick="this.select()">
+        </label>
+        <button class="ghost sm" onclick="dismissApiToken(this)">Done</button>
+      </div>
+    </div></section>`;
+}
+
+async function generateApiToken(form){
+  const button=form.querySelector('button[type="submit"]');
+  if(button.disabled)return;
+  const data=new FormData(form);
+  const name=String(data.get("tokenName")||"").trim(),scopes=data.getAll("scope");
+  const status=form.querySelector('[role="status"]');
+  if(!name||!scopes.length){
+    status.textContent=!name?"Enter a token name.":"Select at least one permission.";
+    return;
+  }
+  button.disabled=true;
+  status.textContent="Generating token…";
+  try{
+    const created=await api("/keys",{method:"POST",body:{name,scopes}});
+    if(!form.isConnected)return;
+    const result=form.parentElement.querySelector(".token-result");
+    const input=result.querySelector("input");
+    input.value=created.key_secret;
+    status.textContent="";
+    form.reset();
+    form.hidden=true;
+    result.hidden=false;
+    input.focus();
+    input.select();
+  }catch(error){
+    status.textContent=error.message||"Could not generate token.";
+  }finally{
+    button.disabled=false;
+  }
+}
+
+function dismissApiToken(button){
+  const result=button.closest(".token-result");
+  result.querySelector("input").value="";
+  result.hidden=true;
+  const form=result.parentElement.querySelector("form");
+  form.hidden=false;
+  form.querySelector("input").focus();
 }
 
 async function openSubtitleProvider(button){
@@ -677,7 +896,6 @@ async function openSubtitleProvider(button){
       <label for="os-key">API key</label><input id="os-key" type="password" autocomplete="off">
       <label for="os-user">Account username (optional)</label><input id="os-user" autocomplete="off" value="${esc(settings.username||"")}">
       <label for="os-password">Account password (optional)</label><input id="os-password" type="password" autocomplete="new-password">
-      <label><input id="os-auto" type="checkbox"${settings.automatic?" checked":""}> Automatically download missing subtitles when the file matches</label>
       <label for="os-languages">Automatic languages (up to three codes, separated by commas)</label><input id="os-languages" value="${esc((settings.languages||["en"]).join(", "))}" placeholder="en, fr">
       <p class="muted">Downloads use the provider’s allowance. An account can provide a higher allowance.</p>
       <button class="sm" onclick="saveSubtitleProvider(false)">Save</button>
@@ -689,7 +907,7 @@ async function openSubtitleProvider(button){
 async function saveSubtitleProvider(clear){
   const status=document.getElementById("os-status");
   const key=document.getElementById("os-key"),password=document.getElementById("os-password");
-  const body=clear?{api_key:"",username:"",password:"",automatic:false}:{username:document.getElementById("os-user").value.trim(),automatic:document.getElementById("os-auto").checked,languages:document.getElementById("os-languages").value.split(",").map(v=>v.trim()).filter(Boolean)};
+  const body=clear?{api_key:"",username:"",password:"",automatic:false}:{username:document.getElementById("os-user").value.trim(),languages:document.getElementById("os-languages").value.split(",").map(v=>v.trim()).filter(Boolean)};
   if(!clear&&key.value.trim())body.api_key=key.value.trim();
   if(!clear&&password.value)body.password=password.value;
   status.textContent="Saving…";
@@ -731,11 +949,7 @@ function playbackPanel(settings,readiness){
   const defaults=setCard(`${cardHead("Defaults for every player","All players · Applies to new playback on web, Apple and Android. Anime dual-audio still prefers the original audio with subtitles.")}
       <div class="setfields">
         <div><label for="pal">Audio language</label><select id="pal">${langOpts(settings.default_audio_lang)}</select></div>
-        <div><label for="psl">Subtitle language</label><select id="psl">${langOpts(settings.default_sub_lang)}</select></div>
-        <div><label for="psm">Show subtitles</label><select id="psm" style="min-width:230px">
-          <option value="auto" ${settings.sub_mode==='auto'?'selected':''}>Auto — only for foreign audio</option>
-          <option value="always" ${settings.sub_mode==='always'?'selected':''}>Always on</option>
-          <option value="off" ${settings.sub_mode==='off'?'selected':''}>Off</option></select></div>
+
       </div>
       <div class="err" id="perr"></div>
       ${setCardFoot("savePlaybackDefaults")}`);
@@ -768,7 +982,7 @@ function playbackPanel(settings,readiness){
   // Chapter thumbnails and both decoder controls graduated from Developer on
   // 2026-09-28; quality switching, this browser's second player and the PGS
   // overlay on 2026-10-10 (Paul's Developer lifecycle). Each keeps its own Save.
-  return `${setHead("Playback","How streams start, how they are delivered, and what every player picks by default.")}${defaults}${subtitleTranslationCard()}${openInCard()}${hdrDisplayPeakCard()}${local}${chapterThumbnailsCard(settings,readiness)}${preparedQualityCard(settings,readiness)}${preparedHandoffBrowserCard()}${pgsOverlayCard(settings,readiness)}<div class="setsection" id="enable-dolby-vision-processing"><h2>Dolby Vision and HDR</h2></div>${dolbyVisionHdrProcessingCard(settings,readiness)}${displayTargetHdr10Card(settings,readiness)}${dolbyVisionFelReencodeCard(settings,readiness)}${dolbyVisionRefitCard(settings,readiness)}<div class="setsection" id="enable-output-preparation"><h2>Reusable output</h2></div>${outputPreparationCard(settings,readiness)}<details class="setdetails"><summary>Advanced server delivery</summary>${streaming}${vodReorderCard(settings)}${rateControlCard(settings)}${liveHlsRecoveryCard(settings,readiness)}${playbackProtocolCard(settings,readiness)}${verifiedDecodeCard(settings)}${decodeRecoveryCard(settings)}</details>`;
+  return `${setHead("Playback","How streams start, how they are delivered, and what every player picks by default.")}${defaults}${openInCard()}${hdrDisplayPeakCard()}${local}${chapterThumbnailsCard(settings,readiness)}${preparedQualityCard(settings,readiness)}${preparedHandoffBrowserCard()}${pgsOverlayCard(settings,readiness)}<div class="setsection" id="enable-dolby-vision-processing"><h2>Dolby Vision and HDR</h2></div>${dolbyVisionHdrProcessingCard(settings,readiness)}${displayTargetHdr10Card(settings,readiness)}${dolbyVisionFelReencodeCard(settings,readiness)}${dolbyVisionRefitCard(settings,readiness)}<div class="setsection" id="enable-output-preparation"><h2>Reusable output</h2></div>${outputPreparationCard(settings,readiness)}<details class="setdetails"><summary>Advanced server delivery</summary>${streaming}${vodReorderCard(settings)}${rateControlCard(settings)}${liveHlsRecoveryCard(settings,readiness)}${playbackProtocolCard(settings,readiness)}${verifiedDecodeCard(settings)}${decodeRecoveryCard(settings)}</details>`;
 }
 
 function searchSettingsCard(readiness){

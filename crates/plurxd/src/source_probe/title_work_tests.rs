@@ -109,7 +109,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
         .expect("demand")[0]
         .probe_revision;
     let revision = store
-        .bind_dv_title_demand(revision, &scanner)
+        .bind_dv_title_demand(revision, &scanner, 1, 1_000)
         .await
         .expect("bind")
         .expect("current");
@@ -353,6 +353,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
             viewer: viewer_id.clone(),
             request: recipe.clone(),
             scanner_digest: task.scanner.clone(),
+            scanner_generation: 1,
             deadline_ms: now_ms().saturating_add(60_000),
             now_ms: now_ms(),
         })
@@ -399,6 +400,7 @@ async fn title_priority_walk_reaches_runnable_probe_beyond_unreadable_first_page
             viewer: "peer-viewer".into(),
             request: peer_recipe,
             scanner_digest: task.scanner.clone(),
+            scanner_generation: 1,
             deadline_ms: now_ms().saturating_add(60_000),
             now_ms: now_ms(),
         })
@@ -467,10 +469,12 @@ async fn title_admission_accounts_one_thread_and_reaps_before_ordinary_admission
         EncoderCaps::default(),
         Pipeline::Cpu,
     ));
-    let admission = manager
-        .admit_dv_title(false)
-        .await
-        .expect("title admission");
+    let admission = Arc::new(
+        manager
+            .admit_dv_title(false)
+            .await
+            .expect("title admission"),
+    );
     assert_eq!(manager.test_software_threads_in_use(), 1);
     let cancel = CancellationToken::new();
     let stop = cancel.clone();
@@ -660,11 +664,13 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
             .await
             .expect("probe")
             .expect("probe");
-        let admission = state
-            .transcode
-            .admit_dv_title(false)
-            .await
-            .expect("title admission");
+        let admission = Arc::new(
+            state
+                .transcode
+                .admit_dv_title(false)
+                .await
+                .expect("title admission"),
+        );
         let token = CancellationToken::new();
         let outcome = super::super::run_admitted_probe(
             &state.transcode,
@@ -714,7 +720,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
         .find(|demand| demand.file_id == id)
         .expect("demand");
     demand.probe_revision = store
-        .bind_dv_title_demand(demand.probe_revision, &scanner)
+        .bind_dv_title_demand(demand.probe_revision, &scanner, 1, 1_000)
         .await
         .expect("bind")
         .expect("bound");
@@ -842,6 +848,8 @@ fn stored_title() -> TitleDemand {
         fel_head_recipe: None,
         playback_requested: false,
         scanner_digest: None,
+        scanner_generation: 1,
+        aggregate_current: true,
         playback_recipes: Vec::new(),
         file_id: 9,
         probe_revision: 7,
@@ -855,6 +863,135 @@ fn stored_title() -> TitleDemand {
     }
 }
 
+/// Prepare is maintenance-class work aimed at one title: it takes ordinary
+/// admission, never the viewer companion class, and leaves live and
+/// other-node FEL demands to their own turns.
+#[test]
+fn prepared_dispatch_uses_ordinary_admission_and_skips_viewer_demand() {
+    assert!(TitleDispatch::Playback.viewer());
+    for dispatch in [
+        TitleDispatch::Prepared(9),
+        TitleDispatch::NativePrewarm(9),
+        TitleDispatch::Maintenance,
+    ] {
+        assert!(
+            !dispatch.viewer(),
+            "only live viewers take foreground admission"
+        );
+    }
+    assert!(ordinary_turn_may_take(&stored_title(), "node-a"));
+    let live = TitleDemand {
+        playback_requested: true,
+        ..stored_title()
+    };
+    assert!(!ordinary_turn_may_take(&live, "node-a"));
+    let elsewhere = TitleDemand {
+        fel_head_target: Some("node-b".into()),
+        ..stored_title()
+    };
+    assert!(!ordinary_turn_may_take(&elsewhere, "node-a"));
+    // The prepared arm is a targeted lookup with no native FEL head request.
+    let source = include_str!("title_work.rs");
+    let arm = source
+        .split("TitleDispatch::Prepared(file_id) => {")
+        .nth(1)
+        .and_then(|rest| rest.split("TitleDispatch::Maintenance =>").next())
+        .expect("prepared dispatch arm");
+    assert!(arm.contains("dv_title_demand_for_file"));
+    assert!(!arm.contains("queue_missing_native_fel_head"));
+}
+
+/// The dispatcher's read finds a standing request and backs off a title this
+/// node could not start, without forgetting the request.
+#[tokio::test]
+async fn prepared_cursor_reads_requests_and_backs_off_a_title_it_could_not_start() {
+    use plurx_core::store::dv_title_jobs::{PrepareTitleOutcome, PrepareTitleRequest};
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Prepared".into(),
+            kind: LibraryKind::Movies,
+            paths: vec!["/prepared".into()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Prepared".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = store
+        .upsert_file(item, "/prepared/title.mkv", 100, 1, &probe)
+        .await
+        .expect("DV file");
+    // An ordinary probe publication of the same source.
+    store
+        .upsert_file(item, "/prepared/title.mkv", 100, 1, &probe)
+        .await
+        .expect("fresh probe");
+    let mut cursor = PreparedCursor::default();
+    assert_eq!(
+        cursor.next(store.as_ref(), 1_000).await.expect("read"),
+        None
+    );
+    let outcome = store
+        .request_dv_title_prepare(PrepareTitleRequest {
+            file_id: file,
+            source_size: 100,
+            source_mtime: 1,
+            now_ms: 1_000,
+            ttl_ms: 60_000,
+            limit: 4,
+        })
+        .await
+        .expect("prepare");
+    assert_eq!(outcome, PrepareTitleOutcome::Requested { until_ms: 61_000 });
+    assert_eq!(
+        cursor.next(store.as_ref(), 1_000).await.expect("read"),
+        Some(file)
+    );
+    cursor.defer(file);
+    for _ in 0..2 {
+        assert_eq!(
+            cursor.next(store.as_ref(), 1_000).await.expect("read"),
+            None,
+            "a deferred title waits out its backoff"
+        );
+    }
+    assert_eq!(
+        store
+            .dv_title_prepare_until(file, 1_000)
+            .await
+            .expect("lookup"),
+        Some(61_000),
+        "backing off keeps the request"
+    );
+    assert_eq!(
+        cursor.next(store.as_ref(), 61_000).await.expect("read"),
+        None,
+        "an expired request is not dispatched"
+    );
+}
+
 /// A job settles with a stored aggregate only when its bind left the
 /// generation where the document was read; a moved generation reads the file.
 #[test]
@@ -864,6 +1001,11 @@ fn a_moved_generation_reuses_no_stored_aggregate() {
     assert_eq!(reused.decoded_frames, 3);
     assert_eq!(reused.max_l1_pq, Some(3000));
     assert_eq!(reusable_aggregate(&demand, 8), None);
+    let retained = TitleDemand {
+        aggregate_current: false,
+        ..stored_title()
+    };
+    assert_eq!(reusable_aggregate(&retained, 7), None);
     let unscanned = TitleDemand {
         probe_json: r#"{"streams":[]}"#.into(),
         ..stored_title()
@@ -881,7 +1023,7 @@ fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
         .find("state.jobs.title_scan_awaits_index_pass(file.id)")
         .expect("discovery waits for the index pass");
     let bind = source
-        .find(".bind_dv_title_demand(demand.probe_revision, &scanner)")
+        .find(".bind_dv_title_demand(demand.probe_revision, &scanner, generation, now_ms())")
         .expect("bind");
     let reuse = source
         .find("let reused = reusable_aggregate(&demand, revision);")
@@ -896,8 +1038,10 @@ fn title_discovery_waits_for_the_pass_then_reuses_by_generation() {
     ));
 }
 
-#[test]
-fn a_fresh_title_waits_only_for_a_local_index_pass() {
+// AppState owns the DVR capture driver it spawns, so it is built inside
+// a runtime, as the daemon builds it.
+#[tokio::test]
+async fn a_fresh_title_waits_only_for_a_local_index_pass() {
     let dir = crate::test_tempdir().expect("scratch");
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let state = AppState::new(
@@ -1413,10 +1557,12 @@ async fn playback_qualification_reclaims_local_index_heavy_turn_without_encoder_
         plurx_core::transcode::EncoderCaps::default(),
         plurx_core::transcode::Pipeline::Cpu,
     ));
-    let admission = manager
-        .admit_fragment()
-        .await
-        .expect("ordinary local-index admission");
+    let admission = Arc::new(
+        manager
+            .admit_fragment()
+            .await
+            .expect("ordinary local-index admission"),
+    );
     let mut child = tokio::process::Command::new("sleep")
         .arg("60")
         .kill_on_drop(true)

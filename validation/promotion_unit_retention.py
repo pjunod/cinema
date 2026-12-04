@@ -12,6 +12,7 @@ import subprocess
 import zlib
 import xml.etree.ElementTree as ET
 import urllib.parse
+from validation import mirror_guard
 from validation import python_unit_receipts as r
 
 LANES = {'rust', 'apple', 'android_jvm', 'android_device', 'web_preflight'}
@@ -30,7 +31,6 @@ PROTOCOL_PATHS = {
     'tests/validation/test_selected_apple_preflight.py',
     'tests/operations/test_apple_tv_navigation_gate.py',
     'validation/selected_node_preflight.py',
-    'validation/selected_root_custody.py',
     'tests/validation/test_selected_node_preflight.py',
     'validation/selected_python_dependencies.py',
     'tests/validation/test_selected_python_dependencies.py',
@@ -261,10 +261,11 @@ def git_bytes(commit, path):
     r.require(isinstance(path, str) and path and not path.startswith('/')
               and all(part not in ('', '.', '..') for part in path.split('/')),
               'Unsafe evidence source path')
-    result = subprocess.run(['git', 'show', commit + ':' + path], capture_output=True)
+    source_path = mirror_guard.git_workflow_path(commit, path)
+    result = subprocess.run(['git', 'show', commit + ':' + source_path], capture_output=True)
     if result.returncode:
         return None
-    return result.stdout
+    return mirror_guard.strip_if_workflow(source_path, result.stdout)
 
 
 @lru_cache(maxsize=256)
@@ -872,10 +873,17 @@ def verify_identity(api, raw, expected_digest, binding, candidate, attachment_id
               and document['branch'] == evidence_branch
               and document['base_sha'] == binding['base_sha'],
               'Retention live promotion identity mismatch')
-    claim = {'repository': repository, 'pr': pull['number'], 'sha256': expected_digest,
+    attested = verify_attachment_attestation(
+        api, repository, pull['number'], expected_digest, attachment_id, attachment_uuid,
+    )
+    return document, pull, repository, attested
+
+
+def verify_attachment_attestation(api, repository, pr, expected_digest, attachment_id, attachment_uuid):
+    claim = {'repository': repository, 'pr': pr, 'sha256': expected_digest,
              'attachment_id': attachment_id, 'attachment_uuid': attachment_uuid}
     attested = []
-    for comment in api.pages(f"/issues/{pull['number']}/comments"):
+    for comment in api.pages(f'/issues/{pr}/comments'):
         lines = [line.removeprefix('Promotion-Unit-Evidence: ')
                  for line in comment['body'].splitlines()
                  if line.startswith('Promotion-Unit-Evidence: ')]
@@ -887,7 +895,7 @@ def verify_identity(api, raw, expected_digest, binding, candidate, attachment_id
         r.verify_attestor(api, {'repository': repository}, comment['user'])
         attested.append(r.positive(comment['id']))
     r.require(attested, 'Retained units await authenticated writer hash attestation')
-    return document, pull, repository, attested
+    return attested
 
 
 def verify(api, raw, expected_digest, binding, candidate, attachment_id, attachment_uuid,

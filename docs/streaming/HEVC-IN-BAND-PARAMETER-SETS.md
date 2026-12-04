@@ -5,8 +5,8 @@ re-land (PR #546); device qualification pending · **Written:** 2026-09-26 ·
 **Builds on:** [HEVC-COLOR-CORRUPTION-RCA-AND-FIX.md](HEVC-COLOR-CORRUPTION-RCA-AND-FIX.md)
 
 Companion to [STUTTER-4K.md](STUTTER-4K.md), whose parameter-set deletion this
-narrows. Read §1 for the cause, §3 for the fix, and §5 for what is still
-unproven.
+narrows. Read §1 for the cause, §3 for the fix, §5 for what is still
+unproven, and §6 for the live copy trace (2026-11-27).
 
 ## 1. Finding — the copy path deletes definitions the pictures need
 
@@ -62,9 +62,98 @@ file's size and mtime. It runs on the playback copy decision path the first
 time a file without a current record is played as a copy; encodes, direct
 plays and background index discovery do not measure, so the library is never
 swept. A run in which any sample failed or overran can record a disagreement
-it saw but never agreement; otherwise it records nothing and the copy keeps
-the historical behaviour. The record is not a source fact, so the held-source
-probe comparison ignores it.
+it saw but never agreement; otherwise it records an `inconclusive` verdict
+against the same revision and the copy keeps the historical behaviour.
+
+**An inconclusive run is recorded, not timed.** Until 2026-11-28 an
+inconclusive run recorded nothing and an in-memory map suppressed the next
+attempt for 600 s per node and per path, so every start after that window
+paid the census again and a node restart forgot it. A run is inconclusive
+only when a sample failed or the budget ran out: a complete run always
+concludes, because every sample point is either observed or a failure. Each
+failure is classed by what stopped it:
+
+- **The revision.** The sample ran to an exit and its bytes gave no
+  comparable keyframe: ffmpeg failed on them, its output was cut at the
+  64 MiB ceiling, or the fragment cannot be compared. The run is recorded as
+  `inconclusive` against the revision. `needs_census` (copy starts:
+  playback, HLS create, Source) is false for that record, so a start waits on
+  the census at most once per revision. `needs_conclusive_census` (index
+  discovery, the local index pass, the cluster analysis claim) stays true
+  until `INDEX_ATTEMPTS` (5) such index runs have ended inconclusive, in case
+  a failure was the moment's after all (a read error ffmpeg reports as an
+  exit). Each counts itself in the record (`index_attempts`), so the bound
+  holds across nodes and across the local and cluster paths; past it, index
+  work takes the historical recipe its copies use.
+- **The moment.** A sample never ran to an answer (it could not start,
+  overran its bound, or read through a held read that was stopped: a
+  revoked budget, a spent pause, a lost authority), or a start's run
+  budget ran out. Nothing durable is written and no index attempt is
+  charged: an outage must not spend the bound. Index work measures the
+  revision again on a later turn, at most `INDEX_ATTEMPTS` times per process
+  (`TRANSIENT_AT_INDEX`), then takes the historical recipe until a restart,
+  so an input that stalls every run cannot hold the local pass. That bound
+  is the local pass's: a cluster analysis claim returns such a run as
+  failed, and its request's charged attempt limit bounds it, so a claim's
+  `Ready` for another node's request always means a record answers it. A held read
+  refused at the input's sealed ceiling, or failed by the storage (EIO, a
+  short object), is the revision's: the same reads fail the same way. (The
+  ceiling counts read-ahead, which follows contention, so a revision near it
+  may spend it on one run and not another; that costs one of the bounded
+  attempts, not a wrong verdict.) A start remembers the revision in its
+  process (`TRANSIENT_AT_START`, keyed on file, size and mtime, with no
+  expiry), so later starts there keep the stored decision instead of waiting
+  on the census again; the next process's first start measures it. That is
+  the path that measures again when index work is paused
+  (`vod_index_mins = 0`).
+
+A conclusive run replaces the record for every copy path. The store never
+lets an inconclusive record replace a verdict (`constant` or `varying`), or a
+record with at least as many index attempts, for the same revision (two
+nodes' runs are not serialised). A replaced file is a new revision and is
+measured afresh. Nothing is recorded for a run cancelled with its start or
+claim, one whose source changed under a held read, or a start whose source
+is not there as the scanned revision: an absent mount says nothing about the
+revision, and the copy it decides cannot read it either. Older builds read
+an `inconclusive` record as absent and measure, as they did before.
+
+`CENSUS_BUDGET` (6 s for the run) and `SAMPLE_WALL_TIME` (5 s per ffmpeg
+child) came with the census in `47dd3a4ed`, sized from the measured cost of
+about a second for seven cold 2160p samples. They are bounds on one unit of
+work, of the same kind as every `process::bounded` child limit: they cap how
+long a start waits and kill a child that overruns, and nothing happens later
+because of them. Expiring one makes that run incomplete, which is recorded
+like any other incomplete run. They do not schedule a retry or decide one;
+the 600 s memo did, and it is gone. The run budget belongs to a start, so
+index work, which nobody waits on and which samples serially at background
+priority, no longer carries it: each of its samples keeps the per-child
+bound and the claim's cancellation ends the run, so load on the host does
+not turn into spent index attempts.
+
+The record is not a source fact, so the held-source
+probe comparison ignores it, and so does the shared-library file revision
+(`FILE_REVISION_PROJECTION_SQL` projects only the probe's `chapters`, the
+one part of it a receiver reads, so no measurement grafted into the probe
+re-keys a shared file).
+
+**Shared (Source) starts.** A receiver's copy of a shared title is cut on the
+Source, which must not move the file revision the grant was witnessed against
+and must not start children outside its owner. Both now hold: the Source
+actor measures the census itself (`hevc_census::ensure_source_census`), under
+its preparation authority and on a held fence of the file, before its growing
+copy or cold index reads the probe, and recording it leaves the revision
+standing. Before this, the Source read the stored probe as it stood, so the
+first play of an uncensused title anywhere, if it was a shared one, copied it
+with the in-band sets deleted: the copy's HEVC trace refused the change
+(`hevc_configuration_unsupported`) and the title could not be copied from that
+Source until a local play or an index pass measured it.
+
+Taking the census out of the revision re-keys, once, every shared file that
+already carries one (and any whose stored probe is not SQLite's canonical
+text; scans store canonical serde text). While a cluster runs both builds,
+old and new nodes compute different revisions for those files, so a Source
+start of one may be refused until every node runs the new build; receivers
+re-resolve it as any other revision change.
 
 **The decision.** `CopyVideoOptions::from_probe` reads the record, beside the
 `extradata_size` fact that already drives empty-`hvcC` promotion, so every
@@ -114,7 +203,9 @@ source repeats them at every keyframe.
 
 Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_retained_and_decodes_to_the_source_pixels`,
 `::a_retained_film_still_indexes_as_vod_presentable`,
-`::an_unreadable_file_records_nothing_and_is_not_retried_at_once`.
+`::an_unreadable_file_records_nothing_and_is_not_retried_at_once`,
+`crates/plurxd/src/transcode/tests/source_actor.rs::source_first_copy_of_an_uncensused_varying_hevc_title_keeps_its_parameter_sets`,
+`crates/plurx-core/src/store/sharing_catalogue_details.rs::recording_the_hevc_census_keeps_the_shared_file_revision`.
 
 ## 5. Open — what is not yet proven
 
@@ -132,3 +223,63 @@ Regressions: `crates/plurxd/src/hevc_census.rs::a_redefined_pps_is_measured_reta
 - **Coverage of the census.** Seven keyframes catch a film that redefines its
   parameter sets throughout. A film that redefines them only in a short
   stretch between samples is still copied the historical way.
+
+## 6. The live copy trace — Avatar and 3 Body Problem (2026-11-27)
+
+The pre-filter trace that proves a copy's parameter sets (`hevc_configuration::Trace`)
+refused two shared titles that copy safely. Fixed by #1996.
+
+### 6.1 Finding — three faults, one message
+
+On 2026-11-27 two shared titles stopped at once with "The sharing host could
+not confirm playback preparation", while an H.264 title played. The copy owner
+(FFmpeg 8.1) refused both with `hevc_configuration_unsupported`:
+
+- **Avatar: Fire and Ash** (DV Profile 7, converted to 8.1) —
+  `HEVC parameter sets change; immutable copy is unsafe`. Its full-source
+  index says the sets never change, and they do not. The live copy transcodes
+  TrueHD, and FFmpeg writes that output's header dump once the encoder opens,
+  in pieces, from another thread. A `trace_headers` line printed between two
+  pieces loses its `[trace_headers @ …]` prefix and is glued onto the piece
+  (`    title           : 2742        scaling_list_delta_coeff[2][0][54] …`).
+  The parser ignored prefix-less lines, so the next repetition of the SPS
+  lacked a field and read as a change. Reproduced on the owner node in two of
+  three runs; the index pass (`-an`) never hits it.
+- **3 Body Problem S01E01** (WEB-DL, 23-byte `hvcC`) — `source extradata
+  lacks a complete decoder configuration`. Its copy promotes its parameter
+  sets (`hevc_mp4toannexb,extract_extradata` writes the decoder record from
+  the first packet), but the trace demanded them in extradata before the
+  first packet. The same run also lost a `Slice Segment Header` line to the
+  dump.
+- **The viewer's server** stored the Source's typed 422 and woke its waiter,
+  then began the retirement that cancels the start; the waiter read the
+  cancellation first and answered `sharing_start_unresolved` instead of the
+  refusal the player turns into "Convert it to play".
+
+### 6.2 Fix
+
+- `hevc_configuration::Trace` reads a prefix-less line that ends in a trace
+  field by CBS's own layout (`%-10d  %s%*s = %d`: the position fills the
+  twelve columns before the name), and only when it is later in its unit than
+  the field before it. A unit whose header line was lost is rebuilt from its
+  `nal_unit_type`; a glued `Packet:` line is read by its exact form. Anything
+  else trace-like fails the inspection (`trace line lost its prefix`, `trace
+  unit header lost`), never the source's configuration; so does a change
+  that a recovered field accounts for, since text the file controls (a
+  title in the dump) can take a field's form.
+- `Trace::for_copy(promotes)`: a promoting copy takes its sets from the first
+  packet, before its first slice; later changes are still refused. Observed
+  copies and index passes pass their recipe's promotion.
+- `ReceiverStartActor::wait_ready` reads a stored result before a stop.
+
+### 6.3 Open
+
+- Index proofs written before this fix kept their refusals: on the Source
+  node, 35 `extradata lacks …` and 83 `parameter sets change`. A node now
+  records the reader generation on its refusals (`Proof::parser`,
+  `hevc_configuration::PARSER = 2`). An older refusal requires a fresh
+  analysis. Verified VOD falls back to the local index when a portable copy
+  index contains an unstamped refusal. Until the local proof is ready, VOD
+  answers `hevc_configuration_unverified`. Existing permits remain valid,
+  and portable index bytes and identity retain their existing encoding.
+- Replay Avatar and 3 Body Problem S01E01 on the M4 Air after deploy.

@@ -49,7 +49,11 @@ function translationAudioOrdinal(player){
   const ordinal=typeof selectedAudioIndex==="function"?selectedAudioIndex(player):track.index;
   return Number.isSafeInteger(ordinal)&&ordinal>=0&&ordinal===track.index?ordinal:null;
 }
-function translationAttachedAudioOrdinal(player){return Number.isSafeInteger(player?.mediaAttachment?.audioOrdinal)?player.mediaAttachment.audioOrdinal:translationAudioOrdinal(player);}
+function playbackCaptionAttachment(player){return player?.mediaAttachment||player?.retainedCaptionAttachment;}
+function translationAttachedAudioOrdinal(player){
+  const ordinal=playbackCaptionAttachment(player)?.audioOrdinal;
+  return Number.isSafeInteger(ordinal)?ordinal:translationAudioOrdinal(player);
+}
 function translationOwnsPlayer(state){
   if(PLAYER===state.player)return true;
   // Preparation has not committed a replacement attachment. The predecessor
@@ -63,6 +67,7 @@ function translationHidePresentation(state){
   track.mode="disabled";try{while(track.cues?.length)track.removeCue(track.cues[0]);}catch(error){void error;}
 }
 function translationAttachmentWillChange(player){
+  if(typeof aiCaptionAttachmentWillChange==="function")aiCaptionAttachmentWillChange(player);
   const state=SUBTITLE_TRANSLATION;if(!state)return;
   if(!translationSameSourceAudio(state,player)){translationRetire("playback source or audio changed");return;}
   if(state.handoffTarget===player)return;
@@ -74,6 +79,7 @@ function translationAttachmentWillChange(player){
   translationHidePresentation(state);
 }
 function translationAttachmentDidBegin(player,token){
+  if(typeof aiCaptionAttachmentDidBegin==="function")aiCaptionAttachmentDidBegin(player,token);
   const state=SUBTITLE_TRANSLATION;if(!state)return;
   if(!translationSameSourceAudio(state,player)){translationRetire("playback source or audio changed");return;}
   state.player=player;state.audioChoice=player.curAudio;state.attachment=token;state.handoffTarget=null;state.positionReady=false;state.rebinding=true;state.sourceValidated=false;
@@ -91,6 +97,7 @@ function translationAttachmentDidBegin(player,token){
   })();
 }
 function translationAttachmentPositionReady(player,token){
+  if(typeof aiCaptionAttachmentPositionReady==="function")aiCaptionAttachmentPositionReady(player,token);
   const state=SUBTITLE_TRANSLATION;if(!state||state.player!==player||state.attachment!==token||!state.current()||!token?.captionPositionReady||!state.sourceValidated)return;
   state.positionReady=true;state.rebinding=false;
   if(state.createIntent){state.resumeProducerAfterHandoff=true;if(!state.starting){state.resumeProducerAfterHandoff=false;void translationStart(state);}}
@@ -840,6 +847,7 @@ async function translationSetupPoll(setup,operation,profile){
   if(again&&setup.current()&&setup.operation===operation)setup.timer=setTimeout(()=>translationSetupPoll(setup,operation,profile),profile.limits.poll_max_ms);
 }
 function translationReset(){
+  if(typeof aiCaptionRetirePlayback==="function")aiCaptionRetirePlayback();
   translationRetire("account ended");const setup=TRANSLATION_SETUP;if(setup){setup.retired=true;clearTimeout(setup.timer);for(const controller of setup.controllers)controller.abort();TRANSLATION_SETUP=null;}
 }
 function translationMenuChoice(){

@@ -2687,6 +2687,84 @@ fn stored_hevc_scan_verdict_matches_the_probed_refinement() {
 }
 
 #[test]
+fn muxed_truehd_copy_relaxes_only_the_mp4_output() {
+    use crate::playback::audio::{AudioAction, AudioDelivery};
+
+    let mut media = file(None);
+    media.audio_streams = vec![crate::domain::AudioStream {
+        codec: "truehd".into(),
+        channels: Some(8),
+        ..Default::default()
+    }];
+    let video = CopyVideoOptions::new(false, false);
+    let delivery = |codec: &str| AudioDelivery {
+        action: AudioAction::Copy {
+            codec: codec.into(),
+            channels: 8,
+        },
+        downmix: None,
+        reason: String::new(),
+    };
+    for (audio, expected) in [
+        (Some(delivery("truehd")), true),
+        (Some(delivery("dts")), false),
+        (None, false),
+    ] {
+        let pipe = copy_pipe_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            audio.as_ref(),
+        );
+        let hls = hls_copy_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            0,
+            "init.mp4",
+            "output",
+            audio.as_ref(),
+        );
+        assert_eq!(
+            pipe.windows(2)
+                .any(|pair| pair == ["-strict", "experimental"]),
+            expected
+        );
+        assert_eq!(
+            hls.windows(2)
+                .any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
+            expected
+        );
+        if expected {
+            let input = pipe
+                .iter()
+                .position(|arg| arg == "-i")
+                .expect("input argument");
+            let strict = pipe
+                .iter()
+                .position(|arg| arg == "-strict")
+                .expect("TrueHD strictness argument");
+            let output = pipe
+                .iter()
+                .position(|arg| arg == "-f")
+                .expect("output format argument");
+            assert!(input < strict && strict < output);
+        }
+    }
+    assert!(
+        !copy_video_only_pipe_args(&media, 0.0, Pacing::unpaced(), video)
+            .iter()
+            .any(|arg| arg == "experimental")
+    );
+}
+
+#[test]
 fn split_copy_video_is_the_muxed_copy_video_without_any_audio_input() {
     let mut media = file(None);
     media.audio_offset_ms = 250;
@@ -2748,5 +2826,106 @@ fn split_copy_video_is_the_muxed_copy_video_without_any_audio_input() {
             Pacing::unpaced(),
             video
         ))
+    );
+}
+
+/// A DVB image subtitle picked for burn-in on an SDR delivery gets the bitmap
+/// overlay graph, and that graph — the production arguments, not a copy of
+/// them — draws the cue when ffmpeg runs it over a real `dvb_subtitle`
+/// stream. The deny-list classifier called DVB text, which handed the stream
+/// to libass's `subtitles=` filter instead.
+#[test]
+fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
+    let fixture = crate::testfixtures::dvb_subtitle_source();
+    let burn = SubtitleBurn::for_codec(0, "dvb_subtitle").expect("DVB is an image format");
+    assert!(burn.bitmap, "DVB must take the overlay graph");
+    assert!(
+        SubtitleBurn::for_codec(0, "dvb_teletext").is_err(),
+        "a codec no decoder reads must not build any graph"
+    );
+
+    let mut source = file(None);
+    source.path = fixture.clone();
+    source.container = Some("mpegts".into());
+    source.video_codec = Some("mpeg2video".into());
+    source.video_profile = None;
+    source.width = Some(640);
+    source.height = Some(360);
+    source.bit_depth = Some(8);
+    source.bitrate = Some(1_000_000);
+    let options = TranscodeOptions {
+        pipeline: Pipeline::Cpu,
+        target_height: 360,
+        subtitle_burn: Some(burn),
+        ..Default::default()
+    };
+    let args = hls_args(
+        &source,
+        Encoder::Software,
+        &options,
+        Pacing::unpaced(),
+        "/tmp/session",
+    );
+    let graph = &args[args
+        .iter()
+        .position(|arg| arg == "-filter_complex")
+        .expect("a bitmap burn is a composite graph")
+        + 1];
+    assert!(graph.contains("[0:s:0]scale=640:360"), "{graph}");
+    assert!(graph.contains("overlay"), "{graph}");
+    assert!(
+        !graph.contains("subtitles="),
+        "never libass over an image: {graph}"
+    );
+    let output = graph
+        .rsplit('[')
+        .next()
+        .map(|label| format!("[{label}"))
+        .expect("the graph names its output");
+
+    // Run exactly that graph over the fixture and read the frames back.
+    let frames = crate::testfixtures::run(
+        std::process::Command::new(crate::testfixtures::ffmpeg())
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&fixture)
+            .args(["-filter_complex", graph, "-map", &output])
+            .args([
+                "-frames:v",
+                "60",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]),
+    );
+    let size = 640 * 360;
+    let lit_rows = |frame: &[u8]| -> Vec<usize> {
+        frame
+            .iter()
+            .enumerate()
+            .filter(|(_, luma)| **luma > 64)
+            .map(|(offset, _)| offset / 640)
+            .collect()
+    };
+    let frames: Vec<&[u8]> = frames.chunks_exact(size).collect();
+    assert_eq!(frames.len(), 60, "three seconds at 25 fps, the first 60");
+    assert!(
+        lit_rows(frames[10]).is_empty(),
+        "before the cue the black picture is untouched"
+    );
+    let cue = lit_rows(frames[50]);
+    assert!(
+        !cue.is_empty(),
+        "the DVB cue must be drawn into the picture"
+    );
+    // The authored cue sits at 82% of its 1920×1080 canvas. Scaled to the
+    // 640×360 output it lands in the bottom fifth; unscaled it would be off
+    // the picture entirely.
+    assert!(
+        cue.iter().all(|row| (288..360).contains(row)),
+        "cue rows {:?}..{:?}",
+        cue.first(),
+        cue.last()
     );
 }

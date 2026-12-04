@@ -2812,6 +2812,7 @@ mod tests {
         let bad = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::OK,
             body: b"invalid!".to_vec(),
@@ -2824,6 +2825,7 @@ mod tests {
         let good = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::OK,
             body: b"verified".to_vec(),
@@ -2846,6 +2848,7 @@ mod tests {
         let missing = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::NOT_FOUND,
             body: Vec::new(),
@@ -2857,6 +2860,7 @@ mod tests {
         let unavailable = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
             body: Vec::new(),

@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import importlib.util
 from unittest import mock
+from validation import mirror_guard
 from validation.rust_modules import module_source
 
 
@@ -17,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class EvidenceWorkflowCase(unittest.TestCase):
     def read(self, path: str) -> str:
-        return (ROOT / path).read_text(encoding="utf-8")
+        text = (ROOT / path).read_text(encoding="utf-8")
+        return mirror_guard.strip(text) if mirror_guard.is_ci_workflow(path) else text
 
     def test_release_cost_measurement_is_serial_cold_bounded_and_not_ci_acceptance(self) -> None:
         script = self.read("scripts/p02-release-cost.py")
@@ -125,7 +127,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
                 module.preflight(Path("/owned"), {}, "http://localhost/readyz", 10800, receipt, False)
             self.assertEqual(clock[0], 0)
     def test_manual_fuzz_only_keeps_all_five_campaigns_and_skips_runtime_sweeps(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         inputs = workflow.split("    inputs:\n", 1)[1].split("\nenv:", 1)[0]
         selector = inputs.split("      fuzz_only:\n", 1)[1].split("      seed_pgs_crash:", 1)[0]
         self.assertIn("type: boolean", selector)
@@ -212,7 +214,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
     def test_runtime_sweeps_do_not_trigger_on_prs_or_main_pushes(self) -> None:
         for name in ("ci", "effort-ci", "lint", "cluster-store-backstop",
                      "release-readiness", "validation-nightly"):
-            workflow = self.read(f".github/workflows/{name}.yml")
+            workflow = self.read(f".forgejo/workflows/{name}.yml")
             triggers = workflow.split("on:\n", 1)[1].split("\njobs:", 1)[0]
             self.assertIn("workflow_dispatch:", triggers)
             self.assertNotIn("  pull_request:", triggers)
@@ -225,7 +227,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
                 self.assertIn('  schedule:\n    - cron: "0 6 * * 1"\n', triggers)
                 continue
             self.assertNotIn("  schedule:", triggers)
-        fast = self.read(".github/workflows/main-fast-lane.yml")
+        fast = self.read(".forgejo/workflows/main-fast-lane.yml")
         self.assertIn(
             "types: [opened, synchronize, reopened, ready_for_review, "
             "converted_to_draft, labeled]",
@@ -309,7 +311,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         )
 
     def test_fix_evidence_is_manual_and_report_only(self) -> None:
-        workflow = self.read(".github/workflows/fix-evidence.yml")
+        workflow = self.read(".forgejo/workflows/fix-evidence.yml")
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("  pull_request:", workflow)
         self.assertIn("inputs.base_sha", workflow)
@@ -319,7 +321,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("timeout-minutes: 60", workflow)
 
     def test_nightly_mutation_scope_is_bounded_and_artifacted(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         mutation = self.read("scripts/nightly-mutation")
         self.assertIn("git log --since=7.days --name-only", mutation)
         self.assertIn("60m cargo mutants", mutation)
@@ -333,7 +335,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("name: nightly-mutation-evidence", workflow)
 
     def test_pgs_fuzzer_is_bounded_seeded_artifacted_and_gating(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         self.assertIn(
             "cargo +nightly-2026-08-01 fuzz run inspect_sup fuzz/corpus/inspect_sup",
             workflow,
@@ -373,7 +375,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         """
         targets = ("fmp4_reader", "rpu_rewrite", "nfo_parse", "epub_facts")
         manifest = self.read("fuzz/parsers/Cargo.toml")
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         campaign = self.read("scripts/fuzz-campaign")
         seeds = self.read("scripts/fuzz-seeds")
 
@@ -446,7 +448,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
         self.assertIn("| Target | Executions | Corpus before → after | Outcome |", campaign)
 
     def test_nightly_deep_fuzz_and_mutation_jobs_are_independent(self) -> None:
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         deep = workflow.split("\n  deep-validation:\n", 1)[1].split("\n  pgs-fuzz:\n", 1)[0]
         fuzz = workflow.split("\n  pgs-fuzz:\n", 1)[1].split("\n  parser-fuzz:\n", 1)[0]
         parser = workflow.split("\n  parser-fuzz:\n", 1)[1].split("\n  mutation:\n", 1)[0]
@@ -465,7 +467,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
     def test_nightly_runs_and_retains_the_auto_cliff_acceptance(self) -> None:
         makefile = self.read("Makefile")
         points = self.read("validation/points.toml")
-        workflow = self.read(".github/workflows/validation-nightly.yml")
+        workflow = self.read(".forgejo/workflows/validation-nightly.yml")
         action = self.read(".github/actions/playwright/action.yml")
 
         self.assertIn("playback-stall-recovery:", makefile)
@@ -563,10 +565,11 @@ class EvidenceWorkflowCase(unittest.TestCase):
         )[0]
         # The first park converts the wall-time lead at the incumbent's own
         # rate; the default 1.0 would mis-place the rendezvous off 1x.
-        self.assertIn(
-            "parkSuccessor(hold.park(monotonicNowMs(), realPosition(), "
-            "player.playbackParameters.speed.toDouble()), originMs, successor)",
+        self.assertRegex(
             android_poll,
+            r"parkSuccessor\(\s*hold\.park\(\s*monotonicNowMs\(\),\s*realPosition\(\),"
+            r"\s*player\.playbackParameters\.speed\.toDouble\(\),"
+            r"\s*initialLeadMs\s*=\s*lead\s*\),\s*originMs,\s*successor\s*\)",
         )
         self.assertIn("successor.seekTo(successorAttachPositionMs", android_poll)
         self.assertIn("val restored = rollbackSwitchedReplacement()", android_poll)

@@ -1,0 +1,658 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  plurx spot fan-out experiment (effort E-8982542C21): one bucket, one DynamoDB table,
+  builder and executor roles, one launch template per overflow subnet for the bake and builder,
+  an executor VPC across five zones with one executor template, an operator user for
+  the experiment driver, and a guard that terminates any experiment VM older than 2 hours.
+  Everything carries plurx-fanout=1. Delete the stack to remove it all (empty the bucket first).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-02c2c5e997339ef4f
+  SubnetA:
+    Type: AWS::EC2::Subnet::Id
+    Default: subnet-02a57efc2b5c2dc5c
+    Description: overflow subnet in us-east-1a (10.77.1.0/24)
+  SubnetC:
+    Type: AWS::EC2::Subnet::Id
+    Default: subnet-06572f3c3db3654c7
+    Description: overflow subnet in us-east-1c (10.77.2.0/24)
+  OperatorExpires:
+    Type: String
+    Default: "2026-12-31T00:00:00Z"
+    Description: after this time the operator user can do nothing at all (its access key goes dead)
+  BudgetEmail:
+    Type: String
+    Default: ""
+    Description: optional; email for a monthly AWS Budgets alert at 80% and 100% of BudgetUsd
+  BudgetUsd:
+    Type: Number
+    Default: 50
+  CiExpires:
+    Type: String
+    Default: "2027-06-30T00:00:00Z"
+    Description: after this time the CI user can do nothing at all (its access key goes dead)
+
+Conditions:
+  HasBudgetEmail: !Not [!Equals [!Ref BudgetEmail, ""]]
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub plurx-fanout-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-after-14-days
+            Status: Enabled
+            ExpirationInDays: 14
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: plurx-fanout
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      TimeToLiveSpecification: {AttributeName: ttl, Enabled: true}
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: plurx fan-out VMs (no inbound; outbound for S3, DynamoDB, apt and the VPC mirror)
+      VpcId: !Ref VpcId
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  BuilderRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: plurx-fanout-builder
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: build-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${Bucket.Arn}/source/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub ${Bucket.Arn}/archive/*
+                  - !Sub ${Bucket.Arn}/build/*
+                  - !Sub ${Bucket.Arn}/logs/*
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:GetItem]
+                Resource: !GetAtt Table.Arn
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  ExecutorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: plurx-fanout-executor
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: ec2.amazonaws.com}, Action: sts:AssumeRole}
+      Policies:
+        - PolicyName: run-tests-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub ${Bucket.Arn}/source/*
+                  - !Sub ${Bucket.Arn}/archive/*
+                  - !Sub ${Bucket.Arn}/build/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${Bucket.Arn}/logs/*
+              - Effect: Allow
+                Action: [dynamodb:Query, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:PutItem]
+                Resource: !GetAtt Table.Arn
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  BuilderProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: plurx-fanout-builder
+      Roles: [!Ref BuilderRole]
+
+  ExecutorProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: plurx-fanout-executor
+      Roles: [!Ref ExecutorRole]
+
+  # One template per subnet, like the overflow pool (a template's network interface names its
+  # subnet). The image, type, profile and user data are given per launch.
+  TemplateA:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: plurx-fanout-a
+      LaunchTemplateData:
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 60, VolumeType: gp3, Iops: 3000, Throughput: 250, Encrypted: true, DeleteOnTermination: true}
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+            SubnetId: !Ref SubnetA
+            Groups: [!GetAtt SecurityGroup.GroupId]
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: plurx-fanout, Value: "1"}]
+          - ResourceType: volume
+            Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  TemplateC:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: plurx-fanout-c
+      LaunchTemplateData:
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 60, VolumeType: gp3, Iops: 3000, Throughput: 250, Encrypted: true, DeleteOnTermination: true}
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            DeleteOnTermination: true
+            SubnetId: !Ref SubnetC
+            Groups: [!GetAtt SecurityGroup.GroupId]
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: plurx-fanout, Value: "1"}]
+          - ResourceType: volume
+            Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  # Executors' own network: five zones, public subnets, no route to the home network, and
+  # gateway endpoints so S3 and DynamoDB traffic stays off the internet gateway. The bake and the
+  # builder keep using TemplateA/TemplateC in the overflow VPC (the bake pulls from the home mirror).
+  ExecVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.78.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{Key: plurx-fanout, Value: "1"}, {Key: Name, Value: plurx-fanout-exec}]
+
+  ExecGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  ExecGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: {VpcId: !Ref ExecVpc, InternetGatewayId: !Ref ExecGateway}
+
+  ExecRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ExecVpc
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  ExecDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: ExecGatewayAttachment
+    Properties: {RouteTableId: !Ref ExecRoutes, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref ExecGateway}
+
+  ExecS3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ExecVpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      RouteTableIds: [!Ref ExecRoutes]
+
+  ExecDynamoEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref ExecVpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+      RouteTableIds: [!Ref ExecRoutes]
+
+  ExecSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: plurx fan-out executors (no inbound)
+      VpcId: !Ref ExecVpc
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  ExecSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExecVpc
+      AvailabilityZone: !Sub ${AWS::Region}a
+      CidrBlock: 10.78.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: plurx-fanout, Value: "1"}, {Key: Name, Value: plurx-fanout-exec-a}]
+
+  ExecSubnetARoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref ExecSubnetA, RouteTableId: !Ref ExecRoutes}
+
+  ExecSubnetC:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExecVpc
+      AvailabilityZone: !Sub ${AWS::Region}c
+      CidrBlock: 10.78.2.0/24
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: plurx-fanout, Value: "1"}, {Key: Name, Value: plurx-fanout-exec-c}]
+
+  ExecSubnetCRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref ExecSubnetC, RouteTableId: !Ref ExecRoutes}
+
+  ExecSubnetD:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExecVpc
+      AvailabilityZone: !Sub ${AWS::Region}d
+      CidrBlock: 10.78.3.0/24
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: plurx-fanout, Value: "1"}, {Key: Name, Value: plurx-fanout-exec-d}]
+
+  ExecSubnetDRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref ExecSubnetD, RouteTableId: !Ref ExecRoutes}
+
+  ExecSubnetE:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExecVpc
+      AvailabilityZone: !Sub ${AWS::Region}e
+      CidrBlock: 10.78.4.0/24
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: plurx-fanout, Value: "1"}, {Key: Name, Value: plurx-fanout-exec-e}]
+
+  ExecSubnetERoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref ExecSubnetE, RouteTableId: !Ref ExecRoutes}
+
+  ExecSubnetF:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ExecVpc
+      AvailabilityZone: !Sub ${AWS::Region}f
+      CidrBlock: 10.78.5.0/24
+      MapPublicIpOnLaunch: true
+      Tags: [{Key: plurx-fanout, Value: "1"}, {Key: Name, Value: plurx-fanout-exec-f}]
+
+  ExecSubnetFRoutes:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: {SubnetId: !Ref ExecSubnetF, RouteTableId: !Ref ExecRoutes}
+
+  # The executors' one template: the subnet and instance type come from each fleet override.
+  ExecTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: plurx-fanout-exec
+      LaunchTemplateData:
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions: {HttpEndpoint: enabled, HttpTokens: required, HttpPutResponseHopLimit: 1}
+        SecurityGroupIds: [!GetAtt ExecSecurityGroup.GroupId]
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 60, VolumeType: gp3, Iops: 3000, Throughput: 250, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags: [{Key: plurx-fanout, Value: "1"}]
+          - ResourceType: volume
+            Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  # The experiment driver's identity. It can launch only from the two templates above, only
+  # the listed instance types, and can stop, terminate, image or delete only what is tagged
+  # plurx-fanout=1. Create its access key in the console after the stack is up.
+  Operator:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: plurx-fanout-operator
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  # A managed policy: an IAM user's inline policies may total only 2,048 characters.
+  OperatorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: plurx-fanout-operator
+      Users: [!Ref Operator]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NothingAfterExpiry
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              DateGreaterThan: {aws:CurrentTime: !Ref OperatorExpires}
+          # The keys below may be absent when an instant EC2 Fleet launches for us, hence IfExists;
+          # the hard bound is LaunchSupportingResources: only these subnets and security groups.
+          - Sid: LaunchFromFanoutTemplatesOnly
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              ArnLikeIfExists:
+                ec2:LaunchTemplate:
+                  - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${TemplateA}
+                  - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${TemplateC}
+                  - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${ExecTemplate}
+              StringEquals:
+                ec2:InstanceType: [m7a.xlarge, m7a.2xlarge, m7a.4xlarge, c7a.xlarge, c7a.2xlarge, c7a.4xlarge, r7a.xlarge, r7a.2xlarge, r7a.4xlarge, m7i.xlarge, m7i.2xlarge, m7i.4xlarge, c7i.xlarge, c7i.2xlarge, c7i.4xlarge, r7i.xlarge, r7i.2xlarge, r7i.4xlarge, m6a.xlarge, m6a.2xlarge, m6a.4xlarge, c6a.xlarge, c6a.2xlarge, c6a.4xlarge, m6i.xlarge, m6i.2xlarge, m6i.4xlarge, m7a.8xlarge, c7a.8xlarge]
+              StringEqualsIfExists:
+                aws:RequestTag/plurx-fanout: "1"
+          - Sid: Fleet
+            Effect: Allow
+            Action: ec2:CreateFleet
+            Resource:
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:fleet/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+          - Sid: LaunchSupportingResources
+            Effect: Allow
+            Action: [ec2:RunInstances, ec2:CreateFleet]
+            Resource:
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubnetA}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${SubnetC}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetA}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetC}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetD}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetE}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetF}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${SecurityGroup.GroupId}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${ExecSecurityGroup.GroupId}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*
+              - !Sub arn:aws:ec2:${AWS::Region}::image/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:image/*
+              - !Sub arn:aws:ec2:${AWS::Region}::snapshot/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:spot-instances-request/*
+          - Sid: DiagnoseAndPlace
+            Effect: Allow
+            Action: [sts:DecodeAuthorizationMessage, ec2:GetSpotPlacementScores]
+            Resource: "*"
+          - Sid: VersionFanoutTemplates
+            Effect: Allow
+            Action: [ec2:CreateLaunchTemplateVersion, ec2:DeleteLaunchTemplateVersions]
+            Resource:
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${TemplateA}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${TemplateC}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${ExecTemplate}
+          - Sid: SpotServiceRolesIfMissing
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: "*"
+            Condition:
+              StringEquals:
+                iam:AWSServiceName: [spot.amazonaws.com, ec2fleet.amazonaws.com]
+          - Sid: TagOnCreate
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: "*"
+            Condition:
+              StringEquals:
+                ec2:CreateAction: [RunInstances, CreateFleet, CreateImage]
+          - Sid: EndOrImageOnlyTagged
+            Effect: Allow
+            Action: [ec2:TerminateInstances, ec2:StopInstances, ec2:CreateImage]
+            Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals: {aws:ResourceTag/plurx-fanout: "1"}
+          - Sid: ImageResources
+            Effect: Allow
+            Action: ec2:CreateImage
+            Resource:
+              - !Sub arn:aws:ec2:${AWS::Region}::image/*
+              - !Sub arn:aws:ec2:${AWS::Region}::snapshot/*
+          - Sid: RetireOwnImages
+            Effect: Allow
+            Action: [ec2:DeregisterImage, ec2:DeleteSnapshot]
+            Resource: "*"
+            Condition:
+              StringEquals: {aws:ResourceTag/plurx-fanout: "1"}
+          - Sid: Read
+            Effect: Allow
+            Action:
+              - ec2:Describe*
+              - ec2:GetConsoleOutput
+              - ssm:GetParameter
+              - ssm:GetParameters
+            Resource: "*"
+          - Sid: PassOnlyFanoutRoles
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: [!GetAtt BuilderRole.Arn, !GetAtt ExecutorRole.Arn]
+            Condition:
+              StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+          - Sid: Data
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket,
+                     s3:AbortMultipartUpload]
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+          - Sid: Table
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem,
+                     dynamodb:Query, dynamodb:BatchWriteItem, dynamodb:BatchGetItem]
+            Resource: !GetAtt Table.Arn
+
+  # The rust-units CI job's identity (Forgejo secrets AWS_FANOUT_CI_KEY_ID / AWS_FANOUT_CI_SECRET).
+  # Narrower than the operator: executors only, from the executor template, in the executor
+  # subnets, as the executor role; no images, no deletes, no VMs it did not tag.
+  Ci:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: plurx-fanout-ci
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  CiPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: plurx-fanout-ci
+      Users: [!Ref Ci]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: NothingAfterExpiry
+            Effect: Deny
+            Action: "*"
+            Resource: "*"
+            Condition:
+              DateGreaterThan: {aws:CurrentTime: !Ref CiExpires}
+          - Sid: Fleet
+            Effect: Allow
+            Action: ec2:CreateFleet
+            Resource:
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:fleet/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${ExecTemplate}
+          - Sid: ExecutorsOnly
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              ArnLikeIfExists:
+                ec2:LaunchTemplate: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${ExecTemplate}
+              StringEquals:
+                ec2:InstanceType: [m7a.xlarge, m7a.2xlarge, m7a.4xlarge, c7a.xlarge, c7a.2xlarge, c7a.4xlarge, r7a.xlarge, r7a.2xlarge, r7a.4xlarge, m7i.xlarge, m7i.2xlarge, m7i.4xlarge, c7i.xlarge, c7i.2xlarge, c7i.4xlarge, r7i.xlarge, r7i.2xlarge, r7i.4xlarge, m6a.xlarge, m6a.2xlarge, m6a.4xlarge, c6a.xlarge, c6a.2xlarge, c6a.4xlarge, m6i.xlarge, m6i.2xlarge, m6i.4xlarge]
+              StringEqualsIfExists:
+                aws:RequestTag/plurx-fanout: "1"
+          - Sid: ExecutorNetworkOnly
+            Effect: Allow
+            Action: [ec2:RunInstances, ec2:CreateFleet]
+            Resource:
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:volume/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetA}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetC}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetD}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetE}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${ExecSubnetF}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${ExecSecurityGroup.GroupId}
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${ExecTemplate}
+              - !Sub arn:aws:ec2:${AWS::Region}::image/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:image/*
+              - !Sub arn:aws:ec2:${AWS::Region}::snapshot/*
+              - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:spot-instances-request/*
+          - Sid: RunVersions
+            Effect: Allow
+            Action: [ec2:CreateLaunchTemplateVersion, ec2:DeleteLaunchTemplateVersions]
+            Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${ExecTemplate}
+          - Sid: TagOnCreate
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: "*"
+            Condition:
+              StringEquals:
+                ec2:CreateAction: [RunInstances, CreateFleet]
+          - Sid: EndOnlyTagged
+            Effect: Allow
+            Action: ec2:TerminateInstances
+            Resource: !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals: {aws:ResourceTag/plurx-fanout: "1"}
+          - Sid: Read
+            Effect: Allow
+            Action: [ec2:Describe*, sts:DecodeAuthorizationMessage]
+            Resource: "*"
+          - Sid: PassExecutorRoleOnly
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt ExecutorRole.Arn
+            Condition:
+              StringEquals: {iam:PassedToService: ec2.amazonaws.com}
+          - Sid: Data
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:ListBucket, s3:AbortMultipartUpload]
+            Resource: [!GetAtt Bucket.Arn, !Sub "${Bucket.Arn}/*"]
+          - Sid: Table
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query,
+                     dynamodb:BatchWriteItem, dynamodb:BatchGetItem]
+            Resource: !GetAtt Table.Arn
+
+  # Backstop: any experiment VM older than 2 hours is terminated, whatever the driver did.
+  GuardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: plurx-fanout-guard
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - {Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole]
+      Policies:
+        - PolicyName: terminate-old-fanout
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {Effect: Allow, Action: ec2:DescribeInstances, Resource: "*"}
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: "*"
+                Condition:
+                  StringEquals: {aws:ResourceTag/plurx-fanout: "1"}
+
+  Guard:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: plurx-fanout-guard
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt GuardRole.Arn
+      Code:
+        ZipFile: |
+          import datetime, boto3
+          LIMIT = datetime.timedelta(hours=2)
+          def handler(event, context):
+              ec2 = boto3.client("ec2")
+              now = datetime.datetime.now(datetime.timezone.utc)
+              old = []
+              for page in ec2.get_paginator("describe_instances").paginate(Filters=[
+                      {"Name": "tag:plurx-fanout", "Values": ["1"]},
+                      {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]}]):
+                  for reservation in page["Reservations"]:
+                      for instance in reservation["Instances"]:
+                          if now - instance["LaunchTime"] > LIMIT:
+                              old.append(instance["InstanceId"])
+              if old:
+                  ec2.terminate_instances(InstanceIds=old)
+              print({"terminated": old})
+              return old
+      Tags: [{Key: plurx-fanout, Value: "1"}]
+
+  GuardSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: plurx-fanout-guard
+      ScheduleExpression: rate(15 minutes)
+      Targets: [{Arn: !GetAtt Guard.Arn, Id: guard}]
+
+  GuardPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref Guard
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt GuardSchedule.Arn
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Condition: HasBudgetEmail
+    Properties:
+      Budget:
+        BudgetName: plurx-fanout
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref BudgetUsd, Unit: USD}
+        CostFilters:
+          TagKeyValue: ["user:plurx-fanout$1"]
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref BudgetEmail}]
+
+Outputs:
+  Bucket: {Value: !Ref Bucket}
+  Table: {Value: !Ref Table}
+  TemplateA: {Value: !Ref TemplateA}
+  TemplateC: {Value: !Ref TemplateC}
+  SecurityGroup: {Value: !GetAtt SecurityGroup.GroupId}
+  BuilderProfile: {Value: !GetAtt BuilderProfile.Arn}
+  ExecutorProfile: {Value: !GetAtt ExecutorProfile.Arn}
+  Operator: {Value: !Ref Operator}
+  Ci: {Value: !Ref Ci}
+  ExecTemplate: {Value: !Ref ExecTemplate}
+  ExecSubnetA: {Value: !Ref ExecSubnetA}
+  ExecSubnetC: {Value: !Ref ExecSubnetC}
+  ExecSubnetD: {Value: !Ref ExecSubnetD}
+  ExecSubnetE: {Value: !Ref ExecSubnetE}
+  ExecSubnetF: {Value: !Ref ExecSubnetF}

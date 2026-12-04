@@ -469,7 +469,7 @@ class Case(unittest.TestCase):
             receipts.atomic_json(path, journal())
             self.assertEqual(json.loads(path.read_text()), journal())
             self.assertEqual([p.name for p in path.parent.iterdir()], ["receipt.json"])
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/effort-ci.yml").read_text()
+        workflow = (Path(__file__).resolve().parents[2] / ".forgejo/workflows/effort-ci.yml").read_text()
         self.assertNotIn("cancel-in-progress: true", workflow)
         self.assertIn("group: python-unit-${{ github.repository }}-${{ github.ref }}", workflow)
         self.assertLess(workflow.index("Publish Python attempt-start marker"),
@@ -608,7 +608,7 @@ class Case(unittest.TestCase):
                     receipts.verify_attestor(api, candidate_scope, candidate_owner)
 
     def test_literal_job_and_step_local_artifact_identity_do_not_need_job_outputs(self):
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/effort-ci.yml").read_text()
+        workflow = (Path(__file__).resolve().parents[2] / ".forgejo/workflows/effort-ci.yml").read_text()
         preflight = workflow.split("  preflight:", 1)[1].split("  rust_compile:", 1)[0]
         self.assertIn("name: Python unit receipts", preflight)
         self.assertIn("group: python-unit-${{ github.repository }}-${{ github.ref }}", preflight)
@@ -620,7 +620,7 @@ class Case(unittest.TestCase):
 
     def test_effort_node_units_have_only_the_existing_web_lane(self):
         root = Path(__file__).resolve().parents[2]
-        workflow = (root / ".github/workflows/effort-ci.yml").read_text()
+        workflow = (root / ".forgejo/workflows/effort-ci.yml").read_text()
         preflight = workflow.split("  preflight:", 1)[1].split("  web_static:", 1)[0]
         self.assertNotIn("player-input-contract.test.js", preflight)
         self.assertNotIn("player-dom.test.js", preflight)

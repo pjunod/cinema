@@ -1,4 +1,5 @@
 use super::*;
+use crate::decode_facts::WithSourceScope as _;
 
 impl TranscodeManager {
     /// The representative comparison uses the same resolved movie plan as
@@ -267,7 +268,7 @@ impl TranscodeManager {
         )
     }
 
-    fn resolve_movie_plan_with_processing_context(
+    pub(super) fn resolve_movie_plan_with_processing_context(
         &self,
         file: &plurx_core::domain::MediaFile,
         options: &TranscodeOptions,
@@ -493,36 +494,61 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         handle: Arc<std::fs::File>,
     ) -> Result<Option<crate::decode_facts::FreshSourceProbe>, String> {
-        let Some(probe) = self.decode_probe_identity.as_ref() else {
-            return Ok(None);
-        };
-        let catalog = DecodeCatalogMetadata::from_media_file(file)
-            .map_err(|error| vod_refusal_error("vod_source_rescan_required", error.to_string()))?;
-        let source = self.hooks.get().decode_fact_source(
-            BoundPlanCaller::Vod
-                .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1)))
-                .with_source_scope(
-                    self.planning_source_request(file),
-                    crate::background_jobs::source_budget(),
-                ),
-        );
-        self.decode_facts
-            .probe_source_document(
-                probe,
-                source,
-                Some(&catalog),
-                crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
-                Duration::from_secs(5),
-                None,
-            )
+        self.probe_vod_source_with_budget(file, handle, Duration::from_secs(5), false)
             .await
-            .map(Some)
-            .map_err(|error| {
-                vod_refusal_error(
-                    "vod_source_rescan_required",
-                    format!("the held source could not be verified against its scan: {error}"),
+    }
+
+    pub(super) fn probe_vod_source_with_budget(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        handle: Arc<std::fs::File>,
+        budget: Duration,
+        join_collection: bool,
+    ) -> impl std::future::Future<
+        Output = Result<Option<crate::decode_facts::FreshSourceProbe>, String>,
+    > + Send
+           + 'static {
+        let inputs = self.decode_probe_identity.clone().map(|probe| {
+            let catalog = DecodeCatalogMetadata::from_media_file(file).map_err(|error| {
+                vod_refusal_error("vod_source_rescan_required", error.to_string())
+            })?;
+            let source = self
+                .hooks
+                .get()
+                .decode_fact_source(
+                    BoundPlanCaller::Vod
+                        .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1)))
+                        .with_source_scope(
+                            self.planning_source_request(file),
+                            crate::background_jobs::source_budget(),
+                        ),
                 )
-            })
+                .with_joined_collection(join_collection);
+            Ok::<_, String>((probe, source, catalog))
+        });
+        let facts = Arc::clone(&self.decode_facts);
+        async move {
+            let Some((probe, source, catalog)) = inputs.transpose()? else {
+                return Ok(None);
+            };
+            facts
+                .probe_source_document(
+                    &probe,
+                    source,
+                    Some(&catalog),
+                    crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
+                    budget,
+                    None,
+                )
+                .await
+                .map(Some)
+                .map_err(|error| {
+                    vod_refusal_error(
+                        "vod_source_rescan_required",
+                        format!("the held source could not be verified against its scan: {error}"),
+                    )
+                })
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -569,7 +595,15 @@ impl TranscodeManager {
         String,
     > {
         let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
-        let handle = Arc::new(source.handle);
+        let handle = match source.handle {
+            crate::fragment_index_cluster::SourceHandle::Legacy(file) => Arc::new(file),
+            #[cfg(unix)]
+            crate::fragment_index_cluster::SourceHandle::Retained(_) => {
+                return Err(
+                    "display frame probe requires its original retained-source adapter".into(),
+                );
+            }
+        };
         let prepared = self
             .probe_vod_source_once(file, Arc::clone(&handle))
             .await?
@@ -617,7 +651,7 @@ impl TranscodeManager {
     ) -> Result<Option<plurx_core::transcode::dv_processing::DvSourceMastering>, String> {
         let (stream, frames) = self.held_mastering_probe_for_policy(file, stored).await?;
         crate::vodencode::dv_runtime::held_source_mastering(
-            crate::decode_facts::mastering::source_mastering_metadata(&stream),
+            plurx_core::transcode::dv_processing::source_mastering_metadata(&stream),
             frames.as_deref(),
             None,
         )
@@ -632,7 +666,7 @@ impl TranscodeManager {
     ) -> Result<Option<u32>, String> {
         let (stream, frames) = self.held_mastering_probe_for_policy(file, stored).await?;
         crate::vodencode::dv_runtime::held_source_minimum(
-            crate::decode_facts::mastering::source_mastering_minimum(&stream),
+            plurx_core::transcode::dv_processing::source_mastering_minimum(&stream),
             frames.as_deref(),
             None,
         )
@@ -1080,15 +1114,12 @@ impl TranscodeManager {
         });
         Tracks {
             audio_index: audio_override.or(selection.audio_index),
+            // An undeliverable selection plans no burn: session creation
+            // refuses it plainly (`vod_subtitle_undeliverable`) rather than
+            // this plan building a graph nothing can decode.
             subtitle_burn: burn_index.and_then(|idx| {
-                let codec = file
-                    .subtitle_streams
-                    .get(idx as usize)
-                    .map(|s| s.codec.clone())?;
-                Some(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: idx,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&codec),
-                })
+                let stream = file.subtitle_streams.get(idx as usize)?;
+                plurx_core::transcode::SubtitleBurn::for_codec(idx, &stream.codec).ok()
             }),
         }
     }
@@ -1201,9 +1232,6 @@ impl TranscodeManager {
                                 let owner=BackgroundSourceOwner::Offline{package_id,node_id,claim_generation};
                                 match store.register_background_source_custody(owner,crate::state::clock_ms()).await {
                                     Ok(BackgroundSourceRegistration::Registered(token)) => {
-                                        if crate::source_custody::activate_background_with_journal(&store, token.clone()).await.is_err() {
-                                            return crate::ffmpeg::DoviPixelProof::Inconclusive("offline source proof activation unavailable".into());
-                                        }
                                         let budget=crate::background_jobs::SourceReadBudget::from_existing_custody(Arc::clone(&store),&token,cancel);
                                         custody=Some(token);Some(budget)
                                     }

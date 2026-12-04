@@ -3768,7 +3768,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plurx-cluster-check"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -3794,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-compat-jellyfin"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3804,7 +3804,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-compat-plex"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -3815,13 +3815,14 @@ dependencies = [
 
 [[package]]
 name = "plurx-core"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "argon2",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bincode",
+ "bytes",
  "chacha20poly1305",
  "chrono",
  "dolby_vision",
@@ -3838,6 +3839,7 @@ dependencies = [
  "libc",
  "openraft",
  "quick-xml",
+ "rayon",
  "rcgen",
  "regex",
  "reqwest 0.12.28",
@@ -3860,6 +3862,8 @@ dependencies = [
  "tracing",
  "uuid",
  "walkdir",
+ "wasmtime",
+ "wat",
  "windows-sys 0.61.2",
  "x509-parser 0.18.1",
  "zeroize",
@@ -3868,7 +3872,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-desktop-control"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "clap",
  "flate2",
@@ -3887,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-notification-broker"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3917,7 +3921,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-pgs"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "hex",
  "libpgs",
@@ -3930,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-support"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3958,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "plurx-tray"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "async-channel",
  "gtk4",
@@ -3971,11 +3975,11 @@ dependencies = [
 
 [[package]]
 name = "plurx-worker-control"
-version = "0.9.3"
+version = "0.11.0"
 
 [[package]]
 name = "plurxd"
-version = "0.9.3"
+version = "0.11.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4025,6 +4029,7 @@ dependencies = [
  "sha2 0.10.9",
  "syn 2.0.119",
  "tempfile",
+ "thiserror 2.0.19",
  "time",
  "tokenizers",
  "tokio",
@@ -6156,6 +6161,7 @@ dependencies = [
  "once_cell",
  "postcard",
  "pulley-interpreter",
+ "rayon",
  "rustix",
  "serde",
  "serde_derive",

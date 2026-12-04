@@ -219,7 +219,8 @@ function settlePlaybackControlAcknowledgement(p,request){
         // successor reporter only after that callback has finished.
         setTimeout(()=>{
           if(PLAYER===p&&p.sessionId===pending.sessionId&&playbackOwnsAttachedMedia(p))
-            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap);
+            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap,
+              !!pending.enhancementStatus&&p.enhancementStatus===pending.enhancementStatus);
         },0);
       }
     }
@@ -384,6 +385,8 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     // The successor's own enhancement claim, parsed as on a create response;
     // absent (an older server) stays null.
     enhancement:typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null,
+    enhancementStatus:null,enhancementIntent:null,
+    hdr10plus:action.hdr10plus&&typeof action.hdr10plus==='object'?action.hdr10plus:null,
     deliveredDvProfile:action.effective_selection?.dynamic_range==='dolby_vision'
       ?action.delivered_dolby_vision_profile??null:null,
     sharedContext,
@@ -401,6 +404,13 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     incumbentHls:null,incumbentLoadPaused:false,incumbentResumeTimer:null,
     frameTimer:null,framePollTimer:null,frameListener:null,startedAt:Date.now()};
   p.prepared=state;
+  if(state.controlBootstrap&&typeof preparedEnhancementPending==="function"&&preparedEnhancementPending(state.enhancement)){
+    state.enhancementStatus={stage:"preparing"};
+    state.enhancementIntent=p.controlIntentGeneration||0;
+    // The current picture can already be enhanced. Its proof cannot settle
+    // the prepared picture, which owns this stage from exposure onward.
+    if(!playerEffectiveProcessing(p)) setPlayerEnhancementStatus(p,state.enhancementStatus);
+  }
   clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"staged",
     message:`preparing ${action.session_id} at film ${Math.round(filmMs/1000)}s `+
       `(origin ${Math.round(offeredOriginMs/1000)}s, ${preparedSelectionText(action.effective_selection)}) `+
@@ -1426,7 +1436,8 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     method:p.method,copyHls:p.copyHls,autoHeight:p.autoHeight,encoder:p.encoder,
     qualityCandidateId:p.qualityCandidateId,deliveredRange:p.deliveredRange,
     deliveredDvProfile:p.deliveredDvProfile,qualityRange:p.mediaAttachment?.qualityRange,
-    enhancement:p.enhancement||null,health:p.health,healthObservedAt:p.healthObservedAt,
+    nativeSubtitles:p.mediaAttachment?.nativeSubtitles,
+    enhancement:p.enhancement||null,hdr10plus:p.hdr10plus||null,health:p.health,healthObservedAt:p.healthObservedAt,
     presentationAdvancedAt:p.presentationAdvancedAt,
     muted:intent.muted,volume:intent.volume,playbackRate:intent.playbackRate,
     defaultPlaybackRate:intent.defaultPlaybackRate};
@@ -1442,12 +1453,16 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   state.predecessor.controlObservation={element:retired,context};
   // Authoritative before visible, so anything that reads PLAYER.hls during the
   // swap reads the instance that owns the picture.
-  clearEffectiveProcessing(p);
+  const enhancesPicture=!!state.enhancementStatus&&state.enhancementIntent===(p.controlIntentGeneration||0);
+  clearEffectiveProcessing(p,enhancesPicture);
+  if(enhancesPicture&&p.enhancementStatus!==state.enhancementStatus)
+    setPlayerEnhancementStatus(p,state.enhancementStatus);
   // The successor's own enhancement, as its StartResponse reported it (null
   // when the server sent none); the predecessor's is kept for a rollback. The
   // report cleared above still gates any `requires_effective_processing` claim.
   p.enhancement=state.enhancement||null;
   p.hls=state.hls;
+  p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
   p.probeUrl=state.playlistUrl;
   p.offset=state.mediaOriginMs/1000;
@@ -1465,7 +1480,15 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   // The built successor's delivery overrides the candidate's PQ base grade.
   // This also applies when the predecessor's catalog lacks the new candidate.
   if(state.selection?.dynamic_range) p.deliveredRange=state.selection.dynamic_range;
-  if(p.mediaAttachment) p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+  if(p.mediaAttachment){
+    p.mediaAttachment.qualityRange=state.selection?.dynamic_range||null;
+    // A prepared index does not promise a subtitle group. On a master, embedded tracks
+    // keep their ordinals. A saved track can move between the two manifests,
+    // so use its stable file-scoped WebVTT URL for the successor.
+    const native=p.mediaAttachment.nativeSubtitles||(p.subs||[]).filter(track=>track.native===true);
+    p.mediaAttachment.nativeSubtitles=state.playlistUrl.split(/[?#]/,1)[0].endsWith("/index.m3u8")
+      ? [] : native.filter(track=>!track.downloaded_subtitle_id&&!track.track_id);
+  }
   p.deliveredDvProfile=state.deliveredDvProfile??null;
   p.health=null;
   p.healthObservedAt=null;
@@ -1545,6 +1568,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     p.preparedControlPending={actionId:state.actionId,sessionId:state.sessionId,
       predecessorSessionId:state.predecessor?.sessionId||null,
       bootstrap:state.controlBootstrap,sharedContext:state.sharedContext,
+      enhancementStatus:enhancesPicture?p.enhancementStatus:null,
       controlObservation:state.predecessor?.controlObservation};
     settleDirectedChange(p,p.directedChange,"committed",
       Math.round(performance.now()-((p.directedChange&&p.directedChange.tappedAt)||performance.now())));
@@ -1566,7 +1590,8 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // to a session showing the viewer nothing.
     state.state="failed";
     if(p.preparedCommitting===state) p.preparedCommitting=null;
-    rollbackPreparedReplacement(p,state,spare);
+    if(rollbackPreparedReplacement(p,state,spare)&&typeof declinePreparedEnhancement==="function")
+      declinePreparedEnhancement(p,state,"The enhanced stream did not display a frame. Playback continued on the original picture.");
     queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
     reportPreparedSeamAfterWindow(p,state,"switched_without_a_frame");
     // Rolled back to the incumbent, which is the quality the viewer was

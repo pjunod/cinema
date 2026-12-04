@@ -17,6 +17,7 @@ import io
 
 from validation import main_preflight_adoption as adoption
 from validation import main_unit_receipts
+from validation import mirror_guard
 from validation import python_unit_receipts as receipts
 
 
@@ -41,7 +42,10 @@ SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def invocation_digests(commit: str, workspace: Path) -> dict:
-    """Hash actual bounded Git blobs, preserving every byte including newlines."""
+    """Hash actual bounded Git blobs, preserving every byte including newlines.
+
+    A CI workflow is hashed without its public-mirror gate (validation/mirror_guard.py).
+    """
     receipts.require(isinstance(commit, str) and COMMIT.fullmatch(commit) is not None,
                      "Invocation commit must be a full lowercase Git commit")
     def raw(*arguments):
@@ -54,7 +58,7 @@ def invocation_digests(commit: str, workspace: Path) -> dict:
                      "Invocation revision is not a commit")
     result = {}
     for path in INVOCATION_PATHS:
-        ref = commit + ":" + path
+        ref = commit + ":" + mirror_guard.git_workflow_path(commit, path, workspace)
         size_bytes = raw("cat-file", "-s", ref).strip()
         receipts.require(re.fullmatch(rb"[0-9]{1,9}", size_bytes) is not None,
                          "Invocation blob size is invalid")
@@ -63,6 +67,8 @@ def invocation_digests(commit: str, workspace: Path) -> dict:
         receipts.require(raw("cat-file", "-t", ref).strip() == b"blob", "Invocation path is not a blob")
         data = raw("show", ref)
         receipts.require(len(data) == size, "Invocation blob size changed")
+        if mirror_guard.is_ci_workflow(path):
+            data = mirror_guard.historical_recipe(data)
         result[path] = hashlib.sha256(data).hexdigest()
     return result
 

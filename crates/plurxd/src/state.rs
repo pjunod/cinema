@@ -9,7 +9,9 @@ pub use library_work::ScanAdmission;
 mod subtitle_work;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +60,14 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
+
+// Construct each future outside its caller's poll frame. In debug builds,
+// constructing worker futures by value can use stack space even on paths
+// that return before reaching the construction.
+#[inline(never)]
+pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
@@ -273,6 +283,9 @@ struct StoreMetricsAtomics {
     background_source_io: AtomicI64,
     background_source_recovery: AtomicI64,
     background_legacy_pending: AtomicI64,
+    source_leases: [AtomicI64; plurx_core::store::background_jobs::SOURCE_LEASE_KINDS.len()],
+    source_readers_per_root: AtomicI64,
+    source_lease_schema_version: AtomicI64,
     analysis_queue_depth: [AtomicI64; plurx_core::store::ANALYSIS_QUEUE_METRIC_SLOTS],
     analysis_queue_oldest_age_seconds: [AtomicI64; plurx_core::store::ANALYSIS_QUEUE_METRIC_SLOTS],
     analysis_lifecycle_counts: [AtomicI64; plurx_core::store::ANALYSIS_LIFECYCLE_METRIC_SLOTS],
@@ -326,6 +339,9 @@ impl Default for StoreMetricsAtomics {
             background_source_io: AtomicI64::new(0),
             background_source_recovery: AtomicI64::new(0),
             background_legacy_pending: AtomicI64::new(0),
+            source_leases: std::array::from_fn(|_| AtomicI64::new(0)),
+            source_readers_per_root: AtomicI64::new(0),
+            source_lease_schema_version: AtomicI64::new(0),
             analysis_queue_depth: std::array::from_fn(|_| AtomicI64::new(0)),
             analysis_queue_oldest_age_seconds: std::array::from_fn(|_| AtomicI64::new(0)),
             analysis_lifecycle_counts: std::array::from_fn(|_| AtomicI64::new(0)),
@@ -488,6 +504,17 @@ impl StoreMetricsCache {
                         .background_source_recovery
                         .load(Ordering::Relaxed),
                     legacy_pending: self.inner.background_legacy_pending.load(Ordering::Relaxed),
+                    source_leases: std::array::from_fn(|kind| {
+                        self.inner.source_leases[kind].load(Ordering::Relaxed)
+                    }),
+                    source_readers_per_root: self
+                        .inner
+                        .source_readers_per_root
+                        .load(Ordering::Relaxed),
+                    source_lease_schema_version: self
+                        .inner
+                        .source_lease_schema_version
+                        .load(Ordering::Relaxed),
                 },
                 analysis: plurx_core::store::AnalysisStoreMetrics {
                     queue_depth: std::array::from_fn(|slot| {
@@ -691,6 +718,22 @@ impl StoreMetricsCache {
             sample.background_jobs.source_recovery_pending,
             Ordering::Relaxed,
         );
+        for (target, value) in self
+            .inner
+            .source_leases
+            .iter()
+            .zip(sample.background_jobs.source_leases)
+        {
+            target.store(value, Ordering::Relaxed);
+        }
+        self.inner.source_readers_per_root.store(
+            sample.background_jobs.source_readers_per_root,
+            Ordering::Relaxed,
+        );
+        self.inner.source_lease_schema_version.store(
+            sample.background_jobs.source_lease_schema_version,
+            Ordering::Relaxed,
+        );
         self.inner.background_source_io.store(
             sample.background_jobs.source_io_reservations,
             Ordering::Relaxed,
@@ -785,6 +828,10 @@ impl StoreMetricsCache {
 /// Everything a request handler needs. Cheap to clone (all shared via `Arc`).
 #[derive(Clone)]
 pub struct AppState {
+    /// Opened once under SelectedStore's actual lock, before scratch/probes.
+    /// None means unsupported/unconfigured custody, NEVER zero resource usage.
+    pub(crate) resource_runtime:
+        Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     /// Addressed-node HTTPS intent and the actually loaded public identity.
     pub(crate) https: Option<Arc<crate::https::Control>>,
     pub store: Arc<dyn Store>,
@@ -825,6 +872,8 @@ pub struct AppState {
     pub(crate) clock_observer: crate::clock_offset::ClockObserver,
     pub(crate) copy_analysis: Arc<crate::copy_analysis::CopyAnalysisRegistry>,
     pub(crate) copy_observation_dir: Option<PathBuf>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) m7_experiment_dir: Option<PathBuf>,
     /// Bounded authenticated client for node-local activity snapshots.
     #[allow(dead_code)] // aggregation child #326 is the first consumer
     pub peer_activity: crate::http::internal_activity::PeerActivityClient,
@@ -990,6 +1039,14 @@ const UNSIGNALLED_TRANSFER_PURPOSE: &str =
 /// Frame reads one tick of that walk may start: each opens and decodes media.
 const UNSIGNALLED_TRANSFER_READS_PER_TICK: usize = 16;
 
+/// The Activity purpose of the HDR10+ first-frame walk's frame reads.
+const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catalogued plain HDR10";
+
+/// Frame reads one tick of that walk may start: each opens and decodes media.
+/// Candidate pages a generation tick reads past unreadable titles.
+const HDR10PLUS_GENERATION_PAGES_PER_TICK: usize = 8;
+const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
+
 /// Where a first-frame walk's cursor ends after a page whose every attempted
 /// read was refused.
 ///
@@ -1101,6 +1158,53 @@ impl AppState {
         })
     }
 
+    /// Real selected-Store fixtures use production state inputs without
+    /// starting build_state's unrelated detached telemetry publisher.
+    /// Directory creation and all actual background owners remain with the
+    /// calling fixture; this projection starts no daemon loop.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn from_selected_store_for_test(
+        config: &plurx_core::config::Config,
+        selected: &plurx_core::cluster::migration::SelectedStore,
+        dirs: Dirs,
+    ) -> Self {
+        Self::new_configured(
+            AppConfig {
+                sharing_network: config.sharing.clone(),
+                server_name: config.server.name.clone(),
+                node_id: selected.identity.node_id.clone(),
+                cluster_advertisement: !config.cluster.advertise_host.trim().is_empty(),
+                trusted_proxies: config.server.trusted_proxies.clone(),
+                scan_prune_percent: config.storage.scan_prune_percent,
+                credential_key: Arc::clone(&selected.credential_key),
+                cluster_parts: crate::cluster::ClusterParts::of(selected),
+                cluster_id: selected.identity.cluster_id.clone(),
+                shared_cache_dir: config.cluster.shared_cache_dir.clone(),
+                shared_cache_id: config.cluster.shared_cache_id.clone(),
+                catalogue: selected.catalogue_reader(),
+                applied: selected.applied_view(),
+                snapshot_recovery_budgets: SnapshotRecoveryBudgets {
+                    chunk_secs: config.cluster.snapshot_chunk_timeout_secs,
+                    transfer_secs: config.cluster.snapshot_transfer_timeout_secs,
+                    install_secs: config.cluster.install_snapshot_timeout_secs,
+                },
+                data_dir: config.storage.data_dir.clone(),
+                credential_key_path: config.cluster.credential_key_path(&config.storage.data_dir),
+                backup_source: selected.local_client().map(crate::cluster::backup_source),
+            },
+            Arc::clone(&selected.store),
+            dirs,
+            Default::default(),
+            Default::default(),
+            LogBuffers {
+                general: Arc::new(LogBuffer::new(32)),
+                cluster: Arc::new(LogBuffer::new(32)),
+                sharing: Arc::new(LogBuffer::new(32)),
+            },
+            None,
+        )
+    }
+
     /// `node_id` is this server's stable id — the `node_id` a cache location
     /// is recorded against, so a cluster can tell whose copy is whose.
     ///
@@ -1144,6 +1248,60 @@ impl AppState {
         system: SystemInfo,
         logs: Arc<LogBuffer>,
     ) -> Self {
+        Self::new_unhooked_with_runtime(
+            server_name,
+            store,
+            dirs,
+            node_id,
+            encoder_caps,
+            system,
+            logs,
+            None,
+        )
+    }
+
+    /// [`AppState::new`] holding the node resource runtime the daemon builds
+    /// its state with; finite VOD and direct play on Linux run through it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_runtime(
+        server_name: String,
+        store: Arc<dyn Store>,
+        dirs: Dirs,
+        node_id: String,
+        encoder_caps: EncoderCaps,
+        system: SystemInfo,
+        logs: Arc<LogBuffer>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Self {
+        let state = Self::new_unhooked_with_runtime(
+            server_name,
+            store,
+            dirs,
+            node_id,
+            encoder_caps,
+            system,
+            logs,
+            resource_runtime,
+        );
+        crate::http::hls::prime_prepared_successors(&state, false);
+        state
+    }
+
+    /// [`AppState::new_unhooked`] holding the node resource runtime the
+    /// daemon builds its state with.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_unhooked_with_runtime(
+        server_name: String,
+        store: Arc<dyn Store>,
+        dirs: Dirs,
+        node_id: String,
+        encoder_caps: EncoderCaps,
+        system: SystemInfo,
+        logs: Arc<LogBuffer>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Self {
         let catalogue = CatalogueReader::authority(Arc::clone(&store));
         let applied = plurx_core::store::AppliedView::authority(Arc::clone(&store));
         Self::new_configured(
@@ -1179,6 +1337,7 @@ impl AppState {
                 cluster: Arc::new(LogBuffer::default()),
                 sharing: Arc::new(LogBuffer::new(64)),
             },
+            resource_runtime,
         )
     }
 
@@ -1189,6 +1348,7 @@ impl AppState {
         encoder_caps: EncoderCaps,
         system: SystemInfo,
         logs: LogBuffers,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Self {
         let AppConfig {
             sharing_network,
@@ -1209,9 +1369,10 @@ impl AppState {
             credential_key_path,
             backup_source,
         } = config;
-        crate::source_custody::configure_settlement_journal(&data_dir);
         let copy_observation_dir = (!data_dir.as_os_str().is_empty())
             .then(|| data_dir.join("copy-ranges").join("observations"));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let m7_experiment_dir = (!data_dir.as_os_str().is_empty()).then(|| data_dir.join("dv-m7"));
         let cluster = crate::cluster::Cluster::compose(cluster_parts, applied.applied_mark());
         let node_hostname = cluster.own_hostname();
         let clock_observer = crate::clock_offset::ClockObserver::new(cluster.operations().clock());
@@ -1344,6 +1505,7 @@ impl AppState {
                 node_id.clone(),
                 Some(cluster.calls()),
                 Some(cluster.directory()),
+                resource_runtime.clone(),
             )
             .with_subtitle_jobs(Arc::clone(&jobs))
             .with_serving_authority(cluster.authority())
@@ -1361,6 +1523,13 @@ impl AppState {
             node_id.clone(),
         );
         crate::copy_analysis::register_playback_cache(
+            &playback_cache,
+            &runtime_cache,
+            Arc::clone(&store),
+            node_id.clone(),
+        );
+        #[cfg(unix)]
+        crate::copy_analysis::truehd_artifact::register_playback_cache(
             &playback_cache,
             &runtime_cache,
             Arc::clone(&store),
@@ -1415,6 +1584,7 @@ impl AppState {
         let copy_analysis = Arc::clone(&jobs.copy_analysis);
 
         AppState {
+            resource_runtime,
             https: None,
             store,
             sharing,
@@ -1433,6 +1603,8 @@ impl AppState {
             clock_observer,
             copy_analysis,
             copy_observation_dir,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            m7_experiment_dir,
             node_hostname,
             cluster,
             media_pool,
@@ -1879,10 +2051,8 @@ pub struct JobManager {
     pub(crate) title_viewer_wake: tokio::sync::Notify,
     /// Wake durable library consumers promptly after local admission.
     library_wake: tokio::sync::Notify,
-    /// Per-request completion signals for a `POST /scan` that waits
-    /// (`wait_ms`). Local only: a request finished by another node is found
-    /// by the waiter's own re-read of the durable record.
-    scan_waiters: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// Local completion signals for HTTP requests waiting on a scan receipt.
+    scan_waiters: std::sync::Mutex<HashMap<String, library_work::ScanWaiters>>,
     library_readiness: crate::background_jobs::LibraryReadiness,
     /// Shared with TranscodeManager when attached; standalone managers have
     /// no other encoder pool. Foreground subtitles reserve one CPU thread.
@@ -1900,6 +2070,8 @@ pub struct JobManager {
     /// minute scheduler ticks from stacking drain loops on the same node.
     cluster_index_working: std::sync::atomic::AtomicBool,
     cluster_analysis_working: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    split_truehd_working: std::sync::atomic::AtomicBool,
     playback_chapter_admissions: std::sync::Mutex<BTreeSet<(i64, i64, i64)>>,
     background_upkeep_running: std::sync::atomic::AtomicBool,
     /// Permanent-media conversion is a bounded queue, but one slow disc may
@@ -2609,6 +2781,73 @@ fn measured_index_budget_secs(
     )
 }
 
+pub(crate) struct OriginalDisposableSourceRead {
+    admission: Arc<crate::transcode::FragmentAdmission>,
+    pressure: Arc<crate::admission::DisposableBackground>,
+}
+
+impl OriginalDisposableSourceRead {
+    pub(crate) fn register(
+        admission: Arc<crate::transcode::FragmentAdmission>,
+    ) -> Option<Arc<Self>> {
+        let pressure = admission.register_disposable_background()?;
+        Some(Arc::new(Self {
+            admission,
+            pressure,
+        }))
+    }
+
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.pressure.cancel.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cleanup_unknown(&self) -> bool {
+        self.pressure.cleanup_unknown()
+    }
+
+    /// The caller must join its original source and children before returning.
+    /// An abandoned scope retains its exact admissions as unknown.
+    pub(crate) async fn run<T>(self: Arc<Self>, work: impl std::future::Future<Output = T>) -> T {
+        let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> = self;
+        let mut close = OriginalSourceReadClose(Some(Arc::clone(&keeper)));
+        let result = plurx_core::process::bounded::with_original_work_keeper(keeper, work).await;
+        close.0 = None;
+        result
+    }
+}
+
+impl plurx_core::process::bounded::OriginalWorkKeeper for OriginalDisposableSourceRead {
+    fn retain_uncertainty(&self, reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
+        plurx_core::process::bounded::OriginalWorkKeeper::retain_uncertainty(
+            self.admission.as_ref(),
+            reason,
+        );
+        if self.pressure.mark_cleanup_unknown() {
+            // Keep the exact CPU, heavy-lane and restart admissions charged
+            // when this read loses its positive cleanup evidence.
+            std::mem::forget((Arc::clone(&self.admission), Arc::clone(&self.pressure)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn requires_group_quiescence(&self) -> bool {
+        true
+    }
+}
+
+struct OriginalSourceReadClose(Option<Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>);
+
+impl Drop for OriginalSourceReadClose {
+    fn drop(&mut self) {
+        if let Some(original) = self.0.take() {
+            original.retain_uncertainty(
+                plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+            );
+        }
+    }
+}
+
 /// Siblings still retry separately to get their own verdict. They share the
 /// elapsed time and coverage from the read that just timed out.
 fn index_file_budget_after_shared_pass(
@@ -2645,10 +2884,17 @@ fn index_file_budget_after_shared_pass(
 /// a preempted read starts over from the beginning next time.
 pub(crate) async fn local_index_until_foreground<T>(
     transcode: &TranscodeManager,
-    admission: &crate::transcode::FragmentAdmission,
+    admission: &Arc<crate::transcode::FragmentAdmission>,
     build: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let cancel = tokio_util::sync::CancellationToken::new();
+    let original = OriginalDisposableSourceRead::register(Arc::clone(admission))?;
+    let cancel = original.cancellation();
+    let build = original.run(build);
+    #[cfg(target_os = "linux")]
+    let build = plurx_core::process::bounded::pausable(
+        plurx_core::process::bounded::SourcePauseController::new(Duration::ZERO),
+        build,
+    );
     // Local builders inherit this token through every probe/child stage. Keep
     // polling the owner after cancellation: dropping it skips its explicit
     // child wait, source bridge closure and joined DV companion cleanup.
@@ -2656,6 +2902,10 @@ pub(crate) async fn local_index_until_foreground<T>(
     tokio::pin!(build);
     tokio::select! {
         biased;
+        () = cancel.cancelled() => {
+            let _ = build.await;
+            None
+        },
         () = async {
             while !transcode.fragment_must_yield(admission) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3053,6 +3303,16 @@ struct ClusterIndexWorkingGuard(Arc<JobManager>);
 impl Drop for ClusterIndexWorkingGuard {
     fn drop(&mut self) {
         self.0.cluster_index_working.store(false, Ordering::Relaxed);
+    }
+}
+
+#[cfg(unix)]
+struct SplitTrueHdWorkingGuard(Arc<JobManager>);
+
+#[cfg(unix)]
+impl Drop for SplitTrueHdWorkingGuard {
+    fn drop(&mut self) {
+        self.0.split_truehd_working.store(false, Ordering::Release);
     }
 }
 
@@ -3538,6 +3798,25 @@ pub(crate) struct PlaybackViewerDemand {
 }
 
 impl PlaybackViewerDemand {
+    /// Requested heap capacity beyond the inline value. No `..`: adding a
+    /// field forces this inventory to be reviewed.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The finite session record that charges a parked child's viewer is Linux-only; keep this portable projection compiled and tested on every platform."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let Self {
+            principal,
+            playback_id,
+        } = self;
+        principal
+            .requested_heap_bytes()?
+            .checked_add(playback_id.capacity())
+    }
+
     /// Local demand uses the Local viewer-interest path. Shared Source demand
     /// must retain its typed Source grant and use the separate Source join.
     pub(crate) fn require_local_authority(&self) -> Result<(), &'static str> {
@@ -3672,6 +3951,7 @@ fn subtitle_source_argv(
     ];
     args.extend(input_args.iter().cloned());
     args.extend(["-i".to_owned(), input.to_owned()]);
+    args.extend(["-threads", "1"].map(str::to_owned));
     args.extend(plan.args());
     args
 }
@@ -3751,6 +4031,25 @@ async fn join_subtitle_source_child(child: &mut tokio::process::Child) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn join_subtitle_source_group(pid: Option<u32>) {
+    let Some(group) = pid.and_then(|pid| i32::try_from(pid).ok()) else {
+        if let Some(keeper) = plurx_core::process::bounded::original_keeper() {
+            keeper.retain_uncertainty(
+                plurx_core::process::bounded::OriginalWorkUncertainty::LeaderReapFailed,
+            );
+        }
+        return;
+    };
+    // The leader may return while a descendant still owns source or output.
+    while !plurx_core::process::bounded::source_group_quiescent(group, false)
+        .await
+        .unwrap_or(false)
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -3836,10 +4135,17 @@ async fn run_subtitle_source_pass_owned(
             code: "source_process_failed",
             charge_attempt: true,
         })?;
-    let mut stderr = child.stderr.take().ok_or(AnalysisResolutionError::Retry {
-        code: "source_process_failed",
-        charge_attempt: true,
-    })?;
+    #[cfg(target_os = "linux")]
+    let original_pid = child.id();
+    let Some(mut stderr) = child.stderr.take() else {
+        join_subtitle_source_child(&mut child).await;
+        #[cfg(target_os = "linux")]
+        join_subtitle_source_group(original_pid).await;
+        return Err(AnalysisResolutionError::Retry {
+            code: "source_process_failed",
+            charge_attempt: true,
+        });
+    };
     let mut scan = plan.stderr_scan();
     let stderr_task = tokio::spawn(async move {
         let mut chunk = [0_u8; 8192];
@@ -3857,29 +4163,21 @@ async fn run_subtitle_source_pass_owned(
     tokio::pin!(deadline);
     let status = loop {
         tokio::select! {
-            () = lost.cancelled() => {
-                join_subtitle_source_child(&mut child).await;
-                stderr_task.abort();
-                return Err(AnalysisResolutionError::ClaimLost);
-            }
+            () = lost.cancelled() => break Err(AnalysisResolutionError::ClaimLost),
             () = &mut deadline => {
-                join_subtitle_source_child(&mut child).await;
-                stderr_task.abort();
-                return Err(AnalysisResolutionError::Retry {
+                break Err(AnalysisResolutionError::Retry {
                     code: "source_pass_timeout",
                     charge_attempt: true,
                 });
             }
             status = child.wait() => match status {
-                Ok(status)=>break status,
+                Ok(status)=>break Ok(status),
                 Err(error)=>{tracing::warn!(%error,"subtitle source wait failed; retaining claim and retrying");tokio::time::sleep(Duration::from_millis(100)).await;},
             },
             () = tokio::time::sleep(Duration::from_millis(500)) => {
                 progress();
                 if preempt_when_busy.is_some_and(|manager| !manager.pretranscode_worker_idle()) {
-                    join_subtitle_source_child(&mut child).await;
-                    stderr_task.abort();
-                    return Err(AnalysisResolutionError::Retry {
+                    break Err(AnalysisResolutionError::Retry {
                         code: "foreground_preempted",
                         charge_attempt: false,
                     });
@@ -3887,9 +4185,16 @@ async fn run_subtitle_source_pass_owned(
             }
         }
     };
-    progress();
+    if status.is_err() {
+        join_subtitle_source_child(&mut child).await;
+        stderr_task.abort();
+    } else {
+        progress();
+    }
+    #[cfg(target_os = "linux")]
+    join_subtitle_source_group(original_pid).await;
     let scan = stderr_task.await.ok().flatten();
-    if !status.success() {
+    if !status?.success() {
         return Err(AnalysisResolutionError::Retry {
             code: "source_process_failed",
             charge_attempt: true,
@@ -3912,12 +4217,16 @@ async fn fragment_index_video_identities(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     ))
 }
 
@@ -3948,12 +4257,16 @@ pub(crate) async fn fragment_index_video_identity_options(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     )
     .into_iter()
     .map(|video| {
@@ -4012,6 +4325,30 @@ async fn fragment_index_requested_video_options(
 /// for another node's request (`JobManager::analysis_executor_refusals`):
 /// one re-check per identity per quarter hour, instead of one per pass.
 const ANALYSIS_EXECUTOR_REFUSAL_TTL_MS: i64 = 15 * 60 * 1_000;
+
+#[cfg(target_os = "linux")]
+struct DiskRefitHelper {
+    original: Arc<crate::vodencode::dv_runtime::ToolSet>,
+}
+
+#[cfg(target_os = "linux")]
+impl DiskRefitHelper {
+    async fn capture() -> Result<(String, Self), String> {
+        let original = crate::vodencode::dv_runtime::ToolSet::capture()
+            .await
+            .map_err(|error| format!("waiting for F+ helper: {error}"))?
+            .ok_or("waiting for F+ helper installation")?;
+        Ok((original.refit_helper_identity(), Self { original }))
+    }
+
+    fn scanner(&self) -> Option<&Path> {
+        Some(self.original.scanner.as_path())
+    }
+
+    async fn is_current(&self) -> bool {
+        self.original.is_current().await
+    }
+}
 
 impl JobManager {
     pub(crate) fn configure_source_identity(
@@ -4154,6 +4491,8 @@ impl JobManager {
             indexing: std::sync::atomic::AtomicBool::new(false),
             cluster_index_working: std::sync::atomic::AtomicBool::new(false),
             cluster_analysis_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            split_truehd_working: std::sync::atomic::AtomicBool::new(false),
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
@@ -5079,7 +5418,7 @@ impl JobManager {
     ) -> Result<
         Option<(
             plurx_core::store::dv_refit_jobs::RefitCurveTable,
-            std::sync::Arc<crate::dv_tools::ToolSet>,
+            DiskRefitHelper,
         )>,
         String,
     > {
@@ -5117,15 +5456,12 @@ impl JobManager {
             .await
             .map_err(|e| format!("reading F+ curves for disk conversion: {e}"))?
             .ok_or("waiting for a current F+ fit or recorded content refusal")?;
-        let tools = crate::dv_tools::ToolSet::capture()
-            .await
-            .map_err(|e| format!("waiting for F+ helper: {e}"))?
-            .ok_or("waiting for F+ helper installation")?;
+        let (helper_identity, tools) = DiskRefitHelper::capture().await?;
         if table.superseded_at_ms.is_some()
             || table.title.source_size != file.size
             || table.title.source_mtime != file.mtime
             || table.title.video_index != video_index
-            || table.title.helper_identity != tools.refit_helper_identity()
+            || table.title.helper_identity != helper_identity
             || table.title.fit_version != plurx_core::transcode::dv_refit::FIT_VERSION
         {
             return Err("waiting for a current F+ fit for this source, stream and helper".into());
@@ -5291,7 +5627,7 @@ impl JobManager {
             #[cfg(target_os = "linux")]
             let fitted_input = fitted
                 .as_ref()
-                .map(|(table, tools)| (table, tools.scanner.as_path()));
+                .and_then(|(table, tools)| tools.scanner().map(|scanner| (table, scanner)));
             #[cfg(not(target_os = "linux"))]
             let fitted_input = None;
             match publisher
@@ -6496,7 +6832,7 @@ impl JobManager {
         outcome
     }
 
-    fn tmdb_client(&self, key: String) -> TmdbClient {
+    pub(crate) fn tmdb_client(&self, key: String) -> TmdbClient {
         #[cfg(test)]
         if let Some((base, image_base)) = &self.tmdb_base {
             return TmdbClient::new(key.as_str()).with_base(base, image_base);
@@ -7080,9 +7416,9 @@ impl JobManager {
     /// between a learner that quietly does nothing and one that schedules the
     /// cluster's jobs a second time.
     async fn schedule_tick(self: &Arc<Self>, transcode: &Arc<TranscodeManager>) -> bool {
-        // Local fsynced join evidence must be replayed even if this daemon
-        // restarted as a learner. Replicated no-reader proof is node-agnostic.
-        self.replay_settled_source_custody().await;
+        // Any node may collect expired source leases, learner or voter; the
+        // collection is garbage only (capacity frees at expiry plus grace).
+        self.collect_expired_source_leases().await;
         if !self.may_run_cluster_jobs().await {
             tracing::debug!("skipping a scheduler tick: this node is not a committed voter");
             return false;
@@ -7149,7 +7485,7 @@ impl JobManager {
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         use plurx_core::store::background_jobs::JobKind;
-        let preparation = async {
+        let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             // Draining lists queued rows, a replicated read; once a minute is
             // prompt enough for a switch an operator just turned off.
@@ -7185,16 +7521,40 @@ impl JobManager {
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
-        let fragments = async {
+        });
+        let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             let mut wake = fragment_analysis_wake().subscribe();
             if let Some(ready) = ready {
                 let _ = ready.send(());
             }
             loop {
-                let kinds = [JobKind::FragmentIndexBuild, JobKind::ArtifactHydrate];
+                let kinds = [
+                    JobKind::FragmentIndexBuild,
+                    JobKind::ArtifactHydrate,
+                    JobKind::SplitTrueHdPrepare,
+                ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
+                #[cfg(unix)]
+                if transcode.fragment_worker_may_start()
+                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
+                {
+                    let jobs = Arc::clone(&self);
+                    let transcode = Arc::clone(&transcode);
+                    tokio::spawn(async move {
+                        let _guard = SplitTrueHdWorkingGuard(Arc::clone(&jobs));
+                        if let Err(error) = crate::copy_analysis::truehd_work::work_one(
+                            Arc::clone(&jobs.store),
+                            Arc::clone(&jobs.job_authority),
+                            &transcode,
+                            jobs.coordinator.node_id(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "claiming split TrueHD preparation");
+                        }
+                    });
+                }
                 // Copy-range observations are metadata-owned Analysis work of
                 // their own, independent of the optional cluster cache build.
                 if self
@@ -7254,8 +7614,8 @@ impl JobManager {
                     () = tokio::time::sleep(pacing.delay(progressed)) => {},
                 }
             }
-        };
-        let libraries = async {
+        });
+        let libraries = box_background_work(|| async {
             loop {
                 let progressed = self.drive_library_queue(&transcode).await;
                 if progressed {
@@ -7266,29 +7626,20 @@ impl JobManager {
                     () = tokio::time::sleep(self.library_readiness.poll_interval()) => {},
                 }
             }
-        };
-        let subtitles = async {
+        });
+        let subtitles = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             loop {
                 let progressed = self.work_subtitle_queue(&transcode).await;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
+        });
         tokio::join!(preparation, fragments, libraries, subtitles);
     }
 
-    async fn replay_settled_source_custody(&self) {
-        if let Err(error) =
-            crate::source_custody::replay_verified_recovery(&self.store, self.coordinator.node_id())
-                .await
-        {
-            tracing::warn!(%error, "source recovery evidence retained for retry");
-        }
-        if let Err(error) = crate::source_custody::replay_local_settlements(&self.store).await {
-            tracing::warn!(%error,"replaying local source settlement journal");
-        }
-        if let Err(error) = self.store.reap_settled_source_custody(clock_ms()).await {
-            tracing::warn!(%error, "replaying settled source custody");
+    async fn collect_expired_source_leases(&self) {
+        if let Err(error) = self.store.reap_expired_source_leases(clock_ms()).await {
+            tracing::warn!(%error, "collecting expired source leases");
         }
         crate::source_custody::source_pressure_changed().notify_waiters();
     }
@@ -7321,10 +7672,9 @@ impl JobManager {
         // A dead worker's job otherwise stays `running` until a claimer
         // happens to reach it in candidate order. The sweep revokes leases on
         // this node's clock, so it runs only where the rest of queue upkeep
-        // does (committed voters, behind `may_run_cluster_jobs`), not on
-        // every node the way the custody reap must. It runs after that reap,
-        // which `schedule_tick` performs first on the same tick, so a job
-        // whose lapsed custody was just released is requeued now.
+        // does (committed voters, behind `may_run_cluster_jobs`). Its grace
+        // equals the source lease grace, so a swept job's last reader no
+        // longer counts against any claim.
         if let Err(error) = self.store.requeue_expired_running_jobs(clock_ms()).await {
             tracing::warn!(%error, "requeueing expired-lease background jobs");
         }
@@ -7563,6 +7913,14 @@ impl JobManager {
         {
             let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_unsignalled_transfer().await });
+        }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_hdr10plus_frames().await });
+        }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.scan_hdr10plus_generation().await });
         }
         Ok(())
     }
@@ -8971,6 +9329,380 @@ impl JobManager {
         );
     }
 
+    /// Ask the first frame of every title catalogued plain HDR10 (HEVC or
+    /// AV1) whether it carries HDR10+ (E-3EDECE2CA6).
+    ///
+    /// HDR10+ is per-frame metadata that FFprobe's stream read never lists,
+    /// so every HDR10+ title scanned before the scanner asked its frames is
+    /// labelled "HDR10". A scan is incremental on size and mtime and never
+    /// revisits those rows; this walk gives each the scanner's own bounded
+    /// first-frame read, once per leaf probe pipeline digest. The child
+    /// appears on the Activity page as "catalogue HDR10+ re-probe of titles
+    /// catalogued plain HDR10", with a stop beside it.
+    /// Scan one Dolby Vision title a tick into generated HDR10+ (E-3EDECE2CA6
+    /// AC-4): its RPUs cut the shots, its base-layer pictures give each
+    /// shot's ST 2094-40 statistics (`crate::hdr10plus_generation`). One
+    /// cluster lease (`catalogue:hdr10plus-generation`); the store's
+    /// candidate query skips every title already scanned for its current
+    /// identity and scan version, so no cursor or completion stamp is kept.
+    /// A failed scan is recorded with its reason and not retried until the
+    /// file or the scan version changes. The child appears on the Activity
+    /// page as an HDR10+ generation scan, at background priority.
+    async fn scan_hdr10plus_generation(self: Arc<Self>) {
+        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+        use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-generation".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ generation lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        // Page past candidates this tick cannot read (an offline root, a
+        // file changed but not yet rescanned, one backing off after a
+        // transient fault), so they never hide the titles behind them.
+        let mut after = 0;
+        'pages: for _ in 0..HDR10PLUS_GENERATION_PAGES_PER_TICK {
+            let candidates = match self
+                .store
+                .hdr10plus_generation_candidates(after, VERSION, 16)
+                .await
+            {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "listing titles for HDR10+ generation");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            for candidate in candidates {
+                after = candidate.id;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                if crate::hdr10plus_generation::backing_off(candidate.id) {
+                    continue;
+                }
+                let path = PathBuf::from(&candidate.path);
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    // Changed or unreachable: the next library scan settles it.
+                    _ => continue,
+                }
+                let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
+                    continue;
+                };
+                let started = std::time::Instant::now();
+                let outcome = crate::hdr10plus_generation::scan_title(
+                    std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
+                    crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
+                    // The runtime cache only places GPU driver caches, which the
+                    // scan's software decode never uses (and which are disabled).
+                    &std::env::temp_dir(),
+                    &lost,
+                )
+                .await;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                let generation = match outcome {
+                    Ok((time_base, shots)) => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            shots = shots.len(),
+                            seconds = started.elapsed().as_secs(),
+                            "HDR10+ generation: scanned"
+                        );
+                        Hdr10PlusGeneration::succeeded(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            time_base,
+                            shots,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Title(why)) => {
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: no shots for this title");
+                        Hdr10PlusGeneration::failed(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            &why,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Transient(why)) => {
+                        // Not a fact about the title: nothing is recorded, and
+                        // the title is tried again after a back-off.
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan interrupted");
+                        crate::hdr10plus_generation::back_off(candidate.id);
+                        break 'pages;
+                    }
+                };
+                // A scan can take hours: record it only for the bytes it read.
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    _ => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            "HDR10+ generation: the file changed during its scan"
+                        );
+                        break 'pages;
+                    }
+                }
+                if let Err(error) = self
+                    .store
+                    .put_hdr10plus_generation(
+                        &generation,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |at| at.as_millis() as i64),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
+                }
+                // One title a tick: a scan decodes the whole title.
+                break 'pages;
+            }
+        }
+        let _ = lease.release().await;
+    }
+
+    async fn backfill_hdr10plus_frames(self: Arc<Self>) {
+        let Some(digest) = plurx_core::scan::probe::pipeline_digest().await else {
+            return;
+        };
+        self.backfill_hdr10plus_frames_with(
+            &digest,
+            |path| async move {
+                plurx_core::scan::probe::first_frame_document(&path, HDR10PLUS_FRAME_PURPOSE).await
+            },
+            plurx_core::scan::probe::self_check,
+        )
+        .await;
+    }
+
+    /// [`Self::backfill_hdr10plus_frames`] with the pipeline digest and the
+    /// frame read supplied, so the walk is testable without media.
+    ///
+    /// The same rules as [`Self::backfill_unsignalled_transfer_with`]: one
+    /// cluster lease (`catalogue:hdr10plus-frames`), at most
+    /// [`HDR10PLUS_FRAME_READS_PER_TICK`] reads per tick, a cursor that moves
+    /// past a row only on evidence about it, and a completion stamp holding
+    /// the digest it completed for. A frame that carries ST 2094-40 relabels
+    /// the row "HDR10+", fenced to the exact row snapshot and to the row
+    /// still being plain HDR10; any other frame leaves the row as it is.
+    async fn backfill_hdr10plus_frames_with<F, Fut, G, GFut>(
+        &self,
+        digest: &str,
+        read_frame: F,
+        self_check: G,
+    ) where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+        G: FnOnce() -> GFut,
+        GFut: std::future::Future<Output = bool>,
+    {
+        const PAGE: i64 = 256;
+        match self
+            .store
+            .get_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(done)) if done == digest => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the HDR10+ re-probe stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-frames".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ re-probe lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let cursor_key = self.local_job_key(keys::JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                let (for_digest, id) = value.trim().rsplit_once(':')?;
+                (for_digest == digest).then(|| id.parse::<i64>().ok())?
+            })
+            .unwrap_or(0);
+        let page = match self.store.files_with_plain_hdr10(cursor, PAGE).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "listing files for the HDR10+ re-probe");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+        if page.is_empty() {
+            match self
+                .store
+                .put_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE, digest)
+                .await
+            {
+                Ok(()) => tracing::info!(digest, "HDR10+ re-probe: complete"),
+                Err(error) => tracing::warn!(%error, "stamping the HDR10+ re-probe complete"),
+            }
+            let _ = lease.release().await;
+            return;
+        }
+        let roots: Vec<PathBuf> = match self.store.list_libraries().await {
+            Ok(libraries) => libraries
+                .into_iter()
+                .flat_map(|library| library.paths)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "listing library roots for the HDR10+ re-probe");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+
+        let mut walked = cursor;
+        let mut tally = FrameBackfillTally::default();
+        let mut before_first_refusal = None;
+        let mut reads = 0usize;
+        for candidate in page {
+            if lost.is_cancelled() || reads >= HDR10PLUS_FRAME_READS_PER_TICK {
+                break;
+            }
+            if !plurx_core::scan::probe::stored_document_may_carry_hdr10plus(&candidate.probe_json)
+            {
+                tally.ineligible += 1;
+                walked = candidate.id;
+                continue;
+            }
+            let path = PathBuf::from(&candidate.path);
+            match scan::file_stat(&path).await {
+                Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                Ok(_) => {
+                    tally.changed += 1;
+                    walked = candidate.id;
+                    continue;
+                }
+                Err(error) => {
+                    let root = roots
+                        .iter()
+                        .filter(|root| path.starts_with(root))
+                        .max_by_key(|root| root.as_os_str().len());
+                    let root_available = match root {
+                        Some(root) => scan::library_root_available(root).await,
+                        None => true,
+                    };
+                    if root_available {
+                        tally.gone += 1;
+                        walked = candidate.id;
+                        continue;
+                    }
+                    tracing::info!(
+                        file_id = candidate.id,
+                        %error,
+                        "HDR10+ re-probe: library root unavailable here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            reads += 1;
+            match read_frame(path).await {
+                Ok(frame) => {
+                    if plurx_core::scan::probe::frame_shows_hdr10plus(&candidate.probe_json, &frame)
+                    {
+                        match self.store.set_file_hdr10plus(&candidate).await {
+                            Ok(true) => {
+                                tally.observed += 1;
+                                tracing::info!(
+                                    file_id = candidate.id,
+                                    "HDR10+ re-probe: the first frame carries ST 2094-40; relabelled"
+                                );
+                            }
+                            Ok(false) => tally.fenced += 1,
+                            Err(error) => {
+                                tracing::warn!(
+                                    file_id = candidate.id,
+                                    %error,
+                                    "writing the first frame's HDR10+ label"
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        tally.absent += 1;
+                    }
+                }
+                Err(error) if error.is_file_verdict() => {
+                    tally.refused += 1;
+                    before_first_refusal.get_or_insert(walked);
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "ffprobe refused the first frame; the row stays plain HDR10"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "HDR10+ re-probe: ffprobe could not read here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            walked = candidate.id;
+        }
+        walked = settle_refused_page(
+            "HDR10+ re-probe",
+            &tally,
+            walked,
+            before_first_refusal.unwrap_or(cursor),
+            self_check,
+        )
+        .await;
+        if walked > cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &format!("{digest}:{walked}"))
+                .await
+            {
+                tracing::warn!(%error, "advancing the HDR10+ re-probe cursor");
+            }
+        }
+        let _ = lease.release().await;
+        tracing::info!(
+            relabelled = tally.observed,
+            still_hdr10 = tally.absent,
+            refused = tally.refused,
+            fenced = tally.fenced,
+            changed = tally.changed,
+            gone = tally.gone,
+            ineligible = tally.ineligible,
+            cursor = walked,
+            "HDR10+ re-probe: read first frames"
+        );
+    }
+
     /// One bounded page of the subtitle-source store's sweep.
     ///
     /// Its own rule and cursor: `sweep_local_orphans` considers only index
@@ -9231,6 +9963,7 @@ impl JobManager {
             source_size: file.size,
             source_mtime: file.mtime,
             scanner_digest: pending.scanner_digest,
+            scanner_generation: crate::dv_tools::TITLE_SCANNER_GENERATION,
             stats: pending.stats,
         };
         match self.store.publish_dv_title_from_analysis(output).await {
@@ -9420,16 +10153,20 @@ impl JobManager {
                     self.settle_index_priority(&transcode, file_id);
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     let Some(held) =
                         admit_local_fragment_work(&transcode, &mut took_queued_turn).await
                     else {
                         return;
                     };
+                    let held = Arc::new(held);
                     let established = local_index_until_foreground(
                         &transcode,
                         &held,
-                        crate::hevc_census::ensure_index_census(self.store.as_ref(), &file),
+                        crate::hevc_census::ensure_local_index_census(self.store.as_ref(), &file),
                     )
                     .await;
                     match established {
@@ -9543,7 +10280,9 @@ impl JobManager {
             // the cursor stamp, so the file stays due rather than half done.
             let admission = match admission {
                 Some(held) => Some(held),
-                None => admit_local_fragment_work(&transcode, &mut took_queued_turn).await,
+                None => admit_local_fragment_work(&transcode, &mut took_queued_turn)
+                    .await
+                    .map(Arc::new),
             };
             let Some(admission) = admission else {
                 tracing::info!(
@@ -10087,7 +10826,10 @@ impl JobManager {
                 let Ok(probe) = self.store.get_file_probe_json(file.id).await else {
                     continue;
                 };
-                if plurx_core::transcode::hevc_census::needs_census(&file, probe.as_deref()) {
+                if plurx_core::transcode::hevc_census::needs_conclusive_census(
+                    &file,
+                    probe.as_deref(),
+                ) {
                     match self
                         .request_file_analysis_for_identity(
                             file_id,
@@ -11128,15 +11870,6 @@ impl JobManager {
                 });
             }
         };
-        if crate::source_custody::activate_background_with_journal(&self.store, custody.clone())
-            .await
-            .is_err()
-        {
-            return Err(AnalysisResolutionError::Retry {
-                code: "source_custody_unavailable",
-                charge_attempt: false,
-            });
-        }
         let budget = crate::background_jobs::SourceReadBudget::new(
             Arc::clone(&self.store),
             owner,
@@ -11172,7 +11905,7 @@ impl JobManager {
         loop {
             match self.store.register_background_source_custody(owner.clone(), clock_ms()).await {
                 Ok(plurx_core::store::background_jobs_resources::BackgroundSourceRegistration::Registered(receipt)) => {
-                    crate::background_jobs::settle_no_reader_source_custody(&self.store, receipt).await;
+                    crate::background_jobs::release_unread_source_lease(&self.store, receipt).await;
                     return;
                 }
                 Ok(plurx_core::store::background_jobs_resources::BackgroundSourceRegistration::NotRequired
@@ -11930,15 +12663,20 @@ impl JobManager {
                     break;
                 }
             };
-            if Arc::clone(self)
-                .run_cluster_fragment_index_job(
+            let admission = Arc::new(admission);
+            let keeper: Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper> =
+                admission.clone();
+            if plurx_core::process::bounded::with_original_work_keeper(
+                keeper,
+                Arc::clone(self).run_cluster_fragment_index_job(
                     Arc::clone(&transcode),
                     job,
                     worker.clone(),
                     active.fence(),
                     &admission,
-                )
-                .await
+                ),
+            )
+            .await
             {
                 built += 1;
             }
@@ -12258,7 +12996,7 @@ impl JobManager {
         job: plurx_core::store::ClusterFragmentIndexJob,
         worker: ClusterFragmentIndexWorker,
         fence: crate::background_jobs::JobFence,
-        admission: &crate::transcode::FragmentAdmission,
+        admission: &Arc<crate::transcode::FragmentAdmission>,
     ) -> bool {
         const LOCAL_REFUSAL_MS: i64 = 30_000;
         /// Hard background I/O budget. HEVC copy proof hashes the full source;
@@ -13425,7 +14163,18 @@ impl JobManager {
         drained
     }
 
-    async fn work_pretranscode_queue(
+    // Keep the large debug-build preparation future and its construction
+    // temporary out of the caller's poll frame, including idle startup polls.
+    #[inline(never)]
+    fn work_pretranscode_queue(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        lanes: crate::background_jobs::PreparationLanes,
+    ) -> Pin<Box<impl Future<Output = ()> + Send>> {
+        Box::pin(self.run_pretranscode_queue(transcode, lanes))
+    }
+
+    async fn run_pretranscode_queue(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
         lanes: crate::background_jobs::PreparationLanes,
@@ -13601,12 +14350,18 @@ impl JobManager {
             };
             let (job, active, fence) = match claim {
                 crate::background_jobs::PreparationClaim::Encoded(job, active, _admission) => {
-                    let fence = active.fence();
-                    let observation = transcode.copy_preparation_attachment_observation();
-                    let result = {
-                        let operation = async {
-                            let plurx_core::store::background_jobs::JobPayload::EncodedOutputPrepare {
-                                file_id, source_size, source_mtime, reason, ..
+                    let application = active.fence().application_group().clone();
+                    let pass = async {
+                        let _admission = _admission;
+                        let controller =
+                            crate::background_jobs::BackgroundJobController::new(job, active);
+                        let job = controller.job();
+                        let fence = controller.fence();
+                        let observation = transcode.copy_preparation_attachment_observation();
+                        let result = {
+                            let operation = async {
+                                let plurx_core::store::background_jobs::JobPayload::EncodedOutputPrepare {
+                                file_id, source_size, source_mtime, reason, intent, ..
                             } = job.supported_payload().map_err(|_| {
                                 crate::background_jobs::PreparationError::Fail(
                                     "encoded_payload_unsupported",
@@ -13617,83 +14372,108 @@ impl JobManager {
                                     "encoded_payload_unsupported",
                                 ));
                             };
-                            let Some(file) =
-                                crate::transcode::TranscodeManager::claimed_preparation_file(
-                                    self.store.as_ref(),
-                                    file_id,
-                                    source_size,
-                                    source_mtime,
-                                    &fence,
-                                )
-                                .await?
-                            else {
-                                return Ok(false);
-                            };
-                            let item = self
-                                .store
-                                .get_item(file.item_id)
-                                .await
-                                .map_err(|error| error.to_string())?;
-                            self.publish_preparation(&file, item.as_ref(), &reason, index)
-                                .await;
-                            let roots = match item {
-                                Some(item) => self
+                                let Some(file) =
+                                    crate::transcode::TranscodeManager::claimed_preparation_file(
+                                        self.store.as_ref(),
+                                        file_id,
+                                        source_size,
+                                        source_mtime,
+                                        &fence,
+                                    )
+                                    .await?
+                                else {
+                                    return Ok(false);
+                                };
+                                let item = self
                                     .store
-                                    .get_library(item.library_id)
+                                    .get_item(file.item_id)
                                     .await
-                                    .map_err(|error| error.to_string())?
-                                    .map(|library| library.paths)
-                                    .unwrap_or_default(),
-                                None => Vec::new(),
+                                    .map_err(|error| error.to_string())?;
+                                self.publish_preparation(&file, item.as_ref(), &reason, index)
+                                    .await;
+                                let roots = match item {
+                                    Some(item) => self
+                                        .store
+                                        .get_library(item.library_id)
+                                        .await
+                                        .map_err(|error| error.to_string())?
+                                        .map(|library| library.paths)
+                                        .unwrap_or_default(),
+                                    None => Vec::new(),
+                                };
+                                #[cfg(target_os = "linux")]
+                                let selected_static =
+                                    transcode.uses_selected_static_intent(&file, &intent);
+                                #[cfg(not(target_os = "linux"))]
+                                let selected_static = {
+                                    let _ = &intent;
+                                    false
+                                };
+                                if !selected_static {
+                                    let original =
+                                        job.token.as_ref().ok_or("encoded claim token missing")?;
+                                    if fence.snapshot_for_claim(original).await.is_none() {
+                                        return Err(
+                                            crate::background_jobs::PreparationError::Stop(
+                                                "ownership_lost",
+                                            ),
+                                        );
+                                    }
+                                    crate::transcode::pretranscode_source_snapshot(&file, &roots)
+                                        .await
+                                        .ok_or("encoded source unavailable on owner")?;
+                                }
+                                transcode
+                                    .produce_encoded_output_job(
+                                        &file,
+                                        job,
+                                        fence.clone(),
+                                        deadline,
+                                        observation,
+                                    )
+                                    .await
                             };
-                            crate::transcode::pretranscode_source_snapshot(&file, &roots)
-                                .await
-                                .ok_or("encoded source unavailable on owner")?;
-                            transcode
-                                .produce_encoded_output_job(
-                                    &file,
-                                    &job,
-                                    fence.clone(),
-                                    deadline,
-                                    observation,
-                                )
-                                .await
+                            // Activity's Stop reaches a running preparation here:
+                            // the watcher polls this every PRODUCER_POLL and
+                            // abandons the operation, and the settle below
+                            // cancels the job instead of yielding it.
+                            crate::background_jobs::watch_copy_preparation(
+                                &fence,
+                                deadline.into(),
+                                || {
+                                    !self.stop_producing.load(Ordering::Relaxed)
+                                        && transcode.encoded_preparation_still_idle(observation)
+                                },
+                                operation,
+                            )
+                            .await
                         };
-                        // Activity's Stop reaches a running preparation here:
-                        // the watcher polls this every PRODUCER_POLL and
-                        // abandons the operation, and the settle below
-                        // cancels the job instead of yielding it.
-                        crate::background_jobs::watch_copy_preparation(
-                            &fence,
-                            deadline.into(),
-                            || {
-                                !self.stop_producing.load(Ordering::Relaxed)
-                                    && transcode.encoded_preparation_still_idle(observation)
-                            },
-                            operation,
-                        )
-                        .await
-                    };
-                    let reason = self
-                        .settle_output_preparation(
-                            &job,
-                            &fence,
-                            "encoded_output",
-                            result,
-                            fence.loss_token().is_cancelled()
-                                || std::time::Instant::now() >= deadline
-                                || !transcode.encoded_preparation_still_idle(observation),
-                            self.stop_producing.load(Ordering::Relaxed),
-                        )
-                        .await;
-                    match reason {
-                        None => produced += 1,
-                        Some(reason) => {
-                            skipped += 1;
-                            *reasons.entry(reason).or_default() += 1;
+                        let reason = self
+                            .settle_output_preparation(
+                                job,
+                                &fence,
+                                "encoded_output",
+                                result,
+                                fence.loss_token().is_cancelled()
+                                    || std::time::Instant::now() >= deadline
+                                    || !transcode.encoded_preparation_still_idle(observation),
+                                self.stop_producing.load(Ordering::Relaxed),
+                            )
+                            .await;
+                        match reason {
+                            None => produced += 1,
+                            Some(reason) => {
+                                skipped += 1;
+                                *reasons.entry(reason).or_default() += 1;
+                            }
                         }
-                    }
-                    active.finish().await;
+                        drop(fence);
+                        let _ = controller.finish().await;
+                    };
+                    application
+                        .frame(pass)
+                        .expect("original inline encoded pass registered before M entry")
+                        .await;
                     continue;
                 }
                 crate::background_jobs::PreparationClaim::Transcode(job, active, fence) => {
@@ -13752,6 +14532,16 @@ impl JobManager {
                             };
                             // Preserve the existing worker's configured-library
                             // boundary before the independently held source open.
+                            let original_claim = job.token.as_ref().ok_or(
+                                crate::background_jobs::PreparationError::Fail(
+                                    "copy_claim_token_missing",
+                                ),
+                            )?;
+                            if fence.snapshot_for_claim(original_claim).await.is_none() {
+                                return Err(crate::background_jobs::PreparationError::Yield(
+                                    "lease_lost",
+                                ));
+                            }
                             crate::transcode::pretranscode_source_snapshot(&file, &roots)
                                 .await
                                 .ok_or("copy source unavailable on owner")?;
@@ -13848,6 +14638,12 @@ impl JobManager {
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
+            if fence.snapshot().await.is_none() {
+                active.finish().await;
+                skipped += 1;
+                *reasons.entry("lease_lost").or_default() += 1;
+                continue;
+            }
             let Some(source_snapshot) =
                 crate::transcode::pretranscode_source_snapshot(&file, &trusted_roots).await
             else {

@@ -16,7 +16,7 @@ Two entry points share one definition of a landing message:
   resolves every line in the tree the merge will produce; merges with the
   message the retired merge train used; then reads the landed commit back.
 * `python3 -m validation.landing check` runs on every push to `main`
-  (`.github/workflows/landing-check.yml`) and fails, naming the pull request,
+  (`.forgejo/workflows/landing-check.yml`) and fails, naming the pull request,
   when a landing lacks the lines its description carries. It is the same
   question `make history-check` asks in `ci.yml`, asked when the landing
   happens instead of at the next manual dispatch.

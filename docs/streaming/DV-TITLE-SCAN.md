@@ -5,8 +5,41 @@ Affected qualification, the required lane, merge and operator deployment remain 
 
 Companion to [the display-targeted DV build ledger](DISPLAY-TARGETED-DV-BUILD.md)
 (target selection and rendering) — this is how the title scanner reads and
-stores the facts that select a target. Paul deploys plurxd, which rebuilds the
-DV bundle; avoid mixed-version nodes during rollout.
+stores the facts that select a target.
+
+## Roll out scanner changes in order
+
+The replicated store records a scanner generation alongside each bound
+digest. A lower generation cannot replace it. If two workers report
+different digests at the same generation, the store keeps the existing
+binding. Compatible complete aggregates can advance with the binding.
+Other published aggregates stay available for the same source until a
+new scan replaces them. Jobs can reuse an aggregate only for the revision
+that produced it or carried it forward.
+
+Deploy the store guard with the existing scanner first. Verify that every
+eligible title worker runs the guard before deploying a scanner change.
+Advance `TITLE_SCANNER_GENERATION` when changing scanner releases and verify
+that the eligible workers for that release report the same title scanner
+digest. A source change that keeps the generation strands every title still
+bound to the old digest: no worker may rebind it and its queued scan waits for
+an executable no node has (66 titles after #2024). `TITLE_SCANNER_SOURCE_HISTORY`
+holds one reviewed source hash per generation, so a re-pin must append and
+advance together. List the old digest in `TITLE_SCANNER_PREDECESSORS` when its
+complete results still hold, so they carry forward instead of being read again.
+Existing jobs can drain against their exact bound revisions. Upgrade every
+node that serves playback with the advance: once a title is bound at the new
+generation, a viewer or FEL requalification on an older node is refused, so
+that node's viewers lose title-scan priority until it upgrades.
+Workers from before the guard skip fresh reads with a retained aggregate
+because their reuse logic cannot distinguish it from a current result.
+
+Take a verified store backup before applying the migration. SQLite version
+139 and the replicated title extension version 3 require a guard-capable
+binary to start. Running older workers can drain during the rollout. Restart
+a node with a guard-capable binary once the new schema commits. An older
+binary requires restoring a pre-migration store through the recovery
+procedure.
 
 ## The scanner follows the renderer’s picture rules
 

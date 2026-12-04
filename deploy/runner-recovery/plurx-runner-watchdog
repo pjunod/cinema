@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -347,8 +348,14 @@ def recover(config, state, *, execute=command, memory=available_memory, now=None
                     defer(f"{name}: restart backoff")
                     continue
                 # Boot only when the full configured allocation leaves host headroom.
-                if boot_headroom() < (managed["memory_gib"] * GIB + reserve):
-                    defer(f"{name}: insufficient host memory")
+                headroom = boot_headroom()
+                required = managed["memory_gib"] * GIB + reserve
+                if headroom < required:
+                    # Round down what is available and up what is required, so the
+                    # printed figures never look sufficient for a refused boot.
+                    defer(f"{name}: insufficient host memory: "
+                          f"{math.floor(headroom / GIB * 10) / 10:.1f} GiB available, "
+                          f"{math.ceil(required / GIB * 10) / 10:.1f} GiB required")
                     continue
                 if Path(maintenance).exists() or paused_reason(paused_dir,name):
                     defer(f"{name}: maintenance intent observed before admission")

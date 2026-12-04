@@ -159,6 +159,8 @@ impl TranscodeManager {
             None,
             None,
             None,
+            None,
+            None,
             Some(cancel),
         )
         .await;
@@ -345,6 +347,10 @@ impl TranscodeManager {
                 + if plan.options().input_has_audio { 5 } else { 3 },
             decoder_threads: Some(crate::dv_segment::STREAMING_DECODER_THREADS),
         };
+        use plurx_core::transcode::dv_processing::{
+            source_master_metadata, source_mastering_metadata, source_mastering_minimum,
+        };
+
         let runtime = RuntimeRecipe {
             tools,
             source,
@@ -359,11 +365,9 @@ impl TranscodeManager {
             display: None,
             display_target_note: None,
             dv_row_facts: None,
-            source_mastering: crate::decode_facts::mastering::source_mastering_metadata(stream),
-            source_mastering_minimum: crate::decode_facts::mastering::source_mastering_minimum(
-                stream,
-            ),
-            source_master_metadata: crate::decode_facts::mastering::source_master_metadata(stream),
+            source_mastering: source_mastering_metadata(stream),
+            source_mastering_minimum: source_mastering_minimum(stream),
+            source_master_metadata: source_master_metadata(stream),
             destination,
             mode,
             decode,
@@ -381,11 +385,13 @@ impl TranscodeManager {
                     .map_err(|error| error.to_string())?,
             ),
             prepared: std::sync::Mutex::new(None),
+            verified_output_grid: None,
             window_run: Default::default(),
             failure_episode,
             preparation_budget: Duration::from_secs(30),
             report_revision: std::sync::atomic::AtomicU64::new(0),
             published_receipt: std::sync::Mutex::new(None),
+            adaptive_terminal: std::sync::OnceLock::new(),
         };
         Ok(HeadRenderRecipe {
             runtime,
@@ -576,7 +582,7 @@ impl TranscodeManager {
         .ok_or("native FEL copy has no segment inventory")?;
         let index = parse_playlist(std::str::from_utf8(&raw).map_err(|error| error.to_string())?);
         let mut author = observed.author()?;
-        let init = copyseg::NativeSplitInitIds::of(&author);
+        let init = copyseg::NativeSplitInitIds::of(&author).map_err(|error| error.to_string())?;
         let dir = tempfile::Builder::new()
             .prefix("rendered-")
             .tempdir_in(self.work_dir.join("native-fel"))

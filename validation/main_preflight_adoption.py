@@ -24,6 +24,7 @@ import unittest
 import zipfile
 from typing import Mapping
 
+from validation import mirror_guard
 from validation.python_unit_receipts import (API, IntegrityError, ReceiptError, SourceApplicability,
     artifact_json, atomic_json, bounded_json, discover, positive, require, test_source_path)
 
@@ -125,10 +126,16 @@ _TREE_CACHE = {}
 _DIGEST_CACHE = {}
 _HISTORY_CACHE = {}
 _ENVIRONMENT = None
+MAX_INPUT_PATTERN_LENGTH = 1024
 
 
 def git(*arguments):
     return subprocess.check_output(["git", *arguments], text=True, timeout=10).strip()
+
+
+def read_workflow(commit, path, read=git):
+    """Read a producer from its exact commit in either workflow layout."""
+    return read("show", commit + ":" + mirror_guard.git_workflow_path(commit, path))
 
 
 def commit_available(commit):
@@ -147,10 +154,12 @@ def commit_available(commit):
         return False
 
 
-def witness(identity, families):
+def witness(identity, families, *, optional=False):
     matches = [row for row in families
                if (identity.startswith(row["id_prefix"]) if row["id_prefix"].endswith(".")
                    else identity == row["id_prefix"])]
+    if optional and not matches:
+        return None
     require(matches, "Missing reviewed input witness: " + identity)
     size = max(len(row["id_prefix"]) for row in matches)
     exact = [row for row in matches if len(row["id_prefix"]) == size]
@@ -166,7 +175,7 @@ def witness(identity, families):
 def matches_input(path, pattern):
     """Path globs: ordinary wildcards stay within one path component."""
     components, glob = path.split("/"), pattern.split("/")
-    require(glob.count("**") <= 8 and len(pattern) <= 1024,
+    require(glob.count("**") <= 8 and len(pattern) <= MAX_INPUT_PATTERN_LENGTH,
             "Input glob expansion bound exhausted")
     memo = {}
     def match(i, j):
@@ -184,6 +193,21 @@ def matches_input(path, pattern):
     return match(0, 0)
 
 
+def _matching_tree_paths(files, patterns):
+    selected = set()
+    for pattern in patterns:
+        if len(selected) == len(files):
+            break
+        if any(marker in pattern for marker in "*?["):
+            selected.update(path for path in files
+                            if path not in selected and matches_input(path, pattern))
+        else:
+            require(len(pattern) <= MAX_INPUT_PATTERN_LENGTH, "Input glob expansion bound exhausted")
+            if pattern in files:
+                selected.add(pattern)
+    return sorted(selected)
+
+
 def input_digest(commit, row):
     key = (commit, json.dumps(row, sort_keys=True))
     if key in _DIGEST_CACHE:
@@ -197,19 +221,17 @@ def input_digest(commit, row):
                 files[path] = tuple(header.split())
         _TREE_CACHE[commit] = files
     files = _TREE_CACHE[commit]
-    paths = list(files)
     patterns = row["inputs"]
     require(isinstance(patterns, list) and patterns
             and all(isinstance(p, str) and p and not p.startswith("/")
                 and ".." not in p.split("/") for p in patterns), "Unsafe input path")
-    selected = sorted(p for p in paths if any(matches_input(p, pattern) for pattern in patterns))
+    selected = _matching_tree_paths(files, patterns)
     payload = [(path, files[path]) for path in selected]
     pathsets = row.get("pathsets", [])
     require(isinstance(pathsets, list)
             and all(isinstance(p, str) and p and not p.startswith("/")
                 and ".." not in p.split("/") for p in pathsets), "Unsafe path-set pattern")
-    membership = sorted(path for path in paths if any(matches_input(path, pattern)
-                        for pattern in pathsets))
+    membership = _matching_tree_paths(files, pathsets)
     # The pattern list and membership bind absent/deleted/new matching files.
     if row.get("history"):
         if commit not in _HISTORY_CACHE:
@@ -349,7 +371,7 @@ def authenticate_journal(api, scope, artifact, env, candidates, skipped_history)
     # Before any git read: the PR #997 force push left a journal whose commit
     # was gone, and reading its workflow crashed prepare outright.
     require(commit_available(commit), f"commit {commit} is not available in this checkout")
-    producer_commands = run_commands(git("show", commit + ":.github/workflows/main-fast-lane.yml"))
+    producer_commands = run_commands(mirror_guard.strip(read_workflow(commit, ".forgejo/workflows/main-fast-lane.yml", git)))
     require(adapter_workflow(producer_commands)
             and journal["producer_blob"] == git("rev-parse", commit + ":validation/main_preflight_adoption.py")
             and journal["manifest_blob"] == git("rev-parse", commit + ":" + str(MANIFEST)),

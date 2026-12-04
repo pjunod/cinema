@@ -418,6 +418,37 @@ enum PlaybackQuality: String, CaseIterable, Identifiable {
     }
 }
 
+/// The viewer's stated peak luminance for this device's display, with the
+/// Android client's storage values and wording. Apple has no display report
+/// to derive a number from (EDR headroom is a ratio, not nits), so `.auto`
+/// means the peak is unknown and the server serves the unmapped master grade.
+/// A chosen value is sent as `display.max_nits` with `peak_source: "viewer"`.
+enum HDRDisplayPeak: String, CaseIterable, Identifiable {
+    case auto
+    case nits400 = "400"
+    case nits600 = "600"
+    case nits1000 = "1000"
+    case nits1600 = "1600"
+    case nits2000 = "2000"
+    case nits4000 = "4000"
+
+    var id: String { rawValue }
+    var storageValue: String { rawValue }
+    var label: String {
+        switch self {
+        case .auto: return "Auto (unknown)"
+        default: return "\(rawValue) nits"
+        }
+    }
+    /// The peak to send, or nil when the viewer has not chosen one.
+    var nits: Int? { Int(rawValue) }
+
+    /// Missing or unreadable storage reads as Auto, like `playbackQuality`.
+    static func fromStorage(_ value: String?) -> HDRDisplayPeak {
+        value.flatMap(HDRDisplayPeak.init(rawValue:)) ?? .auto
+    }
+}
+
 enum PosterSize: String, CaseIterable, Identifiable {
     case small = "s"
     case medium = "m"
@@ -500,12 +531,19 @@ struct MediaFile: Codable, Identifiable {
     /// every client ("Profile 7 · FEL · full enhancement layer · level 6 ·
     /// HDR10 base"). Shown as sent; never rebuilt here. Absent without DV.
     var dvFacts: String? = nil
-    /// How this version plays on each of the account's signed-in devices,
-    /// the verdict Play would reach there. Absent until a device reports.
-    var playsOn: [PlaysOn]? = nil
+    /// The Dolby Vision record the labelled facts are built from. `dvFacts` is
+    /// kept for the version rows, which show the server's one-line wording as
+    /// sent; the item window lays these out as separate labelled values.
+    var dvProfile: Int? = nil
+    var dvLevel: Int? = nil
+    var dvBlCompatId: Int? = nil
+    var dvElPresent: Bool? = nil
+    /// `"fel" | "mel"` once the complete-title scan found it; absent before.
+    var dvElKind: String? = nil
     var bitrate: Int? = nil
     var audioStreams: [AudioTrack]? = nil
     var subtitleStreams: [SubtitleStream]? = nil
+    var subtitleSearchEnabled: Bool? = nil
     /// The server's cold-start track outcome for this file. Absent from servers
     /// that predate the shared track-facts contract, in which case the detail
     /// screen shows the tracks without marking a default or a language status.
@@ -524,22 +562,6 @@ struct MediaFile: Codable, Identifiable {
         container?.lowercased() == "epub"
             || filename?.lowercased().hasSuffix(".epub") == true
     }
-}
-
-/// One device's line in a version's "how it plays" list, judged and worded
-/// by the server. A fallback (a base layer, a tone-map) or a dropped
-/// enhancement layer reads as a caution.
-struct PlaysOn: Codable, Equatable, Identifiable {
-    let id: String
-    var device: String? = nil
-    var client: String? = nil
-    var label: String = ""
-    var method: String? = nil
-    var elDropped: Bool? = nil
-    var fullQuality: Bool? = nil
-
-    var deviceName: String { device ?? client ?? "Device" }
-    var isCaution: Bool { fullQuality == false || elDropped == true }
 }
 
 enum ReaderAction: String, Codable, Equatable {
@@ -603,6 +625,8 @@ struct SubtitleStream: Codable, Identifiable, Hashable {
     /// server (or the shared contract fixture) that predates the field omits
     /// it, and because absence is not the same claim as `false`.
     var hearingImpaired: Bool?
+    var ai: Bool? = nil
+    var trackId: String? = nil
 }
 
 /// How the configured preferred language relates to one file's tracks and to
@@ -862,6 +886,7 @@ struct SubtitleTrack: Codable, Identifiable {
     /// Stable acquired-caption identity; ordinary menu indices can move after
     /// another caption is removed or published.
     var downloadedSubtitleId: String? = nil
+    var ai: Bool? = nil
 
     /// Formats the server can expose losslessly enough as an HLS WebVTT
     /// rendition. Styled ASS/SSA remains a burn even though it contains text.
@@ -880,7 +905,7 @@ struct SubtitleTrack: Codable, Identifiable {
 }
 
 /// Server-owned route catalog. Missing limits remain unknown.
-struct QualityCandidate: Codable, Identifiable {
+struct QualityCandidate: Codable, Equatable, Identifiable {
     let id: String
     let recipeDigest: [UInt8]
     let route: String
@@ -1026,6 +1051,90 @@ struct Decision: Codable {
     var deliveredDolbyVisionProfile: Int?
 }
 
+/// What plays on this device now, what an enhancement would add and what it
+/// needs (`picture` in the answer of `POST /files/{id}/picture`, docs/API.md
+/// section 7.2).
+/// A readout: decoding or showing it never starts work.
+///
+/// Decoding never throws: a malformed row must not cost the viewer the whole
+/// decision, so unreadable parts fall back to empty and `isShown` is false.
+struct PictureOutlook: Codable, Equatable {
+    var now: String = ""
+    var next: String? = nil
+    /// `enhanced` | `upgrades_in_play` | `can_prepare` | `preparing` |
+    /// `off_in_settings` | `none`.
+    var state: String = "none"
+    /// `prepare` when the complete-title scan the enhancement needs is not
+    /// queued.
+    var action: String? = nil
+    var setting: String? = nil
+    var stages: [Stage] = []
+
+    struct Stage: Codable, Equatable, Identifiable {
+        /// `title_scan` | `qualify_fel` | `ready`.
+        var id: String = ""
+        var label: String = ""
+        /// `done` | `current` | `todo`.
+        var state: String = "todo"
+        var detail: String? = nil
+        var jobId: String? = nil
+
+        private enum CodingKeys: String, CodingKey { case id, label, state, detail, jobId }
+        init(id: String, label: String, state: String, detail: String? = nil, jobId: String? = nil) {
+            self.id = id; self.label = label; self.state = state
+            self.detail = detail; self.jobId = jobId
+        }
+        init(from decoder: Decoder) throws {
+            let v = try? decoder.container(keyedBy: CodingKeys.self)
+            id = (try? v?.decode(String.self, forKey: .id)) ?? ""
+            label = (try? v?.decode(String.self, forKey: .label)) ?? ""
+            state = (try? v?.decode(String.self, forKey: .state)) ?? "todo"
+            detail = (try? v?.decode(String.self, forKey: .detail)) ?? nil
+            jobId = (try? v?.decode(String.self, forKey: .jobId)) ?? nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case now, next, state, action, setting, stages }
+    init(now: String, next: String? = nil, state: String = "none", action: String? = nil,
+         setting: String? = nil, stages: [Stage] = []) {
+        self.now = now; self.next = next; self.state = state
+        self.action = action; self.setting = setting; self.stages = stages
+    }
+    init(from decoder: Decoder) throws {
+        let v = try? decoder.container(keyedBy: CodingKeys.self)
+        now = (try? v?.decode(String.self, forKey: .now)) ?? ""
+        next = (try? v?.decode(String.self, forKey: .next)) ?? nil
+        state = (try? v?.decode(String.self, forKey: .state)) ?? "none"
+        action = (try? v?.decode(String.self, forKey: .action)) ?? nil
+        setting = (try? v?.decode(String.self, forKey: .setting)) ?? nil
+        stages = ((try? v?.decode([FailableStage].self, forKey: .stages)) ?? []).compactMap(\.stage)
+    }
+    /// One unreadable stage is dropped rather than failing the list.
+    private struct FailableStage: Decodable {
+        let stage: Stage?
+        init(from decoder: Decoder) throws { stage = try? Stage(from: decoder) }
+    }
+
+    /// The row needs something to say about what plays now.
+    var isShown: Bool { !now.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var canPrepare: Bool { action == "prepare" }
+
+    /// The small status dot before `next`: teal for an enhancement that is on
+    /// or switches in on Play, amber (ring) when it needs a scan nobody asked
+    /// for, amber filled while that scan runs, grey ring when settings keep it
+    /// off. `none` and unknown states show no dot.
+    enum Dot: Equatable { case enhanced, canPrepare, preparing, off }
+    var dot: Dot? {
+        switch state {
+        case "enhanced", "upgrades_in_play": return .enhanced
+        case "can_prepare": return .canPrepare
+        case "preparing": return .preparing
+        case "off_in_settings": return .off
+        default: return nil
+        }
+    }
+}
+
 struct EffectiveProcessingReport: Equatable, Codable {
     var generation: String
     var hdr10Enhanced: Bool
@@ -1127,6 +1236,25 @@ struct DolbyVisionMetadataRows: Equatable, Codable {
     var texts: [String?] { [inFile?.text, applied?.text, leftForDisplay?.text] }
 }
 
+/// `hdr10plus`: the two sub-rows of the HDR10+ metadata row. Decoded
+/// leniently, so a row this build cannot read never fails the start response.
+struct Hdr10PlusRows: Equatable, Codable {
+    var delivered: ServerRowText?
+    var forDisplay: ServerRowText?
+    private enum CodingKeys: String, CodingKey { case delivered, forDisplay }
+    init(from decoder: Decoder) throws {
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        delivered = try? values?.decode(ServerRowText.self, forKey: .delivered)
+        forDisplay = try? values?.decode(ServerRowText.self, forKey: .forDisplay)
+    }
+    init(delivered: String?, forDisplay: String?) {
+        self.delivered = ServerRowText(text: delivered)
+        self.forDisplay = ServerRowText(text: forDisplay)
+    }
+    /// Sub-row texts in contract order: delivered, for the display.
+    var texts: [String?] { [delivered?.text, forDisplay?.text] }
+}
+
 /// `display_target`: the three sub-rows of the Display target row.
 struct DisplayTargetRows: Equatable, Codable {
     var reportedPeakText: String?
@@ -1167,6 +1295,114 @@ struct ProcessingSkip: Codable, Equatable {
     func matches(generation current: String?) -> Bool {
         generation == current && !generation.isEmpty && !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && reason.unicodeScalars.count <= 512 && !reason.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+}
+
+/// The pending optional upgrade's stage, from the control response's
+/// `enhancement_status` (docs/API.md section 10): what the player's one chip
+/// and its stage timeline show. Decoding never throws; a report this client
+/// cannot render is `isRenderable == false` and shows nothing.
+struct EnhancementStatus: Codable, Equatable {
+    var generation: String = ""
+    /// `first_frame` | `qualifying` | `preparing` | `declined`.
+    var stage: String = ""
+    var reasonCode: String? = nil
+    var reason: String? = nil
+    var blocking: Blocking? = nil
+
+    struct Blocking: Codable, Equatable {
+        /// `job` | `slot_trial` | `awaiting_first_frame`.
+        var type: String = ""
+        var kind: String? = nil
+        var fileId: Int? = nil
+        var jobId: String? = nil
+
+        private enum CodingKeys: String, CodingKey { case type, kind, fileId, jobId }
+        init(type: String, kind: String? = nil, fileId: Int? = nil, jobId: String? = nil) {
+            self.type = type; self.kind = kind; self.fileId = fileId; self.jobId = jobId
+        }
+        init(from decoder: Decoder) throws {
+            let v = try? decoder.container(keyedBy: CodingKeys.self)
+            type = (try? v?.decode(String.self, forKey: .type)) ?? ""
+            kind = (try? v?.decode(String.self, forKey: .kind)) ?? nil
+            fileId = (try? v?.decode(Int.self, forKey: .fileId)) ?? nil
+            jobId = (try? v?.decode(String.self, forKey: .jobId)) ?? nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey { case generation, stage, reasonCode, reason, blocking }
+    init(generation: String, stage: String, reasonCode: String? = nil, reason: String? = nil,
+         blocking: Blocking? = nil) {
+        self.generation = generation; self.stage = stage; self.reasonCode = reasonCode
+        self.reason = reason; self.blocking = blocking
+    }
+    init(from decoder: Decoder) throws {
+        let v = try? decoder.container(keyedBy: CodingKeys.self)
+        generation = (try? v?.decode(String.self, forKey: .generation)) ?? ""
+        stage = (try? v?.decode(String.self, forKey: .stage)) ?? ""
+        reasonCode = (try? v?.decode(String.self, forKey: .reasonCode)) ?? nil
+        reason = (try? v?.decode(String.self, forKey: .reason)) ?? nil
+        blocking = (try? v?.decode(Blocking.self, forKey: .blocking)) ?? nil
+    }
+
+    /// The word the chip carries; `declined` has none, because a declined
+    /// upgrade is not pending (the Info panel keeps its reason).
+    var chipWord: String? {
+        switch stage {
+        case "first_frame": return "starting"
+        case "qualifying": return "qualifying"
+        case "preparing": return "preparing"
+        default: return nil
+        }
+    }
+
+    /// Current generation only, a known stage, and a reason that is absent or
+    /// a non-blank string of at most 512 characters without control
+    /// characters. Anything else is dropped, never guessed.
+    func matches(generation current: String?) -> Bool {
+        guard !generation.isEmpty, generation == current, chipWord != nil else { return false }
+        guard let reason else { return true }
+        return !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && reason.unicodeScalars.count <= 512
+            && !reason.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
+
+    /// The blocking job, when the wait is on one (the title scan).
+    var blockingJob: Blocking? { blocking?.type == "job" ? blocking : nil }
+
+    struct Step: Equatable, Identifiable {
+        enum State: Equatable { case done, current, todo }
+        let id: String
+        let label: String
+        let detail: String
+        let state: State
+        /// Set on Qualifying when the wait is on a job; "View job" would open it.
+        let jobId: String?
+    }
+
+    /// First frame, Qualifying, Preparing, Active, in the order the server
+    /// moves through them. Active is never current here: it is
+    /// `effective_processing`, and the chip is gone once that is current.
+    func timeline() -> [Step] {
+        let order = ["first_frame", "qualifying", "preparing", "active"]
+        let at = order.firstIndex(of: stage) ?? 0
+        let job = blockingJob
+        func state(_ i: Int) -> Step.State { i < at ? .done : i == at ? .current : .todo }
+        return [
+            Step(id: "first_frame", label: "First frame",
+                 detail: at > 0 ? "Started on the ordinary picture" : "Waiting for the first frame",
+                 state: state(0), jobId: nil),
+            Step(id: "qualifying", label: "Qualifying",
+                 detail: job != nil ? "Waiting for the title scan" : "Checks the title\u{2019}s measurement",
+                 state: state(1), jobId: job?.jobId),
+            Step(id: "preparing", label: "Preparing",
+                 detail: blocking?.type == "slot_trial"
+                    ? "A short trial in a processing slot, not a job"
+                    : "A short trial in a processing slot",
+                 state: state(2), jobId: nil),
+            Step(id: "active", label: "Active",
+                 detail: "Switches at a segment boundary", state: state(3), jobId: nil),
+        ]
     }
 }
 
@@ -1292,6 +1528,8 @@ struct HlsStart: Codable {
     /// Server-computed Dolby Vision enhancement (FEL / RPU / DYN). Absent
     /// for a non-DV source and from an older server.
     var enhancement: PlaybackEnhancement?
+    /// The HDR10+ metadata row of an HDR10+ title; absent for any other.
+    var hdr10plus: Hdr10PlusRows?
     let sessionId: String
     let playlistUrl: String
     var durationMs: Int?

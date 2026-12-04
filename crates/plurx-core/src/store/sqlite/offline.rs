@@ -17,8 +17,8 @@ const PACKAGE_COLS: &str = "id, request_id, user_id, file_id, node_id, source_pa
     effective_rate_control, target_height, audio_index, audio_offset_ms, \
     output_width, output_height, subtitle_index, subtitle_language, subtitle_mode, state, phase, progress_millis, estimated_bytes, \
     reserved_bytes, actual_bytes, duration_ms, error_code, error_message, created_at, updated_at, \
-    last_access_at, expires_at, audio_recipe";
-const PACKAGE_COL_COUNT: usize = 35;
+    last_access_at, expires_at, audio_recipe, subtitle_cache_identity";
+const PACKAGE_COL_COUNT: usize = 36;
 
 fn package_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OfflinePackage> {
     Ok(OfflinePackage {
@@ -57,6 +57,7 @@ fn package_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OfflinePackage>
         last_access_at: row.get(32)?,
         expires_at: row.get(33)?,
         audio_recipe: row.get(34)?,
+        subtitle_cache_identity: row.get(35)?,
     })
 }
 
@@ -121,6 +122,14 @@ fn same_request(existing: &OfflinePackage, requested: &NewOfflinePackage) -> boo
         && existing.audio_offset_ms == requested.audio_offset_ms
         && existing.subtitle_index == requested.subtitle_index
         && existing.subtitle_language == requested.subtitle_language
+        && existing
+            .subtitle_cache_identity
+            .as_deref()
+            .unwrap_or(crate::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY)
+            == requested
+                .subtitle_cache_identity
+                .as_deref()
+                .unwrap_or(crate::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY)
         && existing.subtitle_mode == requested.subtitle_mode
         && existing.estimated_bytes == requested.estimated_bytes
         && existing.reserved_bytes == requested.reserved_bytes
@@ -225,10 +234,10 @@ impl OfflinePackageStore for SqliteStore {
                     source_size, source_mtime, effective_rate_control, target_height, audio_index,
                     audio_offset_ms, output_width, output_height, subtitle_index,
                     subtitle_language, subtitle_mode, state, phase,
-                    estimated_bytes, reserved_bytes, expires_at, audio_recipe
+                    estimated_bytes, reserved_bytes, expires_at, audio_recipe, subtitle_cache_identity
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                    ?14, ?15, ?16, ?17, 'queued', 'waiting_for_encoder', ?18, ?19, ?20, ?21
+                    ?14, ?15, ?16, ?17, 'queued', 'waiting_for_encoder', ?18, ?19, ?20, ?21, ?22
                  )",
                 params![
                     requested.id,
@@ -252,6 +261,7 @@ impl OfflinePackageStore for SqliteStore {
                     requested.reserved_bytes,
                     requested.expires_at,
                     requested.audio_recipe,
+                    requested.subtitle_cache_identity,
                 ],
             )?;
             let created = tx.query_row(
@@ -1156,6 +1166,7 @@ mod tests {
             audio_offset_ms: 125,
             subtitle_index: Some(2),
             subtitle_language: Some("en".to_owned()),
+            subtitle_cache_identity: None,
             subtitle_mode: "native".to_owned(),
             estimated_bytes: 400,
             reserved_bytes: 500,
@@ -1178,6 +1189,7 @@ mod tests {
         let store = store().await;
         let mut requested = request("one");
         requested.effective_rate_control = "qvbr:21".to_owned();
+        requested.subtitle_cache_identity = Some("a".repeat(64));
         let created = match store
             .create_offline_package(&requested, 10, 1_000, 2_000)
             .await

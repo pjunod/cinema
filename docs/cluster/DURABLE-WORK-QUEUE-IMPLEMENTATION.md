@@ -1157,7 +1157,7 @@ Clippy and JavaScript/TypeScript checks before pushing. These checks do not
 execute the deferred tests. Maintain the build status with actual evidence.
 
 The dated amendments in [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md)
-make [main-fast-lane.yml](../../.github/workflows/main-fast-lane.yml) the
+make [main-fast-lane.yml](../../.forgejo/workflows/main-fast-lane.yml) the
 main-bound workflow. Drafts allocate no lane jobs. The current Rust job includes
 `make unit`; it is part of the required fast lane, not an additional manual
 full-suite sweep. Do not add qualification wrappers, recurring test schedules

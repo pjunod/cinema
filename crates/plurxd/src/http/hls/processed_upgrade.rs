@@ -40,6 +40,167 @@ const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
 
+/// The signed START body for a worker that advertises owner-side upgrades.
+/// The extra context is dispatch-only and never becomes a durable route recipe.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteUpgradeStart<T = RemoteStartRequest> {
+    pub(crate) start: T,
+    pub(crate) upgrade: RemoteUpgrade,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RemoteUpgrade {
+    accepted_query: Option<crate::media_pool::QualityCatalogRequest>,
+    hdr10_intent: bool,
+    auto_policy: bool,
+    network: Option<RemoteUpgradeNetwork>,
+    link_starvation: Option<(i64, i64)>,
+    incumbent_receipt: Option<String>,
+}
+
+/// Private, inbound-only lookup context. The owner derives the actual
+/// credential generation from its user row; the signed proof prevents
+/// silently moving the lookup to a replacement credential.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteUpgradeNetwork {
+    client_class: String,
+    network_fingerprint: String,
+    generation_proof: [u8; 32],
+}
+
+fn generation_proof(generation: &plurx_core::domain::CredentialGeneration) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(generation.as_str().as_bytes()).into()
+}
+
+impl RemoteUpgrade {
+    pub(super) fn from_ingress(
+        request: &crate::transcode::SessionRequest,
+        hdr10_intent: bool,
+        auto_policy: bool,
+        network: Option<&crate::telemetry::NetworkIdentity>,
+        prior: Option<&plurx_core::domain::NetworkPrior>,
+        incumbent_receipt: Option<&str>,
+    ) -> Option<Self> {
+        let accepted_query = request
+            .accepted_processed_ask
+            .as_ref()
+            .and_then(|ask| ask.catalog_query.clone());
+        if request.candidate_context.is_none() && accepted_query.is_none() {
+            return None;
+        }
+        let network = match network {
+            Some(network) => Some(RemoteUpgradeNetwork {
+                client_class: network.client_class.clone(),
+                network_fingerprint: network.network_fingerprint.clone(),
+                generation_proof: generation_proof(network.credential_generation.as_ref()?),
+            }),
+            None => None,
+        };
+        Some(Self {
+            accepted_query,
+            hdr10_intent,
+            auto_policy,
+            network,
+            link_starvation: prior
+                .and_then(|prior| prior.link_worst_rung_height.zip(prior.link_starved_at_ms)),
+            incumbent_receipt: incumbent_receipt.map(str::to_owned),
+        })
+    }
+
+    pub(in crate::http) fn for_owner(
+        self,
+        start: &RemoteStartRequest,
+        plan: &crate::http::hls::start_plan::StartPlan,
+        user: &plurx_core::domain::User,
+        session_id: &str,
+    ) -> Option<UpgradeIntent> {
+        let source = &plan.snapshot.file;
+        if start.library_channel.is_some()
+            || start.principal.local_user_id() != Some(user.id)
+            || start.request.file_id != source.id
+            || start.source_size != source.size
+            || start.source_mtime != source.mtime
+        {
+            return None;
+        }
+        let mut request = start.request.clone();
+        if let Some(query) = self.accepted_query {
+            // The query describes discovery before normalization of the
+            // ordinary audio/copy route. Retain that provenance.
+            if request.candidate_context.is_some()
+                || query.file_id != source.id
+                || query.source_size != source.size
+                || query.source_mtime != source.mtime
+                || query.presentation != request.presentation
+                || query.validate().is_err()
+            {
+                return None;
+            }
+            let height = super::create::ordinary_rendition_height(Some(source), &request)?;
+            request.accepted_processed_ask =
+                Some(Box::new(crate::transcode::ProcessedUpgradeAsk::accepted(
+                    query.caps.clone(),
+                    height,
+                    super::create::ordinary_delivered_grade(Some(source), &request),
+                    matches!(request.kind, crate::transcode::SessionKind::Copy { .. }),
+                    query,
+                )));
+        }
+        request.processed_ask_target_height()?;
+        let network = match self.network {
+            Some(network) => {
+                let generation = plurx_core::domain::CredentialGeneration::derive(
+                    user.id,
+                    user.created_at,
+                    &user.password_hash,
+                );
+                let prefix = network
+                    .network_fingerprint
+                    .strip_suffix("/24")?
+                    .parse::<std::net::Ipv4Addr>()
+                    .ok()?;
+                if !crate::telemetry::CLIENT_CLASSES.contains(&network.client_class.as_str())
+                    || prefix.octets()[3] != 0
+                    || generation_proof(&generation) != network.generation_proof
+                {
+                    return None;
+                }
+                Some(crate::telemetry::NetworkIdentity {
+                    client_class: network.client_class,
+                    network_fingerprint: network.network_fingerprint,
+                    credential_generation: Some(generation),
+                    user_id: Some(user.id),
+                })
+            }
+            None => None,
+        };
+        Some(UpgradeIntent {
+            user_id: user.id,
+            playback_id: request.playback_id.clone(),
+            session_id: session_id.to_owned(),
+            incarnation_id: start.incarnation_id.clone(),
+            request,
+            hdr10_intent: self.hdr10_intent,
+            auto_policy: self.auto_policy,
+            network,
+            network_prior: self.link_starvation.map(|(height, at)| {
+                plurx_core::domain::NetworkPrior {
+                    link_worst_rung_height: Some(height),
+                    link_starved_at_ms: Some(at),
+                    ..Default::default()
+                }
+            }),
+            incumbent_receipt: self
+                .incumbent_receipt
+                .filter(|value| uuid::Uuid::parse_str(value).is_ok()),
+        })
+    }
+}
+
 /// What the create knew that the upgrade needs, captured once, on the owner.
 #[derive(Clone)]
 pub(in crate::http) struct UpgradeIntent {
@@ -62,6 +223,7 @@ enum Entry {
     Waiting {
         intent: Box<UpgradeIntent>,
         registered: std::time::Instant,
+        remote_owner_epoch: Option<i64>,
     },
     AwaitingQualification(Box<qualification::AwaitingQualification>),
     Skipped {
@@ -154,10 +316,183 @@ pub(in crate::http) fn processing_skip(session: &str, generation: &str) -> Optio
     }
 }
 
+/// What a session's processed upgrade is doing, for the player's stage
+/// timeline (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md). Additive beside
+/// [`ProcessingSkip`], whose text stays the reason; an older ingress drops
+/// the header it does not know and the client sees what it saw before.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct EnhancementStatus {
+    pub(in crate::http) generation: String,
+    /// `first_frame` · `qualifying` · `preparing` · `declined`. Staged is the
+    /// control response's `prepare` action and active is its
+    /// `effective_processing`, so neither is repeated here.
+    pub(in crate::http) stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::http) blocking: Option<EnhancementBlocking>,
+}
+
+/// What the upgrade waits on. Most waits are not jobs: the processed trial
+/// runs in a node's slot after the first frame.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum EnhancementBlocking {
+    Job {
+        kind: String,
+        file_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
+        /// The source generation (size, mtime) the wait measures, which only
+        /// the owner uses to name the current job; never on the wire.
+        #[serde(skip)]
+        source: Option<(i64, i64)>,
+    },
+    SlotTrial,
+    AwaitingFirstFrame,
+}
+
+const ENHANCEMENT_STAGES: [&str; 4] = ["first_frame", "qualifying", "preparing", "declined"];
+
+/// The owner-to-ingress relay of [`EnhancementStatus`], beside
+/// `x-plurx-processing-skip`.
+pub(crate) const ENHANCEMENT_STATUS_HEADER: &str = "x-plurx-enhancement-status";
+
+fn bounded_reason(reason: &str) -> bool {
+    !reason.trim().is_empty()
+        && reason.chars().count() <= 512
+        && !reason.chars().any(char::is_control)
+}
+
+fn wire_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+impl EnhancementStatus {
+    pub(crate) fn owner_header(&self) -> Option<String> {
+        ascii_header_json(self)
+    }
+
+    pub(crate) fn from_owner_wire(bytes: &[u8], generation: &str) -> Option<Self> {
+        if bytes.len() > 4096 {
+            return None;
+        }
+        let status: Self = serde_json::from_slice(bytes).ok()?;
+        let blocking_ok = match &status.blocking {
+            Some(EnhancementBlocking::Job { kind, job_id, .. }) => {
+                wire_identifier(kind) && job_id.as_deref().is_none_or(wire_identifier)
+            }
+            _ => true,
+        };
+        (status.generation == generation
+            && ENHANCEMENT_STAGES.contains(&status.stage.as_str())
+            && status.reason.as_deref().is_none_or(bounded_reason)
+            && status.reason_code.as_deref().is_none_or(wire_identifier)
+            && blocking_ok)
+            .then_some(status)
+    }
+}
+
+/// The session's upgrade stage for `generation`; `None` once nothing is
+/// pending (no upgrade registered, or it was staged and replaced).
+pub(in crate::http) fn enhancement_status(
+    session: &str,
+    generation: &str,
+) -> Option<EnhancementStatus> {
+    let entries = lock();
+    let entry = entries.get(session)?;
+    if entry.playback_and_incarnation().1 != generation {
+        return None;
+    }
+    let status = |stage: &str,
+                  reason_code: Option<&str>,
+                  reason: Option<&str>,
+                  blocking: Option<EnhancementBlocking>| EnhancementStatus {
+        generation: generation.to_owned(),
+        stage: stage.to_owned(),
+        reason_code: reason_code.map(str::to_owned),
+        reason: reason.map(str::to_owned),
+        blocking,
+    };
+    Some(match entry {
+        Entry::Waiting { .. } => status(
+            "first_frame",
+            None,
+            None,
+            Some(EnhancementBlocking::AwaitingFirstFrame),
+        ),
+        Entry::Running { report: None, .. } => status(
+            "preparing",
+            None,
+            None,
+            Some(EnhancementBlocking::SlotTrial),
+        ),
+        Entry::Running {
+            report: Some(report),
+            ..
+        } => status("preparing", None, Some(&report.reason), None),
+        Entry::AwaitingQualification(wait) => status(
+            "qualifying",
+            Some("qualification_pending"),
+            Some(&wait.report.reason),
+            Some(EnhancementBlocking::Job {
+                kind: "dv_title_scan".to_owned(),
+                file_id: wait.wait.file_id,
+                job_id: None,
+                source: Some((
+                    wait.wait.request.source_size,
+                    wait.wait.request.source_mtime,
+                )),
+            }),
+        ),
+        Entry::Skipped { report, .. } => {
+            status("declined", Some("declined"), Some(&report.reason), None)
+        }
+    })
+}
+
 static NEXT_CLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Leave an upgrade waiting for `intent.session_id`'s first frame.
 pub(in crate::http) fn register(intent: UpgradeIntent) {
+    register_waiting(intent, None);
+}
+
+/// Bind a worker-created intent to the route that actually published on
+/// that worker. A finite handoff can reach this watcher before the client
+/// gets the response, but only the owner's accepted rendering exchange can
+/// take this entry.
+pub(in crate::http) fn register_confirmed_remote(
+    pending: &mut Option<UpgradeIntent>,
+    route: &MediaSessionRoute,
+    owner: &str,
+) {
+    if pending.as_ref().is_some_and(|intent| {
+        route.session_id == intent.session_id
+            && route.incarnation_id == intent.incarnation_id
+            && route.playback_id == intent.playback_id
+            && route.principal.local_user_id() == Some(intent.user_id)
+            && route.owner_node_id == owner
+            && route.owner_epoch == 1
+            && route.state == "active"
+            && route.publication_ready_at_ms
+                != plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED
+            && route.lease_expires_at_ms > unix_ms()
+    }) {
+        if let Some(intent) = pending.take() {
+            register_waiting(intent, Some(route.owner_epoch));
+        }
+    }
+}
+
+fn register_waiting(intent: UpgradeIntent, remote_owner_epoch: Option<i64>) {
     let now = std::time::Instant::now();
     let mut entries = lock();
     entries.retain(|_, entry| match entry {
@@ -168,6 +503,9 @@ pub(in crate::http) fn register(intent: UpgradeIntent) {
         }
         Entry::Running { .. } => true,
     });
+    if remote_owner_epoch.is_some() && entries.contains_key(&intent.session_id) {
+        return;
+    }
     if entries.len() >= MAX_INTENTS {
         tracing::warn!(target: "plurxd::http::hls",
             session = %crate::transcode::session_log_id(&intent.session_id),
@@ -182,6 +520,7 @@ pub(in crate::http) fn register(intent: UpgradeIntent) {
         Entry::Waiting {
             intent: Box::new(intent),
             registered: now,
+            remote_owner_epoch,
         },
     );
 }
@@ -221,10 +560,16 @@ fn take_waiting(
     incarnation_id: Option<&str>,
 ) -> Option<(Box<UpgradeIntent>, UpgradeRun)> {
     let mut entries = lock();
-    let Some(Entry::Waiting { intent, registered }) = entries.get(session_id) else {
+    let Some(Entry::Waiting {
+        intent,
+        registered,
+        remote_owner_epoch,
+    }) = entries.get(session_id)
+    else {
         return None;
     };
     if intent.user_id != user_id
+        || remote_owner_epoch.is_some() && incarnation_id.is_none()
         || incarnation_id.is_some_and(|incarnation| incarnation != intent.incarnation_id)
     {
         return None;
@@ -233,7 +578,12 @@ fn take_waiting(
         entries.remove(session_id);
         return None;
     }
-    let Some(Entry::Waiting { intent, .. }) = entries.remove(session_id) else {
+    let Some(Entry::Waiting {
+        intent,
+        remote_owner_epoch,
+        ..
+    }) = entries.remove(session_id)
+    else {
         return None;
     };
     let claim = NEXT_CLAIM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -255,7 +605,7 @@ fn take_waiting(
             claim,
             cancelled,
             presented_at: std::time::Instant::now(),
-            expected_owner_epoch: None,
+            expected_owner_epoch: remote_owner_epoch,
         },
     ))
 }
@@ -304,6 +654,31 @@ impl UpgradeRun {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_native_splice(
+        &self,
+        result: Result<bool, String>,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> &'static str {
+        // Native splice winds down and returns whether it published anything.
+        // Losing only the preparation slot must leave an active incumbent able
+        // to try again, even if it already received some enhanced segments.
+        if cancellation.is_cancelled() {
+            return "cancelled";
+        }
+        match result {
+            Ok(true) => "native_splice_staged",
+            Ok(false) => {
+                self.skipped("the native stream could not publish a verified FEL segment");
+                "declined"
+            }
+            Err(reason) => {
+                self.skipped(&reason);
+                "declined"
+            }
+        }
+    }
+
     /// Put the upgrade back to wait for the session's next rendering exchange,
     /// if the entry is still this run's.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
@@ -316,6 +691,7 @@ impl UpgradeRun {
                 Entry::Waiting {
                     intent,
                     registered: std::time::Instant::now(),
+                    remote_owner_epoch: self.expected_owner_epoch,
                 },
             );
         }
@@ -477,7 +853,10 @@ pub(in crate::http) fn hold_while_reconstruction_busy(
     incarnation_id: &str,
 ) -> bool {
     let mut entries = lock();
-    let Some(Entry::Waiting { intent, registered }) = entries.get_mut(session_id) else {
+    let Some(Entry::Waiting {
+        intent, registered, ..
+    }) = entries.get_mut(session_id)
+    else {
         return false;
     };
     if intent.user_id != user_id || intent.incarnation_id != incarnation_id || intent.hdr10_intent {
@@ -534,6 +913,10 @@ pub(super) fn finish_upgrade_run(
     if run.displaced(outcome) {
         outcome = "displaced";
         run.wait_again(intent);
+    } else if outcome == "not_applicable" {
+        // Report the end of this trial while its claim still owns the exact
+        // session. A moved or cancelled claim cannot publish a refusal.
+        run.skipped("the current play did not produce an eligible enhancement stream");
     }
     crate::playback_control::record_processed_upgrade(outcome);
     drop(run);
@@ -631,18 +1014,33 @@ pub(in crate::http) fn projected_processed_candidate(
     let ordinary = intent.request.candidate_context.as_ref()?;
     let source_height = source.height.filter(|height| *height > 0)?;
     let height = source_height.min(i64::from(ordinary.selected_candidate.target_height)) & !1;
-    intent
-        .request
-        .quality_catalog
-        .as_deref()?
-        .candidates
-        .iter()
-        .find(|entry| {
-            entry.node_id == state.node_id
-                && entry.candidate.processed_dv
-                && i64::from(entry.candidate.target_height) == height
-        })
-        .map(|entry| entry.candidate.clone())
+    if let Some(catalog) = intent.request.quality_catalog.as_deref() {
+        return catalog
+            .candidates
+            .iter()
+            .find(|entry| {
+                entry.node_id == state.node_id
+                    && entry.candidate.processed_dv
+                    && i64::from(entry.candidate.target_height) == height
+            })
+            .map(|entry| entry.candidate.clone());
+    }
+    // The remote START wire carries the ordinary catalog context, not the
+    // ingress fan-out result. The same worker-local hints supplied its
+    // processed descriptions to that fan-out.
+    let snapshot = ordinary.planning_snapshot.as_deref()?;
+    let query = ordinary.catalog_query.as_ref()?;
+    if snapshot.file.id != source.id
+        || snapshot.file.size != source.size
+        || snapshot.file.mtime != source.mtime
+    {
+        return None;
+    }
+    state
+        .transcode
+        .processed_quality_descriptions(snapshot, query)
+        .into_iter()
+        .find(|candidate| candidate.processed_dv && i64::from(candidate.target_height) == height)
 }
 
 /// How far ahead of the viewer a processed upgrade's successor may begin.
@@ -651,7 +1049,20 @@ pub(in crate::http) fn projected_processed_candidate(
 /// its overlap's commit lead (`PreparedCommitRendezvous.planLoaded`, at most
 /// 8 s and less as priming spends the overlap), and Android within its 12 s
 /// overlap bound. Four seconds at staging leaves both room after priming.
-const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
+pub(super) const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
+
+/// Delay the offer until the private Android rendition covers acquisition
+/// and a full switch runway. Keep the floor from the exact trial so the
+/// worker fills a fixed interval even before the viewer is close to it.
+pub(super) fn android_fel_offer_interval(
+    viewer_ms: i64,
+    floor_ms: i64,
+) -> Option<std::ops::Range<i64>> {
+    const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
+    let target = viewer_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
+    (floor_ms <= target && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
+        .then(|| floor_ms..target.saturating_add(ANDROID_SWITCH_RUNWAY_MS))
+}
 
 /// A future prepared entry is met at its actual start. If it is still too
 /// far ahead, schedule staging later, before the client's overlap starts;
@@ -805,14 +1216,23 @@ where
     let Ok(predecessor) = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json) else {
         return "not_applicable";
     };
-    if state
+    let Some(gate) = state
         .transcode
         .session_preparation_gate(&intent.session_id)
         .await
-        .is_none()
-    {
+    else {
         return "not_applicable";
-    }
+    };
+    let platform = tokio::time::timeout(
+        super::preparation::PREPARATION_STORE_BUDGET,
+        gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch),
+    )
+    .await
+    .ok()
+    .flatten();
+    let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
+        && intent.request.presentation == crate::transcode::Presentation::Vod
+        && state.hls_route_hooks.get().primes_prepared_successor();
     let Ok(Some(source)) = state.store.get_file(intent.request.file_id).await else {
         return "not_applicable";
     };
@@ -869,11 +1289,30 @@ where
     let trial_budget_ms =
         i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
             .unwrap_or(i64::MAX);
+    // The Android client starts its decoder overlap on the offer. Start
+    // rendering a future entry early, while it is still ineligible to offer.
+    let known_fel = android_vod
+        && super::create::session_title_scan(state, Some(&source))
+            .await
+            .is_some_and(|title| {
+                title.el_kind == Some(plurx_core::scan::dv_title::TitleElKind::Fel)
+            });
+    let prime_lead = if known_fel {
+        SUCCESSOR_MAX_HEAD_START_MS
+    } else {
+        0
+    };
     let verified_ms = bounded_film_ms(
         viewer_film_time_ms(state, intent, run)
             .await
-            .saturating_add(trial_budget_ms),
+            .saturating_add(trial_budget_ms)
+            .saturating_add(prime_lead),
         source.duration_ms,
+    );
+    #[cfg(target_os = "linux")]
+    let peer_budget = crate::media_pool::CreateStartupBudget::new_with_clock(
+        trial_budget_ms as u64,
+        &state.cluster.clock(),
     );
     let mut trial_request = intent.request.clone();
     trial_request.start_seconds = verified_ms as f64 / 1_000.0;
@@ -960,6 +1399,53 @@ where
                 return "declined";
             }
             #[cfg(target_os = "linux")]
+            let reason = if let Some((_, local_reason)) = crate::transcode::vod_refusal(&reason)
+                .filter(|(code, _)| {
+                    *code == crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED
+                }) {
+                use super::preparation::PreparationStageOutcome;
+                if !intent.auto_policy {
+                    local_reason.to_owned()
+                } else {
+                    // The remote successor owns no local yield. Return any
+                    // parked producer to the incumbent before considering a peer.
+                    drop(incumbent_claim.take());
+                    let remote = peer_budget
+                        .scope(stage_remote_fel_after_capacity_refusal(
+                            state,
+                            intent,
+                            run,
+                            &pending,
+                            &route,
+                            &predecessor,
+                            &source,
+                            projected.as_ref(),
+                        ))
+                        .await;
+                    match remote {
+                        Ok(PreparationStageOutcome::Staged) => return "staged",
+                        Ok(PreparationStageOutcome::Cancelled) => return "cancelled",
+                        Ok(PreparationStageOutcome::Refused(_)) => {
+                            run.skipped(&format!(
+                                "{}. A verified same-quality peer upgrade could not be staged.",
+                                local_reason.trim_end_matches('.')
+                            ));
+                            return "not_staged";
+                        }
+                        Err(error) => {
+                            let (public_reason, diagnostic) = error.explanation();
+                            tracing::info!(target: "plurxd::http::hls", error = %diagnostic,
+                                "same-quality FEL peer did not stage a successor");
+                            format!("{}. {public_reason}", local_reason.trim_end_matches('.'))
+                        }
+                    }
+                }
+            } else {
+                reason
+            };
+            // The adaptive refusal above is unwrapped to its local reason, so
+            // a busy reconstruction slot that no peer took still waits here.
+            #[cfg(target_os = "linux")]
             if crate::transcode::TranscodeManager::is_reconstruction_slot_busy(&reason) {
                 // Another playback took this worker's reconstruction slot
                 // after the rendering check. That is capacity, not a verdict
@@ -1010,50 +1496,61 @@ where
                 return "admission_refused";
             }
         }
-        return match state
+        let cancellation = pending.cancellation_token();
+        let result = state
             .transcode
             .run_native_fel_splice(
                 &intent.session_id,
                 &intent.incarnation_id,
                 &source,
                 &root,
-                pending.cancellation_token(),
+                cancellation.clone(),
             )
-            .await
-        {
-            Ok(true) => "native_splice_staged",
-            Ok(false) => "declined",
-            Err(reason) => {
-                run.skipped(&reason);
-                "declined"
+            .await;
+        let outcome = run.finish_native_splice(result, &cancellation);
+        tracing::info!(target: "plurxd::http::hls", %session, outcome,
+            "native FEL splice settled");
+        return outcome;
+    }
+    // A suspended incumbent has only the runway its permit claim preserves.
+    // Its bounded hand-back path cannot wait for the larger private prime.
+    // The first accepted control exchange can arrive during the trial.
+    // Staging binds the actual platform to the owner; the earlier read is
+    // only used to schedule an earlier private start when Android is known.
+    let may_wait_for_private_runway =
+        incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
+    let early_android_window = prepared_window
+        .as_ref()
+        .filter(|_| android_vod && may_wait_for_private_runway);
+    let (film_time_ms, waited) = if let Some(window) = early_android_window {
+        (window.start, false)
+    } else {
+        // A parked incumbent keeps only its published runway. When that no
+        // longer covers a failed hand-back (or the viewer seeks past it), the
+        // claim closes and this upgrade gives back what it took, now.
+        let claim_closed = async {
+            match incumbent_claim.as_ref() {
+                Some(claim) => claim.claim().closed().await,
+                None => std::future::pending().await,
             }
         };
-    }
-    // A parked incumbent keeps only its published runway. When that no
-    // longer covers a failed hand-back (or the viewer seeks past it), the
-    // claim closes and this upgrade gives back what it took, now.
-    let claim_closed = async {
-        match incumbent_claim.as_ref() {
-            Some(claim) => claim.claim().closed().await,
-            None => std::future::pending().await,
+        match tokio::select! {
+            waited = await_successor_start(
+                state,
+                intent,
+                run,
+                &pending,
+                prepared_window.as_ref(),
+                source.duration_ms,
+            ) => waited,
+            () = claim_closed => {
+                run.skipped(INCUMBENT_RUNWAY_SPENT);
+                return "declined";
+            }
+        } {
+            Ok(position) => position,
+            Err(outcome) => return outcome,
         }
-    };
-    let (film_time_ms, waited) = match tokio::select! {
-        waited = await_successor_start(
-            state,
-            intent,
-            run,
-            &pending,
-            prepared_window.as_ref(),
-            source.duration_ms,
-        ) => waited,
-        () = claim_closed => {
-            run.skipped(INCUMBENT_RUNWAY_SPENT);
-            return "declined";
-        }
-    } {
-        Ok(position) => position,
-        Err(outcome) => return outcome,
     };
     // The recipe the trial actually froze is admitted unless it is exactly
     // the one admitted before the trial: same digest, same bitrate.
@@ -1130,6 +1627,7 @@ where
     let delivery = super::preparation::StagedProcessingDelivery {
         dolby_vision_profile: root.encoding.preserves_processed_dv().then_some(8),
         fel: root.encoding.processed_fel(),
+        may_wait_for_private_runway,
     };
     // Held until staging returns: the successor's first preparation takes it
     // by its incarnation, and whatever it did not take is freed on drop.
@@ -1155,7 +1653,7 @@ where
         super::preparation::PreparationPurpose::SelectionChange,
         super::preparation::AcceptedAsk {
             prepared_proof: None,
-            platform: None,
+            platform,
             film_time_ms,
             desired_digest: None,
             planning_cancellation: Some(pending.cancellation_token()),
@@ -1165,6 +1663,7 @@ where
         primes,
         ids,
         Some(delivery),
+        None,
     )
     .await;
     if staged == super::preparation::PreparationStageOutcome::Staged {
@@ -1179,6 +1678,424 @@ where
         }
     }
     run.finish_staging(staged)
+}
+
+#[cfg(target_os = "linux")]
+enum DeferredFelPeerFailure {
+    NotEvaluated(String),
+    NoEligibleOffer,
+    AdmissionRefused(String),
+    Unverified(String),
+}
+
+#[cfg(target_os = "linux")]
+impl DeferredFelPeerFailure {
+    fn explanation(&self) -> (&'static str, &str) {
+        match self {
+            Self::NotEvaluated(detail) => (
+                "No same-quality peer was checked under the original preparation deadline.",
+                detail,
+            ),
+            Self::NoEligibleOffer => (
+                "No eligible peer advertised same-quality FEL preparation.",
+                "no eligible worker advertises deferred FEL preparation",
+            ),
+            Self::AdmissionRefused(detail) => {
+                ("An eligible peer also refused FEL admission.", detail)
+            }
+            Self::Unverified(detail) => (
+                "A same-quality peer upgrade could not be verified for this playback.",
+                detail,
+            ),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<&str> for DeferredFelPeerFailure {
+    fn from(detail: &str) -> Self {
+        Self::Unverified(detail.to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<String> for DeferredFelPeerFailure {
+    fn from(detail: String) -> Self {
+        Self::Unverified(detail)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn stage_remote_fel_after_capacity_refusal(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
+    pending: &super::preparation::PendingCandidateGuard,
+    route: &MediaSessionRoute,
+    predecessor: &RemoteStartRequest,
+    source: &MediaFile,
+    projected: Option<&plurx_core::playback::candidate::QualityCandidate>,
+) -> Result<super::preparation::PreparationStageOutcome, DeferredFelPeerFailure> {
+    use crate::media_sessions::AdaptivePreparePurpose;
+    use plurx_core::transcode::dv_processing::DvDestination;
+
+    let deadline = crate::media_pool::create_preparation_deadline().ok_or_else(|| {
+        DeferredFelPeerFailure::NotEvaluated(
+            "the original deferred FEL preparation cutoff is absent".into(),
+        )
+    })?;
+    crate::media_pool::create_remote_grant(deadline)
+        .map_err(|error| DeferredFelPeerFailure::NotEvaluated(error.to_string()))?;
+    let workers = state.media_pool.adaptive_fel_workers(state, true).await;
+    if workers.is_empty() {
+        return Err(DeferredFelPeerFailure::NoEligibleOffer);
+    }
+    let planning = state
+        .store
+        .playback_planning_snapshot(source.id, &crate::transcode::QUALITY_PLANNING_KEYS)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("deferred FEL source planning is unavailable")?;
+    let original = intent
+        .request
+        .candidate_context
+        .as_deref()
+        .ok_or("the deferred FEL request has no selection context")?;
+    let incumbent = predecessor
+        .candidate_catalog
+        .as_ref()
+        .filter(|catalog| {
+            !catalog.candidate.processed_dv
+                && predecessor.candidate_id == Some(catalog.candidate.id)
+                && catalog.candidate.id == original.candidate_id
+                && catalog.candidate.recipe_digest == original.recipe_digest
+        })
+        .ok_or("the current incumbent has no matching ordinary candidate")?;
+    let requested = projected.unwrap_or(&incumbent.candidate);
+    let source_height = source
+        .height
+        .filter(|height| *height > 0)
+        .ok_or("the Profile 7 source has no known picture height")?;
+    let height = source_height.min(i64::from(incumbent.candidate.target_height)) & !1;
+    if height < 32 || (requested.processed_dv && i64::from(requested.target_height) != height) {
+        return Err("the original deferred FEL raster is no longer current".into());
+    }
+    let query = original
+        .catalog_query
+        .as_ref()
+        .and_then(|query| {
+            crate::transcode::TranscodeManager::processed_catalog_query(&planning, query)
+        })
+        .ok_or("the deferred FEL audio or source contract changed")?;
+    if crate::transcode::TranscodeManager::processed_catalog_destination(&planning, &query)
+        != Some(DvDestination::Profile81)
+        || pending.cancelled()
+        || tokio::time::Instant::now() >= deadline
+    {
+        return Err("the deferred FEL source, settings or original cutoff changed".into());
+    }
+    let viewer_ms = viewer_film_time_ms(state, intent, run).await;
+    let remaining_ms = i64::try_from(
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis(),
+    )
+    .unwrap_or(i64::MAX);
+    let requested_ms = bounded_film_ms(viewer_ms.saturating_add(remaining_ms), source.duration_ms);
+    let root_id = uuid::Uuid::new_v4().to_string();
+    let claim_id = format!("deferred-fel:{root_id}");
+    let mut request = intent.request.clone();
+    request.start_seconds = requested_ms as f64 / 1000.0;
+    request.kind = crate::transcode::SessionKind::Transcode { height };
+    request.hdr10 = true;
+    request.dv_processing_destination = Some(DvDestination::Profile81);
+    request.dv_refit_digest = None;
+    request.audio_index = query.audio_index;
+    request.audio_offset_ms = query.audio_offset_ms;
+    request.audio_claim = query.audio_claim.clone();
+    request.audio_delivery = query.audio_delivery.clone();
+    request.request_id = Some(root_id.clone());
+    request.previous_session_id = None;
+    request.reopen_reason = None;
+    request.control_sequence = None;
+    request.quality_catalog = None;
+    request.candidate_context = None;
+    let catalog = crate::media_sessions::CandidateCatalogContext {
+        caps: query.caps.clone(),
+        candidate: requested.clone(),
+        binding: crate::media_pool::PlanningBinding::from_snapshot(&planning),
+        catalog_query: Some(query),
+    };
+    let pristine = RemoteStartRequest {
+        retained_output_receiver: Some(1),
+        retained_output: None,
+        candidate_id: Some(requested.id),
+        candidate_catalog: Some(catalog),
+        decoder_caps: predecessor.decoder_caps.clone(),
+        presentation_target: predecessor.presentation_target,
+        protocol_version: crate::media_pool::PROTOCOL_VERSION,
+        incarnation_id: root_id.clone(),
+        principal: route.principal.clone(),
+        source_size: source.size,
+        source_mtime: source.mtime,
+        typeless_playlist: predecessor.typeless_playlist,
+        library_channel: None,
+        request,
+    };
+    let fingerprint = pristine
+        .request
+        .durable_intent_fingerprint(&pristine.principal);
+    let desired_revision = state
+        .store
+        .desired_selection(&route.principal, &route.playback_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .map(|desired| desired.revision);
+    let now_ms = crate::media_sessions::unix_ms();
+    let claim_expiry = now_ms.saturating_add(60_000);
+    let (mut guard, acquired) = super::session_guard::MediaSessionRequestGuard::claim(
+        state.clone(),
+        route.principal.clone(),
+        claim_id.clone(),
+        root_id.clone(),
+        async {
+            let (outcome, _) = state
+                .store
+                .claim_media_session_request_recording(
+                    &route.principal,
+                    &claim_id,
+                    &fingerprint,
+                    &route.playback_id,
+                    &root_id,
+                    now_ms,
+                    claim_expiry,
+                    None,
+                )
+                .await?;
+            Ok(outcome)
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|_| "deferred FEL root claim is unavailable")?;
+    if acquired != root_id {
+        return Err("the deferred FEL root claim selected another incarnation".into());
+    }
+    use super::create::adaptive_retry::AdaptiveOriginFailure;
+
+    let mut context = None;
+    let mut last_refusal = None;
+    for owner in workers {
+        if pending.cancelled() || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        let Some(quote) = state
+            .media_pool
+            .adaptive_fel_stage_quote(&owner, last_refusal.is_some())
+            .await
+        else {
+            continue;
+        };
+        let selected = super::create::prepare_adaptive_origin(
+            state,
+            &mut context,
+            &owner,
+            quote,
+            source,
+            &planning,
+            &pristine,
+            &claim_id,
+            &root_id,
+            &fingerprint,
+            &route.recovery_epoch,
+            Some(route),
+            Some(&route.incarnation_id),
+            desired_revision,
+            claim_expiry,
+            deadline,
+            AdaptivePreparePurpose::DeferredFel,
+        )
+        .await;
+        if context.is_some() {
+            guard.disarm();
+        }
+        match selected {
+            Ok(prepared) => {
+                return stage_verified_remote_fel(
+                    state,
+                    intent,
+                    run,
+                    pending,
+                    route,
+                    predecessor,
+                    source,
+                    &owner,
+                    prepared,
+                    requested_ms,
+                    deadline,
+                )
+                .await
+                .map_err(DeferredFelPeerFailure::Unverified);
+            }
+            Err(AdaptiveOriginFailure::SettledDeferredFelCapacity(error)) => {
+                last_refusal = Some(format!("{error:?}"));
+            }
+            Err(AdaptiveOriginFailure::NextWorker(error) | AdaptiveOriginFailure::Hold(error)) => {
+                return Err(
+                    if error.code()
+                        == Some(crate::media_sessions::ADAPTIVE_PROCESSED_CAPACITY_REFUSED)
+                    {
+                        DeferredFelPeerFailure::AdmissionRefused(format!("{error:?}"))
+                    } else {
+                        DeferredFelPeerFailure::Unverified(format!("{error:?}"))
+                    },
+                );
+            }
+        }
+    }
+    Err(last_refusal.map_or_else(
+        || {
+            DeferredFelPeerFailure::Unverified(
+                "deferred FEL worker quote is no longer current".into(),
+            )
+        },
+        DeferredFelPeerFailure::AdmissionRefused,
+    ))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+async fn stage_verified_remote_fel(
+    state: &AppState,
+    intent: &UpgradeIntent,
+    run: &UpgradeRun,
+    pending: &super::preparation::PendingCandidateGuard,
+    route: &MediaSessionRoute,
+    predecessor: &RemoteStartRequest,
+    source: &MediaFile,
+    owner: &str,
+    prepared: super::create::AdaptiveOriginPrepared,
+    requested_ms: i64,
+    deadline: tokio::time::Instant,
+) -> Result<super::preparation::PreparationStageOutcome, String> {
+    let ready = async {
+        let (start, end) = prepared
+            .prepared_window_ms
+            .ok_or("the worker has no verified FEL window")?;
+        if requested_ms < start
+            || requested_ms >= end
+            || (prepared.preview.start_seconds * 1000.0).round() as i64 != requested_ms
+        {
+            return Err(
+                "the original verified worker window does not cover the deferred playhead".into(),
+            );
+        }
+        let route_recipe: RemoteStartRequest = serde_json::from_str(&prepared.selected_recipe_json)
+            .map_err(|error| error.to_string())?;
+        let catalog = route_recipe
+            .candidate_catalog
+            .as_ref()
+            .ok_or("the worker has no selected FEL candidate")?;
+        let mut request = route_recipe.request.clone();
+        let mut selected =
+            crate::transcode::TranscodeManager::candidate_context(&catalog.candidate);
+        selected.canonical_caps = Some(catalog.caps.clone());
+        selected.catalog_query = catalog.catalog_query.clone();
+        selected.planning_binding = Some(catalog.binding.clone());
+        selected.owner_node_id = Some(owner.to_owned());
+        request.candidate_context = Some(Box::new(selected));
+        request.audio_delivery = prepared.preview.audio_delivery.clone();
+        admit_processed_candidate(
+            state,
+            intent,
+            source,
+            route,
+            &catalog.candidate,
+            AdmissionStage::AfterTrial,
+        )
+        .await?;
+        let verified_entry = requested_ms..end;
+        let (rendezvous_ms, _) = tokio::time::timeout_at(
+            deadline,
+            await_successor_start(
+                state,
+                intent,
+                run,
+                pending,
+                Some(&verified_entry),
+                source.duration_ms,
+            ),
+        )
+        .await
+        .map_err(|_| "the original deferred FEL rendezvous cutoff expired")??;
+        if pending.cancelled()
+            || tokio::time::Instant::now() >= deadline
+            || rendezvous_ms != requested_ms
+        {
+            return Err("the viewer moved past the original deferred FEL opportunity".into());
+        }
+        let cancellation_key = crate::media_sessions::bounded_adaptive_digest(&prepared.claim.key)?;
+        let duration_ms = prepared
+            .preview
+            .duration_ms
+            .ok_or("the worker has no bound VOD duration")?;
+        Ok((request, cancellation_key, duration_ms))
+    }
+    .await;
+    let (request, cancellation_key, duration_ms) = match ready {
+        Ok(ready) => ready,
+        Err(error) => {
+            super::create::cancel_deferred_fel_origin(state, &prepared).await;
+            return Err(error);
+        }
+    };
+    let ids = super::preparation::StagedSuccessorIds {
+        incarnation_id: prepared.claim.key.route_incarnation_id.to_string(),
+        session_id: prepared.claim.key.session_id.to_string(),
+    };
+    let deferred = super::preparation::DeferredFelStage {
+        recipe_json: prepared.selected_recipe_json.clone(),
+        request_fingerprint: prepared.claim.binding.request_fingerprint.clone(),
+        desired_revision: prepared.claim.binding.expected_desired_revision,
+        cancellation_key,
+        duration_ms,
+        owner_epoch: prepared.claim.key.owner_epoch,
+        prepared,
+        deadline,
+    };
+    let outcome = super::preparation::stage_prepared_successor_with_delivery_as(
+        state,
+        &intent.session_id,
+        route,
+        predecessor,
+        &request,
+        Some(source),
+        owner,
+        super::preparation::PreparationPurpose::SelectionChange,
+        super::preparation::AcceptedAsk {
+            prepared_proof: None,
+            film_time_ms: requested_ms,
+            desired_digest: None,
+            planning_cancellation: Some(pending.cancellation_token()),
+            planning_registration: Some(pending.registration()),
+            quality_intent: None,
+            platform: None,
+        },
+        true,
+        ids,
+        Some(super::preparation::StagedProcessingDelivery {
+            dolby_vision_profile: Some(8),
+            fel: Some(true),
+            may_wait_for_private_runway: false,
+        }),
+        Some(&deferred),
+    )
+    .await;
+    if outcome != super::preparation::PreparationStageOutcome::Staged {
+        super::create::cancel_deferred_fel_origin(state, &deferred.prepared).await;
+    }
+    Ok(outcome)
 }
 
 /// Skip reason when a parked incumbent's published runway (or a seek past it)
