@@ -798,20 +798,28 @@ pub async fn item_detail(
     {
         let path = f.path.clone();
         let duration_ms = f.duration_ms.unwrap_or(0).max(0);
-        // The probe is parsed only for the complete-title scan's
-        // enhancement-layer kind.
+        // The probe is parsed only for a Dolby Vision file: the
+        // complete-title scan's enhancement-layer kind and the levels pass's
+        // record.
+        let dv_probe = (f.dolby_vision.profile.is_some()
+            || f.dolby_vision.el_present == Some(true))
+        .then(|| {
+            raw_probe
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        })
+        .flatten();
         let el_kind = (f.dolby_vision.el_present == Some(true))
-            .then(|| {
-                raw_probe
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            })
+            .then_some(dv_probe.as_ref())
             .flatten()
-            .as_ref()
             .and_then(super::dto::dv_el_kind);
+        let dv_levels = dv_probe
+            .as_ref()
+            .and_then(super::dto::DvLevelsDto::from_probe);
         let dolby_vision = f.dolby_vision;
         let mut dto = FileDto::from_media_file(f, &playback_prefs);
         dto.dv_el_kind = el_kind.map(super::dto::el_kind_str);
+        dto.dv_levels = dv_levels;
         dto.dv_facts = plurx_core::playback::hdr_devices::dv_facts_line(&dolby_vision, el_kind);
         dto.available = observation.available();
         dto.availability = observation.state.as_str();

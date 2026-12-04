@@ -101,8 +101,13 @@ fn processed_upgrade_ask(v: &crate::transcode::ProcessedUpgradeAsk) -> Option<us
             title_fits_nits: _,
         } = facts;
         if let Some(levels) = levels {
-            let plurx_core::scan::dv_levels::DvTitleLevels { levels, cm_v40: _ } = levels;
+            let plurx_core::scan::dv_levels::DvTitleLevels {
+                levels,
+                untyped,
+                cm_v40: _,
+            } = levels;
             n = add(n, btree_nodes::<u8, ()>(levels.len())?)?;
+            n = add(n, btree_nodes::<u8, ()>(untyped.len())?)?;
         }
     }
     Some(n)
@@ -715,6 +720,7 @@ mod tests {
         ask.dv_row_facts = Some(plurx_core::playback::dv_provenance::DvRowFacts {
             levels: Some(plurx_core::scan::dv_levels::DvTitleLevels {
                 levels: [1_u8, 2, 6].into_iter().collect(),
+                untyped: Default::default(),
                 cm_v40: true,
             }),
             title_peak_nits: Some(1000),

@@ -1746,9 +1746,11 @@ fn dv_row_facts_heap_bytes(
         title_fits_nits: _,
     } = facts;
     match levels {
-        Some(plurx_core::scan::dv_levels::DvTitleLevels { levels, cm_v40: _ }) => {
-            requested_btree_set_bytes(levels)
-        }
+        Some(plurx_core::scan::dv_levels::DvTitleLevels {
+            levels,
+            untyped,
+            cm_v40: _,
+        }) => requested_btree_set_bytes(levels)?.checked_add(requested_btree_set_bytes(untyped)?),
         None => Some(0),
     }
 }

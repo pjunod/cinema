@@ -17,6 +17,17 @@ use serde::{Deserialize, Serialize};
 
 pub const PROBE_FIELD: &str = "plurx_dv_levels_v1";
 pub const SCHEMA: u32 = 1;
+/// The RPU parser revision a record was read with. Revision 1 (records with
+/// no `parser` field) refused any RPU carrying an extension level it had no
+/// type for — a CM4+ level such as L15 or L18, or an extended L11 — so such
+/// RPUs counted as `unparsed` and added no level. Revision 2 keeps them
+/// (`vendor/dolby_vision/PLURX-PATCH.md`, patch 6). A revision-1 record that
+/// a refusal could have changed is read again: see [`needs_read_sql`].
+pub const PARSER: u32 = 2;
+
+fn legacy_parser() -> u32 {
+    1
+}
 /// The largest RPU NAL the pass parses; the processing contract bounds an
 /// RPU to the same size.
 const MAX_RPU_NAL: usize = 4098;
@@ -29,17 +40,30 @@ const MAX_RPU_NAL: usize = 4098;
 pub enum DvLevelsRecord {
     Recorded {
         schema: u32,
-        /// Extension-metadata level numbers, ascending.
+        /// Extension-metadata level numbers, ascending, whether or not plurx
+        /// has a reading for the level.
         levels: Vec<u8>,
+        /// The subset of `levels` seen in a block plurx's parser keeps
+        /// verbatim because it has no typed reading for it: an unknown level
+        /// number, or a known one in a shape its reading cannot carry (an
+        /// extended L11). Ascending. Never interpreted, only reported.
+        #[serde(default)]
+        untyped: Vec<u8>,
         /// A CM v4.0 grade: some RPU carries CM v4.0 display metadata (L254).
         cm_v40: bool,
         /// RPUs parsed; a recorded title always has at least one.
         rpus: u64,
         /// RPUs the parser refused. They add no level.
         unparsed: u64,
+        /// [`PARSER`] when recorded; 1 for a record that predates the field.
+        #[serde(default = "legacy_parser")]
+        parser: u32,
     },
     Unreadable {
         schema: u32,
+        /// [`PARSER`] when recorded; 1 for a record that predates the field.
+        #[serde(default = "legacy_parser")]
+        parser: u32,
         /// Bounded, for an operator; never shown to a viewer.
         reason: String,
     },
@@ -49,6 +73,9 @@ pub enum DvLevelsRecord {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DvTitleLevels {
     pub levels: BTreeSet<u8>,
+    /// Levels seen only or also in blocks plurx has no reading for; a subset
+    /// of `levels`.
+    pub untyped: BTreeSet<u8>,
     pub cm_v40: bool,
 }
 
@@ -65,6 +92,7 @@ impl DvLevelsRecord {
         }
         Self::Unreadable {
             schema: SCHEMA,
+            parser: PARSER,
             reason,
         }
     }
@@ -76,17 +104,28 @@ impl DvLevelsRecord {
             Self::Recorded {
                 schema,
                 levels,
+                untyped,
                 rpus,
                 unparsed,
+                parser,
                 ..
             } => {
                 *schema == SCHEMA
+                    && *parser >= 1
                     && *rpus > 0
                     && unparsed <= rpus
                     && !levels.is_empty()
                     && levels.windows(2).all(|pair| pair[0] < pair[1])
+                    && untyped.windows(2).all(|pair| pair[0] < pair[1])
+                    && untyped
+                        .iter()
+                        .all(|level| levels.binary_search(level).is_ok())
             }
-            Self::Unreadable { schema, reason } => *schema == SCHEMA && reason.len() <= 256,
+            Self::Unreadable {
+                schema,
+                parser,
+                reason,
+            } => *schema == SCHEMA && *parser >= 1 && reason.len() <= 256,
         }
     }
 
@@ -105,14 +144,60 @@ impl DvLevelsRecord {
     /// The levels a recorded title carries; `None` for an unreadable one.
     pub fn title_levels(&self) -> Option<DvTitleLevels> {
         match self {
-            Self::Recorded { levels, cm_v40, .. } => Some(DvTitleLevels {
+            Self::Recorded {
+                levels,
+                untyped,
+                cm_v40,
+                ..
+            } => Some(DvTitleLevels {
                 levels: levels.iter().copied().collect(),
+                untyped: untyped.iter().copied().collect(),
                 cm_v40: *cm_v40,
             }),
             Self::Unreadable { .. } => None,
         }
     }
 }
+
+/// An SQLite predicate over the probe-document expression `$probe` (a string
+/// literal): the levels pass should read this source. True when there is no
+/// record, and when a record from an earlier [`PARSER`] could change on a
+/// re-read — one whose parser refused at least one RPU (`unparsed > 0`) or
+/// that found nothing it could parse (`unreadable`). A record whose every RPU
+/// parsed is unchanged by a newer parser, which only stops refusing RPUs, and
+/// is not read again.
+///
+/// The candidate page, the enqueue demand check and both stores' graft fence
+/// use this one predicate, so a stale record is replaced under the same
+/// fence that keeps a fresh one from being overwritten. A macro so the
+/// background-job SQL, a `concat!` constant, can use it; the `2` is pinned
+/// to [`PARSER`] by a test.
+/// The levels job's dedupe key for one source revision. It names the
+/// [`PARSER`] revision, so a source whose record [`needs_read_sql`] selects for
+/// a re-read is not answered by the earlier parser's succeeded job.
+pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
+    format!("dv-levels-v1:{file_id}:{size}:{mtime}:parser{PARSER}")
+}
+
+macro_rules! needs_read_sql {
+    ($probe:literal) => {
+        concat!(
+            "(json_type(",
+            $probe,
+            ",'$.plurx_dv_levels_v1') IS NULL OR (",
+            "COALESCE(json_extract(",
+            $probe,
+            ",'$.plurx_dv_levels_v1.parser'),1) < 2 AND (",
+            "json_extract(",
+            $probe,
+            ",'$.plurx_dv_levels_v1.outcome')='unreadable' OR ",
+            "COALESCE(json_extract(",
+            $probe,
+            ",'$.plurx_dv_levels_v1.unparsed'),0) > 0)))"
+        )
+    };
+}
+pub(crate) use needs_read_sql;
 
 /// The recorded levels in a probe document, for a reporter; `None` when the
 /// pass has not read the title, could not, or the record is malformed.
@@ -124,6 +209,7 @@ pub fn title_levels_from_probe(document: Option<&str>) -> Option<DvTitleLevels> 
 #[derive(Debug, Default)]
 pub struct DvLevelsAccumulator {
     levels: BTreeSet<u8>,
+    untyped: BTreeSet<u8>,
     cm_v40: bool,
     rpus: u64,
     unparsed: u64,
@@ -145,6 +231,7 @@ impl DvLevelsAccumulator {
         match dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal) {
             Ok(rpu) => {
                 if let Some(dm) = rpu.vdr_dm_data.as_ref() {
+                    use dolby_vision::rpu::extension_metadata::blocks::ExtMetadataBlock;
                     use dolby_vision::rpu::extension_metadata::DmData;
                     use dolby_vision::rpu::extension_metadata::WithExtMetadataBlocks;
                     for data in [dm.cmv29_metadata.as_ref(), dm.cmv40_metadata.as_ref()]
@@ -158,7 +245,14 @@ impl DvLevelsAccumulator {
                                 meta.blocks_ref()
                             }
                         };
-                        self.levels.extend(blocks.iter().map(|block| block.level()));
+                        for block in blocks {
+                            // The raw level number, known or not; a block the
+                            // parser kept verbatim is also listed as untyped.
+                            self.levels.insert(block.level());
+                            if matches!(block, ExtMetadataBlock::Reserved(_)) {
+                                self.untyped.insert(block.level());
+                            }
+                        }
                     }
                 }
             }
@@ -179,9 +273,11 @@ impl DvLevelsAccumulator {
         DvLevelsRecord::Recorded {
             schema: SCHEMA,
             levels: self.levels.into_iter().collect(),
+            untyped: self.untyped.into_iter().collect(),
             cm_v40: self.cm_v40,
             rpus: self.rpus,
             unparsed: self.unparsed,
+            parser: PARSER,
         }
     }
 }
@@ -330,9 +426,11 @@ mod tests {
             DvLevelsRecord::Recorded {
                 schema: SCHEMA,
                 levels: expected.iter().copied().collect(),
+                untyped: vec![],
                 cm_v40: true,
                 rpus: 2,
                 unparsed: 0,
+                parser: PARSER,
             }
         );
         let document = serde_json::json!({ PROBE_FIELD: record });
@@ -344,6 +442,7 @@ mod tests {
             record.title_levels(),
             Some(DvTitleLevels {
                 levels: expected,
+                untyped: BTreeSet::new(),
                 cm_v40: true
             })
         );
@@ -378,6 +477,7 @@ mod tests {
             accumulator.finish(),
             DvLevelsRecord::Unreadable {
                 schema: SCHEMA,
+                parser: PARSER,
                 reason: "no parsable Dolby Vision display metadata in any RPU".into()
             }
         );
@@ -400,6 +500,150 @@ mod tests {
         assert_eq!(seen, vec![rpu]);
     }
 
+    /// Levels plurx has no reading for — synthetic L15, L18, an extended L11
+    /// and level 200 — are recorded by number, listed as untyped, and leave
+    /// the known levels exactly as they were. Before PLURX-PATCH 6 every such
+    /// RPU counted as unparsed and added nothing.
+    #[test]
+    fn unknown_levels_are_recorded_by_number_beside_the_known_ones() {
+        use crate::transcode::dv_ext_blocks::synthetic;
+        let plain = rpu(true, vec![]);
+        let mut known = DvLevelsAccumulator::default();
+        known.observe_nal(&plain);
+        let DvLevelsRecord::Recorded {
+            levels: before,
+            untyped,
+            ..
+        } = known.finish()
+        else {
+            panic!("recorded");
+        };
+        assert!(untyped.is_empty());
+
+        let mut accumulator = DvLevelsAccumulator::default();
+        for frame in 0..3 {
+            accumulator.observe_nal(&synthetic::inject_nal(&plain, frame).expect("inject"));
+        }
+        let record = accumulator.finish();
+        let DvLevelsRecord::Recorded {
+            levels,
+            untyped,
+            rpus,
+            unparsed,
+            parser,
+            cm_v40,
+            ..
+        } = record.clone()
+        else {
+            panic!("recorded");
+        };
+        assert_eq!((rpus, unparsed, parser, cm_v40), (3, 0, PARSER, true));
+        assert_eq!(untyped, vec![11, 15, 18, synthetic::UNKNOWN_LEVEL]);
+        let mut want: BTreeSet<u8> = before.iter().copied().collect();
+        want.extend([11, 15, 18, synthetic::UNKNOWN_LEVEL]);
+        assert_eq!(levels, want.into_iter().collect::<Vec<_>>());
+
+        // It survives the probe document and reaches the reporter.
+        let document = serde_json::json!({ PROBE_FIELD: record });
+        let read = DvLevelsRecord::from_probe_value(&document).expect("well formed");
+        assert_eq!(read, record);
+        let title = read.title_levels().expect("levels");
+        assert!(title.untyped.contains(&15) && title.levels.contains(&200));
+    }
+
+    /// The same, over the checked-in SYNTHETIC vectors' own RPUs.
+    #[test]
+    fn the_synthetic_vectors_record_their_unknown_levels() {
+        for name in ["p81", "p7-fel"] {
+            let path = format!(
+                "{}/tests/fixtures/dv-synthetic/SYNTHETIC-cm4plus-{name}.mp4",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let bytes = std::fs::read(path).expect("vector");
+            let mut reader = crate::fmp4::FragmentReader::new();
+            reader.push(&bytes);
+            let mut init = None;
+            let mut accumulator = DvLevelsAccumulator::default();
+            while let Some(unit) = reader.next_unit().expect("fMP4") {
+                match unit {
+                    crate::fmp4::Unit::Init(i) => init = Some(i),
+                    crate::fmp4::Unit::Fragment(f) => {
+                        let init = init.as_ref().expect("init");
+                        let video = init.video().expect("video");
+                        let width = usize::from(video.nal_length_size);
+                        for (_, sample) in f.samples_with_bytes(video.id) {
+                            let mut sample = sample.expect("in mdat");
+                            while sample.len() > width {
+                                let len = sample[..width]
+                                    .iter()
+                                    .fold(0usize, |n, b| n << 8 | usize::from(*b));
+                                accumulator.observe_nal(&sample[width..width + len]);
+                                sample = &sample[width + len..];
+                            }
+                        }
+                    }
+                    crate::fmp4::Unit::Trailer => {}
+                }
+            }
+            let DvLevelsRecord::Recorded {
+                untyped, unparsed, ..
+            } = accumulator.finish()
+            else {
+                panic!("{name}: recorded");
+            };
+            assert_eq!(unparsed, 0, "{name}");
+            assert_eq!(untyped, vec![11, 15, 18, 200], "{name}");
+        }
+    }
+
+    /// The SQL predicate's revision is [`PARSER`], and it selects exactly the
+    /// records a newer parser could change.
+    #[test]
+    fn the_reread_predicate_selects_only_records_a_newer_parser_could_change() {
+        let predicate = needs_read_sql!("doc");
+        assert!(
+            predicate.contains(&format!("< {PARSER} AND")),
+            "{predicate}"
+        );
+        assert!(predicate.contains(PROBE_FIELD));
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        let selects = |doc: serde_json::Value| -> bool {
+            conn.query_row(
+                &format!("SELECT {predicate} FROM (SELECT ?1 AS doc)"),
+                [doc.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("query")
+        };
+        let v1_clean = serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":4,"unparsed":0});
+        let v1_refused = serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":4,"unparsed":2});
+        let v1_unreadable = serde_json::json!({"outcome":"unreadable","schema":1,"reason":"no parsable Dolby Vision display metadata in any RPU"});
+        let mut v2_refused = v1_refused.clone();
+        v2_refused["parser"] = PARSER.into();
+        let mut v2_unreadable = v1_unreadable.clone();
+        v2_unreadable["parser"] = PARSER.into();
+        assert!(selects(serde_json::json!({})));
+        assert!(!selects(serde_json::json!({ PROBE_FIELD: v1_clean })));
+        assert!(selects(serde_json::json!({ PROBE_FIELD: v1_refused })));
+        assert!(selects(serde_json::json!({ PROBE_FIELD: v1_unreadable })));
+        assert!(!selects(serde_json::json!({ PROBE_FIELD: v2_refused })));
+        assert!(!selects(serde_json::json!({ PROBE_FIELD: v2_unreadable })));
+    }
+
+    /// A record from before the `parser` and `untyped` fields still reads,
+    /// as parser revision 1 with nothing untyped.
+    #[test]
+    fn a_record_from_before_the_parser_field_reads_as_revision_one() {
+        let old = serde_json::json!({ PROBE_FIELD: {"outcome":"recorded","schema":1,"levels":[1,2,254],"cm_v40":true,"rpus":3,"unparsed":1}});
+        let Some(DvLevelsRecord::Recorded {
+            parser, untyped, ..
+        }) = DvLevelsRecord::from_probe_value(&old)
+        else {
+            panic!("reads");
+        };
+        assert_eq!((parser, untyped), (1, vec![]));
+    }
+
     #[test]
     fn malformed_or_foreign_records_read_as_absent() {
         for value in [
@@ -408,6 +652,9 @@ mod tests {
             serde_json::json!({"outcome":"recorded","schema":2,"levels":[1],"cm_v40":false,"rpus":1,"unparsed":0}),
             serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":0,"unparsed":0}),
             serde_json::json!({"outcome":"recorded","schema":1,"levels":[1],"cm_v40":false,"rpus":1,"unparsed":0,"extra":1}),
+            // untyped must be an ascending subset of levels
+            serde_json::json!({"outcome":"recorded","schema":1,"levels":[1,15],"untyped":[18],"cm_v40":true,"rpus":1,"unparsed":0,"parser":2}),
+            serde_json::json!({"outcome":"recorded","schema":1,"levels":[1,15,18],"untyped":[18,15],"cm_v40":true,"rpus":1,"unparsed":0,"parser":2}),
         ] {
             let document = serde_json::json!({ PROBE_FIELD: value });
             assert_eq!(DvLevelsRecord::from_probe_value(&document), None, "{value}");
