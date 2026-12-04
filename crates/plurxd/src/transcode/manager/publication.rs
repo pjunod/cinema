@@ -2026,14 +2026,19 @@ impl TranscodeManager {
                 .rev()
                 .find(|pair| pair[0].0.checked_add(1) == Some(pair[1].0))
                 .map(|pair| pair[0]);
-            if let Some(index) = last_committed {
-                target = pending
-                    .windows(2)
-                    .find(|pair| {
-                        index.checked_add(1) == Some(pair[0].0)
-                            && pair[0].0.checked_add(1) == Some(pair[1].0)
-                    })
-                    .map(|pair| pair[0]);
+            let continuation = last_committed.and_then(|index| index.checked_add(1));
+            if let Some(next) = continuation {
+                target = if hdr10 {
+                    // The exact next HDR10 segment can render privately as
+                    // soon as its own ordinary picture is sealed. The return
+                    // boundary remains a separate prepublication proof.
+                    pending.iter().find(|(index, _)| *index == next).copied()
+                } else {
+                    pending
+                        .windows(2)
+                        .find(|pair| pair[0].0 == next && next.checked_add(1) == Some(pair[1].0))
+                        .map(|pair| pair[0])
+                };
             }
             let Some((index, entry)) = target else {
                 tokio::select! {
@@ -2063,9 +2068,7 @@ impl TranscodeManager {
                 let segment = split
                     .open_splice_video_with_init(&session.dir, index, init)
                     .await?;
-                let next = split
-                    .open_splice_video_with_init(&session.dir, index + 1, init)
-                    .await?;
+                let next_index = index.checked_add(1).ok_or("native splice index overflow")?;
                 let epoch_start = session
                     .takeover
                     .as_ref()
@@ -2079,20 +2082,34 @@ impl TranscodeManager {
                 let ordinary = segment
                     .track(track.id)
                     .ok_or("native splice ordinary video is missing")?;
-                let return_extent = next
-                    .track(track.id)
-                    .ok_or("native splice return video is missing")?;
-                let ordinary_return = format.as_ref().map_or_else(
-                    || plurx_core::fmp4::video_splice::admits_hdr10_splice_return(init, &next),
-                    |format| format.admits_ordinary_return(&next),
-                );
-                if !ordinary_return
-                    || ordinary.sample_count() as u64 != entry.samples
-                    || ordinary.base_decode_time.checked_add(ordinary.duration())
-                        != Some(return_extent.base_decode_time)
-                {
-                    return Err("native splice has no verified ordinary return boundary".into());
+                if ordinary.sample_count() as u64 != entry.samples {
+                    return Err("native splice ordinary picture count changed".into());
                 }
+                let return_ready = || {
+                    split
+                        .active_ids()
+                        .and_then(|ids| split.observed_video(next_index, ids))
+                        .is_some()
+                };
+                let verify_return = async {
+                    let next = split
+                        .open_splice_video_with_init(&session.dir, next_index, init)
+                        .await?;
+                    let return_extent = next
+                        .track(track.id)
+                        .ok_or("native splice return video is missing")?;
+                    let ordinary_return = format.as_ref().map_or_else(
+                        || plurx_core::fmp4::video_splice::admits_hdr10_splice_return(init, &next),
+                        |format| format.admits_ordinary_return(&next),
+                    );
+                    if !ordinary_return
+                        || ordinary.base_decode_time.checked_add(ordinary.duration())
+                            != Some(return_extent.base_decode_time)
+                    {
+                        return Err("native splice has no verified ordinary return boundary".into());
+                    }
+                    Ok::<_, String>(())
+                };
                 let first_source_frame = source_frame_base
                     .checked_add(entry.first_source_frame)
                     .ok_or("native splice source frame overflow")?;
@@ -2102,19 +2119,114 @@ impl TranscodeManager {
                     encoding.grid,
                     hdr10.then_some(first_sequence),
                 )?;
-                let (windows, _) = runtime
-                    .render_native_fel_windows(
-                        file,
-                        &encoding.plan,
-                        &encoding.options,
-                        encoding.grid,
-                        &entries,
-                        &encoding.executable.path,
-                        &root.permit,
-                        &cancellation,
-                        Some(plan),
-                    )
-                    .await?;
+                let render_cancel = cancellation.child_token();
+                let render = runtime.render_native_fel_windows(
+                    file,
+                    &encoding.plan,
+                    &encoding.options,
+                    encoding.grid,
+                    &entries,
+                    &encoding.executable.path,
+                    &root.permit,
+                    &render_cancel,
+                    Some(plan),
+                );
+                let (windows, _) = if hdr10 && continuation == Some(index) && !return_ready() {
+                    tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier,
+                        "native HDR10 splice is rendering before its return is staged");
+                    let return_after_staging = async {
+                        loop {
+                            let changed = split.changed.notified();
+                            tokio::pin!(changed);
+                            changed.as_mut().enable();
+                            if return_ready() {
+                                return verify_return.await;
+                            }
+                            changed.await;
+                        }
+                    };
+                    let target_lost = async {
+                        loop {
+                            let changed = split.changed.notified();
+                            tokio::pin!(changed);
+                            changed.as_mut().enable();
+                            let unpublished = session
+                                .publication
+                                .lock()
+                                .await
+                                .served
+                                .as_ref()
+                                .is_some_and(|served| {
+                                    served.producer_attempt == attempt
+                                        && !served.end_list
+                                        && u64::try_from(served.last_segment)
+                                            .is_ok_and(|last| last < index)
+                                });
+                            if !unpublished
+                                || session.control.is_retired()
+                                || session.failed.load(Acquire)
+                                || session.replacing_child.load(Acquire)
+                                || session.control.current_producer_attempt() != attempt
+                                || split.active_ids().is_none()
+                            {
+                                break "native splice lost the unpublished HDR10 target";
+                            }
+                            tokio::select! {
+                                () = cancellation.cancelled() => break "native splice render cancelled",
+                                () = changed => (),
+                                ended = async {
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                    session.published_producer_ended_before(
+                                        attempt, Instant::now() + Duration::from_secs(1),
+                                    ).await
+                                } => {
+                                    if ended.is_some() {
+                                        break "native splice has no remaining ordinary return";
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    tokio::pin!(render, return_after_staging, target_lost);
+                    let mut rendered = None;
+                    let mut render_finished = false;
+                    let mut return_verified = false;
+                    let result = loop {
+                        if return_verified {
+                            if let Some(windows) = rendered.take() {
+                                break Ok(windows);
+                            }
+                        }
+                        tokio::select! {
+                            outcome = &mut render, if !render_finished => {
+                                render_finished = true;
+                                match outcome {
+                                    Ok(windows) => rendered = Some(windows),
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            outcome = &mut return_after_staging, if !return_verified => {
+                                match outcome {
+                                    Ok(()) => return_verified = true,
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            reason = &mut target_lost => break Err(reason.into()),
+                        }
+                    };
+                    if !render_finished {
+                        // This incumbent can immediately try its next target.
+                        // Let the renderer release its exact worker and source
+                        // before that attempt can claim them.
+                        render_cancel.cancel();
+                        let _ = render.await;
+                    }
+                    result?
+                } else {
+                    verify_return.await?;
+                    render.await?
+                };
                 let (prepared_init, packaged) = if let Some(format) = format.as_ref() {
                     (
                         None,
