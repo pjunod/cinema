@@ -283,7 +283,7 @@ impl TranscodeManager {
             )
             .map_err(str::to_owned)?;
             if incumbent_hevc_level_idc.is_some_and(|limit| envelope.hevc_level_idc() > limit) {
-                return Err("the HDR10 window exceeds the incumbent HEVC level".to_owned());
+                return Err("the processed window exceeds the incumbent HEVC level".to_owned());
             }
             Ok(envelope)
         };
@@ -2984,6 +2984,47 @@ mod snapshot_catalog_regression {
         )
         .expect("actual encoded soundtrack");
         (snapshot, request, options)
+    }
+
+    #[tokio::test]
+    async fn native_profile81_source_copy_respects_the_committed_hevc_level() {
+        use plurx_core::transcode::dv_processing::DvDestination;
+
+        let (mut snapshot, mut request, options) = hdr10_source_quality_fixture().await;
+        let mut probe: serde_json::Value =
+            serde_json::from_str(snapshot.probe_json.as_deref().expect("source probe"))
+                .expect("probe JSON");
+        probe["streams"][0]["avg_frame_rate"] = serde_json::json!("24000/1001");
+        probe["streams"][0]["r_frame_rate"] = serde_json::json!("24000/1001");
+        snapshot.probe_json = Some(probe.to_string());
+        request.dv_processing_destination = Some(DvDestination::Profile81);
+        let mut ask = request.processed_upgrade_ask().expect("source-copy ask");
+        ask.canonical_caps.as_mut().expect("device caps").video[0]
+            .dv_profiles
+            .push(8);
+        let envelope_at_level = |level| {
+            TranscodeManager::processed_enhancement_envelope_with_ask(
+                &snapshot,
+                &request,
+                &options,
+                true,
+                true,
+                DvDestination::Profile81,
+                Some(85_237_164),
+                &ask,
+                level,
+            )
+        };
+
+        let unrestricted = envelope_at_level(None).expect("unrestricted Profile 8.1");
+        let committed = envelope_at_level(Some(153)).expect("committed High tier level 5.1");
+        assert_eq!(unrestricted.hevc_level_idc(), 156);
+        assert_eq!(committed.hevc_level_idc(), 153);
+        assert_eq!(committed.target_kbps(), 85_238);
+        assert_eq!(committed.peak_kbps(), unrestricted.peak_kbps());
+        assert_eq!(committed.buffer_kbits(), 160_000);
+        assert_eq!(committed.dv_level(), Some(6));
+        assert!(envelope_at_level(Some(123)).is_err());
     }
 
     #[tokio::test]
