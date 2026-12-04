@@ -451,29 +451,36 @@ fn a_typed_and_an_extended_l11_may_share_an_rpu() {
         .any(|b| b.level == 11 && !b.typed && b.payload == extended));
 }
 
-/// Replacing a level replaces its typed block. A block of that level kept
-/// verbatim (an extended L11) is source data nothing can rewrite: it stays.
+/// Removing or replacing a level is the caller naming that level: every
+/// block of it goes, a verbatim one (an extended L11) included, as upstream
+/// does. Otherwise a replaced L5 would leave the old active area on the wire
+/// ahead of the new one. Patch 6 keeps unread blocks through parsing,
+/// writing and conversion, not through an explicit removal.
 #[test]
-fn replacing_a_level_keeps_its_verbatim_block() {
+fn removing_or_replacing_a_level_removes_its_verbatim_block_too() {
     let extended = synthetic::payload(11, 8, 3);
     let nal = with_verbatim(true, &[(11, extended.clone())], true);
     let mut rpu = DoviRpu::parse_unspec62_nalu(&nal).expect("fixture");
     let dm = rpu.vdr_dm_data.as_mut().expect("fixture");
     dm.replace_metadata_block(ExtMetadataBlock::Level11(Default::default()))
         .expect("replace L11");
-    dm.remove_metadata_level(11);
     rpu.modified = true;
     let written = rpu.write_hevc_unspec62_nalu().expect("write");
     let blocks = ext_blocks_of_nal(&written).expect("fixture");
     let elevens: Vec<_> = blocks.iter().filter(|b| b.level == 11).collect();
-    assert_eq!(
-        elevens.len(),
-        1,
-        "the typed L11 went, the verbatim one stayed"
-    );
-    assert!(!elevens[0].typed);
-    assert_eq!(elevens[0].payload, extended);
-    assert!(bits_contain(&written, 11, &extended));
+    assert_eq!(elevens.len(), 1, "only the replacement L11 is left");
+    assert!(elevens[0].typed);
+    assert!(!bits_contain(&written, 11, &extended));
+
+    let mut rpu = DoviRpu::parse_unspec62_nalu(&nal).expect("fixture");
+    rpu.vdr_dm_data
+        .as_mut()
+        .expect("fixture")
+        .remove_metadata_level(11);
+    rpu.modified = true;
+    let written = rpu.write_hevc_unspec62_nalu().expect("write");
+    let blocks = ext_blocks_of_nal(&written).expect("fixture");
+    assert!(blocks.iter().all(|b| b.level != 11), "{blocks:?}");
 }
 
 /// An RPU whose blocks are not in level order parses and writes back

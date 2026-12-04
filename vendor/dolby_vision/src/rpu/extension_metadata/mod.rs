@@ -82,11 +82,7 @@ pub trait WithExtMetadataBlocks {
 
     fn remove_level(&mut self, level: u8) {
         let blocks = self.blocks_mut();
-        // PLURX-PATCH 6: removing or replacing a level is about its typed
-        // block. A block kept verbatim under that level number (an L5 or L11
-        // in a shape this crate cannot type) is data the source carried that
-        // nothing here can rewrite, so it stays.
-        blocks.retain(|b| matches!(b, ExtMetadataBlock::Reserved(_)) || b.level() != level);
+        blocks.retain(|b| b.level() != level);
 
         self.update_extension_block_info();
     }

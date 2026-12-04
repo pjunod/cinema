@@ -67,6 +67,11 @@ L8 of a length no layout defines, an L1 past five bytes), a known level using
 bits its type drops (an extended L11 setting byte 1's top bits or byte 3), and
 a level that belongs to the other DM version are all kept byte for byte, and
 a rewrite (`convert_with_mode`, mapping removal) writes them back unchanged.
+An explicit removal or replacement by level number (`remove_metadata_level`,
+`replace_metadata_level`, and through them crop and the active-area setters)
+is unchanged from upstream: it removes every block of that level, verbatim
+ones included, so a replaced L5 never leaves the old active area beside the
+new one.
 Patch 3's length refusals now steer such an L8/L9/L10 to the verbatim path
 instead of failing the RPU.
 
