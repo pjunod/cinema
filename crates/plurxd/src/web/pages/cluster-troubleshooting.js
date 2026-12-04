@@ -77,9 +77,9 @@ function clusterPanel(d){
     return `<div class="clpage">${head}<div class="clstate calm"><h3>${esc(state.title)}</h3><p>${esc(state.body)}</p></div>${clusterAlerts(cluster,null)}
       <div class="cltwo">${settings}<div class="clstack">${store}${backup}</div></div>${clusterLogCard()}</div>`;
   }
-  return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}${clusterFeaturesAlert(d.clusterFeatures)}
+  return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}${clusterFeaturesAlert(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     ${clustered?clusterNodesCard(cluster,ops):""}
-    ${clusterFeaturesSection(d.clusterFeatures)}
+    ${clusterFeaturesSection(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     <div class="cltwo">${settings}<div class="clstack">${store}</div></div>
     <div class="cltwo">${clustered?clusterMaintenanceCard(cluster,ops):backup}${clustered?`<div class="clstack">${backup}</div>`:""}</div>
     ${clusterLogCard()}</div>`;

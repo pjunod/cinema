@@ -423,7 +423,7 @@ function clusterSettingRows(){ return [
 function clusterPlacementEvidenceNow(){
   const data=SETTINGS_DATA||{};
   const nodes=(data.cluster&&!data.cluster.unavailable&&data.cluster.nodes)||[];
-  return PlurxClusterPanel.clusterPlacementEvidence(data.clusterFeatures,data.clusterOps,nodes,clusterFeatureClock);
+  return PlurxClusterPanel.clusterPlacementEvidence(PlurxClusterPanel.clusterFeaturesNamed(data.clusterFeatures,data.cluster),data.clusterOps,nodes,clusterFeatureClock);
 }
 function clusterPlacementChecks(settings,readiness){
   const evidence=clusterPlacementEvidenceNow();
@@ -661,7 +661,7 @@ function toggleClusterFeature(button){
   CLUSTER_OPEN_FEATURES=open?CLUSTER_OPEN_FEATURES.concat([id]):CLUSTER_OPEN_FEATURES.filter(f=>f!==id);
   const detail=document.getElementById("clfeatdetail-"+id);
   if(detail){
-    if(open) detail.firstElementChild.innerHTML=clusterFeatureDetailHtml((SETTINGS_DATA||{}).clusterFeatures,id);
+    if(open) detail.firstElementChild.innerHTML=clusterFeatureDetailHtml(PlurxClusterPanel.clusterFeaturesNamed((SETTINGS_DATA||{}).clusterFeatures,(SETTINGS_DATA||{}).cluster),id);
     detail.hidden=!open;
   }
   const row=document.getElementById("clfeat-"+id);
@@ -691,9 +691,9 @@ function patchClusterFeatures(){
   const active=document.activeElement;
   const focused=active&&active.id&&active.closest&&active.closest("#cluster-features,#cluster-features-alert")?active.id:null;
   const alert=document.getElementById("cluster-features-alert");
-  if(alert) alert.outerHTML=clusterFeaturesAlert(data.clusterFeatures);
+  if(alert) alert.outerHTML=clusterFeaturesAlert(PlurxClusterPanel.clusterFeaturesNamed(data.clusterFeatures,data.cluster));
   const section=document.getElementById("cluster-features");
-  if(section) section.outerHTML=clusterFeaturesSection(data.clusterFeatures);
+  if(section) section.outerHTML=clusterFeaturesSection(PlurxClusterPanel.clusterFeaturesNamed(data.clusterFeatures,data.cluster));
   if(focused){
     const again=document.getElementById(focused);
     if(again&&again.focus) again.focus({preventScroll:true});

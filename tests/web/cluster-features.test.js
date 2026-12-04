@@ -188,6 +188,33 @@ test("the section is a real table with row buttons, a status banner and a legend
   assert.equal((html.match(/<tr class="clfeatrow/g) || []).length, report().features.length);
 });
 
+test("the feature report names each node by its membership hostname, not its node id", () => {
+  // The server names a node by its id; the membership report has the host.
+  const cluster = { nodes: [
+    { node_id: "node-a", hostname: "alpha" }, { node_id: "node-b", hostname: "beta" },
+    { node_id: "node-c", hostname: "gamma" }] };
+  const stored = report();
+  const data = { clusterFeatures: stored, cluster };
+  const ui = page(data, ["remote_placement"]);
+  const named = PANEL.clusterFeaturesNamed(stored, cluster);
+  assert.deepEqual(stored, report(), "the stored report stays what the server sent");
+
+  const html = ui.clusterFeaturesSection(named);
+  assert.match(html, /<th scope="col">alpha<\/th><th scope="col">beta<\/th><th scope="col">gamma<\/th><th scope="col">node-d<\/th>/,
+    "a node the membership report does not know keeps its id");
+  assert.match(html, /<td data-label="alpha"><span class="clfpill bad">Cannot admit<\/span>/);
+  assert.doesNotMatch(html, /<th scope="col">node-a<\/th>/);
+  assert.match(ui.clusterFeaturesAlert(named), /on each of alpha, beta/);
+  assert.match(html, /Last success: <b>[^<]+<\/b> on gamma\./, "an open row's detail names the host too");
+  assert.match(ui.clusterPlacementEvidenceNow().worker.evidence, /^alpha and beta cannot admit work/);
+
+  // Nothing to name: an older server, a failed read, no membership.
+  for (const doc of [{ unsupported: true }, { unavailable: true, message: "x" }, null]) {
+    assert.equal(PANEL.clusterFeaturesNamed(doc, cluster), doc);
+  }
+  assert.deepEqual(PANEL.clusterFeaturesNamed(stored, { unavailable: true }), stored);
+});
+
 test("an open row shows outcomes by reason, recent refusals newest first, and the last success", () => {
   const ui = page({ clusterFeatures: report() }, ["remote_placement"]);
   const html = ui.clusterFeaturesSection(report());
