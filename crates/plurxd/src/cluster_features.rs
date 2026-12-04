@@ -771,10 +771,12 @@ const ADAPTIVE_WORKER_DEMAND: plurx_core::adaptive_resources::ResourceVector =
         scratch_bytes: 1,
     };
 
-/// Keep the ledger's capacity sample fresh off every request path, so a
-/// stale Unknown reading does not latch the node out of placement and no
-/// reader waits on the observer: request paths read the cached sample.
-pub(crate) async fn admission_refresh_loop(
+/// This module's one background loop, every 15 s. It keeps the ledger's
+/// capacity sample fresh off every request path, so a stale Unknown reading
+/// does not latch the node out of placement and no reader waits on the
+/// observer: request paths read the cached sample. It holds no lease and
+/// waits on nothing but the shutdown token and its own refresh budget.
+pub(crate) async fn background_loop(
     state: crate::state::AppState,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
@@ -797,7 +799,7 @@ const ADMISSION_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::fro
 const ADMISSION_REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// This node's admission verdict from its resource ledger's cached sample
-/// (kept fresh by [`admission_refresh_loop`], never on a request path).
+/// (kept fresh by [`background_loop`], never on a request path).
 /// `None` off Linux: the ledger opens there too, but it cannot measure
 /// handles, kernel tasks or scratch by design and remote adaptive placement
 /// does not run there, so there is no verdict to judge the node on.

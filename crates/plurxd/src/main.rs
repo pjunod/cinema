@@ -3948,7 +3948,7 @@ fn spawn_background_loops(
         state.clone(),
         background_shutdown.clone(),
     ));
-    tokio::spawn(crate::cluster_features::admission_refresh_loop(
+    tokio::spawn(crate::cluster_features::background_loop(
         state.clone(),
         background_shutdown.clone(),
     ));
