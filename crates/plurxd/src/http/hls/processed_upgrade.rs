@@ -1810,6 +1810,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     request.kind = crate::transcode::SessionKind::Transcode { height };
     request.hdr10 = true;
     request.dv_processing_destination = Some(DvDestination::Profile81);
+    request.hdr10plus_known_peak = false;
     request.dv_refit_digest = None;
     request.audio_index = query.audio_index;
     request.audio_offset_ms = query.audio_offset_ms;
