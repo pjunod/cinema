@@ -74,7 +74,10 @@ const MAX_PER_USER: usize = 8;
 /// stopped player's own retry logic (a browser re-issuing its range request,
 /// a remux re-opened on the same stream id) must not quietly resume what an
 /// operator just ended; a fresh play mints a fresh playback id and is
-/// unaffected. Ten minutes outlasts every client retry ladder that ships.
+/// unaffected. Only players with a playback id are remembered: a `file:{id}`
+/// key is shared by every later play of that file, so it gets no tombstone
+/// (see [`DirectPlays::stop`]). Ten minutes outlasts every client retry
+/// ladder that ships.
 pub(crate) const STOP_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Bound on remembered stops. Each is one admin click, so reaching this means
 /// something is clicking in a loop; the oldest is forgotten first.
@@ -349,6 +352,12 @@ impl Key {
         Key { user_id, id }
     }
 
+    /// Whether the client named this player, rather than the key falling
+    /// back to `file:{id}`.
+    fn has_playback_id(&self) -> bool {
+        !self.id.starts_with("file:")
+    }
+
     /// The one-way Activity stop handle for this player.
     pub fn stop_id(&self) -> String {
         one_way_stop_id(DIRECT_STOP_PREFIX, self.user_id, &self.id)
@@ -451,33 +460,46 @@ impl DirectPlays {
     }
 
     /// An administrator's Stop: end every in-flight body of the player
-    /// `stop_id` names, take it off the page, and refuse its further range
-    /// requests. A direct play has no process to kill; the bytes it is being
-    /// handed are the stream, so ending them is ending playback.
+    /// `stop_id` names and take it off the page. A direct play has no process
+    /// to kill; the bytes it is being handed are the stream, so ending them
+    /// is ending playback.
+    ///
+    /// Only a player with its own playback id is also refused further range
+    /// requests for [`STOP_TOMBSTONE_TTL`]: its next play mints a new id, so
+    /// the refusal reaches that one player alone. A player without one is
+    /// keyed by `file:{id}`, which every later play of that file by that
+    /// person shares — refusing the key would refuse a fresh play too — so
+    /// its Stop ends the bodies and keeps no tombstone.
     pub fn stop(&self, stop_id: &str) -> bool {
         if !valid_stop_id(DIRECT_STOP_PREFIX, stop_id) {
             return false;
         }
-        // Tombstone first, so a request racing this Stop is refused rather
-        // than handed a fresh token after the old one was cancelled.
-        let listed = self
+        let mut matched: Vec<Key> = self
             .live
             .lock()
-            .map(|live| live.keys().any(|key| key.stop_id() == stop_id))
-            .unwrap_or(false);
-        let streaming = self
-            .bodies
-            .lock()
-            .map(|bodies| {
+            .map(|live| {
+                live.keys()
+                    .filter(|key| key.stop_id() == stop_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(bodies) = self.bodies.lock() {
+            matched.extend(
                 bodies
                     .iter()
-                    .any(|(key, token)| token.strong_count() > 0 && key.stop_id() == stop_id)
-            })
-            .unwrap_or(false);
-        if !listed && !streaming {
+                    .filter(|(key, token)| token.strong_count() > 0 && key.stop_id() == stop_id)
+                    .map(|(key, _)| key.clone()),
+            );
+        }
+        if matched.is_empty() {
             return false;
         }
-        self.stopped.remember(stop_id);
+        // Tombstone before cancelling, so a request racing this Stop is
+        // refused rather than handed a fresh token after the old one ended.
+        if matched.iter().any(Key::has_playback_id) {
+            self.stopped.remember(stop_id);
+        }
         if let Ok(mut live) = self.live.lock() {
             live.retain(|key, _| key.stop_id() != stop_id);
         }
@@ -929,6 +951,23 @@ mod tests {
             "a fresh play is not affected"
         );
         assert!(!pb.stop(&stop_id), "nothing left to stop");
+    }
+
+    #[test]
+    fn a_stop_without_a_playback_id_keeps_no_tombstone() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, None);
+        pb.record(key.clone(), "paul", None, 42, 5);
+        let body = pb.body_stop(&key).expect("served");
+        assert!(pb.stop(&key.stop_id()));
+        assert!(body.is_cancelled(), "the stop still ends the bytes");
+        assert!(pb.list().is_empty(), "and takes the row off the page");
+        assert!(
+            pb.admits(&key),
+            "a later play of the same file shares the key and is not refused"
+        );
+        let next = pb.body_stop(&key).expect("a fresh play is served");
+        assert!(!next.is_cancelled());
     }
 
     #[test]

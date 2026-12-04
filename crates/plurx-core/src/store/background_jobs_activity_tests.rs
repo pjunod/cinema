@@ -393,7 +393,7 @@ async fn run_on_pins_a_queued_job_to_one_node() {
     let id = request.id.clone();
     store.enqueue_job(request).await.expect("enqueue");
     assert!(store
-        .pin_background_job(&id, "node-b", 2)
+        .pin_background_job(&id, Some("node-b"), 2)
         .await
         .expect("pin"));
     assert!(listed(&store, "node-a", 3).await.is_empty());
@@ -419,7 +419,7 @@ async fn run_on_pins_a_queued_job_to_one_node() {
     ));
     assert!(
         !store
-            .pin_background_job(&id, "node-a", 5)
+            .pin_background_job(&id, Some("node-a"), 5)
             .await
             .expect("running"),
         "only queued work moves"
@@ -462,6 +462,194 @@ async fn a_paused_group_is_never_claimed_until_resumed() {
             .expect("claim"),
         ClaimOutcome::Claimed { .. }
     ));
+}
+
+/// A pause holds background work, never playback: urgent priority and a job
+/// a viewer is waiting on are still claimed while their group is paused.
+#[tokio::test]
+async fn a_pause_never_holds_up_playback() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    store
+        .put_setting(&job_pause_key(None), "true")
+        .await
+        .expect("pause all");
+    let background = fragment_job(1);
+    let mut urgent = fragment_job(1);
+    urgent.priority = 3;
+    let mut watched = fragment_job(1);
+    watched.request.consumer_kind = "playback_fragment".to_owned();
+    for request in [&background, &urgent, &watched] {
+        store.enqueue_job(request.clone()).await.expect("enqueue");
+    }
+    let open = listed(&store, "node-a", 2).await;
+    assert!(!open.contains(&background.id), "background work waits");
+    assert!(open.contains(&urgent.id), "urgent work is never paused");
+    assert!(open.contains(&watched.id), "a viewer's job is never paused");
+    for id in [&urgent.id, &watched.id] {
+        let job = store.background_job(id).await.expect("read").expect("job");
+        assert!(matches!(
+            store
+                .claim_job(claim(&job, "node-a", 2))
+                .await
+                .expect("claim"),
+            ClaimOutcome::Claimed { .. }
+        ));
+    }
+}
+
+/// Front applies once: claiming a fronted job clears its front row, so a
+/// later requeue does not jump the queue again.
+#[tokio::test]
+async fn a_claim_clears_the_front_position() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("front.db");
+    let store = SqliteStore::open(&path).expect("store");
+    let request = fragment_job(1);
+    let id = request.id.clone();
+    store.enqueue_job(request).await.expect("enqueue");
+    assert_eq!(
+        store.front_background_job(&id, 2).await.expect("front"),
+        FrontOutcome::Fronted
+    );
+    let connection = rusqlite::Connection::open(&path).expect("fixture connection");
+    let fronted = || -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM background_job_admin_priorities WHERE job_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .expect("count")
+    };
+    assert_eq!(fronted(), 1);
+    let job = store.background_job(&id).await.expect("read").expect("job");
+    assert!(matches!(
+        store
+            .claim_job(claim(&job, "node-a", 3))
+            .await
+            .expect("claim"),
+        ClaimOutcome::Claimed { .. }
+    ));
+    assert_eq!(fronted(), 0, "the front was spent on this claim");
+}
+
+/// Pins never strand work on a node that left: such a pin is refused, and a
+/// queued job's pin can be cleared. The overview counts per node.
+#[tokio::test]
+async fn a_pin_to_a_removed_node_is_refused_and_a_pin_can_be_cleared() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let request = fragment_job(1);
+    let id = request.id.clone();
+    store.enqueue_job(request).await.expect("enqueue");
+    store
+        .put_setting("internal.cluster_job_owner_removed.node-gone", "1")
+        .await
+        .expect("removed");
+    assert!(!store
+        .pin_background_job(&id, Some("node-gone"), 2)
+        .await
+        .expect("pin"));
+    assert_eq!(listed(&store, "node-a", 2).await, std::slice::from_ref(&id));
+    assert!(store
+        .pin_background_job(&id, Some("node-b"), 2)
+        .await
+        .expect("pin"));
+    assert!(listed(&store, "node-a", 3).await.is_empty());
+    let observation = store.job_overview(3).await.expect("overview");
+    assert_eq!(
+        observation.nodes,
+        vec![NodeJobCount {
+            node_id: "node-b".into(),
+            running: 0,
+            queued_pinned: 1
+        }]
+    );
+    assert!(store.pin_background_job(&id, None, 3).await.expect("unpin"));
+    assert_eq!(listed(&store, "node-a", 4).await, std::slice::from_ref(&id));
+    let observation = store.job_overview(4).await.expect("overview");
+    assert!(
+        observation.nodes.is_empty(),
+        "nothing pinned, nothing running"
+    );
+}
+
+async fn failed_page(
+    store: &SqliteStore,
+    after: Option<JobListCursor>,
+    without_live_retry: bool,
+) -> JobListPage {
+    store
+        .list_job_rows(JobListQuery {
+            state: Some(JobListState::Failed),
+            limit: 1,
+            now_ms: 30,
+            after,
+            without_live_retry,
+            ..Default::default()
+        })
+        .await
+        .expect("list")
+}
+
+/// Retry-by-cause pages by `(updated_at_ms, id)` and skips failed jobs an
+/// administrator retry is already replacing.
+#[tokio::test]
+async fn failed_listing_pages_by_keyset_and_skips_live_retries() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let mut failed = Vec::new();
+    for at in [10, 10, 20] {
+        let request = fragment_job(1);
+        let id = request.id.clone();
+        store.enqueue_job(request).await.expect("enqueue");
+        let job = store.background_job(&id).await.expect("read").expect("job");
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(claim(&job, "node-a", at))
+            .await
+            .expect("claim")
+        else {
+            panic!("claimable");
+        };
+        assert!(store
+            .settle_job(SettleJob {
+                token: job.token.expect("running"),
+                now_ms: at,
+                settlement: JobSettlement::Fail {
+                    error_code: "worker_failed".into(),
+                },
+            })
+            .await
+            .expect("fail"));
+        failed.push(id);
+    }
+    let mut seen = Vec::new();
+    let mut after = None;
+    while let Some(row) = failed_page(&store, after.clone(), false)
+        .await
+        .rows
+        .into_iter()
+        .next()
+    {
+        after = Some(JobListCursor {
+            updated_at_ms: row.job.updated_at_ms,
+            id: row.job.id.clone(),
+        });
+        seen.push(row.job.id);
+        assert!(seen.len() <= 3, "the keyset walk ends");
+    }
+    let mut tied = vec![failed[0].clone(), failed[1].clone()];
+    tied.sort();
+    let expected = vec![failed[2].clone(), tied[0].clone(), tied[1].clone()];
+    assert_eq!(seen, expected, "newest first, ties by id, each once");
+    // A live administrator retry of the newest hides it from the next pass.
+    let mut successor = fragment_job(31);
+    successor.request.consumer_kind = "admin_retry".to_owned();
+    successor.request.consumer_ref = failed[2].clone();
+    store.enqueue_job(successor).await.expect("successor");
+    let first = failed_page(&store, None, true).await;
+    assert_eq!(
+        first.rows[0].job.id, expected[1],
+        "the retried job is skipped"
+    );
 }
 
 #[tokio::test]

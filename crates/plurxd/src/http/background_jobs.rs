@@ -218,11 +218,16 @@ pub async fn list(
             .store
             .list_job_rows(rows(Some(JobListState::Cancelling), 100)),
     )?;
-    let jobs = page
+    let roster = state.cluster.membership_status().await.ok();
+    let mut jobs = page
         .rows
         .iter()
         .map(|row| row_json(row, now_ms))
         .collect::<Vec<_>>();
+    mark_stranded_pins(
+        &mut jobs,
+        roster.as_ref().map(|roster| roster.nodes.as_slice()),
+    );
     let active_jobs = running
         .rows
         .iter()
@@ -337,6 +342,52 @@ pub async fn overview(
             value
         })
         .collect::<Vec<_>>();
+    // Queued jobs pinned to a node that stopped taking work are blocked too;
+    // the store cannot see maintenance, so they are found from the roster.
+    let roster = state.cluster.membership_status().await.ok();
+    let mut blocked_rows = blocked
+        .rows
+        .iter()
+        .map(|row| row_json(row, now_ms))
+        .collect::<Vec<_>>();
+    let mut stranded = Vec::new();
+    if let Some(roster) = roster.as_ref() {
+        for node in roster
+            .nodes
+            .iter()
+            .filter(|node| node_takes_work(node, None).is_err())
+        {
+            let page = state
+                .store
+                .list_job_rows(JobListQuery {
+                    state: Some(JobListState::Queued),
+                    node_id: Some(node.node_id.clone()),
+                    limit: 50,
+                    now_ms,
+                    ..Default::default()
+                })
+                .await?;
+            stranded.extend(page.rows.iter().map(|row| row_json(row, now_ms)));
+        }
+    }
+    mark_stranded_pins(
+        &mut stranded,
+        roster.as_ref().map(|roster| roster.nodes.as_slice()),
+    );
+    stranded
+        .retain(|row| row["blocked"] == true && !blocked_rows.iter().any(|b| b["id"] == row["id"]));
+    let stranded_total = i64::try_from(stranded.len()).unwrap_or(i64::MAX);
+    blocked_rows.extend(stranded);
+    let node_counts = observation
+        .nodes
+        .iter()
+        .map(|count| {
+            (
+                count.node_id.clone(),
+                json!({"running": count.running, "queued_pinned": count.queued_pinned}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     let causes = summary
         .causes
         .iter()
@@ -353,8 +404,11 @@ pub async fn overview(
         "causes": causes,
         "running": running.rows.iter().map(|row| row_json(row, now_ms)).collect::<Vec<_>>(),
         "running_total": running.total,
-        "blocked": blocked.rows.iter().map(|row| row_json(row, now_ms)).collect::<Vec<_>>(),
-        "blocked_total": blocked.total,
+        "blocked": blocked_rows,
+        "blocked_total": blocked.total + stranded_total,
+        // Per-node counts, not capped rows: running by owner, queued only
+        // where the job is pinned or targeted to that node.
+        "nodes": node_counts,
         "finished": finished,
         "oldest_queued_ms": oldest,
         "overdue_manual": counts.iter().map(|count| count.overdue_manual).sum::<i64>(),
@@ -502,14 +556,14 @@ pub async fn retry(
 ) -> Result<Json<Value>, ApiError> {
     valid_id(&id)?;
     valid_id(&body.request_id)?;
-    if let Some(node_id) = &body.node_id {
-        committed_member(&state, node_id).await?;
-    }
     let job = state
         .store
         .background_job(&id)
         .await?
         .ok_or(ApiError::NotFound("background job"))?;
+    if let Some(node_id) = &body.node_id {
+        eligible_node(&state, node_id, job_kind(&job)).await?;
+    }
     retry_job(
         &state,
         admin.id,
@@ -521,27 +575,147 @@ pub async fn retry(
     .map(Json)
 }
 
-/// Refuse a node that is not a committed member of this cluster. A
+fn job_kind(job: &BackgroundJob) -> Option<plurx_core::store::background_jobs::JobKind> {
+    job.supported_payload().ok().map(|payload| payload.kind())
+}
+
+/// Refuse to pin work to a node that would never start it: not a committed
+/// member, being removed, in maintenance (it takes no new work), or a
+/// learner, which runs only artifact work and only while it is serving
+/// reads. `kind` is the job's kind when there is one job to place. A
 /// standalone server is its own only member.
-async fn committed_member(state: &AppState, node_id: &str) -> Result<(), ApiError> {
+async fn eligible_node(
+    state: &AppState,
+    node_id: &str,
+    kind: Option<plurx_core::store::background_jobs::JobKind>,
+) -> Result<(), ApiError> {
     if !valid_node_id(node_id) {
         return Err(ApiError::BadRequest("invalid node identity".into()));
     }
-    if node_id == state.node_id {
+    let Ok(status) = state.cluster.membership_status().await else {
+        return if node_id == state.node_id {
+            Ok(())
+        } else {
+            Err(ApiError::Conflict(
+                "The cluster roster is unavailable, so the node cannot be checked.".into(),
+            ))
+        };
+    };
+    if status.nodes.is_empty() && node_id == state.node_id {
         return Ok(());
     }
-    let member = state.cluster.membership_status().await.is_ok_and(|status| {
-        status
-            .nodes
-            .iter()
-            .any(|node| node.node_id == node_id && !node.removal_pending)
-    });
-    if member {
-        Ok(())
-    } else {
-        Err(ApiError::Conflict(
+    let Some(node) = status
+        .nodes
+        .iter()
+        .find(|node| node.node_id == node_id && !node.removal_pending)
+    else {
+        return Err(ApiError::Conflict(
             "That node is not a member of this cluster.".into(),
-        ))
+        ));
+    };
+    node_takes_work(node, kind).map_err(ApiError::Conflict)
+}
+
+/// Why `node` would never claim work of `kind`, in a plain sentence.
+fn node_takes_work(
+    node: &plurx_core::cluster::membership::ClusterNodeRecord,
+    kind: Option<plurx_core::store::background_jobs::JobKind>,
+) -> Result<(), String> {
+    let name = if node.hostname.is_empty() {
+        node.node_id.as_str()
+    } else {
+        node.hostname.as_str()
+    };
+    if node.maintenance {
+        return Err(format!(
+            "{name} is in maintenance and is not taking new work."
+        ));
+    }
+    if node.role == plurx_core::cluster::membership::NodeRole::Learner && !node.is_voter {
+        if !node.bounded_read_ready {
+            return Err(format!(
+                "{name} is a learner that is not serving, so it does not take background work."
+            ));
+        }
+        if kind.is_some_and(|kind| !kind.permits_artifact_execution()) {
+            return Err(format!(
+                "{name} is a learner; it runs only media preparation and analysis, not this kind of job."
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A pinned retry's answer names the node only when the job it created is
+/// pinned there now. A retry that joined existing work (`existing`) pinned
+/// nothing, so it names no node.
+async fn with_pinned_node(state: &AppState, mut outcome: Value) -> Result<Value, ApiError> {
+    if outcome["outcome"] != "accepted" {
+        return Ok(outcome);
+    }
+    let Some(job_id) = outcome["job_id"].as_str().map(str::to_owned) else {
+        return Ok(outcome);
+    };
+    let target = state
+        .store
+        .list_job_rows(JobListQuery {
+            state: Some(JobListState::Queued),
+            q: Some(job_id.clone()),
+            limit: 1,
+            now_ms: crate::state::clock_ms(),
+            ..Default::default()
+        })
+        .await?
+        .rows
+        .into_iter()
+        .find(|row| row.job.id == job_id)
+        .and_then(|row| row.target_node_id);
+    if let Some(target) = target {
+        outcome["node_id"] = json!(target);
+    }
+    Ok(outcome)
+}
+
+/// Queued rows pinned to a node that has stopped taking work (maintenance,
+/// or a learner that is not serving) are blocked: shown with a reason, the
+/// node that holds them up and a node that could take them. A node that left
+/// is already blocked by the store (`target_removed`).
+fn mark_stranded_pins(
+    rows: &mut [Value],
+    roster: Option<&[plurx_core::cluster::membership::ClusterNodeRecord]>,
+) {
+    let Some(nodes) = roster else {
+        return;
+    };
+    for row in rows.iter_mut() {
+        if row["state"] != "queued" || row["blocked"] == true {
+            continue;
+        }
+        let Some(target) = row["target_node_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let kind = row["kind"]
+            .as_str()
+            .and_then(|kind| serde_json::from_value(json!(kind)).ok());
+        let Some(node) = nodes.iter().find(|node| node.node_id == target) else {
+            continue;
+        };
+        if let Err(reason) = node_takes_work(node, kind) {
+            let suggested = nodes
+                .iter()
+                .find(|other| {
+                    other.node_id != target
+                        && !other.removal_pending
+                        && node_takes_work(other, kind).is_ok()
+                })
+                .map(|other| other.node_id.clone());
+            row["blocked"] = json!(true);
+            row["reason"] = json!(format!(
+                "It is set to run on a node that is not taking work: {reason} Run it on another node."
+            ));
+            row["refused_by"] = json!(target);
+            row["suggested_node"] = json!(suggested);
+        }
     }
 }
 
@@ -575,8 +749,9 @@ async fn retry_job(
             "only failed or cancelled work can be retried".into(),
         ));
     }
-    if node_id.is_some() {
+    if let Some(node_id) = node_id {
         placeable(job)?;
+        eligible_node(state, node_id, job_kind(job)).await?;
     }
     let payload = job
         .supported_payload()
@@ -707,6 +882,15 @@ async fn retry_job(
         EnqueueOutcome::QueueFull => Err(ApiError::Conflict(
             "durable queue is full; retry later".into(),
         )),
+        EnqueueOutcome::UserQuota => Err(ApiError::Conflict(
+            "this account has as much queued work as it may; retry later".into(),
+        )),
+        EnqueueOutcome::JobCancelling { .. } => Err(ApiError::Conflict(
+            "the earlier run is still stopping; retry in a moment".into(),
+        )),
+        EnqueueOutcome::DomainTerminal => Err(ApiError::Conflict(
+            "this work can no longer be produced; request new work from the file".into(),
+        )),
         _ => Err(ApiError::Conflict(
             "retry conflicts with the current work or request identity".into(),
         )),
@@ -751,11 +935,13 @@ pub async fn front(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunOnBody {
-    node_id: String,
+    /// The node to pin to; `null` clears a queued job's pin.
+    node_id: Option<String>,
 }
 
 /// `POST /api/v1/cluster/jobs/{id}/run-on`: a queued job is pinned so only
-/// that node claims it; a failed or cancelled one is retried pinned there.
+/// that node claims it (`node_id: null` unpins it); a failed or cancelled one
+/// is retried pinned there.
 pub async fn run_on(
     AdminUser(admin): AdminUser,
     State(state): State<AppState>,
@@ -763,18 +949,20 @@ pub async fn run_on(
     Json(body): Json<RunOnBody>,
 ) -> Result<Json<Value>, ApiError> {
     valid_id(&id)?;
-    committed_member(&state, &body.node_id).await?;
     let job = state
         .store
         .background_job(&id)
         .await?
         .ok_or(ApiError::NotFound("background job"))?;
+    if let Some(node_id) = &body.node_id {
+        eligible_node(&state, node_id, job_kind(&job)).await?;
+    }
     placeable(&job)?;
-    match job.state {
-        JobState::Queued => {
+    match (job.state, body.node_id) {
+        (JobState::Queued, node_id) => {
             if !state
                 .store
-                .pin_background_job(&id, &body.node_id, crate::state::clock_ms())
+                .pin_background_job(&id, node_id.as_deref(), crate::state::clock_ms())
                 .await?
             {
                 return Err(ApiError::Conflict(
@@ -784,23 +972,27 @@ pub async fn run_on(
             tracing::info!(
                 job_id = id,
                 user_id = admin.id,
-                node_id = body.node_id,
-                "queued job pinned to a node"
+                node_id = node_id.as_deref().unwrap_or("any"),
+                "queued job placement changed"
             );
-            Ok(Json(
-                json!({"id": id, "outcome": "pinned", "node_id": body.node_id}),
+            Ok(Json(match node_id {
+                Some(node_id) => json!({"id": id, "outcome": "pinned", "node_id": node_id}),
+                None => json!({"id": id, "outcome": "unpinned"}),
+            }))
+        }
+        (JobState::Failed | JobState::Cancelled, Some(node_id)) => {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let outcome = retry_job(&state, admin.id, &job, &request_id, Some(&node_id)).await?;
+            Ok(Json(with_pinned_node(&state, outcome).await?))
+        }
+        (JobState::Failed | JobState::Cancelled, None) => Err(ApiError::Conflict(
+            "Only queued work can be unpinned.".into(),
+        )),
+        (JobState::Running | JobState::Cancelling | JobState::Succeeded, _) => {
+            Err(ApiError::Conflict(
+                "Only queued, failed or cancelled work can be sent to a node.".into(),
             ))
         }
-        JobState::Failed | JobState::Cancelled => {
-            let request_id = uuid::Uuid::new_v4().to_string();
-            let mut outcome =
-                retry_job(&state, admin.id, &job, &request_id, Some(&body.node_id)).await?;
-            outcome["node_id"] = json!(body.node_id);
-            Ok(Json(outcome))
-        }
-        JobState::Running | JobState::Cancelling | JobState::Succeeded => Err(ApiError::Conflict(
-            "Only queued, failed or cancelled work can be sent to a node.".into(),
-        )),
     }
 }
 
@@ -866,10 +1058,13 @@ pub async fn retry_cause(
         return Err(ApiError::BadRequest("invalid error code".into()));
     }
     if let Some(node_id) = &body.node_id {
-        committed_member(&state, node_id).await?;
+        eligible_node(&state, node_id, None).await?;
     }
     let now_ms = crate::state::clock_ms();
-    let (mut retried, mut skipped, mut offset) = (0_usize, 0_usize, 0_usize);
+    let (mut retried, mut existing, mut skipped) = (0_usize, 0_usize, 0_usize);
+    // Keyset over (updated_at_ms, id): a retry can touch the rows behind
+    // it, and an offset would then skip or repeat jobs.
+    let mut after = None;
     loop {
         let page = state
             .store
@@ -878,7 +1073,10 @@ pub async fn retry_cause(
                 group: Some(body.group.clone()),
                 error_code: Some(body.code.clone()),
                 updated_after_ms: Some(now_ms - JOB_CAUSE_WINDOW_MS),
-                offset,
+                // A failed job whose retry is already queued or running is
+                // not retried again by a second click.
+                without_live_retry: true,
+                after: after.clone(),
                 limit: 100,
                 now_ms,
                 ..Default::default()
@@ -891,7 +1089,7 @@ pub async fn retry_cause(
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if retried + skipped >= RETRY_CAUSE_LIMIT {
+            if retried + existing + skipped >= RETRY_CAUSE_LIMIT {
                 break;
             }
             if !kind_supports_retry(kind) {
@@ -908,6 +1106,7 @@ pub async fn retry_cause(
             )
             .await
             {
+                Ok(outcome) if outcome["outcome"] == "existing" => existing += 1,
                 Ok(_) => retried += 1,
                 Err(error) => {
                     tracing::debug!(job_id = row.job.id, ?error, "cause retry skipped a job");
@@ -915,12 +1114,19 @@ pub async fn retry_cause(
                 }
             }
         }
-        match page.next_offset {
-            Some(next) if retried + skipped < RETRY_CAUSE_LIMIT => offset = next,
-            _ => break,
+        let more = page.next_offset.is_some();
+        after = page
+            .rows
+            .last()
+            .map(|row| plurx_core::store::background_jobs::JobListCursor {
+                updated_at_ms: row.job.updated_at_ms,
+                id: row.job.id.clone(),
+            });
+        if !more || after.is_none() || retried + existing + skipped >= RETRY_CAUSE_LIMIT {
+            break;
         }
     }
-    let note = match (retried, skipped) {
+    let note = match (retried + existing, skipped) {
         (0, 0) => "No failed jobs match this cause any more.".to_owned(),
         (retried, 0) => format!("Retried {retried} failed job{}.", plural(retried)),
         (0, skipped) => format!(
@@ -937,11 +1143,12 @@ pub async fn retry_cause(
         group = body.group,
         code = body.code,
         retried,
+        existing,
         skipped,
         "failure cause retried"
     );
     Ok(Json(
-        json!({"retried": retried, "skipped": skipped, "note": note}),
+        json!({"retried": retried, "existing": existing, "skipped": skipped, "note": note}),
     ))
 }
 
@@ -1014,4 +1221,71 @@ pub async fn replace_storage_domains(
         "pending": domains.pending, "waiting_on": domains.waiting_on,
         "waiting_total": domains.waiting_total}),
     ))
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::{mark_stranded_pins, node_takes_work};
+    use plurx_core::cluster::membership::ClusterNodeRecord;
+    use plurx_core::store::background_jobs::JobKind;
+    use serde_json::json;
+
+    fn node(
+        id: &str,
+        role: &str,
+        voter: bool,
+        ready: bool,
+        maintenance: bool,
+    ) -> ClusterNodeRecord {
+        serde_json::from_value(json!({
+            "node_id": id, "hostname": id, "advertised_host": id, "raft_id": 1,
+            "role": role, "is_voter": voter, "is_leader": false, "reachable": true,
+            "last_seen_at": 0, "removal_pending": false, "bounded_read_ready": ready,
+            "maintenance": maintenance,
+        }))
+        .expect("node record")
+    }
+
+    /// A pin must not strand work: a node in maintenance, a learner that
+    /// never serves and a learner for a kind it cannot run are refused.
+    #[test]
+    fn a_pin_is_refused_to_a_node_that_will_not_claim_it() {
+        let voter = node("voter", "voter", true, true, false);
+        let draining = node("draining", "voter", true, true, true);
+        let idle_learner = node("idle", "learner", false, false, false);
+        let learner = node("learner", "learner", false, true, false);
+        assert!(node_takes_work(&voter, Some(JobKind::LibraryScan)).is_ok());
+        assert!(
+            node_takes_work(&draining, None).is_err_and(|reason| reason.contains("maintenance"))
+        );
+        assert!(
+            node_takes_work(&idle_learner, Some(JobKind::FragmentIndexBuild))
+                .is_err_and(|reason| reason.contains("not serving"))
+        );
+        assert!(node_takes_work(&learner, Some(JobKind::LibraryScan))
+            .is_err_and(|reason| reason.contains("not this kind")));
+        assert!(node_takes_work(&learner, Some(JobKind::FragmentIndexBuild)).is_ok());
+    }
+
+    /// A queued job pinned to a node that stopped taking work shows as
+    /// blocked, naming the node and one that could run it.
+    #[test]
+    fn a_queued_pin_to_a_node_in_maintenance_shows_as_blocked() {
+        let nodes = vec![
+            node("draining", "voter", true, true, true),
+            node("voter", "voter", true, true, false),
+        ];
+        let mut rows = vec![
+            json!({"state": "queued", "kind": "library_scan", "blocked": false, "target_node_id": "draining"}),
+            json!({"state": "queued", "kind": "library_scan", "blocked": false, "target_node_id": "voter"}),
+        ];
+        mark_stranded_pins(&mut rows, Some(&nodes));
+        assert_eq!(rows[0]["blocked"], true);
+        assert_eq!(rows[0]["refused_by"], "draining");
+        assert_eq!(rows[0]["suggested_node"], "voter");
+        assert!(rows[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("maintenance")));
+        assert_eq!(rows[1]["blocked"], false, "a working node's pin is fine");
+    }
 }

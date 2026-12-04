@@ -1121,8 +1121,17 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
         // A replay finds the same pinned job.
         assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1005, Some("node-b")).await.expect("replay"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id), "{backend}");
         // Moving it: pin elsewhere and put it at the front.
-        assert!(store.pin_background_job(&job_id, "node-a", 1006).await.expect("pin"), "{backend}");
+        assert!(store.pin_background_job(&job_id, Some("node-a"), 1006).await.expect("pin"), "{backend}");
         assert_eq!(listed("node-a").await, std::slice::from_ref(&job_id), "{backend}");
+        // A replay after the move answers with the same job and never pins
+        // it back where the original request asked.
+        assert!(matches!(store.retry_background_job(&original_id, &request_id, user_id, 1006, Some("node-b")).await.expect("replay after move"), Some(EnqueueOutcome::Existing { job_id: replay, .. }) if replay == job_id), "{backend}");
+        assert_eq!(listed("node-a").await, std::slice::from_ref(&job_id), "{backend}: the move stands");
+        assert!(listed("node-b").await.is_empty(), "{backend}: not re-pinned");
+        // Unpinning hands it back to every node.
+        assert!(store.pin_background_job(&job_id, None, 1006).await.expect("unpin"), "{backend}");
+        assert_eq!(listed("node-b").await, std::slice::from_ref(&job_id), "{backend}: unpinned");
+        assert!(store.pin_background_job(&job_id, Some("node-a"), 1006).await.expect("pin again"), "{backend}");
         assert_eq!(store.front_background_job(&job_id, 1006).await.expect("front"), FrontOutcome::Fronted, "{backend}");
         let page = store
             .list_job_rows(JobListQuery {
@@ -1142,6 +1151,11 @@ async fn background_retry_pins_to_one_node_in_its_enqueue() {
         assert_eq!(row.item_id, Some(file.item_id), "{backend}");
         let overview = store.job_overview(1007).await.expect("overview");
         assert!(overview.kinds.iter().any(|kind| kind.kind == "transcode_prepare" && kind.queued == 1), "{backend}");
+        assert_eq!(
+            overview.nodes,
+            vec![NodeJobCount { node_id: "node-a".into(), running: 0, queued_pinned: 1 }],
+            "{backend}: per-node counts"
+        );
     }).await;
 }
 

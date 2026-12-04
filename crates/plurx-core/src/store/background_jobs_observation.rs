@@ -359,23 +359,50 @@ pub fn job_pause_key(group: Option<&str>) -> String {
     format!("jobs.paused.{}", group.unwrap_or("all"))
 }
 
-/// True while the group of the job kind `$kind`, or all background work, is
-/// paused. Every claim refuses such a job; work already running finishes.
+/// The waiter consumer kinds that are a viewer waiting on playback; the
+/// `playback` requester of [`REQUESTED_BY_SQL`].
+macro_rules! playback_consumer_kinds_sql {
+    () => {
+        "('media_session','playback_fragment','playback_qualification','native_fel_head')"
+    };
+}
+pub(crate) use playback_consumer_kinds_sql;
+
+/// True while the group of the job `$job` (a table alias), or all
+/// background work, is paused. Every claim refuses such a job; work already
+/// running finishes.
+///
+/// A pause never holds up playback: a job at urgent priority (3 or more) or
+/// one a viewer is waiting on (a pending playback waiter) is never paused.
 macro_rules! job_paused_sql {
-    ($kind:literal) => {
+    ($job:literal, $kind:literal) => {
         concat!(
-            "EXISTS (SELECT 1 FROM settings WHERE settings.key IN ('jobs.paused.all', 'jobs.paused.' || ",
+            "(", $job, ".priority < 3 AND NOT EXISTS (SELECT 1 FROM background_job_waiters paused_viewer",
+            " WHERE paused_viewer.job_id = ", $job, ".id AND paused_viewer.state = 'pending'",
+            " AND paused_viewer.consumer_kind IN ",
+            $crate::store::background_jobs_observation::playback_consumer_kinds_sql!(),
+            ") AND EXISTS (SELECT 1 FROM settings WHERE settings.key IN ('jobs.paused.all', 'jobs.paused.' || ",
             $crate::store::background_jobs_observation::job_group_sql!($kind),
-            ") AND settings.value = 'true')"
+            ") AND settings.value = 'true'))"
         )
     };
 }
 pub(crate) use job_paused_sql;
 
-/// The analysis lane (`analysis_requests`) is the `analysis` group: its
-/// claims refuse while that group, or all work, is paused.
-pub(crate) const ANALYSIS_LANE_UNPAUSED_SQL: &str = "NOT EXISTS (SELECT 1 FROM settings \
-     WHERE settings.key IN ('jobs.paused.all', 'jobs.paused.analysis') AND settings.value = 'true')";
+/// The analysis lane (`analysis_requests`, alias `request`) is the
+/// `analysis` group: its claims refuse while that group, or all work, is
+/// paused, except a request a viewer is waiting on (a live playback-analysis
+/// waiter, or `foreground` priority). Every analysis claim path uses this.
+pub(crate) fn analysis_lane_unpaused_sql(request: &str, now: &str) -> String {
+    format!(
+        "(NOT EXISTS (SELECT 1 FROM settings \
+           WHERE settings.key IN ('jobs.paused.all', 'jobs.paused.analysis') AND settings.value = 'true') \
+         OR {request}.priority = 'foreground' \
+         OR ({request}.component = 'fragment_index' AND EXISTS (SELECT 1 FROM background_job_waiters paused_viewer \
+           WHERE paused_viewer.request_scope = 'playback-analysis' AND paused_viewer.job_id = {request}.request_id \
+             AND paused_viewer.state = 'pending' AND paused_viewer.deadline_ms > {now})))"
+    )
+}
 
 /// Pace looks back this far: a group's succeeded attempts in the last 15
 /// minutes, divided by 15, is its pace per minute.
@@ -455,6 +482,26 @@ pub struct JobOverviewObservation {
     pub kinds: Vec<KindQueueObservation>,
     pub attempts: Vec<KindAttemptWindow>,
     pub causes: Vec<FailureCause>,
+    /// Per-node counts (not capped rows).
+    #[serde(default)]
+    pub nodes: Vec<NodeJobCount>,
+}
+
+/// One node's share of the queue: jobs it is running (by owner), and queued
+/// jobs pinned or targeted to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeJobCount {
+    pub node_id: String,
+    pub running: i64,
+    pub queued_pinned: i64,
+}
+
+/// Where the next page of an `updated_at_ms DESC, id` listing starts: the
+/// last row of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobListCursor {
+    pub updated_at_ms: i64,
+    pub id: String,
 }
 
 /// One group's queue and pace. `pace_per_min` is `completed_window`, the
@@ -808,6 +855,14 @@ pub struct JobListQuery {
     pub error_code: Option<String>,
     /// Only rows last updated after this time.
     pub updated_after_ms: Option<i64>,
+    /// Keyset continuation for listings ordered by `updated_at_ms DESC, id`
+    /// (every state but the claim-ordered ones); rows strictly after it.
+    #[serde(default)]
+    pub after: Option<JobListCursor>,
+    /// Leave out jobs that an administrator retry is already replacing: a
+    /// pending `admin_retry` interest whose job is queued or running.
+    #[serde(default)]
+    pub without_live_retry: bool,
     pub offset: usize,
     pub limit: usize,
     pub now_ms: i64,
@@ -933,6 +988,15 @@ pub(super) fn job_list_sql(state: Option<JobListState>, front: &str) -> String {
       OR COALESCE(job.last_error_code, 'unknown') = json_extract($1, '$.error_code'))
     AND (json_extract($1, '$.updated_after_ms') IS NULL
       OR job.updated_at_ms > json_extract($1, '$.updated_after_ms'))
+    AND (json_extract($1, '$.after') IS NULL
+      OR job.updated_at_ms < json_extract($1, '$.after.updated_at_ms')
+      OR (job.updated_at_ms = json_extract($1, '$.after.updated_at_ms')
+        AND job.id > json_extract($1, '$.after.id')))
+    AND (json_extract($1, '$.without_live_retry') = 0 OR NOT EXISTS (
+      SELECT 1 FROM background_job_waiters retry JOIN background_jobs successor ON successor.id = retry.job_id
+      WHERE retry.consumer_kind = 'admin_retry' AND retry.consumer_ref = job.id
+        AND retry.state IN ('pending','awaiting_hydration')
+        AND successor.state IN ('queued','running','cancelling')))
 ), matching AS (
   SELECT listed.*, COUNT(*) OVER () AS x_total, {position} AS x_position FROM listed
   WHERE {blocked_only}

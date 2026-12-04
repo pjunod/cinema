@@ -243,6 +243,81 @@ fn publish(
     }
 }
 
+/// The analysis lane honours the Activity page's pause: a paused `analysis`
+/// group (or all work) refuses the coordination claim of background analysis
+/// and admits it again on resume, while a request a viewer is waiting on
+/// (`foreground`) is never held.
+#[tokio::test]
+async fn a_paused_analysis_group_refuses_the_coordination_claim_except_for_a_viewer() {
+    use super::SettingsStore;
+    for priority in ["normal", "foreground"] {
+        let dir = tempfile::tempdir().expect("directory");
+        let path = dir.path().join("plurx.db");
+        let store = SqliteStore::open(&path).expect("store");
+        rusqlite::Connection::open(&path)
+            .expect("seed")
+            .execute_batch(
+                "INSERT INTO libraries (id, name, kind, paths, anime) VALUES (1, 'Films', 'movies', '[\"/films\"]', 0);
+                 INSERT INTO items (id, library_id, kind, title, sort_title) VALUES (10, 1, 'movie', 'Film', 'film');
+                 INSERT INTO files (id, item_id, path, size, mtime) VALUES (100, 10, '/films/film.mkv', 4096, 77);",
+            )
+            .expect("seed catalogue");
+        let source = source();
+        let request = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                file_id: 100,
+                source_size: 4096,
+                source_mtime: 77,
+                component: "fragment_index".into(),
+                pipeline_version: source.pipeline_marker(),
+                video_identity: source.video_marker(),
+                requested_generation: source.requested_generation.clone(),
+                priority: priority.into(),
+                trigger: "background".into(),
+                force_rebuild: false,
+                target_node_id: NODE.into(),
+                not_before_ms: NOW - 10,
+                created_at_ms: NOW - 10,
+            })
+            .await
+            .expect("coordination request");
+        store
+            .establish_analysis_coordination(&request.request_id, source.clone(), NOW - 5)
+            .await
+            .expect("establish")
+            .expect("role");
+        let claim = |at: i64| {
+            store.claim_analysis_coordination(
+                &request.request_id,
+                source.clone(),
+                NODE,
+                request.fence,
+                at,
+                at + 600_000,
+            )
+        };
+        store
+            .put_setting(&job_pause_key(Some("analysis")), "true")
+            .await
+            .expect("pause");
+        let paused = claim(NOW - 1).await.expect("claim while paused");
+        if priority == "foreground" {
+            assert!(paused.is_some(), "a viewer's analysis is never paused");
+            continue;
+        }
+        assert!(paused.is_none(), "background analysis waits while paused");
+        store
+            .put_setting(&job_pause_key(Some("analysis")), "false")
+            .await
+            .expect("resume");
+        assert!(
+            claim(NOW).await.expect("claim after resume").is_some(),
+            "resumed analysis is claimed"
+        );
+    }
+}
+
 /// An admitted copy build can publish and release its slot even when unrelated
 /// maintenance has filled all remaining slots during the build.
 #[tokio::test]

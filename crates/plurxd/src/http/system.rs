@@ -6520,6 +6520,15 @@ pub async fn activity_detail(
         response["workers"] =
             serde_json::to_value(workers).map_err(|error| ApiError::Internal(error.to_string()))?;
     }
+    // Topology is operator detail: which node runs what, and which leads. A
+    // household reader sees its rows, not the machines behind them.
+    if !user.0.is_admin {
+        if let Some(object) = response.as_object_mut() {
+            for key in ["nodes", "local_node_id", "leader_node_id"] {
+                object.remove(key);
+            }
+        }
+    }
     Ok(Json(response))
 }
 

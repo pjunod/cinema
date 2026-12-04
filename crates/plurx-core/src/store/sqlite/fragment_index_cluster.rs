@@ -888,7 +888,10 @@ impl ClusterFragmentIndexStore for SqliteStore {
         }
         let component = mode.component_clause();
         // The analysis lane is the `analysis` group: a pause stops new claims.
-        let unpaused = super::super::background_jobs_observation::ANALYSIS_LANE_UNPAUSED_SQL;
+        let unpaused = super::super::background_jobs_observation::analysis_lane_unpaused_sql(
+            "analysis_requests",
+            "?3",
+        );
         let excluded = super::super::fragment_index_cluster::analysis_claim_exclusions_json(
             excluded_video_identities,
         )?;

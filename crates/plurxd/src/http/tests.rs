@@ -8897,6 +8897,25 @@ async fn activity_job_controls_front_pin_pause_and_overview() {
     assert_eq!(library["eta_ms"], Value::Null);
     assert_eq!(overview["churn"]["window_ms"], 300_000);
     assert_eq!(overview["oldest_queued_ms"]["library"], now_ms);
+    assert_eq!(
+        overview["nodes"][state.node_id.as_str()],
+        json!({"running": 0, "queued_pinned": 1}),
+        "per-node counts: {overview}"
+    );
+    // Unpinning hands the job back to every node.
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "unpinned");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview["nodes"], json!({}), "nothing pinned: {overview}");
     let (status, body) = call(
         &app,
         post(
@@ -11033,7 +11052,11 @@ async fn activity_requires_auth_and_reports_idle() {
             // their keys are in the base payload rather than behind the
             // clustered branch.
             "dvr",
+            // Topology for an admin only; a household reader gets none.
+            "leader_node_id",
             "live_tv",
+            "local_node_id",
+            "nodes",
             "offline",
             // This node's own child processes, for an admin only (plan
             // P-02 §3.2); node-local, so not a clustered-only field.
@@ -11095,6 +11118,14 @@ async fn activity_requires_auth_and_reports_idle() {
         viewer_detail.get("workers").is_none(),
         "worker capacity and process observations remain admin-only"
     );
+    for key in ["nodes", "local_node_id", "leader_node_id"] {
+        assert!(
+            viewer_detail.get(key).is_none(),
+            "{key}: cluster topology is an operator view"
+        );
+    }
+    let (_, admin_detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    assert!(admin_detail["nodes"].is_object() && admin_detail["local_node_id"].is_string());
 }
 
 // The gap this closes: a producer pass holds an encoder for up to six

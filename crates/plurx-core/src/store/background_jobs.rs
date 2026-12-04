@@ -28,9 +28,10 @@ pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
     job_group, job_pause_key, kind_supports_retry, summarize_activity, ActivitySummary,
     BlockedFacts, CauseActivity, FailureCause, FinishedActivity, FinishedAttempt, GroupActivity,
-    JobChurn, JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation,
-    KindAttemptWindow, KindQueueObservation, JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS,
-    JOB_FINISHED_WINDOW_MS, JOB_GROUPS, JOB_PACE_WINDOW_MS,
+    JobChurn, JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState,
+    JobOverviewObservation, KindAttemptWindow, KindQueueObservation, NodeJobCount,
+    JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
+    JOB_PACE_WINDOW_MS,
 };
 use super::background_jobs_observation::{
     job_list_sql, job_paused_sql, kind_queue_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, CAUSES_SQL,
@@ -1016,7 +1017,7 @@ macro_rules! claim_state {
         concat!(
             r#"(target_node_id IS NULL OR target_node_id = json_extract($1, '$.node_id'))
   AND NOT "#,
-            job_paused_sql!("background_jobs.kind"),
+            job_paused_sql!("background_jobs", "background_jobs.kind"),
             r#"
   AND (state = 'queued' OR (state = 'running' AND lease_expires_ms <= json_extract($1, '$.now_ms')))
   AND (retry_deadline_ms = 0 OR retry_deadline_ms > json_extract($1, '$.now_ms'))
@@ -1367,7 +1368,7 @@ fn candidate_listing_sql(admission: &str, front: bool) -> String {
     } else {
         "0"
     };
-    let paused = job_paused_sql!("job.kind");
+    let paused = job_paused_sql!("job", "job.kind");
     format!(
         r#"WITH selection AS (
                 SELECT COALESCE(json_extract($1, '$.after.selected_at_ms'), json_extract($1, '$.now_ms')) AS selected_at_ms
@@ -1571,13 +1572,48 @@ async fn claim_attempt<T: QueueSql + ?Sized>(
             true,
         )
         .await?;
+    let outcome = match rows.first() {
+        Some(row) => ClaimOutcome::Claimed { job: decode(row)? },
+        None => ClaimOutcome::Contended,
+    };
+    if let ClaimOutcome::Claimed { job } = &outcome {
+        clear_front(store, &job.id).await;
+    }
     Ok(ClaimAttempt {
-        outcome: match rows.first() {
-            Some(row) => ClaimOutcome::Claimed { job: decode(row)? },
-            None => ClaimOutcome::Contended,
-        },
+        outcome,
         path: ClaimPath::Proposed,
     })
+}
+
+/// "Move to front" puts a job first once, for its next start: the claim that
+/// starts it takes it off the front. Without this a fronted job that yields,
+/// retries or loses its lease would stay ranked above playback forever (the
+/// row is otherwise removed only with the job). Best effort: a failed delete
+/// leaves the job fronted until its next claim clears it.
+async fn clear_front<T: QueueSql + ?Sized>(store: &T, job_id: &str) {
+    if !matches!(
+        store.enhancement_admin_priority_schema_ready().await,
+        Ok(true)
+    ) {
+        return;
+    }
+    let body = match encode(&serde_json::json!({"id": job_id})) {
+        Ok(body) => body,
+        Err(_) => return,
+    };
+    if let Err(error) = store
+        .queue_sql(
+            "DELETE FROM background_job_admin_priorities WHERE job_id = json_extract($1, '$.id') \
+             RETURNING 'true' AS result_json"
+                .into(),
+            body,
+            true,
+            true,
+        )
+        .await
+    {
+        tracing::debug!(%error, job_id, "clearing a claimed job's front position");
+    }
 }
 
 const RENEW_SQL: &str = r#"
@@ -3044,33 +3080,45 @@ const FRONT_JOB_SQL: &str = r#"INSERT INTO background_job_admin_priorities(job_i
        AND w.state='pending' AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract($1,'$.now_ms')))
    ON CONFLICT(job_id) DO NOTHING RETURNING 'true' AS result_json"#;
 
-/// Pins a queued job to one node; returns a row when it did.
+/// Pins a queued job to one node, or clears its pin (`node_id` null);
+/// returns a row when it did. A job whose payload names its own node keeps
+/// it, and a node that has left the cluster is never pinned to.
 const PIN_JOB_SQL: &str = r#"UPDATE background_jobs SET target_node_id = json_extract($1, '$.node_id'),
     revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
   WHERE id = json_extract($1, '$.id') AND state = 'queued' AND revision < 9223372036854775807
+    AND json_extract(payload_json, '$.target_node_id') IS NULL
+    AND (json_extract($1, '$.node_id') IS NULL OR NOT EXISTS (SELECT 1 FROM settings
+      WHERE key = 'internal.cluster_job_owner_removed.' || json_extract($1, '$.node_id')))
   RETURNING 'true' AS result_json"#;
 
-/// Pins the job a retry's waiter (`scope`, `request_id`) is attached to, in
-/// that enqueue's own transaction. The enqueue trigger deletes its command
-/// row, so the waiter is the durable record of which job the retry joined.
-const PIN_ENQUEUED_JOB_SQL: &str = r#"UPDATE background_jobs SET target_node_id = json_extract($1, '$.node_id'),
-    revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
-  WHERE id = (SELECT job_id FROM background_job_waiters
-      WHERE request_scope = json_extract($1, '$.scope') AND request_id = json_extract($1, '$.request_id'))
-    AND state = 'queued' AND revision < 9223372036854775807"#;
+/// Per-node job counts for the overview: running by owner, queued only where
+/// the job is pinned or targeted to the node.
+const NODE_JOB_COUNTS_SQL: &str = r#"SELECT json_object('node_id', node_id,
+    'running', SUM(running), 'queued_pinned', SUM(queued)) AS result_json
+  FROM (SELECT owner_node_id AS node_id, 1 AS running, 0 AS queued FROM background_jobs
+      WHERE state = 'running' AND owner_node_id IS NOT NULL
+    UNION ALL
+    SELECT COALESCE(target_node_id, json_extract(payload_json, '$.target_node_id')), 0, 1
+      FROM background_jobs WHERE state = 'queued'
+        AND COALESCE(target_node_id, json_extract(payload_json, '$.target_node_id')) IS NOT NULL)
+  GROUP BY node_id ORDER BY node_id LIMIT json_extract($1, '$.node_limit')"#;
 
-/// The verdict of a pinned retry, read back from its waiter: `accepted` when
-/// the waiter joined the job this enqueue created, `existing` when it joined
-/// an earlier one (a replay, or work already queued for the same source).
-const PINNED_RETRY_VERDICT_SQL: &str = r#"SELECT CASE WHEN waiter.job_id = json_extract($1, '$.id')
-    THEN json_object('outcome', 'accepted', 'job_id', waiter.job_id,
-      'receipt_expires_ms', waiter.receipt_expires_ms)
-    ELSE json_object('outcome', 'existing', 'job_id', waiter.job_id,
-      'receipt_expires_ms', waiter.receipt_expires_ms,
-      'cancelled', json(CASE WHEN job.state = 'cancelled' THEN 'true' ELSE 'false' END)) END AS result_json
-  FROM background_job_waiters waiter LEFT JOIN background_jobs job ON job.id = waiter.job_id
-  WHERE waiter.request_scope = json_extract($1, '$.scope')
-    AND waiter.request_id = json_extract($1, '$.request_id')"#;
+/// How long a pinned retry's new job is held unclaimable while its pin is
+/// written. The pin releases it at once; the bound only matters if the pin
+/// never lands, and then the job runs unpinned instead of stranding.
+const PINNED_RETRY_HOLD_MS: i64 = 60_000;
+
+/// Pins and releases the job a pinned retry's enqueue just created: `id` is
+/// that enqueue's own job id, and the retry's waiter (`scope`, `request_id`)
+/// must be attached to it. Clears the admission hold on job and waiter.
+const PIN_ENQUEUED_JOB_SQL: &str = r#"UPDATE background_jobs SET target_node_id = json_extract($1, '$.node_id'),
+    not_before_ms = json_extract($1, '$.now_ms'),
+    revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
+  WHERE id = json_extract($1, '$.id')
+    AND id = (SELECT job_id FROM background_job_waiters
+      WHERE request_scope = json_extract($1, '$.scope') AND request_id = json_extract($1, '$.request_id'))
+    AND state = 'queued' AND target_node_id IS NULL AND revision < 9223372036854775807
+  RETURNING 'true' AS result_json"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PrioritizedEnhancementJob {
@@ -4063,14 +4111,15 @@ pub trait BackgroundJobStore: Send + Sync {
     /// candidate listing. Interests, leases and placement are unchanged.
     async fn front_background_job(&self, id: &str, now_ms: i64)
         -> Result<FrontOutcome, StoreError>;
-    /// Pin a queued job so only `node_id` claims it: the job's
-    /// `target_node_id`, which every claim and listing already filters on.
-    /// False when the job is not queued. The caller refuses a job whose
-    /// payload names its own execution node.
+    /// Pin a queued job so only `node_id` claims it (the job's
+    /// `target_node_id`, which every claim and listing already filters on),
+    /// or clear its pin with `None`. Refuses (returns `false`) a job that is
+    /// no longer queued, one whose payload names its node, and a pin to a
+    /// node that has left the cluster.
     async fn pin_background_job(
         &self,
         id: &str,
-        node_id: &str,
+        node_id: Option<&str>,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     /// The Activity overview's bounded history reads.
@@ -5888,10 +5937,13 @@ LIMIT 1
     async fn pin_background_job(
         &self,
         id: &str,
-        node_id: &str,
+        node_id: Option<&str>,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
-        if uuid::Uuid::parse_str(id).is_err() || !identifier(node_id) || now_ms < 0 {
+        if uuid::Uuid::parse_str(id).is_err()
+            || node_id.is_some_and(|node| !identifier(node))
+            || now_ms < 0
+        {
             return Err(invalid("invalid job placement request"));
         }
         Ok(!self
@@ -5915,6 +5967,7 @@ LIMIT 1
             "finished_after_ms": now_ms - JOB_FINISHED_WINDOW_MS,
             "pace_after_ms": now_ms - JOB_PACE_WINDOW_MS,
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
+            "node_limit": 128,
         }))?;
         let kinds = self
             .queue_sql(kind_queue_sql(), body.clone(), false, false)
@@ -5923,9 +5976,16 @@ LIMIT 1
             .queue_sql(ATTEMPT_WINDOW_SQL.into(), body.clone(), false, false)
             .await?;
         let causes = self
-            .queue_sql(CAUSES_SQL.into(), body, false, false)
+            .queue_sql(CAUSES_SQL.into(), body.clone(), false, false)
+            .await?;
+        let nodes = self
+            .queue_sql(NODE_JOB_COUNTS_SQL.into(), body, false, false)
             .await?;
         Ok(JobOverviewObservation {
+            nodes: nodes
+                .iter()
+                .map(|row| decode(row))
+                .collect::<Result<_, _>>()?,
             kinds: kinds
                 .iter()
                 .map(|row| decode(row))
@@ -6805,44 +6865,43 @@ LIMIT 1
         }
         let mut body = enqueue_body(self, &request).await?;
         body["retry_of"] = job_id.into();
-        let Some(node_id) = target_node_id else {
-            let rows = self
-                .queue_sql(ENQUEUE_SQL.into(), encode(&body)?, true, true)
-                .await?;
-            return Ok(Some(decode(
-                rows.first()
-                    .ok_or_else(|| invalid("missing retry verdict"))?,
-            )?));
-        };
-        // Enqueue and pin in one transaction, so no node can claim the job
-        // unpinned in between; a transaction statement returns no rows, so
-        // the verdict is read back from the retry's waiter.
-        let enqueue = ENQUEUE_SQL
-            .trim_end()
-            .strip_suffix("RETURNING result_json")
-            .ok_or_else(|| invalid("enqueue statement shape"))?;
-        let waiter = serde_json::json!({"scope": request.request.scope,
-            "request_id": request.request.request_id, "id": request.id,
-            "node_id": node_id, "now_ms": now_ms});
-        self.queue_transaction(vec![
-            (enqueue.to_owned(), encode(&body)?),
-            (PIN_ENQUEUED_JOB_SQL.to_owned(), encode(&waiter)?),
-        ])
-        .await?;
+        if target_node_id.is_some() {
+            // A pinned retry is admitted held: a job this enqueue creates is
+            // not claimable until the pin below releases it, so no node can
+            // take it unpinned in between. The hold is bounded; should the
+            // pin never land, the job runs unpinned rather than stranding.
+            body["not_before_ms"] = now_ms.saturating_add(PINNED_RETRY_HOLD_MS).into();
+        }
+        // The ordinary admission: its verdict carries the specific refusal
+        // (source changed, queue full, ...) and a replay's original answer.
         let rows = self
-            .queue_sql(
-                PINNED_RETRY_VERDICT_SQL.into(),
-                encode(&waiter)?,
-                false,
-                true,
-            )
+            .queue_sql(ENQUEUE_SQL.into(), encode(&body)?, true, true)
             .await?;
-        // No waiter: admission refused the enqueue (queue full, quota,
-        // source changed); the transaction recorded nothing to report.
-        Ok(Some(match rows.first() {
-            Some(row) => decode(row)?,
-            None => EnqueueOutcome::Conflict,
-        }))
+        let outcome: EnqueueOutcome = decode(
+            rows.first()
+                .ok_or_else(|| invalid("missing retry verdict"))?,
+        )?;
+        let Some(node_id) = target_node_id else {
+            return Ok(Some(outcome));
+        };
+        // Pin only the job this enqueue created. A retry that joined an
+        // existing job (discovery's, a viewer's) leaves its placement alone,
+        // and a replay of the same request, whose fresh `request.id` names no
+        // job, never re-pins what an administrator may have moved since.
+        if let EnqueueOutcome::Accepted { job_id, .. } = &outcome {
+            if *job_id == request.id {
+                self.queue_sql(
+                    PIN_ENQUEUED_JOB_SQL.to_owned(),
+                    encode(&serde_json::json!({"scope": request.request.scope,
+                        "request_id": request.request.request_id, "id": request.id,
+                        "node_id": node_id, "now_ms": now_ms}))?,
+                    true,
+                    true,
+                )
+                .await?;
+            }
+        }
+        Ok(Some(outcome))
     }
 
     async fn enqueue_job_fenced(
