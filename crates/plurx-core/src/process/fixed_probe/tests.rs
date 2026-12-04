@@ -1180,13 +1180,14 @@ async fn admitted_static_probe_fixture(
     wrong_source_version: bool,
     purpose: AdmittedProbePurpose,
 ) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
-    admitted_static_probe_fixture_with_refinement(mode, wrong_source_version, None).await
+    admitted_static_probe_fixture_with_refinement(mode, wrong_source_version, purpose, None).await
 }
 
 #[cfg(target_os = "linux")]
 async fn admitted_static_probe_fixture_with_refinement(
     mode: u8,
     wrong_source_version: bool,
+    purpose: AdmittedProbePurpose,
     refinement: Option<uuid::Uuid>,
 ) -> Result<AdmittedProbeCompletion, AdmittedProbeNativeFailure> {
     let root = test_tempdir().expect("admitted probe tempdir");
@@ -1242,11 +1243,17 @@ async fn admitted_static_probe_fixture_with_refinement(
 #[tokio::test]
 async fn admitted_h264_document_proves_prearmed_hevc_root_never_entered() {
     let refinement = uuid::Uuid::new_v4();
-    let completion =
-        match admitted_static_probe_fixture_with_refinement(0, false, Some(refinement)).await {
-            Ok(completion) => completion,
-            Err(failure) => panic!("admitted H264 probe failed: {}", failure.error),
-        };
+    let completion = match admitted_static_probe_fixture_with_refinement(
+        0,
+        false,
+        AdmittedProbePurpose::Decoder,
+        Some(refinement),
+    )
+    .await
+    {
+        Ok(completion) => completion,
+        Err(failure) => panic!("admitted H264 probe failed: {}", failure.error),
+    };
     assert!(completion.output.is_ok());
     assert!(completion.matches_refinement_arm(Some(refinement)));
     let receipt = completion
@@ -1318,6 +1325,7 @@ async fn admitted_hevc_configuration_joins_a_separately_prearmed_original_root()
             DecodeFactSource::isolated(Arc::clone(&source)),
             &catalog,
             ProbeStreamSelection::Absolute(0),
+            AdmittedProbePurpose::Decoder,
             Duration::from_secs(5),
             &source_version,
             uuid::Uuid::new_v4(),
@@ -1387,13 +1395,27 @@ async fn admitted_logical_probe_refusals_keep_original_native_close() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn admitted_stream_copy_accepts_hevc_without_decoder_scan_facts() {
-    let completion =
-        match admitted_static_probe_fixture(10, false, AdmittedProbePurpose::StreamCopy).await {
-            Ok(completion) => completion,
-            Err(failure) => panic!("copy lost native completion: {}", failure.error),
-        };
+    let refinement = uuid::Uuid::new_v4();
+    let completion = match admitted_static_probe_fixture_with_refinement(
+        10,
+        false,
+        AdmittedProbePurpose::StreamCopy,
+        Some(refinement),
+    )
+    .await
+    {
+        Ok(completion) => completion,
+        Err(failure) => panic!("copy lost native completion: {}", failure.error),
+    };
     assert!(completion.roots().0.original_native_close_verified());
     assert!(completion.roots().1.original_native_close_verified());
+    assert!(completion.matches_refinement_arm(Some(refinement)));
+    assert!(completion
+        .refinement
+        .as_ref()
+        .expect("unentered copy refinement")
+        .joined_root()
+        .is_none());
     let (document, facts) = completion.output.expect("verified copy source document");
     assert!(document.contains("\"hevc\""));
     assert_eq!(facts.codec(), Some("hevc"));
