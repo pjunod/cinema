@@ -7587,6 +7587,12 @@ pub struct CatalogueReader {
 }
 
 #[cfg(feature = "hiqlite-store")]
+static BOUNDED_LOCAL_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "hiqlite-store")]
+static BOUNDED_LEADER_FALLBACKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "hiqlite-store")]
 #[derive(Clone)]
 struct BoundedCatalogueReader {
     store: Arc<HiqliteAuthStore>,
@@ -7638,6 +7644,21 @@ impl CatalogueReader {
             return bounded.enabled;
         }
         true
+    }
+
+    /// Bounded catalogue reads served from the local replica and those that
+    /// fell back to the leader, since process start, while the operator's
+    /// switch was on. `None` without a replicated reader (SQLite).
+    #[must_use]
+    pub fn bounded_read_counts(&self) -> Option<(u64, u64)> {
+        #[cfg(feature = "hiqlite-store")]
+        if self.bounded.is_some() {
+            return Some((
+                BOUNDED_LOCAL_READS.load(std::sync::atomic::Ordering::Relaxed),
+                BOUNDED_LEADER_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed),
+            ));
+        }
+        None
     }
 
     /// Advisory observation only; every actual read obtains its own permit.
@@ -7724,6 +7745,40 @@ impl CatalogueReader {
         Fut: std::future::Future<Output = Result<T, StoreError>>,
     {
         let bounded = self.bounded.as_ref()?;
+        let switched_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = self
+            .bounded_attempt(
+                bounded,
+                min_applied_index,
+                local_read,
+                Arc::clone(&switched_off),
+            )
+            .await;
+        // The operator's switch being off is not a fallback; it is off.
+        if !switched_off.load(std::sync::atomic::Ordering::Relaxed) {
+            let counter = if result.is_some() {
+                &BOUNDED_LOCAL_READS
+            } else {
+                &BOUNDED_LEADER_FALLBACKS
+            };
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+
+    #[cfg(feature = "hiqlite-store")]
+    async fn bounded_attempt<T, R, F, Fut>(
+        &self,
+        bounded: &BoundedCatalogueReader,
+        min_applied_index: R,
+        local_read: F,
+        switched_off: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<T>
+    where
+        R: FnOnce(&HiqliteAuthStore) -> Option<u64>,
+        F: FnOnce(Arc<HiqliteAuthStore>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, StoreError>>,
+    {
         let min_applied_index = min_applied_index(&bounded.store)?;
         let store = Arc::clone(&bounded.store);
         #[cfg(feature = "cluster-read-cost-validation")]
@@ -7745,6 +7800,7 @@ impl CatalogueReader {
                     let result = if store.local_bounded_reads_enabled(bounded.enabled).await? {
                         local_read(store).await.map(Some)
                     } else {
+                        switched_off.store(true, std::sync::atomic::Ordering::Relaxed);
                         Ok(None)
                     };
                     #[cfg(feature = "cluster-read-cost-validation")]

@@ -7,7 +7,6 @@
 #[tokio::test]
 async fn ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refunds_on_evict() {
     use plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile;
-    use plurx_core::config::Config;
 
     testfixtures::require_ffmpeg();
     let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
@@ -43,14 +42,7 @@ async fn ordinary_selected_finite_vod_retains_s_reuses_producer_claim_and_refund
     );
     drop(source);
 
-    let mut config = Config::default();
-    config.storage.data_dir = base.path().join("database");
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture API port");
-    config.cluster.raft_bind = raft.local_addr().expect("Raft address");
-    config.cluster.api_bind = api.local_addr().expect("API address");
-    config.cluster.advertise_host = "localhost".into();
-    drop((raft, api));
+    let mut config = crate::owned_cluster_config(&base.path().join("database"));
     crate::canonicalize_storage_roots(&mut config)
         .expect("production non-destructive storage preflight before Store ownership");
     let mut selected_store = crate::sharing_fixture_clock::select_applied_singleton(&config)
@@ -744,7 +736,6 @@ struct FiniteCancellationFixture {
 }
 
 async fn finite_cancellation_fixture() -> FiniteCancellationFixture {
-    use plurx_core::config::Config;
     testfixtures::require_ffmpeg();
     let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
     std::fs::create_dir_all(&target).expect("repo-local fixture root");
@@ -777,14 +768,7 @@ async fn finite_cancellation_fixture() -> FiniteCancellationFixture {
     );
     drop(source);
 
-    let mut config = Config::default();
-    config.storage.data_dir = base.path().join("database");
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture API port");
-    config.cluster.raft_bind = raft.local_addr().expect("Raft address");
-    config.cluster.api_bind = api.local_addr().expect("API address");
-    config.cluster.advertise_host = "localhost".into();
-    drop((raft, api));
+    let mut config = crate::owned_cluster_config(&base.path().join("database"));
     crate::canonicalize_storage_roots(&mut config)
         .expect("production non-destructive storage preflight before Store ownership");
     let mut selected_store = crate::sharing_fixture_clock::select_applied_singleton(&config)

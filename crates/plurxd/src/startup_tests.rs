@@ -9,6 +9,36 @@ use plurx_core::domain::Library;
 use plurx_core::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[test]
+fn owned_cluster_config_keeps_its_ports_bound_for_every_voter_start() {
+    // A fixture that read a port and dropped its listener lost the port to
+    // any socket bound in between, and its voter then failed with "Address
+    // already in use". The owned config's ports stay taken as long as any
+    // clone of the config lives, and every voter start is lent them.
+    let root = crate::test_tempdir().expect("fixture root");
+    let config = crate::owned_cluster_config(&root.path().join("database"));
+    let clone = config.clone();
+    drop(config);
+    let (raft, api) = (clone.cluster.raft_bind, clone.cluster.api_bind);
+    for address in [raft, api] {
+        assert!(address.ip().is_loopback());
+        assert_eq!(
+            TcpListener::bind(address)
+                .expect_err("no other socket can take an owned cluster port")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+    let lent = clone
+        .cluster
+        .listeners
+        .lend(raft, api)
+        .expect("duplicate owned sockets")
+        .expect("a voter start on the configured ports borrows the owned sockets");
+    assert_eq!(lent.raft.local_addr().expect("lent Raft address"), raft);
+    assert_eq!(lent.api.local_addr().expect("lent API address"), api);
+}
+
 #[tokio::test]
 async fn media_runtime_record_uses_the_fragment_cache_engine_identity() {
     let record = media_runtime_identity().await;

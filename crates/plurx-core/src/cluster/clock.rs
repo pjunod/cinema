@@ -2222,6 +2222,29 @@ impl ClusterClockGuard {
         self.enforced.load(Ordering::SeqCst)
     }
 
+    /// Enforced refusals since process start (decisions and continuous
+    /// create deadlines together), by cause label. Advisory refusals are
+    /// not here: they were admitted.
+    #[must_use]
+    pub fn refusals_by_cause(&self) -> Vec<(&'static str, u64)> {
+        ClockRefusal::ALL
+            .into_iter()
+            .map(|cause| {
+                let decisions: u64 = self
+                    .refusals
+                    .iter()
+                    .map(|row| row[cause.index()].load(Ordering::Relaxed))
+                    .sum();
+                let continuous: u64 = self
+                    .continuous_refusals
+                    .iter()
+                    .map(|row| row[cause.index()].load(Ordering::Relaxed))
+                    .sum();
+                (cause.label(), decisions.saturating_add(continuous))
+            })
+            .collect()
+    }
+
     /// Pure, uncounted inspection of the current evidence against the
     /// admission policy, regardless of enforcement. This mints nothing and is
     /// what diagnostics and observation barriers use; consumers use

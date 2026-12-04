@@ -989,6 +989,18 @@ checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "cluster-transport-recove
 depends_on = ["cluster.membership", "cluster.auth", "identity.access"]
 
 [[points]]
+id = "cluster.feature-visibility"
+title = "Cluster feature outcomes, node admission, and the features endpoint"
+contract = "One process-wide recorder counts every outcome of the fixed cluster-feature registry in docs/cluster/CLUSTER-FEATURE-VISIBILITY.md under fixed labels, keeps one hour of windowed counts and a bounded ring of recent refusals whose details are code-written and name no title, path, user or session, and derives each cell's state on the server by the contract's rule. A node whose resource admission reports an Unknown ceiling publishes can_admit=false and is neither quoted nor offered adaptive work; a node that reports no admission is not judged on it. The admin endpoint answers for this node and asks each committed peer over a signed exact member read under one bounded deadline, accepts an answer only from the node asked, shows a silent peer as unreachable with no cells, and polls no one without peers. Local starts refused by admission are counted apart by path and dimension. The rollout warning for a refusing feature never blocks."
+paths = [
+  "crates/plurxd/src/cluster_features.rs",
+  "crates/plurxd/src/cluster_features_tests.rs",
+  "crates/plurxd/src/http/cluster_features.rs",
+]
+checks = ["rust-gate", "rust-gate-ci", "cluster-auth", "operations-contract"]
+depends_on = ["cluster.operations", "cluster.media-observation"]
+
+[[points]]
 id = "cluster.media-observation"
 title = "Authenticated media snapshots and bounded offers"
 contract = "Exact voter media requests bind sender, target, timestamp, random nonce, method, normalized route, and the raw-body digest; forged, stale, replayed, cross-target, mutated, household-bearer, redirected, oversized, or deadline-exceeding requests fail closed without rejecting identical concurrent requests that carry distinct signed nonces. Successful capability snapshots are privacy-safe and private/no-store, poll every bounded reachable peer immediately under one common transport deadline, and retain only the remainder of their signed fifteen-second lifetime. Heterogeneous peers are shortlisted from memory before diagnostics-only offers run under one common 200 ms deadline. Offers reserve nothing, never open a candidate source path, validate requested tracks against the exact file snapshot, read an age-limited fail-closed seqlock-published background scratch sample, and require a fenced byte-verified generation before claiming a cache hit. When reachable remote candidates exist, tracked library-root probe children convert supported relative roots into command-safe absolute paths, force symlinks to resolve as directories, and provide age-limited readability evidence under one common deadline; timed-out probes remain registered until reaped, the exact deadline cannot promote delayed success, and the fixed child ceiling reserves one complete replacement generation beyond the configured-root limit. Recent file availability is the other source signal. Incapable, scratch-full, stale-source, saturated-egress, or otherwise ineligible nodes cannot outrank an eligible peer. Observation does not change which node starts a live session. The rollout precondition counts the committed voters this node can actually see, so a committed learner — which sees every voter in the peer directory and none of itself — satisfies it and may both accept and originate a remote placement."

@@ -61,6 +61,7 @@ failures.
 | [CLUSTER-PERFORMANCE-PLAN.md](CLUSTER-PERFORMANCE-PLAN.md) | Turning replicated correctness into useful capacity. | open |
 | [CLUSTER-MEDIA-POOL-PLAN.md](CLUSTER-MEDIA-POOL-PLAN.md) | Making every node improve playback rather than just hold state. | built |
 | [CLUSTER-PANEL-FOLLOWUPS.md](CLUSTER-PANEL-FOLLOWUPS.md) | Live status, a real module seam, one credential surface. | open |
+| [CLUSTER-FEATURE-VISIBILITY.md](CLUSTER-FEATURE-VISIBILITY.md) | Which cluster features exist, whether each works on each node, and why not. | in progress |
 | [CLUSTER_TRANSPORT_RECOVERY_IMPLEMENTATION.md](CLUSTER_TRANSPORT_RECOVERY_IMPLEMENTATION.md) | Fixing buffered writes and bounding recovery end to end. | open |
 | [CLUSTER_TRANSPORT_RECOVERY_STATUS.md](CLUSTER_TRANSPORT_RECOVERY_STATUS.md) | Live implementation status of that effort. | open |
 | [CLUSTER-TRANSPORT-RECOVERY-POST-MERGE-HANDOFF.md](CLUSTER-TRANSPORT-RECOVERY-POST-MERGE-HANDOFF.md) | Finishing qualification and rollout after the merge. | open |

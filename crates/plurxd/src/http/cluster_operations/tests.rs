@@ -2326,6 +2326,42 @@ fn one_unreachable_voter_in_a_four_voter_roster_is_not_restart_safe() {
 }
 
 #[test]
+fn a_feature_that_only_refuses_warns_per_node_and_never_blocks() {
+    let membership = test_membership("node-1", 3);
+    let mut observations = test_observations(&membership);
+    let status = observations[1]
+        .status
+        .as_mut()
+        .expect("healthy fixture status");
+    status.refusing_features = vec!["remote_placement".to_owned()];
+    status.admission = Some(crate::cluster_features::NodeAdmission {
+        can_admit: false,
+        unknown_dimensions: vec!["memory".to_owned()],
+        ..Default::default()
+    });
+    let node_id = status.node_id.clone();
+    let healthy = rollout_verdict(&membership, &test_observations(&membership));
+    let verdict = rollout_verdict(&membership, &observations);
+    assert_eq!(verdict.safe_to_restart_one, healthy.safe_to_restart_one);
+    assert_eq!(verdict.blockers, healthy.blockers);
+    let refusing = verdict
+        .warnings
+        .iter()
+        .filter(|finding| finding.code == "cluster_feature_refusing")
+        .collect::<Vec<_>>();
+    assert_eq!(refusing.len(), 1);
+    assert_eq!(refusing[0].node_id.as_deref(), Some(node_id.as_str()));
+    assert!(refusing[0].message.contains("remote_placement"));
+    assert_eq!(refusing[0].feature.as_deref(), Some("remote_placement"));
+    assert!(verdict
+        .warnings
+        .iter()
+        .filter(|finding| finding.code != "cluster_feature_refusing")
+        .all(|finding| finding.feature.is_none()));
+    assert!(refusing[0].message.contains("memory"));
+}
+
+#[test]
 fn election_protocol_wal_and_build_skew_are_classified_conservatively() {
     let membership = test_membership("node-1", 3);
 
@@ -2447,6 +2483,8 @@ fn test_local_status(node_id: &str, raft_id: Option<u64>) -> ClusterNodeOperatio
         snapshot: SnapshotStatus::from(None),
         transport: None,
         workers: None,
+        admission: None,
+        refusing_features: Vec::new(),
         media: MediaDrainStatus {
             local_active_sessions: 0,
             owned_work: OwnedWorkInventory::Known {
@@ -3163,6 +3201,7 @@ fn placement_test_snapshot(node_id: &str) -> crate::media_pool::MediaNodeSnapsho
         adaptive_fel_prepare: false,
         adaptive_fel_stage: false,
         adaptive_fel_stage_retry: false,
+        admission: None,
     }
 }
 

@@ -848,6 +848,11 @@ impl SourceResponseGuard {
         drop(state);
         self.owner.changed.notify_waiters();
     }
+    /// Returns once this owner is retiring. A source file replaced under the
+    /// guard is that owner's end, so the guard that sees it retires the owner
+    /// in Revoke mode before returning: whoever then settles the ingress
+    /// custody seals it for an owner that is retiring, never for one that
+    /// still answers Status, opens bodies or renews its lease.
     pub(crate) async fn cancelled(&self) {
         loop {
             #[cfg(target_os = "linux")]
@@ -857,9 +862,11 @@ impl SourceResponseGuard {
                 .as_ref()
                 .is_some_and(|direct| !direct.admitted_unchanged())
             {
+                self.request_revocation();
                 return;
             }
             if self.source.as_ref().held_and_changed().await {
+                self.request_revocation();
                 return;
             }
             let notification = self.owner.changed.notified();
@@ -2758,7 +2765,15 @@ impl TranscodeManager {
         let requested = encoding
             .requested_heap_bytes()
             .and_then(|bytes| bytes.checked_add(refinement_frame))
-            .ok_or_else(|| refused("Source refined recipe capacity is unknown".into()))?;
+            .ok_or_else(|| {
+                // The request's own size is unknown, not this node's ceiling.
+                crate::cluster_features::record_admission_refusal(
+                    crate::cluster_features::AdmissionPath::SharedSource,
+                    crate::cluster_features::AdmissionDimension::Memory,
+                    false,
+                );
+                refused("Source refined recipe capacity is unknown".into())
+            })?;
         if requested > super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES {
             return Err(refused(
                 "Source refined recipe exceeds its explicit P-to-R allowance".into(),

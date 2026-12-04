@@ -106,7 +106,8 @@ replacement = "retained process-replacement serialization projection; actor deci
 [symbols.occurrences]
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
-"crates/plurxd/src/transcode/manager/publication.rs" = 4
+# The early HDR10 renderer checks the active replacement before accepting its return segment.
+"crates/plurxd/src/transcode/manager/publication.rs" = 5
 "crates/plurxd/src/transcode/manager/rolling_retained.rs" = 1
 "crates/plurxd/src/transcode/manager/start.rs" = 3
 "crates/plurxd/src/transcode/response.rs" = 1
@@ -762,7 +763,8 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
 "crates/plurxd/src/transcode/manager/create.rs" = 1
 "crates/plurxd/src/transcode/manager/produce.rs" = 4
-"crates/plurxd/src/transcode/manager/publication.rs" = 5
+# The early HDR10 renderer rechecks the active attempt while its return segment is pending.
+"crates/plurxd/src/transcode/manager/publication.rs" = 6
 "crates/plurxd/src/transcode/manager/start.rs" = 4
 "crates/plurxd/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd/src/transcode/rolling/retirement.rs" = 10
@@ -1001,7 +1003,8 @@ pattern = "replacing_child"
 [module_symbols.occurrences]
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
-"crates/plurxd/src/transcode/manager/publication.rs" = 4
+# This is the same active replacement check counted under replacement-mask-flag.
+"crates/plurxd/src/transcode/manager/publication.rs" = 5
 "crates/plurxd/src/transcode/manager/rolling_retained.rs" = 1
 "crates/plurxd/src/transcode/manager/start.rs" = 3
 "crates/plurxd/src/transcode/response.rs" = 1
@@ -3290,7 +3293,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/live_tv/tests.rs" = 31
 "crates/plurxd/src/macos_video.rs" = 4
 # Startup owns the superseded direct-source reconciliation loop.
-"crates/plurxd/src/main.rs" = 69
+# Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
+# the admission capacity sample off request paths; it holds no lease.
+"crates/plurxd/src/main.rs" = 70
 "crates/plurxd/src/media_pool.rs" = 6
 "crates/plurxd/src/media_sessions.rs" = 10
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 4
@@ -5068,6 +5073,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/channel_subjects.rs" = 2
 "crates/plurxd/src/clock_offset.rs" = 21
 "crates/plurxd/src/cluster.rs" = 10
+# Cluster feature visibility (#2198): the 15 s interval of the one
+# shutdown-cancelled admission refresh and counter sampling loop.
+"crates/plurxd/src/cluster_features.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd/src/copy_analysis/physical.rs" = 3
 # The worker pressure interval cancels and awaits its held-source work before returning.
@@ -5113,6 +5121,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/auth.rs" = 1
 "crates/plurxd/src/http/browse.rs" = 2
 "crates/plurxd/src/http/chapter_thumbs.rs" = 2
+# Cluster feature visibility (#2198): one 2 s deadline bounds the admin
+# fan-out to peers' local feature reports; a late peer is reported unreachable.
+"crates/plurxd/src/http/cluster_features.rs" = 1
 "crates/plurxd/src/http/cluster_operations.rs" = 15
 "crates/plurxd/src/http/cluster_operations/tests.rs" = 17
 "crates/plurxd/src/http/developer.rs" = 5
@@ -5328,7 +5339,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd/src/transcode/manager/produce.rs" = 7
-"crates/plurxd/src/transcode/manager/publication.rs" = 38
+# This is the same bounded return-segment poll counted under all-async-sleeps.
+"crates/plurxd/src/transcode/manager/publication.rs" = 39
 "crates/plurxd/src/transcode/manager/start.rs" = 11
 "crates/plurxd/src/transcode/media_origin.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
@@ -7936,7 +7948,9 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 2
 "crates/plurxd/src/http/shared_source_assets.rs" = 25
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 17
-"crates/plurxd/src/http/shared_source_forwarding.rs" = 13
+# Cluster feature visibility (#2198): three status() reads classify the owner's
+# answer to a forwarded Start; they launch no process.
+"crates/plurxd/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 13
 "crates/plurxd/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd/src/http/shared_source_playback.rs" = 10
@@ -8880,7 +8894,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd/src/dv_disk.rs" = 4
 "crates/plurxd/src/dv_disk/tests.rs" = 1
 "crates/plurxd/src/dv_runtime.rs" = 15
-"crates/plurxd/src/dv_runtime/window_run.rs" = 3
+# A readiness error kills and joins the window helper before the owner can retry.
+"crates/plurxd/src/dv_runtime/window_run.rs" = 4
 "crates/plurxd/src/dv_segment.rs" = 4
 "crates/plurxd/src/dv_segment/window_run.rs" = 8
 "crates/plurxd/src/ffmpeg.rs" = 16

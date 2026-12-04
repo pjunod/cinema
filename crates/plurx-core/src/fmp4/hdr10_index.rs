@@ -660,7 +660,7 @@ fn append_array(record: &mut Vec<u8>, header: u8, nals: &[Vec<u8>]) -> Result<()
     Ok(())
 }
 
-fn resize_box(
+pub(super) fn resize_box(
     bytes: &mut [u8],
     at: BoxAt,
     old_len: usize,

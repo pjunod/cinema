@@ -593,6 +593,13 @@ jobs:
           mapfile -t filters < <(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
             baseline-filter --failures "$RUST_UNITS_TOOLS/failures.json")
           output="$RUST_UNITS_TOOLS/merge-base-nextest.log"
+          # The container's /tmp is an overlay, which custody refuses as a
+          # durable filesystem; run on the checkout's disk as the shards do
+          # (validation.rust_units.use_checkout_test_tmp), or every custody
+          # test reads as failing at the merge-base.
+          mkdir -p target/rust-units
+          TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"
+          export TMPDIR
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
           if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
@@ -603,6 +610,7 @@ jobs:
             --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
             --color never --run-ignored all --test-threads 2 "${args[@]}" 2>&1 | tee "$output"
           echo "merge-base nextest exited ${PIPESTATUS[0]}"
+          rm -rf -- "$TMPDIR"
           set -e
           cd "$RUST_UNITS_TOOLS"
           python3 -m validation.rust_units classify \

@@ -9,10 +9,11 @@ use super::video_splice::{
 use super::{
     be_u32, classify, copy_box_end, copy_video_sample_entry_facts,
     declare_hevc_parameter_sets_in_band, dolby_vision_record, find_child, has_leading_picture,
-    hevc_hdr10_sample_entry_facts, hevc_nal_type, hvcc_parameter_set_nals, locate_configuring_hvcc,
-    malformed, sei_number, shrink_box, validate_hevc_sample_description_reference,
-    visit_length_prefixed_hevc_nals, without_trailing_zero_bytes, Fmp4Error, Fragment,
-    HvcCLocation, Init, Sample, Track, VideoCodec,
+    hevc_hdr10_sample_entry_facts, hevc_nal_type, hvcc_nal_arrays, hvcc_parameter_set_nals,
+    locate_configuring_hvcc, malformed, rewrite_video_samples, sei_number, shrink_box,
+    validate_hevc_sample_description_reference, visit_length_prefixed_hevc_nals,
+    without_trailing_zero_bytes, Fmp4Error, Fragment, HvcCLocation, Init, Sample, Track,
+    VideoCodec,
 };
 
 /// One fixed clear Main10 Profile 8.1 video initialization. Every new
@@ -20,6 +21,300 @@ use super::{
 pub struct SpliceVideoFormat {
     init: Init,
     static_metadata: BTreeMap<u16, Vec<u8>>,
+}
+
+/// One immutable HDR10 hvc1 init for a prepared picture-only rendition.
+/// A different decoder configuration needs a different init on a closed IDR.
+pub struct Hdr10SpliceFormat {
+    init: Init,
+}
+
+pub fn admits_hdr10_splice_return(init: &Init, fragment: &Fragment) -> bool {
+    classify(fragment, init) == super::CutClass::CleanIdr
+        && init
+            .video()
+            .and_then(|track| fragment.track(track.id))
+            .is_some_and(|track| !has_leading_picture(track))
+}
+
+/// Author the closed prepared window's actual decoder configuration out of
+/// band before validating the completed output. Some encoders give the muxer
+/// an SPS with different VUI restrictions from the one that starts the IDR.
+pub(crate) fn normalize_hdr10_splice_configuration(
+    init: &mut Init,
+    fragment: &mut Fragment,
+) -> Result<(), Fmp4Error> {
+    let (configured, location) = hevc_splice_configuration(init)?;
+    if copy_video_sample_entry_facts(init)?.sample_entry != *b"hvc1"
+        || dolby_vision_record(init)?.is_some()
+        || classify(fragment, init) != super::CutClass::CleanIdr
+    {
+        return Err(unsupported(
+            "HDR10 splice authoring requires a clear hvc1 IDR",
+        ));
+    }
+    let track = init.video().expect("validated HDR10 splice video");
+    let id = track.id;
+    let samples = fragment.samples_with_bytes(id);
+    let first = samples
+        .first()
+        .and_then(|(_, bytes)| *bytes)
+        .ok_or_else(|| unsupported("HDR10 splice has no opening picture"))?;
+    let mut opening = [None, None, None];
+    let mut saw_picture = false;
+    let mut invalid = false;
+    visit_length_prefixed_hevc_nals(first, 4, |framed, kind| match kind {
+        Some(0..=31) => saw_picture = true,
+        Some(kind @ 32..=34) => {
+            let nal = &framed[4..];
+            let slot = &mut opening[usize::from(kind - 32)];
+            if saw_picture || slot.is_some() || nal.len() < 3 || nal[0] & 0x81 != 0 || nal[1] != 1 {
+                invalid = true;
+            } else {
+                *slot = Some(nal.to_vec());
+            }
+        }
+        _ => {}
+    })?;
+    if invalid || !saw_picture {
+        return Err(unsupported(
+            "HDR10 splice has an invalid opening parameter set",
+        ));
+    }
+    let authoritative = match &opening {
+        [None, None, None] => configured,
+        [Some(vps), Some(sps), Some(pps)] => [vps.as_slice(), sps.as_slice(), pps.as_slice()],
+        _ => {
+            return Err(unsupported(
+                "HDR10 splice has incomplete opening parameter sets",
+            ))
+        }
+    };
+    check_parameter_links(authoritative)?;
+
+    let mut normalized = init.clone();
+    if authoritative != configured {
+        // The completed encoder's fixed record is the decoder envelope. The
+        // opening may supply its active SPS, but cannot change that envelope
+        // or the VPS/PPS referenced by its VCL samples.
+        let mut sps = SliceBits::new(&authoritative[1][2..]);
+        let profile = &init.bytes[location.payload.start + 1..location.payload.start + 13];
+        if without_trailing_zero_bytes(authoritative[0])
+            != without_trailing_zero_bytes(configured[0])
+            || without_trailing_zero_bytes(authoritative[2])
+                != without_trailing_zero_bytes(configured[2])
+            || sps.read(8).is_none()
+            || !profile
+                .iter()
+                .all(|byte| sps.read(8) == Some(u32::from(*byte)))
+        {
+            return Err(unsupported(
+                "HDR10 splice opening changes the decoder envelope",
+            ));
+        }
+        write_splice_parameter_sets(&mut normalized, location, authoritative)?;
+    }
+    rewrite_video_samples(fragment, &init.tracks, id, |sample| {
+        let mut result = Vec::with_capacity(sample.len());
+        let mut saw_picture = false;
+        let mut changed = false;
+        visit_length_prefixed_hevc_nals(sample, 4, |framed, kind| {
+            if let Some(kind @ 32..=34) = kind {
+                let nal = &framed[4..];
+                let expected = authoritative[usize::from(kind - 32)];
+                changed |= saw_picture
+                    || without_trailing_zero_bytes(nal) != without_trailing_zero_bytes(expected);
+                return;
+            }
+            saw_picture |= kind.is_some_and(|kind| kind <= 31);
+            result.extend_from_slice(framed);
+        })?;
+        if changed {
+            return Err(unsupported(
+                "HDR10 splice window changes its active parameter sets",
+            ));
+        }
+        Ok(result)
+    })?;
+    *init = normalized;
+    Ok(())
+}
+
+fn write_splice_parameter_sets(
+    init: &mut Init,
+    location: HvcCLocation,
+    sets: [&[u8]; 3],
+) -> Result<(), Fmp4Error> {
+    let record = &init.bytes[location.payload.clone()];
+    hvcc_nal_arrays(record)?;
+    let mut rewritten = record[..23].to_vec();
+    let mut pos = 23;
+    for _ in 0..record[22] {
+        let header = record[pos];
+        let count = u16::from_be_bytes([record[pos + 1], record[pos + 2]]);
+        rewritten.extend_from_slice(&record[pos..pos + 3]);
+        let kind = header & 63;
+        let replacement = match kind {
+            32..=34 if count == 1 => Some(sets[usize::from(kind - 32)]),
+            32..=34 => {
+                return Err(unsupported(
+                    "HDR10 splice requires one NAL per parameter array",
+                ))
+            }
+            _ => None,
+        };
+        pos += 3;
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes([record[pos], record[pos + 1]]));
+            let next = pos + 2 + len;
+            if let Some(nal) = replacement {
+                let length = u16::try_from(nal.len())
+                    .map_err(|_| unsupported("HDR10 splice parameter set exceeds hvcC length"))?;
+                rewritten.extend_from_slice(&length.to_be_bytes());
+                rewritten.extend_from_slice(nal);
+            } else {
+                rewritten.extend_from_slice(&record[pos..next]);
+            }
+            pos = next;
+        }
+    }
+    let before = location.payload.len();
+    let after = rewritten.len();
+    init.bytes.splice(location.payload, rewritten);
+    for ancestor in location.ancestors {
+        super::hdr10_index::resize_box(&mut init.bytes, ancestor, before, after)?;
+    }
+    Ok(())
+}
+
+impl Hdr10SpliceFormat {
+    pub fn new(ordinary: &Init, producer: &Init) -> Result<Self, Fmp4Error> {
+        for init in [ordinary, producer] {
+            if copy_video_sample_entry_facts(init)?.sample_entry != *b"hvc1"
+                || dolby_vision_record(init)?.is_some()
+            {
+                return Err(unsupported(
+                    "HDR10 splice needs clear hvc1 without Dolby Vision",
+                ));
+            }
+        }
+        if hevc_hdr10_sample_entry_facts(ordinary)? != hevc_hdr10_sample_entry_facts(producer)? {
+            return Err(unsupported(
+                "HDR10 splice changes the published display format",
+            ));
+        }
+        let (_, ordinary_location) = hevc_splice_configuration(ordinary)?;
+        let (_, location) = hevc_splice_configuration(producer)?;
+        let advertised = &ordinary.bytes[ordinary_location.payload];
+        let prepared = &producer.bytes[location.payload.clone()];
+        if prepared[1] != advertised[1]
+            || prepared[12] > advertised[12]
+            || advertised[2..12]
+                .iter()
+                .zip(&prepared[2..12])
+                .any(|(required, offered)| required & !offered != 0)
+        {
+            return Err(unsupported(
+                "HDR10 splice exceeds the advertised decoder envelope",
+            ));
+        }
+        let ordinary_track = ordinary.video().expect("validated ordinary video");
+        let producer_track = producer.video().expect("validated producer video");
+        if ordinary_track.id != producer_track.id {
+            return Err(unsupported(
+                "HDR10 splice changes the published video track id",
+            ));
+        }
+        let mut init = producer.clone();
+        set_splice_timescale(&mut init, &location, ordinary_track.timescale)?;
+        Ok(Self { init })
+    }
+
+    pub fn init(&self) -> &Init {
+        &self.init
+    }
+
+    pub fn fragment_at_copy_times(
+        &self,
+        producer: &Init,
+        input: &Fragment,
+        copy_times: &[CopyPictureTime],
+        copy_timescale: u32,
+        decode_start: u64,
+        sequence: u32,
+    ) -> Result<Fragment, Fmp4Error> {
+        let (parameter_sets, location) = hevc_splice_configuration(producer)?;
+        let slice_pps_id = check_parameter_links(parameter_sets)?;
+        let mut normalized = producer.clone();
+        let output = self.init.video().expect("validated HDR10 splice video");
+        set_splice_timescale(&mut normalized, &location, output.timescale)?;
+        if normalized != self.init {
+            return Err(unsupported(
+                "HDR10 splice changes its decoder initialization",
+            ));
+        }
+        let source = producer.video().expect("validated HDR10 producer video");
+        let video = input
+            .track(source.id)
+            .ok_or_else(|| unsupported("HDR10 splice window has no video"))?;
+        validate_hevc_sample_description_reference(producer, input)?;
+        if classify(input, producer) != super::CutClass::CleanIdr || has_leading_picture(video) {
+            return Err(unsupported(
+                "HDR10 splice window must begin on a closed IDR",
+            ));
+        }
+        let mut schedule =
+            copy_picture_schedule(input, source, output, copy_times, copy_timescale)?;
+        let result = author_video_fragment(
+            input,
+            source,
+            output,
+            decode_start,
+            sequence,
+            |pts, _| {
+                schedule.remove(&pts).ok_or_else(|| {
+                    unsupported("HDR10 replacement picture is absent from the copy schedule")
+                })
+            },
+            |bytes, _, _| {
+                let mut failure = false;
+                let mut first_slice = true;
+                visit_length_prefixed_hevc_nals(bytes, 4, |framed, kind| {
+                    let nal = &framed[4..];
+                    if nal.len() < 3 || nal[0] & 0x81 != 0 || nal[1] & 0xf8 != 0 || nal[1] & 7 == 0
+                    {
+                        failure = true;
+                        return;
+                    }
+                    match kind {
+                        Some(kind @ 0..=31) => {
+                            let mut bits = SliceBits::new(&nal[2..]);
+                            failure |= (bits.read(1) == Some(1)) != first_slice;
+                            first_slice = false;
+                            if (16..=23).contains(&kind) {
+                                bits.read(1);
+                            }
+                            failure |= bits.ue() != Some(slice_pps_id);
+                        }
+                        Some(32..=34 | 37 | 62 | 63) => failure = true,
+                        _ => {}
+                    }
+                })?;
+                if failure || first_slice {
+                    return Err(unsupported(
+                        "HDR10 sample violates its hvc1 decoder configuration",
+                    ));
+                }
+                Ok(None)
+            },
+        )?;
+        if !schedule.is_empty() {
+            return Err(unsupported(
+                "HDR10 replacement omitted a witnessed copy picture",
+            ));
+        }
+        Ok(result)
+    }
 }
 
 /// A producer's original configuration. The caller binds it to that
@@ -111,25 +406,7 @@ impl SpliceVideoFormat {
         header[19..21].fill(0);
         header[21] &= 0x3f;
 
-        let mdia = location.ancestors[5];
-        let (mdhd, header) = find_child(
-            &init.bytes,
-            mdia.start + mdia.header_len..copy_box_end(&init.bytes, mdia)?,
-            b"mdhd",
-        )?
-        .ok_or_else(|| unsupported("splice init needs an mdhd"))?;
-        let mdhd_start = mdhd.start + mdhd.header_len;
-        let mdhd_body = &mut init.bytes[mdhd_start..mdhd.start + header.size];
-        let (clock_at, duration) = match mdhd_body {
-            [0, 0, 0, 0, ..] if mdhd_body.len() == 24 => (12, &mdhd_body[16..20]),
-            [1, 0, 0, 0, ..] if mdhd_body.len() == 36 => (20, &mdhd_body[24..32]),
-            _ => return malformed("invalid splice mdhd"),
-        };
-        if duration.iter().any(|byte| *byte != 0) {
-            return Err(unsupported("splice init must declare zero media duration"));
-        }
-        mdhd_body[clock_at..clock_at + 4].copy_from_slice(&timescale.to_be_bytes());
-        init.tracks[0].timescale = timescale;
+        set_splice_timescale(&mut init, &location, timescale)?;
         Ok(Self {
             init,
             static_metadata,
@@ -435,6 +712,21 @@ impl<'a> SpliceVideoRendition<'a> {
 }
 
 fn splice_configuration(init: &Init) -> Result<([&[u8]; 3], HvcCLocation), Fmp4Error> {
+    if !dolby_vision_record(init)?.is_some_and(|record| {
+        record.profile == 8
+            && record.bl_signal_compatibility_id == 1
+            && record.bl_present
+            && record.rpu_present
+            && !record.el_present
+    }) {
+        return Err(unsupported(
+            "splice requires single-layer Dolby Vision Profile 8.1",
+        ));
+    }
+    hevc_splice_configuration(init)
+}
+
+fn hevc_splice_configuration(init: &Init) -> Result<([&[u8]; 3], HvcCLocation), Fmp4Error> {
     let [track] = init.tracks.as_slice() else {
         return Err(unsupported("splice init requires a single video track"));
     };
@@ -450,17 +742,6 @@ fn splice_configuration(init: &Init) -> Result<([&[u8]; 3], HvcCLocation), Fmp4E
         ));
     }
     hevc_hdr10_sample_entry_facts(init)?;
-    if !dolby_vision_record(init)?.is_some_and(|record| {
-        record.profile == 8
-            && record.bl_signal_compatibility_id == 1
-            && record.bl_present
-            && record.rpu_present
-            && !record.el_present
-    }) {
-        return Err(unsupported(
-            "splice requires single-layer Dolby Vision Profile 8.1",
-        ));
-    }
     let location = locate_configuring_hvcc(&init.bytes)?
         .ok_or_else(|| unsupported("splice needs an HEVC decoder configuration"))?;
     require_square_pixels(init, &location)?;
@@ -479,6 +760,36 @@ fn splice_configuration(init: &Init) -> Result<([&[u8]; 3], HvcCLocation), Fmp4E
         return Err(unsupported("splice requires layer-zero parameter sets"));
     }
     Ok(([*vps, *sps, *pps], location))
+}
+
+fn set_splice_timescale(
+    init: &mut Init,
+    location: &HvcCLocation,
+    timescale: u32,
+) -> Result<(), Fmp4Error> {
+    if timescale == 0 {
+        return malformed("splice output clock is zero");
+    }
+    let mdia = location.ancestors[5];
+    let (mdhd, header) = find_child(
+        &init.bytes,
+        mdia.start + mdia.header_len..copy_box_end(&init.bytes, mdia)?,
+        b"mdhd",
+    )?
+    .ok_or_else(|| unsupported("splice init needs an mdhd"))?;
+    let mdhd_start = mdhd.start + mdhd.header_len;
+    let mdhd_body = &mut init.bytes[mdhd_start..mdhd.start + header.size];
+    let (clock_at, duration) = match mdhd_body {
+        [0, 0, 0, 0, ..] if mdhd_body.len() == 24 => (12, &mdhd_body[16..20]),
+        [1, 0, 0, 0, ..] if mdhd_body.len() == 36 => (20, &mdhd_body[24..32]),
+        _ => return malformed("invalid splice mdhd"),
+    };
+    if duration.iter().any(|byte| *byte != 0) {
+        return Err(unsupported("splice init must declare zero media duration"));
+    }
+    mdhd_body[clock_at..clock_at + 4].copy_from_slice(&timescale.to_be_bytes());
+    init.tracks[0].timescale = timescale;
+    Ok(())
 }
 
 fn require_square_pixels(init: &Init, location: &HvcCLocation) -> Result<(), Fmp4Error> {
@@ -999,6 +1310,132 @@ mod hdr10_sei_tests {
             bytes,
             tracks,
         }
+    }
+
+    #[test]
+    fn hdr10_splice_authors_the_opening_configuration_without_moving_pictures() {
+        let mut init = copy_init();
+        super::super::remove_dolby_vision_record(&mut init).expect("clear encoded HDR10");
+        let original = init.clone();
+        let opening = copy_fragment(&init, None);
+        let (sets, location) = hevc_splice_configuration(&original).expect("opening configuration");
+        let mut stale_sps = sets[1].to_vec();
+        stale_sps.push(0x80);
+        write_splice_parameter_sets(&mut init, location, [sets[0], &stale_sps, sets[2]])
+            .expect("muxer retained different extradata");
+        assert_ne!(init, original);
+
+        let track = original.video().expect("video track");
+        let mut changed = opening.clone();
+        let mut sample_index = 0;
+        rewrite_video_samples(&mut changed, &original.tracks, track.id, |bytes| {
+            let mut result = Vec::new();
+            if sample_index != 0 {
+                result.extend(framed(std::slice::from_ref(&stale_sps)));
+            }
+            sample_index += 1;
+            result.extend_from_slice(bytes);
+            Ok(result)
+        })
+        .expect("test a later conflicting SPS");
+        let stale_init = init.clone();
+        let conflicting_fragment = changed.clone();
+        assert!(normalize_hdr10_splice_configuration(&mut init, &mut changed).is_err());
+        assert_eq!(init, stale_init);
+        assert_eq!(changed.bytes, conflicting_fragment.bytes);
+
+        let mut other_sps = sets[1].to_vec();
+        other_sps[4] ^= 0x10; // general_profile_compatibility_flags
+        let mut altered = opening.clone();
+        rewrite_video_samples(&mut altered, &original.tracks, track.id, |bytes| {
+            let mut result = Vec::new();
+            visit_length_prefixed_hevc_nals(bytes, 4, |nal, kind| {
+                if kind == Some(33) {
+                    result.extend(framed(std::slice::from_ref(&other_sps)));
+                } else {
+                    result.extend_from_slice(nal);
+                }
+            })?;
+            Ok(result)
+        })
+        .expect("test an incompatible opening SPS");
+        assert!(normalize_hdr10_splice_configuration(&mut init, &mut altered).is_err());
+        assert_eq!(init, stale_init);
+
+        let mut normalized = opening.clone();
+        normalize_hdr10_splice_configuration(&mut init, &mut normalized)
+            .expect("promote the closed IDR's parameter sets");
+        assert_eq!(init, original);
+        let samples = normalized.samples_with_bytes(track.id);
+        assert_eq!(samples.len(), 2);
+        for ((before, _), (after, media)) in opening
+            .samples_with_bytes(track.id)
+            .into_iter()
+            .zip(samples.iter())
+        {
+            assert_eq!((before.duration, before.cto), (after.duration, after.cto));
+            assert!(media.is_some());
+        }
+        assert_eq!(samples[0].1.expect("IDR packet"), framed(&IRAP.map(hex)));
+        assert_eq!(
+            samples[1].1.expect("non-IDR packet"),
+            framed(&TRAIL.map(hex))
+        );
+        assert_eq!(
+            normalized.tracks[0].base_decode_time,
+            opening.tracks[0].base_decode_time
+        );
+    }
+
+    #[test]
+    fn hdr10_hvc1_splice_keeps_its_prepared_init_and_the_copy_clock() {
+        let mut ordinary = copy_init();
+        super::super::remove_dolby_vision_record(&mut ordinary)
+            .expect("remove Dolby configuration");
+        let mut producer = ordinary.clone();
+        let location = locate_configuring_hvcc(&producer.bytes)
+            .expect("read HEVC configuration")
+            .expect("fixture hvcC");
+        // The average-frame-rate hint distinguishes the prepared init without
+        // changing the selected decode profile or the picture fixture.
+        producer.bytes[location.payload.start + 20] ^= 1;
+        let muxer_fragment = copy_fragment(&producer, None);
+        let media = super::super::merge(&[muxer_fragment], &producer, 1)
+            .expect("write out-of-band HVC1 samples");
+        let mut reader = FragmentReader::new();
+        reader.push(&producer.bytes);
+        assert!(matches!(
+            reader.next_unit().expect("init"),
+            Some(Unit::Init(_))
+        ));
+        reader.push(&media.bytes);
+        let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fragment") else {
+            panic!("missing HVC1 fragment");
+        };
+        let format = Hdr10SpliceFormat::new(&ordinary, &producer).expect("prepared HVC1 format");
+        assert_eq!(format.init(), &producer);
+        assert_ne!(format.init(), &ordinary);
+        let times = [
+            CopyPictureTime {
+                pts: 10_000,
+                duration: 667,
+            },
+            CopyPictureTime {
+                pts: 10_667,
+                duration: 667,
+            },
+        ];
+        let scale = ordinary.video().expect("ordinary video").timescale;
+        let authored = format
+            .fragment_at_copy_times(&producer, &fragment, &times, scale, 10_000, 9)
+            .expect("closed IDR on the copy clock");
+        let video = &authored.tracks[0];
+        assert_eq!(video.base_decode_time, 10_000);
+        assert_eq!(video.duration(), 1_334);
+        assert!(video.samples().all(|sample| sample.cto == 0));
+        assert!(format
+            .fragment_at_copy_times(&ordinary, &fragment, &times, scale, 10_000, 9)
+            .is_err());
     }
 
     #[test]

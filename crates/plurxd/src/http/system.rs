@@ -7244,7 +7244,8 @@ pub(crate) async fn metrics(
         // (C-07 M5): atomics on the coordinator, so no lock and no Store read.
         takeover_metrics = crate::media_sessions::prometheus()
             + &state.route_cache.prometheus()
-            + &crate::media_pool::prometheus_remote_placements(),
+            + &crate::media_pool::prometheus_remote_placements()
+            + &crate::cluster_features::prometheus(),
         control_metrics = crate::playback_control::prometheus(),
         playback_metrics = crate::telemetry::prometheus(),
         availability_metrics = crate::availability::prometheus(),

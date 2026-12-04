@@ -121,8 +121,9 @@ BUILD_SPECS = {
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # The HDR10+ row and pending-enhancement chip add Node tests.
     # Reviewed Rust recipes select cluster support where required.
-    # PR #2179 also runs the Google TV feature gate in the Android recipes.
-    'Makefile': '79f50faa3ce7da1171b87cc574c995eb77464d8d764c381b3b746458663e3b26',
+    # Slow-apply diagnostics, the Google TV gate and the cluster features web test
+    # are all part of the merged Makefile inventory.
+    'Makefile': '1f46069175117ee16fdc3efb799a2848e853f68d6501f0d099d1633b4e0eb8b5',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

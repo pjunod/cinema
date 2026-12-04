@@ -19,6 +19,17 @@ import tv.plurx.app.data.PresentationTarget
 import tv.plurx.app.data.VideoEntry
 
 class PlaybackIntentTest {
+    @Test fun retryPreservesAnUnpresentedResumeAndHonorsANewerSeek() {
+        val intent = PlaybackIntent(initialQuality = PlaybackQuality.Auto)
+        val resumeAt = 1_915_914L
+
+        assertEquals(resumeAt, intent.positionForPlaybackIntent(observedMs = 0, openingDestinationMs = resumeAt))
+        assertEquals(1_920_000L, intent.positionForPlaybackIntent(observedMs = 1_920_000))
+
+        intent.beginSeek(0, resumeAt)
+        assertEquals(0L, intent.positionForPlaybackIntent(observedMs = 1_920_000, openingDestinationMs = resumeAt))
+    }
+
     private val caps = DeviceCaps(
         v = 2, client = ClientInfo("android", "test", "owned test device"),
         video = listOf(VideoEntry(codec = "h264", present = listOf("sdr"))),

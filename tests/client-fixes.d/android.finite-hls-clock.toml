@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.finite-hls-clock"
+commits = ["62801cf8224ee6876aa9832629c51289d113e46d", "bf55d726086f3d51d1e1c99a9f5ea7b05d88ac16"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/MediaOrigin.kt"
+source_anchor = "internal fun positionInRollingPeriodMs("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/MediaOriginTest.kt"
+test_anchor = "fun slidingHlsReportsFilmTimeAndSeeksInTheCurrentWindow()"
