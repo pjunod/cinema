@@ -49,7 +49,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 mod bounded;
 pub mod conversion;
 pub use bounded::GenerationMemoryLimits;
+pub mod memory_bound;
 pub mod parser_input;
+pub use memory_bound::{MemoryPartition, OrdinaryGenerationMemoryBound};
 pub use parser_input::{copy_parser_input_bytes, encoded_parser_input_bytes};
 pub mod identity;
 
@@ -92,15 +94,6 @@ const READ_CHUNK: usize = 256 * 1024;
 // and retain at least one fully proven row. This is a supported bound, not
 // a claim that every demuxer recovers within it; longer damage refuses.
 const FITTED_MAX_PREROLL_FRAGMENTS: usize = LANDING_WINDOW - 1;
-
-/// Mirror of the copy segmenter’s `MEMORY_WARN_BYTES`, with the landing buffer
-/// counted in: before the landing resolves nothing can be published, so the
-/// buffered fragments are held memory exactly as pending segments are. The
-/// landing itself is bounded — [`LANDING_WINDOW`] fragments decide it, and an
-/// ambiguous one reads further only while it holds less than the policy's
-/// segment byte ceiling — so a generation that trips this is one whose plan
-/// has stopped cutting, not one that is still finding its feet.
-const MEMORY_WARN_BYTES: usize = 160 * 1024 * 1024;
 
 /// Why a generation could not serve its plan. Every variant is a typed
 /// producer failure the serving layer reports; none of them is a fallback.
@@ -146,6 +139,15 @@ pub enum Failure {
     /// as unserved by this process, so a reopened session plans from its
     /// next index.
     SealedInit(String),
+    /// An ordinary generation's producer emitted more than its own recipe
+    /// permits into one memory partition
+    /// ([`OrdinaryGenerationMemoryBound`]). Refused before the bytes are
+    /// held, rather than growing past the bound.
+    MemoryBound {
+        partition: MemoryPartition,
+        held: usize,
+        bound: usize,
+    },
 }
 
 /// How a generation ended.
@@ -489,6 +491,23 @@ where
         let first = generation.plan.entry(generation.start_entry)?.start_ticks;
         Some(Hdr10PlusState::new(carriage, first))
     });
+    let memory_bound = memory_limits.is_none().then(|| {
+        OrdinaryGenerationMemoryBound::derive(
+            generation.parser_input_bytes,
+            &generation.policy,
+            generation.dv_refit.is_some() || generation.hdr10plus_copy.is_some(),
+        )
+    });
+    if let Some(bound) = memory_bound {
+        tracing::debug!(
+            session = %session_log_id(session_log),
+            parser_bytes = bound.parser,
+            landing_bytes = bound.landing,
+            segment_bytes = bound.segment,
+            total_bytes = bound.total(),
+            "ordinary vod generation memory bound"
+        );
+    }
     let mut state = GenerationRun {
         hdr10plus,
         generated_copy: None,
@@ -514,7 +533,7 @@ where
         verify_row: None,
         segmenter: None,
         produced_through: None,
-        warned_memory: false,
+        memory_bound,
         encoded_entry,
         encoded_init: None,
         audio_segmenter: None,
@@ -558,7 +577,7 @@ where
             };
             let step = match unit {
                 Unit::Init(muxer) => state.on_init(muxer),
-                Unit::Fragment(fragment) => state.on_fragment(fragment, reader.buffered()).await,
+                Unit::Fragment(fragment) => state.on_fragment(fragment).await,
                 // ffmpeg's random-access index, written at EOF. Never
                 // published; a plan entry's bytes are already complete.
                 Unit::Trailer => Ok(()),
@@ -630,7 +649,9 @@ struct GenerationRun<'a, S> {
     verify_row: Option<usize>,
     segmenter: Option<Segmenter>,
     produced_through: Option<u32>,
-    warned_memory: bool,
+    /// The ordinary path's daemon-side partitions; the finite path is
+    /// bounded by its explicit memory limits instead.
+    memory_bound: Option<OrdinaryGenerationMemoryBound>,
     encoded_entry: u32,
     encoded_init: Option<Init>,
     audio_segmenter: Option<crate::fmp4::PlannedAudioSegmenter>,
@@ -818,7 +839,7 @@ impl<S: Sink> GenerationRun<'_, S> {
         }
     }
 
-    async fn on_fragment(&mut self, fragment: Fragment, reader_held: usize) -> Result<(), Outcome> {
+    async fn on_fragment(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
         // Before anything measures it. The landing matcher compares video
         // byte counts against the index, and the index for a converting
@@ -925,6 +946,7 @@ impl<S: Sink> GenerationRun<'_, S> {
             if let Some(bytes) = self.video_bytes_of(&fragment) {
                 self.observed.push(bytes);
             }
+            self.check_memory_bound(MemoryPartition::Landing, self.landing_bytes, fragment.len())?;
             self.landing_bytes += fragment.len();
             self.landing.push(fragment);
             // A full window is answered at once unless it is ambiguous, in
@@ -938,7 +960,6 @@ impl<S: Sink> GenerationRun<'_, S> {
                 self.engage(false).await?;
             }
         }
-        self.warn_memory(reader_held);
         Ok(())
     }
 
@@ -1544,6 +1565,12 @@ impl<S: Sink> GenerationRun<'_, S> {
 
     async fn push_to_segmenter(&mut self, fragment: Fragment) -> Result<(), Outcome> {
         self.check_fragment_retention(&fragment)?;
+        let pending = self
+            .segmenter
+            .as_ref()
+            .map(Segmenter::pending_bytes)
+            .unwrap_or(0);
+        self.check_memory_bound(MemoryPartition::Segment, pending, fragment.len())?;
         let segmenter = self
             .segmenter
             .as_mut()
@@ -1697,25 +1724,30 @@ impl<S: Sink> GenerationRun<'_, S> {
         Some(u32::try_from(track.byte_len()).unwrap_or(u32::MAX))
     }
 
-    fn warn_memory(&mut self, reader_held: usize) {
-        if self.warned_memory {
-            return;
+    /// Refuse a fragment that would carry an ordinary partition past its
+    /// derived bound, before it is held.
+    fn check_memory_bound(
+        &self,
+        partition: MemoryPartition,
+        held: usize,
+        incoming: usize,
+    ) -> Result<(), Outcome> {
+        let Some(bound) = self.memory_bound else {
+            return Ok(());
+        };
+        let limit = match partition {
+            MemoryPartition::Landing => bound.landing,
+            MemoryPartition::Segment => bound.segment,
+        };
+        let next = held.saturating_add(incoming);
+        if next > limit {
+            return Err(Outcome::Failed(Failure::MemoryBound {
+                partition,
+                held: next,
+                bound: limit,
+            }));
         }
-        let pending = self
-            .segmenter
-            .as_ref()
-            .map(Segmenter::pending_bytes)
-            .unwrap_or(0);
-        let held = pending + self.landing_bytes + reader_held;
-        if held > MEMORY_WARN_BYTES {
-            self.warned_memory = true;
-            tracing::warn!(
-                session = %session_log_id(self.session_log),
-                held_bytes = held,
-                "vod generation is holding more than a segment's worth of \
-                 bytes; the plan's ceiling should have cut before here"
-            );
-        }
+        Ok(())
     }
 }
 

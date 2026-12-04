@@ -103,12 +103,6 @@ impl Reader {
             Self::Bounded(r) => r.next_unit(),
         }
     }
-    pub(super) fn buffered(&self) -> usize {
-        match self {
-            Self::Legacy { reader: r, .. } => r.buffered(),
-            Self::Bounded(r) => r.buffered(),
-        }
-    }
     pub(super) fn saw_trailer(&self) -> bool {
         match self {
             Self::Legacy { reader: r, .. } => r.saw_trailer(),

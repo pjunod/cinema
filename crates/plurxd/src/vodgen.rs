@@ -1875,6 +1875,61 @@ mod tests {
     }
 
     /// Any other sink refusal is a typed failure the serving layer reports.
+    /// A producer that emits more than its recipe's bound is refused typed,
+    /// not grown into. The bound here admits every real fragment, so the
+    /// parser accepts each one, but is too small for one multi-fragment plan
+    /// entry: the pending segment must refuse before holding it.
+    #[tokio::test]
+    async fn a_pending_segment_past_its_derived_bound_fails_typed() {
+        let mut film = film().await;
+        // Long entries over many real fragments.
+        film.policy = CutPolicy::new(6, 6, 48_000_000, 15, film.index.timescale);
+        film.plan = plurx_core::segplan::plan_copy(
+            &film.index,
+            &film.policy,
+            &TrackDurations {
+                video_ms: 12_000,
+                audio_ms: 12_000,
+                audio_bits_per_second: 256_000,
+            },
+        );
+        let mut reader = FragmentReader::new();
+        reader.push(&film.feed);
+        let mut largest_fragment = 0;
+        while let Some(unit) = reader.next_unit().expect("parsing the pipe") {
+            if let Unit::Fragment(fragment) = unit {
+                largest_fragment = largest_fragment.max(fragment.len());
+            }
+        }
+        let sink = MemSink::default();
+        let outcome = run(&film.feed[..], generation(&film, 0), &sink, "test").await;
+        assert!(matches!(outcome, Outcome::Ran { .. }), "{outcome:?}");
+        let largest_entry = sink.taken().iter().map(|(_, bytes)| bytes.len()).max();
+        let unit = largest_fragment;
+        assert!(
+            largest_entry.is_some_and(|entry| entry > 2 * unit),
+            "the fixture must plan an entry larger than two of its fragments"
+        );
+
+        let mut generation = generation(&film, 0);
+        generation.parser_input_bytes = unit;
+        let outcome = run(&film.feed[..], generation, &MemSink::default(), "test").await;
+        let Outcome::Failed(Failure::MemoryBound {
+            partition,
+            held,
+            bound,
+        }) = outcome
+        else {
+            panic!("a pending segment past its bound must fail typed: {outcome:?}");
+        };
+        assert_eq!(
+            partition,
+            plurx_core::vod_generation::MemoryPartition::Segment
+        );
+        assert_eq!(bound, 2 * unit);
+        assert!(held > bound);
+    }
+
     #[tokio::test]
     async fn a_sink_refusal_other_than_absence_fails_typed() {
         let film = film().await;

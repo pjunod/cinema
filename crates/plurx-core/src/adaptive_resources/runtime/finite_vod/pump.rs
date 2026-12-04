@@ -294,7 +294,10 @@ impl PumpFinished {
                     }
                     Failure::Landing(_) => FiniteWriterFailureKind::Landing,
                     Failure::Unplaced { .. } => FiniteWriterFailureKind::Unplaced,
-                    Failure::Stream(_) => FiniteWriterFailureKind::Stream,
+                    // Ordinary-only; the finite path has explicit limits.
+                    Failure::Stream(_) | Failure::MemoryBound { .. } => {
+                        FiniteWriterFailureKind::Stream
+                    }
                     Failure::Sink(_) => FiniteWriterFailureKind::Sink,
                     Failure::EngineChanged(_) => FiniteWriterFailureKind::EngineChanged,
                 };

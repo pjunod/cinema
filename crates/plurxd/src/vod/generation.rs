@@ -2498,7 +2498,8 @@ pub(super) fn classify_failure(
         // the reopened session plans from another index.
         Failure::SealedInit(_) => Reason::RenditionInitChanged,
         Failure::Landing(_) | Failure::Unplaced { .. } => Reason::MediaLandingFailed,
-        Failure::Stream(_) => Reason::ReaderFailed,
+        // The producer emitted more than its own recipe permits.
+        Failure::Stream(_) | Failure::MemoryBound { .. } => Reason::ReaderFailed,
         Failure::Sink(_) => Reason::ProducerWriteFailed,
     }
 }
@@ -2511,6 +2512,11 @@ pub(super) fn describe_failure(failure: &Failure) -> String {
         Failure::Landing(why) | Failure::Unplaced { why, .. } => format!("landing failed: {why}"),
         Failure::Stream(why) => format!("stream failed: {why}"),
         Failure::Sink(error) => format!("sink refused: {error}"),
+        Failure::MemoryBound {
+            partition,
+            held,
+            bound,
+        } => format!("memory bound: {partition} would hold {held} of {bound} bytes"),
     }
 }
 
