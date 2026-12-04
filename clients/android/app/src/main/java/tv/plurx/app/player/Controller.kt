@@ -388,6 +388,7 @@ class Controller internal constructor(
 
     /** Once a real frame rendered, a later fault is transport, not capability. */
     private var establishedPlayback = false
+    private var openingDestinationMs: Long? = null
 
     /** One reconnect of the exact HDR recipe; a repeated failure is visible. */
     private var sameHdrRetryUsed = false
@@ -1553,6 +1554,7 @@ class Controller internal constructor(
                 acknowledgeStoredAISubtitle()
             }
             establishedPlayback = true
+            openingDestinationMs = null
             openStallTracker.reset()
             lastTimeToFirstFrameMs = playbackTelemetry.firstFrame(monotonicNowMs())?.elapsedMs
             // The client's own presentation proof: an actual frame on the
@@ -1611,6 +1613,7 @@ class Controller internal constructor(
             settleAudioPlaybackIntentIfPresented()
             if (isPlaying && plan.videoCodec == null) {
                 establishedPlayback = true
+                openingDestinationMs = null
                 openStallTracker.reset()
             }
             pgsOverlay.reconcile()
@@ -1840,6 +1843,7 @@ class Controller internal constructor(
         val position = ms.coerceAtLeast(0)
         if (displayModeStartRequested) return
         displayModeStartRequested = true
+        openingDestinationMs = position
         val matcher = displayModeMatcher
         val owner = displayModeOwner
         if (matcher == null || owner == null) {
@@ -1907,7 +1911,7 @@ class Controller internal constructor(
 
     /** The viewer's newest film target, even while the predecessor still renders. */
     fun positionForPlaybackIntent(): Long =
-        playbackIntent.positionForPlaybackIntent(realPosition())
+        playbackIntent.positionForPlaybackIntent(realPosition(), openingDestinationMs)
 
     /** An explicit Retry is a new viewer command, unlike an automatic reopen. */
     fun prepareViewerRetry(): Long {
