@@ -8,6 +8,8 @@ struct PreparedEncodingAdmission<'a> {
     #[cfg(target_os = "linux")]
     hdr10_picture_constraints: Option<RollingHdr10PictureConstraints>,
     #[cfg(target_os = "linux")]
+    incumbent_hevc_level_idc: Option<u8>,
+    #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
     #[cfg(target_os = "linux")]
     original_cutoff: Option<(
@@ -3018,6 +3020,13 @@ impl TranscodeManager {
             } else {
                 None
             };
+            // Native Profile 8.1 keeps the decoder envelope already opened by
+            // the viewer. Qualify both new and retained roots against it.
+            let incumbent_hevc_level_idc = if profile81 && source.is_none() {
+                self.committed_native_fel_hevc_level(session_id).await
+            } else {
+                hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc)
+            };
             let caps = original
                 .canonical_caps
                 .as_ref()
@@ -3178,7 +3187,7 @@ impl TranscodeManager {
                             root.encoding.plan.enhancement_rate_envelope().filter(|envelope|envelope.provenance()==plurx_core::transcode::EnhancementRateProvenance::HeldVideoStream)
                                 .map(|envelope|u64::from(envelope.target_kbps())*1000),
                             original,
-                            None,
+                            incumbent_hevc_level_idc,
                         )?;
                         if destination == DvDestination::Profile81 {
                             self.reconstruction_qualified(
@@ -3224,6 +3233,7 @@ impl TranscodeManager {
                             Some(PreparedEncodingAdmission {
                                 permit: &mut credit,
                                 hdr10_picture_constraints,
+                                incumbent_hevc_level_idc,
                                 deadline,
                                 original_cutoff: continuous,
                             }),
@@ -3637,6 +3647,10 @@ impl TranscodeManager {
         let hdr10_picture_constraints = prepared_admission
             .as_ref()
             .and_then(|admission| admission.hdr10_picture_constraints);
+        #[cfg(target_os = "linux")]
+        let incumbent_hevc_level_idc = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.incumbent_hevc_level_idc);
         #[cfg(target_os = "linux")]
         let hdr10_pictures_only = hdr10_picture_constraints.is_some();
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
@@ -4488,7 +4502,7 @@ impl TranscodeManager {
                             &budget_options, retained.0.options().input_has_audio || hdr10_pictures_only,
                             crate::ffmpeg::has_dovi_rpu().await, destination,
                             plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask,
-                            hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc))?;
+                            incumbent_hevc_level_idc)?;
                         processed_options.video_bitrate_kbps = envelope.target_kbps();
                         Some(envelope)
                     } else { None };
