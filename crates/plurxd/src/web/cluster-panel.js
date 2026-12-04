@@ -503,6 +503,9 @@
       protocol:status&&Number.isInteger(status.media_protocol)?status.media_protocol:null,
       eligible:placement?placement.eligible_owner===true:null,
       reason:placement&&placement.reason?clusterPlacementReason(placement.reason):null,
+      // The node's own admission verdict: a node that cannot admit refuses
+      // every grant however eligible its advertisement looks.
+      admission:status&&status.admission?status.admission:null,
     };
   }
   function clusterWireSkew(ops){
@@ -776,6 +779,25 @@
       health={value:"Healthy",tone:"good",
         sub:`${plural(q.voters,"voter","voters")} · quorum ${q.majority} · tolerates ${plural(q.tolerates,"failure","failures")}`};
     else health={value:"One node",tone:"calm",sub:`${plural(q.voters,"voter","voters")} · quorum ${q.majority}`};
+    // A cluster feature that is on and refuses every request is a warning,
+    // never a blocker: Raft is fine and a restart is still safe, but the
+    // cluster is not doing what it is configured to. It takes the tile only
+    // when nothing about quorum, maintenance or replication already has it.
+    const refusing=clusterFeatureRefusingWarnings(ops);
+    if(refusing.length&&(health.tone==="good"||health.tone==="calm")){
+      // One warning per feature and node, so the tile names the nodes; the
+      // Cluster features table says which features.
+      const hosts=[...new Set(refusing.map(w=>w.node_id).filter(Boolean))].map(id=>esc(clusterHost(cluster,id)));
+      const pairs=clusterFeatureRefusingPairs(ops);
+      const known=new Set(pairs.values()).size;
+      // Count features only when every warning names one: a partial count
+      // from a mixed-version cluster would undercount.
+      const what=known&&pairs.size===refusing.length
+        ?`${plural(known,"cluster feature refuses","cluster features refuse")}`
+        :"a cluster feature refuses";
+      health={value:"Features refusing",tone:"warn",
+        sub:`${what} every request${hosts.length?` on ${hosts.join(", ")}`:""}`};
+    }
 
     const leader=nodes.find(n=>n.is_leader);
     const terms=[...new Set(answered.map(row=>row.status.raft&&row.status.raft.current_term)
@@ -1067,8 +1089,10 @@
     const verdict=ops&&!ops.unavailable&&ops.verdict;
     // Every finding the server reported, blockers and warnings alike: a
     // warning on a safe verdict is still something to read before restarting.
+    const refusingIds=clusterFeatureRefusingPairs(ops);
     const findingList=findings=>findings.length?`<ul class="clopsblockers">${findings.map(f=>`<li><b>${esc(clusterOperationReason(f.code))}</b>${
-      f.node_id?` on ${esc(clusterHost(cluster,f.node_id))}`:""}: ${esc(f.message)}</li>`).join("")}</ul>`:"";
+      f.node_id?` on ${esc(clusterHost(cluster,f.node_id))}`:""}: ${esc(f.message)}${
+      f.code==="cluster_feature_refusing"?` <button type="button" class="cllink" onclick='revealClusterFeature(${esc(JSON.stringify(refusingIds.get(f)||""))})'>Show in Cluster features</button>`:""}</li>`).join("")}</ul>`:"";
     const prepare=ready=>`<button class="ghost sm" ${ready?`onclick='prepareLocalRestart(this,${esc(JSON.stringify(cluster.local_node_id))})'`:"disabled"}>Prepare</button>`;
     if(!ops) rows.push({id:"restart",title:"Rolling restart",text:"Collecting the direct rollout verdict…",action:prepare(false)});
     else if(!verdict) rows.push({id:"restart",title:"Rolling restart",
@@ -1109,6 +1133,334 @@
     rows.push({id:"diagnostics",title:"Diagnostics",text:"Support bundle and roster snapshot for a report.",
       action:`<button class="ghost sm" onclick="downloadClusterSupportBundle(this)">Support bundle</button><button class="ghost sm" onclick="downloadClusterDiagnostics()">Roster snapshot</button>`});
     return rows;
+  }
+
+  // ---- cluster features ------------------------------------------------------
+  // GET /api/v1/cluster/features, as docs/cluster/CLUSTER-FEATURE-VISIBILITY.md
+  // defines it. The server decides each cell's state; this only words it. The
+  // table is the registry's, in its order; a feature id this build does not
+  // know (a newer server) is still drawn, under its id, rather than dropped.
+  //
+  // `success` names the outcome that counts as the feature doing its job, and
+  // `verb` how a count of it reads ("12 placed"). Every other reason is a
+  // refusal or failure and is summed as "refused".
+  const FEATURE_REGISTRY=[
+    {id:"remote_placement",name:"Remote adaptive placement",what:"Another node runs a stream’s transcode",success:"placed",verb:"placed"},
+    {id:"session_takeover",name:"Session takeover",what:"A node picks up a stream whose owner left",success:"taken_over",verb:"taken over"},
+    {id:"control_relay",name:"Stream control relay",what:"Viewer’s node relays control to the worker",success:"relayed",verb:"relayed"},
+    {id:"source_forward",name:"Sharing source forwarding",what:"Shared-library starts through a non-owner node",success:"started",verb:"started"},
+    {id:"receiver_forward",name:"Sharing receiver forwarding",what:"Your viewers playing another library",success:"started",verb:"started"},
+    {id:"peer_fetch",name:"Peer cache and index fetches",what:"Copies, copy and fragment indexes from peers",success:"fetched",verb:"fetched"},
+    {id:"shared_subtitles",name:"Shared subtitle tracks",what:"Subtitles read from the node that has the file",success:"served",verb:"served"},
+    {id:"replica_reads",name:"Local catalogue reads",what:"Browsing served from this node’s replica",success:"local",verb:"reads"},
+    {id:"clock_guard",name:"Clock guard",what:"Refuses cross-node grants on clock doubt",success:null,verb:null},
+    {id:"job_distribution",name:"Background job distribution",what:"Analysis and pretranscode on any worker",success:"done",verb:"done"},
+    {id:"livetv_ownership",name:"Live TV ownership",what:"One node owns each tuner stream",success:"owned",verb:"streams"},
+    {id:"activity_aggregation",name:"Activity aggregation",what:"This page and Activity gather every node",success:"reported",verb:"reported"},
+  ];
+  const FEATURE_REASONS={
+    admission_refused:"Admission refused",worker_failed:"Worker failed",clock_skipped:"Clock skipped",
+    grant_refused:"Grant refused",taken_over:"Taken over",leader_fallback:"Leader fallback",
+    local:"Local",no_tuner:"No tuner",
+  };
+  function clusterFeatureDefinition(id){
+    return FEATURE_REGISTRY.find(row=>row.id===id)
+      ||{id:String(id),name:clusterOperationReason(id),what:"",success:null,verb:null};
+  }
+  function clusterFeatureReasonLabel(reason){
+    const code=String(reason||"unknown");
+    if(FEATURE_REASONS[code]) return FEATURE_REASONS[code];
+    const words=clusterOperationReason(code);
+    return words.charAt(0).toUpperCase()+words.slice(1);
+  }
+  function clusterFeatureSettingText(setting){
+    if(!setting||!setting.kind) return "—";
+    if(setting.kind==="always") return "Always";
+    if(setting.kind==="enforced") return setting.enabled===false?"Not enforced":"Enforced";
+    if(setting.kind==="toggle"||setting.kind==="setting"||setting.kind==="policy") return setting.enabled?"On":"Off";
+    return clusterOperationReason(setting.kind);
+  }
+  // A state the server sends, as a pill. `tone` is bad / warn / good / idle /
+  // off. A state this build does not know reads as its own words, uncoloured.
+  const FEATURE_STATES={
+    cannot_admit:{label:"Cannot admit",tone:"bad"},
+    working:{label:"Working",tone:"good"},
+    idle:{label:"Idle",tone:"idle"},
+    refusing_some:{label:"Refusing some",tone:"warn"},
+    falling_back:{label:"Falling back",tone:"warn"},
+    off:{label:"Off",tone:"off"},
+    not_applicable:{label:"Not used",tone:"off"},
+    not_reporting:{label:"Not reporting",tone:"off"},
+  };
+  function clusterFeatureState(featureId,cell){
+    const state=cell&&cell.state||"not_reporting";
+    const known=FEATURE_STATES[state];
+    const view=known?Object.assign({},known):{label:clusterOperationReason(state),tone:"off"};
+    const outcomes=(cell&&cell.outcomes)||{};
+    if(featureId==="clock_guard"&&(state==="working"||state==="idle")) return {label:"Healthy",tone:"good"};
+    if(featureId==="activity_aggregation"&&state==="working") view.label="Reporting";
+    if(featureId==="livetv_ownership"){
+      if(state==="not_applicable") view.label="No tuner";
+      else if(state==="working") view.label=`Owner of ${Number(outcomes.owned||0)}`;
+    }
+    return view;
+  }
+  function clusterFeatureCount(n){
+    return Number(n||0).toLocaleString("en-US");
+  }
+  // How a count of a non-success outcome reads. Not every one is a refusal:
+  // a catalogue read that went to the leader fell back, a peer that did not
+  // answer was unreachable. Refusals and failures are summed under one word
+  // each; anything else keeps its own words.
+  function clusterFeatureOutcomeWord(reason){
+    const code=String(reason);
+    if(code==="refused"||/_refused$/.test(code)) return "refused";
+    if(code==="failed"||/_failed$/.test(code)) return "failed";
+    if(code==="leader_fallback") return "to leader";
+    return clusterOperationReason(code);
+  }
+  // The second line of a cell: the success count, then the other outcomes by
+  // what they are. Counts are since the node started, as the section says;
+  // Activity aggregation reads as the age of its last report instead.
+  function clusterFeatureCounts(featureId,cell,generatedUnix){
+    if(!cell||cell.state==="not_reporting") return "—";
+    // A feature that does not apply here (no tuner, or a SQLite deployment
+    // with no replica) has nothing to count.
+    if(cell.state==="not_applicable") return "—";
+    if(featureId==="activity_aggregation"&&cell.last_success_unix&&generatedUnix)
+      return clusterOperationAge(Math.max(0,generatedUnix-cell.last_success_unix)*1000);
+    const def=clusterFeatureDefinition(featureId);
+    const outcomes=cell.outcomes||{};
+    const total=Object.keys(outcomes).reduce((sum,key)=>sum+Number(outcomes[key]||0),0);
+    if(featureId==="replica_reads"&&cell.state==="falling_back"&&total>0)
+      return `${Math.round(Number(outcomes.leader_fallback||0)/total*100)}% to leader`;
+    const parts=new Map();
+    for(const [reason,n] of Object.entries(outcomes)){
+      if(reason===def.success||!Number(n)) continue;
+      const word=clusterFeatureOutcomeWord(reason);
+      parts.set(word,(parts.get(word)||0)+Number(n));
+    }
+    const rest=[...parts].map(([word,n])=>`${clusterFeatureCount(n)} ${word}`);
+    if(!def.success) return rest.length?rest.join(" · "):"0 refused";
+    if(!total) return "0 since start";
+    return [`${clusterFeatureCount(Number(outcomes[def.success]||0))} ${def.verb}`,...rest].join(" · ");
+  }
+  function clusterFeatureNodeName(doc,nodeId){
+    const node=((doc&&doc.nodes)||[]).find(row=>row.node_id===nodeId);
+    return (node&&(node.name||node.node_id))||String(nodeId||"another node");
+  }
+  // "memory capacity unknown", "memory and scratch capacity unknown". The
+  // dimension words are the contract's; nothing is guessed for a node that
+  // cannot admit without naming why.
+  function clusterAdmissionText(admission){
+    // Only an explicit `true` admits; a report without the verdict is not one.
+    if(!admission||admission.can_admit===true) return null;
+    const dims=(admission.unknown_dimensions||[]).map(dim=>clusterOperationReason(dim));
+    if(!dims.length) return "cannot admit";
+    const list=dims.length===1?dims[0]:`${dims.slice(0,-1).join(", ")} and ${dims[dims.length-1]}`;
+    return `cannot admit: ${list} capacity unknown`;
+  }
+  function clusterFeatureNames(names){
+    if(names.length<=1) return names.join("");
+    return `${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`;
+  }
+  function clusterFeatureWindowText(seconds){
+    const s=Number(seconds||0);
+    if(s===3600) return "the last hour";
+    if(s>0&&s%3600===0) return `the last ${s/3600} hours`;
+    if(s>0&&s%60===0) return `the last ${s/60} minutes`;
+    return s>0?`the last ${s} seconds`:"the recent window";
+  }
+  // The page-level banner, or null. One feature in `cannot_admit` on any node
+  // is enough: enabled, refusing, and nothing succeeding in the window.
+  function clusterFeatureBanner(doc){
+    if(!doc||doc.unavailable||doc.unsupported) return null;
+    const refusing=(doc.features||[]).filter(f=>(f.nodes||[]).some(cell=>cell.state==="cannot_admit"));
+    if(!refusing.length) return null;
+    const names=refusing.map(f=>clusterFeatureDefinition(f.id).name);
+    const nodesBlocked=(doc.nodes||[]).filter(n=>n.admission&&n.admission.can_admit!==true);
+    const byDimension=new Map();
+    for(const n of nodesBlocked) for(const dim of n.admission.unknown_dimensions||[]){
+      if(!byDimension.has(dim)) byDimension.set(dim,[]);
+      byDimension.get(dim).push(n.name||n.node_id);
+    }
+    const causes=[...byDimension].map(([dim,hosts])=>`admission ${clusterOperationReason(dim)} capacity is unknown on ${clusterFeatureNames(hosts)}`);
+    const count=refusing.length;
+    return {
+      title:`${count} cluster feature${count===1?" is":"s are"} refusing every request`,
+      body:`${clusterFeatureNames(names)} ${count===1?"has":"have"} refusals and no successes in ${clusterFeatureWindowText(doc.window_seconds)}.`,
+      cause:causes.length?`Cause reported by the workers: ${causes.join("; ")}.`:null,
+      features:refusing.map(f=>f.id),
+      blockedNodes:nodesBlocked.map(n=>n.node_id),
+    };
+  }
+  // One table row's data. A node the endpoint lists without a cell for this
+  // feature (it did not answer) reads "Not reporting", never a guess.
+  function clusterFeatureRows(doc){
+    if(!doc||doc.unavailable||doc.unsupported) return [];
+    const nodes=doc.nodes||[];
+    return (doc.features||[]).map(f=>{
+      const def=clusterFeatureDefinition(f.id);
+      const cells=nodes.map(n=>{
+        const cell=n.reachable===false?null:(f.nodes||[]).find(c=>c.node_id===n.node_id)||null;
+        const shown=cell||{node_id:n.node_id,state:"not_reporting"};
+        return Object.assign({node_id:n.node_id,cell},clusterFeatureState(f.id,shown),{counts:clusterFeatureCounts(f.id,shown,doc.generated_unix)});
+      });
+      return {id:f.id,name:def.name,what:def.what,setting:clusterFeatureSettingText(f.setting),cells,
+        bad:cells.some(c=>c.tone==="bad")};
+    });
+  }
+  // The expanded row: outcomes by reason summed over every reporting node
+  // (coordinator and worker sides both count), the recent refusals from every
+  // node's ring newest first, and the newest success anywhere.
+  function clusterFeatureDetail(doc,featureId,limit=8){
+    const f=((doc&&doc.features)||[]).find(row=>row.id===featureId);
+    if(!f) return null;
+    const def=clusterFeatureDefinition(featureId);
+    const totals=new Map();
+    if(def.success) totals.set(def.success,0);
+    const recent=[];
+    let lastSuccess=null;
+    for(const cell of f.nodes||[]){
+      for(const [reason,n] of Object.entries(cell.outcomes||{})) totals.set(reason,(totals.get(reason)||0)+Number(n||0));
+      for(const r of cell.recent_refusals||[]) recent.push(Object.assign({node_id:cell.node_id},r));
+      if(cell.last_success_unix&&(!lastSuccess||cell.last_success_unix>lastSuccess.unix))
+        lastSuccess={unix:cell.last_success_unix,node_id:cell.node_id};
+    }
+    const max=Math.max(1,...totals.values());
+    // "Admission: memory unknown" when the nodes or the refusals name the
+    // ceiling that could not be read; the counter itself is per reason only.
+    const dims=new Set();
+    for(const n of (doc.nodes||[])) if(n.admission&&n.admission.can_admit!==true)
+      for(const dim of n.admission.unknown_dimensions||[]) dims.add(clusterOperationReason(dim));
+    for(const r of recent){
+      const named=/^(.+?) capacity unknown$/.exec(String(r.detail||""));
+      if(r.reason==="admission_refused"&&named) dims.add(named[1]);
+    }
+    const label=reason=>reason==="admission_refused"&&dims.size
+      ?`Admission: ${clusterFeatureNames([...dims])} unknown`:clusterFeatureReasonLabel(reason);
+    const reasons=[...totals].map(([reason,n])=>({reason,label:label(reason),n,
+      share:Math.round(n/max*100),
+      tone:!n?"off":reason===def.success?"good":/fail|fallback|unreachable|skipped/.test(reason)?"warn":"bad"}));
+    recent.sort((a,b)=>Number(b.unix||0)-Number(a.unix||0));
+    return {
+      reasons,
+      recent:recent.slice(0,limit).map(r=>({unix:r.unix,
+        text:`${clusterFeatureNodeName(doc,r.node_id)}: ${clusterFeatureReasonLabel(r.reason).toLowerCase()}${
+          r.peer_node_id?` for ${clusterFeatureNodeName(doc,r.peer_node_id)}`:""}${r.detail?` — ${r.detail}`:""}`})),
+      lastSuccess:lastSuccess?{unix:lastSuccess.unix,node:clusterFeatureNodeName(doc,lastSuccess.node_id)}:null,
+    };
+  }
+  // The admission each node reports: the features endpoint's node list first,
+  // then the operations snapshot's per-node status. Null for a node neither
+  // reported (an older build): unknown is not "can admit".
+  function clusterNodeAdmission(features,ops,nodeId){
+    const fromFeatures=features&&!features.unavailable&&!features.unsupported
+      &&(features.nodes||[]).find(n=>n.node_id===nodeId);
+    if(fromFeatures&&fromFeatures.admission) return fromFeatures.admission;
+    const row=clusterDirectOperationRow(ops,nodeId);
+    return (row&&row.status&&row.status.admission)||null;
+  }
+  // The "Remote media placement" settings row's evidence: the chip, and the
+  // Worker resources and Peer placement activity checks as Met/Unmet with the
+  // nodes named. `null` members mean "no evidence here; keep what the row
+  // would otherwise say". `nodes` are {node_id, name} for every member.
+  function clusterPlacementEvidence(features,ops,nodes,clockText){
+    const have=features&&!features.unavailable&&!features.unsupported;
+    const members=(have&&features.nodes&&features.nodes.length?features.nodes:nodes||[])
+      .map(n=>({node_id:n.node_id,name:n.name||n.hostname||n.node_id}));
+    const out={chip:null,worker:null,activity:null};
+    const admissions=members.map(n=>({n,admission:clusterNodeAdmission(features,ops,n.node_id)}));
+    const reported=admissions.filter(row=>row.admission);
+    if(reported.length){
+      const cannot=reported.filter(row=>row.admission.can_admit!==true);
+      const can=reported.filter(row=>row.admission.can_admit===true);
+      const names=rows=>clusterFeatureNames(rows.map(row=>row.n.name));
+      const silent=members.length-reported.length;
+      const tail=silent?` ${silent} node${silent===1?"":"s"} did not report admission.`:"";
+      if(cannot.length){
+        const why=[...new Set(cannot.map(row=>clusterAdmissionText(row.admission).replace(/^cannot admit:? ?/,"")))].filter(Boolean);
+        out.worker={status:"unmet",
+          evidence:`${names(cannot)} cannot admit work${why.length?`: ${why.join("; ")}`:""}.${can.length?` ${names(can)} can.`:""}${tail}`,
+          link:true};
+      }else out.worker={status:silent?null:"met",evidence:`${names(can)} can admit work.${tail}`};
+    }
+    const f=have&&(features.features||[]).find(row=>row.id==="remote_placement");
+    if(f){
+      const cells=f.nodes||[];
+      const blocked=cells.filter(c=>c.state==="cannot_admit");
+      if(blocked.length)
+        out.chip={tone:"bad",label:`Not working on ${blocked.length} of ${members.length} node${members.length===1?"":"s"}`};
+      const sum=key=>cells.reduce((total,c)=>total+Number((c.outcomes||{})[key]||0),0);
+      const placedOn=cells.filter(c=>Number((c.outcomes||{}).placed||0)>0);
+      const placed=sum("placed");
+      const plural=(n,one,many)=>`${clusterFeatureCount(n)} ${n===1?one:many}`;
+      // Placements are counted once, on the node that offered the work.
+      const where=placed&&placedOn.length===1?` (all by ${clusterFeatureNodeName(features,placedOn[0].node_id)})`:"";
+      const last=(key)=>cells.reduce((best,c)=>Math.max(best,Number(c[key]||0)),0)||null;
+      const lastRefusal=last("last_refusal_unix"), lastSuccess=last("last_success_unix");
+      const times=[lastRefusal?`last refusal ${clockText(lastRefusal)}`:null,
+        lastSuccess?`last success ${clockText(lastSuccess)}`:"no success since start"].filter(Boolean).join(", ");
+      out.activity={status:blocked.length?"unmet":"met",
+        evidence:`${clusterFeatureCount(placed)} placed${where} · ${plural(sum("admission_refused"),"admission refusal","admission refusals")} · ${
+          plural(sum("worker_failed"),"worker failure","worker failures")} · ${plural(sum("clock_skipped"),"clock skip","clock skips")} · ${
+          plural(sum("grant_refused"),"grant refused","grants refused")}. ${times.charAt(0).toUpperCase()+times.slice(1)}.`};
+    }
+    return out;
+  }
+  // The health tile's reading of the rollout verdict's non-blocking warning.
+  // One warning per feature and node in `cannot_admit`; the tile names the
+  // nodes, the Maintenance card lists each.
+  function clusterFeatureRefusingWarnings(ops){
+    const verdict=ops&&!ops.unavailable&&ops.verdict;
+    return ((verdict&&verdict.warnings)||[]).filter(w=>w&&w.code==="cluster_feature_refusing");
+  }
+  // Which feature each of those warnings is about. The finding carries only
+  // {code, message, node_id}; the ids are the node's own
+  // `status.refusing_features`, and the server writes one warning per entry,
+  // in that order, node by node. So the k-th warning on a node is that node's
+  // k-th refusing feature. An older peer sends neither list: no id, and the
+  // reader falls back to the first refusing row.
+  function clusterFeatureRefusingPairs(ops){
+    const pairs=new Map();
+    const seen=new Map();
+    const rows=(ops&&!ops.unavailable&&ops.nodes)||[];
+    const idsOf=nodeId=>{
+      const row=rows.find(r=>r&&r.status&&(r.status.node_id||(r.membership&&r.membership.node_id))===nodeId);
+      const ids=row&&row.status.refusing_features;
+      return Array.isArray(ids)?ids:[];
+    };
+    for(const w of clusterFeatureRefusingWarnings(ops)){
+      const k=seen.get(w.node_id)||0;
+      seen.set(w.node_id,k+1);
+      const id=w.feature||idsOf(w.node_id)[k];
+      if(typeof id==="string"&&id) pairs.set(w,id);
+    }
+    return pairs;
+  }
+  // What the tick compares: the document minus its own timestamp, so a new
+  // sample that says the same thing does not repaint the tab.
+  // What a refresh of the report does with what it got. A failed refresh
+  // (`unavailable`) never replaces a usable report: one peer timing out once
+  // must not take the banner away. Anything else is stored, always, so the
+  // "Observed" age is the newest read's; `changed` says whether the table
+  // and banner need redrawing.
+  function clusterFeaturesUpdate(previous,incoming){
+    if(!incoming) return {store:false,changed:false};
+    const usable=doc=>Boolean(doc&&!doc.unavailable&&!doc.unsupported);
+    if(incoming.unavailable&&usable(previous)) return {store:false,changed:false};
+    return {store:true,changed:clusterFeaturesProjection(previous)!==clusterFeaturesProjection(incoming)};
+  }
+  // An older server answered 404: asking again every gate learns nothing
+  // until it is upgraded, which a reload of the page re-probes.
+  function clusterFeaturesPollable(doc){
+    return !(doc&&doc.unsupported);
+  }
+  function clusterFeaturesProjection(doc){
+    if(!doc||typeof doc!=="object") return JSON.stringify(doc===undefined?null:doc);
+    const copy=Object.assign({},doc);
+    delete copy.generated_unix;
+    return JSON.stringify(copy);
   }
 
   // ---- what a repaint is actually for --------------------------------------
@@ -1239,5 +1591,22 @@
     clusterNodeActions,
     clusterMaintenanceRows,
     clusterOpsProjection,
+    clusterFeatureDefinition,
+    clusterFeatureReasonLabel,
+    clusterFeatureSettingText,
+    clusterFeatureState,
+    clusterFeatureCounts,
+    clusterAdmissionText,
+    clusterFeatureBanner,
+    clusterFeatureRows,
+    clusterFeatureDetail,
+    clusterNodeAdmission,
+    clusterPlacementEvidence,
+    clusterFeatureRefusingWarnings,
+    clusterFeatureRefusingPairs,
+    clusterFeaturesProjection,
+    clusterFeaturesUpdate,
+    clusterFeaturesPollable,
+    clusterFeatureWindowText,
   });
 });

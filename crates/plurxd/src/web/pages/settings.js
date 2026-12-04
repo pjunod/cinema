@@ -87,6 +87,13 @@ const SETTINGS_ENDPOINTS={
     if(error&&error.status===401) throw error;
     return {unavailable:true,code:error.code,message:error.message};
   }),
+  // The cluster feature report. A server that predates it answers 404, which
+  // is a fact about the build, not a failure: the section says so in one line.
+  clusterFeatures:()=>api("/cluster/features").catch(error=>{
+    if(error&&(error.status===401||error.staleAuth)) throw error;
+    if(error&&error.status===404) return {unsupported:true};
+    return {unavailable:true,code:(error&&error.code)||null,message:(error&&error.message)||"request failed"};
+  }),
   // Stamped here rather than where the value is painted: loadSettingsKey serves
   // a cached aggregate without a request, and stamping that would let a tab
   // switch every ten seconds starve the refresh indefinitely.
@@ -117,7 +124,7 @@ const SETTINGS_MANIFEST={
   maintenance:{required:["settings","dvConversions"],secondary:["developerReadiness"]},
   users:{required:["settings","users"],secondary:[]},
   system:{required:["sys"],secondary:["https","sourceLaunch","settings"]},
-  cluster:{required:["cluster"],secondary:["clusterOps","developerReadiness","settings"]},
+  cluster:{required:["cluster"],secondary:["clusterOps","clusterFeatures","developerReadiness","settings"]},
   sharing:{required:["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"],secondary:["developerReadiness"]},
   integrations:{required:["settings","trakt"],secondary:["developerReadiness"]},
   remotes:{required:["settings"],secondary:["developerReadiness"]},
@@ -271,6 +278,7 @@ function patchSettingsSecondary(tab,key,value){
     applyDeveloperReadiness(value);
     if(tab==="cluster") patchClusterReadiness(value);
   }
+  if(tab==="cluster"&&key==="clusterFeatures") patchClusterFeatures();
   if(tab==="cluster"&&key==="clusterOps"){
     // The roster is already interactive while this secondary request is in
     // flight. Hold a result that arrives under an election decision rather
@@ -373,7 +381,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
   // the operator who switched away is done with it whether or not they said so.
   if(SETTINGS_SHOWN_TAB!==tab) forgetJoinToken();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof sharingRetire==="function")sharingRetire();
-  if(reset||SETTINGS_SHOWN_TAB!==tab) CLUSTER_OPEN_NODES=[];
+  if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; }
   SETTINGS_SHOWN_TAB=tab; LIB_DRAWER=null; USER_DRAWER=null; DEVICE_DRAWER=null;
   try{ localStorage.setItem("plurx_settings_tab",tab); }catch(e){}
   layoutChrome("settings",settingsShell(tab));

@@ -319,6 +319,10 @@ ANDROID_MAKEFILE_EQUIVALENTS = {
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
     '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20':
     '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # PR #2195 adds the cluster features test to web-unit-check; Android
+    # recipes, variables and includes are those of PR #2179's Makefile.
+    '89660ff26242e06fd96d921e6a218ddcd2fc125d96f81a8c0072b7bc021782f7':
+    '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a',
 }
 
 
