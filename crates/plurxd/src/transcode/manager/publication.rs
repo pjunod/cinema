@@ -2615,7 +2615,7 @@ impl TranscodeManager {
                 child.kind == "init"
                     && child.role == "video"
                     && *id != child.rendition.as_str()
-                    && inventory.owns_fel_video_init(id, producer_attempt)
+                    && inventory.owns_fel_video_init(id, resolved_attempt)
             });
             if child.media_name().as_deref() != Some(name)
                 || (child.kind == "init"
