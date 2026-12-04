@@ -6541,11 +6541,13 @@ async fn create_with_purpose_attempt(
                     .await
                     .filter(|admission| !admission.can_admit)
                 {
-                    crate::media_pool::record_remote_placement(
-                        crate::media_pool::RemotePlacementOutcome::AdmissionRefused,
-                        &candidate,
-                        &crate::cluster_features::admission_detail(&admission),
-                    );
+                    crate::media_pool::REMOTE_PLACEMENT_NOTES.sync_scope(placement_log.notes(), || {
+                        crate::media_pool::record_remote_placement(
+                            crate::media_pool::RemotePlacementOutcome::AdmissionRefused,
+                            &candidate,
+                            &crate::cluster_features::admission_detail(&admission),
+                        );
+                    });
                 }
             }
             last_error = Some(ApiError::ServiceUnavailable(format!(
