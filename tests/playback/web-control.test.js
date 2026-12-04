@@ -1369,11 +1369,12 @@ async function main() {
   }
   {
     const h=replacementHarness();
-    const p={fileId:'7',method:'remux',source:{video_codec:'h264'},audio:[{index:0,codec:'aac'}],curAudio:0,
+    const p={fileId:'7',method:'remux',started:true,source:{video_codec:'h264'},audio:[{index:0,codec:'aac'}],curAudio:0,
       controlHasFrameCallbacks:true};h.attach(p);h.beginPlaybackControlSeek(p,90);
     h.rejectWith({code:'vod_index_pending'});
     assert.equal(await h.startCopyHls(h.video,90,()=>true),true);
     assert.equal(p.copyHls,false);
+    assert.equal(p.started,false,'progressive fallback owns a fresh startup');
     assert.equal(p.controlSeek.executed,true,'progressive index fallback must execute the same destination');
   }
   const fullPlayer=()=>({fileId:'7',title:'Film',offset:0,started:true,method:'direct_play',
@@ -1411,6 +1412,7 @@ async function main() {
     assert.equal(p.controlSeek.targetMs,120_000);
     assert.equal(p.controlSeek.executed,true);
     assert.equal(h.media.filter(x=>x.attached).length,1);
+    if(first==='copy-audio')assert.equal(p.started,false,'rolling copy audio owns a fresh startup');
     if(first==='auto-rung'){
       assert.equal(p.abr.switching,false);
       assert.deepEqual(p.abr.switches,[{from:720,to:360,reason:'supply',pos:120,id:'current'}]);
@@ -4367,7 +4369,8 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
-        shippedSource("preparedFramesMeet"), shippedSource("exposePreparedReplacementAtFrame"),
+        shippedSource("preparedFrameOffsetSeconds"), shippedSource("preparedFramesMeet"),
+        shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
         shippedSource("exposePreparedReplacement"),
         // D1: the seam's outcome, reported (beacon only).
@@ -4608,7 +4611,9 @@ async function main() {
         qualityProtocol:"route-v1",qualityCandidateId:previous,curSub:1,burnedSub:null,aoffset:0,
         subs:[{index:1,native:true,codec:"subrip"}],
         qualityCandidates:[{id:requested,route:"encode",target_height:480,grade:"sdr"}],
-        abr:{requestedCandidateId:requested,catalogSelectionKey:JSON.stringify([0,1,null,0])},
+        abr:{requestedCandidateId:requested,catalogSelectionKey:JSON.stringify([0,1,null,0]),
+          qualityPressureTransfer:{bps:1400000,mediaBps:4000000},
+          candidateState:{previousRunwayMs:8000,mildSamples:2,lastCliffMs:17}},
         directedChange:{intentGeneration:0,tappedAt:0,settled:false,
           autoMove:{from:720,to:480,candidateId:requested,previousCandidateId:previous}}}));
       const selection=h.selection(),intent=h.intent(),change=p.directedChange,attachment=p.mediaAttachment;
@@ -4624,6 +4629,10 @@ async function main() {
       assert.deepEqual(h.intent(),intent,"reattachment preserves the media-intent recipe revision");
       assert.equal(staged.subtitleTrack,0,"the selected native subtitle is attached to the new HLS instance");
       assert.equal(p.mediaAttachment,attachment);
+      assert.equal(p.abr.qualityPressureTransfer,null,"exposure cannot carry the incumbent's link demand");
+      assert.equal(p.abr.candidateState.previousRunwayMs,null,"the successor samples its own starting runway");
+      assert.equal(p.abr.candidateState.mildSamples,0);
+      assert.equal(p.abr.candidateState.lastCliffMs,17,"the viewer still remembers the measured cliff");
       h.spare.frameCallback(0,{mediaTime:4/30,presentedFrames:5});
       assert.equal(change.outcome,"committed");
       assert.deepEqual(h.selection(),selection,"the committed acknowledgement carries the same requested recipe");
@@ -4729,6 +4738,52 @@ async function main() {
     h.provePrepared();
     assert.equal(p.hls, h.instances[0], "the successor becomes authoritative after both frame proofs");
   }
+
+  await test("prepared MSE corrects stable decoded lag before exposing fresh frames",()=>{
+    const setup=()=>{
+      const h=preparedHarness();
+      h.live.currentTime=20;
+      h.live.ranges=[[18,29]];
+      const incumbent={destroy(){}};
+      const p=h.set(preparedPlayer({hls:incumbent}));
+      h.handle(prepareAction());
+      const spare=h.spare;
+      spare.frameCallback();
+      h.instances[0].events.manifest();
+      spare.currentTime=20;
+      spare.ranges=[[19,30]];
+      h.instances[0].events.append();
+      h.live.paused=false;
+
+      const present=(node,tick,filmTick)=>node.frameCallback(tick*1000/30,{
+        mediaTime:20+filmTick/30,expectedDisplayTime:tick*1000/30,presentedFrames:tick+1,
+      });
+      for(let tick=0;tick<=3;tick++) present(spare,tick,tick-2);
+      present(h.live,3,3);
+      assert.equal(spare.playbackRate,1,"one frame pair does not justify a rate correction");
+      present(spare,4,2);
+      assert.equal(spare.playbackRate,1.5);
+      assert.equal(h.live.playbackRate,1,"the incumbent plays at the viewer's rate");
+      assert.equal(spare.currentTime,20,"rate correction keeps the decoded buffer");
+      assert.equal(p.hls,incumbent,"the correction itself cannot commit");
+      assert.equal(spare.id,"video-prepared");
+      return {h,p,incumbent,spare,present};
+    };
+    const {h,p,incumbent,spare,present}=setup();
+    present(spare,5,5);
+    present(h.live,5,5);
+    assert.equal(spare.playbackRate,1,"both frame clocks must return to the same rate");
+    assert.equal(p.hls,incumbent,"frames from the accelerated period are ineligible");
+    for(let tick=6;tick<=9;tick++) present(spare,tick,tick);
+    assert.equal(p.hls,incumbent,"successor frames alone cannot commit");
+    present(h.live,9,9);
+    assert.equal(p.hls,h.instances[0],"fresh aligned frames authorize the handoff");
+
+    const abandoned=setup();
+    abandoned.h.abandon("aborted","fixture canceled during rate correction");
+    assert.equal(abandoned.spare.playbackRate,1,"an abandoned spare can be reused at the original rate");
+    assert.equal(abandoned.p.hls,abandoned.incumbent,"cancellation preserves the incumbent");
+  });
 
   // Preparing a second HLS pipeline temporarily gives it the shaped link.
   // Every abort and the bounded pause must restore incumbent loading.
@@ -7835,7 +7890,8 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 });
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
-  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFramesMeet"),
+  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFrameOffsetSeconds"),
+    shippedSource("preparedFramesMeet"),
     "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
   const {cadence,meet}=scope();
   const interval=cadence({mediaTime:8,presentedFrames:10},{mediaTime:8.125,presentedFrames:13});
