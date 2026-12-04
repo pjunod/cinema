@@ -9,9 +9,7 @@ use plurx_core::store::access_tokens::{
     ApiKeyUpdate, FingerprintOutcome, NewPersonalAccessToken,
     PERSONAL_ACCESS_TOKENS_PER_ACCOUNT_MAX,
 };
-use plurx_core::store::{
-    AccessTokenStore, DeleteTokenByPrefixOutcome, TokenAudience, TokenAuthentication,
-};
+use plurx_core::store::{DeleteTokenByPrefixOutcome, TokenAudience, TokenAuthentication};
 
 fn digest(label: &str) -> String {
     plurx_core::auth::hash_token(label)

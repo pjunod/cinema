@@ -534,12 +534,6 @@ pub struct AppConnectionDto {
     pub people: i64,
 }
 
-#[derive(Serialize)]
-pub struct JoinTokenDto {
-    #[serde(flatten)]
-    pub token: plurx_core::cluster::membership::OutstandingJoinToken,
-}
-
 /// Everything the Access tokens card lists, in one read.
 #[derive(Serialize)]
 pub struct AccessTokensOverview {
