@@ -1,0 +1,7 @@
+[[fixes]]
+id = "android.retry-resume-destination"
+commits = ["42feb47a8b9c27220068bd1afae5be10b8b886cf"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "playbackIntent.positionForPlaybackIntent(realPosition(), openingDestinationMs)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackIntentTest.kt"
+test_anchor = "fun retryPreservesAnUnpresentedResumeAndHonorsANewerSeek()"
