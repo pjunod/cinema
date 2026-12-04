@@ -107,6 +107,10 @@ pub(super) const STORE_SOURCES: &[(&str, &str)] = &[
         "hiqlite_publication.rs",
         include_str!("hiqlite_publication.rs"),
     ),
+    (
+        "hiqlite_plex_accounts.rs",
+        include_str!("hiqlite_plex_accounts.rs"),
+    ),
     ("hiqlite_reading.rs", include_str!("hiqlite_reading.rs")),
     ("hiqlite_sessions.rs", include_str!("hiqlite_sessions.rs")),
     ("hiqlite_sharing.rs", include_str!("hiqlite_sharing.rs")),
@@ -180,6 +184,7 @@ const SQLITE_SOURCES: &[(&str, &str)] = &[
         "playback_handoffs.rs",
         include_str!("sqlite/playback_handoffs.rs"),
     ),
+    ("plex_account.rs", include_str!("sqlite/plex_account.rs")),
     ("pretranscode.rs", include_str!("sqlite/pretranscode.rs")),
     ("publication.rs", include_str!("sqlite/publication.rs")),
     ("reading.rs", include_str!("sqlite/reading.rs")),

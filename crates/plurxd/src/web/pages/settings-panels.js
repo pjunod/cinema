@@ -4,6 +4,7 @@
 // you tune, the server you operate, and outside services. The order here is
 // the rail's order and the chip strip's order.
 const SET_GROUPS=[
+  ["You",[["account","Account"]]],
   ["Content",[["libraries","Libraries"],["metadata","Metadata"],["livetv","Live TV"]]],
   ["Playback",[["playback","Playback"],["subtitles","Subtitles"],["analysis","Analysis"]]],
   ["Server",[["maintenance","Maintenance"],["users","Users"],["system","System"],["cluster","Cluster"]]],
@@ -113,6 +114,7 @@ function renderSettings(){
 function settingsPanel(tab,d){
   if(tab==="metadata")     return metadataPanel(d.settings,d.developerReadiness);
   if(tab==="playback")     return playbackPanel(d.settings,d.developerReadiness);
+  if(tab==="account")      return plexAccountPanel(d.plexAccount);
   if(tab==="subtitles")    return aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles);
   if(tab==="livetv")       return liveTvPanel(d.settings,d.developerReadiness);
   if(tab==="analysis")     return analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness);

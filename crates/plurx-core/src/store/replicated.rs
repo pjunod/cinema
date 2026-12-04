@@ -1418,6 +1418,7 @@ mod tests {
             "background_jobs.rs",
             include_str!("sqlite/background_jobs.rs"),
         ),
+        ("plex_account.rs", include_str!("sqlite/plex_account.rs")),
         ("pretranscode.rs", include_str!("sqlite/pretranscode.rs")),
         ("publication.rs", include_str!("sqlite/publication.rs")),
         ("reading.rs", include_str!("sqlite/reading.rs")),

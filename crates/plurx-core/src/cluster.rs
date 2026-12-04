@@ -133,6 +133,7 @@ async fn open_credential_key_for(
     let path = config.cluster.credential_key_path(&config.storage.data_dir);
     let mut census = sqlite.sealed_trakt_row_census().await?;
     census.merge(sqlite.sharing_sealed_census().await?);
+    census.merge(sqlite.sealed_plex_row_census().await?);
     let key = secrets::open_credential_key(&path, &census)
         .map_err(|error| StoreError::Identity(error.to_string()))?;
     sqlite.verify_sharing_purpose_material(&key).await?;

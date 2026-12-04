@@ -115,6 +115,7 @@
     "pages/activity-starts.js",
     "curator-login.js",
     "pages/curation.js",
+    "pages/plex-settings.js",
     "router.js"
   ]
 }

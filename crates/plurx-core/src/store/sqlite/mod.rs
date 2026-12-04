@@ -33,6 +33,7 @@ mod media;
 mod offline;
 mod outbox;
 mod playback_handoffs;
+mod plex_account;
 mod pretranscode;
 mod publication;
 mod reading;
@@ -1408,6 +1409,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
     // v151: a viewer's Prepare request on the title's demand row.
     super::dv_title_jobs::MIGRATION_V4,
+    // v152: linked Plex accounts (Plex source connector).
+    super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

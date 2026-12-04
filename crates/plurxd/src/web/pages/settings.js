@@ -78,6 +78,7 @@ const SETTINGS_ENDPOINTS={
   sharingStatus:()=>sharingManagementRead("/sharing/status"),sharingImports:()=>sharingManagementRead("/sharing/imports"),sharingExports:()=>sharingManagementRead("/sharing/exports"),sharingInvitations:()=>sharingManagementRead("/sharing/invitations"),
   developerReadiness:()=>api("/developer/readiness"),
   subtitlePreferences:()=>api("/ai-subtitles/preferences"),
+  plexAccount:()=>api("/plex/account"),
   aiSubtitles:()=>api("/ai-subtitles/settings"),
   https:()=>api("/system/https"),
   sourceLaunch:()=>api("/developer/source-launch"),
@@ -111,6 +112,7 @@ const SETTINGS_MANIFEST={
   libraries:{required:["settings","libs","status","dvConversions"],secondary:[]},
   metadata:{required:["settings"],secondary:["libs","developerReadiness"]},
   playback:{required:["settings"],secondary:["developerReadiness"]},
+  account:{required:["plexAccount"],secondary:[]},
   subtitles:{required:["subtitlePreferences","aiSubtitles"],secondary:[]},
   livetv:{required:["settings"],secondary:["developerReadiness"]},
   analysis:{required:["settings","analysis"],secondary:["developerReadiness"]},
@@ -212,7 +214,7 @@ function settingsTabsHtml(tab){
   // walks between sections; render() keeps the cached aggregate across the
   // switch because the previous route was also Settings.
   const d=SETTINGS_DATA||{};
-  const groups=ME?.is_admin?SET_GROUPS:[["Playback",[["subtitles","Subtitles"]]]];
+  const groups=ME?.is_admin?SET_GROUPS:[["You",[["account","Account"]]],["Playback",[["subtitles","Subtitles"]]]];
   return groups.map(([group,tabs])=>`<div class="setgroup">${esc(group)}</div>`+tabs.map(([id,label])=>{
     const aside=settingsTabAside(id,d);
     return `<button class="settab${tab===id?' active':''}" role="link" aria-current="${tab===id?'page':'false'}" onclick="setSettingsTab('${id}')">${esc(label)}${aside}</button>`;
@@ -356,7 +358,7 @@ async function loadSettingsTab(generation,tab){
   return settingsCurrent(generation,tab);
 }
 async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
-  if(!ME.is_admin&&settingsRouteTab(location.hash)!=="subtitles"){ if(["remotes","developer"].includes(settingsRouteTab(location.hash)))viewLocalRemoteSettings(generation);else location.hash="#/"; return; }
+  if(!ME.is_admin&&!["account","subtitles"].includes(settingsRouteTab(location.hash))){ if(["remotes","developer"].includes(settingsRouteTab(location.hash)))viewLocalRemoteSettings(generation);else location.hash="#/"; return; }
   const route=location.hash;
   if(reset){
     if(typeof sharingRetire==="function")sharingRetire();

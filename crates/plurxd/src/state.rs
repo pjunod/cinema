@@ -942,6 +942,8 @@ pub struct AppState {
     pub remote: Arc<crate::http::remote::Hub>,
     pub invitations: Arc<crate::http::remote::invitations::Hub>,
     pub trakt: Arc<TraktManager>,
+    /// Each user's own linked Plex account (Plex source connector).
+    pub plex_accounts: Arc<crate::plex_account::PlexAccountManager>,
     pub system: Arc<SystemInfo>,
     pub logs: Arc<LogBuffer>,
     /// Replication/membership detail kept out of the general diagnostics ring.
@@ -1549,6 +1551,16 @@ impl AppState {
             .ok()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| plurx_core::trakt::DEFAULT_BASE.to_owned());
+        // PLURX_PLEX_TV_BASE overrides plex.tv for tests/mocks.
+        let plex_tv_base = std::env::var("PLURX_PLEX_TV_BASE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| plurx_plex::PlexTvClient::DEFAULT_BASE.to_owned());
+        let plex_accounts = Arc::new(crate::plex_account::PlexAccountManager::new(
+            Arc::clone(&store),
+            Arc::clone(&credential_key),
+            plex_tv_base,
+        ));
         let trakt = Arc::new(TraktManager::new(
             Arc::clone(&store),
             credential_key,
@@ -1634,6 +1646,7 @@ impl AppState {
             remote: Arc::new(crate::http::remote::Hub::default()),
             invitations: Arc::new(crate::http::remote::invitations::Hub::default()),
             trakt,
+            plex_accounts,
             system,
             logs: logs.general,
             cluster_logs: logs.cluster,

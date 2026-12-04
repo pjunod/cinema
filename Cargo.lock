@@ -3933,6 +3933,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "plurx-plex"
+version = "0.11.0"
+dependencies = [
+ "axum",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
+ "tokio",
+]
+
+[[package]]
 name = "plurx-support"
 version = "0.11.0"
 dependencies = [
@@ -4014,6 +4026,7 @@ dependencies = [
  "plurx-desktop-control",
  "plurx-notification-broker",
  "plurx-pgs",
+ "plurx-plex",
  "plurx-worker-control",
  "proc-macro2",
  "qrcode",

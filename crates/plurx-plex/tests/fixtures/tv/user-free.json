@@ -1,0 +1,24 @@
+{
+  "authToken": "fixture-account-token-redacted",
+  "confirmed": true,
+  "email": "fixture-1@example.invalid",
+  "entitlements": [],
+  "friendlyName": "",
+  "guest": false,
+  "home": false,
+  "id": 9001,
+  "joinedAt": 1764800000,
+  "locale": null,
+  "profile": {
+    "autoSelectAudio": true
+  },
+  "subscription": {
+    "active": false,
+    "features": [],
+    "plan": null,
+    "status": "Inactive"
+  },
+  "title": "fixture-user-1",
+  "username": "fixture-user-1",
+  "uuid": "00000000aaaa0001"
+}

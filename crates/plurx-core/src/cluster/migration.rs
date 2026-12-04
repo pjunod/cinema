@@ -48,7 +48,7 @@ use crate::config::{
 use crate::secrets::{self, CredentialKey, SealedRowCensus};
 #[cfg(feature = "hiqlite-store")]
 use crate::store::{
-    AppliedView, CatalogueReader, HiqliteAuthStore, SettingsStore, SharingStore,
+    AppliedView, CatalogueReader, HiqliteAuthStore, PlexAccountStore, SettingsStore, SharingStore,
     SqliteImportReport, SqliteImportTableDigest, SqliteStore, Store, TraktStore,
     AUTH_SCHEMA_BASELINE_VERSION, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
 };
@@ -2775,6 +2775,7 @@ fn verify_backup_key(
             "sharing_relay_upstream",
             "capability_envelope,dispatch_envelope",
         ),
+        ("plex_accounts", "token"),
     ] {
         let exists: i64 = connection.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -3618,6 +3619,9 @@ async fn open_active_credential_key(
         census.observe_row(&auth.access_token, &auth.refresh_token);
     }
     census.merge(store.sharing_sealed_census().await?);
+    for link in store.list_plex_accounts().await? {
+        census.observe_envelopes("plex", &[&link.token]);
+    }
     let path = config.cluster.credential_key_path(&config.storage.data_dir);
     let key = secrets::open_credential_key(&path, &census)
         .map_err(|error| StoreError::Identity(error.to_string()))?;

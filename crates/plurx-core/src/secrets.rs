@@ -541,6 +541,25 @@ impl CredentialKey {
         self.open_with_aad(&sharing_aad(purpose, server, import), sealed)
     }
 
+    /// Seal a Plex token to what it belongs to (see [`PlexSecret`]).
+    pub fn seal_plex(
+        &self,
+        owner: PlexSecret<'_>,
+        cleartext: &str,
+    ) -> Result<SealedSecret, SecretError> {
+        self.seal_with_aad(&plex_aad(owner), cleartext)
+    }
+
+    /// A Plex token copied to another user, import, Plex account or server,
+    /// or between the account and server purposes, does not open.
+    pub fn open_plex(
+        &self,
+        owner: PlexSecret<'_>,
+        sealed: &SealedSecret,
+    ) -> Result<Secret, SecretError> {
+        self.open_with_aad(&plex_aad(owner), sealed)
+    }
+
     fn open_with_aad(&self, aad: &[u8], sealed: &SealedSecret) -> Result<Secret, SecretError> {
         let parsed = sealed.parse()?;
         if parsed.key_id != self.id {
@@ -609,6 +628,48 @@ fn sharing_aad(purpose: SharingSecretPurpose, server: uuid::Uuid, import: uuid::
     aad.extend_from_slice(tag);
     aad.extend_from_slice(server.as_bytes());
     aad.extend_from_slice(import.as_bytes());
+    aad
+}
+
+/// What a sealed Plex token belongs to. Each variant is its own purpose, so
+/// an account token can never be opened as a server token or the reverse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlexSecret<'a> {
+    /// A Cinema user's plex.tv account token, for the Plex account it was
+    /// issued to (`account_uuid` from plex.tv).
+    Account { user_id: i64, account_uuid: &'a str },
+    /// An import's per-server access token, for the Plex server it was
+    /// issued for (`client_identifier`).
+    ServerToken {
+        import: uuid::Uuid,
+        client_identifier: &'a str,
+    },
+}
+
+fn plex_aad(owner: PlexSecret<'_>) -> Vec<u8> {
+    fn field(aad: &mut Vec<u8>, bytes: &[u8]) {
+        aad.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        aad.extend_from_slice(bytes);
+    }
+    let mut aad = b"plurx.plex.v1\0".to_vec();
+    match owner {
+        PlexSecret::Account {
+            user_id,
+            account_uuid,
+        } => {
+            field(&mut aad, b"account");
+            field(&mut aad, &user_id.to_be_bytes());
+            field(&mut aad, account_uuid.as_bytes());
+        }
+        PlexSecret::ServerToken {
+            import,
+            client_identifier,
+        } => {
+            field(&mut aad, b"server-token");
+            field(&mut aad, import.as_bytes());
+            field(&mut aad, client_identifier.as_bytes());
+        }
+    }
     aad
 }
 
@@ -817,6 +878,81 @@ mod tests {
             );
         }
         census
+    }
+
+    #[test]
+    fn plex_tokens_open_only_for_their_owner_and_purpose() {
+        let key = test_key(11);
+        let import = uuid::Uuid::from_u128(7);
+        let account = PlexSecret::Account {
+            user_id: 4,
+            account_uuid: "acct-a",
+        };
+        let sealed = key
+            .seal_plex(account, "plex-account-cleartext")
+            .expect("seal");
+        assert!(!sealed.as_stored().contains("plex-account-cleartext"));
+        assert_eq!(
+            key.open_plex(account, &sealed).expect("open").expose(),
+            "plex-account-cleartext"
+        );
+
+        for wrong in [
+            PlexSecret::Account {
+                user_id: 5,
+                account_uuid: "acct-a",
+            },
+            PlexSecret::Account {
+                user_id: 4,
+                account_uuid: "acct-b",
+            },
+            PlexSecret::ServerToken {
+                import,
+                client_identifier: "acct-a",
+            },
+        ] {
+            assert!(
+                matches!(
+                    key.open_plex(wrong, &sealed),
+                    Err(SecretError::Undecryptable)
+                ),
+                "{wrong:?}"
+            );
+        }
+        assert!(matches!(
+            key.open_trakt(4, &sealed),
+            Err(SecretError::Undecryptable)
+        ));
+
+        let server = PlexSecret::ServerToken {
+            import,
+            client_identifier: "srv-1",
+        };
+        let sealed = key
+            .seal_plex(server, "plex-server-cleartext")
+            .expect("seal");
+        assert_eq!(
+            key.open_plex(server, &sealed).expect("open").expose(),
+            "plex-server-cleartext"
+        );
+        for wrong in [
+            PlexSecret::ServerToken {
+                import: uuid::Uuid::from_u128(8),
+                client_identifier: "srv-1",
+            },
+            PlexSecret::ServerToken {
+                import,
+                client_identifier: "srv-2",
+            },
+        ] {
+            assert!(
+                matches!(
+                    key.open_plex(wrong, &sealed),
+                    Err(SecretError::Undecryptable)
+                ),
+                "{wrong:?}"
+            );
+        }
     }
 
     #[test]
