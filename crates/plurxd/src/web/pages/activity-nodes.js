@@ -48,12 +48,22 @@ function activityNodeRowHtml(f,leader){
     <td class="mono">${num(f.watchers.length)}</td><td class="mono">${num(f.recs.length)}</td><td class="mono">${num(f.jobs.length)}</td><td class="mono">${f.kept==null?"—":esc(fmtBytes(f.kept)||"0 B")}</td></tr>
     <tr class="drawer" data-key="det:${esc(key)}"${open?"":" hidden"}><td colspan="9">${open?activityNodeDetailHtml(f,local):""}</td></tr>`;
 }
-// Source readers: background reads this node holds now, against the per-folder
-// limit the cluster enforces.
+// Source readers: background reads a node holds now (every node's, for id
+// null), against the per-folder limit the cluster enforces across all nodes.
 function activityNodeReaders(id){
   const a=ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.analysis||{},holders=Array.isArray(a.source_io_holders)?a.source_io_holders:[],roots=a.source_capacity&&a.source_capacity.roots||[];
-  const mine=holders.filter(h=>!activityClustered()||h.origin_node_id===id);
+  const mine=holders.filter(h=>id==null||!activityClustered()||h.origin_node_id===id);
   return {mine,roots,used:mine.filter(h=>h.priority!=="foreground"&&h.priority!=="viewer").length,limit:roots.reduce((n,r)=>n+(Number(r.readers)||0),0)};
+}
+// Whether a message names this exact folder: /mnt/movies is not /mnt/movies-4k.
+function activityMentionsPath(text,path){
+  if(!path)return false;
+  const p=String(path).replace(/\/+$/,"");
+  for(let at=text.indexOf(p);at>=0;at=text.indexOf(p,at+1)){
+    const next=text.charAt(at+p.length);
+    if(!next||next==="/"||!/[A-Za-z0-9._-]/.test(next))return true;
+  }
+  return false;
 }
 function activityReadersMini(id){const r=activityNodeReaders(id);return r.roots.length?activityMini(r.used,r.limit):'<span class="muted">—</span>';}
 function activityNodeDetailHtml(f,local){
@@ -63,7 +73,7 @@ function activityNodeDetailHtml(f,local){
   for(const x of f.watchers){
     if(x.live){const r=x.live,sid=String(r.stop_id||r.session_id||r.id||"");doing.push([`<b>${esc(r.channel_number?`${r.channel_number} · ${r.programme_title||r.channel_name}`:r.channel_name)}</b>`,"Live TV",esc(r.user||""),esc(`watching ${actSpan((r.age_seconds||0)*1000)}`),actState("good","Playing"),admin&&sid?`<button class="danger" onclick='activityStopStream(${esc(JSON.stringify(id))},"live",${esc(JSON.stringify(sid))},${esc(JSON.stringify(r.channel_name||""))})'>Stop</button>`:""]);continue;}
     const de=x.de,se=activityObservedVodSession(x.session),st=activityStreamState(se),pos=se&&Number.isSafeInteger(se.reported_position_ms)?clockFromSec(se.reported_position_ms/1000):"";
-    const stopId=de.source_processed?.stop_id||de.receiver_processed?.stop_id||de.session_id||de.request_id,kind=de.source_processed||de.receiver_processed?"shared":de.session_id?"session":"direct";
+    const kind=de.source_processed||de.receiver_processed?"shared":de.session_id?"session":"direct",stopId=kind==="shared"?(de.source_processed?.stop_id||de.receiver_processed?.stop_id):kind==="session"?de.session_id:de.stop_id;
     doing.push([`<b>${esc(de.title||"Stream")}</b>`,esc(`Stream · ${activityMethodLabel(de.method,se&&se.encoder||de.encoder)}`),esc([de.user,de.client].filter(Boolean).join(" · ")),esc([pos,de.delivered_bps?fmtMbps(de.delivered_bps):""].filter(Boolean).join(" · ")||"—"),actState(st&&st.cls==="bad"?"bad":st&&["hold","wait"].includes(st.cls)?"warn":"good",st&&st.cls!=="active"?st.label:"Playing"),admin&&stopId?`<button class="danger" onclick='activityStopStream(${esc(JSON.stringify(id))},${esc(JSON.stringify(kind))},${esc(JSON.stringify(String(stopId)))},${esc(JSON.stringify(de.title||""))})'>Stop</button>`:""]);
   }
   for(const r of f.recs){const p=dvrRowPresentation(r),rid=r.recording_id||r.id,now=liveTvNowSeconds(),pct=Math.round(Math.max(0,Math.min(1,(now-r.capture_start)/Math.max(1,r.capture_end-r.capture_start)))*100);
@@ -79,7 +89,7 @@ function activityNodeDetailHtml(f,local){
   const rd=activityNodeReaders(id),byRoot=new Map();
   for(const h of rd.mine){const k=h.resource_key;if(!byRoot.has(k))byRoot.set(k,{bg:0,live:0});const e=byRoot.get(k);if(h.priority==="foreground"||h.priority==="viewer")e.live++;else e.bg++;}
   const unread=(per.scans||[]).filter(sc=>sc.status&&sc.status.phase==="queued"&&sc.status.error);
-  const readers=rd.roots.map(r=>{const e=byRoot.get(`source_io:root/${r.root_id}`)||{bg:0,live:0},bad=unread.find(sc=>r.root_path&&String(sc.status.error).includes(r.root_path));
+  const readers=rd.roots.map(r=>{const e=byRoot.get(`source_io:root/${r.root_id}`)||{bg:0,live:0},bad=unread.find(sc=>activityMentionsPath(String(sc.status.error),r.root_path));
     return bad?[`<span class="warn">${esc(r.library_name||"Library")}</span>`,esc(r.root_path||""),`<span class="warn">Unreadable from this node</span>`,"—",admin?'<a class="ghost sm" href="#/settings/libraries">Review locations</a>':""]
       :[esc(r.library_name||"Library"),esc(r.root_path||""),activityMini(e.bg,Number(r.readers)||0),esc(String(e.live)),""];});
   const w=f.w,taking=!w?"capacity unknown":!w.accepting_work?"not taking new work":w.heavy_available?"taking work":"taking work, heavy slots full so new heavy jobs wait";

@@ -17,10 +17,10 @@ function activityStripHtml(d){
   const running=o?o.groups.reduce((n,g)=>n+g.running,0):null,queued=o?o.groups.reduce((n,g)=>n+g.queued,0):null,blocked=o?o.groups.reduce((n,g)=>n+g.blocked,0):0;
   const clustered=activityClustered(d),ids=activityNodeIds(d),missing=activityNodeFailures(d);
   const cell=(k,v,s)=>`<div><div class="act-k">${esc(k)}</div><div class="v">${v}</div><div class="s">${esc(s)}</div></div>`;
-  const quiet=!w.length&&!rec.length&&!running&&!queued;
+  const nextRec=DVR_SHARED.overview&&DVR_SHARED.overview.next;
   return `<div class="act-strip" data-key="strip">
     ${cell("Watching",String(w.length),w.length?[titles?actPlural(titles,"title"):"",live?actPlural(live,"live channel"):""].filter(Boolean).join(" · "):"nobody right now")}
-    ${cell("Recording",String(rec.length),rec.length?(reconnecting?`${reconnecting} reconnecting`:"all writing"):"nothing now")}
+    ${cell("Recording",String(rec.length),rec.length?(reconnecting?`${reconnecting} reconnecting`:"all writing"):(nextRec?`next at ${liveTvClock(nextRec.capture_start||nextRec.airing_start)}`:"nothing now"))}
     ${cell("Background work",running==null?"—":running?`${running} <span class="s">running</span>`:(queued?"0 <span class=\"s\">running</span>":"Idle"),running==null?(ACTIVITY_DATA.overviewError?"unknown: "+ACTIVITY_DATA.overviewError:activityAdmin()?"reading the queue…":"—"):`${actNum(queued)} queued${blocked?` · ${blocked} blocked`:""}`)}
     ${cell("Needs attention",attn.length?`<span class="act-dot warn"></span>${attn.length}`:`<span class="act-dot good"></span>Nothing`,attn.length?(newest?`newest ${actAgo(newest)}`:"see below"):"all clear")}
     ${clustered?cell("Nodes",`<span class="act-dot ${missing.length?"warn":"good"}"></span>${ids.length-missing.length} of ${ids.length}`,missing.length?`${missing.map(n=>activityNodeName(n.node_id)||"directory").join(", ")} did not answer`:`all answered${d.leader_node_id?` · leader ${activityNodeName(d.leader_node_id)}`:""}`):""}
@@ -75,7 +75,7 @@ function activityWatchRow(x,d){
   if(x.live){
     const r=x.live,node=r.owner_node_id;
     const stop=admin&&(r.stop_id||r.session_id||r.id)?`<button class="danger"${activityBusy(`stop:live:${r.stop_id||r.session_id||r.id}`)} onclick='activityStopStream(${esc(JSON.stringify(node||""))},"live",${esc(JSON.stringify(String(r.stop_id||r.session_id||r.id)))},${esc(JSON.stringify(r.channel_name||"this channel"))})'>Stop</button>`:"";
-    return actRow({key:x.key,icon:"tv",t:[r.channel_number,r.programme_title||r.channel_name].filter(Boolean).join(" · ")||"Live television",d:[r.user,r.client,"Live TV"].filter(Boolean).join(" · "),
+    return actRow({key:x.key,icon:"tv",t:[[r.channel_number,r.channel_name].filter(Boolean).join(" "),r.programme_title].filter(Boolean).join(" · ")||"Live television",d:[r.user,r.client,"Live TV"].filter(Boolean).join(" · "),
       mid:`<div class="d">Watching for ${esc(actSpan((r.age_seconds||0)*1000))}${r.output_height?` · ${esc(r.output_height)}p`:""}</div>`,
       where:actNode(activityNodeName(node),`Live · ${r.encoder||"encoder unknown"}`),state:actState(r.state&&/fail|error/.test(r.state)?"bad":"good",r.state==="active"||!r.state?"Playing":String(r.state).replace(/_/g," ")),acts:stop,
       det:()=>actBox(actFacts([["Viewer",esc([r.user,r.client].filter(Boolean).join(" · ")||"Unavailable")],["How",esc(`Live TV${r.encoder?`, ${r.encoder}`:""}${r.output_height?` to ${r.output_height}p`:""}`)],["Channel",esc([r.channel_number,r.channel_name].filter(Boolean).join(" · "))],["Started",esc(actAgo(Date.now()-(r.age_seconds||0)*1000))],["Using",esc([r.tuner?`tuner ${r.tuner}`:"",r.pid?`ffmpeg pid ${r.pid}`:""].filter(Boolean).join(" · ")||"—")]])
@@ -92,8 +92,11 @@ function activityWatchRow(x,d){
   const how=[activityMethodLabel(de.method,encoder),height?`${height}p`:""].filter(Boolean).join(" · ");
   const tone=!state?"good":state.cls==="bad"?"bad":["hold","wait","idle"].includes(state.cls)?"warn":"good";
   const label=!state?"Playing":state.cls==="active"?"Playing":state.label+(state.why?` · ${state.why}`:"");
-  const stopId=de.source_processed?.stop_id||de.receiver_processed?.stop_id||de.session_id||de.request_id;
+  // Each kind is stopped by the id its owner hands out: a shared stream by its
+  // processed-session stop id, an HLS session by its id, a direct or remux play
+  // by the one-way stop id on its delivery row.
   const kind=de.source_processed||de.receiver_processed?"shared":de.session_id?"session":"direct";
+  const stopId=kind==="shared"?(de.source_processed?.stop_id||de.receiver_processed?.stop_id):kind==="session"?de.session_id:de.stop_id;
   const stop=admin&&stopId?`<button class="danger"${activityBusy(`stop:${kind}:${stopId}`)} onclick='activityStopStream(${esc(JSON.stringify(worker||de.node_id||""))},${esc(JSON.stringify(kind))},${esc(JSON.stringify(String(stopId)))},${esc(JSON.stringify(de.title||"this stream"))})'>Stop</button>`:"";
   return actRow({key:x.key,icon:"play",t:de.title||"Untitled stream",d:sub,mid:meters.length?actMeters(meters):`<div class="d">${esc(how)}</div>`,
     where:actNode(activityNodeName(worker),route&&route.ingressKnown&&route.ingress!==route.worker?`${how} · via ${activityNodeName(route.ingress)}`:how),
@@ -130,11 +133,11 @@ function activityRecRow(row){
   const tone=p.label==="Recording"?"bad":p.tone==="warning"?"warn":"";
   const owner=row.observation&&row.observation.owner_node_id;
   return actRow({key:"rec:"+id,icon:"rec",t:row.title,d:`${[row.guide_number,row.channel_name].filter(Boolean).join(" ")} · ${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`,
-    mid:actProgress(pct,`${pct}% of the capture window · ${p.bytes}`,"rec"),where:actNode(activityNodeName(owner)),state:actState(tone,p.label),acts:stop,
+    mid:actProgress(pct,`${pct}% of the capture window${row.gap_s>0?` · ${actSpan(row.gap_s*1000)} missed`:""} · ${p.bytes}`,"rec"),where:actNode(activityNodeName(owner)),state:actState(tone,p.label),acts:stop,
     det:()=>{
       const obs=row.observation||{},ev=ACTIVITY_DATA.recEvents.get(String(id));
       const rows=(ev&&ev.rows||[]).map(e=>[esc(actClock(e.occurred_at_ms)),esc(dvrEventLabel(e.kind)),esc(e.reason_code?e.reason_code.replace(/_/g," "):"")]);
-      return actBox(actFacts([["Channel",esc([row.guide_number,row.channel_name].filter(Boolean).join(" "))],["Airing",esc(`${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`)],["Capture window",esc(`${liveTvClock(row.capture_start)}–${liveTvClock(row.capture_end)}`)],["Last write",esc(p.fresh&&obs.last_write_age_ms!=null?`${Math.round(obs.last_write_age_ms/1000)} s ago`:"—")],["Write rate",esc(p.fresh&&obs.write_bps!=null?fmtMbps(obs.write_bps*8):"—")],["Gaps",row.gap_s?`<span class="warn">${esc(row.gap_count||"")} ${row.gap_count?"· ":""}${esc(row.gap_s)} s missed</span>`:"None"]])
+      return actBox(actFacts([["Channel",esc([row.guide_number,row.channel_name].filter(Boolean).join(" "))],["Airing",esc(`${liveTvClock(row.airing_start)}–${liveTvClock(row.airing_end)}`)],["Capture window",esc(`${liveTvClock(row.capture_start)}–${liveTvClock(row.capture_end)}`)],["Gaps",row.gap_s>0?`<span class="warn">${esc(actSpan(row.gap_s*1000))} missed</span>`:"None"],["Last write",esc(p.fresh&&obs.last_write_age_ms!=null?`${Math.round(obs.last_write_age_ms/1000)} s ago`:"—")],["Write rate",esc(p.fresh&&obs.write_bps!=null?fmtMbps(obs.write_bps*8):"—")],["Gaps",row.gap_s?`<span class="warn">${esc(row.gap_count||"")} ${row.gap_count?"· ":""}${esc(row.gap_s)} s missed</span>`:"None"]])
         +actSection("Timeline",ev?actPlural(rows.length,"event"):"loading…",[["When","12%","mono"],["Event","22%"],["Detail","66%"]],rows,ev&&ev.error?ev.error:"No events collected yet.")
         +actFoot(p.detail||"What was written before each gap is kept.",`${admin?stop.replace(">Stop…<",">Stop recording…<"):""}<a class="ghost sm" href="#/recordings">Open in Recordings →</a>`));
     }});
@@ -208,7 +211,7 @@ function activityBackgroundHtml(d){
     lanes.push(`<div class="act-sub" data-key="sub:${id}">${esc(label)}<span class="n">${esc(n)}${c&&c.paused?" · paused":""}</span><span class="sp"></span>${pause}</div>${list.join("")||'<div class="act-idle">Nothing running; queued work waits for a free slot.</div>'}`);
   }
   const t=d.trakt||{};
-  const trakt=t.configured&&t.linked?(t.syncing?"":`Trakt (synced ${t.linked.last_sync_at?fmtAgo(t.linked.last_sync_at)+" ago":"not yet"} as ${t.linked.trakt_username||"?"})`):"";
+  const trakt=t.configured&&t.linked?(t.syncing?"":`Trakt (synced ${t.linked.last_sync_at?fmtAgo(t.linked.last_sync_at):"not yet"} as ${t.linked.trakt_username||"?"})`):"";
   if(t.syncing)lanes.push(`<div class="act-sub" data-key="sub:trakt">Trakt<span class="n">syncing</span><span class="sp"></span></div>${actRow({fixedKey:"trakt",icon:"work",t:"Syncing Trakt",d:`as ${t.linked?.trakt_username||"?"}`,mid:'<div class="d">Watched history and ratings</div>',state:actState("acc","Running")})}`);
   if(trakt)idle.push(trakt);
   const o2=ACTIVITY_DATA.overview,running=o2?o2.groups.reduce((n,g)=>n+g.running,0):0,queued=o2?o2.groups.reduce((n,g)=>n+g.queued,0):0;
@@ -226,8 +229,8 @@ function activityOfflineRow(ow,admin){
 
 function activityRecentHtml(d){
   const o=ACTIVITY_DATA.overview,rows=[];
-  for(const f of (o&&o.finished||[]))rows.push(actRow({fixedKey:`done:${f.group}:${f.kind}`,icon:"done",t:f.count===1&&f.title?f.title:`${actNum(f.count)} ${activityKindLabel(f.kind)} ${f.count===1?"job":"jobs"}`,d:`${activityGroupLabel(f.group)} · ${f.failed?`${f.succeeded} succeeded, ${f.failed} failed`:"all succeeded"}`,mid:`<div class="d">${esc(f.count>1?"Grouped: one line per kind of work":f.took_ms?`Took ${actSpan(f.took_ms)}`:"")}</div>`,where:actNode(f.nodes>1?`${f.nodes} nodes`:activityNodeName(f.node_id)),state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(f.last_ms))}</span>`}));
-  for(const r of (ACTIVITY_DVR.recent||[]).filter(r=>r.state==="done"&&r.airing_end*1000>Date.now()-1800000))rows.push(actRow({fixedKey:"done:rec:"+r.id,icon:"done",t:r.title,d:`Recording · ${r.channel_name||r.guide_number||"Live TV"} · ${dvrSavedLabel(r).toLowerCase()}`,mid:`<div class="d">${esc(fmtBytes(r.bytes)||"")}</div>`,where:"",state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(r.airing_end*1000))}</span>`}));
+  for(const f of (o&&o.finished||[]))rows.push(actRow({fixedKey:`done:${f.group}:${f.kind}`,icon:"done",t:f.count===1&&f.title?f.title:`${actNum(f.count)} ${activityKindLabel(f.kind)} ${f.count===1?"job":"jobs"}`,d:`${activityGroupLabel(f.group)} · ${f.failed?`${f.succeeded} succeeded, ${f.failed} failed`:"all succeeded"}`,mid:`<div class="d">${esc(f.took_ms?`${f.count>1?"Together took":"Took"} ${actSpan(f.took_ms)}`:"")}</div>`,where:actNode(f.nodes>1?`${f.nodes} nodes`:activityNodeName(f.node_id)),state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(f.last_ms))}</span>`}));
+  for(const r of (ACTIVITY_DVR.recent||[]).filter(r=>r.state==="done"&&r.airing_end*1000>Date.now()-1800000))rows.push(actRow({fixedKey:"done:rec:"+r.id,icon:"done",t:r.title,d:`Recording · ${[r.guide_number,r.channel_name].filter(Boolean).join(" ")||"Live TV"} · ${r.gap_s>0?`saved, ${actSpan(r.gap_s*1000)} missed`:"saved, no gaps"}`,mid:`<div class="d">${esc([r.airing_end>r.airing_start?actSpan((r.airing_end-r.airing_start)*1000):"",fmtBytes(r.bytes)||""].filter(Boolean).join(" · "))}</div>`,where:"",state:`<span class="muted" style="font-size:12.5px">${esc(actAgo(r.airing_end*1000))}</span>`}));
   if(!rows.length)return "";
   return actLane("lane:done","Just finished","last 30 minutes",rows.join(""),activityAdmin()?`<a href="#/activity" onclick="activityShowWork('all','finished');return false">All finished work →</a>`:"");
 }
@@ -242,5 +245,6 @@ function activityNowHtml(){
   const rec=(ACTIVITY_DVR.rows||[]).filter(r=>activityInScope(r.observation&&r.observation.owner_node_id));
   const next=DVR_SHARED.overview&&DVR_SHARED.overview.next;
   const recording=actLane("lane:rec","Recording",rec.length?actPlural(rec.length,"capture"):"nothing now",rec.length?rec.map(activityRecRow).join(""):`<div class="act-idle">${next?`Next: <b style="color:var(--text)">${esc(next.title)}</b> at ${esc(liveTvClock(next.capture_start||next.airing_start))}${next.channel_name?` on ${esc(next.channel_name)}`:""}.`:"Nothing recording."}</div>`,'<a href="#/recordings/upcoming">Upcoming and saved →</a>');
-  return `<div class="act-xbar" data-key="xbar">${actXall()}</div>${attnLane}${watching}${recording}${activityBackgroundHtml(d)}${activityRecentHtml(d)}`;
+  const openable=watchers.length||rec.length||(ACTIVITY_DATA.overview?.groups||[]).some(g=>g.running||g.queued);
+  return `${openable?`<div class="act-xbar" data-key="xbar">${actXall()}</div>`:""}${attnLane}${watching}${recording}${activityBackgroundHtml(d)}${activityRecentHtml(d)}`;
 }

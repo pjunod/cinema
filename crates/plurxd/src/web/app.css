@@ -4401,7 +4401,7 @@ i.p1{background:#6ea8fe}i.p2{background:#8b7cf6}i.p3{background:#2dd4bf}i.p4{bac
 .act-routebars .rb{height:8px;border-radius:4px;background:var(--line);overflow:hidden}.act-routebars .rb i{display:block;height:100%;background:var(--accent)}
 /* Nodes and every table that opens in place */
 .act-mini{display:flex;gap:8px;align-items:center;min-width:92px}.act-mini .rb{flex:1;height:7px;border-radius:4px;background:var(--line);overflow:hidden;min-width:40px}.act-mini .rb i{display:block;height:100%;background:var(--accent)}.act-mini .rb.full i{background:var(--warn)}.act-mini span{font:600 12px var(--font-mono);font-variant-numeric:tabular-nums;min-width:34px;text-align:right}
-#activity-root .act-ntable td{vertical-align:middle}#activity-root .act-ntable tr.nrow{cursor:pointer}#activity-root .act-ntable tr.nrow:hover>td{background:color-mix(in srgb,var(--panel2) 50%,var(--panel))}
+#activity-root .act-ntable td{vertical-align:middle}#activity-root .act-ntable td.act-racts{text-align:right;white-space:nowrap}#activity-root .act-starts td:last-child{white-space:nowrap}#activity-root .act-ntable td.act-racts>*+*{margin-left:6px}#activity-root .act-ntable tr.nrow{cursor:pointer}#activity-root .act-ntable tr.nrow:hover>td{background:color-mix(in srgb,var(--panel2) 50%,var(--panel))}
 #activity-root .chev{padding:0 5px;font-size:17px;line-height:1;border:0;color:var(--muted);background:transparent}
 #activity-root .act-ntable tr.drawer>td{padding:4px 14px 16px 44px;background:var(--bg);white-space:normal}
 #activity-root .act-ntable tr.total>td{background:color-mix(in srgb,var(--panel2) 55%,var(--panel))}

@@ -124,7 +124,9 @@ function activityHold(list,keys){if(!ACTIVITY_UI.frozen.has(list))ACTIVITY_UI.fr
 function activityRelease(list){if(ACTIVITY_UI.frozen.delete(list))activityRepaint();}
 function activityListEnter(el){
   const list=el.dataset.hold;if(!list||ACTIVITY_UI.frozen.has(list))return;
-  ACTIVITY_UI.frozen.set(list,[...el.querySelectorAll("[data-row-key]")].map(r=>r.dataset.rowKey));
+  const order=[...el.querySelectorAll("[data-row-key]")].map(r=>r.getAttribute("data-row-key"));
+  // A list with no keyed rows has no order to hold; holding it would hide every row.
+  if(order.length)ACTIVITY_UI.frozen.set(list,order);
 }
 function activityListLeave(el){
   if(el.matches(":hover")||el.contains(document.activeElement))return;
@@ -181,7 +183,18 @@ function actFacts(list){
 function actSection(label,count,head,rows,empty){
   return `<div class="act-dsec"><div class="act-dhead"><b>${esc(label)}</b><span>${esc(String(count??""))}</span></div>${rows.length?`<table class="act-dtab"><colgroup>${head.map(h=>`<col style="width:${h[1]}">`).join("")}</colgroup><thead><tr>${head.map(h=>`<th${h[2]?` class="${h[2]}"`:""}>${esc(h[0])}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map((c,i)=>`<td${head[i]&&head[i][2]?` class="${head[i][2]}"`:""}>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`:`<div class="act-dempty">${esc(empty||"")}</div>`}</div>`;
 }
-function actFoot(note,acts){return `<div class="act-dfoot"><span class="muted">${note?esc(note):""}</span><span style="flex:1"></span>${acts||""}</div>`;}
+function actFoot(note,acts){return `<div class="act-dfoot"><span class="muted">${note?esc(note):""}</span><span style="flex:1"></span>${acts||""}<button class="ghost sm" onclick="activityCopyDetails(this)">Copy details</button></div>`;}
+// The opened row as plain text, for pasting into a report. Plain HTTP has no
+// clipboard API, so there the text is selected for the user to copy instead.
+async function activityCopyDetails(btn){
+  const box=btn.closest(".act-dbox");if(!box)return;
+  const clone=/** @type {HTMLElement} */(box.cloneNode(true));clone.querySelectorAll(".act-dfoot button,.act-dfoot a").forEach(n=>n.remove());
+  const row=box.closest("tr.drawer")?.previousElementSibling||box.closest(".act-it");
+  const head=row?String(/** @type {HTMLElement} */(row).innerText||"").replace(/\s+/g," ").trim():"";
+  const text=[head,String(clone.innerText||clone.textContent||"").replace(/\n{3,}/g,"\n\n").trim()].filter(Boolean).join("\n\n");
+  try{await navigator.clipboard.writeText(text);toast("Details copied");}
+  catch{const sel=window.getSelection(),range=document.createRange();range.selectNodeContents(box);sel?.removeAllRanges();sel?.addRange(range);toast("Selected — press Ctrl+C or ⌘C to copy");}
+}
 function actBox(inner){return `<div class="act-dbox">${inner}</div>`;}
 function actXall(){return '<button class="ghost sm" onclick="activityToggleAll(true)">Expand all</button><button class="ghost sm" onclick="activityToggleAll(false)">Collapse all</button>';}
 

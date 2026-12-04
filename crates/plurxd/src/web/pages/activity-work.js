@@ -29,7 +29,7 @@ function activityPaceText(g){
 }
 function activityWorkTabCount(o){
   const r=o.groups.reduce((n,g)=>n+g.running,0),q=o.groups.reduce((n,g)=>n+g.queued,0);
-  return `${r} running · ${actNum(q)} queued`;
+  return r||q?`${r} running · ${actNum(q)} queued`:"";
 }
 
 // ---- data ------------------------------------------------------------------
@@ -275,7 +275,7 @@ function activityJobDetailHtml(j){
   const attempts=detail?detail.attempts||[]:[];
   const p=activityJobProgressRow(job);
   const charged=job.failed_attempts||0,yields=job.yield_count||0,lost=job.abandoned_count||0;
-  const tries=`${attempts.length||charged} · ${[charged?`${charged} failed`:"",yields?actPlural(yields,"yield"):"",lost?actPlural(lost,"lost lease"):""].filter(Boolean).join(", ")||"no failures"}`;
+  const tries=`${attempts.length||charged} · ${[charged?`${charged} failed`:"",yields?actPlural(yields,"yield"):"",lost?actPlural(lost,"lost lease"):""].filter(Boolean).join(", ")||(job.blocked?(job.refused_by?`refused by ${activityNodeName(job.refused_by)}`:"not started"):"no failures")}`;
   const facts=actFacts([["Requested by",esc(activityRequestedBy(detail&&detail.waiters?{...job,waiters:detail.waiters}:job))],["Priority",esc(job.front?"Front of queue":({0:"Background",1:"Normal",2:"Manual",3:"Foreground"})[job.priority]||"Background")],["Runs on",esc(job.owner_node_id&&job.state==="running"?activityNodeName(job.owner_node_id):job.target_node_id?activityNodeName(job.target_node_id):"Any node")],["Since requested",esc(actSpan(job.age_ms??(Date.now()-job.created_at_ms)))],["Tries",esc(tries)],["Process",esc(p&&p.pid?`${p.program||"worker"} · pid ${p.pid}`:"—")]]);
   const stage=job.state==="running"&&p?actSection("Stage",String(p.stage||"").replace(/_/g," "),[["Stage","22%"],["Read","22%","mono"],["Speed","14%","mono"],["Elapsed","14%","mono"],["Time left","28%","mono"]],[[esc(String(p.stage||"").replace(/_/g," ")),esc(p.total_bytes?`${fmtBytes(p.bytes_read)} of ${fmtBytes(p.total_bytes)}`:fmtBytes(p.bytes_read)||"—"),esc(p.throughput_bps?`${fmtBytes(p.throughput_bps)}/s`:"—"),esc(actSpan(p.elapsed_ms)),esc(p.eta_ms!=null?`about ${actSpan(p.eta_ms)}`:"—")]],"")
     :`<div class="act-dsec"><div class="act-dhead"><b>Stage</b><span>${esc(job.state==="queued"?(j.reason||activityJobWaitText(job)):job.state==="running"?"Running · no progress reported":job.state==="failed"?`Stopped after ${actPlural(charged,"try","tries")}`:job.state)}</span></div></div>`;
@@ -289,7 +289,7 @@ function activityWorkRowHtml(j){
   const key="job:"+j.id,open=activityIsOpen(key),sel=ACTIVITY_UI.selected.has(j.id),cluster=activityClustered();
   const where=j.state==="running"||["failed","cancelled"].includes(j.state)?(j.owner_node_id?`${esc(activityNodeName(j.owner_node_id))}${j.state!=="running"?'<div class="d">last tried</div>':""}`:"—"):j.target_node_id?esc(activityNodeName(j.target_node_id)):cluster?`Any node${j.refused_by?`<div class="d">${esc(activityNodeName(j.refused_by))} can’t read it</div>`:""}`:"This server";
   const by=activityRequestedBy(j);
-  return `<tr class="nrow${sel?" sel":""}" data-key="${esc(key)}" data-row-key="${esc(j.id)}" data-open-key="${esc(key)}" onclick='activityRowClick(event,${esc(JSON.stringify(key))})'><td><input type="checkbox"${sel?" checked":""} aria-label="Select ${esc(j.title||activityKindLabel(j.kind))}" onchange='activitySelect(${esc(JSON.stringify(j.id))},this.checked)'></td><td>${activityChevron(key)}</td><td><div class="t">${esc(j.title||activityKindLabel(j.kind))}</div><div class="d">${esc([activityGroupLabel(j.group),activityKindLabel(j.kind)].join(" · "))}</div></td><td>${activityJobState(j)}</td><td>${where}</td><td>${activityJobProgressHtml(j)}</td><td>${esc(by)}<div class="d">${esc(actAgo(j.created_at_ms))}</div></td><td style="text-align:right">${activityJobActions(j)}</td></tr><tr class="drawer" data-key="det:${esc(key)}"${open?"":" hidden"}><td colspan="8">${open?activityJobDetailHtml(j):""}</td></tr>`;
+  return `<tr class="nrow${sel?" sel":""}" data-key="${esc(key)}" data-row-key="${esc(j.id)}" data-open-key="${esc(key)}" onclick='activityRowClick(event,${esc(JSON.stringify(key))})'><td><input type="checkbox"${sel?" checked":""} aria-label="Select ${esc(j.title||activityKindLabel(j.kind))}" onchange='activitySelect(${esc(JSON.stringify(j.id))},this.checked)'></td><td>${activityChevron(key)}</td><td><div class="t">${esc(j.title||activityKindLabel(j.kind))}</div><div class="d">${esc([activityGroupLabel(j.group),activityKindLabel(j.kind)].join(" · "))}</div></td><td>${activityJobState(j)}</td><td>${where}</td><td>${activityJobProgressHtml(j)}</td><td>${esc(by)}<div class="d">${esc(actAgo(j.created_at_ms))}</div></td><td class="act-racts">${activityJobActions(j)}</td></tr><tr class="drawer" data-key="det:${esc(key)}"${open?"":" hidden"}><td colspan="8">${open?activityJobDetailHtml(j):""}</td></tr>`;
 }
 function activityWorkTableHtml(o){
   const w=ACTIVITY_UI.work,page=ACTIVITY_DATA.work,names=activityNames(),group=w.group;

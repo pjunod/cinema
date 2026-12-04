@@ -145,13 +145,13 @@ function activityStartsTiles(entries){
   const oldest=rows.length?rows[rows.length-1].at_unix_ms:null;
   const routes=[...new Set(rows.map(r=>r.route).filter(Boolean))].map(route=>[route,median(pres.filter(r=>r.route===route).map(r=>r.ttff_ms).filter(Number.isFinite).sort((a,b)=>a-b))]).filter(([,m])=>m!=null);
   const top=Math.max(1,...routes.map(([,m])=>m));
-  const tile=(k,v,sub,cls="")=>`<div class="act-tile"><div class="k">${esc(k)}</div><div class="v ${cls}">${esc(v)}</div><div class="s">${esc(sub)}</div></div>`;
+  const tile=(k,v,sub,cls="")=>`<div class="act-tile"><div class="act-k">${esc(k)}</div><div class="v ${cls}">${esc(v)}</div><div class="s">${esc(sub)}</div></div>`;
   return `<div class="act-tiles" data-key="starts-tiles">${tile("Starts shown",String(rows.length),`${pres.length} presented${oldest?` · since ${new Date(oldest).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}`:""}`)}
     ${tile("Typical to first frame",ttff.length?activityStartsMs(median(ttff)):"—",ttff.length?"half were faster":"no pictures yet")}
     ${tile("Slowest",slowest?activityStartsMs(slowest.ttff_ms):"—",slowest?`${slowest.title||"file "+slowest.file_id} · ${activityStartsIndexLabel(slowest).toLowerCase()}`:"",slowest&&slowest.ttff_ms>=ACTIVITY_STARTS_SLOW_MS?"warn":"")}
     ${tile("Failed or refused",String(failed+refused),`${failed} failed · ${refused} refused${retried?`, ${retried} retried by the client`:""}`,failed+refused?"bad":"")}
     ${tile("No client report",String(unobserved),"unknown, not a failure")}
-    <div class="act-tile" style="grid-column:span 2"><div class="k">Typical by route</div>${routes.length?`<div class="act-routebars" style="margin-top:6px">${routes.map(([route,m])=>`<span>${esc(ACTIVITY_STARTS_ROUTES[route]||route)}</span><div class="rb"><i style="width:${Math.round(m/top*100)}%"></i></div><span class="mono">${esc(activityStartsMs(m))}</span>`).join("")}</div>`:'<div class="s">No presented starts yet.</div>'}</div></div>`;
+    <div class="act-tile" style="grid-column:span 2"><div class="act-k">Typical by route</div>${routes.length?`<div class="act-routebars" style="margin-top:6px">${routes.map(([route,m])=>`<span>${esc(ACTIVITY_STARTS_ROUTES[route]||route)}</span><div class="rb"><i style="width:${Math.round(m/top*100)}%"></i></div><span class="mono">${esc(activityStartsMs(m))}</span>`).join("")}</div>`:'<div class="s">No presented starts yet.</div>'}</div></div>`;
 }
 function activityStartsMissingHtml(page){
   if(page.directory_unavailable)return '<div class="act-attn bad" role="status" data-key="starts-missing"><b>Starts are incomplete.</b> The cluster directory could not be read, so other nodes’ starts are missing from this page.</div>';
@@ -163,7 +163,7 @@ function activityStartsRowHtml(e){
   const title=r.title?esc(r.title):`<span class="muted">file ${esc(String(r.file_id??"?"))}</span>`;
   const via=r.owner_node&&r.owner_node!==r.node_id?` <span class="muted">via ${esc(activityStartsNode(r.node_id))}</span>`:"";
   const idx=r.index&&r.index.action&&r.index.action.kind==="joining"&&r.index.action.request_id?`Indexing · <a href="#/activity" onclick='activityStartsJob(${esc(JSON.stringify(String(r.index.action.request_id)))});return false'>job →</a>`:esc(activityStartsIndexLabel(r));
-  return `<tr class="nrow" data-key="${esc(key)}" data-open-key="${esc(key)}" onclick='activityRowClick(event,${esc(JSON.stringify(key))})'><td>${activityChevron(key)} ${esc(when.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}))}</td><td><div class="t">${title}</div></td><td>${esc(r.user||"—")}</td><td>${esc(r.client_build||"—")}</td><td>${esc(activityStartsRoute(r))}</td><td>${activityStartsOutcome(r,e.tries.length+1)}</td><td>${activityStartsPhaseBar(r)}</td><td class="mono ${slow?"warn":""}">${Number.isFinite(r.ttff_ms)?esc(activityStartsMs(r.ttff_ms)):"—"}</td><td>${esc(activityStartsNode(r.owner_node||r.node_id))}${via}</td><td>${idx}</td></tr>
+  return `<tr class="nrow" data-key="${esc(key)}" data-row-key="${esc(r.attempt)}" data-open-key="${esc(key)}" onclick='activityRowClick(event,${esc(JSON.stringify(key))})'><td>${activityChevron(key)} ${esc(when.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}))}</td><td><div class="t">${title}</div></td><td>${esc(r.user||"—")}</td><td>${esc(r.client_build||"—")}</td><td>${esc(activityStartsRoute(r))}</td><td>${activityStartsOutcome(r,e.tries.length+1)}</td><td>${activityStartsPhaseBar(r)}</td><td class="mono ${slow?"warn":""}">${Number.isFinite(r.ttff_ms)?esc(activityStartsMs(r.ttff_ms)):"—"}</td><td>${esc(activityStartsNode(r.owner_node||r.node_id))}${via}</td><td>${idx}</td></tr>
     <tr class="drawer" data-key="det:${esc(key)}"${open?"":" hidden"}><td colspan="10">${open?activityStartsDetailHtml(e):""}</td></tr>`;
 }
 function activityStartsTabHtml(){
