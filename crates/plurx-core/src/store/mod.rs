@@ -7698,7 +7698,12 @@ impl CatalogueReader {
         let bounded = self.bounded.as_ref()?;
         let switched_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let result = self
-            .bounded_attempt(bounded, min_applied_index, local_read, Arc::clone(&switched_off))
+            .bounded_attempt(
+                bounded,
+                min_applied_index,
+                local_read,
+                Arc::clone(&switched_off),
+            )
             .await;
         // The operator's switch being off is not a fallback; it is off.
         if !switched_off.load(std::sync::atomic::Ordering::Relaxed) {

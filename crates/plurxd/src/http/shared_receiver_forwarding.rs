@@ -583,7 +583,8 @@ pub(super) async fn relay_operation(
     let counted = !matches!(operation, ReceiverForwardOperation::End);
     let owner = route.owner_node_id.clone();
     let mut dispatched = false;
-    let result = relay_operation_to_owner(state, route, operation, connection, &mut dispatched).await;
+    let result =
+        relay_operation_to_owner(state, route, operation, connection, &mut dispatched).await;
     if counted {
         use crate::cluster_features::{record_peer, Feature, Reason};
         match (&result, dispatched) {

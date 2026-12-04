@@ -6711,10 +6711,12 @@ impl LiveTvMetrics {
         let config = projection.config.filter(|(_, _, observed)| {
             watched || now.duration_since(*observed) <= Duration::from_secs(3)
         });
-        projection.device.is_some_and(|(generation, observed, _, _)| {
-            config.is_some_and(|(current, enabled, _)| enabled && current == generation)
-                && now.duration_since(observed) <= SNAPSHOT_TTL
-        })
+        projection
+            .device
+            .is_some_and(|(generation, observed, _, _)| {
+                config.is_some_and(|(current, enabled, _)| enabled && current == generation)
+                    && now.duration_since(observed) <= SNAPSHOT_TTL
+            })
     }
 
     pub(crate) fn prometheus(&self) -> String {

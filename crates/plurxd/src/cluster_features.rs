@@ -288,7 +288,14 @@ impl SampledTotals {
         if let Some((local, fallback)) = replica {
             let local = Self::advance(&mut self.replica_local, local);
             let fallback = Self::advance(&mut self.replica_fallback, fallback);
-            recorder.record_many_at(now_unix, Feature::ReplicaReads, Reason::Local, local, "", None);
+            recorder.record_many_at(
+                now_unix,
+                Feature::ReplicaReads,
+                Reason::Local,
+                local,
+                "",
+                None,
+            );
             recorder.record_many_at(
                 now_unix,
                 Feature::ReplicaReads,
