@@ -299,7 +299,7 @@ test("old Developer anchors land on the section that now holds the card", () => 
     "cinema-sharing-settings": "sharing", "jellyfin-compatibility-settings": "integrations",
     "enable-dolby-vision-processing": "playback", "enable-display-target-hdr10": "playback",
     "enable-output-preparation": "playback", "enable-vod-reorder": "playback",
-    "settings-https": "system", "settings-source-launch": "system",
+    "settings-https": "system",
   };
   for (const [anchor, tab] of Object.entries(expected)) {
     const hash = `#/settings/developer/${anchor}`;
@@ -310,6 +310,8 @@ test("old Developer anchors land on the section that now holds the card", () => 
   const r = routing(memoryStorage(), "#/settings/developer");
   assert.equal(r.settingsRouteTab("#/settings/developer"), "developer", "the bare Developer route is still Developer");
   assert.equal(r.settingsRouteTab("#/settings/developer/nothing-moved-here"), "developer", "an unmapped anchor stays on Developer");
+  assert.equal(r.settingsRouteTab("#/settings/developer/settings-source-launch"), "developer",
+    "Source launch verification left the System page (2026-12-04), so its old anchor no longer points there");
   assert.equal(r.settingsRouteTab("#/settings/remotes"), "remotes");
   assert.deepEqual(r.SET_GROUPS.find(([group]) => group === "Outside")[1].map(([id]) => id), ["integrations", "sharing", "remotes"]);
   assert.deepEqual(r.SET_GROUPS.find(([group]) => group === "Developer")[1], [["developer", "Developer"]]);
@@ -340,10 +342,9 @@ test("moved cards render in their new panels with the same ids and saves, and no
   const panel = shippedSource("settingsPanel");
   // The sharing switch is the first card of Settings → Sharing itself.
   assert.match(panel, /if\(tab==="sharing"\)\s*return sharingManagementPanel\(d\);/);
-  assert.match(panel, /systemPanel\(d\.sys,httpsSettingsMount\(d\.https\),sourceLaunchMount\(d\.sourceLaunch\)\)/);
-  for (const [tab, key] of [["system", "https"], ["system", "sourceLaunch"]])
-    assert.match(shippedConst("SETTINGS_MANIFEST"), new RegExp(`${tab}:\\{[^}]*secondary:\\[[^\\]]*"${key}"`));
-  assert.doesNotMatch(shippedConst("SETTINGS_MANIFEST"), /developer:\{[^}]*(https|sourceLaunch)/);
+  assert.match(panel, /systemPanel\(d\.sys,httpsSettingsMount\(d\.https\)\)/);
+  assert.match(shippedConst("SETTINGS_MANIFEST"), /system:\{[^}]*secondary:\[[^\]]*"https"/);
+  assert.doesNotMatch(shippedConst("SETTINGS_MANIFEST"), /developer:\{[^}]*https|sourceLaunch/);
   // The graduation text is gone from every shipped surface, not just Developer.
   assert.doesNotMatch(SHIPPED_UI, /Leaves Developer when|devGraduation/);
   const web = path.join(__dirname, "..", "..", "crates", "plurxd", "src", "web");
@@ -368,7 +369,7 @@ test("every section is a route, grouped in the rail's order", () => {
     analysis: "analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness)",
     maintenance: "maintenancePanel(d.settings,d.dvConversions,d.developerReadiness)",
     users: "usersPanel(d.users,d.settings)",
-    system: "systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch))",
+    system: "systemPanel(d.sys,httpsSettingsMount(d.https))",
     cluster: "clusterPanel(d)",
     sharing: "sharingManagementPanel(d)",
     remotes: "remotesPanel(d.settings,d.developerReadiness)",
@@ -733,7 +734,6 @@ function developerPanels(){
       shippedSource("outputPreparationCard"),
 
 
-      shippedSource("sourceLaunchCard"),
       shippedSource("subtitleTranscriptionCard"),
       shippedSource("subtitleTranslationCard"),
       shippedSource("pgsOverlayCard"),
@@ -778,7 +778,7 @@ function developerPanels(){
       "const SETTINGS_DATA=null,ME={is_admin:true},PLAYER=null;",
       shippedSource("developerPanel"),
       shippedSource("liveTvPanel"),
-      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,sourceLaunchCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,maintenancePanel,analysisSettingsPanel,clusterSettingsSection};",
+      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,maintenancePanel,analysisSettingsPanel,clusterSettingsSection};",
     ].join("\n");
   const panels = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "window", "Hls",
@@ -2330,50 +2330,82 @@ test("Mac processing exposes every independent implemented graph while preservin
   assert.doesNotMatch(html,/Dolby Vision, HLG, burns and interlaced sources retain their existing routes/);
 });
 
-test("source launch verification is node-local, read-only, and conservative when unavailable",()=>{
-  const render=new Function("esc","setCard","cardHead",`${shippedSource("sourceLaunchCard")}\nreturn sourceLaunchCard;`)(
-    esc,body=>body,(title,sub,tools)=>`CARD:${title}|${sub}|${tools}`,
-  );
-  const html=render({node_name:"lab4",
-    launches:{mediated:6,verified:12,no_source:4,metadata_only:2,brokered:6,unverified:1,unknown:3,latest_unknown:{purpose:"session transcode",observed_at_ms:1000}}},"");
-  assert.match(html,/CARD:Source launch verification\|This node: lab4/);
-  assert.match(html,/Verified attempts since process start[\s\S]*?12/);
-  assert.match(html,/Verified no-source attempts[\s\S]*?4/);
-  assert.match(html,/Verified metadata-only attempts[\s\S]*?2/);
-  assert.match(html,/Verified brokered attempts[\s\S]*?6/);
-  assert.match(html,/Unknown attempts since process start[\s\S]*?3/);
-  assert.match(html,/Explicitly unverified attempts[\s\S]*?1 · subset of unknown/);
-  assert.doesNotMatch(html,/Broker-declared attempts|witness|Reader recovery support/i);
-  assert.match(html,/Latest unknown launch: session transcode/);
-    assert.match(html,/<details class="setdetails">/,"launch evidence is collapsed under System");
-    assert.doesNotMatch(html,/<details[^>]* open|Leaves Developer when|LEAVES:|Poisoned witness/);
-  assert.doesNotMatch(html,/TOG:|onclick="[^\"]*(?:save|enable)/i);
-  assert.match(html,/onclick="reloadSourceLaunch\(this\)"/);
-  assert.match(html,/Source-access roots configured<\/b><br>Unknown \(advisory/,"a payload without the fact is unobservable, not healthy");
-  const rootless=render({node_name:"lab4",roots_configured:false,roots_unconfigured_reason:"reader roots <cannot> be empty",launches:{}},"");
-  assert.match(rootless,/Source-access roots configured<\/b><br>No · reader roots &lt;cannot&gt; be empty\. Every launch on this node runs unverified[^<]*nothing is blocked\./);
-  assert.match(rootless,/Verified attempts since process start[\s\S]*?Unknown/,"missing counter fields remain unobservable, not healthy zeroes");
-  assert.doesNotMatch(render({node_name:"lab4",roots_configured:true,roots_unconfigured_reason:null,launches:{}},""),/runs unverified until/);
-  assert.match(render(null,"offline"),/offline[\s\S]*Retry/);
+test("Source launch verification is gone from the System page while its endpoint stays",()=>{
+  // Owner decision 2026-12-04: removed from Settings → System, not moved to
+  // Developer. The read-only endpoint and its Prometheus metric remain.
+  assert.doesNotMatch(SHIPPED_UI, /Source launch verification|sourceLaunch|source-launch|reloadSourceLaunch|SETTINGS_SOURCE_LAUNCH_EPOCH/);
+  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd", "src", "http", "mod.rs"), "utf8");
+  assert.match(routes, /\.route\("\/developer\/source-launch", get\(developer::source_launch\)\)/);
 });
 
 test("HTTPS card keeps exact node revision, env ownership, public facts and a token-free IPv6 link",()=>{
-  const url=new Function("location",`${shippedSource("httpsConnectionUrl")} return httpsConnectionUrl;`)({href:"http://user:secret@[::1]:32400/path?token=SECRET#/settings/developer"});
+  const url=new Function("location",`${shippedSource("httpsConnectionUrl")}\nreturn httpsConnectionUrl;`)({href:"http://user:secret@[::1]:32400/path?token=SECRET#/settings/developer"});
   assert.equal(url({active:{enabled:true,port:32443}}),"https://[::1]:32443/");
   assert.equal(url({active:{enabled:false,port:32443}}),null);
   assert.equal(url({active:{enabled:true,port:32443}},"https://media.example:8443/settings?token=SECRET"),"https://media.example:8443/");
   assert.equal(url({active:{enabled:true,port:32443}},"https://media.example/settings"),"https://media.example/");
-  const render=new Function("esc","setCard","cardHead","httpsConnectionUrl",`${shippedSource("httpsSettingsCard")} return httpsSettingsCard;`)(esc,value=>value,title=>title,url);
+  const render=new Function("esc","httpsConnectionUrl",`${shippedSource("resourceRow")}\n${shippedSource("resourceKv")}\n${shippedSource("httpsSettingsCard")}\nreturn httpsSettingsCard;`)(esc,url);
   const value={node_id:'node"local',revision:"9007199254740993",saved:{enabled:false,port:32443,cert_file:"",key_file:"",sans:["localhost"]},desired:{enabled:true,port:32443,cert_file:"",key_file:"",sans:["localhost"]},active:{enabled:false,port:32443,cert_file:"",key_file:"",sans:["localhost"]},restart_required:true,overrides:["port"],durability_confirmed:false};
   const html=render(value);
   assert.match(html,/node&quot;local/);assert.match(html,/9007199254740993/);
   assert.match(html,/id="https-port"[^>]* disabled/);assert.match(html,/id="https-enabled"[^>]* checked/);
+  assert.match(html,/Turns on at next restart/);
   assert.match(html,/require this node to restart/);assert.match(html,/server or inside its container/);
+  assert.match(html,/Set by this node’s environment and locked here: port/);
   assert.match(html,/directory sync/);assert.doesNotMatch(html,/Leaves Developer when|physical-device qualification/);
-  assert.doesNotMatch(html,/PRIVATE KEY|token=|Download active/);
+  assert.doesNotMatch(html,/PRIVATE KEY|token=|Download the public/);
+  assert.match(html,/<div class="system-runline system-https-save" hidden>/,"Save appears only once the form changes");
   value.active.enabled=true;value.certificate={mode:"generated",expires_at_seconds:1900000000,sha256:"abc",sans:["localhost"]};
-  assert.match(render(value),/Download active public certificate chain/);
+  assert.match(render(value),/onclick="downloadHttpsCertificate\(this\)">Download the public certificate chain/);
   assert.match(render(value),/unverified HTTPS address/);
+  assert.match(render(value),/On · restart to apply saved changes/);
+  assert.match(render(value),/<div class="system-heading"><h2><label class="system-https-head" for="https-enabled">HTTPS<\/label><\/h2>/,"the switch's label is the name, not the whole header");
+  assert.doesNotMatch(render(value),/<label[^>]*>\s*<h2/,"a label never wraps a heading");
+});
+
+test("HTTPS while off is the name and its switch, and still shows its environment lock and error mount",()=>{
+  const render=new Function("esc","httpsConnectionUrl",`${shippedSource("resourceRow")}\n${shippedSource("resourceKv")}\n${shippedSource("httpsSettingsCard")}\nreturn httpsSettingsCard;`)(esc,()=>null);
+  const config=enabled=>({enabled,port:8443,cert_file:"",key_file:"",sans:["cinema.lan"]});
+  const off={node_id:"n",revision:"3",saved:config(false),desired:config(false),active:config(false),certificate:null,restart_required:false,overrides:[]};
+  const html=render(off);
+  assert.match(html,/class="card system-card system-https system-compact"/);
+  assert.match(html,/<label class="system-flatrow system-https-head"><span>HTTPS<\/span><input id="https-enabled" type="checkbox" aria-label="Use HTTPS for connections to this node">/);
+  assert.match(html,/<div class="system-https-config" hidden>/,"configuration stays hidden while off");
+  assert.match(html,/<div class="err" id="https-error" role="alert"><\/div>/);
+  assert.doesNotMatch(html,/>Off<|Saved and running|data-https=|Inactive/);
+  const locked=render({...off,overrides:["enabled","sans"]});
+  assert.match(locked,/id="https-enabled"[^>]* disabled/);
+  assert.ok(locked.indexOf("locked here: enabled, sans")<locked.indexOf('class="system-https-config"'),"the lock notice is visible while off");
+  const turningOff=render({...off,active:{...config(true)},saved:config(false),certificate:{mode:"generated",expires_at_seconds:1900000000,sha256:"abc",sans:["cinema.lan"]},restart_required:true});
+  assert.match(turningOff,/Turns off at next restart/);
+  assert.doesNotMatch(turningOff,/system-compact/);
+  const own=render({...off,desired:{...config(true),cert_file:"/etc/c.pem",key_file:"/etc/k.pem"}});
+  assert.match(own,/<option value="own" selected>/);
+  assert.match(own,/<div class="system-preference" data-https-generated hidden>/,"only the relevant certificate fields show");
+  assert.match(own,/<div data-https-own>/);
+  assert.match(render(null,"offline"),/HTTPS settings are unavailable: offline[^]*onclick="reloadHttpsSettings\(this\)"/);
+});
+
+test("HTTPS shows Save only while the form differs, and a self-signed choice sends no certificate paths",()=>{
+  const card={querySelector:selector=>parts[selector]};
+  const parts={".system-https-config":{hidden:true},"[data-https-own]":{hidden:true},"[data-https-generated]":{hidden:false},".system-https-save":{hidden:true}};
+  const nodes={"system-https":card,"https-enabled":{checked:false},"https-port":{value:"8443"},"https-cert-mode":{value:"generated"},"https-cert":{value:""},"https-key":{value:""},"https-sans":{value:"cinema.lan"}};
+  const snapshot={desired:{enabled:false,port:8443,cert_file:"",key_file:"",sans:["cinema.lan"]},overrides:[]};
+  const h=new Function("document","SETTINGS_DATA",`${shippedSource("httpsFormDesired")}\n${shippedSource("httpsFormChanged")}\nreturn {changed:httpsFormChanged,desired:httpsFormDesired};`)(
+    {getElementById:id=>nodes[id]},{https:snapshot});
+  h.changed();assert.equal(parts[".system-https-save"].hidden,true);
+  nodes["https-enabled"].checked=true;h.changed();
+  assert.equal(parts[".system-https-config"].hidden,false);assert.equal(parts[".system-https-save"].hidden,false);
+  nodes["https-enabled"].checked=false;h.changed();
+  assert.equal(parts[".system-https-save"].hidden,true,"back to the loaded values hides Save");
+  const on={desired:{enabled:true,port:8443,cert_file:"/etc/c.pem",key_file:"/etc/k.pem",sans:["cinema.lan"]},overrides:[]};
+  Object.assign(nodes,{"https-enabled":{checked:true},"https-cert-mode":{value:"own"},"https-cert":{value:"/etc/c.pem"},"https-key":{value:"/etc/k.pem"}});
+  assert.equal(JSON.stringify(h.desired(on)),JSON.stringify(on.desired));
+  nodes["https-enabled"].checked=false;
+  assert.equal(h.desired(on).enabled,false,"switching HTTPS off is a saveable change");
+  nodes["https-cert-mode"].value="generated";
+  assert.deepEqual([h.desired(on).cert_file,h.desired(on).key_file],["",""]);
+  assert.equal(h.desired({...on,overrides:["cert_file","key_file"]}).cert_file,"/etc/c.pem","environment-owned paths are sent unchanged");
 });
 
 test("HTTPS reads cannot overwrite a newer successful PUT or paint errors after a newer PUT",async()=>{
@@ -2388,6 +2420,7 @@ test("HTTPS reads cannot overwrite a newer successful PUT or paint errors after 
     const SETTINGS_DATA={https:arguments[5]},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
     const SETTINGS_ENDPOINTS={https:()=>arguments[6]()};
     ${shippedSource("loadSettingsKey")}
+    ${shippedSource("httpsFormDesired")}
     ${shippedSource("saveHttpsSettings")}
     return {read:()=>loadSettingsKey("https",1),save:saveHttpsSettings,data:SETTINGS_DATA};
   `)({getElementById:id=>nodes[id]},async(path,options)=>{assert.equal(path,"/system/https");request=options.body;return saved;},()=>true,value=>{mount.innerHTML=value.revision;},()=>{},before,()=>new Promise((done,reject)=>{resolveRead=done;rejectRead=reject;}));
@@ -2419,7 +2452,8 @@ test("HTTPS obsolete PUT completions cannot replace a newer reload or save",asyn
       ${shippedSource("loadSettingsKey")}
       ${shippedSource("loadHttpsCard")}
       ${shippedSource("reloadHttpsSettings")}
-      ${shippedSource("saveHttpsSettings")}
+      ${shippedSource("httpsFormDesired")}
+    ${shippedSource("saveHttpsSettings")}
       return {save:saveHttpsSettings,reload:reloadHttpsSettings,data:SETTINGS_DATA,epoch:()=>SETTINGS_HTTPS_EPOCH};
     `)({getElementById:id=>nodes[id]},(path,options)=>{
       assert.equal(path,"/system/https");assert.equal(options.method,"PUT");
@@ -2463,31 +2497,6 @@ test("HTTPS isolated loader ignores late navigation and reports its own failure"
   await fail(2);assert.deepEqual(paints,[[null,"local read failed"]]);
 });
 
-test("System source launch verification retries only its own secondary read",async()=>{
-  let calls=0;const paints=[],local={node_name:"lab2",launches:{}};
-  const harness=new Function("settingsCurrent","applySourceLaunch","endpoint",`
-    const PAGE_RENDER_GENERATION=1,SETTINGS_HTTPS_EPOCH=0;
-    let SETTINGS_SOURCE_LAUNCH_EPOCH=0,DV_SETTINGS_POLL_AT=0,CLUSTER_LOADED=false;
-    const DV_PROGRESS_POLL_MS=10,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
-    const SETTINGS_ENDPOINTS={sourceLaunch:endpoint};
-    ${shippedSource("loadSettingsKey")}
-    ${shippedSource("loadSourceLaunchCard")}
-    ${shippedSource("reloadSourceLaunch")}
-    return {first:()=>loadSourceLaunchCard(1),retry:reloadSourceLaunch,data:SETTINGS_DATA};
-  `)(()=>true,(...args)=>paints.push(args),async()=>{if(++calls===1)throw Error("local recovery read unavailable");return local;});
-  await harness.first();
-  assert.deepEqual(paints,[[null,"local recovery read unavailable"]]);
-  assert.equal(calls,1);
-  await harness.retry({disabled:false});
-  assert.deepEqual(paints,[[null,"local recovery read unavailable"],[null,"Loading this node’s launch verification…"],[local]]);
-  assert.equal(calls,2);
-  assert.equal(harness.data.sourceLaunch,local);
-  assert.deepEqual(Object.keys(harness.data),["sourceLaunch"],"local retry changes no other settings section data");
-  assert.match(shippedConst("SETTINGS_ENDPOINTS"),/sourceLaunch:\(\)=>api\("\/developer\/source-launch"\)/);
-  assert.match(shippedConst("SETTINGS_MANIFEST"),/system:\{required:\["sys"\],secondary:\[[^\]]*"sourceLaunch"/);
-  assert.match(shippedSource("loadSettingsTab"),/tab==="system"&&key==="sourceLaunch"\)return loadSourceLaunchCard\(generation\)/);
-});
-
 test("System keeps its read error and Retry while loading only its independent HTTPS card",async()=>{
   const body={innerHTML:""};let localLoads=0,current=true,painted=0;
   const load=new Function("location","settingsManifest","loadSettingsKey","settingsCurrent","document","esc","httpsSettingsMount","loadHttpsCard","setPageFailure","setPagePhase","SETTINGS_DATA",`${shippedSource("loadSettingsTab")} return loadSettingsTab;`)(
@@ -2504,6 +2513,7 @@ test("HTTPS save conflicts require explicit reload and certificate download stay
   const save=new Function("document","api","settingsCurrent",`
     let SETTINGS_HTTPS_EPOCH=0;const PAGE_RENDER_GENERATION=1;
     const SETTINGS_DATA={https:{node_id:"addressed-node",revision:"1",desired:{port:32443},overrides:[]}};
+    ${shippedSource("httpsFormDesired")}
     ${shippedSource("saveHttpsSettings")} return saveHttpsSettings;`)(
       {getElementById:id=>nodes[id]},async()=>{calls++;throw Object.assign(Error("changed elsewhere"),{status:409});},()=>true);
   const button={disabled:false};await save(button);
