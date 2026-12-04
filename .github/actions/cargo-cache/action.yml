@@ -86,8 +86,9 @@ runs:
           "$GITHUB_WORKSPACE/scripts/ci-runner-cache-audit" \
             "$(dirname -- "$RUNNER_TOOL_CACHE")" 20 || true
         fi
+        required_disk_gb=${DISK_GB:-25}
         "$GITHUB_WORKSPACE/scripts/ci-require-disk" \
-          "${RUNNER_WORKSPACE:-$GITHUB_WORKSPACE}" "${DISK_GB:-25}"
+          "${RUNNER_WORKSPACE:-$GITHUB_WORKSPACE}" "$required_disk_gb"
         [[ "$CACHE_LANE" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || {
           echo "::error::Cargo cache lane must be filesystem-safe"
           exit 1
@@ -191,6 +192,20 @@ runs:
         last_used=${cache_paths[3]}
         "$GITHUB_WORKSPACE/scripts/ci-cache-prune" \
           "$cache_root" "$CACHE_BUDGET_GB"
+        # A separate tool-cache disk can be smaller than the job's workspace.
+        # Keep Cargo downloads there, but put linker output on the workspace
+        # when the persistent target cannot satisfy the job's disk requirement.
+        mkdir -p -- "$target_dir"
+        target_available_kib=$(df -Pk "$target_dir" | awk 'NR == 2 { print $4 }')
+        [[ "$target_available_kib" =~ ^[0-9]+$ ]] || {
+          echo "::error::Could not read available disk space for $target_dir"
+          exit 1
+        }
+        if (( target_available_kib / 1024 / 1024 < required_disk_gb )); then
+          target_dir="$GITHUB_WORKSPACE/target"
+          mkdir -p -- "$target_dir"
+          "$GITHUB_WORKSPACE/scripts/ci-require-disk" "$target_dir" "$required_disk_gb"
+        fi
         {
           echo "CARGO_HOME=$cargo_home"
           echo "CARGO_TARGET_DIR=$target_dir"
