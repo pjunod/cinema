@@ -57,16 +57,21 @@ pub(crate) fn display_peak_known(caps: Option<&plurx_core::playback::DeviceCaps>
 }
 
 /// Whether a session's copy should carry generated HDR10+: a stripping
-/// copy for a display that reported no peak it can be targeted at. Read
-/// from the request's own caps, so nothing new crosses the media-pool wire.
+/// copy for a display that reported no peak it can be targeted at.
 pub(crate) fn wants_generated(request: &crate::transcode::SessionRequest) -> bool {
-    wants_generated_for(
-        &request.kind,
-        request
-            .candidate_context
-            .as_ref()
-            .and_then(|context| context.canonical_caps.as_ref()),
-    )
+    strips(&request.kind) && !request_display_peak_known(request)
+}
+
+/// Respect the accepted plan on Original and manual starts as well as Auto.
+/// Older Auto recipes can still recover their previous candidate's display.
+pub(crate) fn request_display_peak_known(request: &crate::transcode::SessionRequest) -> bool {
+    request.hdr10plus_known_peak
+        || display_peak_known(
+            request
+                .candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref()),
+        )
 }
 
 /// [`wants_generated`] for a copy of `kind` whose viewer reported `caps`.

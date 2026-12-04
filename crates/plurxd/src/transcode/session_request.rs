@@ -749,6 +749,11 @@ pub struct SessionRequest {
     /// Process-private, like the candidate context it stands in for.
     #[serde(skip)]
     pub(crate) accepted_processed_ask: Option<Box<super::ProcessedUpgradeAsk>>,
+    /// The accepted display has a targetable peak for a source that could
+    /// otherwise acquire generated HDR10+. The same decision follows the
+    /// session across worker dispatch and recovery. Older recipes omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) hdr10plus_known_peak: bool,
     /// The viewer's per-playback output-retention choice from the HTTP
     /// create (`CreateOverrides::retain_output`). `Some(false)` means this
     /// playback queues no complete-output preparation and does no rolling
@@ -1400,6 +1405,11 @@ impl SessionRequest {
         } else {
             kind
         };
+        let kind = if self.hdr10plus_known_peak {
+            format!("{kind}+hdr10plus-known-peak-v1")
+        } else {
+            kind
+        };
         // Same append-only discipline: a VOD-presented session answers a
         // different playlist shape, so it cannot recover a live session's id
         // (or vice versa), while every legacy request keeps the exact
@@ -2022,6 +2032,7 @@ impl SessionRequest {
             quality_catalog,
             candidate_context,
             accepted_processed_ask,
+            hdr10plus_known_peak: _,
             retain_output: _,
             dv_refit_digest,
             vod_only: _,

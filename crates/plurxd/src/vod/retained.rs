@@ -390,6 +390,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         finite_bitrate_limit_bps: None,
         quality_catalog: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         candidate_context: Some(Box::new(context)),
         file_id: file.id,
         playback_id: "reorder-cost".to_owned(),
@@ -2765,6 +2766,7 @@ mod tests {
             finite_bitrate_limit_bps: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id: file.id,
             playback_id: "durable".into(),
             quality_catalog: None,
@@ -4189,6 +4191,7 @@ mod tests {
             passive_vod: false,
             finite_bitrate_limit_bps: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             candidate_context: Some(Box::new(
                 crate::transcode::TranscodeManager::candidate_context(&candidate),
             )),
