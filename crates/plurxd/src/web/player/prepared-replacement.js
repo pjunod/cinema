@@ -1284,7 +1284,10 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     if(previousLag?.frame===targetFrame) return false;
     const stable=previousLag&&Math.abs(previousLag.seconds-lag)<=frameSeconds/2;
     previousLag={frame:targetFrame,seconds:lag};
-    if(!stable||!preparedAlignedBuffered(spare,lag)) return false;
+    // A media seek presents the frame containing its target. Aim inside
+    // that decoded frame so timestamp rounding does not select its neighbor.
+    const advance=lag+frameSeconds/2;
+    if(!stable||advance*1000>PREPARED_ALIGN_SLACK_MS||!preparedAlignedBuffered(spare,advance)) return false;
     corrected=true;
     if(state.exposeFrameCallbackId!=null)
       cancelPlaybackVideoFrame(spare,state.exposeFrameCallbackId);
@@ -1297,10 +1300,10 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     priorMediaTime=null;advancingSteps=0;lastAdvancingFrameAt=null;
     incumbentFrame=null;lastIncumbentFrameAt=null;
     try{
-      spare.currentTime+=lag;
+      spare.currentTime+=advance;
     }catch(e){ finish(false,"frame-alignment-seek");return true; }
     clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frames",
-      message:`prepared ${state.sessionId} corrected decoded lag of ${Math.round(lag*1000)} ms`},playbackContext()));
+      message:`prepared ${state.sessionId} advanced ${Math.round(advance*1000)} ms for decoded lag of ${Math.round(lag*1000)} ms`},playbackContext()));
     requestFrame();
     return true;
   };

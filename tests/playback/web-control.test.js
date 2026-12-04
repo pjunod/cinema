@@ -4761,7 +4761,7 @@ async function main() {
     present(h.live,3,3);
     assert.equal(spare.currentTime,20,"one frame pair does not justify a seek");
     present(spare,4,2);
-    assert.ok(Math.abs(spare.currentTime-(20+2/30))<1e-9);
+    assert.ok(Math.abs(spare.currentTime-(20+2.5/30))<1e-9,"seek inside the target frame");
     assert.equal(p.hls,incumbent,"the correction itself cannot commit");
     assert.equal(spare.id,"video-prepared");
     spare.seeking=true;
