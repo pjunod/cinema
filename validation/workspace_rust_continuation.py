@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import qualification_unit_continuation as commands
@@ -312,6 +313,7 @@ COVERAGE_WORKFLOW_BASES = {
 
 
 def continuation_preflight_recipe(raw):
+    raw = mirror_guard.historical_recipe(raw)
     if b'SOURCE_GATE_REPAIR_SELECTION_SHA256' not in raw:
         return raw
     import hashlib
@@ -368,6 +370,8 @@ def source_gate_workflow_compatible(before, after):
     try:
         import hashlib
         from validation import source_gate_repair as continuation
+        before = mirror_guard.historical_recipe(before)
+        after = mirror_guard.historical_recipe(after)
         if hashlib.sha256(after).hexdigest() == continuation.WORKFLOW_SHA256:
             # This exact reviewed workflow keeps the original Python producer
             # under its ordinary dispatch. Package custody is outside that

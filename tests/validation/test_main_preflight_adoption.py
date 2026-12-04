@@ -424,7 +424,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         old, new = "6" * 40, "7" * 40
         files = {path: ("100644", "blob", "1" * 40) for path in
                  ("Dockerfile", "Dockerfile.media-runtime", "scripts/build-static-ffprobe",
-                  ".github/workflows/ci.yml", "unrelated.txt")}
+                  ".forgejo/workflows/ci.yml", "unrelated.txt")}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
              mock.patch.dict(adoption._DIGEST_CACHE, {}, clear=True):
             for name in media_only + both:
@@ -444,7 +444,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
             "operations:test_release_publication.ReleasePublicationContractCase."
             "test_normal_package_ci_reuses_media_base_and_legacy_publication_remains_supported", rows)
         old, new = "6" * 40, "7" * 40
-        paths = ("Dockerfile", ".github/workflows/ci.yml", ".github/workflows/publish-release.yml",
+        paths = ("Dockerfile", ".forgejo/workflows/ci.yml", ".forgejo/workflows/publish-release.yml",
                  "Dockerfile.media-runtime", "unrelated.txt")
         files = {path: ("100644", "blob", "1" * 40) for path in paths}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
@@ -507,8 +507,8 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         from validation.regression_field import executed_suites
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".github/workflows").mkdir(parents=True)
-            lane = root / ".github/workflows/main-fast-lane.yml"
+            (root / ".forgejo/workflows").mkdir(parents=True)
+            lane = root / ".forgejo/workflows/main-fast-lane.yml"
             (root / "Makefile").write_text("")
             lane.write_text("jobs:\n  preflight:\n    steps:\n"
                             "      # python3 -m validation.main_preflight_adoption node\n"

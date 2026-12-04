@@ -95,7 +95,7 @@ class AndroidTvFeatureGateWiring(unittest.TestCase):
         return match.group(1)
 
     def test_fast_android_compile_gates_the_debug_apk(self) -> None:
-        lane = (ROOT / ".github/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
+        lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
         job = lane[lane.index("  android_compile:"):lane.index("  promotion_gate:")]
         self.assertRegex(job, r"(?m)^\s+run: make android$")
         self.assertIn(

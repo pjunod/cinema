@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def workflow_gate(**outputs):
     """Exercise the actual checked-in gate shell, not a copied predicate."""
-    workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+    workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
     gate = workflow.split("\n  gate:\n", 1)[1]
     run = gate.split("        run: |\n", 1)[1]
     script_lines = []
@@ -51,7 +51,7 @@ def workflow_gate(**outputs):
 
 def main_promotion_gate(**outputs):
     """Exercise only the actual main promotion prerequisite shell block."""
-    workflow = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+    workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
     gate = workflow.split("\n  promotion_gate:\n", 1)[1]
     run = gate.split("        run: |\n", 1)[1]
     script_lines = []
@@ -494,6 +494,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(app["listing"]["count"], 4)
         self.assertEqual(plan["shards"], 1)
         self.assertNotIn("core", plan["crates"])
+
+    def test_only_a_plan_needing_two_or_more_shards_fans_out_as_one(self):
+        pending = {"crates": {"app": {"key": "1" * 64, "passed": []}}}
+        small = ru.make_plan(self.selection, pending, self.listing, self.config, run=5, fanout=True)
+        self.assertEqual((small["shards"], small["executor"]), (1, "shards"))
+        with unittest.mock.patch.object(ru, "TESTS_PER_SHARD", 1):
+            classic = ru.make_plan(self.selection, pending, self.listing, self.config, run=5)
+            fanned = ru.make_plan(self.selection, pending, self.listing, self.config, run=5, fanout=True)
+        self.assertEqual((classic["shards"], classic["executor"]), (3, "shards"))
+        self.assertEqual((fanned["shards"], fanned["executor"]), (1, "fanout"))
+        self.assertEqual(fanned["crates"], classic["crates"])
 
     def test_ignored_cases_outside_required_ids_do_not_create_gate_failures(self):
         plan = ru.make_plan(self.selection, {"crates": {"app": {"key": "1" * 64, "passed": []}}},
@@ -969,7 +980,7 @@ class RepositoryContractTests(unittest.TestCase):
     def setUpClass(cls):
         cls.config = ru.Config.load((ROOT / ru.CONFIG).read_text())
         cls.keys = ru.Keys(ru.Tree("HEAD", ROOT), cls.config)
-        cls.workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+        cls.workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
 
     def test_every_run_time_workspace_walk_is_declared(self):
         undeclared, stale = ru.dynamic_site_drift(self.keys)
@@ -997,11 +1008,11 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn('name: "' + ru.JOB_SHARD.format(index="${{ matrix.shard }}") + '"', self.workflow)
 
     def test_the_main_lane_invokes_units_and_requires_their_result(self):
-        lane = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
-        self.assertIn("uses: ./.github/workflows/rust-units.yml", lane)
+        lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
+        self.assertIn("uses: ./.forgejo/workflows/rust-units.yml", lane)
         self.assertIn("RUST_UNITS_RESULT: ${{ needs.rust_units.result }}", lane)
         self.assertIn('"$RUST_UNITS_RESULT"', lane)
-        self.assertIn(".github/workflows/main-fast-lane.yml", self.config.harness)
+        self.assertIn(".forgejo/workflows/main-fast-lane.yml", self.config.harness)
 
     def test_archive_listing_uses_the_same_ci_profile_as_shards(self):
         listing = self.workflow.split("      - name: Plan the shards\n", 1)[1].split("      - name:", 1)[0]
@@ -1009,7 +1020,7 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("--run-ignored all", listing)
 
     def test_unit_selection_is_independent_of_the_compile_surface_scope(self):
-        lane = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+        lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         unit_job = lane.split("\n  rust_units:\n", 1)[1].split("\n  web_compile:", 1)[0]
         self.assertIn("needs.scope.outputs.rust_units == 'true'", unit_job)
         self.assertNotIn("needs.scope.outputs.rust ==", unit_job)
@@ -1036,7 +1047,7 @@ class RepositoryContractTests(unittest.TestCase):
 
 class StrictGateTests(unittest.TestCase):
     def test_actual_workflow_output_bindings_preserve_missing_producer_outputs(self):
-        workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
         select = workflow.split("\n  select:\n", 1)[1].split("\n  rust_units_archive:\n", 1)[0]
         archive = workflow.split("\n  rust_units_archive:\n", 1)[1].split("\n  shard:\n", 1)[0]
         build_binding = re.search(r"^      build: (.+)$", select, re.MULTILINE).group(1)
@@ -1110,7 +1121,7 @@ class StrictGateTests(unittest.TestCase):
 
 class MainPromotionGateTests(unittest.TestCase):
     def test_successful_selected_rust_units_allow_promotion(self):
-        workflow = (ROOT / ".github/workflows/main-fast-lane.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text()
         gate = workflow.split("\n  promotion_gate:\n", 1)[1]
         self.assertIn("RUST_UNITS_REQUIRED: ${{ needs.scope.outputs.rust_units }}", gate)
         result = main_promotion_gate()
@@ -1209,7 +1220,7 @@ class TestDiskTests(unittest.TestCase):
         self.assertEqual((options["stdout"], options["stderr"]), (ru.subprocess.PIPE, ru.subprocess.PIPE))
 
     def test_the_verdict_job_can_read_shard_logs(self):
-        workflow = (ROOT / ".github/workflows/rust-units.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
         verdict = workflow.split("\n  verdict:\n", 1)[1].split("\n  rust_units_baseline:\n", 1)[0]
         step = verdict.split("        id: verdict\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)

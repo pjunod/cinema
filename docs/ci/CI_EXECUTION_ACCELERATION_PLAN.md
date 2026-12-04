@@ -494,7 +494,7 @@ assigned exact filters. It does not launch Cargo once per test.
 The shard count is three, because the fleet carries three eligible `ci-store`
 slots and one physical host may hold only one (§4.1, §4.2). It is written once, as
 the `SHARD_COUNT` job environment variable in
-`.github/workflows/store-shards.yml`, and both `validation.store_shard`
+`.forgejo/workflows/store-shards.yml`, and both `validation.store_shard`
 invocations read it; the matrix is the only other mention, because a matrix
 cannot be built from `env`. A disagreement between the two fails closed rather
 than silently dropping tests — the aggregate validator rejects a receipt set

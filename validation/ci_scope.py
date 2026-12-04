@@ -59,10 +59,10 @@ SCOPE_KEYS = (
 # forcing the lane.
 CI_ROUTING_PATHS = (
     "Makefile",
-    ".github/workflows/ci.yml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
-    ".github/workflows/lint.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/lint.yml",
     "validation/ci_scope.py",
     "validation/points.toml",
     "validation/runner.py",
@@ -119,9 +119,9 @@ DESKTOP_MACOS_PATHS = (
     "Makefile",
     "validation/ci_scope.py",
     "validation/points.toml",
-    ".github/workflows/effort-ci.yml",
-    ".github/workflows/main-fast-lane.yml",
-    ".github/workflows/ci.yml",
+    ".forgejo/workflows/effort-ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/ci.yml",
 )
 
 APPLE_PATHS = (
@@ -232,8 +232,8 @@ ANDROID_DEVICE_PATHS = (
 RELEASE_BUILD_PATHS = (
     ".dockerignore",
     ".github/actions/buildx-cache/**",
-    ".github/workflows/ci.yml",
-    ".github/workflows/publish-release.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/publish-release.yml",
     "Cargo.lock",
     "Cargo.toml",
     "**/Cargo.toml",
@@ -243,7 +243,7 @@ RELEASE_BUILD_PATHS = (
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
-    ".github/workflows/media-runtime.yml",
+    ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
     # against the pinned dependency image, whose inputs include the vendored
     # parser crates that libdovi and dovi_tool are built from. Both are
@@ -274,7 +274,7 @@ CONTAINER_PATHS = (
     "Dockerfile",
     "Dockerfile.media-runtime",
     "scripts/media-runtime",
-    ".github/workflows/media-runtime.yml",
+    ".forgejo/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
     # against the pinned dependency image, whose inputs include the vendored
     # parser crates that libdovi and dovi_tool are built from. Both are

@@ -11,6 +11,7 @@ audit_paths = [
   ".ignore",
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   "Cargo.lock",
   "Cargo.toml",
   "Dockerfile",
@@ -1753,6 +1754,7 @@ paths = [
   ".dockerignore",
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   "Dockerfile",
   "Dockerfile.pi",
   "Dockerfile.store-shard",
@@ -1874,6 +1876,7 @@ contract = "Every governed source file maps to a named point, every point maps t
 paths = [
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   ".gitignore",
   ".gitattributes",
   ".ignore",
