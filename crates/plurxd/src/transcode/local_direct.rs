@@ -135,15 +135,21 @@ fn admission_refused(
     stage: &'static str,
     refusal: &str,
 ) -> LocalDirectFailure {
-    let unknown = runtime.accounting().map_or_else(
-        |error| format!("ledger unavailable: {error:?}"),
-        |snapshot| snapshot.capacity.describe_unknown(),
+    let (unknown, observation_age_ms) = runtime.accounting().map_or_else(
+        |error| (format!("ledger unavailable: {error:?}"), String::new()),
+        |snapshot| {
+            (
+                snapshot.capacity.describe_unknown(),
+                format!("{:?}", snapshot.capacity_observation_age_ms),
+            )
+        },
     );
     tracing::warn!(
         target: "plurxd::transcode",
         stage,
         refusal,
         unknown_capacity = %unknown,
+        capacity_observation_age_ms = %observation_age_ms,
         "local direct read refused by resource admission"
     );
     LocalDirectFailure::Unavailable
