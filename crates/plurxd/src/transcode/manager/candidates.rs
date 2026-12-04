@@ -3004,6 +3004,27 @@ mod snapshot_catalog_regression {
         );
         let facts =
             TranscodeManager::quality_facts_from_snapshot(&snapshot).expect("native source facts");
+        let mut provisional_options = TranscodeOptions {
+            pipeline: Pipeline::Cpu,
+            ..options.clone()
+        };
+        let provisional = manager
+            .resolve_movie_plan_with_facts(
+                &snapshot.file,
+                &provisional_options,
+                Encoder::Software,
+                &facts,
+                &AttemptRestrictions::none(),
+            )
+            .expect("ordinary source plan before the completed HDR10 recipe");
+        assert!(provisional.options().input_has_audio);
+        assert!(TranscodeManager::bind_completed_hdr10_picture_recipe(
+            provisional,
+            &mut provisional_options
+        )
+        .is_err());
+        assert!(provisional_options.audio.is_some());
+        assert_eq!(provisional_options.audio_index, Some(1));
         let plan = manager
             .resolve_movie_plan_with_facts(
                 &snapshot.file,
@@ -3065,12 +3086,16 @@ mod snapshot_catalog_regression {
         let audio = u64::from(options.audio_bitrate_kbps) * 1000;
         assert_eq!(prepared.average_bps, Some(80_000_000 + audio));
         assert_eq!(prepared.peak_bps, Some(120_000_000 + audio));
-        let pictures = plan
-            .clone()
-            .into_hdr10_splice_video()
-            .expect("picture-only HDR10");
         let mut picture_options = options.clone();
-        picture_options.audio = None;
+        let pictures = TranscodeManager::bind_completed_hdr10_picture_recipe(
+            plan.clone(),
+            &mut picture_options,
+        )
+        .expect("picture-only HDR10");
+        assert!(!pictures.options().input_has_audio);
+        assert!(picture_options.audio.is_none());
+        assert!(picture_options.audio_index.is_none());
+        assert_eq!(pictures.options().audio_offset_ms, 0);
         let picture_candidate = prepared_hdr10_picture_candidate(
             [20; 32],
             &pictures,

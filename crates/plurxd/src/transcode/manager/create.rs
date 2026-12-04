@@ -3,6 +3,7 @@ use crate::vodserve::StagedProcessedPredecessor;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
+    #[cfg(target_os = "linux")]
     hdr10_soundtrack_bps: Option<u64>,
     #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
@@ -2042,6 +2043,20 @@ impl TranscodeManager {
             .await
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn bind_completed_hdr10_picture_recipe(
+        plan: plurx_core::transcode::ResolvedTranscode,
+        options: &mut TranscodeOptions,
+    ) -> Result<plurx_core::transcode::ResolvedTranscode, &'static str> {
+        let pictures = plan
+            .into_hdr10_splice_video()
+            .ok_or("completed HDR10 processing has no picture-only recipe")?;
+        let picture_options = pictures.options();
+        options.audio.clone_from(&picture_options.audio);
+        options.audio_index = picture_options.audio_index;
+        Ok(pictures)
+    }
+
     /// Freeze the same completed-window encoder for live and prepared media.
     #[cfg(target_os = "linux")]
     pub(super) async fn resolve_completed_dv_window_plan(
@@ -3614,9 +3629,11 @@ impl TranscodeManager {
         let hwaccel =
             hwaccel.or_else(|| plan.map(|plan| super::planning_hwaccel_preference(&plan.snapshot)));
         let processed_trial = prepared_admission.is_some();
+        #[cfg(target_os = "linux")]
         let hdr10_soundtrack_bps = prepared_admission
             .as_ref()
             .and_then(|admission| admission.hdr10_soundtrack_bps);
+        #[cfg(target_os = "linux")]
         let hdr10_pictures_only = hdr10_soundtrack_bps.is_some();
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
             || processed_work.is_some() && (!processed_trial || source_evidence.is_none())
@@ -4293,13 +4310,6 @@ impl TranscodeManager {
             .await?
         };
         note_phase("execution_decoder_plan", phase_started);
-        let plan = if hdr10_pictures_only {
-            options.audio = None;
-            options.audio_index = None;
-            plan.into_hdr10_splice_video().ok_or("prepared HDR10 trial has no picture-only recipe")?
-        } else {
-            plan
-        };
         // Encoding retains these execution options for publication and
         // diagnostics. Its graph must agree with the immutable plan.
         options.pipeline = plan.options().pipeline;
@@ -4485,9 +4495,11 @@ impl TranscodeManager {
                         grid,
                         &planning,
                     ).await?;
+                    // The ordinary plan above attests the source and encoder
+                    // before the completed HDR10 output exists. Only this
+                    // completed recipe can relinquish audio to the rolling owner.
                     let processed_plan = if hdr10_pictures_only {
-                        processed_plan.into_hdr10_splice_video()
-                            .ok_or("completed HDR10 processing has no picture-only recipe")?
+                        Self::bind_completed_hdr10_picture_recipe(processed_plan, &mut processed_options)?
                     } else {
                         processed_plan
                     };
