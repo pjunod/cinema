@@ -9087,8 +9087,23 @@ fn live_ffmpeg_command_for_output(
             "-hls_fmp4_init_filename",
             "init.mp4",
         ]);
-        if plan.split_av {
-            command.args(["-hls_segment_options", "use_editlist=0"]);
+        let segment_options = match (
+            plan.split_av,
+            plan.delivery.video_action == LiveTrackAction::Copy
+                && plan.delivery.output.video_codec == "hevc",
+        ) {
+            // FFmpeg's HLS inner MP4 muxer enables DASH indexing. To make
+            // adjacent indexes meet, it can rewrite the first packet's PTS
+            // to the previous fragment's presentation end. A copied HEVC
+            // access point can precede pictures with earlier PTS in decode
+            // order. Skip the optional index to preserve those timestamps.
+            (true, true) => Some("use_editlist=0:movflags=+skip_sidx"),
+            (false, true) => Some("movflags=+skip_sidx"),
+            (true, false) => Some("use_editlist=0"),
+            (false, false) => None,
+        };
+        if let Some(options) = segment_options {
+            command.args(["-hls_segment_options", options]);
         }
     }
     command
