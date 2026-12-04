@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::path::Path;
-#[cfg(feature = "cluster-read-cost-validation")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -497,6 +495,7 @@ pub struct HiqliteAuthStore {
     cache_touches: Arc<ReplaceableWriteGate<CacheTouchKey>>,
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
+    enhancement_admin_priority_schema: Arc<AtomicBool>,
     /// Conformance observation slot for the chosen fenced insertion; shared
     /// by clones of this handle, private to it. Contract-test builds only.
     #[cfg(feature = "hiqlite-contract-tests")]
@@ -1609,6 +1608,28 @@ impl TimedClient {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn dvr_trial_watch(&self) -> Option<hiqlite::AppliedWatch> {
+        let applied = self.inner().local_db_applied_mark().ok()?;
+        let [recordings, rules] = super::applied_view::DVR_TRIAL_WATCH_TABLES;
+        let watch = applied.watch(&[applied.slot(recordings)?, applied.slot(rules)?]);
+        watch.trusted().then_some(watch)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn try_hold_local_singleton_write_authority(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<::hiqlite::LocalSingletonWriteAuthority>, StoreError> {
+        if !self.has_local_replica() {
+            return Ok(None);
+        }
+        self.inner()
+            .try_hold_local_singleton_write_authority(deadline)
+            .await
+            .map_err(database_error)
+    }
+
     fn token_image_source(&self) -> Option<crate::store::TokenProofSource> {
         match &self.inner {
             TimedClientInner::Connected(client) => {
@@ -1641,6 +1662,50 @@ impl TimedClient {
     {
         self.query_consistent_map_scoped(method, sql, params, AuthorityReadScope::Unattributed)
             .await
+    }
+
+    /// Preserve typed optional-schema failures before timeout_store erases the
+    /// vendor enum. None requests ONE baseline-only full planning read; every
+    /// unrelated failure keeps ordinary authority-read timeout/retry semantics.
+    pub(super) async fn query_planning_map<T>(
+        &self,
+        method: &'static str,
+        sql: String,
+        params: hiqlite::Params,
+    ) -> Result<Option<Vec<T>>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut hiqlite::Row<'r>> + Send + 'static,
+    {
+        validate_sql(&sql)?;
+        time_scoped_authority_read_with_retry(
+            &STORE_OPERATION_METRICS,
+            method,
+            AuthorityReadScope::Unattributed.metrics(self.takeover_authority_read_metrics()),
+            || async {
+                #[cfg(feature = "cluster-read-cost-validation")]
+                self.operations
+                    .consistent_query_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                timeout_store(async {
+                    match self
+                        .inner()
+                        // authority: retain the typed optional-schema error for a whole-snapshot retry.
+                        .query_consistent_map(sql.clone(), params.clone())
+                        .await
+                    {
+                        Ok(rows) => Ok(Some(rows)),
+                        Err(error)
+                            if super::planning_capacity::hiqlite_missing_optional(&error, &sql) =>
+                        {
+                            Ok(None)
+                        }
+                        Err(error) => Err(error),
+                    }
+                })
+                .await
+            },
+        )
+        .await
     }
 
     async fn query_consistent_map_scoped<T, S>(
@@ -1711,6 +1776,45 @@ impl TimedClient {
     {
         let sql = sql.into();
         validate_sql(&sql)?;
+        self.time_local_query(method, self.inner().query_map(sql, params))
+            .await
+    }
+
+    pub(super) async fn query_local_planning_map<T>(
+        &self,
+        method: &'static str,
+        sql: String,
+        fallback: String,
+        params: hiqlite::Params,
+    ) -> Result<Vec<T>, StoreError>
+    where
+        T: for<'a, 'r> From<&'a mut hiqlite::Row<'r>> + Send + 'static,
+    {
+        validate_sql(&sql)?;
+        let result = self
+            .time_local_query(method, async {
+                match self.inner().query_map(sql.clone(), params.clone()).await {
+                    Ok(rows) => Ok(Some(rows)),
+                    Err(error)
+                        if super::planning_capacity::hiqlite_missing_optional(&error, &sql) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
+            })
+            .await?;
+        match result {
+            Some(rows) => Ok(rows),
+            None => self.query_map(method, fallback, params).await,
+        }
+    }
+
+    async fn time_local_query<T>(
+        &self,
+        method: &'static str,
+        operation: impl std::future::Future<Output = Result<T, hiqlite::Error>>,
+    ) -> Result<T, StoreError> {
         #[cfg(feature = "cluster-read-cost-validation")]
         self.operations
             .non_consistent_query_calls
@@ -1729,7 +1833,7 @@ impl TimedClient {
             &STORE_OPERATION_METRICS,
             StoreOperationClass::LocalRead,
             method,
-            timeout_store(self.inner().query_map(sql, params)),
+            timeout_store(operation),
             |_| true,
         )
         .await
@@ -2408,13 +2512,20 @@ impl HiqliteAuthStore {
         store.install_analysis_coordination_schema(None).await?;
         store.install_playback_input_keys_schema(None).await?;
         store.install_playback_device_caps_schema(None).await?;
+        store.install_hdr10plus_generated_schema(None).await?;
         store.install_subtitle_managed_schema(None).await?;
         store.install_subtitle_translation_schema(None).await?;
         store.install_subtitle_text_translation_schema(None).await?;
+        store.install_offline_stored_subtitle_column(None).await?;
         store.install_shared_caption_schema(None).await?;
         store.install_library_annotations_schema(None).await?;
+        store.install_resource_settings_schema(None).await?;
+        store.install_adaptive_attempt_schema(None).await?;
         store.install_library_curation_schema(None).await?;
         store.install_dv_title_jobs_schema(None).await?;
+        store
+            .install_enhancement_admin_priority_schema(None)
+            .await?;
         store.install_playback_handoffs_schema(None).await?;
         store.install_delegation_schema(None).await?;
         store.install_dispatch_turns(None).await?;
@@ -2423,8 +2534,16 @@ impl HiqliteAuthStore {
         store.install_fragment_publication_schema(None).await?;
         store.install_offloaded_schema(None).await?;
         store.install_storage_domain_pending_schema(None).await?;
+        store.install_adaptive_source_scope(None).await?;
+        store.install_encoded_output_publications(None).await?;
         store.install_dv_refit_schema(None).await?;
         store.install_analysis_source_scope_schema(None).await?;
+        store.install_dv_m7_attempt_schema(None).await?;
+        store.install_dv_m7_outcome_schema(None).await?;
+        store.install_dv_m7_supersession_schema(None).await?;
+        // Last: the lease expand replaces the resource views the managed v7
+        // step and the analysis source scope just installed.
+        store.install_source_leases_schema(None, true).await?;
         Ok(store)
     }
 
@@ -2625,14 +2744,21 @@ impl HiqliteAuthStore {
                     self.install_analysis_coordination_schema(admission).await?;
                     self.install_playback_input_keys_schema(admission).await?;
                     self.install_playback_device_caps_schema(admission).await?;
+                    self.install_hdr10plus_generated_schema(admission).await?;
                     self.install_subtitle_managed_schema(admission).await?;
                     self.install_subtitle_translation_schema(admission).await?;
                     self.install_subtitle_text_translation_schema(admission)
                         .await?;
+                    self.install_offline_stored_subtitle_column(admission)
+                        .await?;
                     self.install_shared_caption_schema(admission).await?;
                     self.install_library_annotations_schema(admission).await?;
+                    self.install_resource_settings_schema(admission).await?;
+                    self.install_adaptive_attempt_schema(admission).await?;
                     self.install_library_curation_schema(admission).await?;
                     self.install_dv_title_jobs_schema(admission).await?;
+                    self.install_enhancement_admin_priority_schema(admission)
+                        .await?;
                     self.install_playback_handoffs_schema(admission).await?;
                     self.install_delegation_schema(admission).await?;
                     self.install_dispatch_turns(admission).await?;
@@ -2642,8 +2768,14 @@ impl HiqliteAuthStore {
                     self.install_offloaded_schema(admission).await?;
                     self.install_storage_domain_pending_schema(admission)
                         .await?;
+                    self.install_adaptive_source_scope(admission).await?;
+                    self.install_encoded_output_publications(admission).await?;
                     self.install_dv_refit_schema(admission).await?;
-                    return self.install_analysis_source_scope_schema(admission).await;
+                    self.install_analysis_source_scope_schema(admission).await?;
+                    self.install_dv_m7_attempt_schema(admission).await?;
+                    self.install_dv_m7_outcome_schema(admission).await?;
+                    self.install_dv_m7_supersession_schema(admission).await?;
+                    return self.install_source_leases_schema(admission, false).await;
                 }
                 SchemaMigrationAction::MigrateFrom(AUTH_SCHEMA_MIGRATION_SOURCE) => {
                     let now = self.now()?;
@@ -4293,6 +4425,44 @@ impl HiqliteAuthStore {
         }
     }
 
+    async fn has_offline_stored_subtitle_column(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed column shape fences the offline receipt migration.
+            .query_consistent_map::<CountRow, _>(
+                "has_offline_stored_subtitle_column",
+                "SELECT count(*) AS count FROM pragma_table_info('offline_packages') \
+             WHERE name = 'subtitle_cache_identity' AND upper(type) = 'TEXT' AND \"notnull\" = 0",
+                params!(),
+            )
+            .await?;
+        Ok(matches!(rows.as_slice(), [row] if row.count == 1))
+    }
+
+    async fn install_offline_stored_subtitle_column(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_offline_stored_subtitle_column().await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction(vec![(
+                super::OFFLINE_STORED_SUBTITLE_COLUMN.to_owned(),
+                params!(),
+            )])
+            .await;
+        if self.has_offline_stored_subtitle_column().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "offline stored subtitle column is missing".to_owned(),
+        ))
+    }
+
     /// Remote has an adjunct version because81/82 are frozen Source lifecycle
     /// ordinals. Install only at bootstrap/daemon migration, never maintenance.
     async fn remote_schema_current(&self) -> Result<bool, StoreError> {
@@ -4367,7 +4537,7 @@ impl HiqliteAuthStore {
         ))
     }
 
-    async fn source_arbitration_shape(&self) -> Result<Option<bool>, StoreError> {
+    async fn source_arbitration_layout_has_v1_marker(&self) -> Result<Option<bool>, StoreError> {
         let expected = super::background_jobs_resources::source_arbitration_objects()?;
         let names = expected
             .iter()
@@ -4379,20 +4549,53 @@ impl HiqliteAuthStore {
         if installed.is_empty() {
             return Ok(None);
         }
-        if installed.len() != expected.len()
-            || installed
-                .iter()
-                .zip(&expected)
-                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
-        {
+        let rows = installed
+            .iter()
+            .map(|row| (row.name.clone(), row.sql.clone()))
+            .collect::<Vec<_>>();
+        if !super::source_leases::accepts_extension_shape(&rows, &expected) {
             return Err(StoreError::Migration(
                 "foreground source arbitration extension has incompatible shape".into(),
             ));
         }
-        // authority: reader admission requires the committed source-arbitration singleton.
-        let marker=self.client().query_consistent_map::<CountRow,_>("source_arbitration_shape", "SELECT count(*) AS count FROM background_source_schema WHERE singleton=1 AND version=1",params!()).await?;
-        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+        Ok(Some(
+            rows.iter()
+                .any(|(name, _)| name == "background_source_schema"),
+        ))
     }
+
+    async fn source_arbitration_shape(&self) -> Result<Option<bool>, StoreError> {
+        let Some(has_v1_marker) = self.source_arbitration_layout_has_v1_marker().await? else {
+            return Ok(None);
+        };
+        if !has_v1_marker {
+            return Ok(Some(self.source_leases_schema_version().await? == Some(3)));
+        }
+        let marker = self
+            .client()
+            // authority: reader admission requires the committed source-arbitration singleton.
+            .query_consistent_map::<CountRow, _>(
+                "source_arbitration_shape",
+                "SELECT count(*) AS count FROM background_source_schema WHERE singleton=1 AND version=1",
+                params!(),
+            )
+            .await;
+        match marker {
+            Ok(rows) => Ok(Some(matches!(rows.as_slice(), [row] if row.count == 1))),
+            Err(error) => {
+                // Another startup may have contracted since our catalogue read.
+                // Only the exact contracted layout can settle a vanished v1 marker.
+                if self.source_arbitration_layout_has_v1_marker().await? == Some(false)
+                    && self.source_leases_schema_version().await? == Some(3)
+                {
+                    Ok(Some(true))
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
     async fn install_source_arbitration_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -4512,6 +4715,61 @@ impl HiqliteAuthStore {
         attempt?;
         Err(StoreError::Migration(
             "playback device caps extension did not settle".into(),
+        ))
+    }
+
+    /// The generated-HDR10+ extension: its table and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn hdr10plus_generated_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::hdr10plus_generated::schema_objects()?;
+        let names = super::hdr10plus_generated::object_name_list();
+        // authority: the generated-HDR10+ objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("hdr10plus_generated_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "generated HDR10+ extension has incompatible shape".into(),
+            ));
+        }
+        // authority: the committed marker closes the extension; shape alone is not admission.
+        let marker=self.client().query_consistent_map::<CountRow,_>("hdr10plus_generated_shape", "SELECT count(*) AS count FROM hdr10plus_generated_schema WHERE singleton=1 AND version>=1",params!()).await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_hdr10plus_generated_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.hdr10plus_generated_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration(
+                    "generated HDR10+ marker missing".into(),
+                ))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('generated HDR10+ extension raced') END",super::hdr10plus_generated::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements.extend(
+            super::hdr10plus_generated::statements().map(|sql| (sql.to_owned(), params!())),
+        );
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.hdr10plus_generated_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "generated HDR10+ extension did not settle".into(),
         ))
     }
 
@@ -4808,29 +5066,71 @@ impl HiqliteAuthStore {
         }
         Ok(version)
     }
+    async fn ai_subtitle_compat_installed(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed bridge shape fences the first policy switch.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "ai_subtitle_compat_installed",
+                super::ai_subtitle_compat::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        super::ai_subtitle_compat::installed(
+            &rows
+                .into_iter()
+                .map(|r| (r.name, r.sql))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     async fn install_subtitle_translation_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
+        let bridge = self.ai_subtitle_compat_installed().await?;
         let current = self.subtitle_translation_schema_version().await?;
-        if current == Some(2) {
+        if current == Some(4) && bridge {
             return Ok(());
         }
-        let statements = match current {
+        let finish = super::subtitle_translation_schema::finish_statements;
+        let mut statements = if bridge {
+            Vec::new()
+        } else {
+            super::ai_subtitle_compat::install_statements()
+        };
+        let migration = match current {
             Some(0) => super::subtitle_translation_schema::retarget_statements()
                 .into_iter()
                 .chain(super::subtitle_translation_schema::continuity_statements())
+                .chain(super::subtitle_translation_schema::authority_statements())
+                .chain(finish())
                 .collect(),
-            Some(1) => super::subtitle_translation_schema::continuity_statements(),
+            Some(1) => super::subtitle_translation_schema::continuity_statements()
+                .into_iter()
+                .chain(super::subtitle_translation_schema::authority_statements())
+                .chain(finish())
+                .collect(),
+            Some(2) => super::subtitle_translation_schema::authority_statements()
+                .into_iter()
+                .chain(finish())
+                .collect(),
+            Some(3) => finish().collect(),
+            Some(4) => Vec::new(),
             _ => super::subtitle_translation_schema::statements(),
+        };
+        if !migration.is_empty() {
+            statements.extend(migration);
+            statements.push(super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS.to_owned());
         }
-        .into_iter()
-        .map(|sql| (sql, params!()))
-        .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
-        let result = self.schema_migration_transaction(statements).await;
-        if self.subtitle_translation_schema_version().await? == Some(2) {
+        let result = self
+            .schema_migration_transaction(statements.into_iter().map(|sql| (sql, params!())))
+            .await;
+        if self.subtitle_translation_schema_version().await? == Some(4)
+            && self.ai_subtitle_compat_installed().await?
+        {
             return Ok(());
         }
         result?;
@@ -4937,7 +5237,7 @@ impl HiqliteAuthStore {
         ))
     }
 
-    async fn dv_title_jobs_schema_version(&self) -> Result<Option<i64>, StoreError> {
+    async fn dv_title_jobs_catalogue_version(&self) -> Result<Option<i64>, StoreError> {
         // authority: committed extension shape and marker fence title-job migration.
         let rows = self
             .client()
@@ -4951,26 +5251,36 @@ impl HiqliteAuthStore {
             .into_iter()
             .map(|r| (r.name, r.sql))
             .collect::<Vec<_>>();
-        let version = super::dv_title_jobs_schema::version(&shape)?;
-        if matches!(version, Some(1 | 2)) {
-            // authority: exact committed extension marker, not a local cache.
-            let rows = self
-                .client()
-                .query_consistent_map::<CountRow, _>(
-                    "dv_title_jobs_schema_version",
-                    if version == Some(1) {
-                        super::dv_title_jobs_schema::MARKER_SQL_V1
-                    } else {
-                        super::dv_title_jobs_schema::MARKER_SQL
-                    },
-                    params!(),
-                )
-                .await?;
-            if !matches!(rows.as_slice(), [row] if row.count == 1) {
-                return Err(StoreError::Migration("title jobs marker missing".into()));
+        super::dv_title_jobs_schema::version(&shape)
+    }
+
+    async fn dv_title_jobs_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let Some(version) = self.dv_title_jobs_catalogue_version().await? else {
+            return Ok(None);
+        };
+        let rows = self
+            .client()
+            // A concurrent migration can commit between the catalogue and marker reads.
+            .query_consistent_map::<CountRow, _>(
+                "dv_title_jobs_schema_version",
+                "SELECT version AS count FROM dv_title_jobs_schema WHERE singleton=1",
+                params!(),
+            )
+            .await?;
+        match rows.as_slice() {
+            [row] if row.count == version => Ok(Some(version)),
+            [row]
+                if version < super::dv_title_jobs_schema::VERSION
+                    && row.count == super::dv_title_jobs_schema::VERSION
+                    && self.dv_title_jobs_catalogue_version().await?
+                        == Some(super::dv_title_jobs_schema::VERSION) =>
+            {
+                Ok(Some(super::dv_title_jobs_schema::VERSION))
             }
+            _ => Err(StoreError::Migration(
+                "title jobs marker does not match catalogue".into(),
+            )),
         }
-        Ok(version)
     }
 
     async fn install_dv_title_jobs_schema(
@@ -4979,20 +5289,17 @@ impl HiqliteAuthStore {
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let version = self.dv_title_jobs_schema_version().await?;
-        if version == Some(2) {
+        if version == Some(super::dv_title_jobs_schema::VERSION) {
             return Ok(());
         }
-        let statements = (if version == Some(1) {
-            super::dv_title_jobs_schema::migration_statements()
-        } else {
-            super::dv_title_jobs_schema::statements()
-        })
-        .into_iter()
-        .map(|sql| (sql, params!()))
-        .collect::<Vec<_>>();
+        let statements = super::dv_title_jobs_schema::migration_statements(version)
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.dv_title_jobs_schema_version().await? == Some(2) {
+        if self.dv_title_jobs_schema_version().await? == Some(super::dv_title_jobs_schema::VERSION)
+        {
             return Ok(());
         }
         result?;
@@ -5298,6 +5605,124 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn has_dv_m7_attempt_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify committed attempt-ledger shape before install or settlement.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_m7_attempt_schema",
+                super::dv_m7_attempts::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_m7_attempts::has_schema(&shape)
+    }
+
+    async fn install_dv_m7_attempt_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_m7_attempt_schema().await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction([(super::dv_m7_attempts::SCHEMA, params!())])
+            .await;
+        if self.has_dv_m7_attempt_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "M7 candidate attempt schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_dv_m7_supersession_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify committed supersession custody before accepting the migration as installed.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_m7_supersession_schema",
+                super::dv_m7_attempts::SUPERSESSION_SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_m7_attempts::has_supersession_schema(&shape)
+    }
+
+    async fn install_dv_m7_supersession_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_m7_supersession_schema().await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction([(super::dv_m7_attempts::SUPERSESSION_SCHEMA, params!())])
+            .await;
+        if self.has_dv_m7_supersession_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "M7 rate supersession schema install did not settle".into(),
+        ))
+    }
+
+    async fn has_dv_m7_outcome_schema(&self) -> Result<bool, StoreError> {
+        let rows = self
+            .client()
+            // authority: verify the committed outcome table and triggers before admitting title writes.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "dv_m7_outcome_schema",
+                super::dv_m7_outcomes::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        super::dv_m7_outcomes::has_schema(&shape)
+    }
+
+    /// Each title generation's M7 outcome: an additive extension whose
+    /// triggers fire on the title-job and F+ tables installed before it.
+    async fn install_dv_m7_outcome_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.has_dv_m7_outcome_schema().await? {
+            return Ok(());
+        }
+        let statements = super::dv_m7_outcomes::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.has_dv_m7_outcome_schema().await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "M7 title outcome schema install did not settle".into(),
+        ))
+    }
+
     async fn custody_retention_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -5501,6 +5926,170 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn source_leases_catalogue(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let rows = self
+            .client()
+            // authority: the committed lease catalogue decides expand and contract.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "source_leases_schema_version",
+                super::source_leases::shape_sql(),
+                params!(),
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.name, r.sql)).collect())
+    }
+
+    async fn source_leases_catalogue_version(&self) -> Result<Option<i64>, StoreError> {
+        super::source_leases::version(&self.source_leases_catalogue().await?)
+    }
+
+    async fn source_leases_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let Some(version) = self.source_leases_catalogue_version().await? else {
+            return Ok(None);
+        };
+        let rows = self
+            .client()
+            // authority: pair the marker with the observed catalogue or its exact successor.
+            .query_consistent_map::<CountRow, _>(
+                "source_leases_schema_version",
+                "SELECT version AS count FROM source_lease_schema WHERE singleton=1",
+                params!(),
+            )
+            .await?;
+        match rows.as_slice() {
+            [row] if row.count == version => Ok(Some(version)),
+            [row] if version == 2 && row.count == 3 => {
+                if self.source_leases_catalogue_version().await? == Some(3) {
+                    Ok(Some(3))
+                } else {
+                    Err(StoreError::Migration(
+                        "source lease schema marker does not match catalogue".into(),
+                    ))
+                }
+            }
+            _ => Err(StoreError::Migration(
+                "source lease schema marker does not match catalogue".into(),
+            )),
+        }
+    }
+
+    async fn install_source_lease_ai_authority(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::source_leases;
+        let mut installed = self.source_leases_catalogue().await?;
+        loop {
+            if source_leases::ai_authority_installed(&installed)? {
+                return Ok(());
+            }
+            let (generation, migration) = match source_leases::version(&installed)? {
+                Some(2) => (2_i64, source_leases::EXPANDED_AI_AUTHORITY_MIGRATION),
+                Some(3) => (3_i64, source_leases::AI_AUTHORITY_MIGRATION),
+                _ => {
+                    return Err(StoreError::Migration(
+                        "source leases are absent before AI authority installation".into(),
+                    ));
+                }
+            };
+            let catalogue = source_leases::shape_sql();
+            let predecessor = serde_json::to_string(&installed).expect("schema pairs serialize");
+            // Guard the entire observed layout and marker. In particular, a
+            // concurrent contract cannot leave expanded-only triggers behind.
+            let mut statements = vec![(
+                format!("SELECT CASE WHEN (SELECT json_group_array(json_array(name,sql)) FROM ({catalogue}))=$1 AND (SELECT version FROM source_lease_schema WHERE singleton=1)=$2 THEN 1 ELSE json('source lease AI authority raced') END"),
+                params!(predecessor, generation),
+            )];
+            statements.extend(
+                source_leases::statements(migration)
+                    .into_iter()
+                    .map(|sql| (sql, params!())),
+            );
+            admit_schema_migration(admission)?;
+            let attempt = self.schema_migration_transaction(statements).await;
+            installed = self.source_leases_catalogue().await?;
+            if source_leases::ai_authority_installed(&installed)? {
+                return Ok(());
+            }
+            // The only generation change allowed here is v2 -> v3. The
+            // contracted predecessor can be offered once on the next pass.
+            if generation == 2 && source_leases::version(&installed)? == Some(3) {
+                continue;
+            }
+            attempt?;
+            return Err(StoreError::Migration(
+                "source lease AI authority installation did not settle".into(),
+            ));
+        }
+    }
+
+    /// Source leases, installed last. The expand runs on the first start of a
+    /// lease-aware binary; v1 objects stay so a node still on the old binary
+    /// keeps serving playback. The contract drops them on the first start
+    /// after every active node has heartbeated the lease capability, normally
+    /// the next deploy; until then it is refused and the expanded store runs.
+    /// A new cluster (`fresh`) contracts at once.
+    async fn install_source_leases_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+        fresh: bool,
+    ) -> Result<(), StoreError> {
+        static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        admit_schema_migration(admission)?;
+        let mut version = self.source_leases_schema_version().await?;
+        if version.is_none() {
+            let mut statements = vec![("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'source_lease*') THEN 1 ELSE json('source lease expand raced') END".to_owned(), params!())];
+            statements.extend(
+                super::source_leases::statements(super::source_leases::EXPAND)
+                    .into_iter()
+                    .map(|sql| (sql, params!())),
+            );
+            admit_schema_migration(admission)?;
+            let attempt = self.schema_migration_transaction(statements).await;
+            version = self.source_leases_schema_version().await?;
+            if version.is_none() {
+                attempt?;
+                return Err(StoreError::Migration(
+                    "source lease expand did not settle".into(),
+                ));
+            }
+        }
+        self.install_source_lease_ai_authority(admission).await?;
+        if version == Some(3) {
+            return Ok(());
+        }
+        let ready = if fresh {
+            "1".to_owned()
+        } else {
+            crate::cluster::membership::source_leases_ready_predicate()
+        };
+        let mut statements = vec![(format!("SELECT CASE WHEN {ready} THEN 1 ELSE json('source lease contract waits for every node') END"), params!())];
+        statements.extend(
+            super::source_leases::statements(super::source_leases::CONTRACT)
+                .into_iter()
+                .map(|sql| (sql, params!())),
+        );
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.source_leases_schema_version().await? == Some(3) {
+            tracing::info!("source lease contract applied: v1 source-owner objects dropped");
+            return Ok(());
+        }
+        // The expanded store is complete on its own; the contract retries on
+        // the next start.
+        if !WAITING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            match attempt {
+                Ok(_) => tracing::info!(
+                    "source lease contract waits for every node to run a lease-aware binary"
+                ),
+                Err(error) => {
+                    tracing::info!(%error, "source lease contract waits for every node to run a lease-aware binary")
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn library_annotations_schema_version(&self) -> Result<Option<i64>, StoreError> {
         let rows = self
             .client()
@@ -5555,6 +6144,338 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "library annotations schema install did not settle".into(),
+        ))
+    }
+
+    pub(crate) async fn install_adaptive_playback_authority(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        // The source catalogue depends on the attempt schema, which becomes
+        // installable only after the owning membership initializer.
+        self.install_adaptive_attempt_schema(admission).await?;
+        self.install_adaptive_source_scope(admission).await
+    }
+
+    pub(crate) async fn install_adaptive_attempt_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::{
+            schema, AdaptiveResourceAttemptStore, AttemptSchemaReadiness,
+        };
+        admit_schema_migration(admission)?;
+        // Bootstrap/import runs before the owning membership initializer.
+        // Leave this optional adjunct absent/unchanged until that owner has
+        // installed its exact outage protocol. Never transiently install the
+        // standalone shape into a replicated authority. Startup invokes this
+        // again under its original activation admission after membership.
+        let membership = self
+            .client()
+            // authority: require the current membership outage guard before installing the adjunct.
+            .query_consistent_map::<CountRow, _>(
+                "install_adaptive_attempt_schema",
+                format!(
+                    "SELECT CASE WHEN ({}) THEN 1 ELSE 0 END AS count",
+                    crate::cluster::membership::adaptive_outage_schema_guard()
+                ),
+                params!(),
+            )
+            .await?;
+        if !matches!(membership.as_slice(), [row] if row.count == 1) {
+            return Ok(());
+        }
+        let versions = self
+            .client()
+            // authority: choose the committed schema before reading optional attempt objects.
+            .query_consistent_map::<CountRow, _>(
+                "install_adaptive_attempt_schema",
+                "SELECT schema_version AS count FROM cluster_meta WHERE singleton=1",
+                params!(),
+            )
+            .await?;
+        let layout = match versions.as_slice() {
+            [row] if row.count == 81 => schema::Layout::Legacy,
+            [row] if row.count == 82 => schema::Layout::Principal,
+            _ => return Ok(()),
+        };
+        let rows = self
+            .client()
+            // authority: compare the complete committed attempt object shape.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "install_adaptive_attempt_schema",
+                schema::CATALOG_SQL,
+                params!(),
+            )
+            .await?;
+        if !rows.is_empty() {
+            let actual = rows
+                .into_iter()
+                .map(|row| (row.name, row.sql))
+                .collect::<Vec<_>>();
+            // Admit only the two exact known predecessors. Legacy-to-close
+            // and close-to-outage upgrades remain ONE serialized transaction.
+            let mut upgrade = if schema::verify_legacy_shape(&actual, layout) {
+                schema::close_upgrade_statements(layout)
+            } else if schema::verify_shape(&actual, layout) {
+                Vec::new()
+            } else {
+                return Ok(());
+            };
+            upgrade.extend(schema::outage_upgrade_statements(layout));
+            {
+                let statements = upgrade
+                    .into_iter()
+                    .map(|sql| (sql, params!()))
+                    .collect::<Vec<_>>();
+                admit_schema_migration(admission)?;
+                let attempted = self.schema_migration_transaction(statements).await;
+                if self.adaptive_attempt_schema().await? == AttemptSchemaReadiness::Ready {
+                    return Ok(());
+                }
+                attempted?;
+                return Err(StoreError::Migration(
+                    "adaptive outage upgrade did not settle".into(),
+                ));
+            }
+        }
+        let mut statements = vec![(
+            format!(
+                "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT(({}) AND ({}) AND ({}))",
+                schema::absent_guard(),
+                schema::session_shape_guard(layout),
+                crate::cluster::membership::adaptive_outage_schema_guard()
+            ),
+            params!(),
+        )];
+        statements.extend(
+            schema::objects_for(layout, schema::OutageFence::Replicated)
+                .into_iter()
+                .map(|(_, sql)| (sql, params!())),
+        );
+        statements.push((format!(
+            "INSERT INTO media_resource_schema(singleton,version,layout,revision) VALUES(1,1,'{}',1)",layout.tag()
+        ),params!()));
+        admit_schema_migration(admission)?;
+        let attempted = self.schema_migration_transaction(statements).await;
+        // Exact authoritative settlement, including uncertain/concurrent install.
+        if self.adaptive_attempt_schema().await? == AttemptSchemaReadiness::Ready {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive attempt installation did not settle".into(),
+        ))
+    }
+
+    async fn install_adaptive_source_scope(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::adaptive_resource_attempts::{
+            source_scope, AdaptiveResourceAttemptStore, AttemptSchemaReadiness,
+        };
+        if self.adaptive_attempt_schema().await? != AttemptSchemaReadiness::Ready {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle source-scope installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_adaptive_source_scope",
+                    source_scope::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if source_scope::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "adaptive source authority catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = source_scope::objects()
+            .into_iter()
+            .map(|(_, sql)| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if source_scope::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "adaptive source authority installation did not settle".into(),
+        ))
+    }
+
+    async fn read_enhancement_admin_priority_schema(
+        &self,
+        consistent: bool,
+    ) -> Result<bool, StoreError> {
+        use super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_CATALOG;
+        let rows = if consistent {
+            self.client()
+                // authority: the committed catalogue fences the additive migration.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "enhancement_admin_priority_schema",
+                    ENHANCEMENT_ADMIN_PRIORITY_CATALOG,
+                    params!(),
+                )
+                .await?
+        } else {
+            self.client()
+                .query_map::<RemoteShapeRow, _>(
+                    "enhancement_admin_priority_schema",
+                    ENHANCEMENT_ADMIN_PRIORITY_CATALOG,
+                    params!(),
+                )
+                .await?
+        };
+        match rows.as_slice() {
+            [] => Ok(false),
+            [row] if row.sql == super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_SCHEMA => {
+                // Cache the shape when the same read path used by the poll sees it.
+                if !consistent {
+                    self.enhancement_admin_priority_schema
+                        .store(true, Ordering::Release);
+                }
+                Ok(true)
+            }
+            _ => Err(StoreError::Migration(
+                "enhancement admin priority table is incompatible".into(),
+            )),
+        }
+    }
+
+    pub(super) async fn enhancement_admin_priority_available(&self) -> Result<bool, StoreError> {
+        if self
+            .enhancement_admin_priority_schema
+            .load(Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        // Learners do not run DDL. Keep the existing job view and dispatcher
+        // usable until a voter installs the table and the learner sees it.
+        self.read_enhancement_admin_priority_schema(false).await
+    }
+
+    async fn install_enhancement_admin_priority_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.read_enhancement_admin_priority_schema(true).await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction(vec![(
+                super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_SCHEMA,
+                params!(),
+            )])
+            .await;
+        if self.read_enhancement_admin_priority_schema(true).await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "enhancement admin priority installation did not settle".into(),
+        ))
+    }
+
+    async fn install_encoded_output_publications(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::encoded_output_publications as publications;
+        admit_schema_migration(admission)?;
+        let read = || async {
+            self.client()
+                // authority: settle publication-record installation against the committed catalogue.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "install_encoded_output_publications",
+                    publications::CATALOG_SQL,
+                    params!(),
+                )
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| (row.name, row.sql))
+                        .collect::<Vec<_>>()
+                })
+        };
+        let rows = read().await?;
+        if publications::catalog_is_exact(&rows) {
+            return Ok(());
+        }
+        if !rows.is_empty() {
+            return Err(StoreError::Migration(
+                "encoded output publication catalogue is partial or incompatible".into(),
+            ));
+        }
+        let statements = publications::objects()
+            .into_iter()
+            .map(|(_, sql)| (sql, params!()));
+        let attempted = self.schema_migration_transaction(statements).await;
+        if publications::catalog_is_exact(&read().await?) {
+            return Ok(());
+        }
+        attempted?;
+        Err(StoreError::Migration(
+            "encoded output publication installation did not settle".into(),
+        ))
+    }
+
+    async fn install_resource_settings_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        use super::resource_settings_schema as schema;
+        admit_schema_migration(admission)?;
+        let rows = self
+            .client()
+            // authority: read the committed settings object shape before replicated DDL.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "install_resource_settings_schema",
+                schema::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|row| (row.name, row.sql))
+            .collect::<Vec<_>>();
+        match schema::verify_shape(&shape) {
+            Ok(true) => return Ok(()),
+            Err(error) => {
+                tracing::warn!(%error,"preserving unknown resource settings installation; legacy playback remains available");
+                return Ok(());
+            }
+            Ok(false) => {}
+        }
+        let mut statements = schema::OBJECTS
+            .iter()
+            .map(|(_, sql)| (*sql, params!()))
+            .collect::<Vec<_>>();
+        statements.push((schema::CLEAR_UNVERSIONED, params!()));
+        statements.push((schema::INSERT_MARKER, params!()));
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        // Consistent settlement handles concurrent installers/unknown commit.
+        if self.resource_capacity_snapshot().await?.is_some() {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "resource settings installation did not settle".into(),
         ))
     }
 
@@ -5943,8 +6864,10 @@ impl HiqliteAuthStore {
                 params!(),
             )
             .await?;
-        super::schema_lineage::verify_union(super::schema_lineage::Backend::Hiqlite, &objects)?;
-        super::schema_lineage::fingerprint(&objects)
+        super::schema_lineage::validation_completed_union_fingerprint(
+            super::schema_lineage::Backend::Hiqlite,
+            &objects,
+        )
     }
 
     /// Source-derived synthetic shape; never represents a captured database.
@@ -5963,7 +6886,20 @@ impl HiqliteAuthStore {
         }
         let main = if private { 0 } else { marker - 65 };
         let effort = if private { marker - 65 } else { 0 };
-        let mut sql = Vec::new();
+        // Bootstrap includes the later subtitle column. Check its metadata
+        // and absence of values in the same transaction as the marker.
+        let mut sql = vec![
+            "INSERT INTO cluster_meta(singleton,schema_version,protocol_min,protocol_max,migrated_at)
+             SELECT 0,0,0,0,0 WHERE NOT EXISTS (
+                 SELECT 1 FROM pragma_table_xinfo('offline_packages')
+                 WHERE name='subtitle_cache_identity' AND type='TEXT'
+                   AND \"notnull\"=0 AND dflt_value IS NULL AND pk=0 AND hidden=0
+             ) OR EXISTS (
+                 SELECT 1 FROM offline_packages WHERE subtitle_cache_identity IS NOT NULL
+             )"
+            .to_owned(),
+            "ALTER TABLE offline_packages DROP COLUMN subtitle_cache_identity".to_owned(),
+        ];
         if main < 1 {
             sql.push("DROP INDEX analysis_requests_result_target_force".to_owned());
         }
@@ -6349,7 +7285,33 @@ impl HiqliteAuthStore {
     #[doc(hidden)]
     pub async fn validation_reset_contract_state(&self) -> Result<(), StoreError> {
         self.telemetry.clear().await?;
-        let statements = vec![
+        let mut statements = Vec::new();
+        #[cfg(feature = "hiqlite-contract-tests")]
+        {
+            use super::adaptive_resource_attempts::{schema, transactions::Backend, validation};
+            let absent = schema::absent_guard();
+            let state = self
+                .attempt_read(format!("SELECT json_quote({absent}) AS payload"))
+                .await?;
+            let reset = match state.as_slice() {
+                // The membership harness can bootstrap without this optional schema.
+                // Recheck absence in the same transaction as the ordinary reset.
+                [value] if value == "1" => vec![format!(
+                    "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT({absent})"
+                )],
+                [value] if value == "0" => validation::reset_statements_for(
+                    self.attempt_layout().await?,
+                    self.attempt_outage_fence(),
+                ),
+                _ => {
+                    return Err(StoreError::Migration(
+                        "ambiguous adaptive reset schema".into(),
+                    ))
+                }
+            };
+            statements.extend(reset.into_iter().map(|sql| (sql, params!())));
+        }
+        statements.extend(vec![
             ("DELETE FROM delegation_grants".to_owned(), params!()),
             ("DELETE FROM delegation_codes".to_owned(), params!()),
             ("DELETE FROM delegation_clients".to_owned(), params!()),
@@ -6374,7 +7336,11 @@ impl HiqliteAuthStore {
                 "DELETE FROM background_fragment_targets".to_owned(),
                 params!(),
             ),
-            ("DELETE FROM background_job_waiters".to_owned(), params!()),
+            // Keep row-delete hooks enabled for the library receipt watch.
+            (
+                "DELETE FROM background_job_waiters WHERE 1".to_owned(),
+                params!(),
+            ),
             (
                 "DELETE FROM background_job_reservations".to_owned(),
                 params!(),
@@ -6508,7 +7474,11 @@ impl HiqliteAuthStore {
             // `dvr_recordings` keeps its row when its requester is deleted
             // (ON DELETE SET NULL), so a users-delete does not reach it.
             ("DELETE FROM live_tv_resource_records".to_owned(), params!()),
-            ("DELETE FROM dvr_recordings".to_owned(), params!()),
+            // Keep recorder deletions visible to the applied census watch.
+            (
+                "DELETE FROM dvr_recordings WHERE true".to_owned(),
+                params!(),
+            ),
             ("DELETE FROM items".to_owned(), params!()),
             ("DELETE FROM sharing_delivery_grants".into(), params!()),
             ("DELETE FROM sharing_relay_upstream".into(), params!()),
@@ -6545,7 +7515,7 @@ impl HiqliteAuthStore {
                     .to_owned(),
                 params!(keys::INSTANCE_ID),
             ),
-        ];
+        ]);
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
@@ -6746,6 +7716,7 @@ impl HiqliteAuthStore {
             cache_touches: Arc::new(ReplaceableWriteGate::default()),
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),
         }
@@ -7315,7 +8286,10 @@ impl MetricsStore for HiqliteAuthStore {
                             WHERE (resource_key = 'source_io' OR resource_key GLOB 'source_io:*') AND expires_at_ms > $2 * 1000) \
                             + (SELECT COUNT(*) FROM analysis_source_reservations \
                             WHERE (resource_key = 'source_io' OR resource_key GLOB 'source_io:*') AND expires_at_ms > $2 * 1000)), \
-                        'source_recovery_pending', (SELECT COUNT(DISTINCT held.custody_id) FROM source_io_occupancy held JOIN background_source_current_owners c ON c.custody_id = held.custody_id WHERE held.active_occupancy=1 AND (CASE WHEN c.authority_expires_at_ms>0 THEN c.authority_expires_at_ms WHEN c.phase='cleanup_pending' THEN c.updated_at_ms WHEN c.phase='paused' THEN 0 ELSE NULL END) <= $2 * 1000 - 180000), \
+                        'source_recovery_pending', (SELECT COUNT(*) FROM source_leases WHERE expires_at_ms <= $2 * 1000 - 180000), \
+                        'source_leases', json_object('playback',(SELECT COUNT(*) FROM source_leases WHERE node_id = $1 AND owner_kind = 'playback'),'job',(SELECT COUNT(*) FROM source_leases WHERE node_id = $1 AND owner_kind = 'job'),'analysis',(SELECT COUNT(*) FROM source_leases WHERE node_id = $1 AND owner_kind = 'analysis'),'lease',(SELECT COUNT(*) FROM source_leases WHERE node_id = $1 AND owner_kind = 'lease'),'offline',(SELECT COUNT(*) FROM source_leases WHERE node_id = $1 AND owner_kind = 'offline')), \
+                        'source_readers_per_root', COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'jobs.source_readers_per_root' AND CAST(value AS INTEGER) BETWEEN 1 AND 16), 2), \
+                        'source_lease_schema_version', COALESCE((SELECT version FROM source_lease_schema WHERE singleton = 1), 0), \
                         'legacy_pending', (SELECT COUNT(*) FROM background_job_legacy WHERE state = 'awaiting_import'))) AS background_jobs_json, ")
                     + &request_health
                     + " FROM offline_packages WHERE node_id = $1",
@@ -7337,6 +8311,76 @@ const CANONICAL_SETTINGS_GENERATION_PREDICATE: &str = "(\
 
 #[async_trait]
 impl SettingsStore for HiqliteAuthStore {
+    async fn resource_capacity_snapshot(
+        &self,
+    ) -> Result<Option<crate::resource_settings::CapacitySnapshot>, StoreError> {
+        use super::planning_capacity as capacity;
+        // authority: exact catalog, marker and all four raw keys share ONE
+        // committed settings-only read. No prior shape check can race restore.
+        let Some(mut rows) = self
+            .client()
+            .query_planning_map::<ResourceCapacityRow>(
+                "resource_capacity_snapshot",
+                capacity::settings_statement(),
+                params!(),
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        if rows.len() != 1 {
+            return Err(StoreError::Database(
+                "capacity scalar snapshot returned an invalid row count".into(),
+            ));
+        }
+        let row = rows.pop().expect("one scalar row");
+        capacity::verified_snapshot(&row.values, &row.catalog, row.marker.as_deref())
+    }
+
+    async fn put_resource_capacity(
+        &self,
+        update: &crate::resource_settings::CapacityUpdate,
+    ) -> Result<bool, StoreError> {
+        use super::resource_settings_schema as schema;
+        let snapshot = self.resource_capacity_snapshot().await?.ok_or_else(|| {
+            StoreError::Migration("adaptive resource settings schema unavailable".into())
+        })?;
+        if snapshot.revision != update.expected_revision {
+            return Ok(false);
+        }
+        let writes = update.writes(&snapshot)?;
+        let now = self.now()?;
+        let claim = uuid::Uuid::new_v4().to_string();
+        let mut statements = vec![(
+            schema::CLAIM_SQL,
+            params!(claim.clone(), update.expected_revision),
+        )];
+        statements.extend(
+            writes
+                .into_iter()
+                .map(|(key, value)| (schema::WRITE_SQL, params!(key, value, now, claim.clone()))),
+        );
+        statements.push((schema::CLEAR_CLAIM_SQL, params!(claim)));
+        let results = self
+            .client()
+            .txn("put_resource_capacity", statements)
+            .await?
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(database_error)?;
+        // Failed revision CAS leaves ALL conditional writes/clear at zero.
+        // Transport failure remains unknown, never a fresh overwrite retry.
+        if results.iter().all(|changed| *changed == 0) {
+            return Ok(false);
+        }
+        if !results.iter().all(|changed| *changed == 1) {
+            return Err(StoreError::Database(
+                "resource settings transaction postconditions disagree".into(),
+            ));
+        }
+        Ok(true)
+    }
+
     async fn ping(&self) -> Result<(), StoreError> {
         self.client().is_healthy_db().await?;
         let sql = "SELECT 1 AS healthy";
@@ -7365,6 +8409,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn get_or_init_setting(&self, key: &str, seed: &str) -> Result<String, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         self.execute(
             "get_or_init_setting",
@@ -7444,6 +8489,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn put_setting(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         self.execute_idempotent(
             "put_setting",
@@ -7457,6 +8503,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn put_setting_if_absent(&self, key: &str, value: &str) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         Ok(self
             .execute(
@@ -7476,6 +8523,7 @@ impl SettingsStore for HiqliteAuthStore {
         expected_item_id: i64,
         fence: &ArtworkRepairFence,
     ) -> Result<bool, StoreError> {
+        crate::resource_settings::validate_legacy_keys([key])?;
         let now = self.now()?;
         Ok(self
             .execute(
@@ -7519,6 +8567,7 @@ impl SettingsStore for HiqliteAuthStore {
     }
 
     async fn put_settings(&self, values: &[(&str, &str)]) -> Result<(), StoreError> {
+        crate::resource_settings::validate_legacy_keys(values.iter().map(|(key, _)| *key))?;
         let now = self.now()?;
         let sql = "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
                    ON CONFLICT(key) DO UPDATE SET \
@@ -7605,17 +8654,26 @@ impl SettingsStore for HiqliteAuthStore {
                 .filter(|(key, _)| *key == generation_key)
                 .copied(),
         );
+        let ai = generation_key == super::ai_subtitles::SETTINGS_GENERATION_KEY;
+        let mut statements = Vec::with_capacity(ordered.len() + 2);
+        if ai {
+            statements.push((
+                super::ai_subtitle_compat::BEGIN_MIRROR.to_owned(),
+                params!(),
+            ));
+        }
+        statements.extend(ordered.iter().map(|(key, value)| {
+            (
+                sql.clone(),
+                params!(*key, *value, now, generation_key, expected_generation),
+            )
+        }));
+        if ai {
+            statements.push((super::ai_subtitle_compat::END_MIRROR.to_owned(), params!()));
+        }
         let results = self
             .client()
-            .txn(
-                "put_settings_if_generation",
-                ordered.iter().map(|(key, value)| {
-                    (
-                        sql.clone(),
-                        params!(*key, *value, now, generation_key, expected_generation),
-                    )
-                }),
-            )
+            .txn("put_settings_if_generation", statements)
             .await
             .map_err(database_error)?
             .into_iter()
@@ -8973,6 +10031,22 @@ impl From<&mut Row<'_>> for SettingValueRow {
     fn from(row: &mut Row<'_>) -> Self {
         Self {
             value: row.get("value"),
+        }
+    }
+}
+
+struct ResourceCapacityRow {
+    values: String,
+    catalog: String,
+    marker: Option<String>,
+}
+
+impl From<&mut Row<'_>> for ResourceCapacityRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            values: row.get("planning_settings"),
+            catalog: row.get("planning_capacity_catalog"),
+            marker: row.get("planning_capacity_marker"),
         }
     }
 }

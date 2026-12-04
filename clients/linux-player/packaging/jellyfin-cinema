@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT
+PLURX_PLAYER_MPV=/usr/lib/plurx/cinema-jellyfin/mpv exec /usr/bin/plurx-player "$@"

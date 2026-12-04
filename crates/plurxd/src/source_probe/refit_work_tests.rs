@@ -273,7 +273,7 @@ async fn title(fx: &Fixture, name: &str, profile: i64, fel: bool) -> MediaFile {
         .find(|d| d.file_id == id)
         .expect("title demand for the file");
     let revision = store
-        .bind_dv_title_demand(demand.probe_revision, &scanner)
+        .bind_dv_title_demand(demand.probe_revision, &scanner, 1, 1_000)
         .await
         .expect("bind")
         .expect("bound");
@@ -321,6 +321,7 @@ async fn title(fx: &Fixture, name: &str, profile: i64, fel: bool) -> MediaFile {
                 scanner_digest: scanner,
                 stats,
             },
+            m7: None,
             now_ms: now_ms(),
         })
         .await
@@ -390,6 +391,7 @@ pub(crate) async fn seed_preparation_refit(store: &Arc<dyn Store>, file: &MediaF
                 source_size: file.size,
                 source_mtime: file.mtime,
                 scanner_digest: "a".repeat(64),
+                scanner_generation: 1,
                 stats: complete_title_stats(true),
             })
             .await
@@ -1203,6 +1205,13 @@ async fn a_crashed_fit_recovers_its_initial_and_resumed_scene_lines() {
 #[tokio::test]
 async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one() {
     let fx = fixture().await;
+    fx.store
+        .put_setting(
+            plurx_core::store::keys::SW_POOL_THREADS,
+            &super::super::dv_refit::RESERVED_THREADS.to_string(),
+        )
+        .await
+        .expect("configured fit budget");
     let state = app(&fx);
     std::fs::create_dir_all(fx.root.join("runtime")).expect("runtime");
     let file = title(&fx, "resumed", 7, true).await;
@@ -1264,7 +1273,7 @@ async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one() {
             .transcode
             .admit_dv_refit(super::super::dv_refit::RESERVED_THREADS)
             .await
-            .unwrap_or_else(crate::transcode::FragmentAdmission::probe_only)
+            .expect("admit the original fit reservation")
     };
     // Preempted once the helper has written its lines.
     let (job, active) = attempt(&fx.store, &src).await;
@@ -1359,6 +1368,13 @@ async fn a_preempted_fit_resumes_and_equals_an_uninterrupted_one() {
 #[tokio::test]
 async fn a_cancelled_fit_publishes_nothing_and_stays_terminal() {
     let fx = fixture().await;
+    fx.store
+        .put_setting(
+            plurx_core::store::keys::SW_POOL_THREADS,
+            &super::super::dv_refit::RESERVED_THREADS.to_string(),
+        )
+        .await
+        .expect("configured fit budget");
     let state = app(&fx);
     std::fs::create_dir_all(fx.root.join("runtime")).expect("runtime");
     let file = title(&fx, "cancelled", 7, true).await;
@@ -1373,7 +1389,7 @@ async fn a_cancelled_fit_publishes_nothing_and_stays_terminal() {
         .transcode
         .admit_dv_refit(super::super::dv_refit::RESERVED_THREADS)
         .await
-        .unwrap_or_else(crate::transcode::FragmentAdmission::probe_only);
+        .expect("admit the original fit reservation");
     let work = tokio::spawn(execute(
         state.clone(),
         file.clone(),

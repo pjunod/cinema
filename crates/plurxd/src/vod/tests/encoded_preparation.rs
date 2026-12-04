@@ -32,7 +32,7 @@ async fn encoded_preparation_consumer(with_live_pressure: bool) {
     store.put_setting(plurx_core::store::keys::CACHE_MAX_GB, "1").await.expect("retention cap");
     let vod_base = base.path().join("vod");
     std::fs::create_dir(&vod_base).expect("owned VOD namespace");
-    let serve = local_serve(vod_base, Arc::clone(&store));
+    let (serve, _serve_runtime) = local_serve_with_runtime(vod_base, Arc::clone(&store)).await;
     let manager = crate::transcode::TranscodeManager::new(Arc::clone(&store), base.path().join("work"),
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu)
         .with_cache(base.path().join("cache"), "encoded-test".into(), "test-local".into())
@@ -59,7 +59,7 @@ async fn encoded_preparation_consumer(with_live_pressure: bool) {
     selected.file_id = id;
     selected.kind = SessionKind::Transcode { height: 360 };
     selected.audio_index = file.audio_streams.first().map(|stream| stream.index);
-    selected.audio_claim = Some(plurx_core::playback::audio::AudioClaim { decoders: vec!["aac".into()], sinks: vec![] });
+    selected.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None, muxed_copy: None, decoders: vec!["aac".into()], sinks: vec![] });
     selected.audio_offset_ms = 250;
     let mut resolved_file = file.clone(); resolved_file.audio_offset_ms = 250;
     let encoding = manager.resolve_encoded_output_test(&selected, &resolved_file).await.expect("actual resolver");
@@ -189,7 +189,7 @@ async fn automatic_encoded_canonical_carrier_survives_claim_completion_and_new_a
         .expect("frozen off choice");
     let vod_base = base.path().join("vod");
     std::fs::create_dir(&vod_base).expect("owned VOD namespace");
-    let serve = local_serve(vod_base, Arc::clone(&store));
+    let (serve, _serve_runtime) = local_serve_with_runtime(vod_base, Arc::clone(&store)).await;
     let decode_probe = crate::decode_facts::DecodeProbeIdentity::discover_fixture(
         &crate::ffmpeg::bound_ffprobe_bin(),
     )
@@ -437,7 +437,7 @@ async fn automatic_encoded_canonical_carrier_survives_claim_completion_and_new_a
         serve
             .shared
             .retained_artifacts
-            .acquire_prepared_candidate(&rendition, &logical, &resolved_file, &wrong_offset)
+            .acquire_prepared_candidate(&rendition.retained_probe(), &logical, &resolved_file, &wrong_offset)
             .await
             .is_none(),
         "a different audio offset cannot borrow the settled origin"
@@ -452,7 +452,7 @@ async fn automatic_encoded_canonical_carrier_survives_claim_completion_and_new_a
         serve
             .shared
             .retained_artifacts
-            .acquire_prepared_candidate(&rendition, &logical, &resolved_file, &wrong_geometry)
+            .acquire_prepared_candidate(&rendition.retained_probe(), &logical, &resolved_file, &wrong_geometry)
             .await
             .is_none(),
         "a different candidate geometry cannot borrow the settled origin"

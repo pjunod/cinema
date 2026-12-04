@@ -1,0 +1,113 @@
+name: Rust dependency audit
+
+on:
+  schedule:
+    - cron: "23 9 * * 1"
+  workflow_dispatch:
+
+jobs:
+  # Release artifacts resolve from the root workspace; the standalone M0
+  # hiqlite experiment is compiled and exercised by CI but does not ship.
+  # Its dependency findings are recorded in docs/cluster/PHASE3-SPIKE.md and must be
+  # cleared before any dependency moves into this audited workspace.
+  workspace:
+    name: RustSec workspace advisory scan
+    if: github.server_url != 'https://github.com' && (github.event_name != 'schedule')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - name: Restore patched crates to registry provenance for advisory matching
+        run: scripts/vendor-audit-lock --output target/vendor-audit/Cargo.lock
+      # v2.0.0, pinned so the security gate cannot move without review.
+      #
+      # It installs the pinned cargo-audit binary and annotates the commit when
+      # it can. It is NOT the verdict: it reports through GitHub's check-run
+      # API, which Forgejo does not implement, and it only reaches that call
+      # when it has an advisory to annotate. That made the job pass for as long
+      # as the lockfile carried no informational advisory and fail with
+      # `::error::404 page not found` the day one appeared -- on a commit that
+      # introduced neither the advisory nor the dependency.
+      - uses: https://github.com/rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
+        continue-on-error: true
+        with:
+          token: ${{ secrets.FORGEJO_TOKEN }}
+      # The verdict. `cargo audit` exits non-zero for an actual vulnerability
+      # and reports informational notices -- unmaintained, unsound, yanked --
+      # in the log without failing. A crate going unmaintained upstream is
+      # news, not a broken build, and it must not be able to close `main`.
+      - name: Audit the workspace lockfile
+        run: cargo audit
+      # cargo-audit intentionally skips path-sourced packages. Re-scan a
+      # synthesized lockfile so future advisories against either vendored
+      # upstream release remain visible.
+      - name: Audit synthesized vendor lockfile
+        run: cargo audit --file target/vendor-audit/Cargo.lock
+
+  fuzz:
+    name: RustSec fuzz advisory scan
+    if: github.server_url != 'https://github.com' && (github.event_name != 'schedule')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # v2.0.0, pinned so the security gate cannot move without review.
+      - uses: https://github.com/rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
+        continue-on-error: true
+        with:
+          token: ${{ secrets.FORGEJO_TOKEN }}
+          working-directory: fuzz
+      - name: Audit the fuzz lockfile
+        working-directory: fuzz
+        run: cargo audit
+
+  scheduled:
+    name: RustSec scheduled advisory report
+    if: github.server_url != 'https://github.com' && (github.event_name == 'schedule')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - name: Build one complete advisory inventory
+        run: >-
+          scripts/vendor-audit-lock --output target/rust-audit/Cargo.lock
+          --additional-lock fuzz/Cargo.lock
+          --additional-lock fuzz/parsers/Cargo.lock
+      # Keep exactly one issue publisher over the deduplicated root, vendored,
+      # and fuzz package inventory. One reporter per lockfile can race when the
+      # same advisory affects dependencies shared by more than one lock.
+      - uses: https://github.com/rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
+        continue-on-error: true
+        with:
+          token: ${{ secrets.FORGEJO_TOKEN }}
+          working-directory: target/rust-audit
+      - name: Audit the complete scheduled inventory
+        run: cargo audit --file target/rust-audit/Cargo.lock
+      # The Dockerfile's base images are pinned by digest, which stops Debian
+      # from changing the shipped userland without a diff and equally stops
+      # anyone from noticing that it has. Report the drift on the one job that
+      # already runs weekly and already exists to say "upstream moved".
+      #
+      # Not a gate, and `continue-on-error` besides: a stale base-image pin is
+      # a decision to take, not a reason to fail a dependency audit, and the
+      # report needs a registry this runner may not always reach.
+      #
+      # `!cancelled()` because the report must not depend on the audit above
+      # it. `continue-on-error` only stops this step failing the job; without
+      # the condition the step is skipped whenever an earlier step failed, and
+      # the weekly audit does fail, so the drift would print only in the weeks
+      # when nothing else is wrong.
+      - name: Report base-image pin drift
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          scripts/image-base-drift Dockerfile Dockerfile.media-runtime | tee -a "$GITHUB_STEP_SUMMARY"

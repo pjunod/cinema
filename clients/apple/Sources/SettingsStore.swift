@@ -29,6 +29,7 @@ struct SettingsStore {
         static let autoplay = "plurx.autoplay"
         static let subtitleReadiness = "plurx.subtitleReadiness"
         static let playbackQuality = "plurx.playbackQuality"
+        static let hdrDisplayPeak = "plurx.hdrDisplayPeak"
         static let autoSkip = "plurx.autoSkip"
         static let layout = "plurx.layout"
         static let theme = "plurx.theme"
@@ -87,16 +88,25 @@ struct SettingsStore {
         }
     }
     #if DEBUG
-    /// A supplied acceptance bearer belongs to this disposable server window,
-    /// not to the saved Keychain session. Read the explicit argument domain
-    /// before `token` can migrate a legacy preference into the vault.
-    func acceptanceBootstrapToken(active: Bool, argumentDomain: [String: Any]? = nil) -> String? {
-        if active,
-           let supplied = (argumentDomain ?? defaults.volatileDomain(forName: UserDefaults.argumentDomain))[Key.token] as? String,
-           !supplied.isEmpty {
-            return supplied
+    /// A disposable environment credential must carry its own server identity.
+    /// Legacy argument launches use the saved instance and may supply a bearer.
+    func acceptanceBootstrapCredentials(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        argumentDomain: [String: Any]? = nil
+    ) -> (token: String?, instanceId: String?)? {
+        let labBearer = environment["PLURX_LAB_BEARER"]
+        let labInstance = environment["PLURX_LAB_INSTANCE_ID"]
+        if labBearer != nil || labInstance != nil {
+            guard let labBearer, !labBearer.isEmpty,
+                  let labInstance, !labInstance.isEmpty else { return nil }
+            return (labBearer, labInstance)
         }
-        return token
+
+        let launchArguments = argumentDomain ?? defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        if let supplied = launchArguments[Key.token] as? String, !supplied.isEmpty {
+            return (supplied, instanceId)
+        }
+        return (token, instanceId)
     }
     #endif
 
@@ -146,6 +156,12 @@ struct SettingsStore {
                 ?? .auto
         }
         nonmutating set { defaults.set(newValue.rawValue, forKey: Key.playbackQuality) }
+    }
+    /// Auto (peak unknown) until a person chooses a value; unreadable storage
+    /// reads as Auto. `AppModel` passes it to `Caps.snapshot(displayPeak:)` for each decision.
+    var hdrDisplayPeak: HDRDisplayPeak {
+        get { HDRDisplayPeak.fromStorage(defaults.string(forKey: Key.hdrDisplayPeak)) }
+        nonmutating set { defaults.set(newValue.storageValue, forKey: Key.hdrDisplayPeak) }
     }
     /// Off by default, matching the Android client: the seek nobody asked for
     /// is opt-in on every surface that offers it.

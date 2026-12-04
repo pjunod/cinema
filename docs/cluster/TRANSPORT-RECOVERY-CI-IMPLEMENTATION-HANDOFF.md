@@ -3,6 +3,12 @@
 **Status:** ready to build · **Owner:** Sol · **Written:** 2026-09-08 ·
 **Reviewed source:** `9fcd151c98485707d2dc28195adf9c0c1e4a6d4c`
 
+> **2026-11-29:** the resource sample now carries hiqlite's Raft stream
+> ledger, the canonical artifact is schema version 3 and the role report
+> version 2. What the check asserts is in
+> [TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md](TRANSPORT-RECOVERY-RESOURCE-CONTRACT-DECISION.md)
+> §0.8; the schema notes below describe the version this handoff built.
+
 This is the implementation handoff for improving the transport-recovery
 campaign. Read [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) and
 [AGENTS.md](../../AGENTS.md) first, then execute the milestones in §8 in
@@ -488,7 +494,7 @@ or update their mappings when a refactor changes their location.
 
 ### 7.2 Separate execution jobs and retain the aggregate job ID
 
-Change the recovery portion of [ci.yml](../../.github/workflows/ci.yml) to
+Change the recovery portion of [ci.yml](../../.forgejo/workflows/ci.yml) to
 this dependency graph:
 
 ```text
@@ -815,7 +821,7 @@ local paired run. The CI aggregate alone issues the CI lane receipt.
 | [`lib.rs`](../../crates/plurx-cluster-check/src/lib.rs) | CLI dispatch and narrowly needed process-lifecycle plumbing |
 | [`main.rs`](../../crates/plurx-cluster-check/src/main.rs) | Top-level cancellation integration only if necessary |
 | [`Makefile`](../../Makefile) | Distinct contracts, smoke, role, and compatibility targets |
-| [`ci.yml`](../../.github/workflows/ci.yml) | Independent jobs, aggregate, retention, frozen qualification concurrency |
+| [`ci.yml`](../../.forgejo/workflows/ci.yml) | Independent jobs, aggregate, retention, frozen qualification concurrency |
 | [`ci_lane_receipt.py`](../../validation/ci_lane_receipt.py) | Preserve immutable-byte validation and exact-tree/first-attempt requirements |
 | [`qualification.py`](../../validation/qualification.py) | Preserve required aggregate; current-candidate verification as needed |
 | [`test_ci_lane_receipt.py`](../../tests/validation/test_ci_lane_receipt.py) | Refuse partial, stale, wrong-role/run, and rerun evidence |

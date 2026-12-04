@@ -239,6 +239,10 @@ local function snapshot()
     view.source=table_of(view.facts.source)
     view.renderer=type(view.facts.renderer)=='table' and view.facts.renderer or nil
     view.enhancement=type(view.facts.enhancement)=='table' and view.facts.enhancement or nil
+    -- The pending upgrade's stage (badges.pending_enhancement): one pill while
+    -- it is pending, gone once it is active or declined.
+    view.pending=type(view.facts.pending)=='table' and type(view.facts.pending.label)=='string'
+        and view.facts.pending or nil
     -- Delivered by its observer, never read here: mpv answers a read of this
     -- property on its video-output thread, which can take a whole frame.
     -- Renders follow every frame, so reading it would keep this script's event
@@ -401,6 +405,7 @@ local function quality_pills(view)
     local range=range_pill(view)
     if range then range.rank=1; pills[#pills+1]=range end
     for _,label in ipairs(badge_labels((enhancement_state(view)),view)) do pills[#pills+1]={text=label,colour=PILL.enh,rank=2} end
+    if view.pending then pills[#pills+1]={text=view.pending.label,colour=PILL.enh,rank=2} end
     local audio=audio_pill(view.audio)
     if audio then audio.rank=4; pills[#pills+1]=audio end
     return pills
@@ -455,7 +460,7 @@ local function playback_info()
     for _,track in ipairs(prop('track-list',{})) do
         if track.type=='audio' and track.selected then selected=track; break end
     end
-    row('Stream audio track',selected and joined(observed(selected.codec),observed(selected.lang)))
+    row('Stream audio track',selected and joined(observed(selected.codec),observed(selected.lang),observed(prop('user-data/cinema-audio-rendition'))))
     heading('Processing')
     row('Method',methods[facts.mode])
     row('Transport',transports[facts.transport])
@@ -471,6 +476,17 @@ local function playback_info()
             for _,line in ipairs(wrapped((details[badge].active and '● ' or '○ ')..details[badge].text,columns)) do
                 r[#r+1]={text=line}
             end
+        end
+    end
+    -- The stage timeline of a pending upgrade, one step per line.
+    if view.pending then
+        local steps={'first_frame','qualifying','preparing','active'}
+        local names={first_frame='First frame',qualifying='Qualifying',preparing='Preparing',active='Active'}
+        local at=0
+        for i,step in ipairs(steps) do if step==view.pending.stage then at=i end end
+        row('Pending enhancement',type(view.pending.waits)=='string' and view.pending.waits or names[view.pending.stage])
+        for i,step in ipairs(steps) do
+            r[#r+1]={text=(i<at and '● ' or i==at and '◉ ' or '○ ')..names[step]}
         end
     end
     -- The server's two rows, already validated by the launcher; an absent row

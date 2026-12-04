@@ -420,7 +420,7 @@ function capsDocument(c, limits){
     video,
     audio:String(c.acodec||"").split(",").filter(Boolean),
     containers:String(c.container||"").split(",").filter(Boolean),
-    transports:["progressive","hls","hls-bounded-range-v1"],
+    transports:["progressive","hls","hls-bounded-range-v1","hls-split-av-v1"],
     // No `subtitle_overlays`. This player has no PGS renderer, and absent is
     // never a claim — so the server offers it no PGS default, advertises no
     // `overlay` protocol, and tells it the truth when a viewer picks a bitmap
@@ -884,7 +884,7 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
     title:"Reading media…",detail:"checking the file on the server"});
   const decided=await decideForPlay(attempt);
   if(!decided) return;
-  const prepared=preparePlayOutgoing(attempt,decided.decision);
+  const prepared=preparePlayOutgoing(attempt,decided.decision,decided.selection);
   const openedPlayer=PLAYER=buildPlayer(attempt,decided,prepared);
   const openIsAttached=()=>attempt.openIsCurrent()&&PLAYER===openedPlayer
     &&PLAYER.openToken===attempt.openAttempt.token;
@@ -897,6 +897,8 @@ async function play(fileId, title, resumeMs, knownDurMs, meta, reservedOpenAttem
   if(attached!==true && !await attached) return;
   finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached);
 }
+/** @type {{attempt:any,fileId:Player["fileId"],predecessor:Player|null,wantsPlayback:boolean,afterSubtitleBurnRemoval?:(player:Player)=>void}|null} */
+play.pendingIntent=null;
 function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAttempt,retryIntent){
   WATCH_CLOSE_PROMISE=null;
   cancelNextEpisodePreparation(PLAYER);
@@ -962,7 +964,7 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
       }else{
         // The sharing host refused the file itself for a copy: a retry meets
         // the same refusal. Offer the conversion instead; the viewer chooses.
-        const copyRefused=error&&(error.code==="copy_range_input_limit"||error.code==="copy_target_exceeded"||error.code==="copy_observation_skew"||error.code==="hevc_configuration_unsupported");
+        const copyRefused=error&&(error.code==="copy_range_input_limit"||error.code==="copy_target_exceeded"||error.code==="copy_observation_skew"||error.code==="hevc_configuration_unsupported"||error.code==="source_declaration_unsupported");
         const convertible=copyRefused&&PLAYER&&PLAYER.method!=="transcode";
         if(convertible)PLAYER.surfaceTranscodeReason="stall-manual";
         stopPlayerForExhaustion();
@@ -978,6 +980,9 @@ function beginPlayAttempt(fileId,title,resumeMs,knownDurMs,meta,reservedOpenAtte
     // decoder callbacks cannot attach over its loading phase.
     PLAYER._seekToken=(PLAYER._seekToken||0)+1;
     PLAYER.pendingMediaChange=null;
+    // Fence callbacks that can change the stream immediately. The predecessor
+    // still presents this attachment's picture and captions until teardown.
+    if(PLAYER===predecessor&&PLAYER.mediaAttachment)PLAYER.retainedCaptionAttachment=PLAYER.mediaAttachment;
     PLAYER.mediaAttachment=null;
     PLAYER.retiringOpenAttempt=openAttempt;
   }
@@ -1052,6 +1057,9 @@ function capturePlayInputs(fileId,meta,retryIntent){
 async function decideForPlay(attempt){
   const {fileId,preparation,selection,openIsCurrent,failPreparation}=attempt;
   const requestSelection={...(selection||{}),audio_offset_ms:attempt.sessionAudioOffset||0};
+  // A stored WebVTT track cannot require a burn. Its former index could now
+  // belong to a bitmap track or be out of range, so resolve its ID after the read.
+  if(selection?.subtitleTrackId)requestSelection.subtitle=-1;
   // The selection travels WITH the decision, so `method`, `reasons`, `delivery`
   // and the marked default tracks all describe the tracks that are about to
   // play. Asking for the policy default and correcting afterwards is what used
@@ -1111,10 +1119,19 @@ async function decideForPlay(attempt){
       }
     }
   }
-  return {decision,retestDecodeLimit,learnedLimitView};
+  let resolved=selection;
+  if(selection?.subtitleTrackId){
+    const track=decision.subtitles?.find(row=>row.downloaded_subtitle_id===selection.subtitleTrackId);
+    resolved={...selection,subtitle:track?.index??-1};
+    if(!track){
+      delete resolved.subtitleTrackId;
+      delete resolved.subtitleTiming;
+    }
+  }
+  return {decision,retestDecodeLimit,learnedLimitView,selection:resolved};
 }
-function preparePlayOutgoing(attempt,decision){
-  const {resumeMs,video,predecessor,meta,selection}=attempt;
+function preparePlayOutgoing(attempt,decision,selection=attempt.selection){
+  const {resumeMs,video,predecessor,meta}=attempt;
   const startSec=(resumeMs||0)/1000;
   const ladder=decision.ladder||[];
   const priorKbps=decision.prior_kbps||null;
@@ -1159,8 +1176,11 @@ function preparePlayOutgoing(attempt,decision){
   // `PLAYER.burnedSub`.
   const applied=prePlayApplication(decision, selection, {skipDefaultSub:attempt.skipDefaultSub});
   const preBurn=applied.burnedSub;
+  const preplay=applied.subtitle!=null?{...selection,subtitle:applied.subtitle}:selection||null;
+  const id=decision.subtitles?.find(row=>row.index===applied.textSub)?.downloaded_subtitle_id;
+  if(id)preplay.subtitleTrackId=id;
   return {startSec,ladder,priorKbps,autoStartHeight,retireOutgoing,src,book,
-    applied,preBurn,outgoing};
+    applied,preplay,preBurn,outgoing};
 }
 /** @returns {Player} every field named in the typedef (player/player.js) */
 function buildPlayer(attempt,decided,prepared){
@@ -1168,7 +1188,7 @@ function buildPlayer(attempt,decided,prepared){
   const {fileId,title,knownDurMs,meta,playerLastFocused,playerOpener,playerOpenerClick,
     libraryChannel,sessionAudioOffset,replacementBandwidthSeed,replacementControlSeek,
     replacementControlIntentGeneration,replacementControlSequenceFloor,clickedAt,
-    openAttempt,fullIntent,selection}=attempt;
+    openAttempt,fullIntent}=attempt;
   const {src,book,preBurn,ladder,priorKbps,autoStartHeight,outgoing}=prepared;
   return {fileId, fileContext:attempt.fileContext||localPlaybackFileContext(fileId), timer:null, offset:0, hls:null, knownDur:knownDurMs||0,
     decodeRetest:retestDecodeLimit,
@@ -1186,8 +1206,7 @@ function buildPlayer(attempt,decided,prepared){
     curAudio:(decision.audio||[]).findIndex(a=>a.default), curSub:preBurn!=null?preBurn:-1,
     // This playback's track choice, carried across an internal reopen and kept
     // current by the in-player Audio and Subtitles menus.
-    preplay:prepared.applied.subtitle!=null
-      ? {...selection,subtitle:prepared.applied.subtitle} : selection||null,
+    preplay:prepared.preplay,
     markers:(decision.markers||[]).map(m=>({...m})), source:src, started:false,
     _markerOffers:new Set(),
     _seekPreview:null, _seekPending:null, _lastFocusedControl:playerLastFocused,
@@ -1492,6 +1511,7 @@ function finishPlayAttach(attempt,prepared,openedPlayer,openIsAttached){
   video.onended=()=>{ handleEnded(fileId).catch(()=>{}); };
   pbTick(); pbSyncPlayIcon();   // seed the transport (total time, play icon) at once
   playerActivity();
+  fullIntent.afterSubtitleBurnRemoval?.(openedPlayer);
 }
 // Audio correction needs server muxing even if the file itself is directly
 // playable. Re-reading /decision must not undo that delivery requirement.
@@ -1550,6 +1570,7 @@ async function executePlaybackMediaChange(p,change){
     method,sessionId:change.previousSessionId||p.sessionId,
     cause:change.recoveryCause||"unknown"}):null;
   if(opts&&change.candidateId) Object.assign(opts,{candidate_id:change.candidateId});
+  if(opts&&change.splitAudio===false) opts.split_audio=false;
   newAttempt(change.reason||"stream-change");
   p.stallFrom=pos;
   if(change.automatic&&p.abr) p.abr.switching=true;
@@ -1594,7 +1615,7 @@ async function executePlaybackMediaChange(p,change){
     }else if(change.copyHls||playbackFileContextForPlayer(p).source_ref.kind!=="local"){
       // A Shared file has no progressive remux: every other route change of a
       // Shared direct play (an audio switch, a quality move) is Copy HLS.
-      if(!await startCopyHls(v,pos,live,null,preparation,()=>retirePlaybackPredecessor(p))) return false;
+      if(!await startCopyHls(v,pos,live,null,preparation,()=>retirePlaybackPredecessor(p),change.splitAudio)) return false;
     }else{
       retirePlaybackPredecessor(p);
       teardownHls(); resetMediaSource(v); clearSubs(v);
@@ -1666,7 +1687,7 @@ async function executePlaybackMediaChange(p,change){
 // `live` (optional) is re-checked after the await: a seek or audio switch that
 // has since been superseded must not attach, or two hls.js instances end up
 // pulling two server sessions at once. Returns false when it bailed.
-async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach){
+async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeAttach, splitAudio){
   const aidx=selectedAudioIndex(PLAYER);
   const src=PLAYER.source||{}, track=PLAYER.audio&&PLAYER.audio[PLAYER.curAudio];
   const codec=track&&track.codec;
@@ -1687,8 +1708,8 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
     const fileId=PLAYER.fileId, options={copy:true,aac,
       preserve_dolby_vision:!!PLAYER.preserveDolbyVision,start:startSec||0,audio:aidx,
       audio_offset_ms:PLAYER.aoffset||0,
-      // hls.js can select soundtracks itself; native HLS keeps the muxed copy.
-      ...(!native&&!hevcCopy&&!PLAYER.preserveDolbyVision&&(PLAYER.audio||[]).length>1?{split_audio:true}:{})};
+      ...(splitAudio===false?{split_audio:false}:
+        !native&&!hevcCopy&&!PLAYER.preserveDolbyVision&&(PLAYER.audio||[]).length>1?{split_audio:true}:{})};
     // `vod_index_pending` has a better answer than waiting on this path — the
     // progressive remux below — so it is answered locally instead of retried.
     const retry={context:playbackCreateRetryContext(),preparation,
@@ -1709,8 +1730,14 @@ async function startCopyHls(v, startSec, live, openAttempt, preparation, beforeA
         .catch(error=>{
           // Soundtrack alternates need encoder capacity a plain copy does not;
           // when the encoders are busy, keep the copy without alternates.
-          if(!options.split_audio||!error||error.code!=="vod_family_capacity") throw error;
-          const {split_audio,...muxed}=options;
+          // The server reports the family's encoder refusal as the typed
+          // `transcode_capacity_pending`; older builds named it directly.
+          const caps=PLAYER?.capsSnapshot||currentCapsDocument();
+          const requestedSplit=options.split_audio??(capsDocumentIsUsable(caps)&&
+            caps.transports?.includes("hls-split-av-v1"));
+          if(!requestedSplit||!error||!["vod_family_capacity","transcode_capacity_pending"].includes(error.code)) throw error;
+          // `false` is the explicit muxed request; it outranks the caps token.
+          const muxed={...options,split_audio:false};
           return openSessionRetryingNotYet(playbackFileContextForPlayer(PLAYER),muxed,signal,retry);
         }),
       late=>releaseSession(late&&late.session_id));

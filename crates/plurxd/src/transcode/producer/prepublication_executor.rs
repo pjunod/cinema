@@ -147,7 +147,15 @@ pub(super) async fn execute_prepublication_transcode_retry(
                 .rewind_reaped_input()
                 .map_err(|error| format!("resetting held retry input: {error}"))?;
         }
+        if let Some(split) = &session.native_split {
+            split
+                .retire_reader_for_muxed_retry(copyseg::RollingMuxedRetry::TransportStream)
+                .await?;
+        }
         retire_upload_lane(&session).await;
+        if session.selected_core_copy {
+            return Err("selected copy predecessor needs its original typed close".into());
+        }
         clear_session_dir(&session.dir)
             .await
             .map_err(|error| format!("clearing predecessor scratch: {error}"))?;
@@ -373,7 +381,15 @@ async fn execute_prepublication_copy_retry(
                 .rewind_reaped_input()
                 .map_err(|error| format!("resetting held copy fallback input: {error}"))?;
         }
+        if let Some(split) = &session.native_split {
+            split
+                .retire_reader_for_muxed_retry(copyseg::RollingMuxedRetry::Fragmented)
+                .await?;
+        }
         retire_upload_lane(&session).await;
+        if session.selected_core_copy {
+            return Err("selected copy predecessor needs its original typed close".into());
+        }
         clear_session_dir(&session.dir)
             .await
             .map_err(|error| format!("clearing copy-reader predecessor scratch: {error}"))?;
@@ -601,8 +617,68 @@ async fn publish_copy_reader_outcome(
     classification == crate::playback_control::CopyProducerExitClassification::Completed
 }
 
+/// Register the selected copy actor observer after core has registered the
+/// original parser/root jobs. This task only classifies their result; core
+/// retains every native JoinHandle and the typed close operation.
+#[cfg(target_os = "linux")]
+pub(super) async fn spawn_core_copy_result_owner(
+    session: Arc<Session>,
+    sid: String,
+    producer_attempt: u64,
+) -> Result<(), String> {
+    let output = session
+        .core_copy
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("selected copy owner is absent")?
+        .output();
+    let registry = Arc::clone(&session);
+    let mut registered = registry.copy_reader_task.lock().await;
+    if !matches!(&*registered, CopyReaderTask::Empty) {
+        return Err("selected copy result owner already registered".into());
+    }
+    let (entry, ready) = tokio::sync::oneshot::channel();
+    let original = tokio::spawn(async move {
+        if ready.await.is_err() {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(60 * 60);
+        let classification = match output.wait_producer_result(deadline).await {
+            Ok(result) if result.completed => {
+                crate::playback_control::CopyProducerExitClassification::Completed
+            }
+            Ok(_) => crate::playback_control::CopyProducerExitClassification::ReaderFailed,
+            Err(error) => {
+                tracing::warn!(target: "plurxd::transcode", session = %session_log_id(&sid),
+                    producer_attempt, %error,
+                    "selected copy parser result remains unknown; exact native owner stays held");
+                return;
+            }
+        };
+        if let Err(error) = session
+            .control
+            .classify_copy_producer_exit_before(
+                producer_attempt,
+                classification,
+                Instant::now() + COPY_READER_INGRESS_TIMEOUT,
+            )
+            .await
+        {
+            tracing::warn!(target: "plurxd::transcode", session = %session_log_id(&sid),
+                producer_attempt, ?error,
+                "selected copy parser result could not classify its exact actor attempt");
+        }
+    });
+    *registered = CopyReaderTask::Pending(original);
+    drop(registered);
+    entry
+        .send(())
+        .map_err(|_| "selected copy result observer stopped before entry".to_owned())
+}
+
 #[allow(clippy::too_many_arguments)] // one copy producer's worth of identity
-pub(super) fn spawn_copy_reader_owner(
+pub(super) async fn spawn_copy_reader_owner(
     session: Arc<Session>,
     stdout: tokio::process::ChildStdout,
     dir: PathBuf,
@@ -620,8 +696,23 @@ pub(super) fn spawn_copy_reader_owner(
     video: plurx_core::transcode::CopyVideoOptions,
     grants: Option<crate::copyseg::WriteGrants>,
     #[cfg(target_os = "linux")] picture_clock: Option<crate::copyseg::CopyPicturePipe>,
-) {
-    tokio::spawn(async move {
+    hdr10plus: Option<crate::hdr10plus_rolling::RollingHdr10Plus>,
+) -> Result<(), String> {
+    let registry_owner = Arc::clone(&session);
+    let mut registered = registry_owner.copy_reader_task.lock().await;
+    if !matches!(&*registered, CopyReaderTask::Empty) {
+        return Err("copy reader already registered for this session".to_owned());
+    }
+    let reader_registration = session
+        .native_split
+        .as_ref()
+        .map(|split| split.register_reader());
+    let (enter, admitted) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        // Registration of this original task precedes its first native read.
+        if admitted.await.is_err() {
+            return;
+        }
         // The outer owner retains the pipe until the actor has accepted the
         // typed reader fact. Structural `Unsupported` deliberately stops
         // reading early; dropping stdout before classification lets ffmpeg's
@@ -641,6 +732,7 @@ pub(super) fn spawn_copy_reader_owner(
             .expect("copy observation lock") = Some(Arc::clone(&measurement));
         let retained = session.rolling_collection.clone();
         let native_split = session.native_split.clone();
+        let epoch = session.takeover.clone();
         let worker_measurement = Arc::clone(&measurement);
         let measurement_dir = dir.clone();
         // The completion barrier is installed *before* the worker is spawned
@@ -683,6 +775,9 @@ pub(super) fn spawn_copy_reader_owner(
         let worker = tokio::spawn(async move {
             let _writer = writer;
             let mut stdout = reader_stdout.lock_owned().await;
+            let cancellation = reader_registration
+                .as_ref()
+                .map(|(cancellation, _)| cancellation);
             copyseg::run_observed_retained(
                 &mut *stdout,
                 dir,
@@ -696,7 +791,9 @@ pub(super) fn spawn_copy_reader_owner(
                 native_split,
                 #[cfg(target_os = "linux")]
                 picture_clock,
-                None,
+                hdr10plus,
+                epoch.as_ref(),
+                cancellation,
             )
             .await
         });
@@ -759,6 +856,12 @@ pub(super) fn spawn_copy_reader_owner(
         }
         drop(stdout);
     });
+    *registered = CopyReaderTask::Pending(task);
+    drop(registered);
+    enter
+        .send(())
+        .map_err(|_| "registered copy reader stopped before entry".to_owned())?;
+    Ok(())
 }
 
 /// Explicitly observational: these numbers are not an artifact/candidate
@@ -1116,6 +1219,12 @@ async fn run_prepublication_producer_executor(
                         let cleanup = async {
                             terminate_exact_prepublication_child(&session, *failed_attempt).await?;
                             retire_upload_lane(&session).await;
+                            if session.selected_core_copy {
+                                return Err(
+                                    "selected copy predecessor needs its original typed close"
+                                        .into(),
+                                );
+                            }
                             clear_session_dir(&session.dir).await.map_err(|error| {
                                 format!("clearing failed producer scratch: {error}")
                             })?;

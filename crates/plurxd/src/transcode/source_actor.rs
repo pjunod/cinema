@@ -40,6 +40,7 @@ pub(crate) struct SourceProducerAuthority {
     master: Arc<plurx_core::secrets::CredentialKey>,
     registry_boot_id: uuid::Uuid,
     ingress: plurx_core::sharing_source_sessions::SourceIngressAdmissionPermission,
+    preparation_scope: plurx_core::sharing_source_sessions::SourcePreparationScope,
     /// The latest Source session lease the Store confirmed for this owner.
     lease: LeaseBound,
     /// Renewal ticks begun, for a test that waits on the tick itself.
@@ -143,6 +144,7 @@ impl SourceProducerAuthority {
         master: Arc<plurx_core::secrets::CredentialKey>,
         registry_boot_id: uuid::Uuid,
         ingress: plurx_core::sharing_source_sessions::SourceIngressAdmissionPermission,
+        preparation_scope: plurx_core::sharing_source_sessions::SourcePreparationScope,
     ) -> Self {
         Self {
             store,
@@ -150,6 +152,7 @@ impl SourceProducerAuthority {
             master,
             registry_boot_id,
             ingress,
+            preparation_scope,
             lease: LeaseBound::from(crate::fragment_index_cluster::unix_ms()),
             #[cfg(test)]
             ticks: tokio::sync::watch::Sender::new(0),
@@ -198,14 +201,7 @@ impl SourceProducerAuthority {
                 .current_preparation_and_ingress(permission.assignment())
                 .await
                 .map_err(|_| "Source preparing authority unavailable".to_owned())?;
-            if !self
-                .store
-                .authorize_source_index_preparation(&proof)
-                .await
-                .map_err(|_| "Source preparing input guard failed".to_owned())?
-            {
-                continue;
-            }
+            // The bounded refresh already asserted this exact input guard.
             preparing.push(*proof);
             ingress.push(*refreshed);
         }
@@ -310,6 +306,8 @@ impl TranscodeManager {
 #[cfg(test)]
 #[path = "tests/source_actor.rs"]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::SourceFactoryIngressFixture;
 
 #[path = "source_control.rs"]
 pub(crate) mod control;
@@ -325,7 +323,7 @@ pub(crate) mod direct;
 
 use plurx_core::{
     domain::{
-        MediaSessionActivation, MediaSessionEnd, MediaSessionRenewal, MediaSessionRoute,
+        MediaSessionActivation, MediaSessionEnd, MediaSessionRoute,
         MEDIA_SESSION_PUBLICATION_BLOCKED,
     },
     sharing_resources::{SharingHlsResource, SharingHlsResourceKind},
@@ -352,12 +350,31 @@ pub(crate) enum SourceWorkerError {
     /// The copy's child wrote one output pipe far ahead of the other: a
     /// fault of its output protocol, the same on every repeat.
     CopyOutputSkew,
+    CopyHevcInspectionFailed,
     HevcConfigurationUnsupported,
+    /// The file's own container declaration is one the copy cannot carry,
+    /// named by the copy-head condition that found it
+    /// ([`crate::http::hls::CopyHeadRefusal::condition`]). A rescan reads the
+    /// same bytes, so this is never `RescanRequired`.
+    SourceDeclarationUnsupported(&'static str),
     Capacity,
     Conflict,
     Deadline,
     Unresolved,
     Unsupported,
+}
+
+impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
+    /// A refusal class is used only when it is true: `RescanRequired` only
+    /// for a fact the scan never recorded.
+    fn from(refusal: &crate::http::hls::CopyHeadRefusal) -> Self {
+        use crate::http::hls::CopyHeadRefusalClass as Class;
+        match refusal.class() {
+            Class::ScanFactMissing => Self::RescanRequired,
+            Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
+            Class::Client => Self::Unsupported,
+        }
+    }
 }
 
 /// Whether a refusal to serve a live Source session can pass on its own.
@@ -439,6 +456,10 @@ mod live_refusal_tests {
         assert_eq!(E::copy_failure("copy_range_input_limit"), E::CopyInputLimit);
         assert_eq!(E::copy_failure("copy_observation_skew"), E::CopyOutputSkew);
         assert_eq!(
+            E::copy_failure("copy_hevc_inspection_failed"),
+            E::CopyHevcInspectionFailed
+        );
+        assert_eq!(
             E::copy_failure("hevc_configuration_unsupported"),
             E::HevcConfigurationUnsupported
         );
@@ -504,6 +525,7 @@ impl SourceWorkerError {
             "copy_sync_unverified" => Self::CopySyncUnverified,
             "copy_range_input_limit" => Self::CopyInputLimit,
             "copy_observation_skew" => Self::CopyOutputSkew,
+            "copy_hevc_inspection_failed" => Self::CopyHevcInspectionFailed,
             "hevc_configuration_unsupported" => Self::HevcConfigurationUnsupported,
             "copy_init_contract_changed" | "copy_head_init_changed" => {
                 Self::CopyInitContractChanged
@@ -579,6 +601,8 @@ enum SourceSettlementFault {
 #[derive(Default)]
 pub(super) struct SourceWorkerRegistry {
     entries: std::sync::Mutex<Vec<Arc<SourceViewerInner>>>,
+    #[cfg(target_os = "linux")]
+    direct_tasks: std::sync::Mutex<[Option<direct::SourceDirectRecord>; 8]>,
     index_hooks: Arc<crate::fragindex::SourceIndexHookOwner>,
     probe_hooks: Arc<super::source_preparation::SourceProbeHookOwner>,
     pub(super) native_hooks: Arc<super::source_preparation::SourceProbeHookOwner>,
@@ -593,7 +617,42 @@ pub(crate) type SourceProcessedActivityHook = Box<
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send,
 >;
-struct SourceViewerInner {
+/// Original factory admission for Source P/R and producer work only. Earlier
+/// HTTP planning/availability IO is outside this custody boundary. An armed
+/// owner lost without its exact terminal settlement leaves persistent restart
+/// uncertainty; waiter loss and Rust Drop never supply native-close evidence.
+pub(super) struct SourceRestartAdmission {
+    admission: Option<crate::serving_fence::RestartAdmission>,
+}
+impl SourceRestartAdmission {
+    fn new(admission: crate::serving_fence::RestartAdmission) -> Self {
+        Self {
+            admission: Some(admission),
+        }
+    }
+    fn known_settled(mut self) {
+        drop(self.admission.take());
+    }
+}
+impl Drop for SourceRestartAdmission {
+    fn drop(&mut self) {
+        if let Some(admission) = &self.admission {
+            admission.retain_native_cleanup_uncertainty(
+                plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+type SourceViewerInner =
+    plurx_core::adaptive_resources::runtime::direct_source::DirectSourceApplication<
+        SourceViewerPayload,
+    >;
+#[cfg(not(target_os = "linux"))]
+type SourceViewerInner = SourceViewerPayload;
+
+struct SourceViewerPayload {
     control_target_duration_ms: i64,
     control_hooks: control::SourceControlHookOwner,
     status_hooks: status::SourceStatusHookOwner,
@@ -601,9 +660,9 @@ struct SourceViewerInner {
     assignment: SourceDispatchAssignment,
     manager: std::sync::Weak<TranscodeManager>,
     gate: Arc<SourceProducerAuthority>,
-    /// Present only for a direct-play owner: the fenced file it serves. Such
-    /// an owner has no producer and never publishes an HLS Start.
-    direct: Option<Arc<direct::SourceDirectFile>>,
+    /// Immutable delivery kind remains available to cached Start/End replies
+    /// after the original actor's application alias has retired.
+    direct: bool,
     retirement_deadline: std::sync::OnceLock<Instant>,
     state: std::sync::Mutex<SourceViewerState>,
     changed: tokio::sync::Notify,
@@ -636,7 +695,23 @@ enum SourcePhysicalSettlement {
         SourcePreparationSettlements,
     ),
 }
+impl SourcePhysicalSettlement {
+    /// Original producer/preparation closure only. A Source SQL refusal is
+    /// separate; this never certifies another assignment or a lost native job.
+    fn matches(&self, assignment: &SourceDispatchAssignment) -> bool {
+        match self {
+            Self::NoProducer(preparations) => preparations.matches(assignment),
+            Self::Registered(receipt, preparations) => {
+                receipt.matches(assignment) && preparations.matches(assignment)
+            }
+        }
+    }
+}
 struct SourceViewerState {
+    // Only this redundant actor alias retires at the original joined worker's
+    // ticket handoff. Actual body/open/read aliases still own their application.
+    direct: Option<Arc<direct::SourceDirectApplication>>,
+    restart_admission: Option<SourceRestartAdmission>,
     backing: SourceBacking,
     native: Option<Arc<super::source_subtitles::SourceNativeTracks>>,
     /// The bounded probe evidence a copy was planned from. The master
@@ -672,6 +747,24 @@ pub(crate) struct SourceProcessedActivity {
     pub(crate) item_id: i64,
     pub(crate) started_unix: i64,
     pub(crate) reason: String,
+}
+
+/// Known requested inline actor payload and its identified Arc strong/weak
+/// words. This includes the actual kind/state/custody layout and padding;
+/// strings, allocator internals, Tokio/native and complete peaks are separate.
+#[cfg(target_os = "linux")]
+pub(super) fn source_actor_requested_bytes() -> usize {
+    std::mem::size_of::<SourceViewerInner>() + 2 * std::mem::size_of::<usize>()
+}
+
+impl SourceViewerPayload {
+    fn direct_file(&self) -> Option<Arc<direct::SourceDirectApplication>> {
+        self.state
+            .lock()
+            .expect("Source worker state")
+            .direct
+            .clone()
+    }
 }
 
 /// A waiter for one actual registered owner. Dropping this value cannot cancel
@@ -725,6 +818,15 @@ impl SourceResponseGuard {
             .get_or_init(|| Instant::now() + Duration::from_secs(305))
     }
     pub(crate) fn retirement_mode(&self) -> crate::sharing_connection_custody::DriverCloseMode {
+        #[cfg(target_os = "linux")]
+        if self
+            .owner
+            .direct_file()
+            .as_ref()
+            .is_some_and(|direct| !direct.admitted_unchanged())
+        {
+            return crate::sharing_connection_custody::DriverCloseMode::Revoke;
+        }
         if self
             .source
             .as_ref()
@@ -748,6 +850,15 @@ impl SourceResponseGuard {
     }
     pub(crate) async fn cancelled(&self) {
         loop {
+            #[cfg(target_os = "linux")]
+            if self
+                .owner
+                .direct_file()
+                .as_ref()
+                .is_some_and(|direct| !direct.admitted_unchanged())
+            {
+                return;
+            }
             if self.source.as_ref().held_and_changed().await {
                 return;
             }
@@ -800,7 +911,7 @@ impl SourceViewerActor {
         deadline: Instant,
     ) -> Result<crate::http::hls::StartResponse, SourceWorkerError> {
         // A direct owner has no HLS Start, status, control or resources.
-        if self.0.direct.is_some() {
+        if self.0.direct {
             return Err(SourceWorkerError::Unsupported);
         }
         loop {
@@ -897,7 +1008,7 @@ impl SourceViewerActor {
     /// unreadable without changing it.
     #[cfg(test)]
     pub(crate) fn source_path_for_test(&self) -> std::path::PathBuf {
-        match (&self.0.direct, self.growing_backing()) {
+        match (self.0.direct_file(), self.growing_backing()) {
             (Some(direct), _) => direct.path_for_test().to_path_buf(),
             (None, Some(backing)) => backing.file.path.clone(),
             (None, None) => panic!("a test source owner serves a file"),
@@ -1203,10 +1314,7 @@ impl SourceViewerActor {
         // growing segment wait does, so it is judged the same way: by whether
         // production advanced. Any other resource waits on no production,
         // and its deadline says nothing about the producer.
-        let segment = matches!(
-            resource.kind(),
-            SharingHlsResourceKind::Init | SharingHlsResourceKind::MediaSegment
-        );
+        let segment = resource.kind().media_object();
         #[cfg(unix)]
         let growing = match self.growing_backing().filter(|_| segment) {
             Some(backing) => {
@@ -1222,7 +1330,11 @@ impl SourceViewerActor {
         let frozen = self.growing_backing().is_none();
         #[cfg(not(unix))]
         let frozen = true;
-        let vod_segment = segment && self.0.direct.is_none() && frozen;
+        let vod_segment = segment && !self.0.direct && frozen;
+        let split_object = matches!(
+            resource.kind(),
+            SharingHlsResourceKind::ChildInit { .. } | SharingHlsResourceKind::ChildSegment { .. }
+        );
         let actor = self.clone();
         let resource = resource.clone();
         let job = tokio::spawn(Box::pin(async move {
@@ -1238,7 +1350,9 @@ impl SourceViewerActor {
                 // Lock-free: the timed-out read may still hold the range.
                 Err(self.deadline_refusal(backing.production.stalled_since(waited)))
             }
-            Err(_) if vod_segment => Err(LiveRefusal::terminal(SourceWorkerError::Deadline)),
+            Err(_) if vod_segment && !split_object => {
+                Err(LiveRefusal::terminal(SourceWorkerError::Deadline))
+            }
             Err(_) => Err(LiveRefusal::transient(SourceWorkerError::Deadline)),
         }
     }
@@ -1253,7 +1367,7 @@ impl SourceViewerActor {
         if Instant::now() >= deadline {
             return Err(LiveRefusal::transient(SourceWorkerError::Deadline));
         }
-        if self.0.direct.is_some() {
+        if self.0.direct {
             return Err(unsupported);
         }
         #[cfg(unix)]
@@ -1347,7 +1461,79 @@ impl SourceViewerActor {
             Arc::clone(&guard),
             Arc::clone(&self.0.resource_hooks),
         );
+        let split_master = if kind == SharingHlsResourceKind::Master
+            && !facts.response_owner.is_scalar_playlist()
+        {
+            manager
+                .vod
+                .continuous_master_before(&session_id, deadline)
+                .await
+        } else {
+            None
+        };
         let (payload, owner) = match kind {
+            SharingHlsResourceKind::Master if split_master.is_some() => {
+                let publication = split_master.expect("split master publication");
+                let presentation = publication.result.map_err(|_| pending)?.ok_or(ended)?;
+                let bytes = crate::http::hls::source_split_master(
+                    presentation,
+                    &facts.file,
+                    native.as_ref().and_then(|tracks| tracks.selected()),
+                    &native
+                        .as_ref()
+                        .map(|tracks| tracks.indexes())
+                        .unwrap_or_default(),
+                )
+                .map_err(|_| unsupported)?;
+                (SourceResourcePayload::Playlist(bytes), publication.owner)
+            }
+            SharingHlsResourceKind::ChildPlaylist { .. } => {
+                let (role, id) = resource.rendition().ok_or(unsupported)?;
+                let publication = manager
+                    .vod
+                    .child_playlist_before(&session_id, role, id, deadline)
+                    .await
+                    .ok_or(unsupported)?;
+                (
+                    SourceResourcePayload::Playlist(
+                        publication
+                            .result
+                            .map_err(|_| pending)?
+                            .ok_or(unsupported)?,
+                    ),
+                    publication.owner,
+                )
+            }
+            SharingHlsResourceKind::ChildInit { .. }
+            | SharingHlsResourceKind::ChildSegment { .. } => {
+                let (role, id) = resource.rendition().ok_or(unsupported)?;
+                let (kind, object) = resource.child_object().ok_or(unsupported)?;
+                let child = crate::vodserve::ChildMediaRequest {
+                    role: role.to_owned(),
+                    rendition: id.to_owned(),
+                    kind: kind.to_owned(),
+                    object: object.to_owned(),
+                };
+                let publication = manager
+                    .vod
+                    .source_child_segment_before(&session_id, &child, deadline, &custody)
+                    .await
+                    .ok_or(unsupported)?;
+                (
+                    SourceResourcePayload::File(
+                        publication
+                            .result
+                            .map_err(|error| match error {
+                                crate::vodserve::VodError::Pending { .. }
+                                | crate::vodserve::VodError::CapacityUnavailable { .. }
+                                | crate::vodserve::VodError::Busy(_) => pending,
+                                _ => ended,
+                            })?
+                            .ok_or(unsupported)?,
+                    ),
+                    publication.owner,
+                )
+            }
             SharingHlsResourceKind::Index | SharingHlsResourceKind::Video => {
                 // A playlist not yet published, or not readable this once.
                 let publication = manager.vod.playlist(&session_id).await.ok_or(pending)?;
@@ -1394,7 +1580,12 @@ impl SourceViewerActor {
                     .expect("Source copy presentation")
                     .presentation_probe
                     .clone();
-                let publication = manager.vod.playlist(&session_id).await.ok_or(pending)?;
+                let publication = if kind == SharingHlsResourceKind::Master {
+                    manager.vod.playlist(&session_id).await
+                } else {
+                    manager.vod.source_subtitle_timeline(&session_id).await
+                }
+                .ok_or(pending)?;
                 let video = publication.result.map_err(|_| pending)?;
                 let facts = manager.vod.hls_facts(&session_id).await.ok_or(ended)?;
                 if facts.file.id.to_string() != self.0.assignment.binding().file_id().as_str()
@@ -1487,7 +1678,8 @@ impl SourceViewerActor {
 
         // Detached observation survives waiter timeout only to settle actual
         // jobs; an expired request cannot extend authority or viewer activity.
-        // A VOD segment past its deadline ends the request, as it always has.
+        // Split readers can retry a projection deadline without ending the
+        // already-issued Source attachment.
         if Instant::now() >= deadline {
             return Err(
                 if matches!(
@@ -1531,7 +1723,11 @@ impl SourceViewerActor {
         }
         // Couple delivery liveness to current Source authority; the response
         // token is checked again immediately before its Local VOD touch.
-        let route = self.0.gate.renew_with(&self.0.assignment, &proof).await?;
+        let renewal = self.0.gate.renew_with(&self.0.assignment, &proof);
+        #[cfg(test)]
+        let renewal =
+            plurx_core::store::HiqliteAuthStore::validation_scope_resource_renewal(renewal);
+        let route = renewal.await?;
         if route.session_id != session_id
             || !manager
                 .vod
@@ -1576,43 +1772,53 @@ impl SourceProducerAuthority {
         ),
         SourceWorkerError,
     > {
-        let members = self
-            .source_members.observe()
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_store", "Source preparation refused"); SourceWorkerError::Unavailable })?
-            .ok_or_else(|| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_absent", "Source preparation refused"); SourceWorkerError::Unavailable })?;
-        if !self.ingress.assignment().same_identity(assignment) {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.assignment_identity", "Source preparation refused");
+        use plurx_core::sharing_source_sessions::SourcePreparationAuthorityRead;
+        if !self.ingress.assignment().same_identity(assignment)
+            || !self.preparation_scope.matches_assignment(assignment)
+        {
             return Err(SourceWorkerError::Conflict);
         }
-        let Some(permission) = self
-            .store
-            .refresh_source_ingress_admission(&self.ingress, &members)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
-        else {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_refused", "Source preparation refused"); return Err(SourceWorkerError::Unavailable);
-        };
-        permission
-            .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_freshness", "Source preparation refused"); SourceWorkerError::Unavailable })?;
-        let SourceWriteAuthorityRead::Ready(proof) = self
-            .store
-            .prepare_source_activation_authority(assignment, &self.master, &members)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.activation_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
-        else {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.activation_refused", "Source preparation refused"); return Err(SourceWorkerError::Unavailable);
-        };
-        if !self
-            .store
-            .authorize_source_media_preparation(&proof)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.preparation_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
-        {
-            tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.preparation_refused", "Source preparation refused"); return Err(SourceWorkerError::Unavailable);
+        // Initial claim/assignment and its HTTP activation observation remain
+        // upstream. This refresh covers only the retained generation-1 worker;
+        // its seed scope cannot extend the original claim or rotate credentials.
+        let mut refresh = self.preparation_scope.refresh();
+        for _ in 0..4 {
+            let members = self.source_members.observe().await
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_store", "Source preparation refused"); SourceWorkerError::Unavailable })?
+                .ok_or_else(|| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.members_absent", "Source preparation refused"); SourceWorkerError::Unavailable })?;
+            let Some(permission) = self.store.refresh_source_ingress_admission(&self.ingress, &members).await
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
+            else {
+                tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_refused", "Source preparation refused");
+                return Err(SourceWorkerError::Unavailable);
+            };
+            permission.validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.permission_freshness", "Source preparation refused"); SourceWorkerError::Unavailable })?;
+            match self.store.prepare_source_media_authority(&mut refresh, &self.master, &members).await
+                .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.authority_store", "Source preparation refused"); SourceWorkerError::Unresolved })?
+            {
+                SourcePreparationAuthorityRead::Ready(proof) => return Ok((proof, permission)),
+                // No new work was admitted by this exact assertion. The core
+                // refresh state requires a later benign same-floor heartbeat;
+                // it never retries assignment, registration or physical work.
+                SourcePreparationAuthorityRead::NoAdmission(phase) => {
+                    use plurx_core::sharing_source_sessions::SourcePreparationPhase;
+                    let stage = match phase {
+                        SourcePreparationPhase::Activation => "source_preparation.activation_refused",
+                        SourcePreparationPhase::Preparation => "source_preparation.preparation_refused",
+                    };
+                    tracing::debug!(target: "plurxd::transcode", stage, "Source preparation assertion refused; reobserve exact authority");
+                    continue;
+                }
+                SourcePreparationAuthorityRead::Capacity => return Err(SourceWorkerError::Unavailable),
+                SourcePreparationAuthorityRead::Unavailable => {
+                    tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.authority_refused", "Source preparation refused");
+                    return Err(SourceWorkerError::Unavailable);
+                }
+            }
         }
-        Ok((proof, permission))
+        tracing::warn!(target: "plurxd::transcode", stage = "source_preparation.heartbeat_attempts_exhausted", "Source preparation refused");
+        Err(SourceWorkerError::Unavailable)
     }
 
     /// A fence failure as a live refusal: an object proven changed or gone is
@@ -1704,9 +1910,9 @@ impl SourceProducerAuthority {
     /// The Store guard is optimistic: it pins the exact lease revision the
     /// proof observed. Status, resources, control and the actor heartbeat all
     /// renew the same session, so one renewal can lose the race to another by
-    /// this same owner. That is not a loss of authority. Re-observe the owned
-    /// route and retry against the newer lease; a refusal against an
-    /// unchanged lease, or any change of route identity, is a real refusal.
+    /// this same owner. A healthy heartbeat may also commit after the clock
+    /// was sampled for the SQL guard. Re-observe the exact route and retry
+    /// only with proof of a newer lease or a heartbeat on the same floor.
     async fn renew_with(
         &self,
         assignment: &SourceDispatchAssignment,
@@ -1733,7 +1939,9 @@ impl SourceProducerAuthority {
                 return Ok(route);
             }
             let current = self.current_owned(assignment).await?;
-            if !observed.renewed_by_same_owner(&current) {
+            if !observed.renewed_by_same_owner(&current)
+                && !observed.same_lease_after_heartbeat(&current)
+            {
                 tracing::warn!(target: "plurxd::transcode", stage = "source_owner.renew", error_class = "authority_changed_or_unchanged_refusal", "Source admission refused");
                 return Err(LiveRefusal::terminal(SourceWorkerError::Unavailable));
             }
@@ -1751,24 +1959,16 @@ impl SourceProducerAuthority {
         assignment: &SourceDispatchAssignment,
         proof: &plurx_core::sharing_source_sessions::SourceOwnedRouteAuthority,
     ) -> Result<Option<MediaSessionRoute>, LiveRefusal> {
-        let incarnation = assignment.binding().incarnation_id().to_string();
-        let route = self
-            .store
-            .media_session_route_by_incarnation(&incarnation)
-            .await
-            .map_err(|_| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.route", error_class = "store", "Source admission refused"); LiveRefusal::transient(SourceWorkerError::Unresolved) })?
-            .ok_or_else(|| { tracing::warn!(target: "plurxd::transcode", stage = "source_owner.route", error_class = "absent", "Source admission refused"); LiveRefusal::terminal(SourceWorkerError::Unavailable) })?;
+        // The owned observation already captured the exact renewal tuple. A second
+        // route read here could consume its five-second member-proof lifetime.
+        let renewal = proof
+            .renewal_snapshot_for(assignment)
+            .ok_or_else(|| LiveRefusal::terminal(SourceWorkerError::Unavailable))?;
         let now = crate::fragment_index_cluster::unix_ms();
         self.store
             .renew_source_media_session(
                 proof,
-                &MediaSessionRenewal {
-                    incarnation_id: incarnation,
-                    owner_epoch: route.owner_epoch,
-                    produced_playable_through_ms: route.produced_playable_through_ms,
-                    fetched_through_ms: route.fetched_through_ms,
-                    media_sequence: route.media_sequence,
-                },
+                &renewal,
                 now,
                 now.saturating_add(SOURCE_SESSION_LEASE_MS),
             )
@@ -1852,6 +2052,13 @@ impl TranscodeManager {
                 SourceWorkerError::Unavailable,
             ));
         }
+        // Replay borrows the original owner and its original restart admission.
+        if let Some(actor) = self.lookup_source_worker(&assignment) {
+            return Ok(actor);
+        }
+        let restart_admission = state.cluster.try_restart_admission().await.ok_or_else(|| {
+            SourceWorkerNoAdmission::refused(&assignment, SourceWorkerError::Unavailable)
+        })?;
         let registry_boot_id = state.sharing.accepted_drivers.boot_id();
         let mut registry = self.source_workers.entries.lock().expect("Source workers");
         if let Some(owner) = registry
@@ -1867,7 +2074,7 @@ impl TranscodeManager {
                 SourceWorkerError::Capacity,
             ));
         }
-        let owner = Arc::new(SourceViewerInner {
+        let owner = SourceViewerPayload {
             control_target_duration_ms: i64::from(match prepared.request().kind {
                 SessionKind::Copy { .. } => plurx_core::transcode::COPY_SEGMENT_MAX_SECS,
                 SessionKind::Transcode { .. } => plurx_core::transcode::SEGMENT_SECONDS,
@@ -1883,10 +2090,13 @@ impl TranscodeManager {
                 Arc::clone(&state.sharing.key),
                 registry_boot_id,
                 ingress,
+                activation.preparation_scope(),
             )),
             retirement_deadline: Default::default(),
-            direct: None,
+            direct: false,
             state: std::sync::Mutex::new(SourceViewerState {
+                direct: None,
+                restart_admission: Some(SourceRestartAdmission::new(restart_admission)),
                 backing: SourceBacking::ImmutableVod,
                 start: None,
                 retirement_requested: false,
@@ -1903,7 +2113,10 @@ impl TranscodeManager {
                 processed_activity: None,
             }),
             changed: tokio::sync::Notify::new(),
-        });
+        };
+        #[cfg(target_os = "linux")]
+        let owner = plurx_core::adaptive_resources::runtime::direct_source::DirectSourceApplication::untracked(owner);
+        let owner = Arc::new(owner);
         registry.push(Arc::clone(&owner));
         drop(registry);
         let actor = SourceViewerActor(Arc::clone(&owner));
@@ -1968,6 +2181,14 @@ impl TranscodeManager {
             return Err(SourceWorkerError::Unsupported);
         };
         let authority = owner.gate.current_preparation(&owner.assignment).await?;
+        // The index identity carries the census's retention decision, so it
+        // is measured first ([`crate::hevc_census::ensure_source_census`]).
+        Box::pin(crate::hevc_census::ensure_source_census(
+            self.store.as_ref(),
+            file,
+        ))
+        .await
+        .map_err(|_| SourceWorkerError::Unresolved)?;
         let stored_probe = self
             .store
             .source_index_probe_evidence(&authority)
@@ -1999,7 +2220,14 @@ impl TranscodeManager {
             .fragment_index(file.id, &identity)
             .await
             .map_err(|_| SourceWorkerError::Unresolved)?
-            .is_some()
+            .is_some_and(|index| {
+                video.retains_hevc_parameter_sets()
+                    || index
+                        .promotion
+                        .hevc_configuration
+                        .as_ref()
+                        .is_none_or(|proof| !proof.refusal_needs_reanalysis())
+            })
         {
             return Ok(());
         }
@@ -2048,7 +2276,7 @@ impl TranscodeManager {
                 .await
                 .map_err(|_| SourceWorkerError::Unavailable)?;
         owner.gate.current_preparation(&owner.assignment).await?;
-        if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
+        let refused_copy = if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
             // This scan read the held local source, not a peer's index. Bind
             // its original-header proof to the actual assigned physical node
             // before VOD copy admission can rely on it.
@@ -2061,17 +2289,14 @@ impl TranscodeManager {
                 .as_mut()
                 .ok_or(SourceWorkerError::Unsupported)?;
             proof.source_node_id = source_node_id.to_owned();
-            let verified = if video.retains_hevc_parameter_sets() {
-                // Retaining copies deliver changing parameter sets rather
-                // than deleting them; VOD does not require a constant proof.
-                proof.current_on_node(&object_version, source_node_id)
-            } else {
-                proof.permits_on_node(&object_version, source_node_id)
-            };
-            if !verified {
+            if !proof.current_on_node(&object_version, source_node_id) {
                 return Err(SourceWorkerError::Unsupported);
             }
-        }
+            !video.retains_hevc_parameter_sets()
+                && !proof.permits_on_node(&object_version, source_node_id)
+        } else {
+            false
+        };
         self.store
             .put_fragment_index(file.id, &index)
             .await
@@ -2080,6 +2305,9 @@ impl TranscodeManager {
             return Err(SourceWorkerError::Unavailable);
         }
         owner.gate.current_preparation(&owner.assignment).await?;
+        if refused_copy {
+            return Err(SourceWorkerError::Unsupported);
+        }
         Ok(())
     }
 
@@ -2139,6 +2367,68 @@ impl TranscodeManager {
         processed_work: &mut Option<super::source_preparation::SourceProcessedOperation>,
         processed_root: &mut Option<crate::vodserve::PreparedRootAdmission>,
     ) -> Result<Arc<crate::vodencode::Encoding>, SourceWorkerError> {
+        #[cfg(target_os = "linux")]
+        if let Some(operation) = work
+            .as_ref()
+            .filter(|operation| operation.uses_fixed_planning())
+        {
+            // A changed setting cannot convert an already selected original
+            // P into a second admission or the legacy native path on replay.
+            let snapshot = Arc::clone(
+                operation
+                    .fixed_snapshot()
+                    .map_err(|_| SourceWorkerError::Unavailable)?,
+            );
+            return self
+                .prepare_source_fixed_encoded_recipe(owner, prepared, &snapshot, deadline, work, 0)
+                .await;
+        }
+        #[cfg(target_os = "linux")]
+        if prepared.request().subtitle_burn.is_none()
+            && prepared.request().continuous_media.is_none()
+            && prepared.request().dv_processing_destination.is_none()
+            && !prepared.request().hdr10
+            && !prepared.native_subtitles().0
+            && self.pipeline == Pipeline::Cpu
+            && plurx_core::playback::hdr_route(prepared.file()).is_none()
+        {
+            let snapshot = Arc::new(
+                self.store
+                    .playback_planning_snapshot(prepared.file().id, &super::QUALITY_PLANNING_KEYS)
+                    .await
+                    .map_err(|_| SourceWorkerError::Unavailable)?
+                    .ok_or(SourceWorkerError::Unavailable)?,
+            );
+            if self.encoder_for_preference(
+                snapshot
+                    .settings
+                    .get(keys::HWACCEL)
+                    .map(String::as_str)
+                    .unwrap_or(""),
+            ) == Encoder::Software
+            {
+                // Measure this actual unpolled coordinator layout. Dropping
+                // this observation enters no work; the next future has the
+                // identical type and borrows the same registered operation.
+                let pending = self.prepare_source_fixed_encoded_recipe(
+                    owner, prepared, &snapshot, deadline, work, 0,
+                );
+                let frame_bytes = std::mem::size_of_val(&pending);
+                drop(pending);
+                // Selection commits to admitted P. A refusal/Unknown is never
+                // retried through the legacy source opener or native probe.
+                return self
+                    .prepare_source_fixed_encoded_recipe(
+                        owner,
+                        prepared,
+                        &snapshot,
+                        deadline,
+                        work,
+                        frame_bytes,
+                    )
+                    .await;
+            }
+        }
         let permit = self.admit_source_copy(deadline).await.inspect_err(|error| { tracing::warn!(target: "plurxd::transcode", stage = "source_encoded.probe_admission", error_class = ?error, "Source encoded preparation refused"); })?;
         let source =
             crate::fragment_index_cluster::open_source_playback_fence(prepared.file(), None)
@@ -2153,9 +2443,11 @@ impl TranscodeManager {
                     .ok()
                     .and_then(|ordinal| prepared.file().subtitle_streams.get(ordinal))
                     .ok_or(SourceWorkerError::Unsupported)?;
+                let burn = plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                    .map_err(|_| SourceWorkerError::Unsupported)?;
                 Some(super::source_preparation::SourceBurnAsk {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
+                    subtitle_index: burn.subtitle_index,
+                    bitmap: burn.bitmap,
                     runtime_dir: self.runtime_cache.clone(),
                 })
             }
@@ -2328,6 +2620,7 @@ impl TranscodeManager {
                     Some("vod_invalid_height") => "invalid_height",
                     Some("vod_audio_track_missing") => "audio_track_missing",
                     Some("vod_subtitle_track_missing") => "subtitle_track_missing",
+                    Some("vod_subtitle_undeliverable") => "subtitle_undeliverable",
                     Some("vod_subtitle_burn_unavailable") => "subtitle_burn_unavailable",
                     Some("vod_frame_cadence_unknown") => "frame_cadence_unknown",
                     Some("vod_decoder_plan_refused") => "decoder_plan_refused",
@@ -2347,6 +2640,139 @@ impl TranscodeManager {
                     SourceWorkerError::Unavailable
                 }
             })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn prepare_source_fixed_encoded_recipe(
+        &self,
+        owner: &Arc<SourceViewerInner>,
+        prepared: &crate::http::hls::PreparedSourcePlayback,
+        snapshot: &Arc<plurx_core::store::PlaybackPlanningSnapshot>,
+        deadline: Instant,
+        work: &mut Option<super::source_preparation::SourceProbeOperation>,
+        coordinator_frame_bytes: usize,
+    ) -> Result<Arc<crate::vodencode::Encoding>, SourceWorkerError> {
+        let refused = |error: String| {
+            tracing::warn!(target: "plurxd::transcode", stage = "source_encoded.fixed_planning", %error, "Source admitted software planning refused");
+            SourceWorkerError::Unavailable
+        };
+        let runtime = self
+            .resource_runtime
+            .as_ref()
+            .ok_or_else(|| refused("Source planning runtime is unavailable".into()))?;
+        if snapshot.file.id != prepared.file().id
+            || snapshot.file.path != prepared.file().path
+            || snapshot.file.size != prepared.file().size
+            || snapshot.file.mtime != prepared.file().mtime
+        {
+            return Err(refused("Source planning scanner binding changed".into()));
+        }
+        if work.is_none() {
+            let proof = owner.gate.current_preparation(&owner.assignment).await?;
+            if !prepared.matches_assignment(proof.assignment()) {
+                return Err(SourceWorkerError::Conflict);
+            }
+            runtime
+                .refresh_admission_capacity(deadline)
+                .await
+                .map_err(|error| {
+                    refused(format!("observing Source planning capacity: {error:?}"))
+                })?;
+            let requested = (|| -> Option<usize> {
+                super::adaptive_attempts::planning_snapshot_requested_heap_bytes(snapshot)?
+                    .checked_add(std::mem::size_of::<
+                        plurx_core::store::PlaybackPlanningSnapshot,
+                    >())?
+                    .checked_add(2 * std::mem::size_of::<usize>())?
+                    .checked_add(prepared.request().selected_finite_requested_heap_bytes()?)?
+                    .checked_add(super::source_preparation::fixed_source_requested_bytes())?
+                    .checked_add(coordinator_frame_bytes)?
+                    .checked_add(super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES)
+            })()
+            .ok_or_else(|| refused("Source planning requested capacity overflow".into()))?;
+            let request = super::adaptive_attempts::fixed_planning_request(
+                self,
+                snapshot,
+                prepared.fingerprint(),
+                requested,
+            )
+            .map_err(refused)?;
+            self.source_workers
+                .probe_hooks
+                .before_fixed_admission(runtime)
+                .map_err(refused)?;
+            // Synchronous P/M registration precedes the first native await.
+            // The operation slot survives a cancelled waiter and supplies its
+            // SAME original owner to replay and final Source cleanup.
+            match super::source_preparation::start_source_fixed_probe(
+                runtime,
+                request,
+                Arc::clone(snapshot),
+                proof.assignment().clone(),
+                deadline,
+            ) {
+                Ok(operation) => *work = Some(operation),
+                Err(failure) => {
+                    let (error, held) = failure.into_parts();
+                    // Only exact pre-reservation refusal leaves no P selector.
+                    // Generic constructor uncertainty stays in this SAME
+                    // existing operation slot and cannot settle Source SQL.
+                    *work = held;
+                    self.source_workers
+                        .probe_hooks
+                        .fixed_admission_refused(&error);
+                    return Err(refused(error));
+                }
+            }
+        }
+        let operation = work.as_ref().expect("registered Source planning operation");
+        if !operation.fixed_matches(&owner.assignment, prepared.fingerprint()) {
+            return Err(SourceWorkerError::Conflict);
+        }
+
+        self.source_workers
+            .probe_hooks
+            .fixed_native_registered(operation)
+            .await;
+        self.source_workers.probe_hooks.before_fixed_inputs().await;
+
+        drop(owner.gate.current_preparation(&owner.assignment).await?);
+        operation
+            .prepare_fixed_inputs(deadline)
+            .await
+            .map_err(refused)?;
+        self.source_workers.probe_hooks.before_fixed_collect().await;
+        drop(owner.gate.current_preparation(&owner.assignment).await?);
+        let report = operation.fixed_report(deadline).await.map_err(refused)?;
+        // Pure refinement consumes only immutable facts from this SAME M.
+        // It neither exports the SourceCell File nor repeats native discovery.
+        let refinement = self.resolve_adaptive_encoding_from_probe(
+            prepared.request(),
+            prepared.file(),
+            operation.fixed_snapshot().map_err(refused)?,
+            report,
+            None,
+        );
+        let refinement_frame = std::mem::size_of_val(&refinement);
+        let encoding = refinement.await.map_err(refused)?;
+        let requested = encoding
+            .requested_heap_bytes()
+            .and_then(|bytes| bytes.checked_add(refinement_frame))
+            .ok_or_else(|| refused("Source refined recipe capacity is unknown".into()))?;
+        if requested > super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES {
+            return Err(refused(
+                "Source refined recipe exceeds its explicit P-to-R allowance".into(),
+            ));
+        }
+        drop(owner.gate.current_preparation(&owner.assignment).await?);
+        // Only the original native receipts refund P. M/application aliases
+        // remain retained by this operation and every resulting Encoding.
+        operation
+            .finish_fixed_native(deadline)
+            .await
+            .map_err(refused)?;
+        self.source_workers.probe_hooks.after_evidence().await;
+        Ok(encoding)
     }
 
     async fn run_source_owner(
@@ -2630,7 +3056,7 @@ impl TranscodeManager {
                     return Err(SourceWorkerError::Unavailable);
                 }
                 startup_stage = "vod_commit";
-                Box::pin(self.vod.commit_source_vod(
+                let attached = Box::pin(self.vod.commit_source_vod(
                     reservation,
                     &session_id,
                     &owner.gate,
@@ -2644,6 +3070,17 @@ impl TranscodeManager {
                     .map_err(|_| SourceWorkerError::Unavailable)?;
                 if !physical.matches(&owner.assignment) {
                     return Err(SourceWorkerError::Conflict);
+                }
+                if prepared.request().split_audio {
+                    let projection_deadline = deadline
+                        .checked_sub(Duration::from_millis(500))
+                        .unwrap_or(deadline);
+                    Box::pin(
+                        self.vod
+                            .settle_source_vod_split(attached, projection_deadline),
+                    )
+                    .await
+                    .map_err(|_| SourceWorkerError::Unavailable)?;
                 }
                 let members = owner
                     .gate
@@ -2841,9 +3278,13 @@ impl TranscodeManager {
             owner.changed.notify_waiters();
             // A Store fault retains the actual owner and sealed physical
             // settlement evidence. Retry SQL without inventing a new producer.
+            let retry_delay = owner
+                .control_hooks
+                .settlement_retry_delay()
+                .unwrap_or(SOURCE_SETTLEMENT_RETRY);
             tokio::select! {
                 () = shutdown.cancelled() => break result,
-                () = tokio::time::sleep(SOURCE_SETTLEMENT_RETRY) => {}
+                () = tokio::time::sleep(retry_delay) => {}
             }
         };
         if let Err(fault) = settlement {
@@ -2856,6 +3297,41 @@ impl TranscodeManager {
                 reason = ?fault,
                 "Source owner left its settlement unresolved; the session lease sweep reclaims its row"
             );
+        }
+        // SQL failure leaves the row to its lease sweep; it is not evidence
+        // of unknown native work. Only matching ORIGINAL physical/preparation
+        // closure disarms this factory admission. Keep the existing body
+        // barrier even when SQL failed before reaching it.
+        // Preserve ingress-before-producer ordering on the normal path.
+        // If SQL prevented that path, still drive the original native owner
+        // now; a SQL error itself neither proves nor forbids native closure.
+        let native_cleanup = self
+            .settle_source_physical(owner, &mut reserved, &mut physical, &mut preparations)
+            .await;
+        let native_settled = native_cleanup.is_ok()
+            && physical
+                .as_ref()
+                .is_some_and(|proof| proof.matches(&owner.assignment));
+        if native_settled && (!owner.direct || !cfg!(target_os = "linux")) {
+            Self::wait_source_bodies(owner).await;
+            #[cfg(not(target_os = "linux"))]
+            drop(
+                owner
+                    .state
+                    .lock()
+                    .expect("Source worker state")
+                    .direct
+                    .take(),
+            );
+            if let Some(admission) = owner
+                .state
+                .lock()
+                .expect("Source worker state")
+                .restart_admission
+                .take()
+            {
+                admission.known_settled();
+            }
         }
         // The owner is finished either way. Its registry slot is not capacity
         // the stopped owner can still use.
@@ -2871,7 +3347,18 @@ impl TranscodeManager {
         }
         owner.changed.notify_waiters();
     }
-    async fn settle_source_owner(
+    async fn wait_source_bodies(owner: &Arc<SourceViewerInner>) {
+        loop {
+            let notification = owner.changed.notified();
+            tokio::pin!(notification);
+            notification.as_mut().enable();
+            if owner.state.lock().expect("Source worker state").bodies == 0 {
+                break;
+            }
+            notification.await;
+        }
+    }
+    async fn settle_source_physical(
         &self,
         owner: &Arc<SourceViewerInner>,
         reserved: &mut Option<crate::vodserve::ReservedSourceVodRendition>,
@@ -2923,17 +3410,23 @@ impl TranscodeManager {
                 });
             }
         }
-        if matches!(physical, Some(SourcePhysicalSettlement::Registered(receipt, _)) if !receipt.matches(&owner.assignment))
+        if !physical
+            .as_ref()
+            .is_some_and(|proof| proof.matches(&owner.assignment))
         {
             return Err(SourceSettlementFault::Mismatch);
         }
-        let preparations = match physical.as_ref().expect("Source physical settlement") {
-            SourcePhysicalSettlement::NoProducer(preparations)
-            | SourcePhysicalSettlement::Registered(_, preparations) => preparations,
-        };
-        if !preparations.matches(&owner.assignment) {
-            return Err(SourceSettlementFault::Mismatch);
-        }
+        Ok(())
+    }
+    async fn settle_source_owner(
+        &self,
+        owner: &Arc<SourceViewerInner>,
+        reserved: &mut Option<crate::vodserve::ReservedSourceVodRendition>,
+        physical: &mut Option<SourcePhysicalSettlement>,
+        preparations: &mut SourcePreparationSettlements,
+    ) -> Result<(), SourceSettlementFault> {
+        self.settle_source_physical(owner, reserved, physical, preparations)
+            .await?;
         let incarnation = owner.assignment.binding().incarnation_id().to_string();
         let route = self
             .store
@@ -2978,15 +3471,7 @@ impl TranscodeManager {
         } else {
             None
         };
-        loop {
-            let notification = owner.changed.notified();
-            tokio::pin!(notification);
-            notification.as_mut().enable();
-            if owner.state.lock().expect("Source worker state").bodies == 0 {
-                break;
-            }
-            notification.await;
-        }
+        Self::wait_source_bodies(owner).await;
         #[cfg(unix)]
         {
             let backing = owner
@@ -3009,7 +3494,15 @@ impl TranscodeManager {
                 }
             }
         }
-        let released = if let Some(terminal) = terminal {
+        // The negative test seam substitutes only the Store result BEFORE its
+        // write. Native/preparation closure and the body barrier above remain
+        // actual, and no committed release is rewritten as a failure.
+        let release_override = owner
+            .control_hooks
+            .settlement_result_override(physical.as_ref(), &owner.assignment);
+        let released = if let Some(result) = release_override {
+            result
+        } else if let Some(terminal) = terminal {
             self.store
                 .settle_source_terminal_worker(&owner.assignment, &terminal)
                 .await
@@ -3105,8 +3598,16 @@ fn source_native_presentation(
                 preserve_dolby_vision: facts.preserve_dolby_vision,
                 convert_dolby_vision: facts.convert_dolby_vision,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             probe,
+        );
+        let codecs = super::ladder::audio_delivery_hls_codecs(
+            codecs,
+            facts
+                .audio_delivery
+                .as_ref()
+                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
         );
         let context = HlsContext {
             codec_facts: Some(super::response::FrozenHlsCodecFacts::audio(

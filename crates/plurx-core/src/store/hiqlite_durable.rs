@@ -543,7 +543,7 @@ pub(super) async fn local_durable_digest(client: &TimedClient) -> Result<String,
                     output_height, audio_index, audio_offset_ms, subtitle_index, \
                     subtitle_language, subtitle_mode, state, phase, progress_millis, \
                     estimated_bytes, reserved_bytes, actual_bytes, duration_ms, error_code, \
-                    error_message, created_at, updated_at, last_access_at, expires_at) AS value \
+                    error_message, created_at, updated_at, last_access_at, expires_at, subtitle_cache_identity) AS value \
              FROM offline_packages ORDER BY id",
         )
         .await?,
@@ -1542,6 +1542,7 @@ struct OfflinePackageRow {
     output_height: Option<i64>,
     subtitle_index: Option<i64>,
     subtitle_language: Option<String>,
+    subtitle_cache_identity: Option<String>,
     subtitle_mode: String,
     state: String,
     phase: String,
@@ -1582,6 +1583,7 @@ impl From<&mut Row<'_>> for OfflinePackageRow {
             output_height: row.get("output_height"),
             subtitle_index: row.get("subtitle_index"),
             subtitle_language: row.get("subtitle_language"),
+            subtitle_cache_identity: row.get("subtitle_cache_identity"),
             subtitle_mode: row.get("subtitle_mode"),
             state: row.get("state"),
             phase: row.get("phase"),
@@ -1624,6 +1626,7 @@ impl From<OfflinePackageRow> for OfflinePackage {
             output_height: row.output_height,
             subtitle_index: row.subtitle_index,
             subtitle_language: row.subtitle_language,
+            subtitle_cache_identity: row.subtitle_cache_identity,
             subtitle_mode: row.subtitle_mode,
             state: row.state,
             phase: row.phase,
@@ -1647,7 +1650,7 @@ const PACKAGE_COLS: &str = "id, request_id, user_id, file_id, node_id, source_pa
     effective_rate_control, target_height, audio_index, audio_offset_ms, \
     output_width, output_height, subtitle_index, subtitle_language, subtitle_mode, state, \
     phase, progress_millis, estimated_bytes, reserved_bytes, actual_bytes, duration_ms, \
-    error_code, error_message, created_at, updated_at, last_access_at, expires_at, audio_recipe";
+    error_code, error_message, created_at, updated_at, last_access_at, expires_at, audio_recipe, subtitle_cache_identity";
 
 fn package_cols(alias: &str) -> String {
     PACKAGE_COLS
@@ -1688,6 +1691,14 @@ fn same_request(existing: &OfflinePackage, requested: &NewOfflinePackage) -> boo
         && existing.audio_offset_ms == requested.audio_offset_ms
         && existing.subtitle_index == requested.subtitle_index
         && existing.subtitle_language == requested.subtitle_language
+        && existing
+            .subtitle_cache_identity
+            .as_deref()
+            .unwrap_or(crate::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY)
+            == requested
+                .subtitle_cache_identity
+                .as_deref()
+                .unwrap_or(crate::domain::EMBEDDED_SUBTITLE_CACHE_IDENTITY)
         && existing.subtitle_mode == requested.subtitle_mode
         && existing.estimated_bytes == requested.estimated_bytes
         && existing.reserved_bytes == requested.reserved_bytes
@@ -1861,21 +1872,21 @@ impl OfflinePackageStore for HiqliteAuthStore {
                     audio_offset_ms, output_width, output_height, subtitle_index, \
                     subtitle_language, subtitle_mode, state, phase, progress_millis, \
                     estimated_bytes, reserved_bytes, created_at, updated_at, last_access_at, \
-                    expires_at, audio_recipe) \
+                    expires_at, audio_recipe, subtitle_cache_identity) \
                  SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-                    $15, $16, $17, 'queued', 'waiting_for_encoder', 0, $18, $19, $20, $20, $20, $21, $22 \
+                    $15, $16, $17, 'queued', 'waiting_for_encoder', 0, $18, $19, $20, $20, $20, $21, $22, $23 \
                  WHERE NOT EXISTS (SELECT 1 FROM offline_packages \
                      WHERE user_id = $3 AND request_id = $2) \
-                   AND $23 > 0 \
-                   AND (SELECT COUNT(*) FROM offline_packages WHERE user_id = $3) < $23 \
-                   AND $19 >= 0 AND $24 >= $19 \
+                   AND $24 > 0 \
+                   AND (SELECT COUNT(*) FROM offline_packages WHERE user_id = $3) < $24 \
+                   AND $19 >= 0 AND $25 >= $19 \
                    AND (SELECT COALESCE(SUM(COALESCE(actual_bytes, reserved_bytes)), 0) \
                      FROM offline_packages WHERE user_id = $3 \
-                       AND state IN ('queued', 'preparing', 'ready')) <= $24 - $19 \
-                   AND $25 >= $19 \
+                       AND state IN ('queued', 'preparing', 'ready')) <= $25 - $19 \
+                   AND $26 >= $19 \
                    AND (SELECT COALESCE(SUM(COALESCE(actual_bytes, reserved_bytes)), 0) \
                      FROM offline_packages WHERE node_id = $5 \
-                       AND state IN ('queued', 'preparing', 'ready')) <= $25 - $19 \
+                       AND state IN ('queued', 'preparing', 'ready')) <= $26 - $19 \
                    {tombstone_clause} \
                  RETURNING id, request_id, user_id, file_id, node_id, source_path, \
                     source_size, source_mtime, recipe_hash, claim_generation, \
@@ -1884,7 +1895,7 @@ impl OfflinePackageStore for HiqliteAuthStore {
                     audio_offset_ms, output_width, output_height, subtitle_index, \
                     subtitle_language, subtitle_mode, state, phase, progress_millis, \
                     estimated_bytes, reserved_bytes, actual_bytes, duration_ms, error_code, \
-                    error_message, created_at, updated_at, last_access_at, expires_at, audio_recipe"
+                    error_message, created_at, updated_at, last_access_at, expires_at, audio_recipe, subtitle_cache_identity"
         );
         validate_sql(&sql)?;
         for attempt in 0..2 {
@@ -1916,6 +1927,7 @@ impl OfflinePackageStore for HiqliteAuthStore {
                         now,
                         package.expires_at,
                         package.audio_recipe.as_deref(),
+                        package.subtitle_cache_identity.as_deref(),
                         max_rows_per_user,
                         max_bytes_per_user,
                         max_bytes_global
@@ -2253,7 +2265,7 @@ impl OfflinePackageStore for HiqliteAuthStore {
                     audio_offset_ms, output_width, output_height, subtitle_index, \
                     subtitle_language, subtitle_mode, state, phase, progress_millis, \
                     estimated_bytes, reserved_bytes, actual_bytes, duration_ms, error_code, \
-                    error_message, created_at, updated_at, last_access_at, expires_at, audio_recipe";
+                    error_message, created_at, updated_at, last_access_at, expires_at, audio_recipe, subtitle_cache_identity";
         validate_sql(sql)?;
         let rows = self
             .client()

@@ -255,9 +255,153 @@ pub async fn setup(
     }))
 }
 
+/// Copy cleanup reasons and reserved charge from the same retained runtime role.
+/// These diagnostics confer no closure or settlement authority.
+#[derive(Serialize)]
+pub struct CopyCleanupHoldDto {
+    pub preparation_id: uuid::Uuid,
+    pub graph_id: Option<uuid::Uuid>,
+    pub reason_code: &'static str,
+    pub reason: &'static str,
+    pub held_resources: plurx_core::adaptive_resources::ResourceVector,
+}
+
+#[cfg(target_os = "linux")]
+fn copy_cleanup_holds(
+    runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
+) -> Option<Vec<CopyCleanupHoldDto>> {
+    use plurx_core::adaptive_resources::runtime::copy_vod::CopyCleanupHoldReason;
+    Some(
+        runtime
+            .copy_cleanup_holds()?
+            .into_iter()
+            .map(|hold| {
+                let (reason_code, reason) = match hold.reason {
+                    CopyCleanupHoldReason::UncertainLaunch => {
+                        ("uncertain_launch", "Process launch outcome is unknown")
+                    }
+                    CopyCleanupHoldReason::PoisonedTerminal => {
+                        ("poisoned_terminal", "Parser terminal record is unavailable")
+                    }
+                    CopyCleanupHoldReason::LostTaskTerminal => {
+                        ("lost_task_terminal", "Parser terminal result is missing")
+                    }
+                    CopyCleanupHoldReason::AbandonedTask => (
+                        "abandoned_task",
+                        "Parser task did not finish with a known result",
+                    ),
+                    CopyCleanupHoldReason::FailedPipeClose => {
+                        ("failed_pipe_close", "Pipe closure could not be confirmed")
+                    }
+                    CopyCleanupHoldReason::FailedSourceClose => (
+                        "failed_source_close",
+                        "Source closure could not be confirmed",
+                    ),
+                    CopyCleanupHoldReason::FailedParserKill => (
+                        "failed_parser_kill",
+                        "Child termination is pending another cleanup attempt",
+                    ),
+                    CopyCleanupHoldReason::UnboundRootIdentity => (
+                        "unbound_root_identity",
+                        "Process identity could not be bound to custody",
+                    ),
+                    CopyCleanupHoldReason::TerminalIdentityMismatch => (
+                        "terminal_identity_mismatch",
+                        "Parser start and terminal records disagree",
+                    ),
+                    CopyCleanupHoldReason::ValidationRejected => (
+                        "validation_rejected",
+                        "Copy cleanup records could not be validated",
+                    ),
+                };
+                CopyCleanupHoldDto {
+                    preparation_id: hold.preparation_id,
+                    graph_id: hold.graph_id,
+                    reason_code,
+                    reason,
+                    held_resources: hold.held_resources,
+                }
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn copy_cleanup_holds(
+    _runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
+) -> Option<Vec<CopyCleanupHoldDto>> {
+    None
+}
+
+/// Node-local ownership and service diagnostics for the selected playback paths.
+/// Absence or failure carries no physical accounting evidence.
+#[derive(Serialize)]
+pub struct ResourceOwnershipDto {
+    pub state: &'static str,
+    pub scope: &'static str,
+    pub unreconciled_custody: Option<bool>,
+    pub accounting: Option<plurx_core::adaptive_resources::LedgerSnapshot>,
+    pub history: Option<plurx_core::resource_history::HistoryDiagnostics>,
+    pub planning: Option<plurx_core::adaptive_resources::runtime::PlanningOwnershipDiagnostics>,
+    pub copy_cleanup: Option<Vec<CopyCleanupHoldDto>>,
+    /// Active admitted local Linux file bodies. Slack describes the original
+    /// per-read deadline. A service row carries no cleanup authority.
+    pub local_direct_service: Option<Vec<plurx_core::resource_observation::ServiceObservation>>,
+}
+impl ResourceOwnershipDto {
+    fn read(state: &AppState) -> Self {
+        let scope = "selected_linux_owned_playback";
+        let Some(runtime) = state.resource_runtime.as_ref() else {
+            return Self {
+                state: "not_installed",
+                scope,
+                unreconciled_custody: None,
+                accounting: None,
+                history: None,
+                planning: None,
+                copy_cleanup: None,
+                local_direct_service: None,
+            };
+        };
+        let unreconciled_custody = Some(runtime.has_unreconciled_custody());
+        #[cfg(target_os = "linux")]
+        let local_direct_service = state.transcode.local_direct_service(Instant::now());
+        #[cfg(not(target_os = "linux"))]
+        let local_direct_service = None;
+        match runtime.accounting() {
+            Ok(accounting) => Self {
+                state: "available",
+                scope,
+                unreconciled_custody,
+                accounting: Some(accounting),
+                history: runtime.history_diagnostics(),
+                planning: runtime.planning_ownership_diagnostics(),
+                copy_cleanup: copy_cleanup_holds(runtime),
+                local_direct_service,
+            },
+            Err(_) => Self {
+                state: "accounting_unavailable",
+                scope,
+                unreconciled_custody,
+                accounting: None,
+                history: runtime.history_diagnostics(),
+                planning: runtime.planning_ownership_diagnostics(),
+                copy_cleanup: copy_cleanup_holds(runtime),
+                local_direct_service,
+            },
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct SystemDto {
     pub platform: &'static str,
+    /// Measured effective constraints where supported. An unset limit is the
+    /// machine's own (MemTotal, fs.nr_open); only containment that cannot be
+    /// read is tagged Unknown.
+    pub resource_limits: plurx_core::resource_limits::EffectiveLimits,
+    pub resource_graphs: plurx_core::process::observation::ManagedGraphSnapshot,
+    pub resource_ownership: ResourceOwnershipDto,
     pub application_executable: Option<String>,
     pub runtime_location: Option<String>,
     pub graphics_devices: Vec<plurx_core::transcode::GraphicsDevice>,
@@ -453,6 +597,9 @@ pub async fn system_info(
     let executable = std::env::current_exe().ok();
     Ok(Json(SystemDto {
         platform: std::env::consts::OS,
+        resource_limits: plurx_core::resource_limits::snapshot(),
+        resource_graphs: plurx_core::process::observation::managed_graphs(),
+        resource_ownership: ResourceOwnershipDto::read(&state),
         application_executable: executable.as_ref().map(|path| path.display().to_string()),
         runtime_location: executable
             .as_ref()
@@ -623,11 +770,12 @@ pub async fn library_shape(
 
 /// Measure every library's storage and record the result on `state`.
 ///
-/// Shared by the boot task and the admin re-run so there is one definition of
-/// what "the storage numbers" are. Roots come from the library table rather
+/// Runs only when an admin asks (`remeasure_storage`), never at start: it
+/// reads media from every root without a source lease, so it must not run
+/// unattended beside playback. Roots come from the library table rather
 /// than from a config path: what matters is the storage plurx will actually
 /// read media from, which is exactly the set of paths libraries point at.
-pub async fn probe_storage(state: AppState, sustained_secs: f64) {
+async fn probe_storage(state: AppState, sustained_secs: f64) {
     let roots: Vec<std::path::PathBuf> = match state.store.list_libraries().await {
         Ok(libs) => libs.into_iter().flat_map(|l| l.paths).collect(),
         Err(e) => {
@@ -660,8 +808,7 @@ pub async fn probe_storage(state: AppState, sustained_secs: f64) {
 pub struct StorageQuery {
     /// Seconds of continuous reading, per mount, on top of the quick probe.
     /// Absent or `0` is the quick probe alone. This costs real I/O — seconds
-    /// × the read rate × the number of mounts — so it is opt-in and never
-    /// happens at boot.
+    /// × the read rate × the number of mounts — so it is opt-in.
     #[serde(default)]
     pub sustained: Option<f64>,
 }
@@ -2633,6 +2780,19 @@ pub struct SettingsDto {
     /// meets the number.
     pub transcode_max_hw_sessions: i64,
     pub transcode_software_pool_threads: i64,
+    /// Background (maintenance) source readers for each library root; default 2.
+    /// One more reader per root is reserved for live demand.
+    pub source_readers_per_root: i64,
+    /// Per-root overrides keyed by `<library_id>/<uppercase-hex-root-path>`.
+    pub source_readers_root_overrides: std::collections::BTreeMap<String, i64>,
+    /// Explicit aggregate caps per mapped storage domain. An absent domain is unlimited.
+    pub storage_domain_source_readers: std::collections::BTreeMap<String, i64>,
+    /// Stored request/provenance, not the defaults resolved by the two legacy
+    /// numeric fields. Reading never initializes or rewrites a mode.
+    pub transcode_capacity_settings: plurx_core::resource_settings::ResourceSettings,
+    /// None means provenance guards cannot be verified. No adaptive typed
+    /// write is allowed, while ordinary legacy playback remains available.
+    pub transcode_capacity_revision: Option<i64>,
     /// App-managed offline preparation has a separate reservation budget from
     /// the opportunistic playback cache above.
     pub offline_enabled: bool,
@@ -2721,6 +2881,7 @@ async fn settings_dto(
         SettingsDtoSource::View => state.applied.settings_snapshot().await?.values,
         SettingsDtoSource::Authority => Arc::new(state.store.settings_snapshot().await?),
     };
+    let capacity_snapshot = state.store.resource_capacity_snapshot().await?;
     let setting = |key: &str| settings.get(key).cloned();
     let decoder_health_requested =
         setting(keys::DECODER_HEALTH_QUALIFIED_ARTIFACTS).as_deref() == Some("1");
@@ -2840,6 +3001,9 @@ async fn settings_dto(
         setting(keys::MAX_HW_SESSIONS),
         crate::admission::DEFAULT_MAX_HW_SESSIONS,
     );
+    let source_readers_per_root = crate::source_custody::capacity::readers_per_root(&settings);
+    let source_readers_root_overrides = crate::source_custody::capacity::root_overrides(&settings);
+    let storage_domain_source_readers = crate::source_custody::capacity::domain_readers(&settings);
     let transcode_software_pool_threads = transcode_stored(
         setting(keys::SW_POOL_THREADS),
         crate::admission::software_budget(),
@@ -3112,6 +3276,21 @@ async fn settings_dto(
         playback_display_mode_match,
         transcode_max_hw_sessions,
         transcode_software_pool_threads,
+        source_readers_per_root,
+        source_readers_root_overrides,
+        storage_domain_source_readers,
+        transcode_capacity_settings: {
+            let mut values = capacity_snapshot.as_ref().map_or_else(
+                || settings.as_ref().clone(),
+                |snapshot| snapshot.values.clone(),
+            );
+            if capacity_snapshot.is_none() {
+                values.remove(keys::MAX_HW_SESSIONS_PROVENANCE);
+                values.remove(keys::SW_POOL_THREADS_PROVENANCE);
+            }
+            plurx_core::resource_settings::ResourceSettings::from_snapshot(&values)
+        },
+        transcode_capacity_revision: capacity_snapshot.map(|snapshot| snapshot.revision),
         offline_enabled,
         offline_max_gb,
         offline_max_gb_per_user,
@@ -3256,6 +3435,27 @@ pub async fn get_settings(
     State(state): State<AppState>,
 ) -> Result<Json<SettingsDto>, ApiError> {
     Ok(Json(settings_dto(&state, SettingsDtoSource::View).await?))
+}
+
+/// PUT /api/v1/settings/transcode-capacity. Separate transaction boundary:
+/// a stale capacity form cannot partially commit unrelated settings.
+pub async fn update_resource_capacity(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Json(update): Json<plurx_core::resource_settings::CapacityUpdate>,
+) -> Result<Json<SettingsDto>, ApiError> {
+    let snapshot = state.store.resource_capacity_snapshot().await?.ok_or_else(|| ApiError::Conflict("resource provenance schema unavailable; ordinary legacy playback remains supported".into()))?;
+    update
+        .validate(&snapshot)
+        .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+    if !state.store.put_resource_capacity(&update).await? {
+        return Err(ApiError::Conflict(
+            "resource limits changed; reload before choosing a mode".into(),
+        ));
+    }
+    Ok(Json(
+        settings_dto(&state, SettingsDtoSource::Authority).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -3418,6 +3618,12 @@ pub struct UpdateSettings {
     /// stored rather than what this API would have accepted.
     pub transcode_max_hw_sessions: Option<i64>,
     pub transcode_software_pool_threads: Option<i64>,
+    /// Background source readers per library root, 1-16; default 2.
+    pub source_readers_per_root: Option<i64>,
+    /// Per-root overrides, 1-16; `null` returns the root to the cluster default.
+    pub source_readers_root_overrides: Option<std::collections::BTreeMap<String, Option<i64>>>,
+    /// Explicit aggregate per-domain caps, 1-16; `null` removes the cap.
+    pub storage_domain_source_readers: Option<std::collections::BTreeMap<String, Option<i64>>>,
     pub offline_enabled: Option<bool>,
     pub offline_max_gb: Option<i64>,
     pub offline_max_gb_per_user: Option<i64>,
@@ -3557,6 +3763,9 @@ impl UpdateSettings {
             || self.playback_display_mode_match.is_some()
             || self.transcode_max_hw_sessions.is_some()
             || self.transcode_software_pool_threads.is_some()
+            || self.source_readers_per_root.is_some()
+            || self.source_readers_root_overrides.is_some()
+            || self.storage_domain_source_readers.is_some()
             || self.offline_enabled.is_some()
             || self.offline_max_gb.is_some()
             || self.offline_max_gb_per_user.is_some()
@@ -3994,6 +4203,80 @@ pub async fn update_settings(
                 )));
             }
         }
+    }
+    // Per-root defaults/overrides are the primary capacity controls. Saves
+    // never stop an active reader; lower limits apply as leases finish.
+    let readers_range = crate::source_custody::capacity::READERS_RANGE;
+    let reader_id = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let mut source_reader_values: Vec<(String, String)> = Vec::new();
+    if let Some(value) = req.source_readers_per_root {
+        if !readers_range.contains(&value) {
+            return Err(ApiError::BadRequest(
+                "source_readers_per_root must be between 1 and 16".into(),
+            ));
+        }
+        source_reader_values.push((
+            keys::JOB_SOURCE_READERS_PER_ROOT.to_owned(),
+            value.to_string(),
+        ));
+    }
+    let needs_root_inventory = req
+        .source_readers_root_overrides
+        .as_ref()
+        .is_some_and(|overrides| overrides.values().any(|value| value.is_some()));
+    let known_root_ids = if needs_root_inventory {
+        Some(
+            crate::source_custody::capacity::root_inventory(&state.store.list_libraries().await?)
+                .into_iter()
+                .map(|root| root.id)
+                .collect::<std::collections::BTreeSet<_>>(),
+        )
+    } else {
+        None
+    };
+    if let Some(overrides) = &req.source_readers_root_overrides {
+        for (id, value) in overrides {
+            let valid_id = crate::source_custody::capacity::valid_root_id(id);
+            let exists = known_root_ids
+                .as_ref()
+                .is_some_and(|known| known.contains(id));
+            if !valid_id
+                || value.is_some_and(|value| !readers_range.contains(&value))
+                || (value.is_some() && !exists)
+            {
+                return Err(ApiError::BadRequest(
+                    "source_readers_root_overrides: ids must be canonical existing roots and values are 1-16 or null".into(),
+                ));
+            }
+            source_reader_values.push((
+                format!("{}{}", keys::JOB_ROOT_SOURCE_READERS_PREFIX, id),
+                value.map(|value| value.to_string()).unwrap_or_default(),
+            ));
+        }
+    }
+    if let Some(overrides) = &req.storage_domain_source_readers {
+        for (id, value) in overrides {
+            if !reader_id(id) || value.is_some_and(|value| !readers_range.contains(&value)) {
+                return Err(ApiError::BadRequest(
+                    "storage_domain_source_readers: ids are 1-64 of [A-Za-z0-9._-] and values are 1-16 or null".into(),
+                ));
+            }
+            source_reader_values.push((
+                format!("{}{}", keys::JOB_DOMAIN_SOURCE_READERS_PREFIX, id),
+                value.map(|value| value.to_string()).unwrap_or_default(),
+            ));
+        }
+    }
+    if source_reader_values.len() > 256 {
+        return Err(ApiError::BadRequest(
+            "at most 256 source reader limits per save".into(),
+        ));
     }
     let stream_readrate = if let Some(raw) = req.stream_readrate.as_deref() {
         let parsed: f64 = raw
@@ -4747,17 +5030,30 @@ pub async fn update_settings(
             .collect::<Vec<_>>();
         state.store.put_settings(&borrowed).await?;
     }
-    let capacity_values = [
-        (keys::MAX_HW_SESSIONS, req.transcode_max_hw_sessions),
-        (keys::SW_POOL_THREADS, req.transcode_software_pool_threads),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| value.map(|value| (key, value.to_string())))
-    .collect::<Vec<_>>();
+    let capacity_values = if req.transcode_max_hw_sessions.is_some()
+        || req.transcode_software_pool_threads.is_some()
+    {
+        plurx_core::resource_settings::legacy_capacity_patch(
+            &state.store.settings_snapshot().await?,
+            req.transcode_max_hw_sessions,
+            req.transcode_software_pool_threads,
+            crate::admission::DEFAULT_MAX_HW_SESSIONS as i64,
+            crate::admission::software_budget() as i64,
+        )
+    } else {
+        Vec::new()
+    };
     if !capacity_values.is_empty() {
         let borrowed = capacity_values
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
+            .collect::<Vec<_>>();
+        state.store.put_settings(&borrowed).await?;
+    }
+    if !source_reader_values.is_empty() {
+        let borrowed = source_reader_values
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect::<Vec<_>>();
         state.store.put_settings(&borrowed).await?;
     }
@@ -6704,13 +7000,34 @@ fn render_store_metrics(view: StoreMetricsView) -> String {
         "# HELP plurx_background_resource_reservations Unexpired shared admission reservations.\n\
          # TYPE plurx_background_resource_reservations gauge\n\
          plurx_background_resource_reservations{{resource_class=\"source_io\"}} {}\n\
-         # HELP plurx_background_source_recovery_pending Source owners still holding capacity well after their authority lapsed (the expiry sweep is not running).\n\
+         # HELP plurx_background_source_recovery_pending Source leases still present 180 s after their expiry (the lease sweep is not running).\n\
          # TYPE plurx_background_source_recovery_pending gauge\n\
          plurx_background_source_recovery_pending {}\n\
          # HELP plurx_background_legacy_pending Sealed legacy interests awaiting bounded import.\n\
          # TYPE plurx_background_legacy_pending gauge\n\
          plurx_background_legacy_pending {}\n",
         sample.background_jobs.source_io_reservations, sample.background_jobs.source_recovery_pending, sample.background_jobs.legacy_pending,
+    ));
+    out.push_str(
+        "# HELP plurx_source_leases This node's source leases (readers of original media) by holder kind.\n\
+         # TYPE plurx_source_leases gauge\n",
+    );
+    for (kind, count) in plurx_core::store::background_jobs::SOURCE_LEASE_KINDS
+        .iter()
+        .zip(sample.background_jobs.source_leases)
+    {
+        // Every Store gauge here is this node's (the scrape target names it).
+        out.push_str(&format!("plurx_source_leases{{kind=\"{kind}\"}} {count}\n"));
+    }
+    out.push_str(&format!(
+        "# HELP plurx_source_readers_per_root_default Configured default maintenance readers per source root.\n\
+         # TYPE plurx_source_readers_per_root_default gauge\n\
+         plurx_source_readers_per_root_default {}\n\
+         # HELP plurx_source_lease_schema_version Source lease schema: 2 expanded (v1 objects kept for older binaries), 3 contracted.\n\
+         # TYPE plurx_source_lease_schema_version gauge\n\
+         plurx_source_lease_schema_version {}\n",
+        sample.background_jobs.source_readers_per_root,
+        sample.background_jobs.source_lease_schema_version,
     ));
     let analysis = sample.analysis;
     out.push_str(
@@ -6907,6 +7224,8 @@ pub(crate) async fn metrics(
         crate::state::fragment_index_validation_prometheus() + &super::browse::detail_projection_prometheus(),
         crate::subtitle_source::prometheus() + &crate::background_jobs::prometheus() + &crate::background_jobs::analysis_reconcile::prometheus() + &crate::state::analysis_completed_prometheus(&state.node_id) + &state.clock.prometheus() + &crate::source_custody::launch_prometheus(),
     );
+    let process_metrics =
+        process_metrics + &super::shared_source_playback::source_start_refusals_prometheus();
     let analysis_runtime_metrics = state.analysis.prometheus(&state.node_id);
     let live_tv_metrics = state.live_tv.prometheus();
     let backup_metrics = state.backup.prometheus();
@@ -6951,7 +7270,9 @@ pub(crate) async fn metrics(
         build = crate::version::BUILD,
         // The takeover statics, then this node's route-cache instrumentation
         // (C-07 M5): atomics on the coordinator, so no lock and no Store read.
-        takeover_metrics = crate::media_sessions::prometheus() + &state.route_cache.prometheus(),
+        takeover_metrics = crate::media_sessions::prometheus()
+            + &state.route_cache.prometheus()
+            + &crate::media_pool::prometheus_remote_placements(),
         control_metrics = crate::playback_control::prometheus(),
         playback_metrics = crate::telemetry::prometheus(),
         availability_metrics = crate::availability::prometheus(),

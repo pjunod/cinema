@@ -14,7 +14,7 @@ Install the package (see [Packaging](#packaging)), or run it from a checkout wit
 clients/linux-player/plurx-player 'plurx-player://play?server=http%3A%2F%2Fmedia1%3A8096&code=CODE'
 ```
 
-`man plurx-player` covers the options, the URL and the files below. `--mpv PATH` picks the mpv binary; otherwise it uses `/usr/bin/mpv` when executable, then `mpv` on `PATH`. `PLURX_PLAYER_MPV` selects an override when `--mpv` is absent. An old `/usr/lib/plurx-player/bin/mpv` is never selected implicitly. `--ca FILE` adds a CA for a server with a private certificate, because Python uses the system CA store rather than Chrome's; the path is remembered for that server.
+`man plurx-player` covers the options, the URL and the files below. `--mpv PATH` picks the mpv binary, followed by the `PLURX_PLAYER_MPV` environment override. By default the player uses the installed Cinema Jellyfin wrapper at `/usr/lib/plurx/cinema-jellyfin/mpv` when system mpv can load Cinema's FFmpeg libraries. If the wrapper is missing or incompatible, it tries `/usr/bin/mpv`, then `mpv` on `PATH`. `--ca FILE` adds a CA for a server with a private certificate. Python uses the system CA store, and the path is remembered for that server.
 
 The package (`debian/`, see below) installs the code under `/usr/lib/plurx-player`, the launcher as `/usr/bin/plurx-player`, and `plurx-player.desktop` with `MimeType=x-scheme-handler/plurx-player;`. dpkg's `update-desktop-database` trigger registers the scheme. There is deliberately no `xdg-mime` call in `postinst`: that runs as root and would edit root's associations, not the user's.
 
@@ -166,6 +166,12 @@ bundled executable through dpkg's normal obsolete-file handling. The source
 package has one launcher orig tarball plus the Debian tarball; historical
 renderer patches and CPU controls remain source only. `SHA256SUMS` covers the
 binary and source artifacts; `.buildinfo` records the build environment.
+
+A Debian changelog update merged to Forgejo main builds and verifies the
+package there. The workflow attaches the binary, Debian source, checksums
+and build information to `plurx-player-deb-<version>` for the project APT
+publisher. The release identifies the source commit. Reusing a version
+with different bytes fails the release job.
 
 Verification checks checksums (including a negative self-test), lintian,
 installation, package ownership/file list, scheme registration, default binary,

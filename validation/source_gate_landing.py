@@ -14,6 +14,7 @@ import subprocess
 import sys
 import zipfile
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as r
 from validation import qualification
@@ -36,7 +37,7 @@ JOB_NAMES = {
 def require_manual_workflow(workflow):
     from validation import source_gate_repair as continuation
 
-    r.require(workflow is not None and hashlib.sha256(workflow).hexdigest()
+    r.require(workflow is not None and hashlib.sha256(mirror_guard.historical_recipe(workflow)).hexdigest()
               in {WORKFLOW_SHA256, continuation.WORKFLOW_SHA256},
               'Unreviewed manual source-gate workflow')
 
@@ -83,8 +84,9 @@ def require_unchanged_worker_inputs(candidate, base, prior, root):
     identities = [worker_input_identity(tree) for tree in trees]
     r.require(identities[0] == identities[1] == identities[2],
               'Worker controller proof source changed and requires actual current qualification')
-    recipes = [nextest.projected_main_workflow(tree.text('.github/workflows/main-fast-lane.yml').encode())
-               for tree in trees]
+    path = '.forgejo/workflows/main-fast-lane.yml'
+    recipes = [nextest.projected_main_workflow(
+        tree.text(mirror_guard.git_workflow_path(tree.commit, path, root)).encode()) for tree in trees]
     r.require(recipes[0] == recipes[1] == recipes[2], 'Worker proof invocation recipe changed')
     return retention.digest(json.dumps(identities[0], sort_keys=True).encode())
 
@@ -261,8 +263,9 @@ def verify(api, number, head, main, root, run_id):
     paperwork_env = {**environment, 'GITHUB_RUN_ID': str(run_id)}
     r.require(paperwork == expected_paperwork(api, pull, binding, paperwork_env, root),
               'Current PR paperwork/body/title evidence differs')
+    workflow_path = mirror_guard.git_workflow_path(head, '.forgejo/workflows/ci.yml', root)
     environment.update(GITHUB_RUN_ID=str(run_id),
-        GITHUB_WORKFLOW_REF=repo['full_name'] + '/.github/workflows/ci.yml@refs/heads/' + branch,
+        GITHUB_WORKFLOW_REF=f"{repo['full_name']}/{workflow_path}@refs/heads/{branch}",
         PLURX_PROMOTION_BINDING=json.dumps(binding), PLURX_SOURCE_GATE_PAPERWORK=json.dumps(paperwork))
     tree = subprocess.check_output(['git', '-C', str(root), 'rev-parse', head + '^{tree}'], text=True).strip()
     r.require(qualification.build_receipt(environment, record['jobs'], head, tree) == record,

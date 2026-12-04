@@ -8931,6 +8931,10 @@ pub enum Response {
     },
     ProcessResources {
         resources: ProcessResourceCount,
+        /// The Raft stream ledger read with `resources`, for pairing.
+        raft_connections: Vec<hiqlite::RaftConnectionCount>,
+        /// The database Raft leader this node saw when it sampled.
+        raft_leader: Option<u64>,
     },
     ArtworkFenceApply {
         setting: bool,
@@ -10967,6 +10971,7 @@ async fn handle_request(
                 audio_offset_ms: 0,
                 subtitle_index: None,
                 subtitle_language: None,
+                subtitle_cache_identity: None,
                 subtitle_mode: "none".to_owned(),
                 estimated_bytes: 700,
                 reserved_bytes: 900,
@@ -11530,9 +11535,15 @@ async fn handle_request(
         Request::RecoveryStatus => Ok(Response::RecoveryStatus {
             status: transport_recovery::recovery_runtime_status(client).await?,
         }),
-        Request::ProcessResources => Ok(Response::ProcessResources {
-            resources: transport_recovery::process_resources(client)?,
-        }),
+        Request::ProcessResources => {
+            let (resources, raft_connections, raft_leader) =
+                transport_recovery::process_resources(client).await?;
+            Ok(Response::ProcessResources {
+                resources,
+                raft_connections,
+                raft_leader,
+            })
+        }
         Request::ForceCompaction {
             ref phase,
             ref background,
@@ -12734,6 +12745,7 @@ async fn seed_offline_removal_work(
             audio_offset_ms: 0,
             subtitle_index: None,
             subtitle_language: None,
+            subtitle_cache_identity: None,
             subtitle_mode: "none".to_owned(),
             estimated_bytes: 700,
             reserved_bytes: 900,
@@ -12886,6 +12898,7 @@ async fn seed_offline_work_during_removal(
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 700,
         reserved_bytes: 900,
@@ -13503,6 +13516,7 @@ async fn exercise(store: &HiqliteAuthStore, ordinal: u64) -> Result<()> {
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 700,
         reserved_bytes: 900,

@@ -43,8 +43,6 @@ use plurx_core::store::background_jobs_library::{
 use plurx_core::store::background_jobs_resources::StorageDomainMapping;
 use plurx_core::store::Store;
 use std::path::PathBuf;
-#[cfg(feature = "hiqlite-contract-tests")]
-use std::sync::Arc;
 
 /// Queue lease length from `background_jobs.rs` (`JOB_LEASE_MS`), pinned so
 /// an expiry example cannot silently drift with the constant.
@@ -369,6 +367,13 @@ async fn bound_scan(
 #[tokio::test]
 async fn formal_publication_live_bound_insertion_commits_and_cancellation_orders_around_commit() {
     for_each_backend(|store, backend| async move {
+        // Every scenario claims on one node and each earlier scenario's lease
+        // still charges its 60 s grace; this contract is about publication
+        // ownership, not source capacity.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
         for scenario in ["live", "cancel_before", "takeover_before", "cancel_after"] {
             let now = unix_now_ms();
             let library_id = create_library(store.as_ref(), &format!("formal-{scenario}")).await;
@@ -1203,7 +1208,7 @@ mod replicated {
         install, Acknowledgement, InsertionAttempt, InsertionSeam,
     };
     use plurx_core::store::{HiqliteAuthStore, PublicationFence, PublicationStore};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// Error text production reports when a replicated reply never arrives
     /// (`hiqlite.rs`, `REPLICATED_STORE_TIMEOUT`); the seam's `Lose` maps to

@@ -1,7 +1,8 @@
 //! Content-addressed fragment-index blobs, source attestation, and peer hydration.
 
 use std::collections::HashMap;
-use std::io::SeekFrom;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -69,6 +70,7 @@ const SAMPLE_DOMAIN: &[u8] = b"plurx/source-attestation/sampled-v1\0";
 /// node re-attests — two seconds now, rather than the forty-three minutes
 /// that made this change necessary — and the upsert replaces the row. Move
 /// this token whenever [`SAMPLE_DOMAIN`] or the extent layout moves.
+#[cfg(any(windows, test))]
 const ATTESTATION_REGIME: &str = "s1";
 
 /// The byte ranges a sampled digest covers, ascending, as `(offset, len)`.
@@ -177,12 +179,109 @@ pub(crate) struct AttestedSource {
     pub(crate) observation: FragmentIndexSourceObservation,
 }
 
+pub(crate) enum SourceHandle {
+    Legacy(std::fs::File),
+    #[cfg(unix)]
+    #[expect(
+        dead_code,
+        reason = "The held-source cluster-index handoff is not wired to the finite direct-source lease yet. Preserve the move-only original lease variant; reopening by path cannot replace its native ownership."
+    )]
+    Retained(plurx_core::adaptive_resources::runtime::RetainedSourceLease),
+}
+
+impl Deref for SourceHandle {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Legacy(file) => file,
+            #[cfg(unix)]
+            Self::Retained(lease) => lease.file(),
+        }
+    }
+}
+
+impl From<std::fs::File> for SourceHandle {
+    fn from(file: std::fs::File) -> Self {
+        Self::Legacy(file)
+    }
+}
+
+impl AsRef<std::fs::File> for SourceHandle {
+    fn as_ref(&self) -> &std::fs::File {
+        self
+    }
+}
+
+impl Read for SourceHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut file = self.as_ref();
+        Read::read(&mut file, buffer)
+    }
+}
+
+impl Seek for SourceHandle {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let mut file = self.as_ref();
+        Seek::seek(&mut file, position)
+    }
+}
+
+impl Read for &SourceHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut file = (**self).as_ref();
+        Read::read(&mut file, buffer)
+    }
+}
+
+impl Seek for &SourceHandle {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let mut file = (**self).as_ref();
+        Seek::seek(&mut file, position)
+    }
+}
+
 pub(crate) struct SourceFence {
-    pub(crate) handle: std::fs::File,
+    pub(crate) handle: SourceHandle,
     object_version: String,
 }
 
 impl SourceFence {
+    #[cfg(unix)]
+    #[expect(
+        dead_code,
+        reason = "The cluster-index reader still enters through legacy source fences; the retained-source handoff is not connected. Preserve its exact original-lease identity guard rather than substitute a path reopen."
+    )]
+    pub(crate) fn from_retained(
+        lease: plurx_core::adaptive_resources::runtime::RetainedSourceLease,
+        expected_object_version: &str,
+    ) -> Result<Self, String> {
+        let metadata = lease
+            .file()
+            .metadata()
+            .map_err(|error| format!("stating retained source descriptor: {error}"))?;
+        let object_version =
+            plurx_core::source_identity::SourceIdentity::from_metadata(&metadata).render_s1();
+        if object_version != expected_object_version {
+            return Err("retained source changed after cluster index resolution".to_owned());
+        }
+        Ok(Self {
+            handle: SourceHandle::Retained(lease),
+            object_version,
+        })
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> usize {
+        self.object_version.capacity()
+    }
+
     /// Preserve an existing descriptor capability when a probe has no separate
     /// attestation argument. Parent callers still enforce their original key.
     pub(crate) fn clone_current_held(source: &std::fs::File) -> Result<Self, String> {
@@ -216,7 +315,7 @@ impl SourceFence {
             return Err("held source identity changed before AVIO input".into());
         }
         Ok(Self {
-            handle,
+            handle: SourceHandle::Legacy(handle),
             object_version: version,
         })
     }
@@ -229,7 +328,13 @@ impl SourceFence {
     /// opening /dev/fd/N duplicates its seek offset, unlike Linux procfs.
     /// Reopen by name only after checking the complete held object identity.
     pub(crate) async fn reopen(&self, file: &MediaFile) -> Result<Self, String> {
-        open_source_fence(file, Some(&self.object_version)).await
+        match &self.handle {
+            SourceHandle::Legacy(_) => open_source_fence(file, Some(&self.object_version)).await,
+            #[cfg(unix)]
+            SourceHandle::Retained(_) => Err(
+                "retained source requires a predeclared independent finite source copy".to_owned(),
+            ),
+        }
     }
 
     /// [`Self::reopen`], saying whether its failure can pass.
@@ -536,18 +641,66 @@ pub(crate) async fn open_source_fence_classified(
     file: &MediaFile,
     expected_object_version: Option<&str>,
 ) -> Result<SourceFence, SourceFenceError> {
+    // Observe the existing legacy open/fstat as one original retained job.
+    // Its File AND metadata remain in that job/result carrier if this waiter
+    // disappears. Known results disarm only this private observation.
+    let mut observation = SourceOpenObservation {
+        keeper: plurx_core::process::bounded::original_keeper(),
+        native_result_observed: false,
+    };
+    let path = file.path.clone();
+    #[cfg(test)]
+    let after_open = PLAYBACK_OPEN_AFTER_OPEN
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    #[cfg(test)]
+    let after_metadata = LEGACY_OPEN_AFTER_METADATA
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    // The open and its fstat reach the media server, so the admitted job
+    // holds a media I/O slot for them (media_io; A-0A22BF6A).
+    let media_slot = plurx_core::media_io::slot().await;
+    let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
+        let _media_slot = media_slot;
+        // Unix legacy reopening intentionally follows links. Playback's
+        // separate no-follow policy must not replace this existing policy.
+        #[cfg(unix)]
+        let source = opened(&path, std::fs::File::open(&path)).map_err(|error| {
+            SourceFenceError::from_open(format!("opening {}: {error}", path.display()), &error)
+        })?;
+        #[cfg(windows)]
+        let source = opened(
+            &path,
+            plurx_core::fs_secure::open_read_nofollow_blocking(&path),
+        )
+        .map_err(|error| {
+            SourceFenceError::from_open(format!("opening {}: {error}", path.display()), &error)
+        })?;
+        #[cfg(test)]
+        if let Some(after_open) = after_open {
+            after_open(&source);
+        }
+        let metadata = source.metadata().map_err(|error| {
+            #[cfg(unix)]
+            let context = format!("fstat {}: {error}", path.display());
+            #[cfg(windows)]
+            let context = format!("stating {}: {error}", path.display());
+            SourceFenceError::Unreachable(context)
+        })?;
+        #[cfg(test)]
+        if let Some(after_metadata) = after_metadata {
+            after_metadata(&source, &metadata);
+        }
+        Ok::<_, SourceFenceError>((source, metadata))
+    })
+    .await
+    .map_err(|error| {
+        SourceFenceError::Unreachable(format!("opening source task failed: {error}"))
+    })?;
+    observation.native_result_observed = true;
+    let (source, metadata) = native_result?;
     #[cfg(unix)]
     {
-        let source =
-            opened(&file.path, tokio::fs::File::open(&file.path).await).map_err(|error| {
-                SourceFenceError::from_open(
-                    format!("opening {}: {error}", file.path.display()),
-                    &error,
-                )
-            })?;
-        let metadata = source.metadata().await.map_err(|error| {
-            SourceFenceError::Unreachable(format!("fstat {}: {error}", file.path.display()))
-        })?;
         let object_version = object_version(&metadata).map_err(SourceFenceError::Changed)?;
         if let Some(expected) = expected_object_version {
             scanner_identity_matches(&metadata, file).map_err(SourceFenceError::Changed)?;
@@ -558,26 +711,12 @@ pub(crate) async fn open_source_fence_classified(
             }
         }
         Ok(SourceFence {
-            handle: source.into_std().await,
+            handle: source.into(),
             object_version,
         })
     }
     #[cfg(windows)]
     {
-        let path = file.path.clone();
-        let source = tokio::task::spawn_blocking(move || {
-            plurx_core::fs_secure::open_read_nofollow_blocking(&path)
-        })
-        .await
-        .map_err(|error| {
-            SourceFenceError::Unreachable(format!("opening source task failed: {error}"))
-        })?
-        .map_err(|error| {
-            SourceFenceError::from_open(format!("opening {}: {error}", file.path.display()), &error)
-        })?;
-        let metadata = plurx_core::media_io::fstat(&source).map_err(|error| {
-            SourceFenceError::Unreachable(format!("stating {}: {error}", file.path.display()))
-        })?;
         scanner_identity_matches(&metadata, file).map_err(SourceFenceError::Changed)?;
         let object_version =
             windows_object_version(&source).map_err(SourceFenceError::Unreachable)?;
@@ -587,10 +726,46 @@ pub(crate) async fn open_source_fence_classified(
             ));
         }
         Ok(SourceFence {
-            handle: source,
+            handle: source.into(),
             object_version,
         })
     }
+}
+
+// This observes only whether the original opener returned its native result.
+// Its absence is uncertainty, never a no-acquisition or physical-close fact.
+struct SourceOpenObservation {
+    keeper: Option<std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
+    native_result_observed: bool,
+}
+impl Drop for SourceOpenObservation {
+    fn drop(&mut self) {
+        if self.native_result_observed {
+            return;
+        }
+        let Some(keeper) = &self.keeper else {
+            return;
+        };
+        keeper.retain_uncertainty(
+            plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+        );
+        tracing::debug!("original source opener result unobserved; cleanup remains unknown");
+    }
+}
+
+#[cfg(test)]
+type PlaybackOpenAfterOpen = std::sync::Arc<dyn Fn(&std::fs::File) + Send + Sync>;
+#[cfg(test)]
+type LegacyOpenAfterMetadata =
+    std::sync::Arc<dyn Fn(&std::fs::File, &std::fs::Metadata) + Send + Sync>;
+#[cfg(test)]
+tokio::task_local! {
+    // Per-call fixture gate AFTER the actual native open, inside the SAME
+    // blocking job. No production hook/frame field or replacement opener.
+    static PLAYBACK_OPEN_AFTER_OPEN: PlaybackOpenAfterOpen;
+    // Distinct fixture phase after the SAME worker's actual fstat. It can
+    // gate a real returning File/Metadata result, never certify its disposal.
+    static LEGACY_OPEN_AFTER_METADATA: LegacyOpenAfterMetadata;
 }
 
 /// Source playback always checks the scanner facts and refuses link traversal.
@@ -610,16 +785,62 @@ pub(crate) async fn open_source_playback_fence_classified(
     file: &MediaFile,
     expected_object_version: Option<&str>,
 ) -> Result<SourceFence, SourceFenceError> {
+    open_source_playback_fence_with_queue_deadline(file, expected_object_version, None).await
+}
+
+pub(crate) async fn open_source_playback_fence_with_queue_deadline(
+    file: &MediaFile,
+    expected_object_version: Option<&str>,
+    queue_deadline: Option<tokio::time::Instant>,
+) -> Result<SourceFence, SourceFenceError> {
+    // Install observation BEFORE the existing job starts. A deadline/Stop can
+    // discard its JoinHandle but cannot release the same admitted keeper from
+    // its actual queued input, worker, or unclaimed File result.
+    let mut observation = SourceOpenObservation {
+        keeper: plurx_core::process::bounded::original_keeper(),
+        native_result_observed: false,
+    };
     let path = file.path.clone();
-    let source = plurx_core::media_io::blocking(move || {
-        opened(
+    #[cfg(test)]
+    let after_open = PLAYBACK_OPEN_AFTER_OPEN
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    // The open reaches the media server, so the admitted job holds a media
+    // I/O slot for it (media_io; A-0A22BF6A). The slot is taken before the
+    // job so a queued open holds no blocking thread.
+    let media_slot = match queue_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(deadline, plurx_core::media_io::slot()).await {
+                Ok(slot) => slot,
+                Err(_) => {
+                    // The queued caller expired before launching the native job.
+                    observation.native_result_observed = true;
+                    return Err(SourceFenceError::Unreachable(
+                        "Source file open queue deadline elapsed".into(),
+                    ));
+                }
+            }
+        }
+        None => plurx_core::media_io::slot().await,
+    };
+    let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
+        let _media_slot = media_slot;
+        let source = opened(
             &path,
             plurx_core::fs_secure::open_read_nofollow_blocking(&path),
-        )
+        )?;
+        #[cfg(test)]
+        if let Some(after_open) = after_open {
+            after_open(&source);
+        }
+        Ok::<_, std::io::Error>(source)
     })
     .await
-    .map_err(|_| SourceFenceError::Unreachable("Source file open task failed".to_owned()))?
-    .map_err(|error| {
+    .map_err(|_| SourceFenceError::Unreachable("Source file open task failed".to_owned()))?;
+    // Disarm ONLY this lost-result observation. Neither a known native error
+    // nor a returned File proves FD closure or clears any prior Unknown.
+    observation.native_result_observed = true;
+    let source = native_result.map_err(|error| {
         SourceFenceError::from_open(
             "Source file cannot be opened without following links".to_owned(),
             &error,
@@ -643,7 +864,7 @@ pub(crate) async fn open_source_playback_fence_classified(
         ));
     }
     Ok(SourceFence {
-        handle: source,
+        handle: source.into(),
         object_version,
     })
 }
@@ -1571,13 +1792,9 @@ pub(crate) fn source_still_matches(
 }
 
 fn scanner_identity_matches(metadata: &std::fs::Metadata, file: &MediaFile) -> Result<(), String> {
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
-        .unwrap_or(0);
-    if metadata.len() != file.size.max(0) as u64 || modified != file.mtime {
+    if !plurx_core::source_identity::SourceIdentity::scanner_matches(
+        metadata, file.size, file.mtime,
+    ) {
         return Err("source no longer matches the scanner's size/mtime identity".to_owned());
     }
     Ok(())
@@ -1593,16 +1810,16 @@ fn object_version(metadata: &std::fs::Metadata) -> Result<String, String> {
 /// The one rendering of a stat-named source object, shared by the attesting
 /// paths and item detail's observation-based lookup.
 fn stat_object_version(object: &crate::availability::StatObject) -> String {
-    format!(
-        "{ATTESTATION_REGIME}:{}:{}:{}:{}:{}:{}:{}",
+    plurx_core::source_identity::SourceIdentity::from_fields(
         object.dev,
         object.ino,
         object.size,
         object.mtime,
         object.mtime_nsec,
         object.ctime,
-        object.ctime_nsec
+        object.ctime_nsec,
     )
+    .render_s1()
 }
 
 /// What [`inspect_copy_source`] would answer, from a stat the caller already
@@ -1708,7 +1925,7 @@ fn pipeline_digest_for_transform(
     transform: Option<&str>,
 ) -> String {
     let mut args = plurx_core::transcode::copy_index_pipe_args(file, video);
-    if video.dolby_vision_refit().is_none() {
+    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
         args.push(format!(
             "{{plurx-copy-landing-clock:{}}}",
             plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
@@ -1741,6 +1958,16 @@ fn pipeline_digest_for_transform(
             args.push(format!("{{plurx-dv-refit-digest:{}}}", hex::encode(digest)));
             args.push("{plurx-dv-refit-cadence:1}".into());
         }
+    }
+    if let Some(digest) = video.hdr10plus_generated() {
+        args.push(format!(
+            "{{plurx-output-transform:{}}}",
+            crate::fragindex::HDR10PLUS_GENERATED_TRANSFORM_REVISION
+        ));
+        args.push(format!(
+            "{{plurx-hdr10plus-generated:{}}}",
+            hex::encode(digest)
+        ));
     }
     cluster_fragment_index_pipeline_digest(engine_sha256, &args)
         .expect("the engine probe always returns a SHA-256 digest")
@@ -1925,6 +2152,11 @@ pub(crate) fn unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod legacy_opener;
+    #[cfg(unix)]
+    mod timed_opener;
+
     /// An awaited source check runs on the bounded media pool, not on the
     /// runtime worker that awaits it (A-0A22BF6A).
     ///
@@ -1945,10 +2177,7 @@ mod tests {
                 .expect("fence"),
         );
 
-        let mut held = Vec::with_capacity(plurx_core::media_io::MEDIA_IO_CONCURRENCY);
-        for _ in 0..plurx_core::media_io::MEDIA_IO_CONCURRENCY {
-            held.push(plurx_core::media_io::slot().await);
-        }
+        let held = plurx_core::media_io::hold_every_slot().await;
         let awaited = tokio::spawn({
             let fence = std::sync::Arc::clone(&fence);
             async move { fence.unchanged().await }
@@ -1974,7 +2203,6 @@ mod tests {
             .expect("check task");
         assert!(unchanged, "an untouched source is unchanged");
     }
-
     /// The refusal has to say which component moved, because the three things
     /// it covers need opposite responses and the sentence in front of it —
     /// "source changed" — is only true for one of them.

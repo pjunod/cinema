@@ -1877,6 +1877,7 @@ printf '%s\n' '{}'
     .expect("checked control receipt");
     let payloads = vec![digest(&bytes)];
     let runtime = Arc::new(crate::vodencode::dv_runtime::RuntimeRecipe {
+        adaptive_terminal: std::sync::OnceLock::new(),
         tools: Arc::new(crate::vodencode::dv_runtime::ToolSet::lifecycle_fixture(
             backend,
         )),
@@ -1904,6 +1905,7 @@ printf '%s\n' '{}'
         runtime_cache: root.path().join("runtime"),
         shader_cache: Arc::new(crate::test_tempdir().expect("shader cache")),
         prepared: std::sync::Mutex::new(None),
+        verified_output_grid: None,
         window_run: Default::default(),
         failure_episode: digest(b"lifecycle failure"),
         preparation_budget: Duration::from_secs(5),
@@ -1914,9 +1916,17 @@ printf '%s\n' '{}'
     resources.hardware_slot = true;
     resources.cpu_threads = 15;
     let mut encoding = crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
+        #[cfg(target_os = "linux")]
+        planning_metadata: None,
+        #[cfg(target_os = "linux")]
+        placement_request_digest: None,
         source_object_version: source.object_version().to_owned(),
         source_clock: runtime.source_clock,
         shared_audio: None,
+        #[cfg(unix)]
+        prepared_truehd: None,
         dv_processing: DvSelection::Selected(Box::new(selected_plan)),
         dv_runtime: Some(runtime),
         plan,
@@ -1993,6 +2003,8 @@ printf '%s\n' '{}'
     let session_id = uuid::Uuid::new_v4().to_string();
     let request = SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         continuous_media: None,
         quality_catalog: None,

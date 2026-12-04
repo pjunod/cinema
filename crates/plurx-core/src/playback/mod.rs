@@ -21,13 +21,15 @@ pub mod desired;
 pub mod dv_provenance;
 pub mod enhancement;
 pub mod geometry;
+pub mod hdr10plus_rows;
 pub mod hdr_devices;
 pub mod intent;
+pub mod picture;
 use crate::transcode::OutputGrade;
 pub use audio::{resolve_audio, AudioAction, AudioDelivery, AudioRoute, AudioSink, DownmixMatrix};
 pub use caps::{
     DeviceCaps, LearnedLimit, LegacyCaps, Transfer, VideoCaps, DECODER_COMPACTION_CONTRACT,
-    MAX_CLIENT_DECODER_ENTRIES,
+    HLS_SPLIT_AV_TRANSPORT, MAX_CLIENT_DECODER_ENTRIES,
 };
 pub use desired::{
     DesiredCodec, DesiredDynamicRange, DesiredQuality, DesiredSelection, DesiredSubtitles,

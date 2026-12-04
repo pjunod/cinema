@@ -43,6 +43,7 @@ pub(super) async fn playlist_local_before(
         return prepared_master_playlist_response_local_before(
             state,
             session,
+            query.acquisition_start_ms,
             playlist_deadline,
             request_deadline,
         )
@@ -115,19 +116,12 @@ pub(super) async fn playlist_local_before(
         )
         .await;
     }
-    let (context, file, owner) = session_file(state, session, playlist_deadline).await?;
-    let context =
-        exact_hls_context_before(state, session, context, &owner, playlist_deadline).await?;
-    let deadline = response_publication_deadline_before(request_deadline);
-    let response = playlist_response(master_playlist(&file, query.subtitle, &context).into_bytes());
-    complete_buffered_response_before(
+    master_playlist_response_local_before(
         state,
         session,
-        &owner,
-        crate::transcode::MediaResponsePublication::generation_metadata("master-playlist"),
-        true,
-        response,
-        deadline,
+        query,
+        playlist_deadline,
+        request_deadline,
     )
     .await
 }
@@ -175,6 +169,34 @@ pub(super) async fn master_playlist_response_local_before(
     playlist_deadline: Instant,
     request_deadline: Instant,
 ) -> Result<Response, ApiError> {
+    native_master_local_before(
+        state,
+        session,
+        query,
+        None,
+        playlist_deadline,
+        request_deadline,
+    )
+    .await
+}
+
+async fn native_master_local_before(
+    state: &AppState,
+    session: &str,
+    query: PlaylistQuery,
+    prepared: Option<&PreparedSubtitleCatalog>,
+    playlist_deadline: Instant,
+    request_deadline: Instant,
+) -> Result<Response, ApiError> {
+    let split_master = |presentation, file: &MediaFile| match prepared {
+        Some(catalog) => {
+            let media = catalog
+                .media(file)
+                .ok_or("prepared subtitle catalog changed")?;
+            render_split_master(presentation, media)
+        }
+        None => split_master_with_subtitles(presentation, file, query.subtitle, None),
+    };
     if let Some(answer) = tokio::time::timeout_at(
         tokio::time::Instant::from_std(playlist_deadline),
         state
@@ -206,12 +228,14 @@ pub(super) async fn master_playlist_response_local_before(
             .await?;
             return Err(vod_resurrection_unavailable());
         };
-        let file = state
+        let mut file = state
             .transcode
             .vod_file_for_owner(&owner)
             .ok_or_else(vod_resurrection_unavailable)?;
-        let bytes = continuous_master_with_subtitles(bytes, &file, query.subtitle)
-            .map_err(ApiError::Internal)?;
+        if prepared.is_none() && !owner.has_original_subtitle_catalog() {
+            omit_unbound_downloaded_subtitles(&mut file);
+        }
+        let bytes = split_master(bytes, &file).map_err(ApiError::Internal)?;
         return complete_buffered_response_before(
             state,
             session,
@@ -226,11 +250,11 @@ pub(super) async fn master_playlist_response_local_before(
         )
         .await;
     }
-    let (context, file, owner) = session_file(state, session, playlist_deadline).await?;
-    let context =
-        exact_hls_context_before(state, session, context, &owner, playlist_deadline).await?;
-    let deadline = response_publication_deadline_before(request_deadline);
-    let native_split = if query.diagnostic.is_none() {
+    let (context, mut file, owner) = session_file(state, session, playlist_deadline).await?;
+    if prepared.is_none() && !owner.has_original_subtitle_catalog() {
+        omit_unbound_downloaded_subtitles(&mut file);
+    }
+    let native_split = if query.diagnostic.is_none() || !owner.allows_rolling_scalar() {
         state
             .transcode
             .native_split_master(session, playlist_deadline)
@@ -238,23 +262,50 @@ pub(super) async fn master_playlist_response_local_before(
     } else {
         None
     };
-    if let Some(ids) = native_split {
-        let bytes = native_split_master_text(&file, &context, &ids);
-        let bytes = continuous_master_with_subtitles(bytes, &file, query.subtitle)
-            .map_err(ApiError::Internal)?;
-        return complete_buffered_response_before(
-            state,
-            session,
-            &owner,
-            crate::transcode::MediaResponsePublication::attempt_media(
-                "master-playlist",
-                Some("master.m3u8"),
+    if native_split.is_none() && !owner.allows_rolling_scalar() {
+        return Err(response_publication_timeout());
+    }
+    // The rolling writer attests the projected video init when it seals the
+    // split. Its in-band HEVC entry intentionally omits the out-of-band
+    // parameter sets required by the scalar copy's hvc1 declaration.
+    let context = if !owner.allows_rolling_scalar()
+        && native_split
+            .as_ref()
+            .is_some_and(|(ids, _)| ids.video_facts.is_some())
+    {
+        context
+    } else {
+        exact_hls_context_before(state, session, context, &owner, playlist_deadline).await?
+    };
+    let deadline = response_publication_deadline_before(request_deadline);
+    if let Some((ids, audio_index)) = native_split {
+        let presentation = native_split_presentation(&file, &context, &ids, audio_index);
+        match split_master(presentation, &file) {
+            Ok(bytes) => {
+                return complete_buffered_response_before(
+                    state,
+                    session,
+                    &owner,
+                    crate::transcode::MediaResponsePublication::attempt_media(
+                        "master-playlist",
+                        Some("master.m3u8"),
+                    ),
+                    true,
+                    playlist_response(bytes),
+                    deadline,
+                )
+                .await
+            }
+            Err(error) if prepared.is_some() || !owner.allows_rolling_scalar() => {
+                return Err(ApiError::Internal(error))
+            }
+            Err(error) => tracing::warn!(
+                target: "plurxd::http::hls",
+                session = %crate::transcode::session_log_id(session),
+                %error,
+                "native split master refused; serving the muxed master"
             ),
-            true,
-            playlist_response(bytes),
-            deadline,
-        )
-        .await;
+        }
     }
     // Apple's multivariant eligibility check rejects UHD Blu-ray-style HEVC
     // High-tier declarations before VideoToolbox sees bytes it can decode.
@@ -264,7 +315,10 @@ pub(super) async fn master_playlist_response_local_before(
     // the Apple eligibility envelope without changing the coded picture.
     // Bitmap/styled subtitles already use burn-in, so they do not depend on a
     // multivariant subtitle group.
-    if query.diagnostic.is_none() && should_serve_high_tier_media_playlist(&file, &context) {
+    if prepared.is_none()
+        && query.diagnostic.is_none()
+        && should_serve_high_tier_media_playlist(&file, &context)
+    {
         tracing::info!(
             target: "plurxd::http::hls",
             session = %crate::transcode::session_log_id(session),
@@ -280,10 +334,20 @@ pub(super) async fn master_playlist_response_local_before(
         )
         .await;
     }
-    let response = playlist_response(
+    let master = if let Some(catalog) = prepared {
+        let media = catalog
+            .media(&file)
+            .ok_or(ApiError::NotFound("prepared subtitles"))?;
+        prepared_subtitle_master(
+            &file,
+            &context,
+            &media,
+            query.acquisition_start_ms.filter(|_| owner.is_scalar_vod()),
+        )
+    } else {
         master_playlist_diagnostic(&file, query.subtitle, &context, query.diagnostic.as_deref())
-            .into_bytes(),
-    );
+    };
+    let response = playlist_response(master.into_bytes());
     complete_buffered_response_before(
         state,
         session,
@@ -296,30 +360,52 @@ pub(super) async fn master_playlist_response_local_before(
     .await
 }
 
+fn omit_unbound_downloaded_subtitles(file: &mut MediaFile) {
+    // A recovered ordinary master has no witness for its predecessor's
+    // downloaded ordinals. Embedded streams still belong to the exact source.
+    file.subtitle_streams.truncate(
+        file.subtitle_streams
+            .len()
+            .saturating_sub(file.downloaded_subtitles.len()),
+    );
+    file.downloaded_subtitles.clear();
+}
+
 async fn prepared_master_playlist_response_local_before(
     state: &AppState,
     session: &str,
+    acquisition_start_ms: Option<i64>,
     playlist_deadline: Instant,
     request_deadline: Instant,
 ) -> Result<Response, ApiError> {
-    let route = match state
-        .media_sessions
-        .media_route_resolution_before(session, &state.node_id, playlist_deadline)
-        .await?
-    {
-        DurableRouteResolution::ActiveLocal(route) => route,
-        DurableRouteResolution::Absent => return Err(ApiError::NotFound("prepared playlist")),
-        DurableRouteResolution::ActiveRemote(_) => return Err(media_owner_transition()),
-        DurableRouteResolution::OwnerTransition(route) => {
-            return Err(owner_transition_answer(&route))
-        }
-        DurableRouteResolution::Terminal(_) => return Err(media_session_ended()),
-    };
+    let route = prepared_playlist_route(state, session, playlist_deadline).await?;
     let stored_response = serde_json::from_str::<serde_json::Value>(&route.response_json).ok();
     let shape = stored_response
         .as_ref()
         .and_then(|response| response.get(PREPARED_PLAYLIST_SHAPE_FIELD))
         .and_then(serde_json::Value::as_str);
+    if shape == Some(PREPARED_SUBTITLE_SHAPE) {
+        // All actions for this shape carry an anchor. An older ingress can
+        // erase it during negotiation; refuse before issuing a video child.
+        let acquisition_start_ms =
+            Some(acquisition_start_ms.filter(|ms| *ms >= 0).ok_or_else(|| {
+                ApiError::ServiceUnavailable("prepared acquisition point unavailable".into())
+            })?);
+        let catalog =
+            prepared_subtitle_catalog(stored_response.as_ref().expect("shape read above"))?;
+        return native_master_local_before(
+            state,
+            session,
+            PlaylistQuery {
+                acquisition_start_ms,
+                ..Default::default()
+            },
+            Some(&catalog),
+            playlist_deadline,
+            request_deadline,
+        )
+        .await;
+    }
     if shape != Some(PREPARED_SINGLE_VARIANT_SHAPE) {
         return Err(ApiError::NotFound("prepared playlist"));
     }
@@ -338,6 +424,175 @@ async fn prepared_master_playlist_response_local_before(
         crate::transcode::MediaResponsePublication::generation_metadata("master-playlist"),
         true,
         response,
+        deadline,
+    )
+    .await
+}
+
+fn prepared_subtitle_catalog(
+    response: &serde_json::Value,
+) -> Result<PreparedSubtitleCatalog, ApiError> {
+    if response
+        .get(PREPARED_PLAYLIST_SHAPE_FIELD)
+        .and_then(serde_json::Value::as_str)
+        != Some(PREPARED_SUBTITLE_SHAPE)
+    {
+        return Err(ApiError::NotFound("prepared subtitles"));
+    }
+    response
+        .get(PREPARED_SUBTITLE_CATALOG_FIELD)
+        .and_then(|catalog| serde_json::from_value(catalog.clone()).ok())
+        .ok_or(ApiError::NotFound("prepared subtitles"))
+}
+
+pub(super) async fn prepared_catalog_for_subtitle_object(
+    state: &AppState,
+    session: &str,
+    deadline: Instant,
+) -> Result<PreparedSubtitleCatalog, ApiError> {
+    let route = prepared_playlist_route(state, session, deadline).await?;
+    let response = serde_json::from_str(&route.response_json)
+        .map_err(|_| ApiError::NotFound("prepared subtitles"))?;
+    prepared_subtitle_catalog(&response)
+}
+
+async fn prepared_playlist_route(
+    state: &AppState,
+    session: &str,
+    playlist_deadline: Instant,
+) -> Result<MediaSessionRoute, ApiError> {
+    let route = match state
+        .media_sessions
+        .media_route_resolution_before(session, &state.node_id, playlist_deadline)
+        .await?
+    {
+        DurableRouteResolution::ActiveLocal(route) => route,
+        DurableRouteResolution::Absent => return Err(ApiError::NotFound("prepared playlist")),
+        DurableRouteResolution::ActiveRemote(_) => return Err(media_owner_transition()),
+        DurableRouteResolution::OwnerTransition(route) => {
+            return Err(owner_transition_answer(&route))
+        }
+        DurableRouteResolution::Terminal(_) => return Err(media_session_ended()),
+    };
+    Ok(route)
+}
+
+/// Older ingress releases do not recognize this path. A relay must carry
+/// the offset to an owner that supports this resource or refuse the fetch.
+pub async fn prepared_video_playlist(
+    State(state): State<AppState>,
+    AxPath(session): AxPath<String>,
+    Query(query): Query<PlaylistQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let ms = query
+        .acquisition_start_ms
+        .filter(|ms| *ms >= 0)
+        .ok_or(ApiError::NotFound("prepared video"))?;
+    let (playlist_deadline, request_deadline) = playlist_request_deadlines(&state);
+    if let Some(response) = relay_if_remote(
+        &state,
+        &session,
+        RelayResource::Segment {
+            segment: format!(
+                "{}{ms}.m3u8",
+                crate::media_sessions::PREPARED_VIDEO_RELAY_PREFIX
+            ),
+        },
+        RelayHeaders::from_http(&headers),
+        request_deadline,
+    )
+    .await?
+    {
+        return Ok(response);
+    }
+    prepared_video_playlist_local_before(&state, &session, ms, playlist_deadline, request_deadline)
+        .await
+}
+
+pub(super) async fn prepared_video_playlist_local_before(
+    state: &AppState,
+    session: &str,
+    ms: i64,
+    playlist_deadline: Instant,
+    request_deadline: Instant,
+) -> Result<Response, ApiError> {
+    let route = prepared_playlist_route(state, session, playlist_deadline).await?;
+    let response: serde_json::Value = serde_json::from_str(&route.response_json)
+        .map_err(|_| ApiError::NotFound("prepared video"))?;
+    let catalog =
+        prepared_subtitle_catalog(&response).map_err(|_| ApiError::NotFound("prepared video"))?;
+    let initial_deadline = response_publication_deadline_before(request_deadline);
+    let (publication, deadline) = match vod_playlist_before_with_acquisition_start(
+        state,
+        session,
+        Some(ms),
+        initial_deadline,
+    )
+    .await?
+    {
+        Some(publication) => (publication, initial_deadline),
+        None => {
+            // AVPlayer may keep the master across idle eviction. Recover this
+            // exact durable session just as an ordinary media child would.
+            match vod_resurrected_before(state, session, playlist_deadline).await {
+                VodResurrection::Absent => return Err(ApiError::NotFound("prepared video")),
+                VodResurrection::Ended => return Err(media_session_ended()),
+                VodResurrection::OwnerLost(resume) => return Err(media_owner_lost(resume)),
+                VodResurrection::Unavailable => return Err(vod_resurrection_unavailable()),
+                VodResurrection::Resurrected => {}
+            }
+            let publication = vod_playlist_before_with_acquisition_start(
+                state,
+                session,
+                Some(ms),
+                playlist_deadline,
+            )
+            .await?
+            .ok_or_else(vod_resurrection_unavailable)?;
+            (
+                publication,
+                response_publication_deadline_before(request_deadline),
+            )
+        }
+    };
+    if !publication.owner.is_scalar_vod()
+        || !state
+            .transcode
+            .vod_file_for_owner(&publication.owner)
+            .as_ref()
+            .is_some_and(|file| catalog.matches_file(file))
+    {
+        authorize_attempt_status(
+            state,
+            session,
+            &publication.owner,
+            "vod-playlist",
+            Some("prepared-video.m3u8"),
+            deadline,
+        )
+        .await?;
+        return Err(ApiError::NotFound("prepared video"));
+    }
+    let (bytes, owner) = admitted_vod_publication(
+        state,
+        session,
+        publication,
+        "vod-playlist",
+        Some("prepared-video.m3u8"),
+        deadline,
+    )
+    .await?;
+    complete_buffered_response_before(
+        state,
+        session,
+        &owner,
+        crate::transcode::MediaResponsePublication::attempt_media(
+            "playlist",
+            Some("prepared-video.m3u8"),
+        ),
+        true,
+        playlist_response(bytes),
         deadline,
     )
     .await
@@ -509,6 +764,18 @@ pub(super) async fn video_playlist_local_before(
             Ok((bytes, owner)) => {
                 let response_deadline = *publication_deadline
                     .get_or_insert_with(|| response_publication_deadline_before(request_deadline));
+                if !owner.allows_rolling_scalar() {
+                    authorize_attempt_status(
+                        state,
+                        session,
+                        &owner,
+                        "playlist",
+                        Some(object_name),
+                        response_deadline,
+                    )
+                    .await?;
+                    return Err(ApiError::NotFound("Rolling HLS media playlist"));
+                }
                 let response = playlist_response(bytes);
                 let result = complete_buffered_response_before(
                     state,

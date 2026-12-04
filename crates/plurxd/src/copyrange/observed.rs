@@ -165,6 +165,9 @@ pub(crate) struct ObservedCopyMux {
     largest_fragment: usize,
     /// What this node can hold at all: no single hold may pass it.
     ceiling: usize,
+    /// The generated HDR10+ this copy writes into every pair, until a pair
+    /// cannot be timed ([`Self::with_hdr10plus`]).
+    hdr10plus: Option<Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>>,
     /// This copy's charge against the node's copy memory budget, returned
     /// when the last holder (the mux or its drive loop) drops it, however
     /// the copy ends.
@@ -176,7 +179,9 @@ impl ObservedCopyMux {
         origin: SourceTimestamp,
         canonical_title_start: u64,
         tracks: TrackDurations,
-        retain_parameter_sets: bool,
+        // The copy's video recipe: whether it keeps its in-band parameter
+        // sets, and whether it promotes them into the decoder record.
+        video: plurx_core::transcode::CopyVideoOptions,
         inspect_hevc: bool,
         memory: Arc<crate::admission::CopyMemoryPermit>,
     ) -> Result<Self, String> {
@@ -205,12 +210,12 @@ impl ObservedCopyMux {
             pending_clock: VecDeque::new(),
             queued_bytes: 0,
             queued_fragments: 0,
-            trace: inspect_hevc.then(Trace::default),
+            trace: inspect_hevc.then(|| Trace::for_copy(video.promotes_parameter_sets())),
             inspected: VecDeque::new(),
             inspection: None,
             row_inspections: BTreeMap::new(),
             tracks,
-            retain_parameter_sets,
+            retain_parameter_sets: video.retains_hevc_parameter_sets(),
             inspect_hevc,
             first_pair: true,
             media_eof: false,
@@ -224,7 +229,23 @@ impl ObservedCopyMux {
             largest_fragment: 0,
             ceiling,
             memory,
+            hdr10plus: None,
         })
+    }
+
+    /// Write `generation`'s shot message into each video sample of both
+    /// twins of every pair, before the pair is verified: the same message
+    /// in the same sample keeps their sizes equal, as the Dolby Vision
+    /// conversion does. Each pair is timed from its own packet clock, the
+    /// copy's exact source timeline. The recipe must name the scan
+    /// (`CopyVideoOptions::with_hdr10plus_generated`), so Analysis never
+    /// seals these bytes as the plain copy's.
+    pub(crate) fn with_hdr10plus(
+        mut self,
+        generation: Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
+    ) -> Self {
+        self.hdr10plus = Some(generation);
+        self
     }
     /// The copy's charge, which its drive loop resizes to [`Self::need_for`].
     pub(crate) fn memory(&self) -> Arc<crate::admission::CopyMemoryPermit> {
@@ -774,6 +795,20 @@ impl ObservedCopyMux {
             normalizers
                 .normalize_pair(&mut canonical, &mut av)
                 .map_err(normalization_error)?;
+            if let Some(generation) = self.hdr10plus.clone() {
+                if let Err(reason) = write_generated_pair(
+                    &generation,
+                    &clock,
+                    normalizers.canonical_init(),
+                    normalizers.av_init(),
+                    &mut canonical,
+                    &mut av,
+                )? {
+                    // The range's identity names the scan: plain bytes from
+                    // here would be served under it, so the copy fails.
+                    return Err(format!("copy_hdr10plus_untimed:{reason}"));
+                }
+            }
             let av_video = normalizers.av_init().video().ok_or("copy_video_missing")?;
             let av_dts = av
                 .track(av_video.id)
@@ -916,6 +951,61 @@ fn observation_error(error: plurx_core::segplan::observed_range::ObservationErro
     }
 }
 
+/// Write the generated message into both twins of one pair. `Ok(Err(_))`:
+/// the pair cannot be timed or written and was left as it was (the caller
+/// fails the copy, whose identity names the scan). `Err(_)`: the canonical
+/// twin was written but the AV twin refused, so the pair no longer matches.
+fn write_generated_pair(
+    generation: &plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration,
+    clock: &SourceFragmentClock,
+    canonical_init: &Init,
+    av_init: &Init,
+    canonical: &mut TrimmedFragment,
+    av: &mut Fragment,
+) -> Result<Result<(), &'static str>, String> {
+    let source_time_base = (
+        clock.first_packet.time_base_num,
+        clock.first_packet.time_base_den,
+    );
+    if source_time_base != generation.time_base {
+        return Ok(Err("hdr10plus_scan_time_base"));
+    }
+    let timed = |init: &Init, fragment: &Fragment| {
+        let video = init.video()?;
+        Some(plurx_core::transcode::dv_refit_serve::SourceClock {
+            track_timescale: video.timescale,
+            track_ticks: i128::from(fragment.track(video.id)?.base_decode_time),
+            source_pts: clock.first_packet.dts,
+            source_time_base,
+        })
+    };
+    let (Some(canonical_clock), Some(av_clock)) =
+        (timed(canonical_init, canonical.kept()), timed(av_init, av))
+    else {
+        return Ok(Err("hdr10plus_no_video_track"));
+    };
+    let payload = |clock: plurx_core::transcode::dv_refit_serve::SourceClock| {
+        move |time: fmp4::SampleTime| {
+            let pts = clock
+                .source_pts(time.presentation())
+                .map_err(|error| fmp4::Fmp4Error::Unsupported(error.to_string()))?;
+            Ok(crate::hdr10plus_copy_serving::payload_at(generation, pts))
+        }
+    };
+    if fmp4::write_st2094_40_fragment(
+        canonical.kept_mut(),
+        canonical_init,
+        payload(canonical_clock),
+    )
+    .is_err()
+    {
+        return Ok(Err("hdr10plus_write_refused"));
+    }
+    fmp4::write_st2094_40_fragment(av, av_init, payload(av_clock))
+        .map(|_| Ok(()))
+        .map_err(|error| format!("copy_hdr10plus_pair:{error}"))
+}
+
 #[cfg(test)]
 mod hold_tests {
     use super::{admission_charge, CopyMuxEvent, ObservedCopyMux};
@@ -995,7 +1085,7 @@ mod hold_tests {
                 audio_ms: 0,
                 audio_bits_per_second: 0,
             },
-            false,
+            plurx_core::transcode::CopyVideoOptions::new(false, false),
             false,
             memory,
         )
@@ -1054,6 +1144,154 @@ mod hold_tests {
             mux.held() > framed.len() as u64 && mux.held() <= (framed.len() + half.len()) as u64,
             "what is kept of the canonical fragment being framed is held too"
         );
+    }
+
+    /// A real HEVC copy, fed as both twins with its own packet clock, comes
+    /// out verified with every published sample carrying its own source
+    /// picture's generated HDR10+ shot message: the twins stay size-equal.
+    #[tokio::test]
+    async fn every_relayed_sample_carries_its_pictures_generated_hdr10plus() {
+        // The source clock equal to the copy's, and two seconds ahead of it,
+        // as a seeked copy's packet clock is.
+        for seconds in [0, 2] {
+            relayed_samples_carry_generated_hdr10plus(seconds).await;
+        }
+    }
+
+    async fn relayed_samples_carry_generated_hdr10plus(offset_seconds: i64) {
+        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+        use plurx_core::testfixtures;
+        use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+
+        let stream = testfixtures::video_only_pipe("closed-gop");
+        let mut reader = FragmentReader::new();
+        reader.push(&stream);
+        let (mut init, mut fragments) = (None, Vec::new());
+        while let Some(unit) = reader.next_unit().expect("the fixture parses") {
+            match unit {
+                Unit::Init(value) => init = Some(value),
+                Unit::Fragment(fragment) => fragments.push(fragment),
+                Unit::Trailer => {}
+            }
+        }
+        let init = init.expect("init");
+        let video = init.video().expect("video").clone();
+        let ticks = i64::from(video.timescale);
+        let offset = offset_seconds * ticks;
+        // Three shots on the source clock (time base 1/timescale).
+        let shot = |first_pts, end_pts, tag| GeneratedShot {
+            first_pts,
+            end_pts,
+            payload: testfixtures::st2094_40(tag),
+        };
+        let generation = Arc::new(Hdr10PlusGeneration {
+            file_id: 1,
+            size: 1,
+            mtime: 1,
+            version: plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION.into(),
+            digest: String::new(),
+            time_base: (1, video.timescale),
+            shots: vec![
+                shot(-ticks, 3 * ticks, 1),
+                shot(3 * ticks, 7 * ticks, 2),
+                shot(7 * ticks, 100 * ticks, 3),
+            ],
+            failure: None,
+        });
+        let pool = CopyMemoryPool::new(1 << 30);
+        let memory = pool
+            .acquire(1 << 29, CopyPriority::Live, tokio::time::Instant::now())
+            .await
+            .expect("memory");
+        let mut mux =
+            mux_of(&init, &fragments[0], Arc::new(memory)).with_hdr10plus(Arc::clone(&generation));
+        let mut events = Vec::new();
+        for kind in [CopyPipeKind::Canonical, CopyPipeKind::Av] {
+            events.extend(
+                mux.feed(CopyPipeEvent::Data(kind, init.bytes.clone()))
+                    .expect("init"),
+            );
+        }
+        let mut header = Some(format!(
+            "#tb 0: 1/{}\n#media_type 0: video\n",
+            video.timescale
+        ));
+        for fragment in &fragments {
+            let track = fragment.track(video.id).expect("video");
+            let mut clock = header.take().unwrap_or_default();
+            let mut dts = track.base_decode_time as i64;
+            for sample in track.samples() {
+                clock.push_str(&format!(
+                    "0, {}, {}, {}, {}, 0x00000000\n",
+                    dts + offset,
+                    dts + offset + sample.cto,
+                    sample.duration,
+                    sample.size
+                ));
+                dts += i64::from(sample.duration);
+            }
+            for event in [
+                CopyPipeEvent::Data(CopyPipeKind::Canonical, fragment.bytes.clone()),
+                CopyPipeEvent::Data(CopyPipeKind::Clock, clock.into_bytes()),
+                CopyPipeEvent::Data(CopyPipeKind::Av, fragment.bytes.clone()),
+            ] {
+                events.extend(mux.feed(event).expect("a pair"));
+            }
+        }
+        // The stream's own trailer, after its last fragment.
+        let consumed = init.bytes.len() + fragments.iter().map(|f| f.bytes.len()).sum::<usize>();
+        let trailer = stream[consumed..].to_vec();
+        for kind in [CopyPipeKind::Canonical, CopyPipeKind::Av] {
+            events.extend(
+                mux.feed(CopyPipeEvent::Data(kind, trailer.clone()))
+                    .expect("trailer"),
+            );
+        }
+        for kind in [
+            CopyPipeKind::Canonical,
+            CopyPipeKind::Av,
+            CopyPipeKind::Clock,
+            CopyPipeKind::Diagnostic,
+        ] {
+            events.extend(mux.feed(CopyPipeEvent::Eof(kind)).expect("eof"));
+        }
+        let mut published = Vec::new();
+        for event in events {
+            if let CopyMuxEvent::Segment(segment) = event {
+                published.extend(segment.segment.media.bytes);
+            }
+        }
+        assert!(!published.is_empty(), "the copy published segments");
+        let mut reader = FragmentReader::new();
+        reader.push(&init.bytes);
+        reader.push(&published);
+        let mut shots = std::collections::BTreeSet::new();
+        let mut samples = 0;
+        while let Some(unit) = reader.next_unit().expect("published parses") {
+            let Unit::Fragment(fragment) = unit else {
+                continue;
+            };
+            let track = fragment.track(video.id).expect("video");
+            let mut dts = track.base_decode_time as i64;
+            for ((sample, bytes), _) in fragment
+                .samples_with_bytes(video.id)
+                .into_iter()
+                .zip(track.samples())
+            {
+                let pts = dts + sample.cto + offset;
+                let message = plurx_core::fmp4::sample_st2094_40(bytes.expect("sample"), 4)
+                    .expect("parses")
+                    .expect("every sample carries a message");
+                let expected = crate::hdr10plus_copy_serving::payload_at(&generation, pts)
+                    .expect("inside a shot");
+                assert_eq!(&message[..], &expected[..], "sample at {pts}");
+                shots.insert(expected.to_vec());
+                dts += i64::from(sample.duration);
+                samples += 1;
+            }
+        }
+        assert!(samples > 0);
+        assert_eq!(shots.len(), 3, "the copy crosses both cuts");
     }
 
     /// The fragment with the most bytes across the Dolby Vision fixtures: a

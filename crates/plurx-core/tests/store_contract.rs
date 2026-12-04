@@ -21,6 +21,9 @@ use plurx_core::store::background_jobs_resources::{StorageDomainApply, StorageDo
 use plurx_core::store::RootRemovalOutcome;
 use queue_fixture::QueueFixture;
 
+#[path = "../src/store/adaptive_resource_attempts/contract_tests.rs"]
+mod adaptive_resource_attempts;
+
 /// Install a mapping for fixture setup using the deferred save/apply API.
 /// Tests that exercise waiting behavior call the two Store methods directly.
 async fn set_storage_domains(
@@ -132,12 +135,16 @@ mod jellyfin_play;
 mod library_schedule;
 #[path = "store_contract/offload.rs"]
 mod offload;
+#[path = "store_contract/planning_capacity.rs"]
+mod planning_capacity;
 #[path = "store_contract/playback_device_caps.rs"]
 mod playback_device_caps;
 #[path = "store_contract/playback_handoffs.rs"]
 mod playback_handoffs;
 #[path = "store_contract/remote.rs"]
 mod remote;
+#[path = "store_contract/resource_settings.rs"]
+mod resource_settings;
 #[path = "store_contract/scan_request_v2.rs"]
 mod scan_request_v2;
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -401,6 +408,10 @@ const SETTINGS_METHODS: &[&str] = &[
     // expected generation uses it.
     "put_settings_if_generation",
     "instance_id",
+    // The typed operator capacity intent and its consistent read; both run on
+    // each backend in store_contract/resource_settings.rs.
+    "resource_capacity_snapshot",
+    "put_resource_capacity",
 ];
 const DV_CONVERSION_METHODS: &[&str] = &[
     "dv_conversion",
@@ -505,6 +516,10 @@ const DVR_METHODS: &[&str] = &[
     "delete_dvr_reminder",
     "transition_dvr_reminders",
     "set_dvr_reminder_state",
+    // The singleton trial's capture census: SQLite in
+    // sqlite/dvr.rs dormant_recordings_and_enabled_rules_block_sqlite_trial_authority,
+    // Hiqlite in membership/directory/invalidation_tests.rs.
+    "local_dvr_trial_exclusion",
 ];
 
 const LIBRARY_CHANNEL_METHODS: &[&str] = &[
@@ -559,6 +574,7 @@ const MEDIA_METHODS: &[&str] = &[
     "identity_repair_snapshot",
     "apply_identity_repair_fenced",
     "apply_series_tmdb_hint_fenced",
+    "replace_tmdb_match_fenced",
     "apply_metadata_if_artwork_repair_current",
     "apply_book_metadata",
     "apply_book_metadata_if_current",
@@ -595,6 +611,11 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_frame_luminance",
     "files_with_unsignalled_transfer",
     "set_file_frame_dynamic_range",
+    "files_with_plain_hdr10",
+    "set_file_hdr10plus",
+    "hdr10plus_generation_candidates",
+    "put_hdr10plus_generation",
+    "hdr10plus_generation",
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
@@ -733,6 +754,16 @@ const SHARED_CACHE_METHODS: &[&str] = &[
     "finalize_retired_shared_cache_generation",
 ];
 const BACKGROUND_JOB_METHODS: &[&str] = &[
+    // The split soundtrack publication test checks source and job fencing
+    // and resolves the result only on the placement that prepared it.
+    "latest_split_truehd_job",
+    "publish_split_truehd",
+    "ai_subtitle_active_work",
+    "ai_subtitle_intent",
+    "ai_subtitle_viewer",
+    "ai_subtitle_excluded_from_schedule",
+    "delete_ai_subtitle_track",
+    "supersede_whole_file_subtitle_jobs",
     "analysis_completions_executed_by",
     "analysis_source_admission",
     // Both-backend title publication/cancellation/reprobe and priority
@@ -745,15 +776,34 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
+    // the administrator's re-evaluation.
+    "reopen_stale_dv_m7_titles",
+    "dv_m7_title_outcome",
+    "clear_dv_m7_title_outcomes",
     "dv_title_readiness",
     "dv_title_demands",
     "dv_title_demands_through",
     "dv_title_demand_for_file",
+    "request_dv_title_prepare",
+    "dv_title_prepared_files",
+    "dv_title_prepare_until",
+    "active_file_job",
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
+    "record_dv_m7_receipt",
+    "record_dv_m7_title_facts",
+    "anchor_dv_m7_candidate",
+    "legacy_m7_rate_stop",
+    "supersede_m7_rate_stop",
+    "dv_m7_candidate_slots",
+    "reserve_dv_m7_candidate_slot",
+    "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
+    "active_dv_levels_job",
+    "publish_dv_levels_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -776,6 +826,7 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "set_scan_request_files",
     // Progressive translation's actual source-bind/publication/Stop/read-lease
     // contract below exercises these on every backend, including three voters.
+    "next_translation_finish_core",
     "maintain_translation_cache",
     "write_translation_settings",
     "read_subtitle_translation",
@@ -805,11 +856,19 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "publish_transcription_job",
     "publish_copy_output_job",
     "publish_encoded_output_job",
+    // The retained original publication command a lost await reconciles
+    // from; read back after publish and reconcile in background_jobs_copy_output.rs
+    // encoded_output_closed_intent_and_exact_settlement_preserve_copy_history (SQLite).
+    "encoded_output_publication",
     "media_preparation_history",
     "join_analysis_viewer",
     "join_artifact_viewer",
     "analysis_preparation_observation",
     "source_io_holders",
+    // Placement's common source pressure, one QueueSql statement both backends
+    // run; background_jobs_resources.rs
+    // placement_source_pressure_requires_a_matching_stamp_and_distinct_common_holders.
+    "placement_source_pressure",
     "sync_predictions",
     "embedding_for",
     "publish_embedding_job",
@@ -852,6 +911,9 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "delivery_intents",
     "enqueue_delivery",
     "background_job",
+    "prioritize_enhancement_job",
+    "enhancement_job_priority",
+    "prioritized_enhancement_jobs",
     "background_staging_jobs",
     "enqueue_job",
     "enqueue_job_fenced",
@@ -887,17 +949,9 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "foreground_source_pressure",
     "list_foreground_source_owners",
     "resolve_foreground_source",
-    "activate_foreground_source_custody",
-    "abort_foreground_source_activation",
-    "mark_foreground_source_settled",
-    "reap_settled_source_custody",
+    "reap_expired_source_leases",
     // store_contract/background_jobs.rs `expired_lease_sweep_requeues_with_takeover_bookkeeping`.
     "requeue_expired_running_jobs",
-    "settled_foreground_source_custody",
-    "activate_background_source_custody",
-    "abort_background_source_activation",
-    "mark_background_source_settled",
-    "settled_background_source_custody",
     "resolve_background_source_custody",
     "register_background_source_custody",
     "claim_background_source_service",
@@ -1167,6 +1221,25 @@ where
     }
 }
 
+/// Exercise a newly bootstrapped fixture without applying the shared reset.
+/// These cases own their seeded jobs and do not depend on the reset catalogue.
+async fn for_each_fresh_backend<F, Fut>(mut contract: F)
+where
+    F: FnMut(Arc<dyn Store>, &'static str) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for fixture in sqlite_fixtures() {
+        contract(Arc::clone(&fixture.store), fixture.name).await;
+    }
+    #[cfg(feature = "hiqlite-contract-tests")]
+    {
+        let _case = HIQLITE_CASE.lock().await;
+        let cluster = ContractCluster::start().await;
+        let store = open_contract_hiqlite_store(&cluster).await;
+        contract(Arc::new(store), "hiqlite-3-voter").await;
+    }
+}
+
 /// A raw handle onto a backend's `files` table, for writing the `NULL` field
 /// order a pre-`unknown` binary left on probed rows. Every write path of this
 /// binary refuses to produce that state, which is the point; the backfill that
@@ -1292,9 +1365,33 @@ where
 #[tokio::test]
 async fn viewer_analysis_keeps_a_source_slot_across_backend_claims() {
     for_each_backend(|store, backend| async move {
+        store
+            .put_setting(
+                &format!(
+                    "{}shared-nas",
+                    plurx_core::store::keys::JOB_DOMAIN_SOURCE_READERS_PREFIX
+                ),
+                "1",
+            )
+            .await
+            .expect("one maintenance reader for the shared NAS");
         let mut requests = Vec::new();
+        let mut mappings = Vec::new();
         for (index, node) in ["source-a", "source-b", "source-c"].into_iter().enumerate() {
             let (_, file_id) = seed_file(&store, node).await;
+            let file = store.get_file(file_id).await.expect("file").expect("file");
+            let item = store
+                .get_item(file.item_id)
+                .await
+                .expect("item")
+                .expect("item");
+            // One NAS behind all three: its storage domain keeps one
+            // background reader and the live slot across the cluster.
+            mappings.push(StorageDomainMapping {
+                library_id: item.library_id,
+                root_path: format!("/{node}"),
+                domain_id: "shared-nas".to_owned(),
+            });
             let request = NewAnalysisRequest {
                 request_id: format!("viewer-source-{}-{index}", backend),
                 file_id,
@@ -1317,17 +1414,25 @@ async fn viewer_analysis_keeps_a_source_slot_across_backend_claims() {
                 .unwrap_or_else(|error| panic!("{backend}: enqueue {node}: {error}"));
             requests.push(row);
         }
+        assert!(
+            set_storage_domains(store.as_ref(), mappings, 1_002)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: storage domain: {error}")),
+            "{backend}"
+        );
         let first = store
             .claim_analysis_request("source-a", 1_003, 31_003)
             .await
             .unwrap_or_else(|error| panic!("{backend}: first claim: {error}"))
             .expect("one ordinary source reader");
         assert_eq!(first.request_id, requests[0].request_id, "{backend}");
+        let first_holders = store.source_io_holders(1_004).await.expect("first holder");
+        // One reader is charged to both its root and the mapped domain.
         assert_eq!(
-            store
-                .source_io_holders(1_004)
-                .await
-                .expect("first holder")
+            first_holders
+                .iter()
+                .map(|holder| (&holder.kind, &holder.work_id, &holder.lease_id))
+                .collect::<BTreeSet<_>>()
                 .len(),
             1,
             "{backend}: the first claim must reserve its source domain"
@@ -1379,7 +1484,15 @@ async fn viewer_analysis_keeps_a_source_slot_across_backend_claims() {
             .source_io_holders(1_007)
             .await
             .unwrap_or_else(|error| panic!("{backend}: observe source readers: {error}"));
-        assert_eq!(holders.len(), 2, "{backend}: both source slots are visible");
+        assert_eq!(
+            holders
+                .iter()
+                .map(|holder| (&holder.kind, &holder.work_id, &holder.lease_id))
+                .collect::<BTreeSet<_>>()
+                .len(),
+            2,
+            "{backend}: both source slots are visible"
+        );
         assert!(
             holders
                 .iter()
@@ -1432,14 +1545,36 @@ async fn viewer_analysis_keeps_a_source_slot_across_backend_claims() {
             .settle_analysis_requests(31_010)
             .await
             .unwrap_or_else(|error| panic!("{backend}: settle expired owner: {error}"));
+        // The dead owner's lease still charges its 60 s grace.
+        assert!(
+            store
+                .claim_analysis_request("source-c", 31_011, 61_011)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: claim inside the grace: {error}"))
+                .is_none(),
+            "{backend}: a lease charges until its expiry plus the grace"
+        );
+        assert!(
+            store
+                .renew_analysis_request(
+                    &second.request_id,
+                    "source-b",
+                    second.fence,
+                    61_000,
+                    121_000
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: owner renew: {error}")),
+            "{backend}"
+        );
         let third = store
-            .claim_analysis_request("source-c", 31_011, 61_011)
+            .claim_analysis_request("source-c", 91_011, 121_011)
             .await
             .unwrap_or_else(|error| panic!("{backend}: third claim after owner death: {error}"))
             .expect("a demand reader may use the released slot");
         assert_eq!(third.request_id, requests[2].request_id, "{backend}");
         let holders = store
-            .source_io_holders(31_012)
+            .source_io_holders(91_012)
             .await
             .unwrap_or_else(|error| panic!("{backend}: observe replacement: {error}"));
         assert!(
@@ -1451,8 +1586,9 @@ async fn viewer_analysis_keeps_a_source_slot_across_backend_claims() {
         assert!(
             holders
                 .iter()
-                .all(|holder| holder.work_id != first.request_id),
-            "{backend}: expired reader disappears"
+                .filter(|holder| holder.work_id == first.request_id)
+                .all(|holder| holder.counts_against.as_deref() == Some("none")),
+            "{backend}: the expired reader no longer counts"
         );
     })
     .await;
@@ -1462,8 +1598,22 @@ async fn viewer_analysis_keeps_a_source_slot_across_backend_claims() {
 async fn concurrent_viewers_keep_cancelled_reader_reservation_until_expiry() {
     for_each_backend(|store, backend| async move {
         let mut requests = Vec::new();
+        let mut mappings = Vec::new();
         for (index, node) in ["reader-a", "reader-b", "reader-c"].into_iter().enumerate() {
             let (_, file_id) = seed_file(&store, node).await;
+            let file = store.get_file(file_id).await.expect("file").expect("file");
+            let item = store
+                .get_item(file.item_id)
+                .await
+                .expect("item")
+                .expect("item");
+            // One NAS behind all three: one background reader and the live
+            // slot across the cluster.
+            mappings.push(StorageDomainMapping {
+                library_id: item.library_id,
+                root_path: format!("/{node}"),
+                domain_id: "shared-nas".to_owned(),
+            });
             requests.push(
                 store
                     .enqueue_analysis_request(&NewAnalysisRequest {
@@ -1486,6 +1636,19 @@ async fn concurrent_viewers_keep_cancelled_reader_reservation_until_expiry() {
                     .expect("enqueue"),
             );
         }
+        store
+            .put_setting(
+                &format!(
+                    "{}shared-nas",
+                    plurx_core::store::keys::JOB_DOMAIN_SOURCE_READERS_PREFIX
+                ),
+                "1",
+            )
+            .await
+            .expect("explicit shared NAS reader cap");
+        assert!(set_storage_domains(store.as_ref(), mappings, 1_000)
+            .await
+            .expect("storage domain"));
         let maintenance = store
             .claim_analysis_request("reader-a", 1_001, 31_001)
             .await
@@ -1546,8 +1709,9 @@ async fn concurrent_viewers_keep_cancelled_reader_reservation_until_expiry() {
                 .any(|holder| holder.work_id == occupied.request_id),
             "{backend}: cancelled reader remains charged until its lease expires"
         );
+        // Free once its lease is past expiry plus the 60 s grace.
         let replacement = store
-            .claim_analysis_request(waiting_node, 31_004, 61_004)
+            .claim_analysis_request(waiting_node, 91_004, 121_004)
             .await
             .expect("claim after expiry")
             .expect("replacement reader");
@@ -2796,6 +2960,7 @@ async fn first_preparation_output_seal_is_exact_and_idempotent_on_every_backend(
             now_ms: staged.now_ms + 1,
             already_complete: false,
             retained_output: Some(receipt.clone()),
+            vod_copy_layout: None,
         };
         assert!(
             store
@@ -10033,6 +10198,24 @@ async fn artwork_repair_publication_fails_closed_without_a_job_lease() {
 #[tokio::test]
 async fn distributed_pretranscode_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
+        // Each retried attempt's lease still charges its 60 s grace; this contract
+        // is about the attempt budget, not source capacity.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
+        for domain in ["pretranscode-primary", "pretranscode-secondary"] {
+            store
+                .put_setting(
+                    &format!(
+                        "{}{domain}",
+                        plurx_core::store::keys::JOB_DOMAIN_SOURCE_READERS_PREFIX
+                    ),
+                    "1",
+                )
+                .await
+                .expect("one maintenance reader per explicit source domain");
+        }
         let library = store
             .create_library(&NewLibrary {
                 name: "Pretranscode Contract Library".to_owned(),
@@ -10396,14 +10579,18 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 .unwrap_or_else(|error| panic!("{backend}: deleted-source completion: {error}")),
             "{backend}: deleted source work became ready"
         );
+        // The predecessor lease (expired at tick 700) still charges its
+        // source domain for the 60 s lease grace, so the takeover and every
+        // later step runs one grace (600 ticks) later.
+        let late_time = |tick: i64| queue_time(tick.saturating_add(600));
 
         let successor = store
             .fixture_claim_pretranscode_job(
                 "node-d",
                 &capable,
                 &[],
-                queue_time(701),
-                queue_time(1_000),
+                late_time(701),
+                late_time(1_000),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: expired takeover: {error}"))
@@ -10436,7 +10623,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                     8_192,
                     None,
                     &"a".repeat(64),
-                    queue_time(702),
+                    late_time(702),
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: stale completion: {error}")),
@@ -10463,7 +10650,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                     8_192,
                     None,
                     &"d".repeat(64),
-                    queue_time(703),
+                    late_time(703),
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: successor completion: {error}")),
@@ -10518,15 +10705,15 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 "node-e",
                 &capable,
                 &[],
-                queue_time(705),
-                queue_time(1_005),
+                late_time(705),
+                late_time(1_005),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: claim re-enqueued job: {error}"))
             .unwrap_or_else(|| panic!("{backend}: re-enqueued job was not claimable"));
         assert_eq!(refused.dedupe_key, retry.dedupe_key, "{backend}");
         assert!(store
-            .fixture_yield_pretranscode_job(&refused, queue_time(706), queue_time(706))
+            .fixture_yield_pretranscode_job(&refused, late_time(706), late_time(706))
             .await
             .unwrap_or_else(|error| panic!("{backend}: unreadable-node yield: {error}")));
         assert!(
@@ -10535,8 +10722,8 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                     "node-e",
                     &capable,
                     std::slice::from_ref(&refused.id),
-                    queue_time(706),
-                    queue_time(1_006),
+                    late_time(706),
+                    late_time(1_006),
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: local refusal claim: {error}"))
@@ -10548,8 +10735,8 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 "node-f",
                 &capable,
                 &[],
-                queue_time(706),
-                queue_time(1_006),
+                late_time(706),
+                late_time(1_006),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: mounted peer claim: {error}"))
@@ -10562,7 +10749,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
 
         let mut failing = reclaimed;
         for attempt in 1..=5 {
-            let failed_at = queue_time(710 + attempt * 2);
+            let failed_at = late_time(710 + attempt * 2);
             assert!(
                 store
                     .fixture_fail_pretranscode_job(
@@ -10643,8 +10830,8 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 "node-pagination",
                 &capable,
                 &[],
-                queue_time(950),
-                queue_time(1_250),
+                late_time(950),
+                late_time(1_250),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: paged capability claim: {error}"))
@@ -10654,7 +10841,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
             "{backend}: claim did not preserve highest-compatible ordering across pages"
         );
         assert!(store
-            .fixture_cancel_pretranscode_job(&paged_claim, "fixture_done", queue_time(951))
+            .fixture_cancel_pretranscode_job(&paged_claim, "fixture_done", late_time(951))
             .await
             .unwrap_or_else(|error| panic!("{backend}: retire pagination claim: {error}")));
 
@@ -10706,8 +10893,8 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 "node-legacy",
                 &capable,
                 &[],
-                queue_time(1_251),
-                queue_time(1_551),
+                late_time(1_251),
+                late_time(1_551),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: claim legacy reuse: {error}"))
@@ -10722,7 +10909,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 16_896,
                 Some(16_384),
                 &adopted_digest,
-                queue_time(1_252),
+                late_time(1_252),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: bind legacy manifest: {error}")));
@@ -10758,7 +10945,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
         );
 
         let wrong_digest = "f".repeat(64);
-        let verification_now = queue_time(1_253);
+        let verification_now = late_time(1_253);
         let location = store
             .transcode_verification_candidates("node-legacy", None)
             .await
@@ -10877,8 +11064,8 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                 "node-collision",
                 &capable,
                 &[],
-                queue_time(1_253),
-                queue_time(1_553),
+                late_time(1_253),
+                late_time(1_553),
             )
             .await
             .unwrap_or_else(|error| panic!("{backend}: claim collision job: {error}"))
@@ -10894,7 +11081,7 @@ async fn distributed_pretranscode_contract_runs_through_dyn_store() {
                     4_096,
                     None,
                     &"9".repeat(64),
-                    queue_time(1_254),
+                    late_time(1_254),
                 )
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: conflicting completion: {error}")),
@@ -11069,6 +11256,11 @@ async fn assert_distinct_pretranscode_claims_from_separate_handles(
     backend: &str,
 ) {
     let seed = &stores[0];
+    // Three handles, one node: its one background reader is the contended
+    // resource (readers are counted per node since source-lease step 4).
+    seed.put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+        .await
+        .expect("one background reader");
     let library = seed
         .create_library(&NewLibrary {
             name: "Separate Queue Claim Library".to_owned(),
@@ -11177,15 +11369,15 @@ async fn assert_distinct_pretranscode_claims_from_separate_handles(
         let (a, b, c) = tokio::join!(
             claim(
                 Arc::clone(&stores[0]),
-                format!("separate-a-{round}"),
+                format!("separate-{round}"),
                 Arc::clone(&start)
             ),
             claim(
                 Arc::clone(&stores[1]),
-                format!("separate-b-{round}"),
+                format!("separate-{round}"),
                 Arc::clone(&start)
             ),
-            claim(Arc::clone(&stores[2]), format!("separate-c-{round}"), start),
+            claim(Arc::clone(&stores[2]), format!("separate-{round}"), start),
         );
         let claims = [a, b, c]
             .into_iter()
@@ -13095,7 +13287,7 @@ async fn replicated_historical_rewind_refuses_owned_extension_data_and_partial_s
     }
     for scenario in [
         "source-service-epoch",
-        "custody-retention-shape",
+        "source-lease-shape",
         "translation-job",
         "translation-data",
         "translation-shape",
@@ -13125,9 +13317,9 @@ async fn replicated_historical_rewind_refuses_owned_extension_data_and_partial_s
             "unowned-text-index" => ("CREATE INDEX unexpected_text_fixture_index ON subtitle_text_translation_cues(cue_index)".to_owned(), "DROP INDEX unexpected_text_fixture_index".to_owned()),
             "unowned-managed-index" => ("CREATE INDEX unexpected_managed_fixture_index ON subtitle_model_receipts(model_id)".to_owned(), "DROP INDEX unexpected_managed_fixture_index".to_owned()),
             "text-cue" => ("INSERT INTO subtitle_text_translation_cues VALUES('fixture-tail-data',printf('%064d',0),0,printf('%064d',0),0,1,'{}',0)".to_owned(), "DELETE FROM subtitle_text_translation_cues WHERE job_id='fixture-tail-data'".to_owned()),
-            "custody-retention-shape" | "text-shape" | "caption-shape" => {
+            "source-lease-shape" | "text-shape" | "caption-shape" => {
                 let index = match scenario {
-                    "custody-retention-shape" => "background_source_custody_owner_work",
+                    "source-lease-shape" => "source_leases_work",
                     "text-shape" => "subtitle_text_translation_recipe",
                     _ => "shared_caption_read_expiry",
                 };
@@ -13185,7 +13377,7 @@ async fn replicated_historical_rewind_refuses_owned_extension_data_and_partial_s
     }
 }
 
-/// Reinstall the two published v124 definitions in an owned cluster, then
+/// Reinstall the published v124 definitions in an owned cluster, then
 /// exercise the replicated predecessor guard and repeat bootstrap after upgrade.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13209,15 +13401,33 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
     let catalog =
         "SELECT name,sql FROM sqlite_master WHERE name GLOB 'dispatch_turn_*' ORDER BY name";
     let current = replicated_fixture_shape(&client, catalog).await;
+    // The deployed turn definitions preceded the lease overlays.
+    let lease_rewind = replicated_source_lease_rewind(&client)
+        .await
+        .expect("empty current lease tail");
+    for result in client
+        .txn(
+            lease_rewind
+                .into_iter()
+                .map(|sql| (sql, hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("pre-lease turn fixture")
+    {
+        result.expect("exact pre-lease statement");
+    }
+    let pre_lease = replicated_fixture_shape(&client, catalog).await;
     let original = include_str!("../src/store/background_job_turns.sql");
     let old_objects: Vec<_> = original
         .split("-- next statement")
         .filter(|sql| {
             sql.contains("CREATE TRIGGER dispatch_turn_job ")
                 || sql.contains("CREATE VIEW dispatch_turn_protected_jobs ")
+                || sql.contains("CREATE VIEW dispatch_turn_translation_viewer ")
         })
         .collect();
-    assert_eq!(old_objects.len(), 2);
+    assert_eq!(old_objects.len(), 3);
     let mut rewind = vec![
         (
             "DROP TRIGGER dispatch_turn_job".to_owned(),
@@ -13225,6 +13435,10 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
         ),
         (
             "DROP VIEW dispatch_turn_protected_jobs".to_owned(),
+            hiqlite::params!(),
+        ),
+        (
+            "DROP VIEW dispatch_turn_translation_viewer".to_owned(),
             hiqlite::params!(),
         ),
     ];
@@ -13242,14 +13456,14 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
         .collect::<Result<Vec<_>, _>>()
         .expect("complete old catalog and wait");
     let deployed = replicated_fixture_shape(&client, catalog).await;
-    assert_eq!(current.len(), deployed.len());
+    assert_eq!(pre_lease.len(), deployed.len());
     assert_eq!(
-        current
+        pre_lease
             .iter()
             .zip(&deployed)
             .filter(|(a, b)| a != b)
             .count(),
-        2
+        3
     );
     for _ in 0..2 {
         drop(bootstrap().await.expect("upgrade or reopen"));
@@ -13264,11 +13478,12 @@ async fn replicated_dispatch_turn_upgrade_preserves_pending_turns() {
 }
 
 /// Review #1405 (4): a replicated cluster at managed v4 (the v125 release)
-/// passes through v5 on bootstrap and reaches the exact current v6 view
-/// and marker, with managed receipts kept. Later bootstrap is a no-op.
+/// passes through v5 on bootstrap and reaches the exact current v7 view
+/// and marker (with the source-lease root overlay), with managed receipts
+/// kept. Later bootstrap is a no-op.
 #[cfg(feature = "hiqlite-contract-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replicated_managed_v4_upgrades_to_v5_and_a_restart_is_a_no_op() {
+async fn replicated_managed_v4_upgrades_to_v6_and_a_restart_is_a_no_op() {
     let _case = HIQLITE_CASE.lock().await;
     let cluster = ContractCluster::start().await;
     let client = Client::remote(
@@ -13290,6 +13505,23 @@ async fn replicated_managed_v4_upgrades_to_v5_and_a_restart_is_a_no_op() {
     let custody_shape =
         queue_fixture::source_extensions_fixture::CUSTODY_RETENTION_FIXTURE_SHAPE_SQL;
     let custody_before = replicated_fixture_shape(&client, custody_shape).await;
+    // Restore the pre-lease generation before selecting a historical managed
+    // generation; a contracted lease catalogue requires its live root overlay.
+    let rewind = replicated_source_lease_rewind(&client)
+        .await
+        .expect("empty current lease tail");
+    for result in client
+        .txn(
+            rewind
+                .into_iter()
+                .map(|sql| (sql, hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("pre-lease managed fixture")
+    {
+        result.expect("exact pre-lease statement");
+    }
     // Return exactly the managed view and marker to published v4.
     let statements = include_str!("../src/store/subtitle_managed_resources_v4.sql")
         .split("-- next statement")
@@ -13325,8 +13557,8 @@ async fn replicated_managed_v4_upgrades_to_v5_and_a_restart_is_a_no_op() {
         require_replicated_fixture_marker(&client, "subtitle_managed_schema", 7).await;
         assert_eq!(
             replicated_fixture_shape(&client, queue_fixture::MANAGED_FIXTURE_SHAPE_SQL).await,
-            queue_fixture::managed_fixture_shape(7),
-            "{round}: exact managed v7 view, marker and guards"
+            current_managed_fixture_shape(),
+            "{round}: exact current managed v7 view, marker and guards"
         );
         assert_eq!(
             replicated_fixture_shape(&client, custody_shape).await,
@@ -13472,6 +13704,10 @@ async fn replicated_fixture_shape(client: &Client, sql: &str) -> Vec<(String, St
         .collect()
 }
 
+/// A current replicated store has the contracted source-lease tail; a
+/// historical fixture needs the published v1 source owners and the v1
+/// claim effects instead. The statements that rewind it, to run first in
+/// the caller's one transaction; `None` for a store without a lease tail.
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn replicated_custody_retention_rewind(client: &Client) -> [String; 6] {
     use queue_fixture::source_extensions_fixture::{
@@ -13483,14 +13719,402 @@ async fn replicated_custody_retention_rewind(client: &Client) -> [String; 6] {
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
-async fn replicated_source_tail_drops(
-    client: &Client,
-    remove: impl Fn(&str) -> bool,
-) -> Vec<String> {
+async fn replicated_source_lease_rewind(client: &Client) -> Option<Vec<String>> {
     use queue_fixture::source_extensions_fixture::{
-        validated_source_tail_drops, SOURCE_TAIL_SHAPE,
+        current_source_lease_rewind_shape, source_lease_rewind_plan, source_tail_matches_authority,
+        CLAIM_EFFECTS_V1, SOURCE_LEASE_REWIND_SHAPE_SQL, SOURCE_LEASE_UNOWNED_SQL,
     };
-    let custody_rewind = replicated_custody_retention_rewind(client).await;
+    let present: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) AS value FROM sqlite_master WHERE name='source_lease_schema'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("replicated source lease inventory");
+    if present.first().is_none_or(|row| row.value == 0) {
+        return None;
+    }
+    let marker: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT version AS value FROM source_lease_schema",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("source lease generation");
+    assert_eq!(marker.len(), 1);
+    let version = marker[0].value;
+    assert!(matches!(version, 2 | 3), "known lease generation");
+    require_replicated_fixture_marker(client, "source_lease_schema", version).await;
+    let shape = client
+        .query_consistent(SOURCE_LEASE_REWIND_SHAPE_SQL.to_owned(), hiqlite::params!())
+        .await
+        .expect("replicated current lease catalogue")
+        .iter_mut()
+        .map(|row| {
+            (
+                row.get::<String>("type"),
+                row.get::<String>("name"),
+                row.get::<String>("sql"),
+            )
+        })
+        .collect::<Vec<_>>();
+    let expanded = if version == 2 {
+        Some(
+            [true, false]
+                .into_iter()
+                .map(expanded_source_lease_witness_for)
+                .find(|witness| shape == witness.lease_shape)
+                .expect("exact expanded lease catalogue required before replicated rewind"),
+        )
+    } else {
+        assert!(
+            shape.as_slice() == current_source_lease_rewind_shape()
+                || shape == published_contracted_source_lease_witness().lease_shape,
+            "exact contracted lease catalogue required before replicated rewind"
+        );
+        None
+    };
+    let unowned: Vec<I64Value> = client
+        .query_consistent_map(SOURCE_LEASE_UNOWNED_SQL, hiqlite::params!())
+        .await
+        .expect("replicated source lease data inventory");
+    assert_eq!(
+        unowned.first().map(|row| row.value),
+        Some(0),
+        "historical fixture must not discard source leases"
+    );
+    if let Some(witness) = expanded {
+        // CONTRACT removes v1 owner tables. Every caller, including standalone
+        // lease rewinds, must validate their exact DDL and empty facts first.
+        let inventory = replicated_source_tail_inventory(client).await;
+        assert!(
+            source_tail_matches_authority(&inventory.shape, &witness.source_shape),
+            "exact expanded source tail"
+        );
+        assert_eq!(
+            inventory.counts, witness.source_counts,
+            "expanded owner facts cannot be discarded by fixture contract"
+        );
+    }
+    let mut plan = expanded.map_or_else(Vec::new, |witness| witness.contract.clone());
+    plan.extend(source_lease_rewind_plan());
+    Some(
+        plan.iter()
+            .flat_map(|text| text.split("-- next statement"))
+            .chain(CLAIM_EFFECTS_V1)
+            .map(str::trim)
+            .filter(|statement| !statement.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Review of source-lease steps 2-4, M1: a replicated store installs its
+/// base job schema only when the cluster is created, so an upgraded cluster
+/// keeps the v1 two-slot claim effects unless the expand replaces them. A
+/// populated v1 store: the first open expands and carries the live holder,
+/// the contract waits for every node's lease capability, a later open
+/// contracts, and repeated opens change nothing. The carried reader and one
+/// new reader then fill the root's two maintenance slots across all nodes.
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_every_node_is_ready()
+{
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+    };
+    let _case = HIQLITE_CASE.lock().await;
+    let cluster = ContractCluster::start().await;
+    let client = Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("source lease upgrade client");
+    let telemetry = cluster._root.path().join("source-lease-upgrade.db");
+    let current = HiqliteAuthStore::bootstrap(client.clone(), CONTRACT_INSTANCE_ID, &telemetry)
+        .await
+        .expect("bootstrap current replicated store");
+    current
+        .validation_reset_contract_state()
+        .await
+        .expect("empty owned fixture");
+    let store: Arc<dyn Store> = Arc::new(current);
+    let (_, file_id) = seed_file(&store, "source-lease-upgrade").await;
+    let job = |index: usize| EnqueueJob {
+        id: uuid::Uuid::new_v4().to_string(),
+        payload: JobPayload::FragmentIndexBuild {
+            file_id,
+            source_generation: format!("source:{file_id}"),
+            source_size: 100,
+            source_mtime: 1,
+            source_sha256: "d".repeat(64),
+            cache_key: format!("{index:064}"),
+            pipeline_digest: "a".repeat(64),
+        },
+        dedupe_key: format!("lease-upgrade:{index}"),
+        priority: 1,
+        not_before_ms: 1_000,
+        now_ms: 1_000,
+        request: JobRequest {
+            scope: "user:1".to_owned(),
+            request_id: uuid::Uuid::new_v4().to_string(),
+            request_digest: "b".repeat(64),
+            consumer_kind: "analysis".to_owned(),
+            consumer_ref: format!("analysis:{index}"),
+            target_node_id: None,
+            deadline_ms: None,
+            retain_identity: false,
+        },
+    };
+    let claim = |id: &str, node: &str, now_ms: i64| ClaimJob {
+        job_id: id.to_owned(),
+        expected_revision: 0,
+        node_id: node.to_owned(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::FragmentIndexBuild,
+        payload_version: 1,
+        now_ms,
+        dispatched_at_ms: now_ms,
+    };
+    let enqueue = |index: usize| {
+        let store = Arc::clone(&store);
+        async move {
+            let request = job(index);
+            let id = request.id.clone();
+            store.enqueue_job(request).await.expect("enqueue");
+            id
+        }
+    };
+    let held = enqueue(0).await;
+    assert!(matches!(
+        store
+            .claim_job(claim(&held, "node-a", 1_001))
+            .await
+            .expect("claim the v1 holder"),
+        ClaimOutcome::Claimed { .. }
+    ));
+    // The v1 store: v1 source owners, the two-slot claim effects, and a
+    // live job reader recorded only by its job and its reservation.
+    use queue_fixture::{
+        published_title_v2_restore_plan, published_title_v3_restore_plan, title_fixture_shape,
+        TITLE_FIXTURE_SHAPE_SQL,
+    };
+    assert_eq!(
+        extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
+        title_fixture_shape(4)
+    );
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
+    let mut rewind = replicated_source_lease_rewind(&client)
+        .await
+        .expect("current store has a lease tail");
+    rewind.extend(published_title_v3_restore_plan());
+    rewind.extend(published_title_v2_restore_plan());
+    client
+        .txn(
+            rewind
+                .into_iter()
+                .map(|sql| (sql, hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("v1 source fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("atomic source v1 and title v2 fixture");
+    assert_eq!(
+        extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
+        title_fixture_shape(2)
+    );
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 2).await;
+    client
+        .txn([
+            ("CREATE TABLE cluster_nodes(node_id TEXT PRIMARY KEY,last_seen_at INTEGER,removed_at INTEGER)", hiqlite::params!()),
+            ("CREATE TABLE cluster_node_join_staging(node_id TEXT PRIMARY KEY)", hiqlite::params!()),
+            ("CREATE TABLE cluster_node_capabilities(node_id TEXT,capability TEXT,last_seen_at INTEGER,PRIMARY KEY(node_id,capability))", hiqlite::params!()),
+            ("INSERT INTO cluster_nodes VALUES('node-a',10,NULL),('node-b',20,NULL),('node-c',30,NULL)", hiqlite::params!()),
+            ("INSERT INTO cluster_node_capabilities VALUES('node-a','source_leases_v2',10),('node-c','source_leases_v2',30)", hiqlite::params!()),
+        ])
+        .await
+        .expect("membership fixture")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("membership fixture applied");
+    async fn text(client: &Client, sql: &str) -> Vec<String> {
+        client
+            .query_consistent(sql.to_owned(), hiqlite::params!())
+            .await
+            .expect("fixture inventory")
+            .iter_mut()
+            .map(|row| row.get::<String>("value"))
+            .collect()
+    }
+    let claim_effects =
+        "SELECT sql AS value FROM sqlite_master WHERE name='background_job_claim_effects'";
+    let lease_version =
+        "SELECT CAST(COALESCE((SELECT version FROM source_lease_schema),0) AS TEXT) AS value";
+    let catalogue = "SELECT type||' '||name||' '||COALESCE(sql,'') AS value FROM sqlite_master ORDER BY type,name";
+    let leases = "SELECT lease_id AS value FROM source_leases ORDER BY lease_id";
+    assert!(
+        text(&client, claim_effects).await[0].contains("SELECT 0 AS slot UNION ALL SELECT 1"),
+        "the fixture has the v1 two-slot claim effects"
+    );
+
+    let other_telemetry = cluster._root.path().join("source-lease-upgrade-peer.db");
+    let (first, second) = tokio::try_join!(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
+        HiqliteAuthStore::open_or_migrate(client.clone(), &other_telemetry),
+    )
+    .expect("concurrent starts settle the title and lease expansions");
+    drop((first, second));
+    assert_eq!(
+        extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
+        title_fixture_shape(4)
+    );
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
+    assert_eq!(text(&client, lease_version).await, ["2"], "expanded");
+    assert!(
+        text(&client, claim_effects).await[0].contains("NOT LIKE 'source_io%'"),
+        "the expand replaced the v1 claim effects"
+    );
+    assert_eq!(
+        text(&client, leases).await,
+        [format!("job:{held}:1")],
+        "the live v1 reader is carried as a lease"
+    );
+    let expanded = text(&client, catalogue).await;
+    drop(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+            .await
+            .expect("restart while node-b runs the v1 binary"),
+    );
+    assert_eq!(
+        text(&client, catalogue).await,
+        expanded,
+        "the contract waits for node-b; nothing else changes"
+    );
+    client
+        .execute(
+            "INSERT INTO cluster_node_join_staging VALUES('node-b')",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("stage the join before its first capability heartbeat");
+    drop(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+            .await
+            .expect("restart with a committed member still joining"),
+    );
+    assert_eq!(
+        text(&client, catalogue).await,
+        expanded,
+        "a staged member must finish joining before the contract drops v1 objects"
+    );
+    client
+        .execute(
+            "DELETE FROM cluster_node_join_staging WHERE node_id='node-b'",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("finish the join");
+    client
+        .execute(
+            "INSERT INTO cluster_node_capabilities VALUES('node-b','source_leases_v2',20)",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("node-b runs a lease-aware binary");
+    let (first, second) = tokio::try_join!(
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
+        HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry),
+    )
+    .expect("concurrent starts settle the same contract");
+    drop((first, second));
+    assert_eq!(text(&client, lease_version).await, ["3"], "contracted");
+    let contracted = text(&client, catalogue).await;
+    assert!(
+        !contracted
+            .iter()
+            .any(|row| row.contains(" foreground_source_owners ")),
+        "the v1 source owners are gone"
+    );
+    let root_view = "background_job_required_resources";
+    let current_root_view = text(
+        &client,
+        "SELECT sql AS value FROM sqlite_master WHERE name='background_job_required_resources'",
+    )
+    .await;
+    let pre_lease_root_view = include_str!("../src/store/subtitle_managed_resources_v7.sql")
+        .split("-- next statement")
+        .find(|sql| sql.contains("CREATE VIEW IF NOT EXISTS background_job_required_resources AS"))
+        .expect("published pre-lease job resource view");
+    for ddl in [pre_lease_root_view, &current_root_view[0]] {
+        client
+            .txn([
+                (format!("DROP VIEW {root_view}"), hiqlite::params!()),
+                (ddl.to_owned(), hiqlite::params!()),
+            ])
+            .await
+            .expect("replace job resource view")
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("both catalogue changes applied");
+        if ddl == pre_lease_root_view {
+            assert!(matches!(
+                HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry).await,
+                Err(StoreError::Migration(reason)) if reason.contains("source lease schema partial or incompatible")
+            ));
+        }
+    }
+    let reopened = HiqliteAuthStore::open_or_migrate(client.clone(), &telemetry)
+        .await
+        .expect("restart a contracted store");
+    assert_eq!(text(&client, catalogue).await, contracted, "a no-op");
+    let reopened: Arc<dyn Store> = Arc::new(reopened);
+    for (index, node, expected) in [(1, "node-b", true), (2, "node-c", false)] {
+        let id = {
+            let request = job(index);
+            let id = request.id.clone();
+            reopened.enqueue_job(request).await.expect("enqueue");
+            id
+        };
+        assert_eq!(
+            matches!(
+                reopened
+                    .claim_job(claim(&id, node, 2_000))
+                    .await
+                    .unwrap_or_else(|error| panic!("{node}: {error}")),
+                ClaimOutcome::Claimed { .. }
+            ),
+            expected,
+            "{node}: the carried reader and new readers share two root maintenance slots"
+        );
+    }
+    assert_eq!(
+        text(
+            &client,
+            "SELECT node_id AS value FROM source_leases ORDER BY node_id"
+        )
+        .await,
+        ["node-a", "node-b"],
+        "the carried v1 reader and one new reader fill the rooted budget across nodes"
+    );
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+struct ReplicatedSourceTailInventory {
+    shape: Vec<(String, String, String)>,
+    counts: Vec<(String, i64)>,
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_source_tail_inventory(client: &Client) -> ReplicatedSourceTailInventory {
+    use queue_fixture::source_extensions_fixture::SOURCE_TAIL_SHAPE;
     let source_shape: Vec<_> = client
         .query_consistent(SOURCE_TAIL_SHAPE.to_owned(), hiqlite::params!())
         .await
@@ -13519,15 +14143,154 @@ async fn replicated_source_tail_drops(
         assert_eq!(rows.len(), 1);
         source_counts.push((name.clone(), rows[0].value));
     }
-    require_replicated_fixture_marker(client, "background_source_schema", 1).await;
-    custody_rewind
+    ReplicatedSourceTailInventory {
+        shape: source_shape,
+        counts: source_counts,
+    }
+}
+
+/// The validated drops of the published source tail. A current store's
+/// contracted lease tail is rewound to it first, in the same statements.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_source_tail_drops(
+    client: &Client,
+    remove: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    use queue_fixture::source_extensions_fixture::{
+        current_source_tail, published_source_tail, source_tail_matches_authority,
+        validated_source_tail_drops,
+    };
+    let rewind = replicated_source_lease_rewind(client).await;
+    let ReplicatedSourceTailInventory {
+        shape: source_shape,
+        counts: source_counts,
+    } = replicated_source_tail_inventory(client).await;
+    let Some(rewind) = rewind else {
+        let custody_rewind = replicated_custody_retention_rewind(client).await;
+        require_replicated_fixture_marker(client, "background_source_schema", 1).await;
+        return custody_rewind
+            .into_iter()
+            .chain(validated_source_tail_drops(
+                &source_shape,
+                &source_counts,
+                true,
+                true,
+                remove,
+            ))
+            .collect();
+    };
+    // Both known generations are legitimate. Expansion keeps v1 metadata
+    // until every node's binary is ready; never forge capabilities to contract.
+    let marker: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT version AS value FROM source_lease_schema",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("source tail generation");
+    assert_eq!(marker.len(), 1);
+    if marker[0].value == 2 {
+        let witness = [true, false]
+            .into_iter()
+            .map(expanded_source_lease_witness_for)
+            .find(|witness| source_tail_matches_authority(&source_shape, &witness.source_shape))
+            .expect("exact expanded source tail");
+        assert_eq!(
+            source_counts, witness.source_counts,
+            "no accepted expanded source facts may be discarded"
+        );
+    } else {
+        assert_eq!(marker[0].value, 3);
+        assert!(
+            source_shape == current_source_tail()
+                || source_tail_matches_authority(
+                    &source_shape,
+                    &published_contracted_source_lease_witness().source_shape,
+                ),
+            "exact contracted source tail"
+        );
+        assert!(source_counts.iter().all(|(_, count)| *count == 0),
+            "source grants, checkpoints or dispatch demand must not be discarded: {source_counts:?}");
+    }
+    let published = published_source_tail(true, true);
+    let counts = published
+        .iter()
+        .filter(|(kind, _, _)| kind == "table")
+        .map(|(_, name, _)| (name.clone(), i64::from(name == "background_source_schema")))
+        .collect::<Vec<_>>();
+    let remove_holders = remove("background_source_pauses");
+    let mut rewind = rewind;
+    if remove_holders {
+        use queue_fixture::source_extensions_fixture::{
+            published_storage_pending_fixture_shape, STORAGE_PENDING_FIXTURE_SHAPE_SQL,
+            STORAGE_PENDING_REWIND_SQL,
+        };
+        let pending_shape = client
+            .query_consistent(STORAGE_PENDING_FIXTURE_SHAPE_SQL, hiqlite::params!())
+            .await
+            .expect("complete pending-domain fixture inventory")
+            .iter_mut()
+            .map(|row| {
+                (
+                    row.get::<String>("type"),
+                    row.get::<String>("name"),
+                    row.get::<String>("sql"),
+                )
+            })
+            .collect::<Vec<_>>();
+        // The lease preflight already validates these root-overlaid views
+        // against the exact v2/v3 generation. Every other object is frozen v131.
+        let stable = |rows: Vec<(String, String, String)>| {
+            rows.into_iter()
+                .filter(|(_, name, _)| {
+                    !matches!(
+                        name.as_str(),
+                        "background_storage_domain_holders"
+                            | "background_storage_domain_disturbed"
+                            | "background_storage_domain_affected_jobs"
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            stable(pending_shape),
+            stable(published_storage_pending_fixture_shape()),
+            "exact pending-domain owner before full rewind"
+        );
+        require_replicated_fixture_marker(client, "background_storage_domain_pending_schema", 1)
+            .await;
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                "SELECT count(*) AS value FROM background_storage_domain_pending",
+                hiqlite::params!(),
+            )
+            .await
+            .expect("accepted pending-domain configuration");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].value, 0,
+            "desired storage-domain configuration cannot be discarded"
+        );
+        rewind.extend(
+            STORAGE_PENDING_REWIND_SQL
+                .split(';')
+                .map(str::trim)
+                .filter(|sql| !sql.is_empty() && !sql.starts_with("PRAGMA"))
+                .map(str::to_owned),
+        );
+    }
+    if remove("background_source_custody") {
+        // The exact current preflight covers both retention triggers, its
+        // marker DDL and its index. The lease rewind restores their frozen
+        // custody form; full source removal must then restore their predecessor
+        // before dropping the custody table they reference.
+        require_replicated_fixture_marker(client, "background_custody_retention_schema", 1).await;
+        rewind.extend(queue_fixture::source_extensions_fixture::custody_retention_rewind_plan());
+    }
+    rewind
         .into_iter()
         .chain(validated_source_tail_drops(
-            &source_shape,
-            &source_counts,
-            true,
-            true,
-            remove,
+            &published, &counts, true, true, remove,
         ))
         .collect()
 }
@@ -13574,75 +14337,56 @@ async fn replicated_scan_request_drops(client: &Client) -> Vec<String> {
     validated_scan_request_drops(&shape, (marker, marker), rows[0].value)
 }
 
-/// Plan removal of an exact, empty replicated fixture extension before an
-/// older migration reconstructs its dependencies.
 #[cfg(feature = "hiqlite-contract-tests")]
-async fn replicated_empty_extension_rewind(
-    client: &Client,
-    expected: Vec<(String, String, String)>,
-    marker: &str,
-) -> Vec<String> {
-    let names = expected
-        .iter()
-        .map(|(_, name, _)| format!("'{}'", name.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
-    let installed: Vec<_> = client
-        .query_consistent(
-            format!(
-                "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL
-                 AND (name IN ({names}) OR tbl_name IN ({names})) ORDER BY type,name"
-            ),
+async fn replicated_encoded_publication_drops(client: &Client) -> [&'static str; 4] {
+    let mut expected = include_str!("../src/store/encoded_output_publications.sql")
+        .split("-- next statement")
+        .map(|sql| {
+            let sql = sql.trim().trim_end_matches(';');
+            let name = sql.split_whitespace().nth(2).expect("static SQL object");
+            (name.to_owned(), sql.to_owned())
+        })
+        .collect::<Vec<_>>();
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    let shape = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master WHERE name GLOB 'encoded_output_publications*' AND sql IS NOT NULL ORDER BY name",
+    )
+    .await;
+    assert_eq!(shape, expected, "exact published encoded-output catalogue");
+    let rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) AS value FROM encoded_output_publications",
             hiqlite::params!(),
         )
         .await
-        .expect("replicated fixture extension inventory")
-        .iter_mut()
-        .map(|row| {
-            (
-                row.get::<String>("type"),
-                row.get::<String>("name"),
-                row.get::<String>("sql"),
-            )
-        })
-        .collect();
-    assert_eq!(installed, expected, "exact published fixture extension");
-    require_replicated_fixture_marker(client, marker, 1).await;
-    for (kind, name, _) in &expected {
-        if kind == "table" {
-            let rows: Vec<I64Value> = client
-                .query_consistent_map(
-                    format!(
-                        r#"SELECT count(*) AS value FROM "{}""#,
-                        name.replace('"', "\"\"")
-                    ),
-                    hiqlite::params!(),
-                )
-                .await
-                .expect("complete fixture extension data inventory");
-            assert_eq!(rows.len(), 1);
-            assert_eq!(
-                rows[0].value,
-                i64::from(name == marker),
-                "accepted data in {name} must not be discarded"
-            );
-        }
-    }
-    let mut drops = Vec::new();
-    for kind in ["trigger", "view", "table"] {
-        for (object_kind, name, _) in expected.iter().rev() {
-            if object_kind == kind {
-                drops.push(format!(
-                    r#"DROP {} "{}""#,
-                    kind.to_ascii_uppercase(),
-                    name.replace('"', "\"\"")
-                ));
-            }
-        }
-    }
-    drops
+        .expect("encoded-output publication data inventory");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].value, 0,
+        "fixture must preserve encoded publications"
+    );
+    [
+        "DROP TRIGGER encoded_output_publications_record",
+        "DROP TRIGGER encoded_output_publications_retire",
+        "DROP INDEX encoded_output_publications_job",
+        "DROP TABLE encoded_output_publications",
+    ]
 }
 
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
+    client
+        .query_consistent(sql.to_owned(), hiqlite::params!())
+        .await
+        .expect("extension shape inventory")
+        .iter_mut()
+        .map(|row| (row.get::<String>("name"), row.get::<String>("sql")))
+        .collect()
+}
+
+/// Plan removal of an exact, empty replicated fixture extension before an
+/// older migration reconstructs its dependencies.
 /// A historical queue fixture cannot retain half of the independent managed
 /// extension after removing its background objects. Rewind only an empty,
 /// unactivated current extension, then let ordinary open reinstall it.
@@ -13651,32 +14395,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_unactivated_contract_baseline(client).await;
     // These independently recognized current extensions must be validated
     // before the queue teardown. Their drops join the one transaction below.
-    async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
-        client
-            .query_consistent(sql.to_owned(), hiqlite::params!())
-            .await
-            .expect("extension shape inventory")
-            .iter_mut()
-            .map(|row| (row.get::<String>("name"), row.get::<String>("sql")))
-            .collect()
-    }
-    use queue_fixture::source_extensions_fixture::{
-        coordination_tail_witness, published_v124_reservation_trigger,
-        storage_domain_pending_fixture_shape,
-    };
-    let storage_domain_drops = replicated_empty_extension_rewind(
-        client,
-        storage_domain_pending_fixture_shape(),
-        "background_storage_domain_pending_schema",
-    )
-    .await;
-    let mut coordination_drops = replicated_empty_extension_rewind(
-        client,
-        coordination_tail_witness(),
-        "analysis_coordination_schema",
-    )
-    .await;
-    coordination_drops.push(published_v124_reservation_trigger().to_owned());
+    let coordination_drops = replicated_coordination_drops(client).await;
     let scan_request_drops = replicated_scan_request_drops(client).await;
     let source_drops = replicated_source_tail_drops(client, |_| true).await;
     let handoff_shape = extension_shape(client, queue_fixture::HANDOFF_FIXTURE_SHAPE_SQL).await;
@@ -13730,14 +14449,14 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         &tail_counts,
         &tail_markers,
     );
-    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 2).await;
+    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 4).await;
     require_replicated_fixture_marker(client, "library_annotations_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_translation_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_managed_schema", 7).await;
     let title_shape = extension_shape(client, queue_fixture::TITLE_FIXTURE_SHAPE_SQL).await;
     let title_marker: Vec<I64Value> = client
         .query_consistent_map(
-            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=2",
+            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=4",
             hiqlite::params!(),
         )
         .await
@@ -13747,9 +14466,21 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         "SELECT (SELECT count(*) FROM dv_title_jobs_demand) + (SELECT count(*) FROM background_jobs WHERE kind='dv_title_scan') + (SELECT count(*) FROM background_job_commands WHERE operation IN ('bind_dv_title','publish_dv_title')) + (SELECT count(*) FROM files WHERE json_valid(probe_json) AND (json_type(probe_json,'$.plurx_dv_title_v1') IS NOT NULL OR json_type(probe_json,'$.plurx_dv_fel_requests_v3') IS NOT NULL)) AS value", hiqlite::params!(),
     ).await.expect("complete title fixture data inventory");
     assert_eq!(title_data.len(), 1);
+    // Retiring the title demand would drop the M7 retirement trigger while
+    // leaving its table and publication trigger behind. Rewind them together.
+    use queue_fixture::source_extensions_fixture::{
+        validated_empty_m7_rewind, M7_FIXTURE_COUNT_SQL, M7_FIXTURE_SHAPE_SQL,
+    };
+    let m7_shape = extension_shape(client, M7_FIXTURE_SHAPE_SQL).await;
+    let m7_counts: Vec<I64Value> = client
+        .query_consistent_map(M7_FIXTURE_COUNT_SQL, hiqlite::params!())
+        .await
+        .expect("M7 fixture data inventory");
+    assert_eq!(m7_counts.len(), 1);
+    let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     let title_drops = queue_fixture::validated_empty_title_rewind(
         &title_shape,
-        2,
+        4,
         title_marker[0].value,
         title_data[0].value,
     );
@@ -13801,8 +14532,16 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         "partial managed fixtures cannot be rewound"
     );
     let managed_shape = extension_shape(client, queue_fixture::MANAGED_FIXTURE_SHAPE_SQL).await;
+    assert_eq!(
+        managed_shape,
+        current_managed_fixture_shape(),
+        "exact live managed shape with source-lease root overlay required before rewind"
+    );
+    // The source-lease rewind is queued first in the same transaction and
+    // restores the frozen v7 view before these validated managed drops run.
+    let frozen_managed_v7 = queue_fixture::managed_fixture_shape(7);
     let managed_drops =
-        queue_fixture::validated_empty_managed_rewind(&managed_shape, 7, managed_data_count);
+        queue_fixture::validated_empty_managed_rewind(&frozen_managed_v7, 7, managed_data_count);
     // The historical queue teardown also removes translation triggers that
     // reference background_jobs. Remove the entire exact empty extension,
     // never leave its marker/tables advertising a partial current shape.
@@ -13822,7 +14561,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(
         shape,
         queue_fixture::current_translation_fixture_shape(),
-        "only exact current generation-2 translation fixtures may be rewound"
+        "only the exact current translation extension may be rewound"
     );
     let mut counts = Vec::new();
     for (name, sql) in &shape {
@@ -13842,18 +14581,33 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     assert_eq!(jobs.len(), 1);
     let translation_drops =
         queue_fixture::validated_empty_translation_rewind(&shape, &counts, jobs[0].value);
-    let mut statements: Vec<_> = storage_domain_drops
+    let mut statements: Vec<_> = scan_request_drops
         .into_iter()
         .chain(coordination_drops)
-        .chain(scan_request_drops)
         .chain(source_drops)
         .chain(tail_drops)
         .chain(handoff_drops)
+        .chain(m7_drops.into_iter().map(str::to_owned))
         .chain(title_drops)
         .chain(annotations_drops)
         .chain(translation_drops)
+        .chain(
+            replicated_encoded_publication_drops(client)
+                .await
+                .into_iter()
+                .map(str::to_owned),
+        )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.insert(
+        0,
+        (
+            "INSERT INTO sharing_source_dispatch_guard
+             SELECT 1,0 WHERE EXISTS(SELECT 1 FROM encoded_output_publications)"
+                .to_owned(),
+            hiqlite::params!(),
+        ),
+    );
     statements.extend(
         managed_drops
             .into_iter()
@@ -13866,6 +14620,98 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
         .expect("all managed rewind statements");
+}
+
+/// Historical fixtures remove the complete empty v127 adjunct before changing
+/// the analysis table. Validate the replaced reservation trigger with its
+/// coordination owner before removing any of its dependencies.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_coordination_drops(client: &Client) -> Vec<String> {
+    let expected = queue_fixture::source_extensions_fixture::coordination_tail_witness();
+    let actual: Vec<_> = client
+        .query_consistent(
+            "SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL AND \
+         (name GLOB 'analysis_coordination*' OR tbl_name GLOB 'analysis_coordination*' \
+          OR name GLOB 'copy_source_*' OR tbl_name GLOB 'copy_source_*' \
+          OR name GLOB 'copy_index_v3*' OR tbl_name GLOB 'copy_index_v3*' \
+          OR name='copy_index_source_attestations' OR tbl_name='copy_index_source_attestations' \
+          OR name='analysis_source_reserve_on_claim') \
+         ORDER BY type,name",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("current coordination inventory")
+        .iter_mut()
+        .map(|row| {
+            (
+                row.get::<String>("type"),
+                row.get::<String>("name"),
+                row.get::<String>("sql"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "only the exact published coordination adjunct can rewind"
+    );
+    require_replicated_fixture_marker(client, "analysis_coordination_schema", 1).await;
+    for (_, name, _) in expected.iter().filter(|(kind, _, _)| kind == "table") {
+        let rows: Vec<I64Value> = client
+            .query_consistent_map(
+                format!(
+                    r#"SELECT count(*) AS value FROM "{}""#,
+                    name.replace('"', r#""""#)
+                ),
+                hiqlite::params!(),
+            )
+            .await
+            .expect("coordination accepted data inventory");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].value,
+            i64::from(name == "analysis_coordination_schema"),
+            "coordination roles, designations and copy index facts cannot be discarded: {name}"
+        );
+    }
+    let mut drops: Vec<_> = expected
+        .iter()
+        .filter(|(kind, _, _)| kind == "trigger")
+        .map(|(_, name, _)| format!(r#"DROP TRIGGER "{}""#, name.replace('"', r#""""#)))
+        .collect();
+    let tables = [
+        "analysis_coordination_source_interests",
+        "copy_source_designation_bindings",
+        "copy_source_owner_designations",
+        "analysis_coordination_roles",
+        "analysis_coordination_schema",
+        "copy_index_v3_heads",
+        "copy_index_v3_locations",
+        "copy_index_v3_quarantines",
+        "copy_index_v3_artifacts",
+        "copy_index_source_attestations",
+    ];
+    let mut actual_tables: Vec<_> = expected
+        .iter()
+        .filter(|(kind, _, _)| kind == "table")
+        .map(|(_, name, _)| name.as_str())
+        .collect();
+    actual_tables.sort();
+    let mut drop_tables = tables.to_vec();
+    drop_tables.sort();
+    assert_eq!(
+        actual_tables, drop_tables,
+        "complete dependency-ordered table inventory"
+    );
+    drops.extend(
+        tables
+            .into_iter()
+            .map(|name| format!(r#"DROP TABLE "{name}""#)),
+    );
+    // The adjunct replaced the v124 claim reservation trigger; restore it.
+    drops.push(
+        queue_fixture::source_extensions_fixture::published_v124_reservation_trigger().to_owned(),
+    );
+    drops
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
@@ -13946,6 +14792,14 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
     drop_post_v39_extension_schema(client).await;
+    let session_objects = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master
+         WHERE tbl_name='media_sessions' AND type IN ('index','trigger') AND sql IS NOT NULL
+           AND name <> 'media_sessions_drain_ownership_fence_au'
+         ORDER BY type,name",
+    )
+    .await;
     let mut statements = post_v39_downgrade_statements();
     statements.extend([
         (
@@ -13977,19 +14831,7 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             hiqlite::params!(),
         ),
         (
-            "ALTER TABLE media_sessions DROP COLUMN recovery_epoch",
-            hiqlite::params!(),
-        ),
-        (
             "DROP TABLE media_session_producer_recovery",
-            hiqlite::params!(),
-        ),
-        (
-            "DROP TRIGGER IF EXISTS media_sessions_drain_ownership_fence_au",
-            hiqlite::params!(),
-        ),
-        (
-            "ALTER TABLE media_sessions DROP COLUMN drain_deadline_ms",
             hiqlite::params!(),
         ),
         (
@@ -14012,7 +14854,36 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             "DROP TABLE IF EXISTS media_playback_desired",
             hiqlite::params!(),
         ),
+        // Rebuild the empty table in the exact published pre-drain spelling.
+        // DROP COLUMN rewrites SQLite's stored DDL, which is not a historical predecessor.
+        (
+            "INSERT INTO cluster_meta(singleton,schema_version,protocol_min,protocol_max,migrated_at)
+             SELECT 0,0,0,0,0 WHERE EXISTS(SELECT 1 FROM media_sessions)",
+            hiqlite::params!(),
+        ),
+        ("DROP TABLE media_sessions", hiqlite::params!()),
+        (MEDIA_SESSIONS_V10_TO_V15_FIXTURE_SCHEMA, hiqlite::params!()),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN terminal_reason TEXT
+        CHECK (terminal_reason IN
+          ('deleted', 'superseded', 'admin_stop', 'revoked', 'replaced'))",
+            hiqlite::params!(),
+        ),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN publication_ready_at_ms INTEGER NOT NULL DEFAULT 0
+        CHECK (publication_ready_at_ms >= 0)",
+            hiqlite::params!(),
+        ),
     ]);
+    let mut statements = statements
+        .into_iter()
+        .map(|(sql, params)| (sql.to_owned(), params))
+        .collect::<Vec<_>>();
+    statements.extend(
+        session_objects
+            .into_iter()
+            .map(|(_, sql)| (sql, hiqlite::params!())),
+    );
     let results = client
         .txn(statements)
         .await
@@ -14374,7 +15245,7 @@ async fn fresh_bootstrap_installs_the_subtitle_source_schema_it_stamps() {
         ._root
         .path()
         .join("fresh-bootstrap-subtitle-source-telemetry.db");
-    let checks: [(&str, i64); 8] = [
+    let checks: [(&str, i64); 9] = [
         (
             "SELECT schema_version AS value FROM cluster_meta WHERE singleton = 1",
             AUTH_SCHEMA_BASELINE_VERSION,
@@ -14417,8 +15288,12 @@ async fn fresh_bootstrap_installs_the_subtitle_source_schema_it_stamps() {
         (
             "SELECT COUNT(*) AS value FROM sqlite_master WHERE type = 'view' \
              AND name = 'background_job_required_resources' \
-             AND sql LIKE '%subtitle_model_operation%' AND sql LIKE '%subtitle_model:%' \
-             AND sql LIKE '%library-targeted-v1%'",
+             AND sql LIKE '%subtitle_model_operation%' AND sql LIKE '%subtitle_model:%'",
+            1,
+        ),
+        (
+            "SELECT COUNT(*) AS value FROM sqlite_master WHERE type = 'view' \
+             AND name = 'source_lease_job_scopes' AND sql LIKE '%library-targeted-v1%'",
             1,
         ),
     ];
@@ -14441,7 +15316,7 @@ async fn fresh_bootstrap_installs_the_subtitle_source_schema_it_stamps() {
         require_replicated_fixture_marker(&client, "subtitle_managed_schema", 7).await;
         assert_eq!(
             replicated_fixture_shape(&client, queue_fixture::MANAGED_FIXTURE_SHAPE_SQL).await,
-            queue_fixture::managed_fixture_shape(7),
+            current_managed_fixture_shape(),
             "{round}: exact current managed v7 view, marker and guards",
         );
         let views: Vec<SchemaText> = client
@@ -15004,6 +15879,62 @@ fn sqlite_fresh_and_upgrade_fragment_prune_plans_and_work_are_bounded() {
     );
 }
 
+/// Start the store once more over an empty membership roster (every node
+/// ready), so an expanded source-lease tail contracts; the roster tables
+/// are the cluster layer's and are removed again.
+#[cfg(feature = "hiqlite-contract-tests")]
+async fn contract_source_leases_with_an_empty_roster(client: &Client, telemetry: &std::path::Path) {
+    let roster = [
+        "cluster_nodes(node_id TEXT PRIMARY KEY,last_seen_at INTEGER,removed_at INTEGER)",
+        "cluster_node_join_staging(node_id TEXT PRIMARY KEY)",
+        "cluster_node_capabilities(node_id TEXT,capability TEXT,last_seen_at INTEGER)",
+    ];
+    client
+        .txn(
+            roster
+                .iter()
+                .map(|table| (format!("CREATE TABLE {table}"), hiqlite::params!()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("empty roster")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("empty roster applied");
+    drop(
+        HiqliteAuthStore::open_or_migrate(client.clone(), telemetry)
+            .await
+            .expect("start with every node ready"),
+    );
+    client
+        .txn(
+            roster
+                .iter()
+                .map(|table| {
+                    let name = table.split('(').next().expect("table name");
+                    (format!("DROP TABLE {name}"), hiqlite::params!())
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("remove roster")
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("roster removed");
+    let version: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT version AS value FROM source_lease_schema",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("source lease marker");
+    assert_eq!(
+        version.iter().map(|row| row.value).collect::<Vec<_>>(),
+        [3],
+        "contracted"
+    );
+}
+
 /// Bootstrap installs every schema object directly and stamps
 /// `AUTH_SCHEMA_VERSION`; the daemon's `open_or_migrate` never reruns a step
 /// the stamp says has happened. So bootstrap is a second copy of the
@@ -15098,6 +16029,11 @@ async fn fresh_bootstrap_matches_the_migration_chain_from_a_frozen_v42_tree() {
             reached.iter().map(|row| row.value).collect::<Vec<_>>(),
             vec![AUTH_SCHEMA_BASELINE_VERSION]
         );
+        // An upgraded cluster keeps the source-lease expand until every node
+        // runs a lease-aware binary; a fresh one contracts at once. Compare
+        // the chain after its contract: with a roster in which every node is
+        // ready (none listed), the next start contracts.
+        contract_source_leases_with_an_empty_roster(&client, &telemetry).await;
         assert_migrated_fragment_prune_budget(&client).await;
         store_schema_snapshot(&client).await
     };
@@ -15533,6 +16469,19 @@ async fn replicated_v32_store_migrates_the_producer_recovery_ledger_on_daemon_op
         .iter_mut()
         .map(|row| (row.get::<String>("name"), row.get::<String>("sql")))
         .collect::<Vec<_>>();
+    let lease_marker: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT version AS value FROM source_lease_schema",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("restored lease generation");
+    assert_eq!(lease_marker.len(), 1);
+    let expected_background_triggers = match lease_marker[0].value {
+        2 => expanded_background_trigger_oracle(expected_background_triggers),
+        3 => expected_background_triggers,
+        version => panic!("unknown restored lease generation: {version}"),
+    };
     assert_eq!(
         restored_triggers, expected_background_triggers,
         "historical migration must restore every removed background and Jellyfin trigger definition"
@@ -18269,25 +19218,44 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     assert_eq!(ambiguous.request_id, "ambiguous-request");
     assert_eq!(ambiguous.state, "ready");
 
+    let request = NewAnalysisRequest {
+        request_id: "analysis-request".to_owned(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 10,
+        component: "fragment_index".to_owned(),
+        pipeline_version: "pipeline-v1".to_owned(),
+        video_identity: String::new(),
+        requested_generation: "analysis-generation-v1".to_owned(),
+        priority: "normal".to_owned(),
+        trigger: "admin".to_owned(),
+        force_rebuild: false,
+        target_node_id: "node-a".to_owned(),
+        not_before_ms: 10,
+        created_at_ms: 10,
+    };
     store
-        .enqueue_analysis_request(&NewAnalysisRequest {
-            request_id: "analysis-request".to_owned(),
-            file_id: 1,
-            source_size: 100,
-            source_mtime: 10,
-            component: "fragment_index".to_owned(),
-            pipeline_version: "pipeline-v1".to_owned(),
-            video_identity: String::new(),
-            requested_generation: "analysis-generation-v1".to_owned(),
-            priority: "normal".to_owned(),
-            trigger: "admin".to_owned(),
-            force_rebuild: false,
-            target_node_id: "node-a".to_owned(),
-            not_before_ms: 10,
-            created_at_ms: 10,
-        })
+        .enqueue_analysis_request(&request)
         .await
         .expect("enqueue analysis request");
+    let duplicate = NewAnalysisRequest {
+        request_id: "rediscovered-generation".to_owned(),
+        trigger: "background".to_owned(),
+        ..request
+    };
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    let joined = plurx_core::store::scope_http_store_operations(
+        counts.clone(),
+        store.enqueue_analysis_request(&duplicate),
+    )
+    .await
+    .expect("join the existing generation");
+    assert_eq!(joined.request_id, "analysis-request");
+    assert_eq!(
+        counts.snapshot()[2],
+        0,
+        "joining must not replicate an enqueue"
+    );
     let stale = store
         .claim_analysis_request("node-a", 10, 20)
         .await
@@ -19503,6 +20471,7 @@ fn make_trakt_fixture_row_cleartext(path: &std::path::Path) {
 fn populated_v14_import_fixture(data_dir: &std::path::Path) -> PathBuf {
     let path = populated_current_import_fixture(data_dir);
     let connection = rusqlite::Connection::open(&path).expect("open current SQLite fixture");
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_jellyfin_compatibility_schema(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
@@ -19771,7 +20740,6 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "background_predictions",
             "background_provider_budgets",
             "background_scan_request_v2",
-            "background_source_custody",
             "background_source_pauses",
             "background_source_service_epochs",
             "background_source_service_grants",
@@ -19797,7 +20765,6 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "dvr_rules",
             "file_grants",
             "files",
-            "foreground_source_owners",
             "items",
             "jellyfin_entity_ids",
             "jellyfin_login_tokens",
@@ -19857,6 +20824,18 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "sharing_rotations",
             "sharing_viewers",
             "sharing_watch",
+            "source_lease_receipt_sources",
+            "source_leases",
+            "subtitle_translation_assets",
+            "subtitle_translation_demands",
+            "subtitle_translation_finish_demands",
+            "subtitle_translation_operations",
+            "subtitle_translation_range_continuities",
+            "subtitle_translation_ranges",
+            "subtitle_translation_requests",
+            "subtitle_translation_schedule_exclusions",
+            "subtitle_translation_segments",
+            "subtitle_translation_stored_tracks",
             "timeline_annotation_sets",
             "timeline_manual_overrides",
             "tokens",
@@ -20111,6 +21090,7 @@ async fn populated_current_sqlite_import_preserves_new_durable_rows_only() {
         assert_eq!(count, 0, "populated later table {table} cannot be rewound");
     }
     drop_composed_v92_v93_columns(&connection);
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
         .execute_batch("PRAGMA user_version = 70;")
@@ -22036,21 +23016,142 @@ fn contract_inventory_matches_every_store_method() {
     // and covered on both backends by
     // store_contract/dv_title_probe_provenance.rs (dv_levels_*).
     // No new trait or supertrait of `Store`.
-    // 643 -> 644: `BackgroundJobStore`'s `requeue_expired_running_jobs`
+    // 643 -> 635: source leases remove the eight foreground/background
+    // custody proof methods; lease expiry is the release.
+    // 635 -> 636: `BackgroundJobStore`'s `requeue_expired_running_jobs`
     // returns expired-lease running jobs to the queue with the takeover's
     // bookkeeping. Named in BACKGROUND_JOB_METHODS and exercised on both
     // backends by background_jobs::expired_lease_sweep_requeues_with_takeover_bookkeeping.
     // No new trait or supertrait of `Store`.
-    // 644 -> 645: `BackgroundJobStore`'s `carry_forward_dv_title_verdicts`
+    // 636 -> 637: `BackgroundJobStore`'s `carry_forward_dv_title_verdicts`
     // re-points settled title demand from a reviewed predecessor scanner in
     // place. Named in BACKGROUND_JOB_METHODS and exercised on both backends by
     // dv_title_jobs::title_verdicts_carry_forward_only_where_the_successor_reproduces_them.
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 645, "review the Store method count");
+    // 637 -> 642: five adaptive-playback methods that landed without an
+    // inventory entry, now listed with what covers them:
+    // `resource_capacity_snapshot` and `put_resource_capacity` (cb7bc7588) in
+    // SETTINGS_METHODS, `local_dvr_trial_exclusion` (34eecfab4) in
+    // DVR_METHODS, and `encoded_output_publication` (fd2d5578c, b87f323e6)
+    // and `placement_source_pressure` (93e4e2922) in BACKGROUND_JOB_METHODS.
+    // No new trait or supertrait of `Store`.
+    // 642 -> 653: M7 outcomes, receipts, candidate attempts and supersession.
+    // 653 -> 659: AI subtitle admission, exact intent and viewer checks,
+    // source-revision deletion and schedule exclusion, and fenced retirement
+    // of whole-file work. Named in BACKGROUND_JOB_METHODS.
+    // 659 -> 660: progressive subtitle finishing selects a missing core or
+    // reconciles a failed core under the current operation epoch.
+    // 660 -> 662: split TrueHD reads the latest job on its target node and
+    // publishes its sealed soundtrack only for the current source-owning claim.
+    // 662 -> 666: `BackgroundJobStore`'s `request_dv_title_prepare`,
+    // `dv_title_prepared_files` and `dv_title_prepare_until` keep the item
+    // window's Prepare request on the title's demand row, and
+    // `active_file_job` reads a file's in-flight job for the Picture row.
+    // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
+    // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
+    // `Store`.
+    // 666 -> 668: the HDR10+ first-frame walk on `MediaStore` (E-3EDECE2CA6):
+    // `files_with_plain_hdr10` pages plain-HDR10 HEVC/AV1 rows and
+    // `set_file_hdr10plus` relabels one fenced to that snapshot and to the row
+    // still being plain HDR10. Both are named in `MEDIA_METHODS` and covered on
+    // both backends by `hdr10plus_candidates_and_writes_are_exactly_fenced`.
+    // No new trait or supertrait of `Store`.
+    // 668 -> 671: generated HDR10+ for Dolby Vision titles (E-3EDECE2CA6
+    // AC-4): `hdr10plus_generation_candidates` pages DV titles with an HDR10
+    // base and no current scan, `put_hdr10plus_generation` records a scan
+    // fenced to the file identity, `hdr10plus_generation` reads the current
+    // one. Named in `MEDIA_METHODS`, covered on both backends by
+    // `generated_hdr10plus_rows_are_fenced_to_the_file_and_version`.
+    // No new trait or supertrait of `Store`.
+    // 671 -> 674: set and read the exact enhancement queue preference and
+    // list its queued candidates. Admission and preemption use job priority.
+    // 674 -> 676: DV levels discovery reads the current job for a file
+    // generation and publishes under its claim. Both methods are exercised
+    // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    // 676 -> 677: Fix Match replaces the provider identity and clears stale
+    // metadata under the scan fence. The backend contract covers a stale ID.
+    assert_eq!(declared.len(), 677, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn fix_match_saves_selected_movie_on_every_backend() {
+    use plurx_core::metadata::tmdb::Match;
+    use plurx_core::store::TmdbMatchChange;
+
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "fix-match").await;
+        let file = store
+            .get_file(file_id)
+            .await
+            .expect("read indexed file")
+            .expect("indexed file exists");
+        let movie = store
+            .get_item(file.item_id)
+            .await
+            .expect("read indexed movie")
+            .expect("indexed movie exists");
+        let library_id = movie.library_id;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("contract clock after epoch")
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let lease = acquired(
+            store
+                .acquire_lease(
+                    &format!("scan:library:{library_id}"),
+                    "node-a",
+                    now,
+                    now + 90_000,
+                )
+                .await
+                .expect("claim library scan lease"),
+            backend,
+        );
+        let successor = publication_successor(&lease);
+        let change = TmdbMatchChange {
+            item_id: file.item_id,
+            library_id,
+            kind: ItemKind::Movie,
+            expected_tmdb_id: None,
+            selection: Match {
+                tmdb_id: 196769,
+                title: "The Hardy Boys Unmasked".into(),
+                year: Some(2006),
+                ..Default::default()
+            },
+        };
+        assert!(
+            store
+                .replace_tmdb_match_fenced(&change, &lease, &successor)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: save movie match: {error}")),
+            "{backend}: an unmatched movie accepts the selected match"
+        );
+
+        let item = store
+            .get_item(file.item_id)
+            .await
+            .expect("read corrected movie")
+            .expect("original item exists");
+        assert_eq!(item.tmdb_id, Some(196769), "{backend}");
+        assert_eq!(item.title, "The Hardy Boys Unmasked", "{backend}");
+        assert_eq!(item.year, Some(2006), "{backend}");
+
+        let next = publication_successor(&successor);
+        assert!(
+            !store
+                .replace_tmdb_match_fenced(&change, &successor, &next)
+                .await
+                .expect("check confirmation against the updated item"),
+            "{backend}: a stale confirmation cannot replace the match"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -22348,11 +23449,54 @@ async fn every_planning_key_write_moves_the_playback_input_generation() {
         bound.sort_unstable();
         bound.dedup();
         for key in bound {
+            // Limit provenance has one writer, the typed capacity update; a
+            // generic write of it is refused by design.
+            let store_ref = &store;
+            let typed = |choice| async move {
+                let store = store_ref;
+                let revision = store
+                    .resource_capacity_snapshot()
+                    .await
+                    .expect("capacity snapshot")
+                    .expect("capacity schema")
+                    .revision;
+                let mut update = plurx_core::resource_settings::CapacityUpdate {
+                    expected_revision: revision,
+                    hardware_sessions: None,
+                    software_pool_threads: None,
+                };
+                if key == plurx_core::store::keys::MAX_HW_SESSIONS_PROVENANCE {
+                    update.hardware_sessions = Some(choice);
+                } else {
+                    update.software_pool_threads = Some(choice);
+                }
+                assert!(store
+                    .put_resource_capacity(&update)
+                    .await
+                    .expect("typed capacity write"));
+                store
+                    .get_setting(key)
+                    .await
+                    .expect("provenance read")
+                    .expect("the typed write records provenance")
+            };
+            let provenance = key.ends_with(".provenance");
             let before = generation().await;
-            store.put_setting(key, "one").await.expect("insert");
+            let first = if provenance {
+                Some(typed(plurx_core::resource_settings::LimitChoice::Automatic).await)
+            } else {
+                store.put_setting(key, "one").await.expect("insert");
+                None
+            };
             let inserted = generation().await;
             assert!(inserted > before, "{backend}: insert {key}");
-            store.put_setting(key, "two").await.expect("update");
+            if provenance {
+                let second =
+                    typed(plurx_core::resource_settings::LimitChoice::Explicit { value: 3 }).await;
+                assert_ne!(first, Some(second), "{backend}: update {key}");
+            } else {
+                store.put_setting(key, "two").await.expect("update");
+            }
             let updated = generation().await;
             assert!(updated > inserted, "{backend}: update {key}");
             raw.delete_setting(key).await;
@@ -23527,6 +24671,157 @@ async fn unsignalled_transfer_candidates_and_writes_are_exactly_fenced() {
     .await;
 }
 
+/// The HDR10+ first-frame walk (E-3EDECE2CA6) lists plain-HDR10 HEVC and AV1
+/// rows by id, and its relabel lands only on the exact snapshot it listed
+/// while that row is still plain HDR10.
+#[tokio::test]
+async fn hdr10plus_candidates_and_writes_are_exactly_fenced() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/hdr10plus".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "HDR10+ fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed = |path: &'static str,
+                    codec: &'static str,
+                    hdr: Option<&'static str>,
+                    hdr_format: Option<&'static str>| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        item,
+                        path,
+                        10,
+                        20,
+                        &ProbeResult {
+                            video_codec: Some(codec.to_owned()),
+                            hdr: hdr.map(str::to_owned),
+                            hdr_format: hdr_format.map(str::to_owned),
+                            raw_json: Some(format!(
+                                r#"{{"streams":[{{"codec_type":"video","codec_name":"{codec}"}}],"p":"{path}"}}"#
+                            )),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+            }
+        };
+        let first = seed("/hdr10plus/a.mkv", "hevc", Some("hdr10"), Some("HDR10")).await;
+        seed("/hdr10plus/b.mkv", "h264", Some("hdr10"), Some("HDR10")).await;
+        seed("/hdr10plus/c.mkv", "hevc", Some("hlg"), Some("HLG")).await;
+        seed("/hdr10plus/d.mkv", "hevc", Some("hdr10"), Some("HDR10+")).await;
+        seed("/hdr10plus/e.mkv", "hevc", None, None).await;
+        let second = seed("/hdr10plus/f.mp4", "av1", Some("hdr10"), Some("HDR10")).await;
+
+        let page = store
+            .files_with_plain_hdr10(0, 1)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: first page: {error}"));
+        assert_eq!(
+            page.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first],
+            "{backend}: bounded, ascending"
+        );
+        let after = store
+            .files_with_plain_hdr10(first, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: next page: {error}"));
+        assert_eq!(
+            after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: only plain-HDR10 HEVC or AV1 rows, strictly after the cursor"
+        );
+
+        let candidate = page.into_iter().next().expect("candidate");
+        let mut stale_mtime = candidate.clone();
+        stale_mtime.mtime += 1;
+        let mut stale_size = candidate.clone();
+        stale_size.size += 1;
+        let mut stale_path = candidate.clone();
+        stale_path.path = "/hdr10plus/elsewhere.mkv".into();
+        let mut stale_probe = candidate.clone();
+        stale_probe.probe_json = r#"{"streams":[],"p":"rescanned"}"#.into();
+        let label = |store: Arc<dyn Store>| async move {
+            store
+                .get_file(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                .expect("stored file")
+                .hdr_format
+        };
+        for (field, stale) in [
+            ("mtime", stale_mtime),
+            ("size", stale_size),
+            ("path", stale_path),
+            ("probe_json", stale_probe),
+        ] {
+            assert!(
+                !store
+                    .set_file_hdr10plus(&stale)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: stale {field}: {error}")),
+                "{backend}: a snapshot differing only in {field} is refused"
+            );
+            assert_eq!(
+                label(Arc::clone(&store)).await.as_deref(),
+                Some("HDR10"),
+                "{backend}: a refused {field} write left the row alone"
+            );
+        }
+        assert!(store
+            .set_file_hdr10plus(&candidate)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(first)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(
+            (stored.hdr.as_deref(), stored.hdr_format.as_deref()),
+            (Some("hdr10"), Some("HDR10+")),
+            "{backend}: the coarse type stays hdr10; only the label moves"
+        );
+        assert!(
+            !store
+                .set_file_hdr10plus(&candidate)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: repeated write: {error}")),
+            "{backend}: a row no longer plain HDR10 refuses a repeated write"
+        );
+        assert_eq!(
+            store
+                .files_with_plain_hdr10(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: a relabelled row leaves the candidate set"
+        );
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn rendition_plan_contract_runs_through_dyn_store() {
     for_each_backend(|store, backend| async move {
@@ -23727,6 +25022,12 @@ async fn rendition_plan_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn fragment_index_attempt_history_survives_every_charged_attempt() {
     for_each_backend(|store, backend| async move {
+        // Each retried attempt's lease still charges its 60 s grace; this contract
+        // is about the attempt budget, not source capacity.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
         let (_, file_id) = seed_file(&store, "attempt-history").await;
         let source_sha256 = "a".repeat(64);
         let pipeline_sha256 = "b".repeat(64);
@@ -25526,6 +26827,12 @@ async fn timeline_annotation_contract_runs_through_dyn_store() {
 #[tokio::test]
 async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
     for_each_backend(|store, backend| async move {
+        // One maintenance reader per root beside the live slot: the numbers this
+        // contract was written against.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("source readers per root");
         let (_, file_id) = seed_file(&store, "analysis-admin-control").await;
         let request_id = uuid::Uuid::new_v4().to_string();
         store
@@ -25583,22 +26890,24 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
                 .is_none(),
             "{backend}: a cancelled reader still owns its source slot"
         );
+        // Its old lease expired at 20 ms and charges the 60 s grace.
+        let current_reader_deadline = 60_100;
         let current = store
-            .claim_analysis_request("analysis-node", 21, 30)
+            .claim_analysis_request("analysis-node", 60_021, current_reader_deadline)
             .await
             .unwrap_or_else(|error| panic!("{backend}: reclaim analysis request: {error}"))
             .unwrap_or_else(|| panic!("{backend}: replacement analysis claim"));
         assert_eq!(current.request_id, retried.request_id, "backend {backend}");
         assert!(
             !store
-                .complete_analysis_request(&stale, "generation-stale", 22)
+                .complete_analysis_request(&stale, "generation-stale", 60_022)
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: replay old publication: {error}")),
             "backend {backend}: a reclaimed request must refuse its old worker"
         );
         assert!(
             store
-                .complete_analysis_request(&current, "generation-current", 22)
+                .complete_analysis_request(&current, "generation-current", 60_022)
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: publish current generation: {error}")),
             "backend {backend}"
@@ -25624,6 +26933,14 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
             "backend {backend}: cancellation never deletes a published artifact"
         );
 
+        // Keep this subscenario after the preceding reader's expiry/grace.
+        // The three fenced attempts below may retain physical readers during
+        // grace; this subscenario checks retry/publication fences, not capacity.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "3")
+            .await
+            .expect("capacity for three fenced semantic attempts");
+        let semantic_start = current_reader_deadline + 60_001;
         let semantic_request_id = uuid::Uuid::new_v4().to_string();
         let semantic_request = NewAnalysisRequest {
             request_id: semantic_request_id.clone(),
@@ -25640,8 +26957,8 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
             // Empty means cluster-owned semantic work. It is intentionally not
             // pinned to whichever ingress accepted the request.
             target_node_id: String::new(),
-            not_before_ms: 20,
-            created_at_ms: 20,
+            not_before_ms: semantic_start,
+            created_at_ms: semantic_start,
         };
         store
             .enqueue_analysis_request(&semantic_request)
@@ -25658,7 +26975,7 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
             "backend {backend}: semantic work is cluster-owned once"
         );
         let expired = store
-            .claim_analysis_request("analysis-node-a", 20, 30)
+            .claim_analysis_request("analysis-node-a", semantic_start, semantic_start + 10)
             .await
             .unwrap_or_else(|error| panic!("{backend}: claim semantic request: {error}"))
             .unwrap_or_else(|| panic!("{backend}: first semantic claim"));
@@ -25669,7 +26986,7 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
         assert_eq!(attempts[0].phase, "claimed", "backend {backend}");
         assert!(
             store
-                .claim_analysis_request("analysis-node-b", 30, 50)
+                .claim_analysis_request("analysis-node-b", semantic_start + 10, semantic_start + 30)
                 .await
                 .unwrap_or_else(|error| panic!("{backend}: reclaim semantic request: {error}"))
                 .is_none(),
@@ -25684,7 +27001,8 @@ async fn analysis_admin_control_and_publish_fence_run_through_dyn_store() {
             attempts[0].terminal_code, "lease_expired",
             "backend {backend}"
         );
-        let first_retry_at = 30 + analysis_backoff_ms(&semantic_request_id, 1, 5_000, 300_000);
+        let first_retry_at =
+            semantic_start + 10 + analysis_backoff_ms(&semantic_request_id, 1, 5_000, 300_000);
         assert!(store
             .claim_analysis_request("analysis-node-b", first_retry_at - 1, first_retry_at + 9)
             .await
@@ -26906,13 +28224,7 @@ async fn analysis_phase_retries_after_storage_domain_apply_without_losing_claim(
         }
 
         let blocked = store
-            .begin_analysis_source_phase(
-                claim.clone(),
-                source.clone(),
-                0,
-                uuid::Uuid::new_v4().to_string(),
-                1_005,
-            )
+            .begin_analysis_source_phase(claim.clone(), source.clone(), 0, 1_005)
             .await
             .expect("capacity refusal is retryable");
         assert!(
@@ -26954,13 +28266,7 @@ async fn analysis_phase_retries_after_storage_domain_apply_without_losing_claim(
             );
         }
         let phase = store
-            .begin_analysis_source_phase(
-                claim.clone(),
-                source.clone(),
-                0,
-                uuid::Uuid::new_v4().to_string(),
-                1_007,
-            )
+            .begin_analysis_source_phase(claim.clone(), source.clone(), 0, 1_007)
             .await
             .expect("retry physical phase")
             .expect("retry succeeds");
@@ -28569,6 +29875,12 @@ async fn the_prometheus_snapshot_answers_what_the_queue_verdict_asks() {
 #[tokio::test]
 async fn exact_terminal_analysis_is_not_automatically_reopened_through_dyn_store() {
     for_each_backend(|store, backend| async move {
+        // Each retried attempt's lease still charges its 60 s grace; this contract
+        // is about the attempt budget, not source capacity.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
         let (_, file_id) = seed_file(&store, "analysis-terminal-identity").await;
         let request = NewAnalysisRequest {
             request_id: "terminal-analysis-request".to_owned(),
@@ -29070,6 +30382,12 @@ async fn requeue_through_the_no_holder_arm_preserves_exhausted_lease_terminality
 #[tokio::test]
 async fn analysis_admin_retry_resets_attempt_budget_through_dyn_store() {
     for_each_backend(|store, backend| async move {
+        // Each retried attempt's lease still charges its 60 s grace; this contract
+        // is about the attempt budget, not source capacity.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "16")
+            .await
+            .expect("source readers per root");
         let (_, file_id) = seed_file(&store, "analysis-retry-budget").await;
         let request_id = uuid::Uuid::new_v4().to_string();
         store
@@ -33993,6 +35311,92 @@ async fn media_contract_runs_through_dyn_store() {
             grafted.get("chapters").is_some(),
             "the graft keeps the rest of the probe"
         );
+        // A census run on another node that concluded nothing does not undo
+        // a verdict for the same revision; for a revision the verdict does
+        // not describe, or after more index attempts, it is written.
+        let inconclusive = r#"{"revision":1,"verdict":"inconclusive","size":0,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                inconclusive
+            )
+            .await
+            .expect("inconclusive over a verdict"));
+        let census_verdict = |probe: Option<String>| -> serde_json::Value {
+            serde_json::from_str::<serde_json::Value>(&probe.expect("probe JSON"))
+                .expect("probe JSON parses")["plurx_hevc_parameter_sets"]
+                .clone()
+        };
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))["verdict"],
+            "varying"
+        );
+        let other_revision = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("inconclusive for another revision"));
+        let counted = r#"{"revision":1,"verdict":"inconclusive","size":1,"mtime":0,"samples":1,"differing":0,"index_attempts":1}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, counted)
+            .await
+            .expect("a counted index attempt"));
+        assert!(!store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                other_revision
+            )
+            .await
+            .expect("an uncounted run over a counted one"));
+        assert_eq!(
+            census_verdict(store.get_file_probe_json(movie_file).await.expect("probe"))
+                ["index_attempts"],
+            1
+        );
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("a verdict over an inconclusive record"));
+        // A record this build cannot read (a later build's verdict) answers
+        // nothing here, so it does not hold back an inconclusive record.
+        let unknown = r#"{"revision":1,"verdict":"later","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, unknown)
+            .await
+            .expect("an unknown verdict"));
+        let after_unknown = r#"{"revision":1,"verdict":"inconclusive","size":2,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(
+                movie_file,
+                measured.size,
+                measured.mtime,
+                after_unknown
+            )
+            .await
+            .expect("inconclusive over an unknown verdict"));
+        let no_verdict = r#"{"revision":1,"size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, no_verdict)
+            .await
+            .expect("a record with no verdict"));
+        let after_none = r#"{"revision":1,"verdict":"inconclusive","size":3,"mtime":0,"samples":1,"differing":0}"#;
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, after_none)
+            .await
+            .expect("inconclusive over a record with no verdict"));
+        assert!(store
+            .merge_file_probe_hevc_parameter_sets(movie_file, measured.size, measured.mtime, census)
+            .await
+            .expect("the verdict again"));
         assert!(!store
             .merge_file_probe_hevc_parameter_sets(empty_file, 2_000, 20, census)
             .await
@@ -36341,6 +37745,12 @@ async fn annotation_contract_runs_through_dyn_store() {
         }
         let (harbor, tide, salt) = (ids[0], ids[1], ids[2]);
 
+        let harbor_item = store
+            .get_item(harbor)
+            .await
+            .expect("read movie")
+            .expect("movie exists");
+
         // Ratings: absent until fetched, then replaced whole by each fetch.
         assert_eq!(
             store.item_ratings(harbor).await.expect("none"),
@@ -36371,10 +37781,13 @@ async fn annotation_contract_runs_through_dyn_store() {
                 },
             ],
         };
-        store
-            .put_item_ratings(harbor, &first)
-            .await
-            .expect("put ratings");
+        assert!(
+            store
+                .put_item_ratings(&harbor_item, &first)
+                .await
+                .expect("put ratings"),
+            "{backend}"
+        );
         let read = store
             .item_ratings(harbor)
             .await
@@ -36402,20 +37815,53 @@ async fn annotation_contract_runs_through_dyn_store() {
                 votes: None,
             }],
         };
+        assert!(
+            store
+                .put_item_ratings(&harbor_item, &second)
+                .await
+                .expect("replace ratings"),
+            "{backend}"
+        );
+        assert_eq!(
+            store.item_ratings(harbor).await.expect("read"),
+            Some(second.clone()),
+            "{backend}"
+        );
+        // An in-flight fetch cannot change the scores or fetch marker after
+        // Fix Match replaces the title's provider identity.
         store
-            .put_item_ratings(harbor, &second)
+            .apply_metadata(
+                harbor,
+                &MetadataPatch {
+                    tmdb_id: Some(42),
+                    ..Default::default()
+                },
+            )
             .await
-            .expect("replace ratings");
+            .expect("change provider id");
+        assert!(
+            !store
+                .put_item_ratings(&harbor_item, &first)
+                .await
+                .expect("stale provider fetch is a no-op"),
+            "{backend}"
+        );
         assert_eq!(
             store.item_ratings(harbor).await.expect("read"),
             Some(second),
+            "stale fetch preserved the cache on {backend}"
+        );
+
+        // An item that does not exist gets nothing written, and no error.
+        let mut missing = harbor_item;
+        missing.id = 9_999_999;
+        assert!(
+            !store
+                .put_item_ratings(&missing, &first)
+                .await
+                .expect("missing item is a no-op"),
             "{backend}"
         );
-        // An item that does not exist gets nothing written, and no error.
-        store
-            .put_item_ratings(9_999_999, &first)
-            .await
-            .expect("missing item is a no-op");
         assert_eq!(
             store.item_ratings(9_999_999).await.expect("read"),
             None,
@@ -38564,11 +40010,55 @@ fn offline_request(id: &str, request_id: &str, user_id: i64, file_id: i64) -> Ne
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".into(),
         estimated_bytes: 5_000,
         reserved_bytes: 5_000,
         expires_at: 10_000,
     }
+}
+
+#[tokio::test]
+async fn offline_saved_subtitle_identity_is_preserved_and_fences_a_different_retry() {
+    for_each_backend(|store, backend| async move {
+        let (user_id, file_id) = seed_file(&store, "offline-subtitle-identity").await;
+        let mut request = offline_request("subtitle-package", "subtitle-request", user_id, file_id);
+        request.subtitle_cache_identity = Some("a".repeat(64));
+        let OfflineCreateOutcome::Created(created) = store
+            .create_offline_package(&request, 10, 100_000, 100_000)
+            .await
+            .expect("create saved-subtitle package")
+        else {
+            panic!("{backend}: failed to create package");
+        };
+        assert_eq!(
+            created.subtitle_cache_identity,
+            request.subtitle_cache_identity
+        );
+        assert_eq!(
+            (created.subtitle_mode.as_str(), created.subtitle_index),
+            ("none", None)
+        );
+        let mut different = request.clone();
+        different.subtitle_cache_identity = Some("b".repeat(64));
+        assert!(matches!(
+            store
+                .create_offline_package(&different, 10, 100_000, 100_000)
+                .await
+                .expect("check conflicting saved-subtitle request"),
+            OfflineCreateOutcome::RequestConflict
+        ));
+        let claimed = store
+            .claim_next_offline_package("offline-node")
+            .await
+            .expect("claim pending saved-subtitle package")
+            .expect("saved-subtitle package available");
+        assert_eq!(
+            claimed.subtitle_cache_identity,
+            request.subtitle_cache_identity
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -43215,6 +44705,9 @@ async fn sqlite_v70_migration_adds_the_read_indexes_and_keeps_the_catalogue() {
         .expect("count read indexes")
     };
     let conn = rusqlite::Connection::open(&path).expect("open downgrade fixture");
+    // The post-migration extensions guard the queue tables this rewind
+    // rewrites; drop them while empty and the reopen reinstalls them.
+    queue_fixture::remove_empty_post_migration_extensions(&conn);
     queue_fixture::remove_common_queue_schema(&conn);
     assert_eq!(
         count_indexes(&conn),
@@ -43443,6 +44936,9 @@ async fn sqlite_v69_migration_from_v68_preserves_file_grants_and_live_analysis_r
     drop(store);
 
     let conn = rusqlite::Connection::open(&path).expect("open downgrade fixture");
+    // The post-migration extensions guard the queue tables this rewind
+    // rewrites; drop them while empty and the reopen reinstalls them.
+    queue_fixture::remove_empty_post_migration_extensions(&conn);
     queue_fixture::remove_common_queue_schema(&conn);
     let current_table: String = conn
         .query_row(
@@ -45784,6 +47280,309 @@ async fn library_path_removal_runs_through_dyn_store() {
                 .expect("current identity"),
             RootFingerprintStatus::Established,
             "{backend}"
+        );
+    })
+    .await;
+}
+
+// Contract-only witnesses of the current source-lease generation. They live
+// here, not in the shared support module, because only this replicated
+// contract suite builds with `hiqlite-contract-tests`.
+#[cfg(feature = "hiqlite-contract-tests")]
+pub(crate) struct ExpandedLeaseWitness {
+    pub lease_shape: Vec<(String, String, String)>,
+    pub source_shape: Vec<(String, String, String)>,
+    pub source_counts: Vec<(String, i64)>,
+    pub contract: Vec<String>,
+    background: Vec<(String, String)>,
+    contracted_background: Vec<(String, String)>,
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+fn background_trigger_rows(conn: &rusqlite::Connection) -> Vec<(String, String)> {
+    conn.prepare("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND (name GLOB 'background_*' OR name IN ('jellyfin_watch_own_insert','jellyfin_watch_own_update') OR instr(sql,'background_')>0 OR instr(sql,'analysis_required_resources')>0) ORDER BY name")
+        .expect("canonical background trigger inventory")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("canonical background trigger rows")
+        .collect::<Result<_, _>>()
+        .expect("complete canonical background triggers")
+}
+
+/// Use the production migration and generated contract, including macro guards;
+/// a raw SQL include would omit the permanent contracted service guard.
+#[cfg(feature = "hiqlite-contract-tests")]
+pub(crate) fn expanded_source_lease_witness() -> &'static ExpandedLeaseWitness {
+    expanded_source_lease_witness_for(true)
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+fn expanded_source_lease_witness_for(ai_authority: bool) -> &'static ExpandedLeaseWitness {
+    static PUBLISHED: std::sync::OnceLock<ExpandedLeaseWitness> = std::sync::OnceLock::new();
+    static CURRENT: std::sync::OnceLock<ExpandedLeaseWitness> = std::sync::OnceLock::new();
+    let witness = if ai_authority { &CURRENT } else { &PUBLISHED };
+    witness.get_or_init(|| {
+        let (conn, contract) =
+            plurx_core::store::validation_expanded_source_lease_fixture(ai_authority)
+                .expect("canonical expanded source leases");
+        let source_shape = queue_fixture::source_extensions_fixture::source_tail_objects(&conn);
+        let source_counts = source_shape
+            .iter()
+            .filter(|(kind, _, _)| kind == "table")
+            .map(|(_, name, _)| {
+                let count = conn
+                    .query_row(
+                        &format!(r#"SELECT count(*) FROM "{}""#, name.replace('"', r#""""#)),
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("expanded source marker/data witness");
+                (name.clone(), count)
+            })
+            .collect();
+        let lease_shape =
+            queue_fixture::source_extensions_fixture::source_lease_rewind_objects(&conn);
+        let background = background_trigger_rows(&conn);
+        // A fresh current store also installs unrelated extensions. Compare
+        // lease generations on the same historical catalogue instead.
+        for statement in &contract {
+            conn.execute_batch(statement)
+                .expect("apply the published source-lease contract to the witness");
+        }
+        ExpandedLeaseWitness {
+            lease_shape,
+            source_shape,
+            source_counts,
+            contract,
+            background,
+            contracted_background: background_trigger_rows(&conn),
+        }
+    })
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+struct ContractedLeaseWitness {
+    lease_shape: Vec<(String, String, String)>,
+    source_shape: Vec<(String, String, String)>,
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+fn published_contracted_source_lease_witness() -> &'static ContractedLeaseWitness {
+    use queue_fixture::source_extensions_fixture::{
+        source_lease_rewind_objects, source_tail_objects,
+    };
+    static PUBLISHED: std::sync::OnceLock<ContractedLeaseWitness> = std::sync::OnceLock::new();
+    PUBLISHED.get_or_init(|| {
+        let (conn, contract) = plurx_core::store::validation_expanded_source_lease_fixture(false)
+            .expect("published expanded lease witness");
+        for statement in contract {
+            conn.execute_batch(&statement)
+                .expect("published lease contract");
+        }
+        ContractedLeaseWitness {
+            lease_shape: source_lease_rewind_objects(&conn),
+            source_shape: source_tail_objects(&conn),
+        }
+    })
+}
+
+/// Preserve every unrelated captured definition; replace only the exact
+/// canonical generation delta, refusing an already-drifted original oracle.
+#[cfg(feature = "hiqlite-contract-tests")]
+pub(crate) fn expanded_background_trigger_oracle(
+    original: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let witness = expanded_source_lease_witness();
+    let before: BTreeMap<_, _> = witness.contracted_background.iter().cloned().collect();
+    let after: BTreeMap<_, _> = witness.background.iter().cloned().collect();
+    let mut result: BTreeMap<_, _> = original.into_iter().collect();
+    let names: BTreeSet<_> = before.keys().chain(after.keys()).cloned().collect();
+    for name in names {
+        if before.get(&name) != after.get(&name) {
+            assert_eq!(
+                result.get(&name),
+                before.get(&name),
+                "original generation drift: {name}"
+            );
+            match after.get(&name) {
+                Some(sql) => {
+                    result.insert(name, sql.clone());
+                }
+                None => {
+                    result.remove(&name);
+                }
+            }
+        }
+    }
+    result.into_iter().collect()
+}
+
+/// Canonical live managed objects after the current SQLite bootstrap, including
+/// the source-lease root overlay on background_job_required_resources. Frozen
+/// published generations continue to use managed_fixture_shape(version).
+#[cfg(feature = "hiqlite-contract-tests")]
+pub(crate) fn current_managed_fixture_shape() -> Vec<(String, String)> {
+    let directory = tempfile::tempdir().expect("current managed fixture witness");
+    let path = directory.path().join("current.db");
+    drop(plurx_core::store::SqliteStore::open(&path).expect("current managed fixture"));
+    let connection = rusqlite::Connection::open(path).expect("current managed catalogue");
+    queue_fixture::source_extensions_fixture::managed_fixture_rows(&connection)
+}
+
+#[tokio::test]
+async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Generated HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/generated".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "DV fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed =
+            |path: &'static str, profile: i64, compat: i64, format: &'static str, size: i64| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .upsert_file(
+                            item,
+                            path,
+                            size,
+                            20,
+                            &ProbeResult {
+                                video_codec: Some("hevc".into()),
+                                hdr: Some("hdr10".into()),
+                                hdr_format: Some(format.into()),
+                                dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                    profile: Some(profile),
+                                    bl_compat_id: Some(compat),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+                }
+            };
+        let p81 = seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 10).await;
+        seed("/generated/p5.mkv", 5, 0, "Dolby Vision", 10).await;
+        seed("/generated/plus.mkv", 8, 1, "HDR10+", 10).await;
+        let p7 = seed("/generated/p7.mkv", 7, 6, "Dolby Vision", 10).await;
+        const V: &str = "test-v1";
+        let ids = |rows: Vec<plurx_core::store::MissingVideoCodecTag>| {
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        let candidates = store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"));
+        assert_eq!(
+            ids(candidates.clone()),
+            vec![p81, p7],
+            "{backend}: DV with an HDR10 base only"
+        );
+
+        let shots = vec![
+            GeneratedShot {
+                first_pts: 0,
+                end_pts: 1001,
+                payload: vec![0xB5, 1, 2],
+            },
+            GeneratedShot {
+                first_pts: 1001,
+                end_pts: 9009,
+                payload: vec![0xB5, 3],
+            },
+        ];
+        let first = &candidates[0];
+        let scan = Hdr10PlusGeneration::succeeded(
+            first.id,
+            first.size,
+            first.mtime,
+            V,
+            (1, 24_000),
+            shots,
+        );
+        let mut stale = scan.clone();
+        stale.mtime += 1;
+        assert!(
+            !store
+                .put_hdr10plus_generation(&stale, 5)
+                .await
+                .expect("stale put"),
+            "{backend}: fenced"
+        );
+        assert!(
+            store.put_hdr10plus_generation(&scan, 5).await.expect("put"),
+            "{backend}: written"
+        );
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            Some(scan.clone()),
+            "{backend}: round trip"
+        );
+        assert_eq!(
+            store
+                .hdr10plus_generation(p81, "other")
+                .await
+                .expect("read"),
+            None
+        );
+        assert_eq!(
+            ids(store
+                .hdr10plus_generation_candidates(0, V, 16)
+                .await
+                .expect("candidates")),
+            vec![p7],
+            "{backend}: a scanned title is not a candidate again"
+        );
+
+        let failed = Hdr10PlusGeneration::failed(p7, 10, 20, V, "decode failed");
+        assert!(store
+            .put_hdr10plus_generation(&failed, 6)
+            .await
+            .expect("put failure"));
+        assert_eq!(
+            store.hdr10plus_generation(p7, V).await.expect("read"),
+            None,
+            "{backend}: never served"
+        );
+        assert!(store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .expect("candidates")
+            .is_empty());
+
+        // A replaced file's scan is neither served nor counted as done.
+        seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 11).await;
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            None,
+            "{backend}: stale file"
+        );
+        assert_eq!(
+            ids(store
+                .hdr10plus_generation_candidates(0, V, 16)
+                .await
+                .expect("candidates")),
+            vec![p81]
         );
     })
     .await;

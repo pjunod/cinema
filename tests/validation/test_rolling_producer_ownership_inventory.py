@@ -567,13 +567,78 @@ class RollingProducerOwnershipInventoryTest(unittest.TestCase):
                     pattern = re.compile(row["pattern"])
                 except re.error as error:
                     self.fail(f"invalid structural pattern for {row['id']}: {error}")
+                counts = self.count_by_file(pattern, self.module_file_structural)
+                if row["id"] == "low-level-process-start":
+                    # Each pinned call site is reviewed; only unowned starts count.
+                    for relative, reviewed in self.reviewed_containment_starts(
+                        pattern
+                    ).items():
+                        remaining = counts.get(relative, 0) - reviewed
+                        if remaining:
+                            counts[relative] = remaining
+                        else:
+                            counts.pop(relative, None)
                 self.assert_file_counts(
                     row,
-                    self.count_by_file(pattern, self.module_file_structural),
+                    counts,
                     f"the files under {', '.join(self.module_roots)}",
                     "new task, timer, process, or alias shapes require an explicit "
                     "ownership review and allowlist update",
                 )
+
+    def reviewed_containment_starts(self, pattern: re.Pattern) -> dict[str, int]:
+        """Reviewed fixture and launch starts, per repository-relative file."""
+        path = ROOT / "crates/plurx-core/src/process/contained_launch.rs"
+        header = (
+            '    #[test]\n'
+            '    #[ignore = "private child executable entry; invoked only by delegated cgroup test"]\n'
+            '    fn private_contained_child_entry() {\n'
+        )
+        source = path.read_text(encoding="utf-8")
+        self.assertIn(path, self.module_paths)
+        self.assertEqual(source.count(header), 1)
+        fixture = source.split(header, 1)[1].split("\n    #[test]", 1)[0]
+        limit = fixture.split('} else if mode == "fork-limit" {', 1)[1].split(
+            '} else if mode == "memory-limit" {', 1
+        )[0]
+        orphan = fixture.split('} else if mode == "orphan" {', 1)[1]
+        self.assertIn("let pid = unsafe { libc::fork() };", limit)
+        self.assertIn("let result = unsafe { libc::fork() };", orphan)
+        for branch in (limit, orphan):
+            self.assertEqual(pattern.findall(rust_structural_source(branch)), ["libc::fork("])
+        self.assertEqual(len(pattern.findall(rust_structural_source(fixture))), 2)
+
+        restricted = source.split("    fn private_restricted_child_entry() {", 1)[1]
+        restricted = restricted.split("\n    #[test]", 1)[0]
+        self.assertRegex(
+            restricted,
+            r"libc::syscall\(\s*libc::SYS_clone3,\s*args.as_ptr\(\),"
+            r"\s*std::mem::size_of_val\(&args\),\s*\)",
+        )
+        self.assertEqual(len(pattern.findall(rust_structural_source(restricted))), 1)
+
+        startup = source.split("pub(crate) fn finite_native_startup_available() -> bool {", 1)[1]
+        startup = startup.split("\n}\n", 1)[0]
+        self.assertIn(
+            "libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0usize)",
+            startup,
+        )
+        self.assertEqual(len(pattern.findall(rust_structural_source(startup))), 1)
+
+        launch_path = path.with_suffix("") / "linux.rs"
+        self.assertIn(launch_path, self.module_paths)
+        launch = launch_path.read_text(encoding="utf-8").split(
+            "pub(super) fn spawn(&self, domain: BorrowedFd<'_>)", 1
+        )[1]
+        launch = launch.split("\n    }\n", 1)[0]
+        self.assertIn("flags: CLONE_PIDFD | CLONE_INTO_CGROUP,", launch)
+        self.assertIn("cgroup: domain.as_raw_fd() as u64,", launch)
+        self.assertIn(
+            "libc::syscall(libc::SYS_clone3, &args, std::mem::size_of::<CloneArgs>())",
+            launch,
+        )
+        self.assertEqual(len(pattern.findall(rust_structural_source(launch))), 1)
+        return {self.relative(path): 4, self.relative(launch_path): 1}
 
     def test_promised_syntax_forms_hit_structural_sentinels(self) -> None:
         patterns = {

@@ -7,9 +7,11 @@ a document to this folder.
 
 | File | Answers | |
 |---|---|---|
+| [ENHANCEMENT-VISIBILITY-PLAN.md](ENHANCEMENT-VISIBILITY-PLAN.md) | How the item window, player and job view show Dolby Vision and HDR enhancements for the current device, and how Prepare queues their work. | open |
 | [JOB-SERVICE.md](JOB-SERVICE.md) | How playback dependencies and library jobs share a durable scheduler in standalone and Raft deployments. | open |
 | [CURATOR-LOGIN-STATUS.md](CURATOR-LOGIN-STATUS.md) | Optional explicit household login into independent Curator accounts; authority, setup, migration, review and qualification. | open |
 | [PROJECT-BACKLOG.md](PROJECT-BACKLOG.md) | Cross-project to-do: designed but unbuilt work, remaining acceptance, reconciliations and deferred decisions. | live |
+| [HDR10PLUS-SOURCE-HANDLING.md](HDR10PLUS-SOURCE-HANDLING.md) | What each delivery route does to HDR10+ source metadata today, the scan detection fix, and what remains. | in progress |
 | [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) | What plurx promises Curator at the scan seam, and what it gets back. | built |
 | [PIPELINE-CONTRACT-REMOVED-PATHS.md](PIPELINE-CONTRACT-REMOVED-PATHS.md) | The scan request's removed-paths and probe-only detail: states, retained codes, retry rules, unreadable roots, mixed clusters. | built |
 | [PIPELINE-CONTRACT-OFFLOAD.md](PIPELINE-CONTRACT-OFFLOAD.md) | Offload and Get it back: `offloaded_paths`, kept titles, placement by ids, the reacquire webhook and its states. | built |
@@ -42,6 +44,7 @@ a document to this folder.
 | [SUBTITLE-DOWNLOADS-IMPLEMENTATION.md](SUBTITLE-DOWNLOADS-IMPLEMENTATION.md) | Online subtitle search, durable captions, playback integration and optional automatic acquisition. | built |
 | [SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md](SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md) | Managed model installation, immutable worker requests, playback completion, reviewed contracts and remaining exact-tree qualification. | built |
 | [SUBTITLE-RECOGNITION-QUALIFICATION.md](SUBTITLE-RECOGNITION-QUALIFICATION.md) | Which pinned speech, noise, silence and open-film cases measure recognition and CPU throughput, what failed, and which human/movie/service evidence remains missing. | open |
+| [AI-SUBTITLES-PLAN.md](AI-SUBTITLES-PLAN.md) | One AI subtitles feature: why the three subtitle AI features never reached viewers, the merged pipeline, self-installing models, automatic route and language, and the task list. | open |
 | [PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md](PROGRESSIVE-SUBTITLE-TRANSLATION-PLAN.md) | Foreign-speech-to-English captions during playback. First route built and accepted 2026-10-17 (web direct, one audio stream, Settings → Playback setup, packaged first cue/Stop/seek/Off evidence in the [completion record](PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md)); native, multi-audio, encoded, long-film and broader human quality stay open. | built |
 | [PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md](PROGRESSIVE-SUBTITLE-TRANSLATION-LEDGER.md) | The translation review ledger, integration checkpoints and the 2026-10-17 completion record: packaged acceptance evidence, review fixes and open follow-ups. | built |
 | [SUBTITLE-SETUP-REPAIR-STATUS.md](SUBTITLE-SETUP-REPAIR-STATUS.md) | Current owner, implementation state, evidence limits and merge path for the progressive subtitle setup repair. | live |

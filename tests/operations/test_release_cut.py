@@ -628,7 +628,7 @@ class WeeklyTagWorkflowCase(unittest.TestCase):
     """The cadence Paul chose on 2026-09-23: weekly, from a green scheduled run."""
 
     def setUp(self):
-        self.workflow = (ROOT / ".github/workflows/release-readiness.yml").read_text(
+        self.workflow = (ROOT / ".forgejo/workflows/release-readiness.yml").read_text(
             encoding="utf-8"
         )
         self.tag = self.workflow.split("\n  tag:\n", 1)[1]
@@ -701,7 +701,7 @@ class ReleaseTagPublicationCase(unittest.TestCase):
     """A pushed tag publishes from its commit's existing gate; nothing is retested (Paul, 2026-11-25)."""
 
     def setUp(self):
-        self.workflow = (ROOT / ".github/workflows/release-tag.yml").read_text(encoding="utf-8")
+        self.workflow = (ROOT / ".forgejo/workflows/release-tag.yml").read_text(encoding="utf-8")
 
     def test_a_tag_publishes_only_after_its_commit_s_existing_gate(self):
         self.assertIn('on:\n  push:\n    tags: ["v*"]\n\n', self.workflow)
@@ -710,7 +710,7 @@ class ReleaseTagPublicationCase(unittest.TestCase):
         self.assertIn('sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")', evidence)
         self.assertIn('python3 -m validation.release_evidence --sha "$sha"', evidence)
         self.assertIn("    needs: evidence\n", publish)
-        self.assertIn("    uses: ./.github/workflows/publish-release.yml\n", publish)
+        self.assertIn("    uses: ./.forgejo/workflows/publish-release.yml\n", publish)
         self.assertIn("      release_tag: ${{ github.ref_name }}\n", publish)
 
     def test_the_called_publish_workflow_receives_the_registry_secrets(self):
@@ -740,7 +740,7 @@ class ReleaseTagPublicationCase(unittest.TestCase):
         for command in ("make ", "cargo", "scripts/validate", "rust-toolchain", "nonvoter"):
             self.assertNotIn(command, self.workflow, command)
         for name in ("ci", "lint"):
-            triggers = (ROOT / f".github/workflows/{name}.yml").read_text(encoding="utf-8").split("\njobs:", 1)[0]
+            triggers = (ROOT / f".forgejo/workflows/{name}.yml").read_text(encoding="utf-8").split("\njobs:", 1)[0]
             self.assertNotIn("tags:", triggers, name)
 
 

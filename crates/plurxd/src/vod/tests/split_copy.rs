@@ -107,6 +107,44 @@ async fn split_copy_video_key_binds_the_exact_source_object() {
 }
 
 #[test]
+fn issued_split_copy_keeps_its_plain_video_when_generated_hdr10plus_becomes_available() {
+    use super::vod_serve_create::issued_split_allows_generated_video;
+    use crate::transcode::VodSplitVideoIdentity;
+
+    let mut file = media_file_at(PathBuf::from("/media/film.mkv"), 0);
+    file.video_codec = Some("hevc".into());
+    let plain = CopyVideoOptions::new(true, false);
+    let generated = plain.with_hdr10plus_generated(Some([1; 32]));
+    assert!(generated.hdr10plus_generated().is_some());
+    let source = Some("object:1:10:4096:100:0:100:0");
+    let issued = |video, index_key: Option<&str>| VodSplitVideoIdentity {
+        rendition_id: split_copy_rendition_key(
+            &file,
+            video,
+            &crate::fragindex::identity_for(&file, video),
+            source,
+            index_key,
+        ),
+        index_key: index_key.map(str::to_owned),
+    };
+    for index_key in [None, Some("cluster-index"), Some("copy-index-v3:sealed")] {
+        assert!(!issued_split_allows_generated_video(
+            Some(&issued(plain, index_key)),
+            &file,
+            plain,
+            source,
+        ));
+    }
+    assert!(issued_split_allows_generated_video(
+        Some(&issued(generated, None)),
+        &file,
+        plain,
+        source,
+    ));
+    assert!(issued_split_allows_generated_video(None, &file, plain, None));
+}
+
+#[test]
 fn split_family_requires_one_source_object() {
     use super::vod_serve_split::split_family_shares_source;
     assert!(split_family_shares_source(Some("v"), ["v", "v"]));
@@ -148,9 +186,9 @@ async fn split_copy_video_refuses_a_full_cache_without_residue_then_converges() 
     assert!(rendition.manifest.lock().await.state(0).is_some_and(|state| state.is_materialized()));
 }
 
-// P49 AC-5: crash-before-rename. A segment whose bytes reached its temporary
-// but were never renamed is not adopted at restart; the retry replaces it with
-// one committed object, and the segment a viewer is reading is untouched.
+// P49 AC-5: crash-before-rename. Recovery ignores the prior writer's
+// temporary. The retry publishes through its own temporary, leaving both the
+// abandoned file and the segment a viewer is reading untouched.
 #[tokio::test]
 async fn split_copy_video_converges_after_a_crash_before_rename_without_touching_a_reader() {
     use crate::vodgen::Sink;
@@ -166,8 +204,15 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
     };
     sink.materialize(0, vec![1; 4096]).await.expect("committed segment");
     rendition.attach_reader("english", 0).await;
-    let crashed = rendition.dir.path().join(format!("{}.tmp", segment_name(1)));
-    std::fs::write(&crashed, vec![9; 100]).expect("bytes that never reached their name");
+    let segment = segment_name(1);
+    let crashed = rendition
+        .dir
+        .path()
+        .join(format!(".{segment}.{}.tmp", uuid::Uuid::new_v4()));
+    let crash_bytes = [9; 100];
+    std::fs::write(&crashed, crash_bytes).expect("bytes that never reached their name");
+    let legacy = rendition.dir.path().join(format!("{segment}.tmp"));
+    std::fs::write(&legacy, crash_bytes).expect("residue from the legacy writer");
 
     {
         let mut manifest = rendition.manifest.lock().await;
@@ -178,9 +223,128 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
             "a temporary is never adopted"
         );
     }
+    assert!(!legacy.exists(), "adoption reclaims the fixed legacy temporary");
     sink.materialize(1, vec![2; 4096]).await.expect("retry after the crash");
-    assert!(!crashed.exists(), "the retry's rename consumed the crash residue");
-    assert_eq!(std::fs::read(rendition.dir.path().join(segment_name(1))).expect("seg 1"), vec![2; 4096]);
+    assert_eq!(
+        std::fs::read(&crashed).expect("prior writer's temporary"),
+        crash_bytes,
+        "a retry owns only its own temporary"
+    );
+    assert_eq!(
+        std::fs::read(rendition.dir.path().join(segment)).expect("seg 1"),
+        vec![2; 4096]
+    );
     assert_eq!(std::fs::read(rendition.dir.path().join(segment_name(0))).expect("seg 0"), vec![1; 4096]);
     rendition.detach_media_reader(&serve.shared.pool, "english").await;
+}
+
+/// P49 AC-5, found by the live failover canary: a split copy serves its shared
+/// video through a private child reader, never under the public session id.
+/// The lease frontier, and with it the film position a lost owner hands the
+/// player in `media_owner_lost`, must follow that reader, or a viewer whose
+/// node is lost is reopened at the start of the film.
+#[tokio::test]
+async fn a_split_family_frontier_follows_its_private_video_reader() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let video = synthetic_rendition(base.path()).await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let child_id = uuid::Uuid::new_v4().to_string();
+    insert_control_session(&serve, &session_id, Arc::clone(&video), Instant::now()).await;
+    video.attach_reader(&child_id, 0).await;
+    serve
+        .shared
+        .sessions
+        .lock()
+        .await
+        .get_mut(&session_id)
+        .expect("session")
+        .children
+        .push(ParentMediaReader {
+            versioned_family: true,
+            companion_bootstrap: false,
+            controlled: false,
+            candidate_id: None,
+            reader_id: child_id.clone(),
+            rendition: Arc::clone(&video),
+            _reservation: None,
+        });
+    assert_eq!(serve.frontier_ms(&session_id).await, Some(0), "0 before the first served segment");
+
+    video
+        .readers
+        .lock()
+        .await
+        .get_mut(&child_id)
+        .expect("private video reader")
+        .served(3);
+    let expected = ticks_to_ms(
+        video.plan.entry(3).expect("entry 3").end_ticks(),
+        video.timescale,
+    );
+    assert!(expected > 0);
+    assert_eq!(
+        serve.frontier_ms(&session_id).await,
+        Some(expected),
+        "the frontier is the film-time end of the picture the family was served"
+    );
+    // The child is the reader production advances for a family; once it has
+    // served, an older public-route position never overrides it.
+    video
+        .readers
+        .lock()
+        .await
+        .get_mut(&session_id)
+        .expect("public reader")
+        .served(5);
+    assert_eq!(
+        serve.frontier_ms(&session_id).await,
+        Some(expected),
+        "the child's served picture wins over the public route"
+    );
+    assert!(serve.end(&session_id, Terminal::Deleted).await);
+    assert_eq!(serve.frontier_ms(&session_id).await, None);
+}
+
+/// A family whose primary was fetched only through the session's own segment
+/// route still reports that position: the child has served nothing.
+#[tokio::test]
+async fn a_family_frontier_falls_back_to_the_public_reader() {
+    let base = crate::test_tempdir().expect("base");
+    let serve = bare_serve(base.path());
+    let video = synthetic_rendition(base.path()).await;
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let child_id = uuid::Uuid::new_v4().to_string();
+    insert_control_session(&serve, &session_id, Arc::clone(&video), Instant::now()).await;
+    video.attach_reader(&child_id, 0).await;
+    serve
+        .shared
+        .sessions
+        .lock()
+        .await
+        .get_mut(&session_id)
+        .expect("session")
+        .children
+        .push(ParentMediaReader {
+            versioned_family: true,
+            companion_bootstrap: false,
+            controlled: false,
+            candidate_id: None,
+            reader_id: child_id.clone(),
+            rendition: Arc::clone(&video),
+            _reservation: None,
+        });
+    video
+        .readers
+        .lock()
+        .await
+        .get_mut(&session_id)
+        .expect("public reader")
+        .served(2);
+    let expected = ticks_to_ms(
+        video.plan.entry(2).expect("entry 2").end_ticks(),
+        video.timescale,
+    );
+    assert_eq!(serve.frontier_ms(&session_id).await, Some(expected));
+    assert!(serve.end(&session_id, Terminal::Deleted).await);
 }

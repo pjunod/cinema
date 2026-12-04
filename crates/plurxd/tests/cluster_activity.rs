@@ -406,31 +406,69 @@ impl ActivityProxy {
 }
 
 async fn wait_ready(client: &reqwest::Client, daemon: &mut Daemon, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(90);
-    // Keep the last answer. A daemon that is running but never ready is
-    // answering `/readyz` the whole time, and what it answers is the diagnosis;
-    // discarding it left a ninety-second wait that reported only that it had
-    // waited.
+    let started = Instant::now();
+    let ordinary_deadline = started + Duration::from_secs(90);
+    let mut deadline = ordinary_deadline;
+    let probe_timeout = Duration::from_secs(2);
     let mut last = String::from("<no answer yet>");
+    let mut last_starting: Option<Instant> = None;
     loop {
         daemon.assert_running("waiting for readiness");
-        if let Ok(response) = client
-            .get(format!("http://127.0.0.1:{port}/readyz"))
-            .send()
-            .await
-        {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            if status.is_success() {
-                return;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // The startup listener reports this exact answer before the
+            // application router is installed. Busy CI runners can still be
+            // completing runtime probes after the ordinary harness deadline.
+            if deadline == ordinary_deadline
+                && last_starting.is_some_and(|at| at.elapsed() <= probe_timeout)
+            {
+                deadline = started + Duration::from_secs(120);
+                continue;
             }
-            last = format!("{status} {}", body.trim());
+            panic!(
+                "daemon readiness timed out at port {port}; last /readyz answer was {last}\n{}",
+                daemon.diagnostics(),
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "daemon readiness timed out; last /readyz answer was {last}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let response = tokio::time::timeout(remaining.min(probe_timeout), async {
+            let response = client
+                .get(format!("http://127.0.0.1:{port}/readyz"))
+                .send()
+                .await?;
+            let status = response.status();
+            Ok::<_, reqwest::Error>((status, response.text().await?))
+        })
+        .await;
+        match response {
+            Ok(Ok((status, body))) => {
+                if status.is_success() {
+                    return;
+                }
+                let body = body.trim();
+                last_starting = (status == StatusCode::SERVICE_UNAVAILABLE && body == "starting")
+                    .then(Instant::now);
+                last = format!("{status} {body}");
+            }
+            Ok(Err(error)) => {
+                last_starting = None;
+                last = format!("readiness request failed: {error}");
+            }
+            Err(_) if remaining >= probe_timeout => {
+                last_starting = None;
+                last = "readiness request timed out".to_owned();
+            }
+            // The harness cut this probe short to meet its own deadline.
+            // A fresh startup answer may still justify the one grace period.
+            Err(_) => {}
+        }
+        if deadline != ordinary_deadline && last_starting.is_none() {
+            deadline = ordinary_deadline;
+        }
+        tokio::time::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
     }
 }
 
@@ -683,7 +721,14 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     let media = root.path().join("media");
     std::fs::create_dir_all(&media).expect("media directory");
     let fixture = media.join("Cluster Activity Proof.mp4");
-    write_av_fixture(&fixture);
+    // At 2 fps, four frames are a two-second GOP. The fixture can go
+    // through rolling copy if the other voter built the fragment index.
+    write_av_fixture_sized(
+        &fixture,
+        30,
+        "96x64",
+        &["libx264", "-preset", "ultrafast", "-g", "4"],
+    );
 
     // Keep the whole set reserved at once so it contains no duplicates. The
     // proxy takes ownership of its listener; each daemon's three reservations
@@ -1085,8 +1130,6 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
     // guard. Fixed code performs one authenticated request; the exact physical
     // request count proves coalescing without delaying that request inside the
     // real two-second peer deadline.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    let before_burst = proxy.request_count();
     let auth_refusals_before = metric_value(
         &client,
         &b_base,
@@ -1099,14 +1142,67 @@ async fn node_a_coalesces_activity_reads_and_reports_peer_failures_truthfully() 
         "plurx_cluster_activity_key_lookup_refusals_total",
     )
     .await;
-    let burst =
-        futures_util::future::join_all((0..8).map(|_| activity_detail(&client, &a_base, &token)))
-            .await;
-    assert_eq!(
-        proxy.request_count() - before_burst,
-        1,
-        "eight public callers created more than one physical peer request"
-    );
+    let mut zero_request_waves = Vec::new();
+    let burst = loop {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        let before_burst = proxy.request_count();
+        let burst = futures_util::future::join_all(
+            (0..8).map(|_| activity_detail(&client, &a_base, &token)),
+        )
+        .await;
+        let requests = proxy.request_count() - before_burst;
+        if requests == 1 {
+            break burst;
+        }
+        let peer_views = burst
+            .iter()
+            .map(|detail| &detail["activity_nodes"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            requests,
+            0,
+            "eight public callers generated duplicate peer requests: {peer_views:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+        let temporarily_unavailable = burst.iter().all(|detail| {
+            let remote = detail["activity_nodes"]
+                .as_array()
+                .expect("activity nodes")
+                .iter()
+                .find(|node| node["node_id"] == remote_node);
+            let unavailable = remote.is_none_or(|node| {
+                matches!(
+                    node["status"].as_str(),
+                    Some("unhealthy" | "unreachable" | "timed_out" | "local_unavailable")
+                )
+            });
+            unavailable
+                && !detail["deliveries"]
+                    .as_array()
+                    .expect("deliveries")
+                    .iter()
+                    .any(|delivery| delivery["node_id"] == remote_node)
+        });
+        assert!(
+            temporarily_unavailable,
+            "a zero-request burst reported a non-transient peer result: {peer_views:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+        // The peer was temporarily unavailable before the proxy observed a
+        // request. Only a fresh wave with a healthy peer can pass the test.
+        zero_request_waves.push(peer_views.into_iter().cloned().collect::<Vec<_>>());
+        assert!(
+            zero_request_waves.len() < 3,
+            "no fresh burst reached node B's proxy: {zero_request_waves:?}\n\
+             node A log:\n{}\nnode B log:\n{}",
+            node_a.diagnostics(),
+            node_b.diagnostics(),
+        );
+    };
     for (reader, detail) in burst.iter().enumerate() {
         assert!(
             detail["activity_nodes"]
@@ -2339,6 +2435,7 @@ async fn an_operator_removes_a_killed_follower_from_three_voters() {
 /// One parsed `create startup read budget finished` line.
 #[derive(Debug)]
 struct CreateBudgetLine {
+    local_catalog_resolver_calls: u64,
     authority_reads: u64,
     local_reads: u64,
     mutations: u64,
@@ -2396,6 +2493,7 @@ fn create_budget_lines(log: &str) -> Vec<CreateBudgetLine> {
                     .unwrap_or_else(|| panic!("`{key}` missing from create budget line: {line}"))
             };
             CreateBudgetLine {
+                local_catalog_resolver_calls: number("local_catalog_resolver_calls"),
                 authority_reads: number("authority_reads"),
                 local_reads: number("local_reads"),
                 mutations: number("mutations"),
@@ -2411,7 +2509,7 @@ fn create_budget_lines(log: &str) -> Vec<CreateBudgetLine> {
 #[test]
 fn create_budget_line_parser_reads_the_corrected_fields() {
     let log = "2026-10-04T00:00:00Z  INFO plurxd::http::hls: create startup read budget \
-               finished \x1b[3mfile_id\x1b[0m=7 catalog_calls=0 authority_reads=21 \
+               finished \x1b[3mfile_id\x1b[0m=7 catalog_calls=1 local_catalog_resolver_calls=2 authority_reads=21 \
                local_reads=2 mutations=6 store_ms=48 elapsed_ms=90 \
                phases=lookup:3ms/1a/0l/0w,tail:0ms/0a/0l/0w \
                methods=get_user=1/0/0,claim_media_session_request=0/0/1,get_file=1/1/0\n\
@@ -2419,6 +2517,7 @@ fn create_budget_line_parser_reads_the_corrected_fields() {
     let lines = create_budget_lines(log);
     assert_eq!(lines.len(), 1);
     let line = &lines[0];
+    assert_eq!(line.local_catalog_resolver_calls, 2);
     assert_eq!(
         (line.authority_reads, line.local_reads, line.mutations),
         (21, 2, 6)
@@ -2864,18 +2963,23 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         with_intent["vod"], true,
         "a caps-v2 Auto create is a VOD session: {with_intent}"
     );
+    assert_eq!(
+        line.local_catalog_resolver_calls, 1,
+        "caps-v2 Auto must resolve the ingress catalog once: {line:?}"
+    );
     measured.push(("caps-v2 Auto, intent", line));
 
     let table = measured
         .iter()
         .map(|(shape, line)| {
             format!(
-                "{shape}: authority={} local={} writes={} handler_ms={} store_ms={} phases={}",
+                "{shape}: authority={} local={} writes={} handler_ms={} store_ms={} local_catalog_resolver_calls={} phases={}",
                 line.authority_reads,
                 line.local_reads,
                 line.mutations,
                 line.elapsed_ms,
                 line.store_ms,
+                line.local_catalog_resolver_calls,
                 line.phases
             )
         })
@@ -2932,12 +3036,16 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     //   answers before that read, so those reads are gone again and the
     //   shape's 21 -> 19 is #1827's two reads above.
     // Layout reads exist only on this fixture's Legacy layout (see below).
+    // - Source leases: the playback lease is written once, by
+    //   `register_foreground_source`; the separate
+    //   `activate_foreground_source_custody` write is gone from the three
+    //   shapes that read source (8/9/8 -> 7/8/7 writes).
     let expected: [(&str, (u64, u64, u64)); 5] = [
         ("first play, VOD index", (21, 1, 6)),
         ("reopen, new position", (30, 1, 8)),
-        ("Auto encode, VOD", (17, 1, 8)),
-        ("index miss, rolling copy", (18, 1, 9)),
-        ("caps-v2 Auto, intent", (19, 1, 8)),
+        ("Auto encode, VOD", (17, 1, 7)),
+        ("index miss, rolling copy", (18, 1, 8)),
+        ("caps-v2 Auto, intent", (19, 1, 7)),
     ];
     let observed = measured
         .iter()
@@ -2991,9 +3099,9 @@ async fn create_path_store_operations_are_pinned_per_shape() {
     // The queue bridge now carries the Store method its create-path callers
     // name (D3b, D3a review S5): the copy-index consumer's two reads are
     // `copy_index_v3_variant` and `copy_index_source_attestation`, and the
-    // writes `queue_sql` used to hide are `register_foreground_source`,
-    // `activate_foreground_source_custody` and, on the rolling fallback,
-    // `suspend_playback_analysis_interest`. Any other queue statement keeps
+    // writes `queue_sql` used to hide are `register_foreground_source` and,
+    // on the rolling fallback, `suspend_playback_analysis_interest` (the
+    // source-lease build removed the separate activation write). Any other queue statement keeps
     // the label `queue_sql`, and none is on this path.
     // Layout reads: `session_layout` is its own label. Its reads (the
     // `cluster_meta` marker and guard reads) are paid only by a store whose
@@ -3050,7 +3158,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "Auto encode, VOD",
             &[
-                ("activate_foreground_source_custody", (0, 0, 1)),
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
@@ -3067,7 +3174,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "index miss, rolling copy",
             &[
-                ("activate_foreground_source_custody", (0, 0, 1)),
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 ("claim_media_session_request", (1, 0, 1)),
@@ -3087,7 +3193,6 @@ async fn create_path_store_operations_are_pinned_per_shape() {
         (
             "caps-v2 Auto, intent",
             &[
-                ("activate_foreground_source_custody", (0, 0, 1)),
                 ("activate_media_session", (2, 0, 1)),
                 ("assign_media_session_request_owner", (0, 0, 1)),
                 // The claim's one transaction carries the ask (D3c); its
@@ -3174,4 +3279,284 @@ async fn create_path_store_operations_are_pinned_per_shape() {
 
     drop(node_b);
     drop(node_a);
+}
+
+/// One voter with cross-node placement enabled takes the adaptive attempt
+/// protocol for its own create. The original local worker Adopts, attaches
+/// and publishes its route, so the ingress serves it: a 200 and a listed
+/// segment. Before the worker published its Adopt this create was refused
+/// with "media-session response publication lost its exact activation".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_voter_adaptive_create_publishes_its_locally_adopted_route() {
+    let Ok(ffmpeg) = std::env::var("PLURX_FFMPEG") else {
+        eprintln!("SKIP: PLURX_FFMPEG is unset; the adaptive worker needs a real encoder");
+        return;
+    };
+    let root = canonical_tempdir();
+    let media = root.path().join("media");
+    std::fs::create_dir_all(&media).expect("media directory");
+    let fixture = media.join("Adaptive Single Voter (2024).mkv");
+    let generated = Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=640x360:rate=24:duration=8",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "48",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+        ])
+        .arg(&fixture)
+        .output()
+        .expect("run ffmpeg fixture generator");
+    assert!(
+        generated.status.success(),
+        "ffmpeg fixture failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+
+    let mut ports = reserved_ports(3).into_iter();
+    let mut http = ports.next().expect("HTTP reservation");
+    let mut raft = ports.next().expect("Raft reservation");
+    let mut api = ports.next().expect("API reservation");
+    let data = root.path().join("node-a");
+    std::fs::create_dir_all(&data).expect("node data");
+    drop(SqliteStore::open(&data.join("plurx.db")).expect("legacy SQLite source"));
+    let config = root.path().join("node-a.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nbind = \"127.0.0.1:{}\"\n\
+             [storage]\ndata_dir = \"{}\"\n\
+             [cluster]\nraft_bind = \"127.0.0.1:{}\"\n\
+             api_bind = \"127.0.0.1:{}\"\n\
+             advertise_host = \"127.0.0.1\"\n\
+             join_url = \"http://127.0.0.1:{}\"\n\
+             artwork_url = \"http://127.0.0.1:{}\"\n",
+            http.port,
+            toml_path(&data),
+            raft.port,
+            api.port,
+            http.port,
+            http.port,
+        ),
+    )
+    .expect("node config");
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(45))
+        .build()
+        .expect("test client");
+    let port = http.port;
+    http.release();
+    raft.release();
+    api.release();
+    let mut node = Daemon::spawn(&config, root.path().join("node-a.log"), "plurx-node-a");
+    wait_ready(&client, &mut node, port).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let setup = client
+        .post(format!("{base}/api/v1/setup"))
+        .json(&json!({"username":"owner","password":"cluster-proof-password"}))
+        .send()
+        .await
+        .expect("setup request");
+    assert_eq!(setup.status(), StatusCode::OK);
+    let token = setup.json::<Value>().await.expect("setup JSON")["token"]
+        .as_str()
+        .expect("setup token")
+        .to_owned();
+    let enabled = client
+        .put(format!("{base}/api/v1/settings"))
+        .bearer_auth(&token)
+        .json(&json!({"cluster_media_pool_enabled": true}))
+        .send()
+        .await
+        .expect("enable adaptive placement");
+    assert_eq!(enabled.status(), StatusCode::OK);
+    let library = client
+        .post(format!("{base}/api/v1/libraries"))
+        .bearer_auth(&token)
+        .json(&json!({"name":"Adaptive","kind":"movies","paths":[media.to_string_lossy()]}))
+        .send()
+        .await
+        .expect("create library");
+    assert_eq!(library.status(), StatusCode::OK);
+    let library_id = library.json::<Value>().await.expect("library JSON")["id"]
+        .as_i64()
+        .expect("library id");
+    let (_, file_id) = wait_for_library_file(
+        &client,
+        &mut node,
+        &base,
+        &token,
+        library_id,
+        "Adaptive Single Voter",
+        false,
+    )
+    .await;
+    // VOD refuses to start until the fragment index is durable.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !node.diagnostics().lines().any(|line| {
+        let line = strip_ansi_csi(line);
+        line.contains("fragment indexing pass finished") && line.contains("built=1")
+    }) {
+        node.assert_running("waiting for the fragment index");
+        assert!(
+            Instant::now() < deadline,
+            "fragment index was not built:\n{}",
+            node.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The create takes the adaptive protocol exactly when this node offers
+    // itself as an eligible software worker for the rendition height. With
+    // no media peer nothing probes the library roots, so the source is
+    // verified the way a client verifies it before a create: the playback
+    // decision's presence check, which holds for a minute.
+    let node_id = client
+        .get(format!("{base}/api/v1/cluster/media"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("cluster media directory")
+        .json::<Value>()
+        .await
+        .expect("cluster media JSON")["nodes"][0]["node_id"]
+        .as_str()
+        .expect("own node id")
+        .to_owned();
+    let height = 240;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        node.assert_running("waiting for the local adaptive quote");
+        let decision = client
+            .get(format!("{base}/api/v1/files/{file_id}/decision"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("playback decision");
+        assert!(
+            decision.status().is_success(),
+            "playback decision refused: {}",
+            decision.text().await.unwrap_or_default()
+        );
+        let offers = client
+            .post(format!("{base}/api/v1/cluster/media/offers"))
+            .bearer_auth(&token)
+            .json(&json!({"file_id": file_id, "target_height": height}))
+            .send()
+            .await
+            .expect("diagnostic offers")
+            .json::<Value>()
+            .await
+            .unwrap_or_default();
+        let eligible = offers["offers"].as_array().is_some_and(|offers| {
+            offers.iter().any(|offer| {
+                offer["node_id"] == node_id.as_str()
+                    && offer["eligible"] == true
+                    && offer["encoder"] == "software"
+            })
+        });
+        if eligible {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the voter never offered itself as an adaptive software worker: {offers}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+
+    let budgets = create_budget_lines(&node.diagnostics()).len();
+    let response = client
+        .post(format!("{base}/api/v1/files/{file_id}/hls/sessions"))
+        .bearer_auth(&token)
+        .json(&json!({"playback_id": "adaptive-single-voter", "height": height}))
+        .send()
+        .await
+        .expect("adaptive create");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "adaptive create refused: {body}\nlog:\n{}",
+        node.diagnostics()
+    );
+    let line = create_budget_lines(&node.diagnostics())
+        .into_iter()
+        .nth(budgets)
+        .expect("the create logged its budget line");
+    assert!(
+        !line.phases.contains("worker:"),
+        "the create took the legacy local worker path, not the adaptive protocol: {line:?}"
+    );
+    let started: Value = serde_json::from_str(&body).expect("start JSON");
+    let playlist = started["playlist_url"].as_str().expect("playlist URL");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        node.assert_running("reading the adaptive rendition");
+        let text = client
+            .get(format!("{base}{playlist}"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("playlist request")
+            .text()
+            .await
+            .unwrap_or_default();
+        if let Some(segment) = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let directory = playlist.rsplit_once('/').map_or("", |(dir, _)| dir);
+            let url = if segment.starts_with('/') {
+                format!("{base}{segment}")
+            } else {
+                format!("{base}{directory}/{segment}")
+            };
+            let fetched = client
+                .get(url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .expect("segment request");
+            let status = fetched.status();
+            let bytes = fetched.bytes().await.expect("segment body");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "listed segment {segment} was refused: {}\nlog:\n{}",
+                String::from_utf8_lossy(&bytes),
+                node.diagnostics()
+            );
+            assert!(!bytes.is_empty(), "listed segment {segment} was empty");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "playlist never listed a segment: {text}\nlog:\n{}",
+            node.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    drop(node);
 }

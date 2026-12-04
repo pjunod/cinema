@@ -277,17 +277,13 @@ impl Descriptors {
             return;
         }
         plurx_core::process::source_lifetime::tag_descriptor_handoff(command);
-        let result = plurx_core::process::source_lifetime::unmediated_descriptor().and_then(|()| {
-            let plan = Self::from_mappings(mappings, cwd_target).prepare_inline(StdioFacts {
-                stdin: StdioMode::Inherited,
-                stdout: StdioMode::Inherited,
-                stderr: StdioMode::Inherited,
-            })?;
-            Self::install(&plan, command.as_std_mut());
-            Ok(())
-        });
-        if let Err(error) = result {
-            Self::reject(command.as_std_mut(), error);
+        match Self::from_mappings(mappings, cwd_target).prepare_inline(StdioFacts {
+            stdin: StdioMode::Inherited,
+            stdout: StdioMode::Inherited,
+            stderr: StdioMode::Inherited,
+        }) {
+            Ok(plan) => Self::install(&plan, command.as_std_mut()),
+            Err(error) => Self::reject(command.as_std_mut(), error),
         }
     }
 
@@ -351,7 +347,7 @@ impl WindowsPathHandoff {
             role,
             path: plurx_core::fs_secure::std_file_path(file)
                 .map_err(|error| format!("resolving held {role} path: {error}"))?,
-            identity: plurx_core::fs_secure::std_file_identity(file)
+            identity: plurx_core::media_io::identity_in_place(file)
                 .map_err(|error| format!("reading held {role} identity: {error}"))?,
             directory: false,
         })
@@ -456,24 +452,7 @@ pub(crate) fn spawn(
     args: &[String],
     options: SpawnOptions<'_>,
 ) -> Result<Spawned, String> {
-    let mut command = tokio::process::Command::new(program);
-    command.args(producer_args(options.progress, args));
-    #[cfg(target_os = "linux")]
-    command.process_group(0);
-    configure_ffmpeg_runtime(&mut command, options.runtime_cache);
-    for (key, value) in options.env {
-        command.env(key, value);
-    }
-    options.descriptors.verify()?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let manifest = options
-        .descriptors
-        .prepare(&mut command, ChildStdios::CAPTURED)
-        .map_err(|error| format!("preparing producer descriptors: {error}"))?;
+    let (mut command, manifest) = producer_command(program, args, &options)?;
     let (mut child, child_job) = with_manifest(&manifest, &mut command, |command| {
         crate::process_control::spawn_job_owned(command, options.work)
     })
@@ -492,6 +471,63 @@ pub(crate) fn spawn(
         stdout,
         stderr,
     })
+}
+
+/// Actual graph-owned launch; no raw child or pipe ownership is exported.
+/// The reservation enters core custody BEFORE the launcher can run.
+#[cfg(unix)]
+pub(crate) struct CustodiedSpawned {
+    pub(crate) graph: plurx_core::adaptive_resources::physical_graph::OwnedPhysicalGraph,
+    pub(crate) root: plurx_core::adaptive_resources::physical_graph::GraphRoot,
+}
+
+#[cfg(unix)]
+pub(crate) async fn spawn_custodied(
+    program: &Path,
+    args: &[String],
+    options: SpawnOptions<'_>,
+    reservation: plurx_core::adaptive_resources::ResourceReservation,
+) -> Result<CustodiedSpawned, String> {
+    let mut graph = reservation
+        .into_physical_graph()
+        .map_err(|error| format!("transferring producer reservation: {error:?}"))?;
+    let (mut command, manifest) = producer_command(program, args, &options)?;
+    manifest
+        .bind(command.as_std())
+        .map_err(|error| format!("binding custodied producer descriptors: {error}"))?;
+    let root = plurx_core::process::source_lifetime::with_async_descriptors(
+        manifest,
+        graph.spawn_root(&mut command, options.work),
+    )
+    .await
+    .map_err(|error| format!("spawning custodied producer: {error}"))?;
+    Ok(CustodiedSpawned { graph, root })
+}
+
+fn producer_command(
+    program: &Path,
+    args: &[String],
+    options: &SpawnOptions<'_>,
+) -> Result<(tokio::process::Command, Arc<DescriptorManifest>), String> {
+    let mut command = tokio::process::Command::new(program);
+    command.args(producer_args(options.progress, args));
+    #[cfg(target_os = "linux")]
+    command.process_group(0);
+    configure_ffmpeg_runtime(&mut command, options.runtime_cache);
+    for (key, value) in options.env {
+        command.env(key, value);
+    }
+    options.descriptors.verify()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let manifest = options
+        .descriptors
+        .prepare(&mut command, ChildStdios::CAPTURED)
+        .map_err(|error| format!("preparing producer descriptors: {error}"))?;
+    Ok((command, manifest))
 }
 
 fn producer_args(progress: Progress, args: &[String]) -> Vec<String> {

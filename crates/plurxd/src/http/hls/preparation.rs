@@ -44,6 +44,9 @@ pub(super) struct ActivePreparedSuccessor {
     executor: crate::playback_control::PreparationExecutor,
     pub(super) preparation: plurx_core::domain::MediaSessionPreparation,
     pub(super) purpose: PreparationPurpose,
+    pub(super) deferred_fel: bool,
+    pub(super) verified_fel_upgrade: bool,
+    pub(super) owner_epoch: i64,
     // Issued only after local retained-output seal and successful prime.
     cached_recovery_owner: Option<CachedRecoveryOwner>,
     cached_accepted_wait: Option<CachedAcceptedWait>,
@@ -452,6 +455,9 @@ pub(super) fn register_test_preparation(
         executor,
         preparation,
         purpose,
+        deferred_fel: false,
+        verified_fel_upgrade: false,
+        owner_epoch: 1,
         cached_recovery_owner: None,
         cached_accepted_wait: None,
         planning_registration: None,
@@ -557,6 +563,31 @@ pub(super) fn active_preparation(staged_incarnation_id: &str) -> Option<ActivePr
         .cloned()
 }
 
+impl ActivePreparedSuccessor {
+    /// The actor must independently complete Prime and activate this slot
+    /// before it can announce the peer or accept a viewer commit.
+    pub(super) fn matches_deferred_fel_stage(&self, route: &MediaSessionRoute) -> bool {
+        self.deferred_fel && self.matches_staged_route(route)
+    }
+
+    pub(super) fn matches_verified_fel_upgrade(&self, route: &MediaSessionRoute) -> bool {
+        self.verified_fel_upgrade && self.matches_staged_route(route)
+    }
+
+    fn matches_staged_route(&self, route: &MediaSessionRoute) -> bool {
+        let preparation = &self.preparation;
+        !self.cancelled.is_cancelled()
+            && preparation.deadline_ms > unix_ms()
+            && preparation.incarnation_id == route.incarnation_id
+            && preparation.session_id == route.session_id
+            && preparation.owner_node_id == route.owner_node_id
+            && self.owner_epoch == route.owner_epoch
+            && preparation.playback_id == route.playback_id
+            && preparation.recipe_json == route.recipe_json
+            && preparation.response_json == route.response_json
+    }
+}
+
 pub(super) fn take_active_preparation(
     staged_incarnation_id: &str,
 ) -> Option<ActivePreparedSuccessor> {
@@ -629,7 +660,9 @@ pub(super) async fn settle_cancelled_preparation(
         &active.preparation.owner_node_id,
         &active.preparation.incarnation_id,
         &active.preparation.session_id,
+        active.owner_epoch,
         reason,
+        active.deferred_fel,
     )
     .await;
     if durable_settled && retired {
@@ -1320,6 +1353,36 @@ pub(super) struct PreparationCandidateInputs {
     pub(super) accepted_film_time_ms: i64,
 }
 
+/// Refresh only ordinary decoder evidence, preserving the selected muxed
+/// decoder from the accepted full caps on a same-track successor.
+pub(super) fn retain_prepared_audio_caps(
+    caps: &mut plurx_core::playback::DeviceCaps,
+    predecessor: &crate::transcode::SessionRequest,
+    claim: &plurx_core::playback::audio::AudioClaim,
+    audio_index: Option<i64>,
+    audio_offset_ms: i64,
+) {
+    let muxed_decoder = (claim.muxed_copy.is_some()
+        && !predecessor.split_audio
+        && audio_index == predecessor.audio_index
+        && audio_offset_ms == predecessor.audio_offset_ms)
+        .then(|| {
+            predecessor
+                .audio_delivery
+                .as_ref()
+                .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        })
+        .flatten()
+        .filter(|codec| {
+            caps.audio
+                .iter()
+                .any(|n| n.trim().eq_ignore_ascii_case(codec))
+        });
+    caps.audio = claim.decoders.clone();
+    caps.audio.extend(muxed_decoder.map(str::to_owned));
+    caps.audio_sinks = claim.sinks.clone();
+}
+
 /// Re-run the same capability-aware planning used by ordinary create.
 ///
 /// A prepared successor is a new playable recipe, not an edit to the current
@@ -1333,19 +1396,31 @@ pub(super) fn preserve_prepared_audio(
     candidate: &mut crate::transcode::SessionRequest,
     source: &MediaFile,
 ) -> Result<(), ApiError> {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioRoute};
-    // Soundtrack alternates are the client's negotiated presentation, not a
-    // selection: a successor copy keeps them exactly as its predecessor did.
-    candidate.split_audio = predecessor.split_audio
-        && matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. });
-    let same_track_and_route = candidate.audio_index == predecessor.audio_index
-        && candidate.audio_claim == predecessor.audio_claim
-        && candidate.audio_offset_ms == predecessor.audio_offset_ms;
+    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioClaim, AudioRoute};
+    // Preserve the negotiated transport across a finite VOD successor.
+    candidate.split_audio = predecessor.split_audio;
+    candidate.prepare_vod_copy_layout();
     let full_encode = matches!(
         candidate.kind,
         crate::transcode::SessionKind::Transcode { .. }
     ) && candidate.presentation == crate::transcode::Presentation::Vod;
-    if same_track_and_route && !full_encode {
+    let keeps_muxed_copy = matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. })
+        && !candidate.split_audio;
+    if !keeps_muxed_copy {
+        candidate.audio_claim = candidate
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+    }
+    let same_track_and_route = candidate.audio_index == predecessor.audio_index
+        && candidate.audio_claim == predecessor.audio_claim
+        && candidate.audio_offset_ms == predecessor.audio_offset_ms;
+    let predecessor_muxed_copy = predecessor
+        .audio_delivery
+        .as_ref()
+        .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        .is_some();
+    if same_track_and_route && !full_encode && (!predecessor_muxed_copy || keeps_muxed_copy) {
         candidate.audio_delivery = predecessor.audio_delivery.clone();
     } else if let Some(claim) = &candidate.audio_claim {
         let selected = candidate
@@ -1362,6 +1437,8 @@ pub(super) fn preserve_prepared_audio(
             &claim.profile(),
             if full_encode {
                 AudioRoute::EncodedVod
+            } else if keeps_muxed_copy {
+                claim.muxed_copy_route()
             } else if matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. }) {
                 AudioRoute::Progressive
             } else {
@@ -1659,8 +1736,13 @@ async fn plan_preparation_with_candidate(
             .as_mut()
             .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
         {
-            caps.audio = claim.decoders.clone();
-            caps.audio_sinks = claim.sinks.clone();
+            retain_prepared_audio_caps(
+                caps,
+                &predecessor.request,
+                claim,
+                selection.audio_track,
+                selection.audio_offset_ms,
+            );
         }
     }
     let planning_caps = planning_caps.as_ref();
@@ -1906,7 +1988,10 @@ async fn plan_preparation_with_candidate(
     .then_some(selection.subtitle.track)
     .flatten();
     let body = CreateSession {
-        split_audio: None,
+        // A server-built successor never reads the per-start caps token from
+        // the retained caps: it is muxed here, and `preserve_prepared_audio`
+        // carries a split predecessor's alternates onto a successor copy.
+        split_audio: Some(false),
         processed_upgrade: None,
         source_telemetry: Some(crate::transcode::SourceTelemetry::FilmV1),
         playback_id: predecessor.request.playback_id.clone(),
@@ -2106,6 +2191,7 @@ async fn prepared_relocation_owner(
         candidate.audio_index,
         candidate.subtitle_burn,
         candidate.hdr10,
+        crate::transcode::split_copy_eligible(candidate, source),
     )
     .ok()?;
     state
@@ -2527,6 +2613,65 @@ pub(super) const PREPARATION_PRIME_BUDGET: Duration = Duration::from_secs(45);
 
 pub(super) const PREPARED_PLAYLIST_SHAPE_FIELD: &str = "prepared_playlist_shape";
 pub(super) const PREPARED_SINGLE_VARIANT_SHAPE: &str = "single_variant_v1";
+pub(super) const PREPARED_SUBTITLE_SHAPE: &str = "native_subtitles_v1";
+pub(super) const PREPARED_SUBTITLE_CATALOG_FIELD: &str = "prepared_subtitle_catalog";
+
+/// A processed upgrade has no control-platform hint. Its exact predecessor's
+/// advertised native master is the delivery contract to carry forward.
+pub(super) async fn predecessor_subtitle_catalog(
+    state: &AppState,
+    route: &MediaSessionRoute,
+    source: &MediaFile,
+) -> Result<Option<PreparedSubtitleCatalog>, ()> {
+    let response: serde_json::Value = serde_json::from_str(&route.response_json).map_err(|_| ())?;
+    if response
+        .get(PREPARED_PLAYLIST_SHAPE_FIELD)
+        .and_then(|value| value.as_str())
+        == Some(PREPARED_SUBTITLE_SHAPE)
+    {
+        let catalog: PreparedSubtitleCatalog = serde_json::from_value(
+            response
+                .get(PREPARED_SUBTITLE_CATALOG_FIELD)
+                .ok_or(())?
+                .clone(),
+        )
+        .map_err(|_| ())?;
+        return Ok(Some(catalog));
+    }
+    if !response
+        .get("playlist_url")
+        .and_then(|value| value.as_str())
+        .is_some_and(|url| predecessor_has_native_master(url, &route.session_id))
+    {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + PREPARATION_STORE_BUDGET;
+    // Reopening a recipe can reorder identically named saved tracks. Only
+    // the original live attachment can attest an ordinary master's names.
+    let crate::transcode::HlsPresentationResolution::Ready(_, file, owner) = state
+        .transcode
+        .hls_presentation_before(&route.session_id, deadline)
+        .await
+    else {
+        return Err(());
+    };
+    if (file.id, file.size, file.mtime) != (source.id, source.size, source.mtime)
+        || (!owner.has_original_subtitle_catalog() && !file.downloaded_subtitles.is_empty())
+    {
+        return Err(());
+    }
+    // For the same source revision, an embedded-only catalog cannot select a
+    // different downloaded track under an old ordinal.
+    Ok(PreparedSubtitleCatalog::capture(&file))
+}
+
+pub(super) fn predecessor_has_native_master(url: &str, session: &str) -> bool {
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    path == format!("/api/v1/hls/{session}/master.m3u8")
+        || (path == format!("/api/v1/hls/{session}/index.m3u8")
+            && serde_urlencoded::from_str::<PlaylistQuery>(query)
+                .is_ok_and(|query| query.native == Some(1)))
+}
 
 /// M6 §3.4 — stage the successor the decision just admitted.
 ///
@@ -2730,6 +2875,7 @@ pub(super) enum PreparationStageRefusal {
     ReservationSettlementDeadline,
     PrimeFailed,
     PrimeNotReady,
+    AndroidFelRunwayUnavailable,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -2774,6 +2920,7 @@ impl PreparationStageOutcome {
 pub(super) struct StagedProcessingDelivery {
     pub(super) dolby_vision_profile: Option<u8>,
     pub(super) fel: Option<bool>,
+    pub(super) may_wait_for_private_runway: bool,
 }
 
 /// [`stage_prepared_successor_with_prime`] under identities the caller minted.
@@ -2806,12 +2953,49 @@ pub(super) async fn stage_prepared_successor_as(
         prime_worker,
         ids,
         None,
+        None,
     )
     .await
 }
 
-/// The verified processed-upgrade root supplies delivery metadata for these
-/// same minted identities; ordinary staging passes no processing authority.
+/// The remote verified upgrade is tied to its original charged attempt.
+pub(super) struct DeferredFelStage {
+    pub(super) recipe_json: String,
+    pub(super) request_fingerprint: String,
+    pub(super) cancellation_key: String,
+    pub(super) desired_revision: Option<i64>,
+    pub(super) duration_ms: i64,
+    pub(super) owner_epoch: i64,
+    #[cfg(target_os = "linux")]
+    pub(super) prepared: super::create::AdaptiveOriginPrepared,
+    #[cfg(target_os = "linux")]
+    pub(super) deadline: tokio::time::Instant,
+}
+
+impl DeferredFelStage {
+    async fn adopt(
+        &self,
+        state: &AppState,
+        preparation: &plurx_core::domain::MediaSessionPreparation,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        return super::create::adopt_deferred_fel_origin(
+            state,
+            &self.prepared,
+            preparation,
+            self.deadline,
+        )
+        .await
+        .is_ok();
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (state, preparation);
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn stage_prepared_successor_with_delivery_as(
     state: &AppState,
@@ -2826,6 +3010,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     prime_worker: bool,
     ids: StagedSuccessorIds,
     processing: Option<StagedProcessingDelivery>,
+    deferred_fel: Option<&DeferredFelStage>,
 ) -> PreparationStageOutcome {
     // Saving the switch off takes the write side, persists the choice, and
     // settles every registered successor before releasing it. Holding this
@@ -2949,7 +3134,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     // again would push a viewer thirty seconds into a film that started at
     // 00:01:30 out to 00:02:30.
     let resume_ms = accepted_film_time_ms;
-    let staged_request = crate::transcode::SessionRequest {
+    let mut staged_request = crate::transcode::SessionRequest {
         dv_processing_destination: candidate.dv_processing_destination,
         retain_output: None,
         dv_refit_digest: match candidate.kind {
@@ -2971,12 +3156,30 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         control_sequence: None,
         ..candidate.clone()
     };
+    staged_request.prepare_vod_copy_layout();
     let Some(local_user_id) = route.principal.local_user_id() else {
         return PreparationStageOutcome::refused(
             session_id,
             PreparationStageRefusal::PrincipalUnsupported,
         );
     };
+    let captures_output = deferred_fel.is_none()
+        && successor_owner_captures_output(
+            state,
+            successor_owner,
+            staged_request.presentation,
+            prime_worker,
+        )
+        .await;
+    if !captures_output
+        && staged_request
+            .vod_copy_layout
+            .as_ref()
+            .is_some_and(crate::transcode::VodCopyLayout::pending)
+    {
+        staged_request.split_audio = false;
+        staged_request.vod_copy_layout = None;
+    }
     let staged_recipe = RemoteStartRequest {
         retained_output: None,
         retained_output_receiver: Some(1),
@@ -3007,7 +3210,11 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         library_channel: predecessor.library_channel.clone(),
         request: staged_request.clone(),
     };
-    let Ok(recipe_json) = serde_json::to_string(&staged_recipe) else {
+    let recipe_json = deferred_fel.map_or_else(
+        || serde_json::to_string(&staged_recipe),
+        |deferred| Ok(deferred.recipe_json.clone()),
+    );
+    let Ok(recipe_json) = recipe_json else {
         return PreparationStageOutcome::refused(
             session_id,
             PreparationStageRefusal::RecipeSerialization,
@@ -3070,20 +3277,81 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             enhancement.requires_effective_processing = true;
         }
     }
+    let successor_owner_epoch = deferred_fel.map_or(1, |deferred| deferred.owner_epoch);
+    // An automatic processed upgrade can be triggered outside an exchange.
+    // Read the predecessor's accepted platform from the same fenced owner
+    // that holds the preparation slot.
+    let platform = if platform.is_none() && processing.is_some() {
+        tokio::time::timeout(
+            PREPARATION_STORE_BUDGET,
+            gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch),
+        )
+        .await
+        .ok()
+        .flatten()
+    } else {
+        platform
+    };
     // Media3 reads variant frame rate from a multivariant playlist. Freeze
     // the Android successor's envelope beside its capability so the serving
     // owner uses the same shape through preparation, commit and takeover.
     let single_variant = platform == Some(crate::playback_control::ClientPlatform::Android)
         && staged_request.presentation == crate::transcode::Presentation::Vod
         && candidate.continuous_media.is_none();
+    let subtitle_catalog = if single_variant {
+        None
+    } else {
+        match predecessor_subtitle_catalog(state, route, source).await {
+            Ok(catalog) => catalog,
+            Err(()) => {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::SourceUnavailable,
+                )
+            }
+        }
+    };
+    if subtitle_catalog
+        .as_ref()
+        .is_some_and(|catalog| catalog.media(source).is_none())
+    {
+        return PreparationStageOutcome::refused(
+            session_id,
+            PreparationStageRefusal::SourceUnavailable,
+        );
+    }
     let playlist_url = format!("/api/v1/hls/{staged_session_id}/index.m3u8");
-    let playlist_url = if single_variant {
+    let playlist_url = if subtitle_catalog.is_some() {
+        let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;
+        format!(
+            "{playlist_url}?native={mode}&acquisition_start_ms={}",
+            resume_ms.max(0)
+        )
+    } else if single_variant {
         let mode = crate::media_sessions::PREPARED_VOD_NATIVE_MODE;
         format!("{playlist_url}?native={mode}")
     } else {
         playlist_url
     };
+    // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
+    // not built yet, so whether it carries it is unknown and it has no row.
+    let hdr10plus = grade.and_then(|grade| {
+        super::create::session_hdr10plus_rows(
+            Some(source),
+            &staged_request.kind,
+            grade,
+            None,
+            None,
+            staged_request
+                .candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref())
+                .and_then(|caps| caps.display.as_ref())
+                .and_then(|display| display.hdr10plus),
+        )
+    });
     let response = StartResponse {
+        hdr10plus,
         processed_upgrade: None,
         enhancement,
         effective_processing: None,
@@ -3102,16 +3370,19 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             .as_ref()
             .map(|context| context.candidate_id),
         quality_candidates: candidate.quality_catalog.as_ref().map(|catalog| {
-            catalog
-                .candidates
-                .iter()
-                .filter(|entry| entry.dispatch_supported && !entry.partial)
-                .map(|entry| entry.candidate.clone())
-                .collect()
+            plurx_core::playback::candidate::unique_public_candidates(
+                catalog
+                    .candidates
+                    .iter()
+                    .filter(|entry| entry.dispatch_supported && !entry.partial)
+                    .map(|entry| entry.candidate.clone()),
+            )
         }),
         session_id: staged_session_id.clone(),
         playlist_url,
-        duration_ms: source.duration_ms,
+        duration_ms: deferred_fel
+            .map(|deferred| deferred.duration_ms)
+            .or(source.duration_ms),
         start_seconds: resume_ms as f64 / 1_000.0,
         // VOD playlists retain the film's absolute zero origin. A rolling
         // successor instead begins its local timeline at this film boundary.
@@ -3149,7 +3420,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         control: crate::playback_control::ControlBootstrap::new(
             &staged_session_id,
             &staged_incarnation_id,
-            1,
+            successor_owner_epoch,
             if staged_request.presentation == crate::transcode::Presentation::Vod {
                 crate::playback_control::VOD_LEASE_TIMEOUT_MS
             } else {
@@ -3167,6 +3438,12 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             )
         }
     };
+    if deferred_fel.is_some() {
+        response_value
+            .as_object_mut()
+            .expect("StartResponse serializes as an object")
+            .insert("deferred_fel_stage".to_owned(), true.into());
+    }
     if single_variant {
         response_value
             .as_object_mut()
@@ -3176,13 +3453,19 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 serde_json::Value::String(PREPARED_SINGLE_VARIANT_SHAPE.to_owned()),
             );
     }
-    let captures_output = successor_owner_captures_output(
-        state,
-        successor_owner,
-        staged_request.presentation,
-        prime_worker,
-    )
-    .await;
+    if let Some(catalog) = subtitle_catalog {
+        let object = response_value
+            .as_object_mut()
+            .expect("StartResponse object");
+        object.insert(
+            PREPARED_PLAYLIST_SHAPE_FIELD.to_owned(),
+            PREPARED_SUBTITLE_SHAPE.into(),
+        );
+        object.insert(
+            PREPARED_SUBTITLE_CATALOG_FIELD.to_owned(),
+            serde_json::json!(catalog),
+        );
+    }
     if captures_output {
         response_value
             .as_object_mut()
@@ -3254,9 +3537,13 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     // then rather than against the one that started the work.
     .asking(desired_digest.clone());
     let preparation = plurx_core::domain::MediaSessionPreparation {
-        quality_cancellation_key: quality_intent
-            .as_ref()
-            .map(quality_cancellation_receipt_key),
+        quality_cancellation_key: deferred_fel
+            .map(|deferred| deferred.cancellation_key.clone())
+            .or_else(|| {
+                quality_intent
+                    .as_ref()
+                    .map(quality_cancellation_receipt_key)
+            }),
         incarnation_id: staged_incarnation_id,
         session_id: staged_session_id,
         principal: route.principal.clone(),
@@ -3269,10 +3556,15 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         // The successor's own intent, not the predecessor's: the
         // fingerprint encodes `kind` and `start_seconds`, both of which this
         // row deliberately changes.
-        request_fingerprint: staged_request.durable_intent_fingerprint(
-            &plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
-                user_id: local_user_id,
+        request_fingerprint: deferred_fel.map_or_else(
+            || {
+                staged_request.durable_intent_fingerprint(
+                    &plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                        user_id: local_user_id,
+                    },
+                )
             },
+            |deferred| deferred.request_fingerprint.clone(),
         ),
         owner_node_id: successor_owner.to_owned(),
         recipe_json,
@@ -3289,13 +3581,17 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         // resolution — are exactly where a newer ask lands, and a value
         // captured before them would prove only that the ask had not changed
         // before the work started.
-        expected_desired_revision: state
-            .store
-            .desired_selection(&route.principal, &route.playback_id)
-            .await
-            .ok()
-            .flatten()
-            .map(|desired| desired.revision),
+        expected_desired_revision: if let Some(deferred) = deferred_fel {
+            deferred.desired_revision
+        } else {
+            state
+                .store
+                .desired_selection(&route.principal, &route.playback_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|desired| desired.revision)
+        },
         deadline_ms: now_ms.saturating_add(PREPARATION_DEADLINE_MS),
     };
     if prime_worker {
@@ -3312,6 +3608,11 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             executor: executor.clone(),
             preparation: preparation.clone(),
             purpose,
+            deferred_fel: deferred_fel.is_some(),
+            verified_fel_upgrade: processing.is_some_and(|delivery| {
+                delivery.fel == Some(true) && delivery.dolby_vision_profile == Some(8)
+            }),
+            owner_epoch: successor_owner_epoch,
             cached_recovery_owner: None,
             cached_accepted_wait: None,
             planning_registration: planning_registration.clone(),
@@ -3352,7 +3653,19 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             );
         }
         arm_preparation_foreground_watch(active.clone());
-        let reservation = match reserve_preparation_before(active.clone()).await {
+        let reserved = if let Some(deferred) = deferred_fel {
+            let guard = ReservedPreparationGuard::new(active.clone());
+            if deferred.adopt(state, &preparation).await {
+                Ok(guard)
+            } else {
+                Err(ReservationEnd::Refused(
+                    PreparationStageRefusal::ReservationRefused,
+                ))
+            }
+        } else {
+            reserve_preparation_before(active.clone()).await
+        };
+        let reservation = match reserved {
             Ok(reservation) => reservation,
             Err(ReservationEnd::Refused(reason)) => {
                 return PreparationStageOutcome::refused(session_id, reason)
@@ -3374,7 +3687,11 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         }
         let prime_deadline = Instant::now() + PREPARATION_PRIME_BUDGET;
         let prime = async {
-            if successor_owner == state.node_id {
+            if deferred_fel.is_some() {
+                // The original authenticated staged Adopt already attached
+                // the verified private window under this exact reservation.
+                true
+            } else if successor_owner == state.node_id {
                 if staged_request.presentation == crate::transcode::Presentation::Live {
                     prime_live_prepared_session(
                         state,
@@ -3458,6 +3775,51 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 session_id,
                 PreparationStageRefusal::PrimeNotReady,
             );
+        }
+        if successor_owner == state.node_id
+            && single_variant
+            && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
+        {
+            let runway = async {
+                loop {
+                    if let Some(viewer_ms) = state
+                        .transcode
+                        .session_playhead_estimate_ms(session_id)
+                        .await
+                    {
+                        if viewer_ms
+                            > resume_ms.saturating_add(
+                                super::processed_upgrade::SUCCESSOR_MAX_HEAD_START_MS,
+                            )
+                        {
+                            return false;
+                        }
+                        if let Some(interval) = super::processed_upgrade::android_fel_offer_interval(
+                            viewer_ms, resume_ms,
+                        ) {
+                            if state
+                                .transcode
+                                .prepared_vod_interval_is_ready(&preparation, interval)
+                                .await
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            let ready = tokio::select! {
+                biased;
+                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::PrimeReadiness),
+                ready = tokio::time::timeout_at(prime_deadline.into(), runway) => ready.unwrap_or(false),
+            };
+            if !ready {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                );
+            }
         }
         if let PreparationPurpose::PlannedRelocation(fence) = purpose {
             if !state.cluster.operations().outage_is_current(fence).await {
@@ -3611,29 +3973,32 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
 }
 
 pub(super) async fn retire_prepared_worker(
-    state: &AppState,
+    state: &impl ActivationServices,
     owner_node_id: &str,
     incarnation_id: &str,
     session_id: &str,
+    owner_epoch: i64,
     reason: &'static str,
+    deferred_fel: bool,
 ) -> bool {
-    if owner_node_id == state.node_id {
+    if owner_node_id == state.node_id() {
         state
-            .transcode
+            .transcode()
             .begin_session_terminal(session_id, crate::vodserve::Terminal::Replaced, reason)
             .await;
-        state.transcode.complete_session_release(session_id);
+        state.transcode().complete_session_release(session_id);
         true
     } else {
         match state
-            .media_sessions
+            .media_sessions()
             .abort_remote(
                 owner_node_id,
                 &RemoteAbortRequest {
                     incarnation_id: incarnation_id.to_owned(),
                     session_id: session_id.to_owned(),
-                    expected_owner_epoch: 1,
-                    reason: None,
+                    expected_owner_epoch: owner_epoch,
+                    reason: deferred_fel
+                        .then(|| crate::vodserve::Terminal::Replaced.control_reason().into()),
                 },
             )
             .await

@@ -225,7 +225,9 @@ async function showCensusStill(btn,name){
 // client stall, which reads as a network or encoder problem and sends people
 // to tune the two halves that were working.
 function storageHtml(st){
-  if(!st || !st.ran) return `<span class="muted">measuring…</span> <button class="ghost sm" onclick="remeasureStorage(this)">Measure now</button>`;
+  // Nothing measures storage at start: the measurement reads media from
+  // every library location, so it runs only when an admin asks for it.
+  if(!st || !st.ran) return `<span class="muted">Not measured since this server started.</span> <button class="ghost sm" onclick="remeasureStorage(this)">Measure now</button>`;
   // One line per mount, in columns. The earlier version put "feeds up to 2462
   // Mb/s at realtime" under every row, which restated the number immediately
   // above it in different words and doubled the height of the block for no
@@ -240,8 +242,11 @@ function storageHtml(st){
     // other tool an operator reaches for (dd, iostat) reports bytes.
     const rate=`${(m.read_bps/1e6).toFixed(0)} Mb/s <span class="muted">(${(m.read_bps/8e6).toFixed(0)} MB/s)</span>`;
     const seek=m.seek_ms!=null?` <span class="muted">· seek ${m.seek_ms.toFixed(1)} ms</span>`:"";
-    const warn=m.cache_suspect?`<span class="stgpath"></span><span class="muted" style="color:var(--warn,#fbbf24)">${esc(m.note||"")}</span>`:"";
-    return `<span class="stgpath">${roots}</span><span class="stgrate">${rate}${seek}</span>${warn}`;
+    // No library file here was big enough, so the probe wrote, read and
+    // removed a temporary one. Said so, because the number is from that file.
+    const temp=m.temporary_file?` <span class="muted">· temporary test file</span>`:"";
+    const warn=(m.cache_suspect||m.note)?`<span class="stgpath"></span><span class="muted" style="color:var(--warn,#fbbf24)">${esc(m.note||"")}</span>`:"";
+    return `<span class="stgpath">${roots}</span><span class="stgrate">${rate}${seek}${temp}</span>${warn}`;
   }).join("");
   const hint=rows?`<div class="muted" style="font-size:12px;margin-top:4px">A remux or direct play needs its own bitrate sustained from here.</div>`:"";
   const when=st.measured_at?`<span class="muted" style="font-size:12px">measured ${fmtAgo(st.measured_at)}</span>`:"";
@@ -373,6 +378,82 @@ function transcoderCard(sys){
     <p class="system-pref-status muted" id="node-hwaccel-status" aria-live="polite">${!available?"The saved backend is unavailable. Choose and save an available option. ":""}${pending?"Saved choice is waiting for this node to restart.":"Changes take effect after restarting Cinema."}</p>
     ${systemGraphicsHtml(sys)}${rows}</section>`;
 }
+function systemCopyCleanupHtml(holds){
+  if(holds===undefined)return ""; // Older servers do not report this inventory.
+  if(!Array.isArray(holds))return "<p>Copy cleanup details are unavailable; no empty inventory is implied.</p>";
+  if(!holds.length)return "<p>No copy cleanup holds were observed.</p>";
+  const count=value=>Number.isSafeInteger(value)&&value>=0?String(value):"Unknown";
+  // Exact reserved units, without rounding away small nonzero charges.
+  const rows=holds.map(hold=>{
+    const charge=hold.held_resources||{};
+    return `<li><p>Copy preparation <code>${esc(hold.preparation_id||"Unknown")}</code>${hold.graph_id?` · graph <code>${esc(hold.graph_id)}</code>`:" · graph identity unavailable"}: held for reconciliation — ${esc(hold.reason||"Cleanup outcome is unknown")}.</p><dl><dt>Reserved CPU (ns per second)</dt><dd>${count(charge.cpu_ns_per_second)}</dd><dt>Reserved memory (bytes)</dt><dd>${count(charge.peak_memory_bytes)}</dd><dt>Reserved handles</dt><dd>${count(charge.handles)}</dd><dt>Reserved processes</dt><dd>${count(charge.processes)}</dd><dt>Reserved hardware slots</dt><dd>${count(charge.hardware_slots)}</dd><dt>Reserved tuner slots</dt><dd>${count(charge.tuner_slots)}</dd><dt>Reserved storage (bytes)</dt><dd>${count(charge.scratch_bytes)}</dd></dl></li>`;
+  }).join("");
+  return `<div class="system-copy-cleanup"><h3>Copy cleanup</h3><p>These allocations remain reserved until their owners and custody can be reconciled. A restart alone does not release this charge.</p><ul>${rows}</ul></div>`;
+}
+// Snapshot of the actual node owner. Unknown observations and missing owners
+// stay visible; this card neither starts work nor changes saved settings.
+function systemResourceOwnershipCard(sys){
+  const owner=sys&&sys.resource_ownership;
+  if(!owner)return ""; // Compatible with an older server response.
+  const metric=value=>value&&value.state==="known"?esc(value.value):`Unknown (${esc(value&&value.value||"insufficient_evidence")})`;
+  const ledger=owner.accounting;
+  const detail=ledger?`<dl><dt>Reservations held</dt><dd>${esc(ledger.held)}</dd><dt>Uncertain reservations held</dt><dd>${esc(ledger.unknown_held)}</dd><dt>Known reserved memory (bytes)</dt><dd>${esc(ledger.used.peak_memory_bytes)}</dd><dt>Managed memory peak (bytes)</dt><dd>${metric(ledger.managed_memory_peak_bytes)}</dd><dt>Managed kernel-task peak</dt><dd>${metric(ledger.managed_kernel_task_peak)}</dd><dt>Kernel-task headroom at admission sample</dt><dd>${metric(ledger.capacity.kernel_tasks)}</dd><dt>Admission sample age (ms)</dt><dd>${metric(ledger.capacity_observation_age_ms)}</dd></dl>`:`<p>Accounting is unknown (${esc(owner.state)}).</p>`;
+  const planning=ledger&&Number.isSafeInteger(ledger.planning_metadata_held)?`<p>Planning metadata: ${esc(ledger.planning_metadata_held)} held roles, ${metric(ledger.planning_metadata_reserved_bytes)} reserved bytes (included above). Reports and cleanup records stay charged until their last owner is gone.</p>`:"";
+  const planningOwners=owner.planning;
+  const planningDetail=planningOwners?`<p>Planning work: ${esc(planningOwners.metadata_owners)} retained metadata owners; ${esc(planningOwners.native_roles_held)} native roles held; ${esc(planningOwners.original_tasks_pending)} original tasks pending; ${esc(planningOwners.cleanup_requested)} cleanup requests; ${esc(planningOwners.uncertain_native_owners)} uncertain native owners.</p>`:owner.planning===null?"<p>Planning owner details are unavailable; no empty inventory is implied.</p>":"";
+  const overage=ledger&&ledger.native_overage_fenced===true?'<p>New native work is paused because an owned operation exceeded its reserved resources. Its custody and extra charge remain held; check storage and the resource accounting before retrying.</p>':"";
+  const history=owner.history;
+  const latest=history&&history.latest;
+  const observations=history?`<p>Service history: ${esc(history.classes)} classes, ${esc(history.recent_classes)} recent (${esc(history.storage)}).</p>${latest?`<p>Latest ${esc(latest.phase)} observation: ${esc(latest.summary.max_cpu_ns_per_unit)} CPU ns per segment; observed root RSS ${esc(latest.summary.max_observed_resident_bytes)} bytes; sample age ${metric(latest.age_ms)} ms.</p>`:"<p>No service sample has been recorded.</p>"}`:"<p>Service history is unknown.</p>";
+  const unresolved=owner.unreconciled_custody===true?"Unreconciled custody remains held and prevents competing startup work.":owner.unreconciled_custody===false?"No unreconciled startup custody.":"Startup custody status is unknown.";
+  return `<section class="card system-card" id="system-resource-ownership-card"><h2>Resource ownership</h2><p class="muted">This node’s selected Linux producers and counted direct reads. Other playback paths are outside this accounting scope.</p>${detail}${planning}${planningDetail}${systemCopyCleanupHtml(owner.copy_cleanup)}${overage}${observations}<p>${esc(unresolved)}</p><p class="muted">Reserved allocations are not measured RSS. Unknown producer peaks serialize producers; an unknown peak has no proven hard bound.</p></section>`;
+}
+function systemCapacityCard(settings){
+  const report=settings?.transcode_capacity_settings;
+  if(!report)return "";
+  const rows=[["hardware_sessions","Hardware encoder sessions"],["software_pool_threads","Software service budget"]].map(([key,label])=>{
+    const limit=report[key]||{}, mode=["explicit","legacy_ambiguous"].includes(limit.state)?limit.state:"automatic";
+    const value=limit.stored_value==null?"":String(limit.stored_value);
+    const note=limit.state==="legacy_ambiguous"?"Legacy value: confirm this limit or switch to Automatic.":limit.state==="absent"?"Automatic; no node-local default has been saved as a cluster limit.":limit.state==="automatic"?"Automatic; any saved number is retained only for older readers.":"Saved explicit limit; learning cannot override it.";
+    return `<div class="system-preference" data-capacity-row="${key}" data-initial-mode="${mode}" data-initial-value="${esc(value)}"><label>${esc(label)}<select data-capacity-mode aria-label="${esc(label)} mode" onchange="capacityChoiceChanged()">${mode==="legacy_ambiguous"?'<option value="legacy_ambiguous" selected>Legacy value · confirm choice</option>':""}<option value="automatic"${mode==="automatic"?" selected":""}>Automatic</option><option value="explicit"${mode==="explicit"?" selected":""}>Explicit limit</option></select></label><label>Limit<input data-capacity-value type="number" min="0" step="1" value="${esc(value)}" aria-label="${esc(label)} limit" oninput="capacityChoiceChanged()"></label><p class="muted">${esc(note)} ${key==="hardware_sessions"?"Zero disables hardware sessions.":"Zero serializes one saturating idle-pool job; it does not ban software playback. Thread width is not measured CPU demand."}</p></div>`;
+  }).join("");
+  return `<section class="card system-card" id="system-capacity-card" data-revision="${esc(settings.transcode_capacity_revision??"")}"><h2>Resource limits</h2>${rows}<p class="muted">Physical safety limits always apply. These choices do not qualify a processing backend or move an existing viewer.</p><button onclick="saveResourceCapacity(this)">Save resource choices</button><p id="system-capacity-status" role="status" aria-live="polite">${settings.transcode_capacity_revision==null?"Provenance schema unavailable; saved legacy limits remain enforced. Reload after the store is upgraded.":"Only changed choices are sent."}</p></section>`;
+}
+function resourceCapacityChanges(rows){
+  const changes={};
+  for(const row of rows){
+    const mode=row.querySelector("[data-capacity-mode]").value;
+    const text=row.querySelector("[data-capacity-value]").value;
+    if(mode===row.dataset.initialMode&&(mode!=="explicit"||text===row.dataset.initialValue))continue;
+    if(mode==="automatic"){changes[row.dataset.capacityRow]={mode};continue;}
+    if(mode!=="explicit")continue;
+    const value=Number(text);
+    if(text.trim()===""||!Number.isSafeInteger(value)||value<0)throw new Error("Choose a nonnegative whole-number limit.");
+    changes[row.dataset.capacityRow]={mode,value};
+  }
+  return changes;
+}
+function capacityChoiceChanged(){
+  const status=document.getElementById("system-capacity-status");
+  if(status)status.textContent="Unsaved resource choice. Automatic never saves this node’s resolved core count.";
+}
+async function saveResourceCapacity(button){
+  const card=document.getElementById("system-capacity-card"), generation=PAGE_RENDER_GENERATION;
+  if(!card)return;
+  button.disabled=true;
+  try{
+    const changes=resourceCapacityChanges(card.querySelectorAll("[data-capacity-row]"));
+    if(!Object.keys(changes).length){toast("No resource choices changed");return;}
+    const revision=Number(card.dataset.revision);
+    if(card.dataset.revision===""||!Number.isSafeInteger(revision))throw new Error("Reload after the provenance schema is available; legacy limits remain enforced.");
+    const result=await api("/settings/transcode-capacity",{method:"PUT",body:{expected_revision:revision,...changes}});
+    if(!settingsCurrent(generation,"system"))return;
+    cacheSettings(result);
+    replaceSystemCard("system-capacity-card",systemCapacityCard(result));
+    toast("Resource choices saved");
+  }catch(error){if(settingsCurrent(generation,"system"))toast(error.message||"Could not save resource choices; reload before retrying.");}
+  finally{button.disabled=false;}
+}
 function systemToneMapDetails(tm){
   if(!tm)return "";
   const verdicts=(tm.verdicts||[]).filter(row=>row.pipeline!=="cpu");
@@ -481,7 +562,7 @@ async function saveNodeHwaccel(button){
 function systemStorageCard(sys){
   const storage=sys.storage||{}, mounts=storage.mounts||[];
   const missing=mounts.filter(mount=>mount.read_bps==null).length, suspect=mounts.some(mount=>mount.cache_suspect);
-  const summary=missing?`${missing} location${missing===1?"":"s"} not measured`:suspect?"Read measurement needs attention":"Details";
+  const summary=!storage.ran?"Not measured":missing?`${missing} location${missing===1?"":"s"} not measured`:suspect?"Read measurement needs attention":"Details";
   return `<section class="card system-card system-compact" id="system-storage-card"><details id="system-storage"><summary><span>Storage</span><span class="system-small ${missing||suspect?'system-warn':'muted'}">${esc(summary)}</span></summary><div class="system-detail">${storageHtml(storage)}</div></details></section>`;
 }
 function systemLogsCard(){
@@ -490,9 +571,9 @@ function systemLogsCard(){
 function systemLogsToggled(details){
   if(details.open)refreshLogs();
 }
-function systemPanel(sys,httpsCard="",sourceRecoveryHtml=""){
+function systemPanel(sys,httpsCard="",sourceLaunchHtml=""){
   const platform=sys.platform==="macos"?"macOS":sys.platform==="linux"?"Linux":sys.platform||"";
-  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceRecoveryHtml}${systemLogsCard()}</div>`;
+  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}<div id="system-capacity-settings">${systemCapacityCard(typeof SETTINGS_DATA==="undefined"?null:SETTINGS_DATA.settings)}</div>${systemResourceOwnershipCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceLaunchHtml}${systemLogsCard()}</div>`;
 }
 // Node-local HTTPS and playback restart recovery, moved from Developer on 2026-11-18.
 // Addressed-node HTTPS controls are independent of replicated /settings.
@@ -591,28 +672,17 @@ async function downloadHttpsCertificate(btn){
   }finally{if(btn&&btn.isConnected)btn.disabled=false;}
 }
 
-function sourceRecoveryCard(value,error=""){
+function sourceLaunchCard(value,error=""){
   const node=value&&value.node_name?String(value.node_name):"Node status unavailable";
-  const unavailable=error||(value&&value.error)||(!value?"Waiting for this node's recovery status.":"");
+  const unavailable=error||(value&&value.error)||(!value?"Waiting for this node's launch status.":"");
   const count=(number)=>number!==null&&number!==undefined&&number!==""&&Number.isFinite(Number(number))?String(Number(number)):"Unknown";
   const yn=(answer)=>answer===true?"Yes":answer===false?"No":"Unknown";
   const launches=value&&value.launches||{};
   const latest=launches.latest_unknown;
-  const poisoned=value&&value.poisoned;
-  const poisonCount=poisoned&&poisoned.total;
-  const poisonUnavailable=!value||!!value.error||poisoned===null||poisoned===undefined||poisonCount===null||poisonCount===undefined||!Number.isFinite(Number(poisonCount));
-  const witnesses=poisoned&&Array.isArray(poisoned.witnesses)?poisoned.witnesses:[];
-  const witnessRows=witnesses.slice(0,32).map(row=>`<li>${esc(row.family||"Unknown family")} · ${esc(row.owner_id||"Unknown owner")} · ${esc(row.purpose||"Unknown purpose")} · boot tick ${esc(String(row.boot_tick??"unknown"))}</li>`).join("");
-  return setCard(`${cardHead("Playback restart recovery",`This node: ${esc(node)}`,'<span class="pill">read-only</span>')}
+  return setCard(`${cardHead("Source launch verification",`This node: ${esc(node)}`,'<span class="pill">read-only</span>')}
     <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
     ${unavailable?`<p class="hint" role="status">${esc(unavailable)}</p>`:""}
-    ${!value?'<p class="hint">Poisoned witness status is unavailable; no zero-count or healthy-state conclusion can be drawn.</p>':""}
     ${value?`<div class="setfields">
-      <div><b>Reader recovery support</b><br>${value.supported===true?"Supported":"Not supported"} (advisory; never gates playback)</div>
-      <div><b>Authoritative backend</b><br>${yn(value.authoritative_backend)}</div>
-      <div><b>Kernel available</b><br>${yn(value.kernel_available)}</div>
-      <div><b>Local filesystem</b><br>${yn(value.local_filesystem)}</div>
-      <div><b>Daemon is init or subreaper</b><br>${yn(value.daemon_init_or_subreaper)}</div>
       <div><b>Source-access roots configured</b><br>${yn(value.roots_configured)}${value.roots_configured===false?` · ${esc(value.roots_unconfigured_reason||"reason unavailable")}. Every launch on this node runs unverified until it restarts with its roots; nothing is blocked.`:""} (advisory; never gates playback)</div>
     </div>
     <div class="setfields">
@@ -623,17 +693,15 @@ function sourceRecoveryCard(value,error=""){
       <div><b>Unknown attempts since process start</b><br>${count(launches.unknown)}</div>
       <div><b>Explicitly unverified attempts</b><br>${count(launches.unverified)} · subset of unknown.</div>
     </div>
-    ${latest?`<p>Latest unknown launch: ${esc(latest.purpose)} · ${Number.isFinite(Number(latest.observed_at_ms))?esc(new Date(Number(latest.observed_at_ms)).toLocaleString()):"time unavailable"}</p>`:""}
-    ${poisonUnavailable?'<p class="hint">Poisoned witness status is unavailable; no zero-count or healthy-state conclusion can be drawn.</p>':`<p><b>Poisoned witnesses:</b> ${count(poisonCount)}</p>${Number(poisonCount)>0?`<ul>${witnessRows}</ul>${Number(poisonCount)>32?`<p class="hint">Showing up to the first 32 witnesses.</p>`:""}<p class="hint">Poisoned witnesses await verified owner-stop proof, namespace teardown, or reboot. Confined-reader recovery is future work; this status does not make a playback census safe.</p>`:"<p class=\"hint\">No poisoned witnesses are currently reported.</p>"}`}`:""}
+    ${latest?`<p>Latest unknown launch: ${esc(latest.purpose)} · ${Number.isFinite(Number(latest.observed_at_ms))?esc(new Date(Number(latest.observed_at_ms)).toLocaleString()):"time unavailable"}</p>`:""}`:""}
     <p class="hint">Verified counts mean the final program, arguments, working directory and inherited descriptors passed the launch access check. Unknown includes undeclared and failed declarations; explicitly unverified is a subset of unknown. This read-only status never gates playback.</p>
-
     </div></details>
-    <button type="button" class="ghost sm" onclick="reloadSourceRecovery(this)">${unavailable?"Retry":"Refresh this node"}</button>`);
+    <button type="button" class="ghost sm" onclick="reloadSourceLaunch(this)">${unavailable?"Retry":"Refresh this node"}</button>`);
 }
-function sourceRecoveryMount(value,error=""){
-  return `<div id="settings-source-recovery">${sourceRecoveryCard(value,error)}</div>`;
+function sourceLaunchMount(value,error=""){
+  return `<div id="settings-source-launch">${sourceLaunchCard(value,error)}</div>`;
 }
-function applySourceRecovery(value,error=""){
-  const mount=document.getElementById("settings-source-recovery");
-  if(mount)mount.innerHTML=sourceRecoveryCard(value,error);
+function applySourceLaunch(value,error=""){
+  const mount=document.getElementById("settings-source-launch");
+  if(mount)mount.innerHTML=sourceLaunchCard(value,error);
 }

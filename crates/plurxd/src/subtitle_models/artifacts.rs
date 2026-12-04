@@ -58,7 +58,9 @@ pub(crate) struct ManagedModel {
 #[cfg(unix)]
 mod local {
     use super::*;
-    use plurx_core::fs_secure::{open_read_nofollow_blocking, std_file_identity, SecureDirectory};
+    use plurx_core::fs_secure::{
+        local_file_identity, open_read_nofollow_blocking, SecureDirectory,
+    };
     use serde_json::Value;
     use sha2::{Digest, Sha256};
     use std::{
@@ -179,7 +181,7 @@ mod local {
         {
             return Err("artifact_not_regular".into());
         }
-        let before = std_file_identity(file).map_err(|_| "artifact_identity_unavailable")?;
+        let before = local_file_identity(file).map_err(|_| "artifact_identity_unavailable")?;
         if before.size != size {
             return Err("artifact_length_mismatch".into());
         }
@@ -215,7 +217,7 @@ mod local {
             if count != size || format!("{:x}", hash.finalize()) != expected {
                 return Err("artifact_digest_mismatch".into());
             }
-            if std_file_identity(file).map_err(|_| "artifact_identity_unavailable")? != before {
+            if local_file_identity(file).map_err(|_| "artifact_identity_unavailable")? != before {
                 return Err("artifact_changed".into());
             }
             check()?;
@@ -229,11 +231,24 @@ mod local {
         }
         file.seek(SeekFrom::Start(0))
             .map_err(|_| "artifact_read_failed")?;
-        if std_file_identity(file).map_err(|_| "artifact_identity_unavailable")? != before {
+        if local_file_identity(file).map_err(|_| "artifact_identity_unavailable")? != before {
             return Err("artifact_changed".into());
         }
         check()?;
         Ok(before)
+    }
+
+    // Exercise the existing actual read/hash path and its original chunk hook;
+    // this test seam creates no closure proof or production allocation.
+    #[cfg(test)]
+    pub(in crate::subtitle_models) fn hash_held_lifetime_fixture(
+        file: &mut File,
+        expected: &str,
+        size: u64,
+        cancel: &CancellationToken,
+        after_chunk: impl FnMut(),
+    ) -> Result<FileIdentity, String> {
+        hash_held_observed(file, expected, size, cancel, after_chunk)
     }
 
     // Static executables keep the held-FD trust boundary and do not introduce
@@ -358,7 +373,7 @@ mod local {
     }
 
     async fn inspect_engine_at_with_cpu(path: PathBuf, avx2: bool) -> Result<Engine, String> {
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             if !path.is_absolute() {
                 return Err("packaged_engine_path_not_absolute".into());
             }
@@ -366,7 +381,7 @@ mod local {
             let mut manifest_file =
                 open_read_nofollow_blocking(&parent.join("subtitle-engine.json"))
                     .map_err(|_| "packaged_engine_manifest_unavailable")?;
-            let identity = std_file_identity(&manifest_file)
+            let identity = local_file_identity(&manifest_file)
                 .map_err(|_| "packaged_engine_manifest_unavailable")?;
             if !manifest_file
                 .metadata()
@@ -382,7 +397,7 @@ mod local {
                 .read_to_end(&mut bytes)
                 .map_err(|_| "packaged_engine_manifest_unavailable")?;
             if bytes.len() as u64 != identity.size
-                || std_file_identity(&manifest_file)
+                || local_file_identity(&manifest_file)
                     .map_err(|_| "packaged_engine_manifest_unavailable")?
                     != identity
             {
@@ -533,7 +548,7 @@ mod local {
         let expected = spec.sha256.clone();
         let size = spec.download_bytes;
         let cancel = cancel.clone();
-        let (handle, identity) = tokio::task::spawn_blocking(move || {
+        let (handle, identity) = crate::subtitle_models::admitted_work::spawn_blocking(move || {
             check_model_owner(&handle)?;
             let identity = hash_held_cancellable(&mut handle, &expected, size, &cancel)?;
             Ok::<_, String>((handle, identity))
@@ -617,7 +632,7 @@ mod local {
         if metadata.len() != spec.download_bytes {
             return Err("artifact_length_mismatch".into());
         }
-        std_file_identity(&handle).map_err(|_| "model_metadata_unavailable".into())
+        local_file_identity(&handle).map_err(|_| "model_metadata_unavailable".into())
     }
 
     async fn model_directory(root: &Path) -> Result<SecureDirectory, String> {
@@ -714,7 +729,7 @@ mod local {
     }
 
     async fn temporary(directory: SecureDirectory, size: u64) -> Result<Temporary, String> {
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
             // SAFETY: valid held directory and output storage for statvfs.
             if unsafe { libc::fstatvfs(directory.raw_fd(), stats.as_mut_ptr()) } != 0 {
@@ -779,6 +794,7 @@ mod local {
                     "/ggerganov/whisper.cpp/resolve/{REVISION}/ggml-{}.bin",
                     spec.id
                 )
+                || *spec == crate::subtitle_translation::profile::vad_spec()
                 || crate::subtitle_text_translation::artifacts::registered_file(spec))
     }
 
@@ -857,7 +873,7 @@ mod local {
         let sha = spec.sha256.clone();
         let bytes = spec.download_bytes;
         let hash_cancel = cancel.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::subtitle_models::admitted_work::spawn_blocking(move || {
             hash_held_cancellable(&mut verify, &sha, bytes, &hash_cancel)?;
             verify.sync_all().map_err(|_| "model_sync_failed")?;
             use std::os::unix::fs::PermissionsExt;
@@ -974,11 +990,11 @@ mod local {
             .map_err(|_| "model_repair_identity_changed")?
             .into_std()
             .await;
-        let before = std_file_identity(&held).map_err(|_| "model_repair_identity_changed")?;
+        let before = local_file_identity(&held).map_err(|_| "model_repair_identity_changed")?;
         let expected = spec.sha256.clone();
         let size = spec.download_bytes;
         let hash_cancel = cancel.clone();
-        let checked = tokio::task::spawn_blocking(move || {
+        let checked = crate::subtitle_models::admitted_work::spawn_blocking(move || {
             let result = check_model_owner(&held)
                 .and_then(|_| hash_held_cancellable(&mut held, &expected, size, &hash_cancel));
             (held, result)
@@ -1543,7 +1559,7 @@ mod local {
                 .await
                 .expect("qualified local artifact");
             assert_eq!(
-                std_file_identity(&engine.self_test_handle).expect("held fixture"),
+                local_file_identity(&engine.self_test_handle).expect("held fixture"),
                 engine.self_test_identity
             );
             assert_eq!(engine.self_test_sha256, COMPANIONS[0].2);
@@ -1638,7 +1654,7 @@ mod local {
                     .is_none()
             );
             assert!(!name.exists());
-            assert!(std_file_identity(&held)
+            assert!(local_file_identity(&held)
                 .expect("held identity")
                 .same_inode(old_identity));
             let mut old_bytes = Vec::new();
@@ -1759,7 +1775,7 @@ mod local {
             let path = root.join(format!("{}.bin", spec.sha256));
             std::fs::write(&path, bytes).expect("large regular model");
             let mut handle = File::open(&path).expect("model");
-            let identity = std_file_identity(&handle).expect("identity");
+            let identity = local_file_identity(&handle).expect("identity");
             let before = CancellationToken::new();
             before.cancel();
             assert_eq!(
@@ -1896,7 +1912,7 @@ mod local {
             std::fs::write(&path, b"other bytes").expect("changed model");
             let expected = spec(b"model bytes");
             let mut handle = File::open(&path).expect("handle");
-            let identity = std_file_identity(&handle).expect("identity");
+            let identity = local_file_identity(&handle).expect("identity");
             // Model the same identity returned for two writes within one
             // filesystem tick, independent of this host's timestamp precision.
             DIGESTS
@@ -1929,6 +1945,8 @@ mod local {
 #[cfg(unix)]
 pub(crate) use local::{inspect_engine, install_model, model_identity, open_model_cancellable};
 
+#[cfg(all(unix, test))]
+pub(super) use local::hash_held_lifetime_fixture;
 #[cfg(all(unix, test))]
 pub(crate) use local::open_model;
 

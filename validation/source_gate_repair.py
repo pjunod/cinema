@@ -11,6 +11,7 @@ import subprocess
 import sys
 import zipfile
 
+from validation import mirror_guard
 from validation import promotion_unit_retention as retention
 from validation import python_unit_receipts as receipts
 from validation import retained_lane_commands as native
@@ -83,7 +84,17 @@ WORKFLOW = 'ci.yml'
 # preflight, check and every other job are byte-identical.
 # Re-reviewed for the TV navigation evidence retention: only that upload
 # step's `retention-days` (90 -> 14) and its comment change.
-WORKFLOW_SHA256 = 'd672f908f7a7ebd55570cd617c0c3f21ac619c83b2eba639c5430c13226b2af5'
+# Re-reviewed for the bounded legacy Store deadline (120 -> 150 minutes).
+# Resource bounds, retained evidence and test commands are unchanged.
+# The source-lease workflow uses the consolidated reader and rollout checks.
+# Package smoke uses a per-architecture deadline and a stable runner group.
+# Direct main image dispatches and fresh native promotions require complete
+# Store shards and schema lineage. Retained Store units use the legacy path.
+# Official Rust partitions leave the reviewed legacy continuation recipe intact.
+# Native ARM smoke allows the measured FFmpeg startup time.
+# Cluster daemon CI gives the complete serial activity suite time to finish.
+# The empty legacy matrix preserves the job name used by retained receipts.
+WORKFLOW_SHA256 = '1b5917a7df4b0fa4c8a404aeeb628e92b3385c86a48754a84f3c95ee2f2ade92'
 
 
 def prior_run(api, value, binding, repository, *, current_run=None):
@@ -169,7 +180,7 @@ def python_coverage(api, descriptor, old, pull, run, raw, inventories, root):
                                 for key, value in suite['retained_source_records'].items()},
             'paperwork': sorted(rules), 'node': node, 'dependency_runtime': runtime,
             'apple': plan['apple_preflight'], 'ios_reader_build': reader,
-            'root_ownership': plan['root_ownership'], 'formal_retained': plan['formal_preflight']}
+            'formal_retained': plan['formal_preflight']}
 
 
 ANDROID_INPUTS = ('clients/android', 'Makefile')
@@ -650,8 +661,8 @@ def android_device_source_projection(prior, candidate):
 
     def projected(source, path):
         raw = retention.git_bytes(source, path)
-        if path == '.github/workflows/ci.yml':
-            receipts.require(raw is not None and retention.digest(raw) == WORKFLOW_SHA256
+        if path in {'.github/workflows/ci.yml', '.forgejo/workflows/ci.yml'}:
+            receipts.require(raw is not None and retention.digest(mirror_guard.historical_recipe(raw)) == WORKFLOW_SHA256
                              and raw.count(header) == 1 and raw.count(guard) == 2,
                              'Unknown continuation Android workflow projection')
             return raw.replace(header, b'').replace(guard, b'')
@@ -667,7 +678,6 @@ def prior_coverage(api, value, binding, pull, root, current_run=None):
     from validation import main_preflight_adoption as main_commands
     from validation import paperwork_continuation as paperwork
     from validation import selected_apple_preflight as apple
-    from validation import selected_root_custody as root_custody
     from validation import source_gate_landing as landing
 
     repo = api.get('')
@@ -738,8 +748,6 @@ def prior_coverage(api, value, binding, pull, root, current_run=None):
     else:
         formal = {**formal_coverage(api, artifacts, preflight, run, prior, current),
                   'worker-refinement': python['formal_retained']}
-    current_root = reviewed_inputs(prior, current, (*root_custody.INPUTS, 'validation/selected_root_custody.py'))
-    root_custody.coverage_shape(python['root_ownership'])
     retained_lanes = {'apple': {'native': python['apple'], 'current_build': reader, 'inputs': native_inputs},
                       'android_device': {**device, 'source_commit': prior, 'inputs': device_inputs}}
     topology = job_for('cluster_topology')
@@ -756,7 +764,6 @@ def prior_coverage(api, value, binding, pull, root, current_run=None):
             'retained_lanes': retained_lanes, 'python': tests, 'python_due': python_due,
             'node': {'coverage': python['node'], 'input_digests': node_inputs, 'manifest': manifest},
             'formal': formal,
-            'root_ownership': {'coverage': python['root_ownership'], 'inputs': current_root},
             'android': android, 'hdr': hdr}, jvm, snapshot
 
 
@@ -784,7 +791,8 @@ def repair_event(api, number, candidate, base, root, run_id, states):
                      and run['workflow_id'] == WORKFLOW and run['status'] in states
                      and run['trigger_event'] == 'workflow_dispatch' and run['commit_sha'] == candidate
                      and run['prettyref'] == branch and event['ref'] == 'refs/heads/' + branch
-                     and retention.digest(retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW))
+                     and retention.digest(mirror_guard.historical_recipe(
+                         retention.git_bytes(candidate, '.github/workflows/' + WORKFLOW)))
                      == WORKFLOW_SHA256
                      and api.get('/branches/main')['commit']['id'] == base
                      and [row['commit']['id'] for row in api.pages('/branches') if row['name'] == branch] == [candidate]

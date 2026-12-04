@@ -19,32 +19,43 @@ from pathlib import Path
 MAX_EVENT_BYTES = 16 * 1024 * 1024
 
 
-def _event_pull_request() -> dict:
+def _event_pull_request(*, required: bool = False) -> dict:
     path = os.environ.get("GITHUB_EVENT_PATH")
     if not path:
+        if required:
+            raise ValueError("PR_BODY_FROM_EVENT requires GITHUB_EVENT_PATH")
         return {}
     try:
         with Path(path).open("rb") as handle:
             data = handle.read(MAX_EVENT_BYTES + 1)
     except OSError:
+        if required:
+            raise
         return {}
     if len(data) > MAX_EVENT_BYTES:
         raise ValueError("GITHUB_EVENT_PATH exceeds 16 MiB")
     event = json.loads(data)
     pull_request = event.get("pull_request") if isinstance(event, dict) else None
-    return pull_request if isinstance(pull_request, dict) else {}
+    if isinstance(pull_request, dict):
+        return pull_request
+    if required:
+        raise ValueError("PR event must contain pull_request")
+    return {}
 
 
-def _field(env: str, key: str) -> str | None:
+def _field(env: str, key: str, *, require_event: bool = False) -> str | None:
     if env in os.environ:
         return os.environ[env]
-    value = _event_pull_request().get(key)
+    request = _event_pull_request(required=require_event)
+    value = request.get(key)
+    if require_event and (key not in request or (value is not None and not isinstance(value, str))):
+        raise ValueError(f"PR event must contain pull_request.{key} as a string or null")
     return value if isinstance(value, str) else None
 
 
-def body() -> str | None:
-    """`PR_BODY`, else the event's pull_request.body; None outside a PR."""
-    return _field("PR_BODY", "body")
+def body(*, require_event: bool = False) -> str | None:
+    """Read the full PR body, requiring a valid event when explicitly selected."""
+    return _field("PR_BODY", "body", require_event=require_event)
 
 
 def title() -> str | None:

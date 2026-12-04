@@ -1044,7 +1044,8 @@ test("analysis controls are first-class settings separate from playback mode con
   const saveDefaults = shippedSource("savePlaybackDefaults");
   const analysisPanel = shippedSource("analysisSettingsPanel");
   assert.match(saveDefaults, /default_audio_lang:/);
-  assert.match(saveDefaults, /sub_mode:/);
+  assert.doesNotMatch(saveDefaults, /default_sub_lang:|sub_mode:/);
+  assert.match(shippedSource("saveAiSubtitlePreferences"), /"\/ai-subtitles\/preferences"/);
   assert.doesNotMatch(saveDefaults, /vod_presentation:|hls_readrate:|stream_readrate:/,
     "the defaults card never writes a streaming field");
   assert.doesNotMatch(save, /default_audio_lang:|default_sub_lang:|sub_mode:/,
@@ -4042,9 +4043,12 @@ test("attachment and retirement are what the presenter is told about identity", 
     "a new attachment cannot inherit the previous one's processing report");
   // A sessionless attachment carries the source video, so its range is the
   // server's answer for that; a session attachment waits for its session.
-  const direct = { attemptId: "b1", sourceVideoRange: "hdr10", source: { hdr: "dolby_vision" } };
+  const direct = { attemptId: "b1", selectedAudioRendition: "a9",
+    sourceVideoRange: "hdr10", source: { hdr: "dolby_vision" } };
   assert.equal(attach(direct, { sourceVideo: true }).token.qualityRange, "hdr10",
     "a stripped Dolby Vision direct play is the HDR10 the server said, not the source's DV");
+  assert.equal(direct.selectedAudioRendition, null,
+    "a progressive replacement cannot report the previous split attachment's rendition");
   assert.equal(attach(direct).token.qualityRange, null, "a session attachment starts ungraded");
   assert.equal(attach({ attemptId: "b2", sourceVideoRange: null }, { sourceVideo: true }).token.qualityRange, null,
     "after a transcode decision the source video's range is unknown, not guessed");
@@ -4153,6 +4157,7 @@ test("playback-info row builders follow the shared web field list in fixture ord
 function attachedOutputTelemetry(player){
   return new PlaybackContextFunction("player", "policy", `
     const PLAYER=player, PlaybackPolicy=policy, PLAYBACK_SURFACE={surface:null}, STATS_MODE="debug";
+    const performance={now:()=>10000};
     const video={videoWidth:2583,videoHeight:1080,paused:true,readyState:4};
     const document={getElementById:()=>video};
     const playbackOwnsAttachedMedia=()=>true, pbTotalSec=()=>600, pbShownSec=()=>300;
@@ -4164,6 +4169,7 @@ function attachedOutputTelemetry(player){
     const fmtMbps=String,fmtBytes=String,fmtChannels=String,langName=String;
     const hdrLabel=String,statsRunwayTone=()=>"good";
     ${shippedSource("statsCount")}
+    ${shippedSource("statsResourceService")}
     ${shippedSource("statsServerReady")}
     ${shippedSource("statsHttpWait")}
     ${shippedSource("statsToneMapPeak")}
@@ -4189,6 +4195,40 @@ test("attached cached output reports its frozen frame and Metal renderer", () =>
   assert.equal(observed.stream_format,"H264");
   assert.equal(observed.encoder,"h264_videotoolbox");
   assert.match(observed.encoder_note,/GPU tone-map \(Metal\)/);
+});
+
+test("resource service stats require fresh known media speed and preserve legacy producer rows", () => {
+  const player={fileId:15,sessionId:"service-a",vod:true,method:"transcode",healthObservedAt:9000,
+    health:{id:"service-a",producer_state:"producing",resource_service:{phase:"producing",unit:"media_milliseconds",
+      units_per_second:{state:"known",value:1250},interval_ms:2000}}};
+  assert.match(attachedOutputTelemetry(player).producer_state,/Work producing · speed 1\.25×/);
+
+  player.health.resource_service={phase:"buffer_paced",unit:"bytes",units_per_second:{state:"known",value:0},interval_ms:2000};
+  assert.match(attachedOutputTelemetry(player).producer_state,/Work buffer paced · speed unavailable/);
+  assert.doesNotMatch(attachedOutputTelemetry(player).producer_state,/0\.00×/);
+
+  player.health.resource_service={phase:"buffer_paced",unit:"media_milliseconds",
+    units_per_second:{state:"known",value:1250},interval_ms:2000};
+  assert.match(attachedOutputTelemetry(player).producer_state,/Work buffer paced · speed unavailable/);
+  assert.doesNotMatch(attachedOutputTelemetry(player).producer_state,/1\.25×/);
+
+  player.health.resource_service={phase:"producing",unit:"media_milliseconds",
+    units_per_second:{state:"unknown",value:"stale"},interval_ms:2000};
+  assert.match(attachedOutputTelemetry(player).producer_state,/speed unavailable \(stale\)/);
+  player.health.resource_service={phase:"producing",unit:"media_milliseconds",
+    units_per_second:{state:"unknown",value:"insufficient_evidence"},interval_ms:2000};
+  assert.match(attachedOutputTelemetry(player).producer_state,/speed unavailable \(insufficient_evidence\)/);
+
+  player.health.resource_service={phase:"producing",unit:"media_milliseconds",
+    units_per_second:{state:"known",value:1250},interval_ms:2000};
+  player.healthObservedAt=0;
+  assert.match(attachedOutputTelemetry(player).producer_state,/speed unavailable \(stale\)/);
+
+  player.healthObservedAt=9000;
+  delete player.health.resource_service;
+  assert.equal(attachedOutputTelemetry(player).producer_state,"producing");
+  player.health.resource_service=null;
+  assert.match(attachedOutputTelemetry(player).producer_state,/Work unavailable · speed unavailable/);
 });
 
 
@@ -4806,7 +4846,14 @@ function detailHarness({ decisions = {}, admin = false } = {}) {
       shippedSource("trackChip"),
       shippedSource("trackFactRow"),
       shippedSource("preferredLanguageNote"),
-      shippedSource("playsOnRow"),
+      shippedSource("resLabel"),
+      shippedSource("factCells"),
+      shippedBinding("const", "DYNAMIC_RANGE_NAMES"),
+      shippedSource("videoFactCells"),
+      shippedBinding("const", "DV_BASE_LAYERS"),
+      shippedSource("dvFactCells"),
+      shippedSource("fileFactCells"),
+      shippedSource("pictureRow"),
       shippedSource("analysisFileControl"),
       shippedSource("specBlock"),
       shippedBinding("let", "PREPLAY"),

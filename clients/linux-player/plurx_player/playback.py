@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from concurrent.futures import Future
 from threading import Thread
 
-from .caps import control_capabilities
+from .caps import MUXED_AUDIO_ENTRIES, control_capabilities
+from .audio_route import NO_ROUTE
 from .api import ApiError, error_text
 from .mpv import CLOSED, MpvError
 from .badges import NATIVE_MAPPER, video_facts
@@ -39,6 +40,49 @@ NATIVE_TARGET = re.compile(
     rf"PQ transport gain {_DV_NUMBER} -> signal {_DV_NUMBER}\.\.{_DV_NUMBER}; "
     r"generation (?P<generation>\d{1,20})")
 NATIVE_TARGET_STATE = "native-dovi-target-state"
+HLS_ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]+)')
+SPLIT_CHILD = re.compile(r'([a-z]+)/[0-9a-f]{64}/index\.m3u8')
+
+
+@dataclass(frozen=True)
+class SplitAudioGroup:
+    names: dict[str, int]
+    default: int
+
+
+def split_audio_group(master):
+    """Associate only unique, referenced rendition names with source IDs."""
+    audio = {}
+    defaults = []
+    variants = []
+    for line in master.splitlines():
+        if line.startswith("#EXT-X-MEDIA:"):
+            attrs = {key: value.strip('"') for key, value in HLS_ATTRIBUTE.findall(line.partition(":")[2])}
+            if attrs.get("TYPE") != "AUDIO":
+                continue
+            uri = SPLIT_CHILD.fullmatch(attrs.get("URI", ""))
+            stable = re.fullmatch(r"a(0|[1-9][0-9]{0,3})", attrs.get("STABLE-RENDITION-ID", ""))
+            name, group = attrs.get("NAME"), attrs.get("GROUP-ID")
+            if not uri or uri[1] != "audio" or not stable or not name or not group or name in audio:
+                return None
+            index = int(stable[1])
+            audio[name] = (index, group)
+            if attrs.get("DEFAULT") == "YES":
+                defaults.append(index)
+        elif line.startswith("#EXT-X-STREAM-INF:"):
+            attrs = {key: value.strip('"') for key, value in HLS_ATTRIBUTE.findall(line.partition(":")[2])}
+            variants.append(attrs.get("AUDIO"))
+        elif line and not line.startswith("#") and variants:
+            uri = SPLIT_CHILD.fullmatch(line)
+            if not uri or uri[1] != "video":
+                return None
+    groups = {group for _, group in audio.values()}
+    if len(groups) != 1 or set(variants) != groups or len({idx for idx, _ in audio.values()}) != len(audio):
+        return None
+    if len(defaults) != 1:
+        return None
+    return SplitAudioGroup({name: idx for name, (idx, _) in audio.items()}, defaults[0])
+
 
 
 @dataclass
@@ -78,10 +122,13 @@ def _float(text):
 
 
 class Playback:
-    def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None):
+    def __init__(self, http, mpv, handoff, caps, clock, sleep, timing=None, log=None, preferences=None,
+                 routes=None):
         self.http = http
         self.mpv = mpv
         self.caps = caps
+        self.routes = routes
+        self.audio_spdif = None
         self.clock = clock
         self.sleep = sleep
         self.timing = timing or Timing()
@@ -142,6 +189,10 @@ class Playback:
         self.eof_handled = False
         self.retryable = False
         self.pending_quality = None
+        self.split_audio_probe = None
+        self.split_audio_group = None
+        self.split_audio_pin_requested = False
+        self.observed_split_audio = None
         self.deferred_film_seek = None
         self._seed_context = handoff.get("cinema_context")
 
@@ -152,6 +203,28 @@ class Playback:
         if status == 401 and auth:
             raise ServerStop("Signed out of plurx: playback stopped")
         return status, payload
+
+    def apply_audio_route(self, route):
+        """Set mpv's local codec policy and remember it after acknowledgment."""
+        codecs = route.mpv_audio_spdif
+        try:
+            self.mpv.set("audio-spdif", codecs)
+        except MpvError as error:
+            # A timed-out IPC command may still have reached mpv.
+            self.audio_spdif = None
+            self.log(f"audio-spdif: {error}")
+        else:
+            self.audio_spdif = codecs
+
+    def follow_audio_route(self):
+        """Follow the current route while retaining the playing track."""
+        if self.routes is None or not self.started or self.loading:
+            return
+        current = self.routes.current
+        if current.mpv_audio_spdif != self.audio_spdif:
+            # mpv updates its decoder from this option. Reselecting the track
+            # would flush audio and can trigger an HLS refresh seek.
+            self.apply_audio_route(current)
 
     def decide(self):
         force = self.quality if self.quality in ("auto", "original") else "transcode"
@@ -219,6 +292,25 @@ class Playback:
         else:
             self.notice = "Image subtitles are not available in plurx Player yet"
 
+    def muxed_source_audio_codec(self):
+        # Split playback preserves the in-player soundtrack picker. Native FEL
+        # conversion also owns its transport selection.
+        if (self.mode != "remux" or self.burn is not None
+                or self.audio is None or self.audio < 0
+                or self.decision.get("convert_dolby_vision") is not False):
+            return None
+        tracks = self.decision.get("audio")
+        if not isinstance(tracks, list) or len(tracks) != 1:
+            return None
+        track = tracks[0]
+        if not isinstance(track, dict) or track.get("index") != self.audio:
+            return None
+        codec = track.get("codec")
+        entry = MUXED_AUDIO_ENTRIES.get(codec) if isinstance(codec, str) else None
+        if entry and entry in self.caps.get("hls_audio_sample_entries", ()):
+            return codec
+        return None
+
     def create_session(self, start_ms):
         # Every session opened by this controller is consumed by the selected mpv.
         body = {"playback_id": self.playback_id, "request_id": str(uuid.uuid4()), "caps": self.caps,
@@ -236,13 +328,29 @@ class Playback:
         if self.burn is not None:
             body["subtitle_burn"] = self.burn
         try:
-            status, created = self._call("POST", self.delivery.get("sessions_url"), body)
+            url = self.delivery.get("sessions_url")
+            muxed_codec = self.muxed_source_audio_codec()
+            if muxed_codec:
+                status, created = self._call("POST", url, {**body, "audio": self.audio, "split_audio": False})
+                if status in (200, 201) and isinstance(created, dict) and created.get("session_id"):
+                    delivery = created.get("delivered_audio")
+                    action = delivery.get("action") if isinstance(delivery, dict) else None
+                    if (isinstance(action, dict) and action.get("kind") == "copy" and action.get("codec") == muxed_codec
+                            and created.get("playlist_url")):
+                        return created
+                    # Older servers can accept the transport but encode the
+                    # soundtrack. Reuse their ordinary split selection.
+                    self.delete_session(created)
+                elif status not in (400, 422):
+                    raise PlaybackError(f"plurx could not start the stream: {error_text(created, f'HTTP {status}')}")
+                body["request_id"] = str(uuid.uuid4())
+            status, created = self._call("POST", url, body)
             if status == 422 and self.burn is not None:
                 self.burn = None
                 body.pop("subtitle_burn")
                 body["request_id"] = str(uuid.uuid4())
                 self.notice = "This image subtitle cannot be burned into HDR; playing without it"
-                status, created = self._call("POST", self.delivery.get("sessions_url"), body)
+                status, created = self._call("POST", url, body)
         except ApiError as error:
             raise PlaybackError(f"Could not start the stream: {error}") from None
         if status not in (200, 201) or not isinstance(created, dict) \
@@ -297,11 +405,22 @@ class Playback:
 
     def load(self, url, start_local_s):
         self.reset_renderer_facts()
+        self.split_audio_probe = None
+        self.split_audio_group = None
+        self.split_audio_pin_requested = False
+        self.observed_split_audio = None
+        self.mpv.set("user-data/cinema-audio-rendition", "")
+        if self.session is not None:
+            sid = self.session["session_id"]
+            path = self.http.path_of(url)
+            if urllib.parse.urlsplit(path).path == f"/api/v1/hls/{sid}/master.m3u8":
+                self.start_split_audio_probe(url, sid, path)
         if (self.mode == "direct" or self.sidecar) and not self._auth_header:
             # Over the private IPC socket, never argv: `ps` shows argv to everyone.
             self.mpv.set("http-header-fields", [f"Authorization: Bearer {self.http.token}"])
             self._auth_header = True
         self.loading = True
+        self.apply_audio_route(self.routes.current if self.routes is not None else NO_ROUTE)
         self.mpv.set("start", f"{max(0.0, start_local_s):.3f}")
         self.mpv.command("loadfile", url, "replace")
 
@@ -391,8 +510,58 @@ class Playback:
                 indices = [t.get("index") for t in self.decision.get("audio") or [] if isinstance(t, dict)]
                 if self.audio in indices:
                     self.mpv.set("aid", indices.index(self.audio) + 1)
+            self.observe_split_audio()
         except MpvError as error:
             self.log(f"track selection failed: {error}")
+
+    def start_split_audio_probe(self, url, sid, path, retries=1):
+        result = Future()
+        self.split_audio_probe = (url, sid, path, retries, result)
+        Thread(target=self._probe_split_audio, args=(path, result), daemon=True).start()
+
+    def _probe_split_audio(self, path, result):
+        result.set_result(self.http.read_hls_master(path))
+
+    def observe_split_audio(self):
+        if self.split_audio_probe is None or self.session is None:
+            return
+        url, sid, path, retries, result = self.split_audio_probe
+        if not result.done() or self.session["session_id"] != sid or self.mpv.get("path") != url:
+            return
+        if self.split_audio_group is None:
+            master = result.result()
+            if master is None and retries > 0:
+                self.start_split_audio_probe(url, sid, path, retries - 1)
+                return
+            self.split_audio_group = split_audio_group(master or "")
+            if self.split_audio_group is None:
+                self.split_audio_probe = None
+                return
+        group = self.split_audio_group
+        tracks = [track for track in (self.mpv.get("track-list") or []) if track.get("type") == "audio"]
+        if self.observed_split_audio is None:
+            requested = self.requested_audio
+            wanted = requested if requested in group.names.values() else group.default
+            choices = [track for track in tracks if group.names.get(track.get("title")) == wanted]
+            if len(choices) != 1:
+                return
+            choice = choices[0]
+            if not choice.get("selected"):
+                if not self.split_audio_pin_requested and isinstance(choice.get("id"), int):
+                    self.mpv.set("aid", choice["id"])
+                    self.split_audio_pin_requested = True
+                return
+        selected = [track.get("title") for track in tracks if track.get("selected")]
+        if len(selected) != 1 or sum(track.get("title") == selected[0] for track in tracks) != 1:
+            return
+        source = group.names.get(selected[0])
+        if source is None or source == self.observed_split_audio:
+            return
+        if self.observed_split_audio is not None:
+            self.requested_audio = source
+        self.audio = source
+        self.observed_split_audio = source
+        self.mpv.set("user-data/cinema-audio-rendition", f"a{source}")
 
     def position_ms(self):
         """mpv time plus the session origin; the last known value when mpv has none."""
@@ -805,7 +974,8 @@ class Playback:
         # An answered exchange states the current report (or that there is
         # none); a failed one says nothing, so the last report for this
         # generation stands until it is superseded rather than flickering off.
-        previous = {key: self.session.pop(key, None) for key in ("effective_processing", "processing_skip")}
+        previous = {key: self.session.pop(key, None)
+                    for key in ("effective_processing", "processing_skip", "enhancement_status")}
         try:
             status, body = self.http.request("POST", control["url"], self.control_body(),
                                              auth=False, timeout=4.5)
@@ -818,6 +988,7 @@ class Playback:
                 and body.get("generation") == control.get("generation"):
             self.session["effective_processing"] = body.get("effective_processing")
             self.session["processing_skip"] = body.get("processing_skip")
+            self.session["enhancement_status"] = body.get("enhancement_status")
         elif status is None or status != 200:
             if status is not None:
                 self.log(f"control exchange answered {status}: {error_text(body, '')}")
@@ -1008,7 +1179,9 @@ class Playback:
                     return
             if self.mpv.closed:
                 return
+            self.follow_audio_route()
             self.refresh_tone_mapping(start_probe=False)
+            self.observe_split_audio()
             now = self.clock()
             if self.pending_quality is not None and now >= self.pending_quality["deadline"]:
                 self.settle_quality("The quality change timed out; restored the previous quality")

@@ -57,7 +57,6 @@ fn cue_body(cue: &TextTranslationCue) -> Result<String, StoreError> {
     }
     Ok(body)
 }
-const CURRENT:&str="EXISTS(SELECT 1 FROM files WHERE id=json_extract($1,'$.source.file_id') AND size=json_extract($1,'$.source.source_size') AND mtime=json_extract($1,'$.source.source_mtime') AND probe_json IS NOT NULL) AND EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.source.admin_user_id') AND is_admin=1) AND EXISTS(SELECT 1 FROM settings WHERE key='subtitles.text_translation.config.v1' AND CASE WHEN json_valid(value) THEN json_extract(value,'$.enabled')=1 ELSE 0 END)";
 pub(super) async fn publish<T: QueueSql>(
     store: &T,
     input: PublishTextSlice,
@@ -79,7 +78,12 @@ pub(super) async fn publish<T: QueueSql>(
         &json!({"token":input.token,"source":input.source,"recipe":recipe,"cues":cues,"now_ms":input.now_ms}),
     )?;
     let owns=format!("{SUBTITLE_OWNS} AND job.kind IN ('subtitle_text_translate','subtitle_text_translate_artifact') AND job.payload_json=json(json_extract($1,'$.source'))");
-    let guard=format!("{CURRENT} AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns}) AND NOT EXISTS(SELECT 1 FROM json_each($1,'$.cues') incoming JOIN subtitle_text_translation_cues old ON old.job_id=json_extract($1,'$.token.job_id') AND old.recipe_digest=json_extract($1,'$.recipe') AND old.cue_index=json_extract(incoming.value,'$.cue_index') WHERE old.body!=json_extract(incoming.value,'$.body'))");
+    let current = super::background_jobs::text_worker_admission!(
+        "json_extract($1,'$.source')",
+        "json_extract($1,'$.now_ms')",
+        "json_extract($1,'$.token.job_id')"
+    );
+    let guard=format!("{current} AND EXISTS(SELECT 1 FROM background_jobs job WHERE {owns}) AND NOT EXISTS(SELECT 1 FROM json_each($1,'$.cues') incoming JOIN subtitle_text_translation_cues old ON old.job_id=json_extract($1,'$.token.job_id') AND old.recipe_digest=json_extract($1,'$.recipe') AND old.cue_index=json_extract(incoming.value,'$.cue_index') WHERE old.body!=json_extract(incoming.value,'$.body'))");
     store.queue_sql(format!("INSERT INTO subtitle_text_translation_cues(job_id,recipe_digest,cue_index,input_sha256,start_ms,end_ms,body,created_at_ms) SELECT json_extract($1,'$.token.job_id'),json_extract($1,'$.recipe'),json_extract(cue.value,'$.cue_index'),json_extract(cue.value,'$.input_sha256'),json_extract(cue.value,'$.start_ms'),json_extract(cue.value,'$.end_ms'),json_extract(cue.value,'$.body'),json_extract($1,'$.now_ms') FROM json_each($1,'$.cues') cue WHERE {guard} AND (SELECT COALESCE(sum(length(CAST(body AS BLOB))),0) FROM subtitle_text_translation_cues)+(SELECT sum(length(CAST(json_extract(value,'$.body') AS BLOB))) FROM json_each($1,'$.cues'))<=67108864 AND (SELECT COALESCE(sum(length(CAST(body AS BLOB))),0) FROM subtitle_text_translation_cues WHERE job_id=json_extract($1,'$.token.job_id'))+(SELECT sum(length(CAST(json_extract(value,'$.body') AS BLOB))) FROM json_each($1,'$.cues'))<=1048576 ON CONFLICT(job_id,recipe_digest,cue_index) DO NOTHING"),body.clone(),true,false).await?;
     let rows=store.queue_sql(format!("SELECT 'true' AS result_json WHERE {guard} AND NOT EXISTS(SELECT 1 FROM json_each($1,'$.cues') incoming WHERE NOT EXISTS(SELECT 1 FROM subtitle_text_translation_cues saved WHERE saved.job_id=json_extract($1,'$.token.job_id') AND saved.recipe_digest=json_extract($1,'$.recipe') AND saved.cue_index=json_extract(incoming.value,'$.cue_index') AND saved.body=json_extract(incoming.value,'$.body')))"),body,false,true).await?;
     Ok(!rows.is_empty())
@@ -121,7 +125,7 @@ pub(super) async fn receipt<T: QueueSql>(
     let body = encode(
         &json!({"user_id":user_id,"scope":format!("subtitle-text-user:{user_id}"),"request_id":request_id,"digest":digest}),
     )?;
-    let rows=store.queue_sql("SELECT CASE WHEN request_digest=json_extract($1,'$.digest') THEN json_object('outcome','existing','job_id',job_id) ELSE json_object('outcome','conflict') END AS result_json FROM background_job_waiters WHERE request_scope=json_extract($1,'$.scope') AND request_id=json_extract($1,'$.request_id') AND EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.user_id') AND is_admin=1)".into(),body,false,true).await?;
+    let rows=store.queue_sql("SELECT CASE WHEN request_digest=json_extract($1,'$.digest') THEN json_object('outcome','existing','job_id',job_id) ELSE json_object('outcome','conflict') END AS result_json FROM background_job_waiters WHERE request_scope=json_extract($1,'$.scope') AND request_id=json_extract($1,'$.request_id') AND EXISTS(SELECT 1 FROM users WHERE id=json_extract($1,'$.user_id') AND (is_admin=1 OR EXISTS(SELECT 1 FROM settings ai_who WHERE ai_who.key='subtitles.ai.v1' AND CASE WHEN json_valid(ai_who.value) THEN json_extract(ai_who.value,'$.version')=1 AND json_extract(ai_who.value,'$.who')='everyone' ELSE 0 END)))".into(),body,false,true).await?;
     rows.first().map(|row| decode(row)).transpose()
 }
 
@@ -172,7 +176,7 @@ mod tests {
         let path = dir.path().join("store.db");
         let store = SqliteStore::open(&path).expect("production migrations");
         let conn = rusqlite::Connection::open(path).expect("fixture connection");
-        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1);INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.text_translation.config.v1','{\"version\":1,\"enabled\":true}');").expect("catalog fixture");
+        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1);INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]');INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie');INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}');INSERT INTO settings(key,value) VALUES('subtitles.text_translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog fixture");
         let id = uuid::Uuid::new_v4().to_string();
         store
             .enqueue_job(EnqueueJob {
@@ -225,6 +229,105 @@ mod tests {
         };
         (dir, store, conn, input)
     }
+    #[tokio::test]
+    async fn detached_text_finishes_only_use_spare_non_admin_slots() {
+        let (_dir, store, conn, _) = fixture().await;
+        conn.execute_batch(
+            "INSERT INTO users(id,username,password_hash,is_admin) VALUES(2,'viewer','hash',0);
+             UPDATE settings SET value=json_set(value,'$.who','everyone') WHERE key='subtitles.ai.v1';",
+        ).expect("allow the non-admin viewer to request AI subtitles");
+        let mut jobs = Vec::new();
+        for index in 1..=4 {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut payload = json!(source());
+            payload["subtitle_index"] = json!(index);
+            payload["admin_user_id"] = json!(2);
+            let input = EnqueueJob {
+                id: id.clone(),
+                payload: serde_json::from_value(payload)
+                    .expect("decode the text translation job payload"),
+                dedupe_key: format!("text-finish-slot-{index}"),
+                priority: 1,
+                not_before_ms: 1_200,
+                now_ms: 1_200 + index,
+                request: JobRequest {
+                    scope: "subtitle-text-user:2".into(),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    request_digest: "d".repeat(64),
+                    consumer_kind: "subtitle_text_translation".into(),
+                    consumer_ref: "fixture".into(),
+                    target_node_id: Some("worker".into()),
+                    deadline_ms: Some(86_400_000),
+                    retain_identity: false,
+                },
+            };
+            store
+                .enqueue_job(input)
+                .await
+                .expect("enqueue the viewer text translation job");
+            if index < 4 {
+                assert_eq!(conn.execute(
+                    "UPDATE background_job_waiters SET consumer_kind='subtitle_text_finish' WHERE job_id=?1",
+                    [&id],
+                ).expect("mark the waiter as detached text finish work"), 1);
+            }
+            jobs.push(id);
+        }
+        let predicate = crate::store::background_jobs::text_worker_admission!(
+            "background_jobs.payload_json",
+            "2000",
+            "background_jobs.id"
+        );
+        let check = |index: usize| {
+            conn.query_row(
+                &format!("SELECT {predicate} FROM background_jobs WHERE id=?1"),
+                [&jobs[index]],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("runtime admission for pending job")
+        };
+        assert!(check(0) && check(3));
+        assert!(!check(1) && !check(2));
+        conn.execute(
+            "UPDATE background_job_waiters SET state='cancelled' WHERE job_id=?1",
+            [&jobs[3]],
+        )
+        .expect("cancel the interactive text translation waiter");
+        assert!(check(0) && check(1));
+        assert!(!check(2));
+    }
+
+    #[tokio::test]
+    async fn ai_text_quota_excludes_only_the_exact_joinable_input_and_profile() {
+        use crate::store::ai_subtitles::JoiningWork;
+        let (_dir, store, _conn, _) = fixture().await;
+        let mut recipe = json!(source());
+        // The running legacy producer can also serve the current artifact
+        // submission from another node with a different executable.
+        recipe["kind"] = json!("subtitle_text_translate_artifact");
+        recipe["target_node_id"] = json!("other-node");
+        recipe["engine_sha256"] = json!("9".repeat(64));
+        for (field, replacement, count) in [
+            ("input_sha256", json!("a".repeat(64)), 0),
+            ("input_sha256", json!("d".repeat(64)), 1),
+            ("source_mtime", json!(21), 1),
+            ("subtitle_index", json!(1), 1),
+            ("model_sha256", json!("d".repeat(64)), 1),
+        ] {
+            let mut candidate = recipe.clone();
+            candidate[field] = replacement;
+            let payload = serde_json::from_value(candidate).expect("valid candidate");
+            assert_eq!(
+                store
+                    .ai_subtitle_active_work(1, Some(JoiningWork::Text(&payload)), 1200)
+                    .await
+                    .expect("read quota for exact proposed recipe"),
+                count,
+                "{field}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn text_slices_preserve_full_caption_identifier_byte_limit() {
         let (_dir, store, _conn, mut input) = fixture().await;
@@ -418,11 +521,16 @@ mod tests {
         // Sixty-four retained terminal jobs each own exactly one MiB. All
         // bytes count, even while a different empty job owns the current claim.
         for number in 0..64 {
+            let mut payload = source();
+            let JobPayload::SubtitleTextTranslate { input_sha256, .. } = &mut payload else {
+                unreachable!("typed text fixture");
+            };
+            *input_sha256 = format!("{number:064x}");
             let id = uuid::Uuid::new_v4().to_string();
             store
                 .enqueue_job(EnqueueJob {
                     id: id.clone(),
-                    payload: source(),
+                    payload,
                     dedupe_key: format!("text-global-budget-{number}"),
                     priority: 1,
                     not_before_ms: 1000,
@@ -471,5 +579,211 @@ mod tests {
             )
             .expect("retained inventory");
         assert_eq!(bytes, 64 * 1024 * 1024);
+    }
+
+    /// AI subtitles T2 (plan §3.3): a viewer-started text translation is the
+    /// artifact kind, which reads a stored subtitle and never the original
+    /// media. It holds no `source_io` requirement, so the maintenance-reader
+    /// guard (`claim_maintenance_reader!`) can never refuse it and it needs no
+    /// live-demand arm. A viewer's job is claimed with no source reader.
+    #[tokio::test]
+    async fn viewer_text_translation_holds_no_source_io_and_is_never_a_maintenance_reader() {
+        let (_dir, store, conn, _) = fixture().await;
+        conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(2,'viewer','hash',0); UPDATE settings SET value=json_set(value,'$.who','everyone') WHERE key='subtitles.ai.v1';")
+            .expect("viewer and everyone");
+        let JobPayload::SubtitleTextTranslate {
+            file_id,
+            source_size,
+            source_mtime,
+            subtitle_index,
+            input_sha256,
+            source_language,
+            target_language,
+            engine_sha256,
+            model_id,
+            model_sha256,
+            adapter_contract,
+            target_node_id,
+            ..
+        } = source()
+        else {
+            unreachable!("text fixture source")
+        };
+        let payload = JobPayload::SubtitleTextTranslateArtifact {
+            file_id,
+            source_size,
+            source_mtime,
+            subtitle_index: subtitle_index + 1,
+            input_sha256,
+            source_language,
+            target_language,
+            engine_sha256,
+            model_id,
+            model_sha256,
+            adapter_contract,
+            target_node_id,
+            admin_user_id: 2,
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload,
+                dedupe_key: "viewer-text-artifact".into(),
+                priority: 1,
+                not_before_ms: 1000,
+                now_ms: 1000,
+                request: JobRequest {
+                    scope: "subtitle-text-user:2".into(),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    request_digest: "d".repeat(64),
+                    consumer_kind: "subtitle_text_translation".into(),
+                    consumer_ref: "viewer".into(),
+                    target_node_id: Some("worker".into()),
+                    deadline_ms: Some(86400000),
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("viewer enqueue");
+        let required: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM background_job_required_resources WHERE job_id=?1 AND resource_key LIKE 'source_io%'",
+                [&id],
+                |row| row.get(0),
+            )
+            .expect("required resources");
+        assert_eq!(
+            required, 0,
+            "a viewer text translation reads no original media"
+        );
+        let queued = store
+            .background_job(&id)
+            .await
+            .expect("queued lookup")
+            .expect("queued job");
+        let claimed = store
+            .claim_artifact_job(ClaimJob {
+                job_id: id,
+                expected_revision: queued.revision,
+                node_id: "worker".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::SubtitleTextTranslateArtifact,
+                payload_version: 1,
+                now_ms: 1100,
+                dispatched_at_ms: 1100,
+            })
+            .await
+            .expect("claim");
+        assert!(
+            matches!(claimed, ClaimOutcome::Claimed { .. }),
+            "{claimed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_text_publication_requires_ahead_of_time_at_claim_and_publish() {
+        let (_dir, store, conn, _) = fixture().await;
+        let schedule = |enabled: bool| {
+            conn.execute(
+                "UPDATE settings SET value=json_set(value,'$.ahead_of_time',json(?1)) WHERE key='subtitles.ai.v1'",
+                [if enabled { "true" } else { "false" }],
+            )
+            .expect("toggle the saved schedule");
+        };
+        schedule(true);
+        let mut payload = source().into_artifact_text();
+        let JobPayload::SubtitleTextTranslateArtifact {
+            admin_user_id,
+            subtitle_index,
+            ..
+        } = &mut payload
+        else {
+            unreachable!("typed subtitle source");
+        };
+        *admin_user_id = 0;
+        *subtitle_index += 1;
+        let id = uuid::Uuid::new_v4().to_string();
+        store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload: payload.clone(),
+                dedupe_key: "scheduled-text-slice".into(),
+                priority: 1,
+                not_before_ms: 1000,
+                now_ms: 1000,
+                request: JobRequest {
+                    scope: "subtitle-text-user:0".into(),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    request_digest: "d".repeat(64),
+                    consumer_kind: "subtitle_text_translation".into(),
+                    consumer_ref: "scheduled-text".into(),
+                    target_node_id: Some("worker".into()),
+                    deadline_ms: Some(86400000),
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("scheduled text enqueue");
+        let queued = store
+            .background_job(&id)
+            .await
+            .expect("read")
+            .expect("queued job");
+        let mut claim = ClaimJob {
+            job_id: id,
+            expected_revision: queued.revision,
+            node_id: "worker".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::SubtitleTextTranslateArtifact,
+            payload_version: 1,
+            now_ms: 1100,
+            dispatched_at_ms: 1100,
+        };
+        schedule(false);
+        assert!(!matches!(
+            store
+                .claim_artifact_job(claim.clone())
+                .await
+                .expect("claim attempt"),
+            ClaimOutcome::Claimed { .. }
+        ));
+        schedule(true);
+        claim.claim_id = uuid::Uuid::new_v4().to_string();
+        let ClaimOutcome::Claimed { job } = store
+            .claim_artifact_job(claim)
+            .await
+            .expect("scheduled claim")
+        else {
+            panic!("scheduled translation must be admitted when ahead-of-time is enabled");
+        };
+        let mut publish = PublishTextSlice {
+            token: job.token.expect("claimed token"),
+            source: payload,
+            cues: vec![cue(0)],
+            now_ms: 1200,
+        };
+        assert!(store
+            .publish_text_translation_slice(publish.clone())
+            .await
+            .expect("publish with schedule"));
+        schedule(false);
+        publish.cues = vec![cue(1)];
+        assert!(!store
+            .publish_text_translation_slice(publish.clone())
+            .await
+            .expect("refuse once unscheduled"));
+        schedule(true);
+        conn.execute(
+            "INSERT INTO subtitle_translation_schedule_exclusions VALUES(1,100,20)",
+            [],
+        )
+        .expect("exclude the explicitly deleted source revision");
+        assert!(!store
+            .publish_text_translation_slice(publish)
+            .await
+            .expect("exclude deleted caption from scheduled publication"));
     }
 }

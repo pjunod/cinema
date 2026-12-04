@@ -1,7 +1,6 @@
 //! Text models reuse the managed, hash-verified artifact installer.
 use crate::subtitle_models::artifacts::{self, CatalogModel, ManagedModel};
 use serde::Deserialize;
-use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -11,8 +10,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MODEL_ID: &str = "opus-mt-mul-en";
-pub(crate) const ADAPTER_CONTRACT: &str = "candle-marian-0.11-v1";
 const CATALOG: &str = include_str!("catalog.json");
 #[derive(Deserialize)]
 struct Part {
@@ -33,6 +30,33 @@ pub(crate) fn registered_file(spec: &CatalogModel) -> bool {
     SPEC.files.iter().any(|part| part.spec == *spec)
 }
 
+/// Bytes the bundle downloads, for the self-install disk and memory check.
+pub(crate) fn bundle_download_bytes() -> u64 {
+    SPEC.files
+        .iter()
+        .map(|part| part.spec.download_bytes)
+        .fold(0, u64::saturating_add)
+}
+/// The bundle's file identity from metadata alone, in the form
+/// [`VerifiedBundle::identity`] gives once the bytes are hashed. A receipt
+/// naming it proves these exact files passed the self-test.
+pub(crate) async fn bundle_identity(root: &Path) -> Result<String, String> {
+    let mut identities = BTreeMap::new();
+    for part in &SPEC.files {
+        identities.insert(
+            part.role.clone(),
+            artifacts::model_identity(root, &part.spec).await?,
+        );
+    }
+    let mut hash = Sha256::new();
+    for (role, identity) in &identities {
+        hash.update(role.as_bytes());
+        hash.update([0]);
+        hash.update(artifacts::identity_key(*identity).as_bytes());
+        hash.update([0]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
 pub(crate) fn expected_bundle_digest() -> String {
     hex::encode(Sha256::digest(CATALOG.as_bytes()))
 }
@@ -51,13 +75,6 @@ pub(crate) fn supports_language(language: &str) -> bool {
     input_languages().contains(&crate::subtitle_transcription::normalized_language(
         language,
     ))
-}
-pub(crate) fn catalog_public() -> Value {
-    json!({"version":1,"model_id":MODEL_ID,"label":"Multilingual subtitles to English","adapter_contract":ADAPTER_CONTRACT,
-      "bundle_digest":expected_bundle_digest(),"model_sha256":SPEC.files.iter().find(|p|p.role=="weights").map(|p|&p.spec.sha256),
-      "input_languages":input_languages(),"target_language":"en","license":"Apache-2.0",
-      "download_bytes":SPEC.files.iter().map(|p|p.spec.download_bytes).sum::<u64>(),
-      "source":"https://huggingface.co/Helsinki-NLP/opus-mt-mul-en/tree/848eae0c1676cfce9bb791c200e8228e5a6396ff"})
 }
 pub(crate) struct VerifiedBundle {
     pub(crate) bundle_digest: String,
@@ -134,7 +151,7 @@ pub(crate) fn read_metadata(
         .filter(|size| *size > 0 && *size <= limit)
         .ok_or("text_model_invalid")?;
     let identity = || {
-        plurx_core::fs_secure::std_file_identity(&model.handle)
+        plurx_core::fs_secure::local_file_identity(&model.handle)
             .map_err(|_| "model_changed".to_owned())
     };
     if identity()? != model.identity {
@@ -177,7 +194,7 @@ mod metadata_tests {
         let path = dir.path().join("vocab.json");
         std::fs::write(&path, b"verified vocabulary").expect("fixture bytes");
         let handle = std::fs::File::open(&path).expect("held metadata");
-        let identity = plurx_core::fs_secure::std_file_identity(&handle).expect("held identity");
+        let identity = plurx_core::fs_secure::local_file_identity(&handle).expect("held identity");
         (
             dir,
             ManagedModel {

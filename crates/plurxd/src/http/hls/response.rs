@@ -13,7 +13,7 @@ pub struct PlaylistQuery {
     pub diagnostic: Option<String>,
 }
 
-pub(super) fn playlist_response(bytes: Vec<u8>) -> Response {
+pub(super) fn playlist_response(bytes: impl Into<bytes::Bytes>) -> Response {
     (
         StatusCode::OK,
         [
@@ -23,7 +23,7 @@ pub(super) fn playlist_response(bytes: Vec<u8>) -> Response {
             ),
             (header::CACHE_CONTROL, "no-store".to_owned()),
         ],
-        bytes,
+        bytes.into(),
     )
         .into_response()
 }
@@ -112,11 +112,6 @@ pub(super) fn resource_deadline_unix_ms(deadline: Instant) -> Option<i64> {
         .ok()
         .filter(|ms| *ms > 0)?;
     Some(now_unix_ms.saturating_add(remaining_ms))
-}
-
-pub(super) fn inherited_resource_deadline(request: &RelayRequest) -> Option<Instant> {
-    let now = Instant::now();
-    Some(now + request.owner_budget_at(unix_ms())?)
 }
 
 pub(super) fn segment_request_deadline() -> Instant {

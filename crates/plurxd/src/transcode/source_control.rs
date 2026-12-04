@@ -61,6 +61,20 @@ impl SourceOpenedControl {
 trait ControlHooks: std::any::Any + Send + Sync {
     fn observed(&self) -> crate::seam_hooks::HookFuture<'_>;
     fn accepting(&self) -> crate::seam_hooks::HookFuture<'_>;
+    /// The settlement SQL retry cadence, when a hook sets one.
+    fn settlement_retry_delay(&self) -> Option<Duration>;
+    /// A Store result to use in place of the settlement write, when a hook
+    /// supplies one. The physical settlement and assignment stay actual.
+    fn settlement_result_override(
+        &self,
+        physical: Option<&SourcePhysicalSettlement>,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    >;
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -71,6 +85,21 @@ impl ControlHooks for NoControlHooks {
     }
     fn accepting(&self) -> crate::seam_hooks::HookFuture<'_> {
         Box::pin(crate::seam_hooks::HookReady)
+    }
+    fn settlement_retry_delay(&self) -> Option<Duration> {
+        None
+    }
+    fn settlement_result_override(
+        &self,
+        _: Option<&SourcePhysicalSettlement>,
+        _: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    > {
+        None
     }
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
@@ -93,6 +122,9 @@ impl Default for SourceControlHookOwner {
 struct PausingControlHooks {
     observed: crate::seam_hooks::PauseSlot,
     accepting: crate::seam_hooks::PauseSlot,
+    settlement_sql_fault: std::sync::atomic::AtomicU8,
+    settlement_sql_attempts: std::sync::atomic::AtomicUsize,
+    settlement_registered_proofs: std::sync::atomic::AtomicUsize,
 }
 #[cfg(test)]
 impl ControlHooks for PausingControlHooks {
@@ -102,8 +134,69 @@ impl ControlHooks for PausingControlHooks {
     fn accepting(&self) -> crate::seam_hooks::HookFuture<'_> {
         self.accepting.hold()
     }
+    /// Advance the existing retry loop promptly; its real attempt bound and
+    /// deadline checks remain unchanged. This never manufactures a timeout.
+    fn settlement_retry_delay(&self) -> Option<Duration> {
+        (self
+            .settlement_sql_fault
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0)
+            .then_some(Duration::ZERO)
+    }
+    fn settlement_result_override(
+        &self,
+        physical: Option<&SourcePhysicalSettlement>,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    > {
+        use std::sync::atomic::Ordering;
+        let selected = self.settlement_sql_fault.load(Ordering::Acquire);
+        if selected == 0 {
+            return None;
+        }
+        let physical = physical.expect("original Source physical settlement");
+        assert!(
+            physical.matches(assignment),
+            "SQL injection follows actual matching native/preparation closure"
+        );
+        self.settlement_sql_attempts.fetch_add(1, Ordering::AcqRel);
+        if matches!(physical, SourcePhysicalSettlement::Registered(_, _)) {
+            self.settlement_registered_proofs
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        Some(match selected {
+            1 => Err(plurx_core::error::StoreError::Database(
+                "fixture Source SQL failure after original physical settlement".into(),
+            )),
+            2 => Ok(plurx_core::sharing_source_sessions::SourceReleaseOutcome::Refused),
+            _ => unreachable!("test-only SQL fault selector"),
+        })
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+impl SourceControlHookOwner {
+    pub(super) fn settlement_retry_delay(&self) -> Option<Duration> {
+        self.slot.get().settlement_retry_delay()
+    }
+    pub(super) fn settlement_result_override(
+        &self,
+        physical: Option<&SourcePhysicalSettlement>,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    > {
+        self.slot
+            .get()
+            .settlement_result_override(physical, assignment)
     }
 }
 #[cfg(test)]
@@ -120,6 +213,57 @@ impl SourceControlHookOwner {
         } else {
             hooks.accepting.arm("source_control_accepting")
         }
+    }
+}
+
+/// An ordinary Source Store result injected only after the actual original
+/// producer/preparation proof has been retained. Neither variant closes work.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(super) enum SourceSettlementSqlFault {
+    Transient,
+    Refused,
+}
+
+#[cfg(test)]
+impl SourceControlHookOwner {
+    #[cfg(target_os = "linux")]
+    pub(super) fn fixture_arm_settlement_sql(&self, fault: SourceSettlementSqlFault) {
+        let hooks = self
+            .slot
+            .get_or_install(|| Box::new(PausingControlHooks::default()))
+            .as_any()
+            .downcast_ref::<PausingControlHooks>()
+            .expect("Source settlement test hooks");
+        assert_eq!(
+            hooks.settlement_sql_fault.swap(
+                match fault {
+                    SourceSettlementSqlFault::Transient => 1,
+                    SourceSettlementSqlFault::Refused => 2,
+                },
+                std::sync::atomic::Ordering::AcqRel,
+            ),
+            0,
+            "one SQL fault selection per actual owner"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn fixture_settlement_sql_observations(&self) -> (usize, usize) {
+        self.slot
+            .get()
+            .as_any()
+            .downcast_ref::<PausingControlHooks>()
+            .map_or((0, 0), |hooks| {
+                (
+                    hooks
+                        .settlement_sql_attempts
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    hooks
+                        .settlement_registered_proofs
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+            })
     }
 }
 
@@ -218,7 +362,7 @@ impl SourceViewerActor {
         if request.demand == PlaybackDemand::End
             || request.acknowledgement.is_some()
             || request.intent.is_some()
-            || self.0.direct.is_some()
+            || self.0.direct
         {
             return Err(SourceWorkerError::Unsupported);
         }
@@ -532,6 +676,8 @@ impl SourceGrowingBacking {
             terminal_handoff: None,
             terminal_commit: None,
             selection,
+            #[cfg(target_os = "linux")]
+            finite_client_slot: None,
         })
     }
 }

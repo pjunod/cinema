@@ -535,55 +535,12 @@ pub(crate) fn completed_window_encoder(
     }
 }
 
-pub(crate) use crate::decode_facts::mastering::{
-    source_mastering_from_frames, source_mastering_minimum_from_frames,
-};
+pub(crate) use plurx_core::transcode::dv_processing::{held_source_mastering, held_source_minimum};
 #[cfg(test)]
-use crate::decode_facts::mastering::{source_mastering_metadata, source_mastering_minimum};
-
-#[cfg(target_os = "linux")]
-pub(crate) async fn held_source_minimum(
-    stream: Result<Option<u32>, String>,
-    probe: Option<&crate::decode_facts::SourceFrameProbe>,
-    cancelled: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<Option<u32>, String> {
-    match stream? {
-        Some(minimum) => Ok(Some(minimum)),
-        None => match probe {
-            Some(probe) => source_mastering_minimum_from_frames(
-                &serde_json::Value::Null,
-                probe.document(cancelled).await.map_err(|error| {
-                    format!("targeted SDR held source frame probe failed: {error}")
-                })?,
-                probe.absolute_stream(),
-            ),
-            None => Ok(None),
-        },
-    }
-}
-
-/// Resolve absent stream MDCV through the lazy source-bound frame projection.
-/// A malformed stream record refuses rather than being overwritten by a frame.
-#[cfg(target_os = "linux")]
-pub(crate) async fn held_source_mastering(
-    stream: Result<Option<plurx_core::transcode::dv_processing::DvSourceMastering>, String>,
-    probe: Option<&crate::decode_facts::SourceFrameProbe>,
-    cancelled: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<Option<plurx_core::transcode::dv_processing::DvSourceMastering>, String> {
-    match stream? {
-        Some(source) => Ok(Some(source)),
-        None => match probe {
-            Some(probe) => source_mastering_from_frames(
-                &serde_json::Value::Null,
-                probe.document(cancelled).await.map_err(|error| {
-                    format!("targeted HDR10 held source frame probe failed: {error}")
-                })?,
-                probe.absolute_stream(),
-            ),
-            None => Ok(None),
-        },
-    }
-}
+use plurx_core::transcode::dv_processing::{
+    source_mastering_from_frames, source_mastering_metadata, source_mastering_minimum,
+    source_mastering_minimum_from_frames,
+};
 
 #[cfg(target_os = "linux")]
 pub(crate) struct RuntimeRecipe {
@@ -634,6 +591,9 @@ pub(crate) struct RuntimeRecipe {
     pub(crate) runtime_cache: PathBuf,
     pub(crate) shader_cache: Arc<tempfile::TempDir>,
     pub(crate) prepared: std::sync::Mutex<Option<(u32, VerifiedWindow)>>,
+    /// The exact output grid proved by the private encoded window. It
+    /// survives consumption of that one-shot window by the VOD producer.
+    pub(crate) verified_output_grid: Option<plurx_core::transcode::VodFrameGrid>,
     /// The live window run whose helper renders this session's next windows.
     pub(crate) window_run: crate::dv_segment::WindowRunSlot,
     pub(crate) failure_episode: DvDigest,
@@ -646,6 +606,9 @@ pub(crate) struct RuntimeRecipe {
             crate::vodencode::dv_report_lifetime::PublicationOwners,
         )>,
     >,
+    /// Last field. The source capability, reconstruction permit and verified
+    /// output are destroyed before this owner reports release.
+    pub(crate) adaptive_terminal: std::sync::OnceLock<crate::vodserve::ProcessedOwnerRelease>,
 }
 
 #[cfg(target_os = "linux")]
@@ -700,6 +663,7 @@ impl RuntimeRecipe {
                     cancellation.child_token(),
                     None,
                     input,
+                    None,
                     None,
                     None,
                     &[],
@@ -939,6 +903,7 @@ impl RuntimeRecipe {
         source_input: crate::source_input::SourceInput,
         absolute_deadline: Option<tokio::time::Instant>,
         source_open: Option<std::time::Duration>,
+        original_pending: Option<&std::sync::atomic::AtomicBool>,
         following: &[plurx_core::segplan::PlanEntry],
     ) -> Result<
         WindowOutcome<(
@@ -949,6 +914,7 @@ impl RuntimeRecipe {
     > {
         let source_input =
             crate::dv_segment::SourceInputLease::new(source_input.without_prefetch());
+        let mut graph_closed = false;
         let result = self
             .execute_policy_until_with_source(
                 file,
@@ -965,6 +931,7 @@ impl RuntimeRecipe {
                 self.display_target,
                 Arc::clone(&source_input),
                 source_open,
+                original_pending.map(|pending| (pending, &mut graph_closed)),
                 following,
             )
             .await;
@@ -972,12 +939,20 @@ impl RuntimeRecipe {
         // this same join. Physical Resources retain their input use through
         // helper and encoder reap; no caller can release it by returning early.
         // A window run that started from this input owns it from here on and
-        // closes it when its helper is reaped.
+        // closes it when its helper is reaped. An original preparation never
+        // starts one (render_window), so its settlement is decided here.
         if !self.window_run.owns_input(&source_input).await {
-            source_input
-                .close_and_wait()
-                .await
-                .map_err(|error| format!("DV original source cleanup: {error}"))?;
+            if let Err(error) = source_input.close_and_wait().await {
+                if let Some(pending) = original_pending {
+                    pending.store(true, std::sync::atomic::Ordering::Release);
+                }
+                return Err(format!("DV original source cleanup: {error}"));
+            }
+            if graph_closed {
+                if let Some(pending) = original_pending {
+                    pending.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
         }
         result
     }
@@ -1029,6 +1004,7 @@ impl RuntimeRecipe {
                 display_target,
                 Arc::clone(&source_input),
                 None,
+                None,
                 &[],
             )
             .await;
@@ -1056,6 +1032,7 @@ impl RuntimeRecipe {
         display_target: Option<plurx_core::transcode::dv_processing::DvDisplayTarget>,
         source_input: Arc<crate::dv_segment::SourceInputLease>,
         source_open: Option<std::time::Duration>,
+        original_settlement: Option<(&std::sync::atomic::AtomicBool, &mut bool)>,
         following: &[plurx_core::segplan::PlanEntry],
     ) -> Result<
         WindowOutcome<(
@@ -1223,6 +1200,7 @@ impl RuntimeRecipe {
                 entry,
                 following,
                 grid,
+                original_settlement,
                 next_encoder,
             ))
             .await?
@@ -1467,6 +1445,7 @@ async fn run_private_window(
     mut request: crate::dv_segment::StreamingSegmentRequest,
     registration_hook: Option<RegistrationHook>,
     launch: window_run::Launch<'_>,
+    original_settlement: Option<(&std::sync::atomic::AtomicBool, &mut bool)>,
 ) -> Result<
     (
         WindowOutcome<PrivateWindow>,
@@ -1482,6 +1461,9 @@ async fn run_private_window(
     let stages = Arc::clone(&request.stages);
     let display_target = request.display_target;
     let master_metadata = request.master_metadata;
+    if let Some((pending, _)) = original_settlement.as_ref() {
+        pending.store(true, std::sync::atomic::Ordering::Release);
+    }
     let (mut producer, started) = match launch {
         window_run::Launch::Single => (crate::dv_segment::spawn_streaming(request).await?, None),
         window_run::Launch::Start(launch) => {
@@ -1491,6 +1473,7 @@ async fn run_private_window(
         window_run::Launch::Continue(run) => (run.attach(request).await?, None),
     };
     let source_settlement = producer.take_source_settlement();
+    let mut reaped = false;
     let result = async {
         let evidence = producer
             .take_evidence()
@@ -1521,9 +1504,10 @@ async fn run_private_window(
             &cancel,
             deadline,
             &stages,
+            &mut reaped,
         )
         .await;
-        // Both children are reaped here, so the helper's rows are final.
+        // Both children are reaped after a successful capture.
         stages.helper_reported(evidence.helper_stages());
         match captured? {
             WindowOutcome::Completed(encoded) => Ok(WindowOutcome::Completed(PrivateWindow {
@@ -1539,6 +1523,9 @@ async fn run_private_window(
     .await;
     if let Some(source) = source_settlement {
         source.settle().await?;
+    }
+    if let Some((_, closed)) = original_settlement {
+        *closed = reaped;
     }
     result.map(|outcome| (outcome, started))
 }
@@ -1560,6 +1547,7 @@ async fn capture_private_output(
     cancel: &tokio_util::sync::CancellationToken,
     deadline: tokio::time::Instant,
     stages: &crate::dv_segment::WindowStageClock,
+    reaped: &mut bool,
 ) -> Result<WindowOutcome<Vec<u8>>, String> {
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
@@ -1677,7 +1665,10 @@ async fn capture_private_output(
     if let Some(drained) = drained {
         drained.join().await;
     }
-    let _ = observed_helper.wait().await;
+    let _ = observed_helper.clone().wait().await;
+    // wait reports a lost supervisor as an ordinary error to callers. Only
+    // a real receipt from that helper can prove original native settlement.
+    *reaped = observed_helper.outcome().is_some();
     result
 }
 
@@ -2731,6 +2722,7 @@ mod private_window_outcome_tests {
         });
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(if timeout { 30 } else { 2000 });
+        let mut reaped = false;
         let result = super::capture_private_output(
             &slot,
             &registration,
@@ -2740,8 +2732,10 @@ mod private_window_outcome_tests {
             &cancel,
             deadline,
             stages,
+            &mut reaped,
         )
         .await;
+        assert!(reaped, "capture reports both original native joins");
         if let Some(close) = close {
             close.await.expect("Close owner completes");
         }
@@ -2774,6 +2768,52 @@ mod private_window_outcome_tests {
         let job = crate::process_control::ChildJob::attach(&child).expect("encoder job");
         let (registration, writers) = slot.attach_registered_job_owned(child, job, 0, None).await;
         (slot, registration, writers)
+    }
+
+    #[tokio::test]
+    async fn helper_completion_follows_the_original_future_destruction() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Capture(std::sync::Arc<AtomicBool>);
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (slot, registration, writers) = capture_boundary_encoder().await;
+        let released = std::sync::Arc::new(AtomicBool::new(false));
+        let original = Capture(std::sync::Arc::clone(&released));
+        // poll_fn retains its captures after returning Ready until the future
+        // itself is destroyed. The supervisor is still awaiting retirement.
+        let helper = std::future::poll_fn(move |_| {
+            let _held = &original;
+            std::task::Poll::Ready(Ok(()))
+        });
+        let completion = crate::dv_segment::supervise_streaming_helper(
+            helper,
+            tokio_util::sync::CancellationToken::new(),
+            tokio_util::sync::CancellationToken::new(),
+            std::sync::Arc::downgrade(&slot),
+            registration.clone(),
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), completion.wait())
+            .await
+            .expect("the actual helper result");
+        let released_at_result = released.load(Ordering::Acquire);
+        writers.settled();
+        slot.request_registered_retirement(&registration)
+            .await
+            .expect("retire the registered encoder");
+        registration.wait_confirmed_reap().await;
+        assert!(matches!(
+            result,
+            crate::dv_segment::HelperOutcome::Completed
+        ));
+        assert!(
+            released_at_result,
+            "the result cannot precede destruction of the original future"
+        );
     }
 
     #[tokio::test]

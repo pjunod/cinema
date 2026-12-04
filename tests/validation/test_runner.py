@@ -178,6 +178,15 @@ class CatalogCase(unittest.TestCase):
         self.assertIn("apple-simulators", check_ids)
         self.assertNotIn("web-layout", check_ids)
 
+    def test_native_tv_transcript_selects_apple_navigation(self):
+        catalog = load_catalog(ROOT / "validation/points.toml")
+        path = "validation/native_tv_transcript.py"
+        self.assertTrue(scope_for_paths(catalog, (path,))["apple"])
+        selection = select_points(catalog, (path,))
+        self.assertIn("apple.client", selection.point_ids)
+        checks = {check.id for check in selected_checks(catalog, selection, profile="ci")}
+        self.assertIn("apple-tv-navigation", checks)
+
     def test_bundled_ios_reader_assets_select_apple_compile_and_client_catalog(self):
         catalog = load_catalog(ROOT / "validation/points.toml")
         for asset in ("reader.js", "offline-reader.js", "offline-reader.html"):
@@ -543,7 +552,7 @@ class CatalogCase(unittest.TestCase):
         # Exempt from the cargo gate, and covered by a point, so no release build either.
         self.assertFalse(tooling["release_build"])
         # The Makefile and the workflows are routing paths: still forced.
-        for routing in ("Makefile", ".github/workflows/main-fast-lane.yml"):
+        for routing in ("Makefile", ".forgejo/workflows/main-fast-lane.yml"):
             with self.subTest(path=routing):
                 self.assertTrue(scope_for_paths(catalog, ("scripts/paperwork", routing))["rust"])
         # The Python suites are not exempt: some guard cargo lanes themselves.
@@ -613,10 +622,10 @@ class CatalogCase(unittest.TestCase):
 
         for scheduler_path in (
             "Makefile",
-            ".github/workflows/ci.yml",
-            ".github/workflows/effort-ci.yml",
-            ".github/workflows/main-fast-lane.yml",
-            ".github/workflows/lint.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/main-fast-lane.yml",
+            ".forgejo/workflows/lint.yml",
             "validation/ci_scope.py",
             "validation/points.toml",
             "validation/runner.py",
@@ -627,7 +636,7 @@ class CatalogCase(unittest.TestCase):
                 if scheduler_path in ci_scope.DESKTOP_MACOS_PATHS:
                     expected.add("desktop_macos")
                 if scheduler_path in (
-                    ".github/workflows/ci.yml",
+                    ".forgejo/workflows/ci.yml",
                     "validation/ci_scope.py",
                 ):
                     expected.add("release_build")
@@ -2074,7 +2083,7 @@ class CatalogRoutingScopeCase(unittest.TestCase):
         """
 
         seed = {
-            ".github/workflows/ci.yml": "name: ci\n",
+            ".forgejo/workflows/ci.yml": "name: ci\n",
             "crates/plurx-core/src/store/hiqlite.rs": "pub fn store() {}\n",
             "crates/plurxd/src/web/app.js": "export const app = 1;\n",
         }
@@ -2215,7 +2224,7 @@ class CatalogRoutingScopeCase(unittest.TestCase):
                 "validation/points.toml": routing_catalog(
                     cluster_auth_contract="Three voters agree, restated."
                 ),
-                ".github/workflows/ci.yml": "name: ci\non: [push]\n",
+                ".forgejo/workflows/ci.yml": "name: ci\non: [push]\n",
             },
         ) as (root, base):
             scope, _ = self.scope(root, base)
@@ -2223,7 +2232,7 @@ class CatalogRoutingScopeCase(unittest.TestCase):
         self.assertTrue(scope["cluster_auth"])
         self.assertFalse(
             catalog_is_the_only_routing_edit(
-                (".github/workflows/ci.yml", "validation/points.toml")
+                (".forgejo/workflows/ci.yml", "validation/points.toml")
             )
         )
         # Non-routing paths beside the catalog leave the narrowing available.
@@ -2239,7 +2248,7 @@ class CatalogRoutingScopeCase(unittest.TestCase):
         self.assertTrue(
             scope_for_paths(
                 load_catalog(ROOT / "validation/points.toml"),
-                (".github/workflows/ci.yml", "validation/points.toml"),
+                (".forgejo/workflows/ci.yml", "validation/points.toml"),
                 catalog_edit_hides_cluster_lanes=False,
             )["cluster_auth"]
         )

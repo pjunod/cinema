@@ -4,6 +4,8 @@
 #[cfg(unix)]
 mod census;
 #[cfg(unix)]
+pub(crate) mod truehd;
+#[cfg(unix)]
 pub(crate) use census::{run_source_census, CopyClockCensus};
 #[cfg(unix)]
 pub(crate) mod pipes;
@@ -17,6 +19,10 @@ mod observed;
 pub(crate) use observed::{CopyMuxEvent, ObservedCopyMux, ObservedCopySegment};
 #[cfg(unix)]
 mod census_format;
+#[cfg(unix)]
+mod split;
+#[cfg(unix)]
+pub(crate) use split::SplitRangeRequest;
 #[cfg(unix)]
 mod storage;
 #[cfg(unix)]

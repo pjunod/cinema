@@ -1,4 +1,3 @@
-
 #[tokio::test]
 async fn the_published_identity_reaches_the_plan_and_renames_the_artifact() {
     use plurx_core::transcode::{
@@ -1659,11 +1658,22 @@ async fn preparation_status_tracks_writer_inventory_before_first_publication() {
     let session = test_session(dir.path().to_path_buf());
     for count in [8, 12] {
         seeded_session_dir(dir.path(), count, 2.0).await;
-        session.publication_cycle("preparation-inventory").await.expect("staging cycle");
+        session
+            .publication_cycle("preparation-inventory")
+            .await
+            .expect("staging cycle");
         let info = session_info(
-            "preparation-inventory", &session,
-            AheadLimits { max_secs: 0, max_bytes: 0, global_max_bytes: 0 }, 0, 0,
-        ).await;
+            "preparation-inventory",
+            &session,
+            AheadLimits {
+                max_secs: 0,
+                max_bytes: 0,
+                global_max_bytes: 0,
+            },
+            0,
+            0,
+        )
+        .await;
         assert_eq!(info.produced_end_ms, Some(count * 2_000));
         assert_eq!(info.playlist_ready, Some(false));
         assert!(info.served_end_ms.is_none());
@@ -1745,7 +1755,7 @@ async fn scratch_cleanup_points_follow_the_release_and_precede_the_removal() {
     let key = session.scratch.as_ref().expect("scratch permit").key();
     let point = session.test_hooks().scratch_cleanup.arm("scratch_cleanup");
     spawn_retired_presentation_cleanup_owner(
-        Arc::new(Mutex::new(HashMap::new())),
+        Arc::new(Mutex::new(std::collections::BTreeMap::new())),
         "retired-owner".to_owned(),
         RetiredPresentation {
             session: Arc::clone(&session),
@@ -1903,6 +1913,7 @@ async fn transcode_manager_shipped_shape() {
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".to_owned(),
         estimated_bytes: 1_000_000,
         reserved_bytes: 1_100_000,
@@ -2107,6 +2118,8 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
     use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioDelivery, AudioSink};
     let mut request = SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -2148,7 +2161,8 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
         reason: "server source refresh".into(),
     });
     assert_eq!(request.intent_fingerprint("paul"), legacy);
-    request.audio_claim = Some(AudioClaim {
+    request.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2240,7 +2254,8 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         title: None,
         default: true,
     }];
-    let claim = AudioClaim {
+    let claim = AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2251,6 +2266,8 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
     };
     let mut request = SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -2452,7 +2469,8 @@ async fn retained_audio_consumer_case(encoded: bool) {
         title: None,
         default: true,
     }];
-    let claim = AudioClaim {
+    let claim = AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2474,6 +2492,8 @@ async fn retained_audio_consumer_case(encoded: bool) {
     };
     let mut request = SessionRequest {
         split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -2598,7 +2618,8 @@ async fn retained_audio_consumer_case(encoded: bool) {
         "absent legacy claim retains the original options"
     );
     file.audio_streams[0].channels = Some(6);
-    request.audio_claim = Some(AudioClaim {
+    request.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into(), "eac3".into()],
         sinks: vec![
             claim.sinks[0].clone(),
@@ -2728,15 +2749,16 @@ async fn queued_transcode_publishes_while_holding_its_own_admission() {
         other => panic!("{other:?}"),
     };
     let job = projection(&claimed).expect("projection");
+    let original_claim = claimed.token.clone().expect("token");
     let active = crate::background_jobs::ActiveBackgroundJob::start(
         Arc::clone(&store),
         Arc::new(UnclusteredJobAuthority),
-        claimed.token.expect("token"),
+        original_claim.clone(),
         tokio::time::Instant::now() + Duration::from_secs(30),
         JobKind::TranscodePrepare,
     ).await
     .expect("active job");
-    let fence = PretranscodeFence::new(job, active.fence(), admission);
+    let fence = PretranscodeFence::new(job, active.fence(), admission, original_claim);
     let source = pretranscode_source_snapshot(&file, &[media.path().to_path_buf()])
         .await
         .expect("source");
@@ -2964,20 +2986,40 @@ fn a_gpu_decoded_fel_graph_fits_a_twelve_thread_worker() {
     let budget = 12 - 1; // crate::admission::software_budget() on 12 threads
     let audio_encoder = 5;
     let fel = |decode| streaming_helper_cpu_threads(DvProcessingMode::Fel, decode) + audio_encoder;
-    assert!(fel(RendererDecode::Gpu) <= budget, "{}", fel(RendererDecode::Gpu));
-    assert!(fel(RendererDecode::Software) > budget, "software decode keeps its full debit");
+    assert!(
+        fel(RendererDecode::Gpu) <= budget,
+        "{}",
+        fel(RendererDecode::Gpu)
+    );
+    assert!(
+        fel(RendererDecode::Software) > budget,
+        "software decode keeps its full debit"
+    );
     // What the node reports (and the preparation debits) follows the same
     // decision from the same inputs.
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("rt");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
     let base = crate::test_tempdir().expect("runtime");
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("isolated store"));
-    let manager =
-        TranscodeManager::new(store, base.path().join("runtime"), EncoderCaps::default(), Pipeline::Cpu);
+    let manager = TranscodeManager::new(
+        store,
+        base.path().join("runtime"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
     let facts = rt.block_on(manager.live_reconstruction_facts());
-    let decode = TranscodeManager::processed_renderer_decode(facts.device_present, facts.main10_vaapi_decode);
+    let decode = TranscodeManager::processed_renderer_decode(
+        facts.device_present,
+        facts.main10_vaapi_decode,
+    );
     assert_eq!(facts.gpu_decode, decode == RendererDecode::Gpu);
-    assert_eq!(facts.renderer_threads, streaming_helper_cpu_threads(DvProcessingMode::Fel, decode));
+    assert_eq!(
+        facts.renderer_threads,
+        streaming_helper_cpu_threads(DvProcessingMode::Fel, decode)
+    );
 }
 
 /// A runtime recipe (the processed graph's lifetime: the encoding and its
@@ -3026,7 +3068,13 @@ async fn graph_holding(
         .expect("epoch")
         .as_secs() as i64;
     let id = store
-        .upsert_file(item, path.to_str().expect("path"), metadata.len() as i64, mtime, &ProbeResult::default())
+        .upsert_file(
+            item,
+            path.to_str().expect("path"),
+            metadata.len() as i64,
+            mtime,
+            &ProbeResult::default(),
+        )
         .await
         .expect("file");
     let file = store.get_file(id).await.expect("file").expect("file");
@@ -3045,7 +3093,10 @@ async fn graph_holding(
     )
     .expect("backend");
     crate::vodencode::dv_runtime::RuntimeRecipe {
-        tools: Arc::new(crate::vodencode::dv_runtime::ToolSet::lifecycle_fixture(backend)),
+        adaptive_terminal: std::sync::OnceLock::new(),
+        tools: Arc::new(crate::vodencode::dv_runtime::ToolSet::lifecycle_fixture(
+            backend,
+        )),
         source,
         source_offsets: Arc::new(tokio::sync::Semaphore::new(1)),
         display_target: None,
@@ -3074,6 +3125,7 @@ async fn graph_holding(
         runtime_cache: dir.join("runtime"),
         shader_cache: Arc::new(crate::test_tempdir().expect("shader cache")),
         prepared: std::sync::Mutex::new(None),
+        verified_output_grid: None,
         window_run: Default::default(),
         failure_episode: digest(b"episode"),
         preparation_budget: std::time::Duration::from_secs(5),
@@ -3162,8 +3214,15 @@ async fn a_live_play_takes_the_slot_from_a_qualification_or_says_it_was_held_by_
     let slot = manager
         .try_qualification_slot(preempt.clone())
         .expect("free slot");
-    assert!(manager.try_qualification_slot(tokio_util::sync::CancellationToken::new()).is_none());
-    assert!(manager.live_reconstruction_facts().await.held_by_qualification);
+    assert!(manager
+        .try_qualification_slot(tokio_util::sync::CancellationToken::new())
+        .is_none());
+    assert!(
+        manager
+            .live_reconstruction_facts()
+            .await
+            .held_by_qualification
+    );
     // The qualification lets go when told (its stages kill and reap).
     let releaser = tokio::spawn({
         let preempt = preempt.clone();
@@ -3179,7 +3238,12 @@ async fn a_live_play_takes_the_slot_from_a_qualification_or_says_it_was_held_by_
         .expect("taken from the qualification");
     assert!(live.is_some() && preempt.is_cancelled());
     releaser.await.expect("releaser");
-    assert!(!manager.live_reconstruction_facts().await.held_by_qualification);
+    assert!(
+        !manager
+            .live_reconstruction_facts()
+            .await
+            .held_by_qualification
+    );
     drop(live);
     // One that ignores the signal: the play waits the bounded yield, then
     // says the slot was held by a qualification.
@@ -3191,7 +3255,10 @@ async fn a_live_play_takes_the_slot_from_a_qualification_or_says_it_was_held_by_
         .acquire_reconstruction_slot(DvDestination::Profile81)
         .await
         .expect_err("held past the yield");
-    assert_eq!(refused, TranscodeManager::reconstruction_slot_held_by_qualification());
+    assert_eq!(
+        refused,
+        TranscodeManager::reconstruction_slot_held_by_qualification()
+    );
     assert_ne!(refused, TranscodeManager::reconstruction_slot_busy());
     drop(stubborn);
 }
@@ -3204,7 +3271,9 @@ async fn a_live_play_takes_the_slot_from_a_qualification_or_says_it_was_held_by_
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise_says_why() {
-    use plurx_core::domain::{DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+    use plurx_core::domain::{
+        DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult,
+    };
     use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict, VerdictState};
     let base = crate::test_tempdir().expect("runtime");
     let store: Arc<dyn Store> =
@@ -3247,10 +3316,17 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         raw_json: Some(r#"{"streams":[{"index":0,"codec_type":"video"}]}"#.into()),
         ..Default::default()
     };
-    let id = store.upsert_file(item, "/fel.mkv", 10, 20, &probe).await.expect("file");
+    let id = store
+        .upsert_file(item, "/fel.mkv", 10, 20, &probe)
+        .await
+        .expect("file");
     let file = store.get_file(id).await.expect("file").expect("file");
     let scanner = "a".repeat(64);
-    let identity = q::identity(&scanner, plurx_core::transcode::RECONSTRUCTED_P81_RECIPE, "encoder");
+    let identity = q::identity(
+        &scanner,
+        plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
+        "encoder",
+    );
     let verdict = |admitted| FelVerdict {
         schema: q::SCHEMA,
         identity: identity.clone(),
@@ -3286,22 +3362,39 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         .fel_route_decision(&file, Some(&document(&verdict(false))), &scanner, &identity)
         .await
         .expect_err("refused");
-    assert!(refused.contains("adds less than re-encoding loses for this title"), "{refused}");
-    assert!(refused.contains("2.90 reconstructed vs 1.79 without the EL"), "{refused}");
+    assert!(
+        refused.contains("adds less than re-encoding loses for this title"),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("2.90 reconstructed vs 1.79 without the EL"),
+        "{refused}"
+    );
     // A verdict for another encoder is no verdict: measure, and say so. The
     // request rotates the title's scan demand (here already bound to the
     // scanner, as after a scan); a second play inside the throttle window
     // does not rotate it again.
     let revision = |demands: Vec<plurx_core::store::dv_title_jobs::TitleDemand>| {
-        demands.into_iter().find(|d| d.file_id == id).map(|d| d.probe_revision).expect("demand")
+        demands
+            .into_iter()
+            .find(|d| d.file_id == id)
+            .map(|d| d.probe_revision)
+            .expect("demand")
     };
     let unbound = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
+    // The requalification below rebinds at the current generation, so this
+    // test binds at it too: a lower literal would be refused afterwards.
+    let generation = crate::dv_tools::TITLE_SCANNER_GENERATION;
     let bound = store
-        .bind_dv_title_demand(unbound, &scanner)
+        .bind_dv_title_demand(unbound, &scanner, generation, 1_000)
         .await
         .expect("bind")
         .expect("bound");
-    let other = q::identity(&scanner, plurx_core::transcode::RECONSTRUCTED_P81_RECIPE, "another GPU");
+    let other = q::identity(
+        &scanner,
+        plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
+        "another GPU",
+    );
     let measure = || async {
         manager
             .fel_route_decision(&file, Some(&document(&verdict(true))), &scanner, &other)
@@ -3312,7 +3405,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
     let requested = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
     assert!(requested > bound, "{bound} -> {requested}");
     let rebound = store
-        .bind_dv_title_demand(requested, &scanner)
+        .bind_dv_title_demand(requested, &scanner, generation, 1_000)
         .await
         .expect("bind")
         .expect("bound");

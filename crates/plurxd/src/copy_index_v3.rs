@@ -50,6 +50,7 @@ pub(crate) struct ResolvedCopyIndex {
     pub(crate) rendition_cache_key: String,
     /// The init contract the seal published. A generation serves this index
     /// only when its own muxer init, promoted, has exactly this contract.
+    pub(crate) artifact: CopyIndexV3Artifact,
     pub(crate) init_contract_sha256: String,
 }
 
@@ -185,6 +186,7 @@ pub(crate) async fn resolve(
     video: CopyVideoOptions,
     defects: Option<&CopyAnalysisRegistry>,
     mode: ResolveMode,
+    expected_key: Option<&str>,
 ) -> Result<Resolution, String> {
     // This node's current object: a stat checked against the scanner's facts.
     let object_version = crate::fragment_index_cluster::inspect_source(file).await?;
@@ -222,7 +224,7 @@ pub(crate) async fn resolve(
         .await
         .map_err(|error| format!("reading the copy index head: {error}"))?;
     if let Some(variant) = &own_variant {
-        if let Some(resolved) = consumer.plan_from(variant).await? {
+        if let Some(resolved) = consumer.plan_from(variant, expected_key).await? {
             return Ok(Resolution {
                 index: Some(resolved),
                 own,
@@ -266,7 +268,7 @@ pub(crate) async fn resolve(
         {
             continue;
         }
-        if let Some(resolved) = consumer.plan_from(&variant).await? {
+        if let Some(resolved) = consumer.plan_from(&variant, expected_key).await? {
             return Ok(Resolution {
                 index: Some(resolved),
                 own,
@@ -302,6 +304,7 @@ impl Consumer<'_> {
     async fn plan_from(
         &self,
         variant: &CopyIndexV3Variant,
+        expected_key: Option<&str>,
     ) -> Result<Option<ResolvedCopyIndex>, String> {
         let Some(artifact) = variant.readable().filter(|artifact| {
             artifact.catalog_namespace == self.namespace
@@ -311,7 +314,9 @@ impl Consumer<'_> {
             return Ok(None);
         };
         let rendition_cache_key = format!("copy-index-v3:{}", artifact.contract_key);
-        if refused_on_this_engine(&rendition_cache_key) {
+        if expected_key.is_some_and(|key| key != rendition_cache_key)
+            || refused_on_this_engine(&rendition_cache_key)
+        {
             return Ok(None);
         }
         let blob = match load_blob(
@@ -390,6 +395,7 @@ impl Consumer<'_> {
             index,
             object_version: self.object_version.clone(),
             rendition_cache_key,
+            artifact: artifact.clone(),
             init_contract_sha256: artifact.init_contract_sha256.clone(),
         }))
     }
@@ -505,6 +511,33 @@ async fn read_local(path: &Path, artifact: &CopyIndexV3Artifact) -> LocalBlob {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => LocalBlob::Missing,
         Err(error) => LocalBlob::Unreadable(format!("read {}: {error}", path.display())),
     }
+}
+
+/// Reopen the exact cached index a soundtrack demand froze. A missing blob
+/// is recoverable by its normal holder path; no weaker index fits this plan.
+#[cfg(unix)]
+pub(crate) async fn read_local_soundtrack_index(
+    runtime_cache: &Path,
+    artifact: &CopyIndexV3Artifact,
+) -> Result<FragmentIndex, String> {
+    artifact.validate().map_err(|error| error.to_string())?;
+    let root = crate::copy_analysis::v3_root(runtime_cache);
+    let path = crate::copy_analysis::v3_blob_path(&root, &artifact.blob_sha256)
+        .ok_or("invalid soundtrack video index digest")?;
+    let _pin = crate::playback_cache::pin(&path).map_err(|error| error.to_string())?;
+    let parent = path.parent().ok_or("invalid soundtrack video index path")?;
+    let name = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("invalid soundtrack video index name")?;
+    let directory = plurx_core::fs_secure::SecureDirectory::open(parent)
+        .await
+        .map_err(|error| error.to_string())?;
+    let blob = directory
+        .read_bounded_child(name, artifact.bytes as u64)
+        .await
+        .map_err(|error| error.to_string())?;
+    decode_verified(&blob, artifact)
 }
 
 /// Remove this node's copy of a variant that failed verification. The caller

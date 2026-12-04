@@ -36,7 +36,8 @@ locations. Media, decoded frames and binaries stay outside Git.
 | `grain_ratio.py` | Report-only grain proxy: high-pass luma energy of the decode over the encoder input on 1–100 nit blocks. |
 | `rpu_refit_eval.py` | RPU re-fit: fits single-layer 8.1 mapping curves (luma polynomial, chroma MMR; the safe monotone, continuous, ridge-regularised form is what ships) to the FEL composition on the untouched BL and scores them, plus the parsed-back curves of real RPUs, through the frozen four models. |
 | `fel_reference_compose.c` | Runs the ETSI GS CCM 001 composer reference (`fel_reference_composer.h`) on one frame of a layer capture; writes the 12-bit 4:2:0 picture and, optionally, the unrounded `v + r` sums. |
-| `fel_reference_measure.py` | Milestone 5.2 of the FEL reference composition plan: the helper's rgb48 render against the reference by luminance band, split into filter and rounding parts, with a go/stop input. With `--unclamped-capture`, what the `vdr_in_max` clamp changes on a control the helper refuses. |
+| `fel_reference_measure.py` | Milestone 5.2 of the FEL reference composition plan: the helper's rgb48 render against the reference by luminance band, split into filter and rounding parts, with a go/stop input. With `--unclamped-capture`, what the `vdr_in_max` clamp changes on a control the helper refuses. A `pq-ccm001-*` render is compared directly, without the model of the bilinear composition. |
+| `fel_clamp_census.py` | Milestone 5.4: every dual-layer Profile 7 title under the given roots, sampled at evenly spaced RPUs, judged with `nlq_clipping.h`'s `pq-bilinear-*` and `pq-ccm001-*` predicates. `--redact` names titles by order. |
 | `compare_composed.py` | Checks `segment_decode_render --dump-composed` (the production F+ composition and lattice) against the frozen `sample_codes`/`composition12` on the layer captures; exact equality or failure. |
 | `segment_decode_render --export-composed-topleft` | Writes one 48-frame CPU Model B TopLeft 4:2:0 raw export and a clock-, RPU-, and frame-hash JSONL sidecar for the admitted Michael source domain. |
 | `verify_topleft_export.py` | Binds the exact source, bundle, capture and sidecar, independently checks source color and every output code in relative frames 0 and 24, and verifies all 48 frame clocks and hashes. |
@@ -90,8 +91,10 @@ governs evaluation and full-title promotion.
 
 ## CPU TopLeft encode input
 
-The `plurx-composed-model-b-topleft-v1` export applies the current FEL
-composition at every luma site, then packs Model B's PQ RGB16 through
+The `plurx-composed-model-b-topleft-v2` export (v1 before Model B v2; the
+Michael trial's frozen exports are v1) applies the exact FEL composition of
+[Model B v2](../../../../docs/streaming/M7-MODEL-B-GENERAL-COMPOSITION.md)
+at every luma site, then packs Model B's PQ RGB16 through
 the BT.2020 NCL limited-range equations. The integer divisions round to
 nearest with ties upward for Y, Cb and Cr. The RGB16 computation retains
 Model B's signed floor shift. Chroma uses the even/even luma coordinates
@@ -100,7 +103,9 @@ Y, Cb, Cr with ten significant bits per sample. The JSONL sidecar carries
 PQ, BT.2020, NCL, video range, TopLeft and original source clock metadata.
 
 This version requires the calibrated Michael source's stream declarations,
-identity mapping, linear NLQ, exact YCC and LMS matrices and EOTF marker.
+exact YCC and LMS matrices and EOTF marker, and a mapping that Model B v2
+composes exactly (v1 required identity mapping and linear NLQ). For an
+identity source, v2 writes the same bytes as v1.
 The codec declarations and source RPUs jointly bound the color
 interpretation. Any incompatible source is refused. The author and encoder
 must carry the output metadata explicitly. A raw export has no container

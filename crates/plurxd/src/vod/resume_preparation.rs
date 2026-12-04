@@ -38,7 +38,7 @@ impl ResumeConsumer {
         &mut self,
         window: StartupWindow,
         started: bool,
-        readers: &HashMap<String, Reader>,
+        readers: &super::client_state::ReaderTable,
         demands: &[crate::waitpool::WaitDemand],
     ) -> bool {
         let mut attached = readers.iter();
@@ -147,7 +147,7 @@ impl ResumePreparation {
 
     pub(super) fn accepts_current_consumers(
         &self,
-        readers: &HashMap<String, Reader>,
+        readers: &super::client_state::ReaderTable,
         rendition: &Rendition,
         pool: &WaitPool,
     ) -> bool {
@@ -295,7 +295,7 @@ mod tests {
             target: 132,
             last: 133,
         };
-        let mut readers = HashMap::new();
+        let mut readers = super::super::client_state::ReaderTable::legacy();
         let mut demand = crate::waitpool::WaitDemand {
             session: "live".to_owned(),
             index: 131,

@@ -25,7 +25,7 @@ function cinemaRemoteBindPresentation(){
   });
   return true;
 }
-function cinemaRemoteChoiceSignature(select){return JSON.stringify(Array.from(select.options,option=>[option.value,option.textContent,option.disabled]));}
+function cinemaRemoteChoiceSignature(select){return JSON.stringify(Array.from(select.options,option=>[option.value,option.textContent,option.disabled,option.dataset?.trackId]));}
 function cinemaRemoteChoiceCurrent(choice=CINEMA_REMOTE_CHOICE){
   return !!choice&&choice===CINEMA_REMOTE_CHOICE&&choice.dialog.isConnected&&choice.select.isConnected&&location.hash===choice.route&&WATCH_ITEM_PAGE===choice.page&&
     (typeof WATCH==="undefined"?null:WATCH)===choice.watch&&cinemaRemoteChoiceSignature(choice.select)===choice.options;
@@ -45,7 +45,7 @@ function cinemaRemoteOpenChoice(select,opener,label,apply){
     const button=document.createElement("button");button.type="button";button.textContent=option.textContent;button.disabled=option.disabled;button.setAttribute("aria-pressed",String(option.value===select.value));
     const activate=()=>{
       if(!cinemaRemoteChoiceCurrent(choice)||!Array.from(select.options).some(value=>value.value===option.value&&!value.disabled))return "stale_context";
-      CinemaRemote.invalidate("choice");select.value=option.value;apply(option.value);cinemaRemoteCloseChoice();return "applied";
+      CinemaRemote.invalidate("choice");select.value=option.value;apply(option.value,option.dataset?.trackId);cinemaRemoteCloseChoice();return "applied";
     };
     button.addEventListener("click",activate);dialog.append(button);choice.buttons.push({button,value:option.value,activate});
   }
@@ -182,7 +182,12 @@ function cinemaRemoteBind(){
     const page=WATCH_ITEM_PAGE,pf=page.playable;
     for(const file of page.files||[]){
       if(!file.available)continue;
-      for(const [kind,label,prefix] of [["audio","Audio","a"],["subtitle","Subtitles","s"]])cinemaRemoteChoiceButton(document.getElementById(`pp-${prefix}-${file.id}`),label,value=>{if(WATCH_ITEM_PAGE===page)setPrePlay(file.id,kind,value);},`remote-preplay-${kind}-${file.id}`);
+      for(const [kind,label,prefix] of [["audio","Audio","a"],["subtitle","Subtitles","s"]]){
+        const select=document.getElementById(`pp-${prefix}-${file.id}`);
+        cinemaRemoteChoiceButton(select,label,(value,trackId)=>{
+          if(WATCH_ITEM_PAGE===page)setPrePlay(file.id,kind,value,trackId);
+        },`remote-preplay-${kind}-${file.id}`);
+      }
     }
     if(pf&&!["book","photo"].includes(page.shape)) cinemaRemoteRegister("play:"+page.id,root.querySelector(".btnplay"),"Play",()=>{
       if(WATCH_ITEM_PAGE!==page) return "stale_context";

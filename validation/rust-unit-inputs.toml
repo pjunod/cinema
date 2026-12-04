@@ -34,17 +34,20 @@ excluded_crates = ["plurx-cluster-check"]
 # image digest (in the workflow). A change here re-keys every crate.
 harness = [
     ".config/nextest.toml",
-    ".github/workflows/rust-units.yml",
-    ".github/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/rust-units.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
     ".github/actions/ffmpeg/**",
     ".github/actions/rust-native-deps/**",
     "validation/rust_units.py",
     "validation/rust-unit-inputs.toml",
+    # Runs a fanned-out plan's tests: the executor program, its VM image and the CI job's driver.
+    "validation/fanout/**",
 ]
 
 exempt = [
     "**/*.md",
     ".github/**",
+    ".forgejo/**",
     ".ignore",
     "Dockerfile*",
     "LICENSE*",
@@ -105,6 +108,14 @@ function = "clippy_refuses_every_spawning_method_outside_tests"
 reads = ["clippy.toml"]
 tests = ["process::census::clippy_refuses_every_spawning_method_outside_tests"]
 reason = "Reads the workspace clippy.toml (an input of every crate already)."
+
+[[dynamic]]
+crate = "plurxd"
+file = "crates/plurxd/src/media_io_guard_tests.rs"
+function = "media_identity_reads_go_through_media_io"
+reads = ["crates/plurxd/src/**", "crates/plurx-core/src/**"]
+tests = ["media_io_guard_tests::media_identity_reads_go_through_media_io"]
+reason = "Walks the plurxd and plurx-core sources for direct std_file_identity calls on media descriptors."
 
 [[dynamic]]
 crate = "plurx-core"

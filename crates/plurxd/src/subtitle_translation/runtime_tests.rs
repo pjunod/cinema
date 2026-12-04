@@ -143,6 +143,14 @@ async fn fixture(media: bool) -> Fixture {
         )
         .await
         .expect("translation on");
+    state
+        .store
+        .put_setting(
+            "subtitles.ai.v1",
+            crate::ai_subtitles::settings::TEST_ADMINS_ALL_ON,
+        )
+        .await
+        .expect("AI subtitles on");
     let library = state
         .store
         .create_library(&NewLibrary {
@@ -280,6 +288,7 @@ async fn fixture(media: bool) -> Fixture {
                 position_ms: 0,
                 playback_rate: 1.0,
                 paused: false,
+                finish: false,
                 continuity_id: None,
             },
         })
@@ -336,7 +345,8 @@ async fn range(f: &mut Fixture, source: &VerifiedSource) -> RangeRecipe {
         .bind_translation_source(
             f.prepare_payload.clone(),
             source.sha256().into(),
-            crate::subtitle_models::artifacts::identity_key(source.identity())
+            crate::subtitle_models::artifacts::identity_key(source.identity()),
+            None,
         )
         .await
         .expect("authoritative source publication"));
@@ -395,12 +405,12 @@ fn synthetic_engine(f: &Fixture, script: &str) -> (Engine, ManagedModel) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
         .expect("executable fixture");
     let handle = std::fs::File::open(&path).expect("held executable");
-    let identity = std_file_identity(&handle).expect("executable identity");
+    let identity = local_file_identity(&handle).expect("executable identity");
     let fixture_path = directory.join("self-test.wav");
     let fixture_bytes = include_bytes!("../subtitle_models/self-test.wav");
     std::fs::write(&fixture_path, fixture_bytes).expect("owned companion");
     let self_test_handle = std::fs::File::open(fixture_path).expect("held companion");
-    let self_test_identity = std_file_identity(&self_test_handle).expect("companion identity");
+    let self_test_identity = local_file_identity(&self_test_handle).expect("companion identity");
     let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "macos-arm64",
         ("macos", "x86_64") => "macos-x86_64",
@@ -423,7 +433,7 @@ fn synthetic_engine(f: &Fixture, script: &str) -> (Engine, ManagedModel) {
     std::fs::write(&path, MODEL).expect("owned model bytes");
     let handle = std::fs::File::open(&path).expect("held model");
     let model = ManagedModel {
-        identity: std_file_identity(&handle).expect("model identity"),
+        identity: local_file_identity(&handle).expect("model identity"),
         handle,
         path,
         sha256: hex::encode(Sha256::digest(MODEL)),
@@ -447,7 +457,7 @@ fn decoded(signal: bool) -> DecodedPcm {
             .expect("PCM sample");
     }
     DecodedPcm {
-        identity: std_file_identity(&file).expect("PCM identity"),
+        identity: local_file_identity(&file).expect("PCM identity"),
         file,
         clock: ClockObservation {
             raw_first_sample: 0,
@@ -553,7 +563,7 @@ async fn full_source_verification_hashes_every_chunk_and_rechecks_catalogue_and_
         ))
     );
     assert_eq!(source.revision(), &f.revision);
-    assert!(source.unchanged());
+    assert!(source.unchanged().await);
     source
         .recheck(&f.state, &f.file, &CancellationToken::new())
         .await
@@ -661,8 +671,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
         0,
         "de",
         SpeechTask::TranslateToEnglish,
+        2,
         &engine,
         &model,
+        None,
+        false,
         scratch.path(),
         &f.fence(),
         &CancellationToken::new(),
@@ -680,8 +693,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
         0,
         "de",
         SpeechTask::Transcribe,
+        2,
         &engine,
         &model,
+        None,
+        false,
         scratch.path(),
         &f.fence(),
         &CancellationToken::new()
@@ -701,8 +717,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
             0,
             "de",
             SpeechTask::Transcribe,
+            2,
             &engine,
             &model,
+            None,
+            false,
             scratch.path(),
             &f.fence(),
             &CancellationToken::new(),
@@ -724,8 +743,11 @@ async fn infer_window_preserves_literals_skips_silence_and_refuses_bad_output_or
             0,
             "de",
             SpeechTask::TranslateToEnglish,
+            2,
             &bad_engine,
             &bad_model,
+            None,
+            false,
             scratch.path(),
             &f.fence(),
             &CancellationToken::new(),

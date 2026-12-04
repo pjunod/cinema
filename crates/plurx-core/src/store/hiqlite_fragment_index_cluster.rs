@@ -1778,6 +1778,56 @@ impl HiqliteAuthStore {
     }
 }
 
+async fn matching_analysis_request(
+    store: &HiqliteAuthStore,
+    request: &NewAnalysisRequest,
+) -> Result<Option<AnalysisRequest>, StoreError> {
+    Ok(store
+        .client()
+        .query_consistent_map::<RequestRow, _>(
+            "enqueue_analysis_request_with",
+            format!(
+                "SELECT {REQUEST_COLS} FROM analysis_requests
+                  WHERE file_id = $1 AND source_size = $2 AND source_mtime = $3
+                    AND component = $4
+                    AND EXISTS (SELECT 1 FROM files WHERE id = $1 AND size = $2 AND mtime = $3)
+                    AND ((pipeline_version = $5 AND requested_generation = $6
+                          AND target_node_id = $7)
+                      OR (force_rebuild = 1 AND pipeline_version = $5
+                        AND target_node_id = $7
+                        AND state IN ('queued', 'running', 'submitted', 'ready')))
+                    AND video_identity = $8
+                    AND (request_id = $9
+                      OR state IN ('queued', 'running', 'submitted')
+                      OR ($10 = 0 AND requested_generation = $6)
+                      OR ($10 = 0 AND force_rebuild = 1 AND state = 'ready'
+                        AND pipeline_version = $5 AND target_node_id = $7))
+                  ORDER BY CASE WHEN request_id = $9 THEN 0
+                      WHEN force_rebuild = 1
+                        AND state IN ('queued', 'running', 'submitted') THEN 1
+                      WHEN state IN ('queued', 'running', 'submitted') THEN 2
+                      ELSE 3 END,
+                    created_at_ms DESC, request_id DESC LIMIT 1"
+            ),
+            params!(
+                request.file_id,
+                request.source_size,
+                request.source_mtime,
+                &request.component,
+                &request.pipeline_version,
+                &request.requested_generation,
+                &request.target_node_id,
+                &request.video_identity,
+                &request.request_id,
+                if request.force_rebuild { 1_i64 } else { 0_i64 }
+            ),
+        )
+        .await?
+        .into_iter()
+        .next()
+        .map(|row| row.0))
+}
+
 #[async_trait]
 impl ClusterFragmentIndexStore for HiqliteAuthStore {
     async fn subtitle_backfill_diagnostics(
@@ -2035,6 +2085,24 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
         if !valid_request(request) {
             return Err(StoreError::Task("invalid analysis request".to_owned()));
         }
+        // The insert already rejects a retained request of this exact ordinary
+        // generation. Join that winner on an authoritative read instead of
+        // replicating the queue-wide capacity checks and no-op updates.
+        if request.component == "fragment_index"
+            && !request.force_rebuild
+            && !request.requested_generation.starts_with("predict:")
+        {
+            let existing = matching_analysis_request(self, request).await?;
+            if let Some(existing) = existing.filter(|existing| {
+                existing.requested_generation == request.requested_generation
+                    && matches!(
+                        existing.state.as_str(),
+                        "queued" | "running" | "submitted" | "ready" | "failed"
+                    )
+            }) {
+                return Ok(existing);
+            }
+        }
         let live = super::live_engines_param(live_engines);
         let stranded = super::fragment_index_cluster::analysis_request_stranded_sql("$18");
         let semantic_fingerprint = crate::segplan::argv_fingerprint(&[
@@ -2268,50 +2336,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(database_error)?;
-        let active = self
-            .client()
-            .query_consistent_map::<RequestRow, _>(
-                "enqueue_analysis_request_with",
-                format!(
-                    "SELECT {REQUEST_COLS} FROM analysis_requests
-                      WHERE file_id = $1 AND source_size = $2 AND source_mtime = $3
-                        AND component = $4
-                        AND EXISTS (SELECT 1 FROM files WHERE id = $1 AND size = $2 AND mtime = $3)
-                        AND ((pipeline_version = $5 AND requested_generation = $6
-                              AND target_node_id = $7)
-                          OR (force_rebuild = 1 AND pipeline_version = $5
-                            AND target_node_id = $7
-                            AND state IN ('queued', 'running', 'submitted', 'ready')))
-                        AND video_identity = $8
-                        AND (request_id = $9
-                          OR state IN ('queued', 'running', 'submitted')
-                          OR ($10 = 0 AND requested_generation = $6)
-                          OR ($10 = 0 AND force_rebuild = 1 AND state = 'ready'
-                            AND pipeline_version = $5 AND target_node_id = $7))
-                      ORDER BY CASE WHEN request_id = $9 THEN 0
-                          WHEN force_rebuild = 1
-                            AND state IN ('queued', 'running', 'submitted') THEN 1
-                          WHEN state IN ('queued', 'running', 'submitted') THEN 2
-                          ELSE 3 END,
-                        created_at_ms DESC, request_id DESC LIMIT 1"
-                ),
-                params!(
-                    request.file_id,
-                    request.source_size,
-                    request.source_mtime,
-                    &request.component,
-                    &request.pipeline_version,
-                    &request.requested_generation,
-                    &request.target_node_id,
-                    &request.video_identity,
-                    &request.request_id,
-                    if request.force_rebuild { 1_i64 } else { 0_i64 }
-                ),
-            )
-            .await?
-            .into_iter()
-            .next()
-            .map(|row| row.0);
+        let active = matching_analysis_request(self, request).await?;
         if let Some(active) = active {
             return Ok(active);
         }
@@ -2404,7 +2429,8 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                 .map_err(database_error)?;
         }
         for _ in 0..8 {
-            let capacity = super::fragment_index_cluster::analysis_source_capacity_clause("$3");
+            let capacity =
+                super::fragment_index_cluster::analysis_source_capacity_clause("$3", "$1");
             let viewer = if viewer_only {
                 super::fragment_index_cluster::analysis_live_viewer_clause("$3")
             } else {

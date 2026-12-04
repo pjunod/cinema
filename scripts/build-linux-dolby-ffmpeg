@@ -41,6 +41,9 @@ def validate_parser_union(source, binary, provenance):
     union = {"archive_sha256": source["source_sha256"], "commit": source["source_commit"],
              "local_patch_sha256": source["local_patch_sha256"],
              "quilt_digest": canonical_digest(source["upstream_quilt"])}
+    for patch_digest in ("mat_eof_patch_sha256", "hls_seek_patch_sha256", "dovi_split_patch_sha256"):
+        if patch_digest in source:
+            union[patch_digest] = source[patch_digest]
     sealed = json.loads((provenance / "manifest.json").read_text())
     if (sealed["kind"] != "sealed-source-parser" or sealed["schema_version"] != 1
             or sealed["source"] != union or sealed["executable_sha256"] != sha(binary)
@@ -463,7 +466,7 @@ def verify_closure(package, seconds):
         raise
 
 
-def validate_shipping_package(package):
+def validate_shipping_package(package, *, require_mat=False, require_hls_seek=False):
     package = package.resolve(strict=True)
     facts = json.loads((package / "provenance/linux-dolby-package.json").read_text())
     if facts.get("schema_version") != 1 or not facts.get("elf_closure"):
@@ -482,13 +485,36 @@ def validate_shipping_package(package):
     expected = {"archive_sha256": "87bedcefc860cd234cdeddbebdcd3ce45aeedc81d0fbb258ed839ff778be3140",
                 "commit": "253db2a7b0a8045c54ce68ce33d7f601229b1822",
                 "local_patch_sha256": "467cecbbf0e70a406cb6bc47130ad49cdda2d81adcdf4d6d4e2d960c5e3b9fe8"}
+    if require_mat or "mat_eof_patch_sha256" in facts["source"]:
+        mat = package / "provenance/source-offer/0002-preserve-pending-truehd-mat.patch"
+        expected["mat_eof_patch_sha256"] = "03c80a25bd4fe2a1b32f6fe35c0b0e73323a03e305286cfa9d64aa3e516754a4"
+        if facts["source"].get("mat_eof_patch_sha256") != expected["mat_eof_patch_sha256"]:
+            raise ValueError("shipping TrueHD MAT source pin is missing or changed")
+        if (mat.is_symlink() or not mat.is_file() or not mat.resolve().is_relative_to(package)
+                or sha(mat) != expected["mat_eof_patch_sha256"]):
+            raise ValueError("shipping TrueHD MAT patch changed")
+    if require_hls_seek or "hls_seek_patch_sha256" in facts["source"]:
+        hls_seek = package / "provenance/source-offer/0003-anchor-hls-seeks-to-first-output-packet.patch"
+        expected["hls_seek_patch_sha256"] = "1620cd241f08212e78d819aa42ae992b72ac9668d58d5fc7c944459e15a708c4"
+        if (hls_seek.is_symlink() or not hls_seek.is_file()
+                or not hls_seek.resolve().is_relative_to(package)
+                or sha(hls_seek) != expected["hls_seek_patch_sha256"]):
+            raise ValueError("shipping HLS seek patch is missing or changed")
+    if "dovi_split_patch_sha256" in facts["source"]:
+        split_patches = load("prepare-linux-dolby-ffmpeg").DOVI_SPLIT_PATCHES
+        expected["dovi_split_patch_sha256"] = split_patches
+        for name, digest in split_patches.items():
+            patch = package / "provenance/source-offer" / name
+            if (patch.is_symlink() or not patch.is_file()
+                    or not patch.resolve().is_relative_to(package) or sha(patch) != digest):
+                raise ValueError(f"shipping Dolby Vision splitter patch is missing or changed: {name}")
     if any(facts["source"].get(k) != v for k, v in expected.items()):
         raise ValueError("shipping source union differs from pinned producer")
     return facts
 
 
 def install_shipping_package(package, destination):
-    validate_shipping_package(package)
+    facts = validate_shipping_package(package, require_mat=True, require_hls_seek=True)
     system_objects = shipping_system_objects(package)
     destination.mkdir(parents=True, exist_ok=True)
     for name in ["ffmpeg", "ffprobe"]:
@@ -504,6 +530,7 @@ def install_shipping_package(package, destination):
     # the shipping stages record their own before/after hashes for these paths.
     (destination / "provenance/system-elf-sha256.txt").write_text(
         "".join(digest + "  " + path + "\n" for path, digest in sorted(system_objects.items())))
+    return facts
 
 
 def shipping_system_objects(package):
@@ -833,10 +860,9 @@ def main():
     elif args.step == "install-shipping":
         if args.output is None:
             parser.error("shipping requires --output actual audited package")
-        facts = validate_shipping_package(args.output)
         if platform.machine() != "x86_64":
             raise ValueError("Bookworm SDK shipping is amd64 only")
-        install_shipping_package(args.output, args.root)
+        facts = install_shipping_package(args.output, args.root)
     elif args.step == "verify-shipping":
         if args.output is None:
             parser.error("verify-shipping requires --output pointing to installed runtime bytes")

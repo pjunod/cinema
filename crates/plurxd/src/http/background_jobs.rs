@@ -254,6 +254,32 @@ pub async fn detail(
         "more_waiters": waiters.next.is_some()})))
 }
 
+pub async fn prioritize_enhancement(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    valid_id(&id)?;
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .background_job(&id)
+        .await?
+        .filter(|job| {
+            matches!(
+                job.supported_payload(),
+                Ok(JobPayload::DvTitleScan { .. } | JobPayload::DvRefit { .. })
+            )
+        })
+        .ok_or(ApiError::NotFound("enhancement job"))?;
+    if !state.store.prioritize_enhancement_job(&id, now_ms).await? {
+        return Err(ApiError::Conflict(
+            "This enhancement job could not be prioritized".into(),
+        ));
+    }
+    Ok(Json(json!({"id": id, "prioritized": true})))
+}
+
 pub async fn cancel(
     _admin: AdminUser,
     State(state): State<AppState>,
