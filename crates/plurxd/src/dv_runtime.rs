@@ -408,6 +408,7 @@ impl PrivateWindow {
         raster: (u32, u32),
         destination: plurx_core::transcode::dv_processing::DvDestination,
         envelope: Option<plurx_core::transcode::EnhancementRateEnvelope>,
+        hdr10_splice_video: bool,
         runtime_cache: &Path,
         audio_channels: Option<u32>,
     ) -> Result<VerifiedWindow, String> {
@@ -430,43 +431,50 @@ impl PrivateWindow {
         let origin =
             plurx_core::transcode::vod_reconstructed_video_origin(grid, first_global_frame)
                 .map_err(str::to_owned)?;
-        if let Some(envelope) = envelope {
-            let signalled_hrd = plurx_core::transcode::validate_encoded_enhancement_envelope(
-                &self.encoded,
-                envelope,
-            )
-            .map_err(str::to_owned)?;
-            tracing::debug!(target: "plurxd::dv", signalled_hrd, envelope = %envelope.identity(), "observed completed enhancement coded envelope");
+        let verify_enhancement = |encoded: &[u8]| -> Result<(), String> {
+            if let Some(envelope) = envelope {
+                let signalled_hrd =
+                    plurx_core::transcode::validate_encoded_enhancement_envelope(encoded, envelope)
+                        .map_err(str::to_owned)?;
+                tracing::debug!(target: "plurxd::dv", signalled_hrd, envelope = %envelope.identity(), "observed completed enhancement coded envelope");
+            }
+            Ok(())
+        };
+        if !hdr10_splice_video {
+            verify_enhancement(&self.encoded)?;
         }
         let bytes = match destination {
             DvDestination::Sdr => {
                 plurx_core::transcode::dv_processing::dv_author_sdr_window(&self.encoded)
                     .map_err(|error| error.to_string())?
             }
-            DvDestination::Hdr10 => match self.display_target {
-                Some(target) => {
-                    let metadata = target
-                        .output_metadata()
-                        .map_err(|error| error.to_string())?;
+            DvDestination::Hdr10 => {
+                // A master-grade window re-declares the source's own static
+                // metadata; a source that states none stays undeclared.
+                let metadata = match self.display_target {
+                    Some(target) => Some(target.output_metadata()),
+                    None => self
+                        .master_metadata
+                        .map(|metadata| metadata.output_metadata()),
+                }
+                .transpose()
+                .map_err(|error| error.to_string())?;
+                if hdr10_splice_video {
+                    plurx_core::transcode::dv_processing::dv_author_hdr10_splice_window(
+                        &self.encoded,
+                        metadata,
+                    )
+                    .map_err(|error| error.to_string())?
+                } else if let Some(metadata) = metadata {
                     plurx_core::transcode::dv_processing::dv_author_hdr10_window(
                         &self.encoded,
                         metadata,
                     )
                     .map_err(|error| error.to_string())?
+                } else {
+                    self.encoded
                 }
-                // A master-grade window re-declares the source's own static
-                // metadata; a source that states none stays undeclared.
-                None => match self.master_metadata {
-                    Some(metadata) => plurx_core::transcode::dv_processing::dv_author_hdr10_window(
-                        &self.encoded,
-                        metadata
-                            .output_metadata()
-                            .map_err(|error| error.to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?,
-                    None => self.encoded,
-                },
-            },
+            }
             DvDestination::Profile81 => dv_author_profile81_window_with_envelope(
                 &self.encoded,
                 raster,
@@ -478,6 +486,9 @@ impl PrivateWindow {
             )
             .map_err(|e| e.to_string())?,
         };
+        if hdr10_splice_video {
+            verify_enhancement(&bytes)?;
+        }
         let encoded_payloads = dv_validate_encoded_window(
             &bytes,
             raster,
@@ -653,6 +664,7 @@ pub(crate) struct RuntimeRecipe {
     /// display-target policy from the same probe snapshot. Observation only.
     pub(crate) dv_row_facts: Option<plurx_core::playback::dv_provenance::DvRowFacts>,
     pub(crate) destination: plurx_core::transcode::dv_processing::DvDestination,
+    pub(crate) hdr10_splice_video: bool,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
     /// Where the renderer was admitted to decode; it sized the graph's CPU debit.
     pub(crate) decode: crate::dv_segment::RendererDecode,
@@ -1425,6 +1437,7 @@ impl RuntimeRecipe {
                         raster,
                         self.destination,
                         plan.enhancement_rate_envelope(),
+                        self.hdr10_splice_video,
                         &self.runtime_cache,
                         plan.options()
                             .input_has_audio

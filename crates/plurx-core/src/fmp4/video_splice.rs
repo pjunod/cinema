@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+pub(crate) use super::video_splice_format::normalize_hdr10_splice_configuration;
 pub use super::video_splice_format::{
     admits_hdr10_splice_return, CopyStaticMetadata, Hdr10SpliceFormat, SpliceBoundary,
     SpliceVideoFormat, SpliceVideoRendition,
