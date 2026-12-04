@@ -38,6 +38,9 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("http/system.rs", "system_info", 3, false),
     // Diagnostics only; `remote_placement_ready` admits, so it stays.
     ("media_pool.rs", "diagnostics", 2, true),
+    // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
+    // display only; no admission or placement decision reads it.
+    ("cluster_features.rs", "feature_toggles", 1, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
     (
@@ -176,6 +179,12 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "diagnostics",
         "http/internal_media.rs",
         "directory",
+    ),
+    (
+        "cluster_features.rs",
+        "feature_toggles",
+        "cluster_features.rs",
+        "local_features",
     ),
     (
         "http/hls/start_plan.rs",
