@@ -74,7 +74,7 @@ class ScriptTest(unittest.TestCase):
 
 class WorkflowEnvironmentTest(unittest.TestCase):
     def test_vms_get_the_stack_size_the_rust_units_workflow_sets(self):
-        workflow = (ROOT / ".github" / "workflows" / "rust-units.yml").read_text()
+        workflow = (ROOT / ".forgejo" / "workflows" / "rust-units.yml").read_text()
         self.assertIn(f'RUST_MIN_STACK: "{driver.RUST_MIN_STACK}"', workflow)
         self.assertIn("-e RUST_MIN_STACK={rust_min_stack}", driver.EXECUTOR_SCRIPT)
         self.assertIn("-e RUST_MIN_STACK={rust_min_stack}", driver.BUILD_SCRIPT)

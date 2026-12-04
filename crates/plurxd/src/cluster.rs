@@ -1982,6 +1982,7 @@ pub(crate) mod calls {
     #[derive(Debug)]
     pub(crate) struct PeerResponse {
         pub(crate) dv_processing_header: Option<String>,
+        pub(crate) hdr10plus_header: Option<String>,
         pub(crate) processing_skip_header: Option<String>,
         pub(crate) enhancement_status_header: Option<String>,
         pub(crate) status: reqwest::StatusCode,
@@ -2859,6 +2860,12 @@ pub(crate) mod calls {
             .filter(|value| value.as_bytes().len() <= 4096)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let hdr10plus_header = response
+            .headers()
+            .get(crate::media_sessions::REMOTE_START_HDR10PLUS_HEADER)
+            .filter(|value| value.as_bytes().len() <= 64)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let processing_skip_header = response
             .headers()
             .get("x-plurx-processing-skip")
@@ -2893,6 +2900,7 @@ pub(crate) mod calls {
         }
         Ok(PeerResponse {
             dv_processing_header,
+            hdr10plus_header,
             processing_skip_header,
             enhancement_status_header,
             status,

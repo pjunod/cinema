@@ -574,6 +574,7 @@ fn request(playback_id: &str, start_seconds: f64) -> SessionRequest {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
