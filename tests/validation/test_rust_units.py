@@ -1225,6 +1225,17 @@ class TestDiskTests(unittest.TestCase):
         step = verdict.split("        id: verdict\n", 1)[1].split("      - name:", 1)[0]
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", step)
 
+    def test_the_merge_base_check_runs_tests_on_the_checkout_disk(self):
+        # The container's /tmp is an overlay that custody refuses, so a
+        # merge-base run there reports every custody test as failing on main.
+        workflow = (ROOT / ".forgejo/workflows/rust-units.yml").read_text()
+        baseline = workflow.split("\n  rust_units_baseline:\n", 1)[1].split("\n  gate:\n", 1)[0]
+        step = baseline.split("Run the failing tests at the merge-base and classify them", 1)[1]
+        step = step.split("      - name:", 1)[0]
+        scratch = step.index('TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"')
+        self.assertLess(scratch, step.index("export TMPDIR"))
+        self.assertLess(step.index("export TMPDIR"), step.index("cargo nextest run"))
+
     def test_the_shard_checks_the_disk_before_it_runs_a_test(self):
         with tempfile.TemporaryDirectory() as directory:
             plan = Path(directory) / "plan.json"

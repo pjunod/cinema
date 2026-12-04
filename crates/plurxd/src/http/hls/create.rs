@@ -641,20 +641,34 @@ pub(super) async fn prepare_adaptive_origin(
         ),
     };
     let claim = adaptive_retry::claim_original(state, context, claim, deadline).await?;
-    let result = tokio::time::timeout_at(
-        deadline,
-        prepare_claimed_adaptive_origin(
-            state,
-            claim.clone(),
-            funded,
-            quote.serving_generation,
+    let (result, outcome_recorded) =
+        adaptive_retry::tracking_remote_outcome(tokio::time::timeout_at(
             deadline,
-            purpose,
-        ),
-    )
-    .await;
+            prepare_claimed_adaptive_origin(
+                state,
+                claim.clone(),
+                funded,
+                quote.serving_generation,
+                deadline,
+                purpose,
+            ),
+        ))
+        .await;
+    let remote_owner = owner_node_id != state.node_id;
     match result {
-        Ok(Ok(prepared)) => Ok(prepared),
+        Ok(Ok(prepared)) => {
+            // A create counts its placement where it selects the worker; a
+            // deferred FEL upgrade selects it here.
+            if remote_owner && purpose == crate::media_sessions::AdaptivePreparePurpose::DeferredFel
+            {
+                crate::media_pool::record_remote_placement(
+                    crate::media_pool::RemotePlacementOutcome::Placed,
+                    owner_node_id,
+                    "",
+                );
+            }
+            Ok(prepared)
+        }
         failed => {
             let (error, may_retry) = match failed {
                 Ok(Err(AdaptivePrepareFailure::Retry(error))) => (error, true),
@@ -667,6 +681,18 @@ pub(super) async fn prepare_adaptive_origin(
                 ),
                 Ok(Ok(_)) => unreachable!("success handled above"),
             };
+            // Every remote failure counts once: the worker's typed refusals
+            // were classified where they arrived; anything else (an
+            // unreachable worker, an invalid answer, the deadline) is here.
+            if remote_owner && !outcome_recorded {
+                adaptive_retry::record_worker_failure(
+                    owner_node_id,
+                    match error.code() {
+                        Some(code) => code,
+                        None => "Prepare did not complete on the worker",
+                    },
+                );
+            }
             // No legacy fallback or new Claim until the SAME original row is
             // known fenced. Winner/unknown/deadline holds are returned intact.
             let cleanup_deadline = if owner_node_id == state.node_id {
@@ -818,10 +844,18 @@ async fn prepare_claimed_adaptive_origin(
                     continue;
                 }
                 if receipt.status != reqwest::StatusCode::OK {
-                    return Err(adaptive_retry::prepare_http_refusal(receipt.status));
+                    return Err(adaptive_retry::register_http_refusal(
+                        &owner_node_id,
+                        receipt.status,
+                        &receipt.body,
+                    ));
                 }
                 let receipt: crate::media_sessions::AdaptiveAttemptRegisteredV2 =
                     serde_json::from_slice(&receipt.body).map_err(|_| {
+                        adaptive_retry::record_worker_failure(
+                            &owner_node_id,
+                            "worker's registration receipt is invalid",
+                        );
                         AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
                             "adaptive original registration receipt is invalid".into(),
                         ))
@@ -832,6 +866,10 @@ async fn prepare_claimed_adaptive_origin(
                     || receipt.worker_instance_id != claim.worker_instance_id
                     || receipt.serving_generation != claim.serving_generation
                 {
+                    adaptive_retry::record_worker_failure(
+                        &owner_node_id,
+                        "worker's registration differs from the original attempt",
+                    );
                     return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
                         "adaptive registration differs from the original worker".into(),
                     )));
@@ -839,8 +877,10 @@ async fn prepare_claimed_adaptive_origin(
                 // O2 follows the actual ACK. W0 preceded that ACK, so fixing
                 // W0+floor(B_prepare-O2) can only shorten the original window.
                 // Strict original continuous health/epoch remains mandatory.
-                let allowance_ms = crate::media_pool::create_remote_grant(deadline)
-                    .map_err(adaptive_retry::original_grant_refusal)?;
+                let allowance_ms =
+                    crate::media_pool::create_remote_grant(deadline).map_err(|refusal| {
+                        adaptive_retry::original_grant_refusal(&owner_node_id, refusal)
+                    })?;
                 remote_grant = Some(
                     crate::media_sessions::AdaptiveAttemptPrepareControlV2::Grant {
                         version: crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
@@ -6489,6 +6529,22 @@ async fn create_with_purpose_attempt(
             && (exact_fel || adaptive_software_offers.contains(&candidate))
             && adaptive_quote.is_none()
         {
+            // A peer whose own admission cannot admit is passed over here;
+            // that is a refusal of remote placement, not a silent skip.
+            if candidate != state.node_id {
+                if let Some(admission) = state
+                    .media_pool
+                    .peer_admission(&candidate)
+                    .await
+                    .filter(|admission| !admission.can_admit)
+                {
+                    crate::media_pool::record_remote_placement(
+                        crate::media_pool::RemotePlacementOutcome::AdmissionRefused,
+                        &candidate,
+                        &crate::cluster_features::admission_detail(&admission),
+                    );
+                }
+            }
             last_error = Some(ApiError::ServiceUnavailable(format!(
                 "media worker {candidate} has no current adaptive admission quote"
             )));
@@ -6542,6 +6598,8 @@ async fn create_with_purpose_attempt(
                     if candidate != state.node_id {
                         crate::media_pool::record_remote_placement(
                             crate::media_pool::RemotePlacementOutcome::Placed,
+                            &candidate,
+                            "",
                         );
                     }
                     selection

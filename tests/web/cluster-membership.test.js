@@ -97,14 +97,26 @@ const BORROWED = [
   "devReadinessEvidence",
   "promoteNode",
   "clusterSettingsSection",
+  // Cluster features (docs/cluster/CLUSTER-FEATURE-VISIBILITY.md): the page
+  // composes their mounts, the placement row reads their evidence and the
+  // node drawer reads the node's admission.
+  "clusterFeatureClock",
+  "clusterFeatureNodeLabel",
+  "clusterFeatureDetailHtml",
+  "clusterFeaturesAlert",
+  "clusterFeaturesSection",
+  "clusterPlacementEvidenceNow",
+  "clusterPlacementChecks",
+  "clusterNodePlacementFact",
 ];
 
 // One sandbox per test so a mutation of ME or CLUSTER_REFUSAL cannot leak into
 // the next assertion.
-function sandbox({ isAdmin = true, refusal = null, token = null, expanded = [], open = [], clustered } = {}) {
+function sandbox({ isAdmin = true, refusal = null, token = null, expanded = [], open = [], clustered, data = {} } = {}) {
   const source = `
     const CLUSTER_OPS_RECEIVED_AT = new WeakMap();
-    const SERVER={cluster_enabled:${JSON.stringify(clustered)}},SETTINGS_DATA={};
+    const SERVER={cluster_enabled:${JSON.stringify(clustered)}},SETTINGS_DATA=${JSON.stringify(data)};
+    let CLUSTER_OPEN_FEATURES = [];
     let ME = ${JSON.stringify({ is_admin: isAdmin })};
     let CLUSTER_REFUSAL = ${JSON.stringify(refusal)};
     let CLUSTER_TOKEN = ${JSON.stringify(token)};
@@ -2799,7 +2811,8 @@ test("the Cluster tab is registered and dispatched", () => {
   assert.match(SHIPPED_UI, /if\(tab==="cluster"\)\s*return clusterPanel\(d\)/);
   // The active-tab manifest fetches this roster on first Cluster open; it is
   // absent from every other tab's dependency wave.
-  assert.match(SHIPPED_UI, /cluster:\{required:\["cluster"\],secondary:\["clusterOps","developerReadiness","settings"\]\}/);
+  assert.match(SHIPPED_UI, /cluster:\{required:\["cluster"\],secondary:\["clusterOps","clusterFeatures","developerReadiness","settings"\]\}/);
+  assert.match(SHIPPED_UI, /clusterFeatures:\(\)=>api\("\/cluster\/features"\)/);
   assert.match(SHIPPED_UI, /cluster:\(\)=>api\("\/cluster\/nodes"\)/);
   assert.match(SHIPPED_UI, /clusterOps:\(\)=>api\("\/cluster\/status",\{keepSessionOn401:true\}\)/);
   assert.equal(
@@ -2837,6 +2850,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
     [...called].sort(),
     [
       "/cluster/election",
+      "/cluster/features",
       "/cluster/jobs",
       "/cluster/jobs/<id>",
       "/cluster/jobs/<id>/cancel",
@@ -3726,6 +3740,10 @@ function tickHarness({ cluster, ops, now, clustered=true, manualRoster=false }) 
      const SERVER={cluster_enabled:${JSON.stringify(clustered)}};
      ${shippedSource("settingsClusterEnabled")}
      const cacheTrakt=(value)=>value;
+     // The feature report rides the status gate; it answers at once here so
+     // each test's own request accounting is the status's alone.
+     const SETTINGS_ENDPOINTS={clusterFeatures:async()=>({unsupported:true})};
+     const patchClusterFeatures=()=>{};
      const Date={now:clock};
      const performance={now:clock};
      const CLUSTER_OPS_RECEIVED_AT=new WeakMap();
@@ -4884,7 +4902,8 @@ test("late readiness redraws only the chips and their text, never a switch", () 
   const patch = new Function("document", "PlurxClusterPanel",
     `const SETTINGS_DATA={settings:{cluster_media_pool_ready:true}};
      ${["esc", "devReadinessRow", "devReadinessEvidence", "clusterSettingRows", "clusterBackupChecks", "clusterSettingChecks",
-        "clusterChecksChip", "clusterChecksMore", "patchClusterReadiness"].map(shippedSource).join("\n")}
+        "clusterChecksChip", "clusterChecksMore", "clusterPlacementEvidenceNow", "clusterPlacementChecks", "clusterFeatureClock",
+        "patchClusterReadiness"].map(shippedSource).join("\n")}
      return patchClusterReadiness;`)(document, PANEL);
   patch({ items: [{ id: "cluster_clock", requirements: [
     { id: "coverage", status: "met", evidence: "4 of 4 answered." }, { id: "ntp", status: "unobservable", evidence: "Not visible." }] }] });
@@ -5056,14 +5075,18 @@ test("open drawers are dropped when the operator leaves the section", async () =
       "shown", "tab",
       `let SETTINGS=null,TRAKT=null,TRAKT_EDIT=false,SETTINGS_DATA={},DV_SETTINGS_POLL_AT=0,CLUSTER_LOADED=true;
        let SETTINGS_PENDING_KEEP=null,SETTINGS_SHOWN_TAB=shown,LIB_DRAWER=null,USER_DRAWER=null,DEVICE_DRAWER=null;
-       let CLUSTER_OPEN_NODES=["node-2"],PAGE_RENDER_GENERATION=1;
+       let CLUSTER_OPEN_NODES=["node-2"],CLUSTER_OPEN_FEATURES=["remote_placement"],PAGE_RENDER_GENERATION=1;
        const SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
        const ME={is_admin:true},location={hash:"#/settings/"+tab},localStorage={setItem(){}};
        const settingsTab=()=>tab,captureSettingsMounts=()=>null,forgetJoinToken=()=>{};
        const layoutChrome=()=>{},settingsShell=()=>"",setPagePhase=()=>{},setPageTimer=()=>{};
        const loadSettingsTab=async()=>false,settingsClusterEnabled=()=>true;
        ${shippedSource("viewSettings")}
-       return async(reset)=>{await viewSettings(1,reset);return CLUSTER_OPEN_NODES;};`,
+       return async(reset)=>{await viewSettings(1,reset);
+         // Open feature rows follow the same rule as open drawers.
+         if(JSON.stringify(CLUSTER_OPEN_FEATURES)!==JSON.stringify(CLUSTER_OPEN_NODES.length?["remote_placement"]:[]))
+           throw new Error("open feature rows did not follow open drawers");
+         return CLUSTER_OPEN_NODES;};`,
     )(shown, tab);
     return view(reset);
   };

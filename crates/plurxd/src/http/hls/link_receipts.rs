@@ -2604,6 +2604,29 @@ mod tests {
         assert!(row.negative_claimed);
     }
 
+    /// Establish the process-wide FFmpeg identities a serving daemon already
+    /// holds before any viewer asks for a Decision.
+    ///
+    /// The catalog lists the Remux row only once the source, the executable
+    /// and the engine are attested, all inside its 2 s interactive deadline.
+    /// Boot captures the executable and probes the Dolby Vision bitstream
+    /// filter, and the analysis worker attests the engine (`ffmpeg -version`,
+    /// the dependency report and a hash of every loaded object) long before a
+    /// viewer arrives. nextest runs each test in a fresh process, so without
+    /// this the fixture's first Decision paid all of that one-time work
+    /// against the catalog deadline; on a loaded CI container it ran out
+    /// before the Remux row existed and no candidate was selected.
+    async fn attest_process_media_engine() {
+        plurx_core::testfixtures::require_ffmpeg();
+        crate::ffmpeg::has_dovi_rpu().await;
+        crate::ffmpeg::EncodedExecutable::capture()
+            .await
+            .expect("fixture FFmpeg executable attests");
+        crate::ffmpeg::EncodedEngine::capture(None)
+            .await
+            .expect("fixture FFmpeg engine attests");
+    }
+
     async fn actual_intake_state() -> (
         AppState,
         plurx_core::domain::User,
@@ -2611,6 +2634,7 @@ mod tests {
         tempfile::TempDir,
     ) {
         use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+        attest_process_media_engine().await;
         let root = crate::test_tempdir().expect("private fixture");
         let path = root.path().join("source.mp4");
         std::fs::write(&path, vec![0_u8; 4096]).expect("physical source identity");

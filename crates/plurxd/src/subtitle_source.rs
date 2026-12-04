@@ -927,44 +927,52 @@ pub(crate) async fn hydrate_from_peers(
     });
     let deadline = tokio::time::Instant::now() + peer_budget;
     let source_attestation = &attested.observation.source_sha256;
-    let requests = rows.into_iter().filter_map(|row| {
-        if row.ordinal != ordinal
-            || row.format != format.publication_name()
-            || row.verdict != "kept"
-            || &row.source_attestation != source_attestation
-            || row.bytes <= 0
-            || row.bytes as u64 > MAX_TRACK_BYTES
-        {
-            return None;
-        }
-        let base = reachable.get(&row.node_id)?;
-        let path = &path;
-        Some(async move {
-            let response = transport
-                .request(
-                    &row.node_id,
-                    base,
-                    reqwest::Method::GET,
-                    path,
-                    Vec::new(),
-                    deadline,
-                    MAX_TRACK_BYTES as usize,
-                    PeerAuthMode::ExactRequest,
-                )
-                .await;
-            let Ok(response) = response else { return None };
-            match peer_artifact_verdict(&row, &response) {
-                PeerArtifactVerdict::Forget => {
-                    // A stale-row cleanup waits only inside this candidate;
-                    // the other holder futures continue to make progress.
-                    forget_stale_publication(catalog, &row).await;
-                    None
-                }
-                PeerArtifactVerdict::Skip => None,
-                PeerArtifactVerdict::Accept => Some((row, response.body)),
+    let requests: Vec<_> = rows
+        .into_iter()
+        .filter_map(|row| {
+            if row.ordinal != ordinal
+                || row.format != format.publication_name()
+                || row.verdict != "kept"
+                || &row.source_attestation != source_attestation
+                || row.bytes <= 0
+                || row.bytes as u64 > MAX_TRACK_BYTES
+            {
+                return None;
             }
+            let base = reachable.get(&row.node_id)?;
+            let path = &path;
+            Some(async move {
+                let response = transport
+                    .request(
+                        &row.node_id,
+                        base,
+                        reqwest::Method::GET,
+                        path,
+                        Vec::new(),
+                        deadline,
+                        MAX_TRACK_BYTES as usize,
+                        PeerAuthMode::ExactRequest,
+                    )
+                    .await;
+                let Ok(response) = response else { return None };
+                match peer_artifact_verdict(&row, &response) {
+                    PeerArtifactVerdict::Forget => {
+                        // A stale-row cleanup waits only inside this candidate;
+                        // the other holder futures continue to make progress.
+                        forget_stale_publication(catalog, &row).await;
+                        None
+                    }
+                    PeerArtifactVerdict::Skip => None,
+                    PeerArtifactVerdict::Accept => Some((row, response.body)),
+                }
+            })
         })
-    });
+        .collect();
+    // With no holder to ask, the feature did not run: nothing to count.
+    let asked = requests.len();
+    if asked == 0 {
+        return false;
+    }
     let responses = crate::cluster::calls::race_holders(requests, deadline);
     futures_util::pin_mut!(responses);
     while let Some(candidate) = responses.next().await {
@@ -978,9 +986,20 @@ pub(crate) async fn hydrate_from_peers(
             crate::telemetry::record_subtitle_source(
                 crate::telemetry::SubtitleSourceMetric::LookupHydrated,
             );
+            crate::cluster_features::record_peer(
+                crate::cluster_features::Feature::SharedSubtitles,
+                crate::cluster_features::Reason::Served,
+                "",
+                &row.node_id,
+            );
             return true;
         }
     }
+    crate::cluster_features::record(
+        crate::cluster_features::Feature::SharedSubtitles,
+        crate::cluster_features::Reason::Failed,
+        &format!("no holder of {asked} served a valid subtitle track"),
+    );
     false
 }
 

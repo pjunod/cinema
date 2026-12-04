@@ -1251,6 +1251,11 @@ unmeasured here; both need hardware this milestone did not run on. And
 `local_active_sessions` counts transcode and remux sessions only, so it is a
 drain signal for those and not for direct play.
 
+**Follow-up:** the Settings surface this section did not deliver is specified in
+[CLUSTER-FEATURE-VISIBILITY.md](CLUSTER-FEATURE-VISIBILITY.md): a cluster feature
+registry, per-node outcome counters, `GET /api/v1/cluster/features`, activity
+roles and an admission-capacity card.
+
 ## 9. Failure behavior — degraded must remain correct
 
 | Failure | Required behavior | Forbidden behavior |

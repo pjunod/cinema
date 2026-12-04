@@ -142,9 +142,13 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # prints one report frame per batch from the executors' checked results; validation/fanout/**
 # joins every crate's key. Without the variable every command, filter, image and bound is
 # unchanged, and a fan-out log still yields exactly its report frames.
+# rust-units.yml re-reviewed: the merge-base check of failures now gives its tests a temp
+# directory on the checkout's filesystem, as the shards do (rust_units.py above), instead of
+# the container overlay that resource custody refuses; its nextest command, filters, image
+# and bounds are unchanged.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': '27b3ea222d934c88111eacf862ba9e73e16837e1882e451cd388f8426793185c',
+ '.github/workflows/rust-units.yml': '4a35d81caab9f1f98974bd94648e40869fbcd744c9bd9c85aff2406688e45e30',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
  'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
