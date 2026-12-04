@@ -3986,6 +3986,89 @@ mod tests {
         );
     }
 
+    /// The served session — `init.mp4` then every media segment in playlist
+    /// order — as one fragmented stream.
+    fn served_stream(dir: &Path) -> Vec<u8> {
+        let mut bytes = std::fs::read(dir.join("init.mp4")).expect("init.mp4");
+        let playlist = std::fs::read_to_string(dir.join("index.m3u8")).expect("index.m3u8");
+        let segments: Vec<&str> = playlist
+            .lines()
+            .filter(|line| line.ends_with(".m4s"))
+            .collect();
+        assert!(!segments.is_empty(), "a media segment");
+        for name in segments {
+            bytes.extend(std::fs::read(dir.join(name)).expect("segment"));
+        }
+        bytes
+    }
+
+    /// HLS copy, Dolby Vision preserved: every served sample's RPU carries
+    /// the source's extension blocks — the SYNTHETIC vector's L15, L18,
+    /// extended L11 and level 200 included — identical and in order.
+    #[tokio::test]
+    async fn an_hls_copy_session_keeps_every_extension_block() {
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &hevc_source(Some("dolby_vision")),
+            plurx_core::transcode::CopyVideoOptions::new(true, true),
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        let frames = plurx_core::testfixtures::assert_dv_blocks_kept(
+            "HLS copy",
+            &source,
+            &served_stream(dir.path()),
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+        assert_eq!(
+            frames,
+            plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+                .expect("source")
+                .len(),
+            "every source frame is served"
+        );
+    }
+
+    /// A converting HLS session (Profile 7 FEL → 8.1) keeps the blocks it
+    /// has no reading for in every served RPU.
+    #[tokio::test]
+    async fn a_converting_hls_session_keeps_unread_extension_blocks() {
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        let (media, video) = converting();
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &media,
+            video,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        let frames = plurx_core::testfixtures::assert_dv_blocks_kept(
+            "HLS copy, converted to 8.1",
+            &source,
+            &served_stream(dir.path()),
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Unread,
+        );
+        assert_eq!(
+            frames,
+            plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+                .expect("source")
+                .len()
+        );
+    }
+
     /// The brand also goes when the record was never ours to remove.
     ///
     /// The other half of the same contradiction, and it needs its own session

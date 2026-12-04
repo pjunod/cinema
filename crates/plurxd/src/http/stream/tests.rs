@@ -3349,3 +3349,122 @@ async fn queued_media_frame_keeps_original_protection_after_body_drop() {
         "all original egress aliases have closed"
     );
 }
+
+/// Direct play, ranged the way a player fetches: the file as reassembled from
+/// its byte ranges carries every source RPU's extension blocks — the
+/// SYNTHETIC vector's L15, L18, extended L11 and level 200 included —
+/// identical and in order.
+#[tokio::test]
+async fn direct_play_ranges_keep_every_extension_block() {
+    let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
+    let directory = crate::test_tempdir().expect("temporary raw files");
+    let path = directory.path().join("SYNTHETIC-cm4plus-p81.mp4");
+    tokio::fs::write(&path, &source).await.expect("fixture");
+    let len = source.len();
+    let get = |range: Option<String>| {
+        let path = path.clone();
+        async move {
+            let headers = range.as_deref().map(headers_with_range).unwrap_or_default();
+            let response = serve_file_range(&path, &headers, &Method::GET, None)
+                .await
+                .expect("range response");
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("read response")
+                .to_vec()
+        }
+    };
+
+    let whole = get(None).await;
+    // A start, a middle window that cuts through boxes, and an open tail.
+    let (a, b) = (len / 3, 2 * len / 3);
+    let mut ranged = get(Some(format!("bytes=0-{}", a - 1))).await;
+    ranged.extend(get(Some(format!("bytes={a}-{}", b - 1))).await);
+    ranged.extend(get(Some(format!("bytes={b}-"))).await);
+    for (route, delivered) in [("direct play", &whole), ("direct play, ranged", &ranged)] {
+        assert_eq!(delivered.as_slice(), source.as_slice(), "{route}");
+        plurx_core::testfixtures::assert_dv_blocks_kept(
+            route,
+            &source,
+            delivered,
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+    }
+}
+
+/// Progressive remux (ffmpeg stream copy with Dolby Vision preserved), from
+/// the start and from a seek: every delivered RPU carries its source frame's
+/// extension blocks — the SYNTHETIC vector's L15, L18, extended L11 and
+/// level 200 included — identical and in order.
+#[test]
+fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
+    use plurx_core::fmp4::{FragmentReader, Unit};
+    use std::process::Command;
+
+    plurx_core::testfixtures::require_ffmpeg();
+    let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
+    let mut reader = FragmentReader::new();
+    reader.push(&source);
+    let Some(Unit::Init(init)) = reader.next_unit().expect("source init") else {
+        panic!("the vector begins with an init");
+    };
+    let timescale = init.video().expect("video").timescale;
+    let frames = plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+        .expect("source blocks")
+        .len();
+
+    let base = crate::test_tempdir().expect("progressive scratch");
+    let input = base.path().join("SYNTHETIC-cm4plus-p81.mp4");
+    std::fs::write(&input, &source).expect("write vector");
+    let mut media = hevc_file(Some("dolby_vision"));
+    media.path = input.clone();
+    media.dolby_vision.profile = Some(8);
+    media.dolby_vision.level = Some(6);
+    media.dolby_vision.bl_compat_id = Some(1);
+    media.dolby_vision.el_present = Some(false);
+    media.dolby_vision.rpu_present = Some(true);
+
+    for (route, start) in [
+        ("progressive remux", 0.0),
+        ("progressive remux, seek", 0.05),
+    ] {
+        let output = base.path().join(format!("progressive-{start}.mp4"));
+        let mut command = Command::new(crate::ffmpeg::ffmpeg_bin());
+        command
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args(plurx_core::transcode::copy_input_seek_args(start))
+            .arg("-i")
+            .arg(&input)
+            .args(["-map", "0:V:0?", "-an", "-sn", "-c:v", "copy"])
+            .args(progressive_hevc_copy_args(&media, false, true, false))
+            .args([
+                "-avoid_negative_ts",
+                "make_zero",
+                "-video_track_timescale",
+                &timescale.to_string(),
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof+delay_moov",
+                "-f",
+                "mp4",
+            ])
+            .arg(&output);
+        let result = command.output().expect("run progressive mux");
+        assert!(
+            result.status.success(),
+            "{route}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let delivered = std::fs::read(&output).expect("progressive output");
+        let compared = plurx_core::testfixtures::assert_dv_blocks_kept(
+            route,
+            &source,
+            &delivered,
+            None,
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+        // A copy seek lands on the keyframe at or before the request, and
+        // this vector has one, so both runs deliver every frame.
+        assert_eq!(compared, frames, "{route}");
+    }
+}
