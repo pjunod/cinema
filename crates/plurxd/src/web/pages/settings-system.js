@@ -267,6 +267,9 @@ async function remeasureStorage(btn){
     if(node_id&&SETTINGS_DATA?.sys?.node_id===node_id){
       SETTINGS_DATA.sys.storage=st;
       replaceSystemCard("system-storage-card",systemStorageCard(SETTINGS_DATA.sys));
+      // A measurement asked for from the one-line card opens the table it produced.
+      const table=document.getElementById("system-storage");
+      if(table&&btn.closest&&!btn.closest("details"))table.setAttribute("open","");
     }
   }catch(e){ toast(e.message); btn.disabled=false; btn.textContent=was; }
 }
@@ -528,9 +531,9 @@ function resourceBytes(value){
 function resourceKnownBytes(metric){
   return metric&&metric.state==="known"?resourceBytes(Number(metric.value)):resourceMetric(metric);
 }
-function resourcePlural(value,word){
+function resourcePlural(value,word,plural=`${word}s`){
   const count=resourceCount(value);
-  return count===null?`${resourceUnknown()} ${word}s`:`${count.toLocaleString("en-US")} ${word}${count===1?"":"s"}`;
+  return count===null?`${resourceUnknown()} ${plural}`:`${count.toLocaleString("en-US")} ${count===1?word:plural}`;
 }
 // Copy cleanup holds: the exact reserved units, without rounding away a small
 // nonzero charge. The readable size is a secondary hint, never the value.
@@ -562,7 +565,7 @@ function resourceReservationsRow(owner){
   const state=`${summary}${custody===true?' · <span class="system-warn">custody unresolved</span>':""}`;
   const latestText=latest?(()=>{
     const cpu=Number(latest.summary&&latest.summary.max_cpu_ns_per_unit);
-    return `${esc(latest.phase)} · ${Number.isFinite(cpu)?`${esc((cpu/1e9).toFixed(2))} CPU-seconds per segment`:resourceUnknown()} · ${resourceBytes(latest.summary&&latest.summary.max_observed_resident_bytes)} resident · sampled ${resourceMetric(latest.age_ms,value=>`${admissionAge(Number(value))} ago`)}`;
+    return `${esc(latest.phase)} · ${Number.isFinite(cpu)?`${esc((cpu/1e9).toFixed(2))} CPU-seconds per segment`:resourceUnknown()} · ${resourceBytes(latest.summary&&latest.summary.max_observed_resident_bytes)} resident · sampled ${admissionKnown(latest.age_ms)===null?resourceUnknown(latest.age_ms&&latest.age_ms.value):`${esc(admissionAge(admissionKnown(latest.age_ms)))} ago`}`;
   })():null;
   const accounting=ledger?[
     ["Held",held===null?resourceUnknown():esc(held.toLocaleString("en-US"))],
@@ -578,7 +581,7 @@ function resourceReservationsRow(owner){
       :plan===null?["Planning work","Unavailable; no empty inventory is implied"]:null,
     Array.isArray(cleanup)&&!cleanup.length?["Copy cleanup","None held"]:null,
     ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held, and blocks competing startup work':custody===false?"Nothing unreconciled":"Unknown"],
-    ["Service history",history?`${esc(history.classes)} classes · ${esc(history.recent_classes)} recent · ${esc(history.storage)}`:"Unknown"],
+    ["Service history",history?`${resourcePlural(history.classes,"class","classes")} · ${resourceCount(history.recent_classes)===null?resourceUnknown():esc(history.recent_classes)} recent · ${history.storage?esc(history.storage):resourceUnknown()}`:"Unknown"],
     latest?["Latest sample",latestText]:history?["Latest sample","None recorded"]:null,
   ]);
   return resourceRow('data-resource="reservations"',"Reservations",state,held?"":"muted",
@@ -616,7 +619,8 @@ function systemResourcesStatus(sys){
   const unknownKeys=[...unknown.map(dim=>dim.key),...clusterUnknown];
   const names=unknownKeys.map(key=>ADMISSION_LABELS[key]);
   const refusal=unknownKeys.length?`${names.join(", ")} unknown`:fenced?"paused after an overage":exhausted.length?`${exhausted.map(dim=>ADMISSION_LABELS[dim.key]).join(", ")} exhausted`:clusterSays?"reported by the cluster":"";
-  const age=admissionKnown(ledger.capacity_observation_age_ms), old=age!==null&&age>1000;
+  // An unknown sample age is not a fresh sample either.
+  const age=admissionKnown(ledger.capacity_observation_age_ms), old=age===null||age>1000;
   const verdict=refusal?head(`Cannot admit · ${esc(refusal)}`,"system-bad"):old?head("Admitting at last sample","muted"):head("✓ Admitting new work","system-good");
   const refusals=cluster&&cluster.refusals?`<p id="system-admission-refusals">${admissionRefusalsHtml(cluster.refusals)}</p>`:"";
   const notice=(title,body)=>`<div class="system-attention system-resource-notice" role="status"><strong>${esc(title)}</strong>${body}${refusals}</div>`;
@@ -630,7 +634,7 @@ function systemResourcesStatus(sys){
     return resourceRow(`data-admission-dimension="${dim.key}"`,dim.name,esc(dim.ceiling),bad?"system-bad":"",
       resourceKv([[dim.known?"Measured from":"Why",esc(dim.source)],[bad?"Refused meanwhile":"Used by",esc(bad?admissionBlocked([dim.key]).join(" · "):ADMISSION_USED_BY[dim.key])]]));
   }).join("");
-  const sampled=age===null?"":age<1000?`Sampled ${esc(admissionAge(age))} ago.`:`Sampled ${esc(admissionAge(age))} ago${old?"; the node reads these again before each admission, so an idle node shows its last sample":""}.`;
+  const sampled=age===null?"Sample age unknown; the node reads these again before each admission.":age<1000?`Sampled ${esc(admissionAge(age))} ago.`:`Sampled ${esc(admissionAge(age))} ago${old?"; the node reads these again before each admission, so an idle node shows its last sample":""}.`;
   return {head:verdict,facts:facts(`${warning}<div class="system-resource-rows">${rows}${ownership}</div>`,sampled)};
 }
 // The two limits, in their own mount inside the card. Only changed choices
@@ -855,7 +859,7 @@ function httpsSettingsCard(value,error){
     :desired.enabled?["Turns on at next restart","system-warn"]:["",""];
   const shown=desired.enabled||active.enabled;
   const toggle=`<input id="https-enabled" type="checkbox" aria-label="Use HTTPS for connections to this node"${desired.enabled?" checked":""}${locked("enabled")}>`;
-  const title=shown?`<label class="system-heading system-https-head"><h2>HTTPS</h2><span class="system-https-state"><span class="system-small ${stateTone}">${stateText}</span>${toggle}</span></label>`
+  const title=shown?`<div class="system-heading"><h2><label class="system-https-head" for="https-enabled">HTTPS</label></h2><span class="system-https-state"><span class="system-small ${stateTone}">${stateText}</span>${toggle}</span></div>`
     :`<label class="system-flatrow system-https-head"><span>HTTPS</span>${toggle}</label>`;
   const date=seconds=>new Date(seconds*1000).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric",timeZone:"UTC"});
   const describe=config=>`${config.enabled?"On":"Off"} · port ${esc(config.port)} · ${config.cert_file?`<code>${esc(config.cert_file)}</code> · <code>${esc(config.key_file)}</code>`:`self-signed for ${esc((config.sans||[]).join(", "))}`}`;

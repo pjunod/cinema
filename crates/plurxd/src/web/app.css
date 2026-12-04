@@ -4201,7 +4201,7 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .system-storage-body{padding:0 0 15px}.system-storage-body table{margin-top:0}.system-storage-body td:first-child{overflow-wrap:anywhere}.system-storage-body td .system-small{margin-top:2px}
 .system-storage-body .system-runline button{flex:none}
 .system-https{overflow-wrap:anywhere}
-.system-https-head{cursor:pointer;margin:0;color:var(--text)}.system-https-head input[type=checkbox]{width:18px;height:18px;min-width:0;margin:0;flex:none;accent-color:var(--accent)}
+.system-https-head{cursor:pointer;margin:0;color:var(--text);font:inherit}#https-enabled{width:18px;height:18px;min-width:0;margin:0;flex:none;accent-color:var(--accent);cursor:pointer}
 .system-https-state{display:flex;align-items:center;gap:12px}
 .system-https .err:empty{display:none}.system-https .err{margin:9px 0 0}
 .system-https-config{padding-bottom:4px}.system-https-save{margin-top:11px}.system-https-actions{display:flex;gap:8px}

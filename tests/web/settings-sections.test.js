@@ -2359,6 +2359,8 @@ test("HTTPS card keeps exact node revision, env ownership, public facts and a to
   assert.match(render(value),/onclick="downloadHttpsCertificate\(this\)">Download the public certificate chain/);
   assert.match(render(value),/unverified HTTPS address/);
   assert.match(render(value),/On · restart to apply saved changes/);
+  assert.match(render(value),/<div class="system-heading"><h2><label class="system-https-head" for="https-enabled">HTTPS<\/label><\/h2>/,"the switch's label is the name, not the whole header");
+  assert.doesNotMatch(render(value),/<label[^>]*>\s*<h2/,"a label never wraps a heading");
 });
 
 test("HTTPS while off is the name and its switch, and still shows its environment lock and error mount",()=>{

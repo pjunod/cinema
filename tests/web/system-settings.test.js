@@ -214,6 +214,15 @@ test('Storage stays one line for one plain location and expands into a table onl
   sys.storage.mounts.pop();
   assert.match(h.systemStorageCard(sys),/>2 locations · slowest 356 Mb\/s</);
 });
+test('Measuring from the one-line Storage card opens the table it produced',async()=>{
+  const sys=fixture('linux'),data={sys};
+  const table={attrs:{},setAttribute(name){this.attrs[name]=true;}};
+  const card={querySelectorAll:()=>[],set outerHTML(html){assert.match(html,/<details id="system-storage">/);}};
+  const document={getElementById:id=>id==='system-storage-card'?card:id==='system-storage'?table:null};
+  const h=harness({SETTINGS_DATA:data,document,api:async()=>({ran:true,mounts:[{roots:['/a'],read_bps:1e8},{roots:['/b'],read_bps:2e8}]}),toast:()=>{}});
+  await h.remeasureStorage({textContent:'Measure',disabled:false,closest:()=>null});
+  assert.equal(table.attrs.open,true);
+});
 test('Storage remeasurement preserves open details and unsaved preference and rejects a different node',async()=>{
   const sys=fixture('macos'),data={sys},preference={value:'software'};
   const storage={ran:true,mounts:[]};
@@ -392,6 +401,21 @@ test('An old sample is not shown as a green verdict',()=>{
   assert.match(html,/Sampled 10 min ago; the node reads these again before each admission/);
   assert.doesNotMatch(html,/system-good|✓/);
   assert.match(h.systemResourcesCard(admissionSys(),null),/Sampled 0 s ago\.<\/p>/);
+});
+test('An unknown sample age is not a green verdict either',()=>{
+  const h=harness();
+  for(const age of [unknown('stale'),undefined,known(-1)]){
+    const sys=admissionSys();sys.resource_ownership.accounting.capacity_observation_age_ms=age;
+    const html=h.systemResourcesCard(sys,null);
+    assert.match(verdictOf(html),/Admitting at last sample/,JSON.stringify(age));
+    assert.doesNotMatch(html,/✓|system-good/);
+    assert.match(html,/Sample age unknown/);
+  }
+  const sys=admissionSys();
+  sys.resource_ownership.history={classes:2,recent_classes:null,latest:{phase:'steady',summary:{},age_ms:known('soon')}};
+  const html=h.systemResourcesCard(sys,null);
+  assert.match(html,/2 classes · <span class="system-warn">Unknown<\/span> recent · <span class="system-warn">Unknown<\/span>/);
+  assert.doesNotMatch(html,/NaN|undefined/);
 });
 test('Resources claims no capacity without a ledger and is one muted line on macOS',()=>{
   const h=harness();
