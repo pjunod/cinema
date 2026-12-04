@@ -326,6 +326,7 @@ pub(super) fn valid_start_request() -> RemoteStartRequest {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -696,11 +697,48 @@ fn rolling_split_layout_is_bound_to_the_issued_master_and_durable_takeover() {
 }
 
 #[test]
+fn remote_start_hdr10plus_report_matches_the_exact_session() {
+    let mut start = valid_start_response();
+    start.vod = false;
+    start.control_lease_timeout_ms = crate::playback_control::ROLLING_LEASE_TIMEOUT_MS;
+    start.kind = SessionKind::Copy {
+        aac: false,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    start.encoder = "copy".into();
+    start.hdr10plus_carried = Some(true);
+    start.hdr10plus_generated = Some(true);
+    let header = start.hdr10plus_header().expect("owner report");
+    let body = serde_json::to_vec(&start).expect("legacy body");
+    for (report, expected) in [
+        (Some(header), Some(true)),
+        (Some("other:generated".into()), None),
+        (None, None),
+    ] {
+        let decoded = decode_remote_start_response(PeerResponse {
+            dv_processing_header: None,
+            processing_skip_header: None,
+            hdr10plus_header: report,
+            enhancement_status_header: None,
+            clock_timing: None,
+            status: reqwest::StatusCode::CREATED,
+            body: body.clone(),
+        })
+        .expect("valid Start body");
+        assert_eq!(decoded.info.hdr10plus_generated, expected);
+        assert_eq!(decoded.info.hdr10plus_carried, expected);
+    }
+}
+
+#[test]
 fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let body = serde_json::to_vec(&valid_start_response()).expect("start response JSON");
     let created = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        hdr10plus_header: None,
         enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::CREATED,
@@ -716,6 +754,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let recovered = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        hdr10plus_header: None,
         enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::ALREADY_REPORTED,
@@ -734,6 +773,7 @@ fn remote_start_status_carries_created_ownership_and_legacy_is_conservative() {
     let legacy = decode_remote_start_response(crate::http::peer_transport::PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        hdr10plus_header: None,
         enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::OK,
@@ -1814,6 +1854,7 @@ fn a_route_the_takeover_path_can_never_accept_is_unrecoverable() {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -1973,6 +2014,7 @@ fn the_takeover_recipe_validator_refuses_vod() {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -3438,6 +3480,7 @@ fn owner_answer(status: u16, body: &[u8]) -> PeerResponse {
     PeerResponse {
         dv_processing_header: None,
         processing_skip_header: None,
+        hdr10plus_header: None,
         enhancement_status_header: None,
         clock_timing: None,
         status: reqwest::StatusCode::from_u16(status).expect("status"),
@@ -4773,6 +4816,7 @@ async fn terminal_control_relay_accepts_and_replays_the_exact_ended_response() {
             PeerResponse {
                 dv_processing_header: None,
                 processing_skip_header: None,
+                hdr10plus_header: None,
                 enhancement_status_header: None,
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
@@ -4805,6 +4849,7 @@ async fn processing_owner_header_preserves_old_control_body_and_refuses_wrong_in
             PeerResponse {
                 dv_processing_header: Some(header),
                 processing_skip_header: None,
+                hdr10plus_header: None,
                 enhancement_status_header: None,
                 clock_timing: None,
                 status: reqwest::StatusCode::OK,
@@ -5139,6 +5184,7 @@ async fn skipped_processing_owner_reason_survives_relay_only_for_its_generation(
                 "reason": "the title is being measured"})
                     .to_string(),
                 ),
+                hdr10plus_header: None,
                 enhancement_status_header: Some(
                     serde_json::json!({"generation": generation, "stage": "qualifying",
                 "blocking": {"type": "job", "kind": "dv_title_scan", "file_id": 7}})

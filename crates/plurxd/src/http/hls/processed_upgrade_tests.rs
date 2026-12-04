@@ -13,6 +13,7 @@ pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         retain_output: None,
         dv_refit_digest: None,
         vod_only: false,
