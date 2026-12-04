@@ -456,7 +456,14 @@ fn can_admit_is_the_ledgers_evidence_rule_for_an_adaptive_reservation() {
     capacity.tuner_slots = unknown;
     assert!(NodeAdmission::from_capacity(&capacity).can_admit);
     // Every measured dimension is: the producer and the segments it writes.
-    for label in ["cpu", "memory", "handles", "processes", "kernel_tasks", "scratch"] {
+    for label in [
+        "cpu",
+        "memory",
+        "handles",
+        "processes",
+        "kernel_tasks",
+        "scratch",
+    ] {
         let mut capacity = known();
         match label {
             "cpu" => capacity.cpu_ns_per_second = unknown,
@@ -479,6 +486,13 @@ fn a_node_off_linux_reports_no_admission_verdict() {
     let capacity = plurx_core::adaptive_resources::ResourceCapacity::default();
     assert_eq!(admission_verdict(false, Ok(&capacity)), None);
     assert_eq!(admission_verdict(false, Err(())), None);
-    assert!(!admission_verdict(true, Ok(&capacity)).expect("linux").can_admit);
-    assert_eq!(admission_verdict(true, Err(())), Some(NodeAdmission::default()));
+    assert!(
+        !admission_verdict(true, Ok(&capacity))
+            .expect("linux")
+            .can_admit
+    );
+    assert_eq!(
+        admission_verdict(true, Err(())),
+        Some(NodeAdmission::default())
+    );
 }
