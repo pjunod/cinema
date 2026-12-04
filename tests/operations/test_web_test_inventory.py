@@ -42,7 +42,7 @@ UNGATED_BROWSER_FIXTURES = {
     "tests/web/media-preparation.browser.cjs",
     "tests/web/watch-and-browse.browser.cjs",
 }
-FAST_LANE = ".github/workflows/main-fast-lane.yml"
+FAST_LANE = ".forgejo/workflows/main-fast-lane.yml"
 WEB_JOB = "web_compile"
 
 # Make's recipe prefixes: `@` silences, `-` ignores errors, `+` forces. Make
@@ -110,7 +110,8 @@ def expanded_web_commands(text: str) -> str:
 
 def workflow_commands() -> str:
     """Every non-comment line of every workflow and local action."""
-    files = sorted((ROOT / ".github" / "workflows").glob("*.yml")) + sorted(
+    files = sorted(path for directory in (".forgejo", ".github")
+                   for path in (ROOT / directory / "workflows").glob("*.yml")) + sorted(
         (ROOT / ".github" / "actions").glob("**/*.yml")
     )
     return expanded_web_commands("\n".join(

@@ -156,7 +156,7 @@ CI passes the tag name automatically when it publishes an image.
 
 Releases are cut **weekly, by a scheduled run** — the cadence Paul
 chose on 2026-09-23 ([LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md](ci/LEDGER-TEXT-CONTRACTS-AND-RELEASE-TAGS.md)
-§3.5 option (a)). `.github/workflows/release-readiness.yml` runs every Monday
+§3.5 option (a)). `.forgejo/workflows/release-readiness.yml` runs every Monday
 at 06:00 UTC and starts from `main`'s tip:
 
 - `scripts/release-cut --pending` asks whether a release is waiting: the

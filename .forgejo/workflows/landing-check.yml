@@ -1,6 +1,5 @@
 name: landing check
 
-# Forgejo reads the repository's existing .github/workflows directory.
 # No path filter: every push to main is judged, whatever it changed.
 #
 # `make history-check` in ci.yml reads a corrective pull request's

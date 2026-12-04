@@ -863,7 +863,7 @@ jobs:
       (needs.scope.outputs.execution_mode == 'accelerated' ||
        needs.scope.outputs.execution_mode == 'official-image' ||
        needs.scope.outputs.execution_mode == 'promotion') )
-    uses: ./.github/workflows/store-shards.yml
+    uses: ./.forgejo/workflows/store-shards.yml
     with:
       execution-mode: ${{ needs.scope.outputs.execution_mode }}
       measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
@@ -881,7 +881,7 @@ jobs:
       github.server_url != 'https://github.com' && (
       needs.scope.outputs.cluster_auth == 'true' &&
       needs.scope.outputs.execution_mode == 'shadow' )
-    uses: ./.github/workflows/store-shards.yml
+    uses: ./.forgejo/workflows/store-shards.yml
     with:
       execution-mode: shadow
     secrets:

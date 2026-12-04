@@ -34,8 +34,8 @@ excluded_crates = ["plurx-cluster-check"]
 # image digest (in the workflow). A change here re-keys every crate.
 harness = [
     ".config/nextest.toml",
-    ".github/workflows/rust-units.yml",
-    ".github/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/rust-units.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
     ".github/actions/ffmpeg/**",
     ".github/actions/rust-native-deps/**",
     "validation/rust_units.py",
@@ -45,6 +45,7 @@ harness = [
 exempt = [
     "**/*.md",
     ".github/**",
+    ".forgejo/**",
     ".ignore",
     "Dockerfile*",
     "LICENSE*",

@@ -16,7 +16,7 @@ import zipfile
 
 from validation import mirror_guard
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, journal_key,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, journal_key,
     reason, terminal_status,
 )
 from validation.python_unit_receipts import IntegrityError, atomic_json, bounded_json, positive, require
@@ -75,8 +75,8 @@ def job_block(workflow, name):
 
 
 def producer(commit, current):
-    old = mirror_guard.strip(git('show', commit + ':' + WORKFLOW))
-    now = mirror_guard.strip(git('show', current + ':' + WORKFLOW))
+    old = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
     require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')
