@@ -714,7 +714,7 @@ class EvidenceWorkflowCase(unittest.TestCase):
             "private fun settleCommitOnFirstFrame", 1
         )[0]
         self.assertIn("successorReady = hold.isReady", poll)
-        self.assertIn("successorFilmMs = successorFilmPositionMs(originMs, successor.currentPosition)", poll)
+        self.assertIn("successorFilmMs = preparedFilmPositionMs(successor, originMs, successor.currentPosition)", poll)
         self.assertIn("is RendezvousHold.Step.Commit ->", poll)
         self.assertIn("successor.seekTo", poll)
         self.assertIn("commitPreparedReplacement(step.filmMs)", poll)
