@@ -201,7 +201,7 @@ async function liveTvRequest(path,method,timeout,authenticated=false,keepalive=f
   // the server's typed code, not be absent from it.
   const started=performance.now(), route=diagnosticRouteFor(path), signal=AbortSignal.timeout(timeout), generation=AUTH_GENERATION;
   // Like api(): an answer that settles after a sign-out belongs to no report.
-  const observe=(...facts)=>{if(generation===AUTH_GENERATION)observeDiagnosticResponse(...facts);};
+  const observe=(/** @type {number} */status,/** @type {unknown} */code)=>{if(generation===AUTH_GENERATION)observeDiagnosticResponse(route,method,status,started,code);};
   let response;
   try{
     response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal});
@@ -210,10 +210,10 @@ async function liveTvRequest(path,method,timeout,authenticated=false,keepalive=f
       failure:signal.aborted?"timeout":"browser_network"});
     throw error;
   }
-  if(response.ok) observe(route,method,response.status,started);
+  if(response.ok) observe(response.status,undefined);
   if(!response.ok){
     let payload={}; try{ payload=await response.json(); }catch(e){}
-    observe(route,method,response.status,started,payload&&payload.code);
+    observe(response.status,payload&&payload.code);
     const error=new Error(payload.message||payload.error||"Live TV request failed");
     error.status=response.status; error.code=payload.code;
     // The two flat fields every typed Live TV refusal carries, plus the whole
