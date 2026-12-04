@@ -1878,7 +1878,10 @@ pub(crate) async fn digest_subtitle(file: &std::fs::File) -> Result<String, Stri
     let read = async {
         input.rewind().await?;
         let mut hash = Sha256::new();
-        let mut buffer = [0u8; 64 * 1024];
+        // Heap-owned: an inline buffer lives across these awaits, so it would
+        // enlarge this future and every unoptimized poll frame that builds it
+        // (the VOD planner's included).
+        let mut buffer = vec![0u8; 64 * 1024].into_boxed_slice();
         let mut total = 0u64;
         loop {
             let count = input.read(&mut buffer).await?;
