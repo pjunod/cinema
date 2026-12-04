@@ -94,7 +94,8 @@ fn may_prefer_browser_hdr10_split(
 
     let file = &snapshot.file;
     let preferences = TranscodeManager::vod_dv_preferences_from_snapshot(snapshot);
-    request.hlsjs_hdr10_split_capable()
+    request.split_audio
+        && request.hlsjs_hdr10_split_capable()
         && request.presentation == Presentation::Vod
         && !request.vod_only
         && !request.passive_vod

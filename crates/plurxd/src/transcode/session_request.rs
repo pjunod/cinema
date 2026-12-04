@@ -1174,8 +1174,8 @@ impl SessionRequest {
                 })
     }
 
-    /// The browser's actual HLS decoder and display contract for a PQ video
-    /// replacement on an existing split soundtrack.
+    /// The browser's HLS decoder and display capabilities for a PQ video
+    /// replacement. The caller checks the requested or issued split layout.
     #[cfg(target_os = "linux")]
     pub(crate) fn hlsjs_hdr10_split_capable(&self) -> bool {
         use plurx_core::playback::Transfer;
@@ -1190,7 +1190,6 @@ impl SessionRequest {
                     .and_then(|ask| ask.canonical_caps.as_ref())
             });
         self.transport.as_deref() == Some("hlsjs")
-            && self.split_audio
             && caps.is_some_and(|caps| {
                 caps.plays_split_av()
                     && caps.display.as_ref().is_some_and(|display| display.hdr)
