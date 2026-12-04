@@ -228,6 +228,7 @@ fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
         session_id: Some(format!("session-{started_unix}")),
         delivered_bytes: Some(4_096),
         delivered_bps: Some(8_000),
+        route: Default::default(),
     }
 }
 
@@ -317,6 +318,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             idle_seconds: 1,
                             delivered_bytes: None,
                             delivered_bps: None,
+                            route: Default::default(),
                         }],
                         source_processed: Vec::new(),
                         receiver_processed: Vec::new(),
@@ -340,6 +342,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             }),
                         }],
                         dvr: None,
+                        placements: Vec::new(),
                     },
                 )),
             ),
@@ -1709,6 +1712,7 @@ async fn client_event_joins_and_persists_every_live_session_measurement() {
         readrate: 2.0,
         suspended: true,
         suspend_count: 1,
+        placement: Default::default(),
     };
     emit_client_playback_event(Arc::clone(&store), event, Some(&info), None, None);
     let row = tokio::time::timeout(Duration::from_secs(2), async {

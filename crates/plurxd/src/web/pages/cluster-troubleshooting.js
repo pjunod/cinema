@@ -77,8 +77,9 @@ function clusterPanel(d){
     return `<div class="clpage">${head}<div class="clstate calm"><h3>${esc(state.title)}</h3><p>${esc(state.body)}</p></div>${clusterAlerts(cluster,null)}
       <div class="cltwo">${settings}<div class="clstack">${store}${backup}</div></div>${clusterLogCard()}</div>`;
   }
-  return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}
+  return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}${clusterFeaturesAlert(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     ${clustered?clusterNodesCard(cluster,ops):""}
+    ${clusterFeaturesSection(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     <div class="cltwo">${settings}<div class="clstack">${store}</div></div>
     <div class="cltwo">${clustered?clusterMaintenanceCard(cluster,ops):backup}${clustered?`<div class="clstack">${backup}</div>`:""}</div>
     ${clusterLogCard()}</div>`;
@@ -512,6 +513,21 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
           // expires. Re-render that projection unless an open decision dialog
           // owns the current DOM; the next tick will try the preserving repaint.
           repaint=true;
+        }
+      }
+      // The feature report rides the same gate: it fans out to every node
+      // the way the status does, so it is not a two-second reading either.
+      // A failed read keeps the report on screen; the next gate tries again.
+      // A refused credential is api()'s to act on, not this branch's. An
+      // older server that answered 404 is not asked again until a reload.
+      if(due&&PlurxClusterPanel.clusterFeaturesPollable(SETTINGS_DATA.clusterFeatures)){
+        const previous=SETTINGS_DATA.clusterFeatures;
+        const features=await SETTINGS_ENDPOINTS.clusterFeatures().catch(()=>null);
+        if(!settingsCurrent(generation,tab)) return;
+        const update=PlurxClusterPanel.clusterFeaturesUpdate(previous,features);
+        if(update.store&&!(update.changed&&clusterRepaintDeferred())){
+          SETTINGS_DATA.clusterFeatures=features; SETTINGS_LOADED.add("clusterFeatures");
+          if(update.changed) patchClusterFeatures();
         }
       }
       // One paint for whatever changed, never under a dialog.

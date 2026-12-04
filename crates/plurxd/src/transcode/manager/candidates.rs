@@ -178,6 +178,7 @@ impl TranscodeManager {
             destination,
             held_video_bps,
             &ask,
+            None,
         )
     }
 
@@ -192,6 +193,7 @@ impl TranscodeManager {
         destination: plurx_core::transcode::dv_processing::DvDestination,
         held_video_bps: Option<u64>,
         context: &ProcessedUpgradeAsk,
+        incumbent_hevc_level_idc: Option<u8>,
     ) -> Result<transcode::EnhancementRateEnvelope, String> {
         let caps = context
             .canonical_caps
@@ -270,14 +272,20 @@ impl TranscodeManager {
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
             transcode::EnhancementRateLimits {
                 video_peak_bps: video_peak,
+                preferred_hevc_level: incumbent_hevc_level_idc
+                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name),
                 ..Default::default()
             }
         };
         let make = |target, provenance| {
-            transcode::EnhancementRateEnvelope::resolve(
+            let envelope = transcode::EnhancementRateEnvelope::resolve(
                 target, provenance, width, height, rate, profile81, limits,
             )
-            .map_err(str::to_owned)
+            .map_err(str::to_owned)?;
+            if incumbent_hevc_level_idc.is_some_and(|limit| envelope.hevc_level_idc() > limit) {
+                return Err("the processed window exceeds the incumbent HEVC level".to_owned());
+            }
+            Ok(envelope)
         };
         let rung_envelope = || make(rung, transcode::EnhancementRateProvenance::ExplicitEncode);
         let source_envelope = || {
@@ -2353,20 +2361,6 @@ pub(super) fn prepared_processed_candidate(
     destination: plurx_core::transcode::dv_processing::DvDestination,
     expected_audio: Option<&plurx_core::playback::audio::AudioDelivery>,
 ) -> Result<QualityCandidate, String> {
-    use plurx_core::transcode::dv_processing::DvDestination;
-    let contract = plan.output_contract();
-    let (width, height) = contract
-        .effective_width()
-        .zip(contract.effective_height())
-        .ok_or("the processed recipe has no effective geometry")?;
-    if contract.output_codec() != "hevc"
-        || contract.output_profile().map(normalized_profile).as_deref() != Some("main10")
-    {
-        return Err("the processed recipe has no proved HEVC Main10 output contract".into());
-    }
-    if !processed_client_compatible(caps, plan, facts, destination) {
-        return Err("the processed recipe is not one this client can decode".into());
-    }
     let actual_audio = options
         .audio
         .as_ref()
@@ -2381,6 +2375,56 @@ pub(super) fn prepared_processed_candidate(
     } else {
         0
     };
+    prepared_processed_picture(digest, plan, options, caps, facts, destination, audio)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn prepared_hdr10_picture_candidate(
+    digest: [u8; 32],
+    plan: &ResolvedTranscode,
+    options: &TranscodeOptions,
+    caps: &plurx_core::playback::DeviceCaps,
+    facts: &DecodeFacts,
+    soundtrack_bps: u64,
+) -> Result<QualityCandidate, String> {
+    if plan.options().input_has_audio || options.audio.is_some() {
+        return Err("the HDR10 picture-only recipe still owns audio".into());
+    }
+    prepared_processed_picture(
+        digest,
+        plan,
+        options,
+        caps,
+        facts,
+        plurx_core::transcode::dv_processing::DvDestination::Hdr10,
+        soundtrack_bps,
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn prepared_processed_picture(
+    digest: [u8; 32],
+    plan: &ResolvedTranscode,
+    options: &TranscodeOptions,
+    caps: &plurx_core::playback::DeviceCaps,
+    facts: &DecodeFacts,
+    destination: plurx_core::transcode::dv_processing::DvDestination,
+    audio: u64,
+) -> Result<QualityCandidate, String> {
+    use plurx_core::transcode::dv_processing::DvDestination;
+    let contract = plan.output_contract();
+    let (width, height) = contract
+        .effective_width()
+        .zip(contract.effective_height())
+        .ok_or("the processed recipe has no effective geometry")?;
+    if contract.output_codec() != "hevc"
+        || contract.output_profile().map(normalized_profile).as_deref() != Some("main10")
+    {
+        return Err("the processed recipe has no proved HEVC Main10 output contract".into());
+    }
+    if !processed_client_compatible_with_audio(caps, plan, facts, destination, audio) {
+        return Err("the processed recipe is not one this client can decode".into());
+    }
     Ok(QualityCandidate {
         id: CandidateId::for_recipe_digest(digest),
         recipe_digest: digest,
@@ -2416,6 +2460,17 @@ pub(super) fn processed_client_compatible(
     plan: &ResolvedTranscode,
     facts: &DecodeFacts,
     destination: plurx_core::transcode::dv_processing::DvDestination,
+) -> bool {
+    processed_client_compatible_with_audio(caps, plan, facts, destination, encoded_audio_bps(plan))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn processed_client_compatible_with_audio(
+    caps: &plurx_core::playback::DeviceCaps,
+    plan: &ResolvedTranscode,
+    facts: &DecodeFacts,
+    destination: plurx_core::transcode::dv_processing::DvDestination,
+    audio_bps: u64,
 ) -> bool {
     use plurx_core::transcode::dv_processing::DvDestination;
     if !caps.transports.iter().any(|value| value == "hls")
@@ -2456,6 +2511,7 @@ pub(super) fn processed_client_compatible(
         } else {
             OutputGrade::Hdr10
         },
+        audio_bps,
     )
 }
 
@@ -2464,13 +2520,29 @@ pub(super) fn encoded_client_compatible(
     plan: &ResolvedTranscode,
     facts: &DecodeFacts,
 ) -> bool {
-    encoded_client_compatible_for_grade(caps, plan, facts, plan.output_contract().output_grade())
+    encoded_client_compatible_for_grade(
+        caps,
+        plan,
+        facts,
+        plan.output_contract().output_grade(),
+        encoded_audio_bps(plan),
+    )
 }
+
+fn encoded_audio_bps(plan: &ResolvedTranscode) -> u64 {
+    if plan.options().input_has_audio {
+        u64::from(plan.options().audio_bitrate_kbps) * 1000
+    } else {
+        0
+    }
+}
+
 fn encoded_client_compatible_for_grade(
     caps: &plurx_core::playback::DeviceCaps,
     plan: &ResolvedTranscode,
     facts: &DecodeFacts,
     grade: OutputGrade,
+    audio_bps: u64,
 ) -> bool {
     let contract = plan.output_contract();
     let (Some(width), Some(height_px)) = (contract.effective_width(), contract.effective_height())
@@ -2503,15 +2575,10 @@ fn encoded_client_compatible_for_grade(
                 && entry.geometry_admission(width, height_px, rate) != Some(false)
                 && (entry.max_frame_rate.is_none() || rate.is_some())
                 && entry.max_bitrate_bps.is_none_or(|ceiling| {
-                    let audio = if plan.options().input_has_audio {
-                        u64::from(plan.options().audio_bitrate_kbps) * 1000
-                    } else {
-                        0
-                    };
                     plan.enhancement_rate_envelope().map_or_else(
                         || transcode::vbv_maxrate_bps(plan.options().video_bitrate_kbps),
                         |envelope| envelope.peak_bps(),
-                    ) + audio
+                    ) + audio_bps
                         <= u64::try_from(ceiling).unwrap_or(0)
                 })
                 && entry.present.contains(&if grade == OutputGrade::Hdr10 {
@@ -2920,6 +2987,47 @@ mod snapshot_catalog_regression {
     }
 
     #[tokio::test]
+    async fn native_profile81_source_copy_respects_the_committed_hevc_level() {
+        use plurx_core::transcode::dv_processing::DvDestination;
+
+        let (mut snapshot, mut request, options) = hdr10_source_quality_fixture().await;
+        let mut probe: serde_json::Value =
+            serde_json::from_str(snapshot.probe_json.as_deref().expect("source probe"))
+                .expect("probe JSON");
+        probe["streams"][0]["avg_frame_rate"] = serde_json::json!("24000/1001");
+        probe["streams"][0]["r_frame_rate"] = serde_json::json!("24000/1001");
+        snapshot.probe_json = Some(probe.to_string());
+        request.dv_processing_destination = Some(DvDestination::Profile81);
+        let mut ask = request.processed_upgrade_ask().expect("source-copy ask");
+        ask.canonical_caps.as_mut().expect("device caps").video[0]
+            .dv_profiles
+            .push(8);
+        let envelope_at_level = |level| {
+            TranscodeManager::processed_enhancement_envelope_with_ask(
+                &snapshot,
+                &request,
+                &options,
+                true,
+                true,
+                DvDestination::Profile81,
+                Some(85_237_164),
+                &ask,
+                level,
+            )
+        };
+
+        let unrestricted = envelope_at_level(None).expect("unrestricted Profile 8.1");
+        let committed = envelope_at_level(Some(153)).expect("committed High tier level 5.1");
+        assert_eq!(unrestricted.hevc_level_idc(), 156);
+        assert_eq!(committed.hevc_level_idc(), 153);
+        assert_eq!(committed.target_kbps(), 85_238);
+        assert_eq!(committed.peak_kbps(), unrestricted.peak_kbps());
+        assert_eq!(committed.buffer_kbits(), 160_000);
+        assert_eq!(committed.dv_level(), Some(6));
+        assert!(envelope_at_level(Some(123)).is_err());
+    }
+
+    #[tokio::test]
     async fn hdr10_source_copy_quality_freezes_rate_and_advertises_the_real_peak() {
         use plurx_core::playback::candidate::{select_quality_candidate, NetworkTransferEvidence};
         use plurx_core::playback::geometry::DisplayAspect;
@@ -2935,6 +3043,29 @@ mod snapshot_catalog_regression {
             "a stale 20 Mb/s root cannot be reused"
         );
         options.video_bitrate_kbps = rate;
+        let ask = request.processed_upgrade_ask().expect("source-copy ask");
+        let source_rate = Some(85_237_164);
+        let envelope_at_level = |level| {
+            TranscodeManager::processed_enhancement_envelope_with_ask(
+                &snapshot,
+                &request,
+                &options,
+                true,
+                true,
+                DvDestination::Hdr10,
+                source_rate,
+                &ask,
+                level,
+            )
+        };
+        let unconstrained = envelope_at_level(None).expect("unconstrained HDR10 recipe");
+        let capped = envelope_at_level(Some(153)).expect("the incumbent signals HEVC level 5.1");
+        assert_eq!(unconstrained.hevc_level_idc(), 156);
+        assert_eq!(capped.hevc_level_idc(), 153);
+        assert_eq!(capped.target_kbps(), 85_238);
+        assert_eq!(capped.peak_kbps(), unconstrained.peak_kbps());
+        assert_eq!(capped.buffer_kbits(), 160_000);
+        assert!(envelope_at_level(Some(123)).is_err());
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let root = crate::test_tempdir().expect("source-quality plan");
@@ -2946,6 +3077,27 @@ mod snapshot_catalog_regression {
         );
         let facts =
             TranscodeManager::quality_facts_from_snapshot(&snapshot).expect("native source facts");
+        let mut provisional_options = TranscodeOptions {
+            pipeline: Pipeline::Cpu,
+            ..options.clone()
+        };
+        let provisional = manager
+            .resolve_movie_plan_with_facts(
+                &snapshot.file,
+                &provisional_options,
+                Encoder::Software,
+                &facts,
+                &AttemptRestrictions::none(),
+            )
+            .expect("ordinary source plan before the completed HDR10 recipe");
+        assert!(provisional.options().input_has_audio);
+        assert!(TranscodeManager::bind_completed_hdr10_picture_recipe(
+            provisional,
+            &mut provisional_options
+        )
+        .is_err());
+        assert!(provisional_options.audio.is_some());
+        assert_eq!(provisional_options.audio_index, Some(1));
         let plan = manager
             .resolve_movie_plan_with_facts(
                 &snapshot.file,
@@ -3007,6 +3159,48 @@ mod snapshot_catalog_regression {
         let audio = u64::from(options.audio_bitrate_kbps) * 1000;
         assert_eq!(prepared.average_bps, Some(80_000_000 + audio));
         assert_eq!(prepared.peak_bps, Some(120_000_000 + audio));
+        let mut picture_options = options.clone();
+        let pictures = TranscodeManager::bind_completed_hdr10_picture_recipe(
+            plan.clone(),
+            &mut picture_options,
+        )
+        .expect("picture-only HDR10");
+        assert!(!pictures.options().input_has_audio);
+        assert!(picture_options.audio.is_none());
+        assert!(picture_options.audio_index.is_none());
+        assert_eq!(pictures.options().audio_offset_ms, 0);
+        let picture_candidate = prepared_hdr10_picture_candidate(
+            [20; 32],
+            &pictures,
+            &picture_options,
+            context.canonical_caps.as_ref().expect("caps"),
+            &facts,
+            audio,
+        )
+        .expect("the rolling audio has a separate owner");
+        assert_eq!(picture_candidate.peak_bps, prepared.peak_bps);
+        let mut capped = context.canonical_caps.as_ref().expect("caps").clone();
+        for entry in &mut capped.video {
+            entry.max_bitrate_bps = Some((120_000_000 + audio - 1) as i64);
+        }
+        assert!(prepared_hdr10_picture_candidate(
+            [20; 32],
+            &pictures,
+            &picture_options,
+            &capped,
+            &facts,
+            audio,
+        )
+        .is_err());
+        assert!(prepared_hdr10_picture_candidate(
+            [20; 32],
+            &plan,
+            &picture_options,
+            context.canonical_caps.as_ref().expect("caps"),
+            &facts,
+            audio,
+        )
+        .is_err());
         let choices = [context.selected_candidate.clone(), prepared.clone()];
         let aspect = DisplayAspect::from_source(3840, 2160, Some((1, 1)), Some(0)).expect("aspect");
         let network = |bytes| {

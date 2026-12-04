@@ -1,8 +1,14 @@
+#[cfg(target_os = "linux")]
+use super::manager_publication::RollingHdr10PictureConstraints;
 use crate::transcode::VodCopyLayout;
 use crate::vodserve::StagedProcessedPredecessor;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
+    #[cfg(target_os = "linux")]
+    hdr10_picture_constraints: Option<RollingHdr10PictureConstraints>,
+    #[cfg(target_os = "linux")]
+    incumbent_hevc_level_idc: Option<u8>,
     #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
     #[cfg(target_os = "linux")]
@@ -487,14 +493,17 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, crate::vodserve::RetainedOutputCapture::New),
+            None,
             plan,
         )
         .await
     }
 
     /// Start a provisional make-before-break worker only from spare capacity.
+    /// `placed_by` is the authenticated peer whose remote START this is;
     /// `plan` is the owner's plan at the ingress's binding (D3b,
     /// `start_plan::owner_plan`).
+    #[allow(clippy::too_many_arguments)] // the start's identity, budget, origin and plan
     pub(crate) async fn create_cluster_session_for_receiver(
         &self,
         request: (&SessionRequest, Option<u8>, Option<&RetainedOutputFacts>),
@@ -502,6 +511,7 @@ impl TranscodeManager {
         user_name: &str,
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let capture = if request.1 == Some(1) {
@@ -521,6 +531,7 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, capture),
+            placed_by,
             plan,
         )
         .await
@@ -549,6 +560,7 @@ impl TranscodeManager {
                 crate::vodserve::RetainedOutputCapture::New,
             ),
             None,
+            None,
         )
         .await
     }
@@ -562,6 +574,7 @@ impl TranscodeManager {
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
         priority: (Priority, crate::vodserve::RetainedOutputCapture),
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let serving_admission = ClusterServingAdmission {
@@ -596,6 +609,24 @@ impl TranscodeManager {
                 plan,
             )
             .await?;
+        // Only the START that created the worker names who placed it; a
+        // replayed START returns the existing session and changes nothing.
+        if let (true, Some(node_id)) = (creation.created, placed_by) {
+            let rolling = self
+                .sessions
+                .lock()
+                .await
+                .get(&creation.info.session_id)
+                .map(|session| session.placed_by.set(node_id.to_owned()))
+                .is_some();
+            // A remote START the VOD presentation serves lives in the VOD
+            // registry, not the rolling map.
+            if !rolling {
+                self.vod
+                    .mark_placed_by(&creation.info.session_id, node_id)
+                    .await;
+            }
+        }
         replacement.publish_fenceable(&creation.info.session_id);
         Ok(ClusterSessionStart {
             info: creation.info,
@@ -2041,6 +2072,20 @@ impl TranscodeManager {
             .await
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn bind_completed_hdr10_picture_recipe(
+        plan: plurx_core::transcode::ResolvedTranscode,
+        options: &mut TranscodeOptions,
+    ) -> Result<plurx_core::transcode::ResolvedTranscode, &'static str> {
+        let pictures = plan
+            .into_hdr10_splice_video()
+            .ok_or("completed HDR10 processing has no picture-only recipe")?;
+        let picture_options = pictures.options();
+        options.audio.clone_from(&picture_options.audio);
+        options.audio_index = picture_options.audio_index;
+        Ok(pictures)
+    }
+
     /// Freeze the same completed-window encoder for live and prepared media.
     #[cfg(target_os = "linux")]
     pub(super) async fn resolve_completed_dv_window_plan(
@@ -2812,9 +2857,23 @@ impl TranscodeManager {
         request: &SessionRequest,
         recovery: &SessionRecoveryIdentity,
         hdr10_intent: bool,
+        hdr10_pictures_only: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
-        self.prepare_processed_upgrade_before(session_id, request, recovery, hdr10_intent, None)
-            .await
+        let Some(ask) = request.processed_upgrade_ask() else {
+            return Ok(None);
+        };
+        self.prepare_processed_upgrade_with_source(
+            session_id,
+            request,
+            recovery,
+            hdr10_intent,
+            &ask,
+            None,
+            None,
+            None,
+            hdr10_pictures_only,
+        )
+        .await
     }
 
     /// `peer_cutoff` is an original peer preparation's continuous deadline and
@@ -2843,6 +2902,7 @@ impl TranscodeManager {
             None,
             None,
             peer_cutoff,
+            false,
         )
         .await
     }
@@ -2883,6 +2943,7 @@ impl TranscodeManager {
                 }),
                 Some(deadline),
                 None,
+                false,
             )
             .await?
             .ok_or("Source processed upgrade no longer applies")?;
@@ -2906,6 +2967,7 @@ impl TranscodeManager {
             &plurx_core::cluster::clock::ContinuousDeadline,
             &std::sync::atomic::AtomicBool,
         )>,
+        hdr10_pictures_only: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -2918,6 +2980,7 @@ impl TranscodeManager {
                 source,
                 source_deadline,
                 peer_cutoff,
+                hdr10_pictures_only,
             );
             Ok(None)
         }
@@ -2968,6 +3031,27 @@ impl TranscodeManager {
                 return Ok(None);
             };
             let profile81 = destination == DvDestination::Profile81;
+            if hdr10_pictures_only && destination != DvDestination::Hdr10 {
+                return Err(
+                    "the rolling HDR10 picture upgrade requires an HDR10 destination".into(),
+                );
+            }
+            let hdr10_picture_constraints = if hdr10_pictures_only {
+                Some(
+                    self.rolling_hdr10_picture_constraints(session_id)
+                        .await
+                        .ok_or("the HDR10 picture trial lost its rolling picture or soundtrack")?,
+                )
+            } else {
+                None
+            };
+            // Native Profile 8.1 keeps the decoder envelope already opened by
+            // the viewer. Qualify both new and retained roots against it.
+            let incumbent_hevc_level_idc = if profile81 && source.is_none() {
+                self.committed_native_fel_hevc_level(session_id).await
+            } else {
+                hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc)
+            };
             let caps = original
                 .canonical_caps
                 .as_ref()
@@ -3079,10 +3163,14 @@ impl TranscodeManager {
                 }
             });
             let source_evidence = source.as_ref().map(|input| (input.evidence, input.proof));
-            let reuse_scope = original
-                .catalog_query
-                .as_ref()
-                .and_then(|query| self.processed_hint_key(&planning, query));
+            let reuse_scope = if hdr10_pictures_only {
+                None
+            } else {
+                original
+                    .catalog_query
+                    .as_ref()
+                    .and_then(|query| self.processed_hint_key(&planning, query))
+            };
             let reused = if let Some(scope) = reuse_scope.filter(|_| !peer_preparation) {
                 let captured = if source.is_some() {
                     self.vod
@@ -3124,6 +3212,7 @@ impl TranscodeManager {
                             root.encoding.plan.enhancement_rate_envelope().filter(|envelope|envelope.provenance()==plurx_core::transcode::EnhancementRateProvenance::HeldVideoStream)
                                 .map(|envelope|u64::from(envelope.target_kbps())*1000),
                             original,
+                            incumbent_hevc_level_idc,
                         )?;
                         if destination == DvDestination::Profile81 {
                             self.reconstruction_qualified(
@@ -3168,6 +3257,8 @@ impl TranscodeManager {
                             Some(super::planning_hwaccel_preference(&planning)),
                             Some(PreparedEncodingAdmission {
                                 permit: &mut credit,
+                                hdr10_picture_constraints,
+                                incumbent_hevc_level_idc,
                                 deadline,
                                 original_cutoff: continuous,
                             }),
@@ -3272,15 +3363,31 @@ impl TranscodeManager {
             }
             let facts = Self::quality_facts_from_snapshot(&planning)
                 .ok_or("processed client facts unavailable")?;
-            let candidate = super::manager_candidates::prepared_processed_candidate(
-                digest,
-                &encoding.plan,
-                &encoding.options,
-                caps,
-                &facts,
-                destination,
-                projected.audio_delivery.as_ref(),
-            )?;
+            let candidate = if let Some(constraints) = hdr10_picture_constraints {
+                if self.rolling_hdr10_picture_constraints(session_id).await != Some(constraints) {
+                    return Err(
+                        "the rolling picture or soundtrack changed during HDR10 picture verification".into(),
+                    );
+                }
+                super::manager_candidates::prepared_hdr10_picture_candidate(
+                    digest,
+                    &encoding.plan,
+                    &encoding.options,
+                    caps,
+                    &facts,
+                    constraints.soundtrack_bps,
+                )?
+            } else {
+                super::manager_candidates::prepared_processed_candidate(
+                    digest,
+                    &encoding.plan,
+                    &encoding.options,
+                    caps,
+                    &facts,
+                    destination,
+                    projected.audio_delivery.as_ref(),
+                )?
+            };
             trial.audio_delivery = encoding.options.audio.clone();
             let mut context = Self::candidate_context(&candidate);
             context.display_target = display_target;
@@ -3561,6 +3668,16 @@ impl TranscodeManager {
         let hwaccel =
             hwaccel.or_else(|| plan.map(|plan| super::planning_hwaccel_preference(&plan.snapshot)));
         let processed_trial = prepared_admission.is_some();
+        #[cfg(target_os = "linux")]
+        let hdr10_picture_constraints = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.hdr10_picture_constraints);
+        #[cfg(target_os = "linux")]
+        let incumbent_hevc_level_idc = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.incumbent_hevc_level_idc);
+        #[cfg(target_os = "linux")]
+        let hdr10_pictures_only = hdr10_picture_constraints.is_some();
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
             || processed_work.is_some() && (!processed_trial || source_evidence.is_none())
         {
@@ -4401,10 +4518,16 @@ impl TranscodeManager {
                         plurx_core::transcode::dv_processing::DvDestination::Hdr10) {
                         let processing_ask = processed_work.map(|work| &work.ask).or(request_ask.as_ref())
                             .ok_or("processed rate requires current admitted client facts")?;
+                        let mut budget_options = processed_options.clone();
+                        if let Some(constraints) = hdr10_picture_constraints {
+                            budget_options.audio_bitrate_kbps = u32::try_from(constraints.soundtrack_bps.div_ceil(1000))
+                                .map_err(|_| "the rolling soundtrack bitrate exceeds the encoder budget")?;
+                        }
                         let envelope = Self::processed_enhancement_envelope_with_ask(&planning, req,
-                            &processed_options, retained.0.options().input_has_audio,
+                            &budget_options, retained.0.options().input_has_audio || hdr10_pictures_only,
                             crate::ffmpeg::has_dovi_rpu().await, destination,
-                            plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask)?;
+                            plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask,
+                            incumbent_hevc_level_idc)?;
                         processed_options.video_bitrate_kbps = envelope.target_kbps();
                         Some(envelope)
                     } else { None };
@@ -4416,6 +4539,14 @@ impl TranscodeManager {
                         grid,
                         &planning,
                     ).await?;
+                    // The ordinary plan above attests the source and encoder
+                    // before the completed HDR10 output exists. Only this
+                    // completed recipe can relinquish audio to the rolling owner.
+                    let processed_plan = if hdr10_pictures_only {
+                        Self::bind_completed_hdr10_picture_recipe(processed_plan, &mut processed_options)?
+                    } else {
+                        processed_plan
+                    };
                     if destination == plurx_core::transcode::dv_processing::DvDestination::Profile81 {
                         self.reconstruction_qualified(&planning,
                             enhancement_envelope.ok_or("FEL recipe lost its frozen envelope")?,
@@ -4473,7 +4604,7 @@ impl TranscodeManager {
                         display_target_note: processed_work.and_then(|work| work.ask.display_target_note.clone()).or_else(|| request_ask.as_ref().and_then(|ask| ask.display_target_note.clone())),
                         dv_row_facts: processed_work.map_or_else(|| request_ask.as_ref().and_then(|ask| ask.dv_row_facts.clone()), |work| work.ask.dv_row_facts.clone()),
                         source_mastering, source_mastering_minimum, source_master_metadata,
-                        destination, mode, decode: renderer_decode, reconstruction_slot, encoder: processed_encoder,
+                        destination, hdr10_splice_video: hdr10_pictures_only, mode, decode: renderer_decode, reconstruction_slot, encoder: processed_encoder,
                         vaapi_hdr_policy: (processed_encoder == Encoder::Vaapi).then_some(self.caps.vaapi_hdr_policy).flatten(),
                         runtime_cache: self.runtime_cache.clone(),
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")

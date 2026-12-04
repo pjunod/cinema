@@ -8,6 +8,21 @@ import org.junit.Test
 import tv.plurx.app.data.HlsStart
 
 class MediaOriginTest {
+    @Test fun slidingHlsReportsFilmTimeAndSeeksInTheCurrentWindow() {
+        val sessionOrigin = 1_885_760L
+        val observations = listOf(3_539L to 0L, 3_517L to 2_000L, 3_533L to 4_000L, 3_596L to 6_000L)
+        val positions = observations.map { (local, offset) ->
+            val film = realMediaPositionMs(local, false, false, false, 0, sessionOrigin, offset)
+            assertEquals(local, playerLocalPositionMs(film, false, false, false, 0, sessionOrigin, offset))
+            film
+        }
+        assertEquals(listOf(1_889_299L, 1_891_277L, 1_893_293L, 1_895_356L), positions)
+        assertEquals(0L, playerLocalPositionMs(sessionOrigin + 4_000, false, false, false, 0, sessionOrigin, 6_000))
+        assertEquals(sessionOrigin + 3_596,
+            realMediaPositionMs(-2_404, false, false, false, 0, sessionOrigin, 6_000))
+        assertEquals(3_596L, realMediaPositionMs(3_596, false, true, false, 0, 0, 6_000))
+    }
+
     // Axel F on the Google TV, 2026-11-14: a copy-HLS recovery session began at
     // origin 137_125 ms. Media3's duration was its ~2 min window, the control
     // snapshot clamped the 4:16 film playhead to it, and the processed upgrade

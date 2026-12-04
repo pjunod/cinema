@@ -1006,6 +1006,23 @@ impl Drop for TakeoverMetricGuard {
     fn drop(&mut self) {
         let elapsed = self.started.elapsed();
         TAKEOVER_METRICS.outcomes[self.method][self.outcome].fetch_add(1, Ordering::Relaxed);
+        // A lost race is another node's takeover; that node records it.
+        let feature = match self.outcome {
+            TAKEOVER_WON => Some((crate::cluster_features::Reason::TakenOver, "")),
+            TAKEOVER_SKIPPED => Some((
+                crate::cluster_features::Reason::Refused,
+                "takeover skipped: clock or settlement refused it",
+            )),
+            TAKEOVER_FAILED => Some((crate::cluster_features::Reason::Failed, "takeover failed")),
+            _ => None,
+        };
+        if let Some((reason, detail)) = feature {
+            crate::cluster_features::record(
+                crate::cluster_features::Feature::SessionTakeover,
+                reason,
+                detail,
+            );
+        }
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let bucket = TAKEOVER_BUCKETS_MS
             .iter()
@@ -9063,6 +9080,7 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         media_sequence: start_number,
         discontinuity_sequence: route.discontinuity_sequence.saturating_add(1),
         owner_epoch: next_epoch,
+        predecessor_node_id: Some(route.owner_node_id.clone()),
     };
     let settlement_state = state.clone();
     tokio::spawn(async move {

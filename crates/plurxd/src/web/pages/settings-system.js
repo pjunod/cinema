@@ -390,6 +390,147 @@ function systemCopyCleanupHtml(holds){
   }).join("");
   return `<div class="system-copy-cleanup"><h3>Copy cleanup</h3><p>These allocations remain reserved until their owners and custody can be reconciled. A restart alone does not release this charge.</p><ul>${rows}</ul></div>`;
 }
+// Admission capacity: the six ceilings this node's ledger admits against
+// (resource_ownership.accounting.capacity) and where each came from
+// (resource_limits). An Unknown dimension refuses every admission that asks
+// for more than zero of it (capacity.rs `check`), so the warning lists only
+// the paths whose demand includes that dimension: direct play and
+// shared-library direct play reserve memory and handles only.
+const ADMISSION_PATHS=["direct play","shared-library direct play","software VOD","adaptive streams","work from other nodes","native packaging"];
+const ADMISSION_PRODUCER_PATHS=ADMISSION_PATHS.slice(2);
+const ADMISSION_BLOCKS={cpu:ADMISSION_PRODUCER_PATHS,memory:ADMISSION_PATHS,handles:ADMISSION_PATHS,processes:ADMISSION_PRODUCER_PATHS,kernel_tasks:ADMISSION_PRODUCER_PATHS,scratch:["work needing scratch space"]};
+const ADMISSION_LABELS={cpu:"CPU",memory:"memory",handles:"file handles",processes:"processes",kernel_tasks:"kernel tasks",scratch:"scratch storage"};
+const ADMISSION_UNKNOWN_WHY={unsupported:"not measured on this platform",inaccessible:"could not be read",insufficient_evidence:"not yet measured",first_sample:"first sample pending",stale:"sample is stale",unbounded:"no bound could be read",incomplete_tree:"cgroup view changed while sampling",invalid_counter:"counter was invalid",identity_changed:"process identity changed",unbound_identity:"process identity not bound",counter_regressed:"counter went backwards"};
+// One read of the cluster features endpoint per page render generation; the
+// result is kept so a repaint in the same generation draws it again.
+let ADMISSION_CLUSTER={generation:null,view:null};
+function admissionKnown(metric){
+  const value=metric&&metric.state==="known"?Number(metric.value):NaN;
+  return Number.isFinite(value)&&value>=0?value:null;
+}
+function admissionCount(value){return Math.round(value).toLocaleString("en-US");}
+function admissionBytes(value){
+  const gib=value/1073741824;
+  if(gib>=1)return `${gib>=100?Math.round(gib):gib.toFixed(1)} GiB`;
+  return `${Math.round(value/1048576).toLocaleString("en-US")} MiB`;
+}
+function admissionCores(value){
+  const cores=value/1e9, shown=Number.isInteger(cores)?String(cores):cores.toFixed(1);
+  return `${shown} core${shown==="1"?"":"s"}`;
+}
+function admissionDimensions(capacity,limits){
+  const threads=admissionKnown(limits&&limits.available_threads);
+  return [
+    ["cpu","CPU",capacity.cpu_ns_per_second,admissionCores,`effective CPU ceiling${threads===null?"":`, ${admissionCount(threads)} threads`}`],
+    ["memory","Memory",capacity.memory_bytes,admissionBytes,"lowest cgroup memory limit, or MemTotal when none is set"],
+    ["handles","File handles",capacity.handles,admissionCount,"NOFILE limit minus files already open"],
+    ["processes","Processes",capacity.processes,admissionCount,"bounded by free kernel tasks"],
+    ["kernel_tasks","Kernel tasks",capacity.kernel_tasks,admissionCount,"free kernel tasks under pids.max and threads-max"],
+    ["scratch","Scratch storage",capacity.scratch_bytes,admissionBytes,"free space on the scratch volume"],
+  ].map(([key,name,metric,format,source])=>{
+    const value=admissionKnown(metric);
+    // Zero headroom is measured, but nothing more fits on that dimension.
+    if(value===0)return {key,name,known:true,exhausted:true,ceiling:"None free",source};
+    if(value!==null)return {key,name,known:true,ceiling:format(value),source};
+    const reason=metric&&typeof metric.value==="string"?metric.value:"insufficient_evidence";
+    return {key,name,known:false,ceiling:"Unknown",source:`${ADMISSION_UNKNOWN_WHY[reason]||"could not be read"} (${reason.replaceAll("_"," ")})`};
+  });
+}
+function admissionList(names){
+  return names.length<2?names.join(""):`${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`;
+}
+function admissionBlocked(keys){
+  const blocked=new Set(keys.flatMap(key=>ADMISSION_BLOCKS[key]||ADMISSION_PATHS));
+  return [...ADMISSION_PATHS,"work needing scratch space"].filter(path=>blocked.has(path));
+}
+// This node's view from GET /cluster/features: its admission verdict and its
+// refusals. The per-node summary (`nodes[].admission.refusals_window`,
+// `first_refusal_unix`) wins; a server without it still reports each
+// feature's windowed `admission_refused` count and refusal times.
+function admissionClusterView(report,nodeId){
+  if(!report||typeof report!=="object")return null;
+  const node=(Array.isArray(report.nodes)?report.nodes:[]).find(entry=>entry&&entry.node_id===nodeId);
+  const admission=node&&node.admission||{};
+  const unknown=Array.isArray(admission.unknown_dimensions)?admission.unknown_dimensions.filter(key=>Object.hasOwn(ADMISSION_LABELS,key)):[];
+  let count=Number(admission.refusals_window), since=Number(admission.first_refusal_unix);
+  if(!Number.isSafeInteger(count)){
+    const end=Number(report.generated_unix), window=Number(report.window_seconds);
+    const start=Number.isFinite(end)&&Number.isFinite(window)?end-window:-Infinity;
+    count=0;since=NaN;
+    for(const feature of Array.isArray(report.features)?report.features:[])
+      for(const cell of Array.isArray(feature&&feature.nodes)?feature.nodes:[]){
+        if(!cell||cell.node_id!==nodeId)continue;
+        const refused=Number(cell.outcomes_window&&cell.outcomes_window.admission_refused);
+        if(!Number.isSafeInteger(refused)||refused<=0)continue;
+        count+=refused;
+        const times=(Array.isArray(cell.recent_refusals)?cell.recent_refusals:[]).filter(entry=>entry&&entry.reason==="admission_refused"&&Number.isFinite(entry.unix)&&entry.unix>=start).map(entry=>entry.unix);
+        if(!times.length&&Number.isFinite(Number(cell.last_refusal_unix)))times.push(Number(cell.last_refusal_unix));
+        for(const time of times)since=Number.isFinite(since)?Math.min(since,time):time;
+      }
+  }
+  const refusals=Number.isSafeInteger(count)&&count>0&&Number.isFinite(since)&&since>0?{count,since}:null;
+  return {can_admit:admission.can_admit===false?false:admission.can_admit===true?true:null,unknown,refusals};
+}
+function admissionRefusalsHtml(summary,now=Date.now()){
+  if(!summary)return "";
+  const at=new Date(summary.since*1000);
+  const time=at.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+  const day=at.toDateString()===new Date(now).toDateString()?"":`${at.toLocaleDateString([],{month:"short",day:"numeric"})} `;
+  return `Seen since ${esc(day+time)} · ${esc(admissionCount(summary.count))} refusal${summary.count===1?"":"s"}. <a href="#/settings/cluster/cluster-features">Show recent refusals</a>`;
+}
+function admissionAge(ms){
+  const seconds=Math.round(ms/1000);
+  return seconds<120?`${seconds} s`:seconds<7200?`${Math.round(seconds/60)} min`:`${Math.round(seconds/3600)} h`;
+}
+// The endpoint may be absent (an older node) or not answer; the card then
+// stands on the local sample alone rather than guessing a cluster view.
+async function loadAdmissionCluster(generation,sys){
+  try{
+    const report=await api("/cluster/features");
+    if(ADMISSION_CLUSTER.generation!==generation||!settingsCurrent(generation,"system"))return;
+    ADMISSION_CLUSTER.view=admissionClusterView(report,sys.node_id);
+    replaceSystemCard("system-admission-card",systemAdmissionCapacityCard(sys));
+  }catch(_){/* No cluster view; the local capacity table is the evidence. */}
+}
+function systemAdmissionCapacityCard(sys){
+  const owner=sys&&sys.resource_ownership;
+  if(!owner)return ""; // Compatible with an older server response.
+  const head=pill=>`<div class="row" style="justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px"><h2>Admission capacity</h2>${pill}</div>`;
+  if(sys.platform==="macos")return `<section class="card system-card" id="system-admission-card">${head("")}<p class="muted">Not measured on macOS: the resource ledger is Linux-only by design.</p></section>`;
+  const capacity=owner.accounting&&owner.accounting.capacity;
+  if(!capacity)return `<section class="card system-card" id="system-admission-card">${head("")}<p class="muted">Admission capacity is unavailable (${esc(String(owner.state||"unknown").replaceAll("_"," "))}); no ceiling is implied.</p></section>`;
+  const current=typeof PAGE_RENDER_GENERATION!=="undefined"&&ADMISSION_CLUSTER.generation===PAGE_RENDER_GENERATION;
+  if(!current&&typeof PAGE_RENDER_GENERATION!=="undefined"&&typeof api==="function"){
+    const generation=PAGE_RENDER_GENERATION;
+    ADMISSION_CLUSTER={generation,view:null};
+    // The panel's HTML is in the document by the time this microtask runs.
+    queueMicrotask(()=>loadAdmissionCluster(generation,sys));
+  }
+  const cluster=current?ADMISSION_CLUSTER.view:null;
+  const dims=admissionDimensions(capacity,sys.resource_limits), unknown=dims.filter(dim=>!dim.known), exhausted=dims.filter(dim=>dim.exhausted);
+  const fenced=owner.accounting.native_overage_fenced===true;
+  // The cluster's verdict counts even when this sample reads every dimension:
+  // the two are different samples, and coordinators act on the cluster's.
+  const clusterUnknown=cluster&&cluster.can_admit===false?cluster.unknown.filter(key=>!unknown.some(dim=>dim.key===key)):[];
+  const unknownKeys=[...unknown.map(dim=>dim.key),...clusterUnknown];
+  const names=unknownKeys.map(key=>ADMISSION_LABELS[key]);
+  const refusal=unknownKeys.length?`${names.join(", ")} unknown`:fenced?"paused after a native overage":exhausted.length?`${exhausted.map(dim=>ADMISSION_LABELS[dim.key]).join(", ")} exhausted`:cluster&&cluster.can_admit===false?"reported by the cluster":"";
+  const age=admissionKnown(owner.accounting.capacity_observation_age_ms);
+  const old=age!==null&&age>1000;
+  const pill=refusal?`<span class="pill bad">Cannot admit: ${esc(refusal)}</span>`:old?`<span class="pill">Admitting at last sample</span>`:'<span class="pill ok">Admitting</span>';
+  const cell="padding:8px 6px;border-bottom:1px solid var(--line);text-align:left";
+  const rows=dims.map(dim=>`<tr data-admission-dimension="${dim.key}"><td style="${cell}">${esc(dim.name)}</td><td style="${cell};font-variant-numeric:tabular-nums;white-space:nowrap${dim.known&&!dim.exhausted?"":";color:var(--bad);font-weight:600"}">${esc(dim.ceiling)}</td><td class="muted" style="${cell}">${esc(dim.source)}</td></tr>`).join("");
+  const sampled=age===null?"":`<p class="muted system-small">Sampled ${esc(admissionAge(age))} ago${old?"; the node reads these again before each admission, so an idle node shows its last sample":""}.</p>`;
+  const refusals=cluster?admissionRefusalsHtml(cluster.refusals):"";
+  const box=(title,body)=>`<div role="status" style="border:1px solid var(--bad);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:6px"><b>${esc(title)}</b>${body}${refusals?`<span id="system-admission-refusals">${refusals}</span>`:""}</div>`;
+  const subject=admissionList(names);
+  const fromCluster=clusterUnknown.length?`The cluster's last read of this node found ${admissionList(clusterUnknown.map(key=>ADMISSION_LABELS[key]))} unknown; the sample above may be newer.`:"";
+  const warning=unknownKeys.length?box(`${subject.charAt(0).toUpperCase()+subject.slice(1)} ${unknownKeys.length===1?"is":"are"} unknown, so this node refuses:`,`<span>${esc(admissionBlocked(unknownKeys).join(" · "))}</span>${fromCluster?`<span class="muted">${esc(fromCluster)}</span>`:""}`)
+    :refusal==="reported by the cluster"?box("The cluster reports that this node cannot admit.","<span>Every dimension in the sample above is measured; the cluster read a different sample.</span>")
+    :refusal?(refusals?`<p id="system-admission-refusals">${refusals}</p>`:"")
+    :old?"":'<p class="system-good">All six dimensions measured. This node admits all playback paths.</p>';
+  return `<section class="card system-card" id="system-admission-card">${head(pill)}<p class="muted">What this node may promise to playback and jobs. Unknown means it can promise nothing on that dimension.</p><div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:14px"><thead><tr class="muted"><th scope="col" style="${cell}">Dimension</th><th scope="col" style="${cell}">Ceiling</th><th scope="col" style="${cell}">Source</th></tr></thead><tbody>${rows}</tbody></table></div>${sampled}${warning}</section>`;
+}
 // Snapshot of the actual node owner. Unknown observations and missing owners
 // stay visible; this card neither starts work nor changes saved settings.
 function systemResourceOwnershipCard(sys){
@@ -573,7 +714,7 @@ function systemLogsToggled(details){
 }
 function systemPanel(sys,httpsCard="",sourceLaunchHtml=""){
   const platform=sys.platform==="macos"?"macOS":sys.platform==="linux"?"Linux":sys.platform||"";
-  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}<div id="system-capacity-settings">${systemCapacityCard(typeof SETTINGS_DATA==="undefined"?null:SETTINGS_DATA.settings)}</div>${systemResourceOwnershipCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceLaunchHtml}${systemLogsCard()}</div>`;
+  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}<div id="system-capacity-settings">${systemCapacityCard(typeof SETTINGS_DATA==="undefined"?null:SETTINGS_DATA.settings)}</div>${systemAdmissionCapacityCard(sys)}${systemResourceOwnershipCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceLaunchHtml}${systemLogsCard()}</div>`;
 }
 // Node-local HTTPS and playback restart recovery, moved from Developer on 2026-11-18.
 // Addressed-node HTTPS controls are independent of replicated /settings.
