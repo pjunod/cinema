@@ -399,6 +399,40 @@ fn a_known_level_in_a_new_shape_is_kept_verbatim() {
     }
 }
 
+/// A known level whose values are out of range (an L6 with MaxCLL 10001
+/// nits) is kept verbatim rather than as a typed block that would refuse to
+/// be written: the RPU still writes back byte for byte, so a rewrite route
+/// can carry it. Its level number is still the level it carries.
+#[test]
+fn a_known_level_with_out_of_range_values_is_kept_and_writable() {
+    // MDL 1000/1, MaxCLL 10001 (above the 10000-nit range), MaxFALL 400.
+    let l6 = vec![0x03, 0xe8, 0x00, 0x01, 0x27, 0x11, 0x01, 0x90];
+    let mut rpu = DoviRpu::parse_unspec62_nalu(&p7()).expect("fixture");
+    let dm = rpu.vdr_dm_data.as_mut().expect("fixture");
+    let Some(DmData::V29(cm)) = dm.cmv29_metadata.as_mut() else {
+        panic!("fixture has CM v2.9 data");
+    };
+    cm.blocks_mut().retain(|b| b.level() != 6);
+    cm.blocks_mut()
+        .push(ExtMetadataBlock::Reserved(ReservedExtMetadataBlock {
+            ext_block_length: 8,
+            ext_block_level: 6,
+            data: l6.clone(),
+        }));
+    cm.update_extension_block_info();
+    rpu.modified = true;
+    let nal = rpu.write_hevc_unspec62_nalu().expect("write");
+
+    let blocks = ext_blocks_of_nal(&nal).expect("an out-of-range L6 parses");
+    let six: Vec<_> = blocks.iter().filter(|b| b.level == 6).collect();
+    assert_eq!(six.len(), 1);
+    assert!(!six[0].typed);
+    assert_eq!(six[0].payload, l6);
+    assert!(bits_contain(&nal, 6, &l6));
+    let parsed = DoviRpu::parse_unspec62_nalu(&nal).expect("fixture");
+    assert_eq!(parsed.write_hevc_unspec62_nalu().expect("writes"), nal);
+}
+
 /// The per-level count rules (one L11, at most five L8, …) are about typed
 /// blocks: a typed L11 beside an extended one is a readable RPU.
 #[test]
@@ -415,6 +449,31 @@ fn a_typed_and_an_extended_l11_may_share_an_rpu() {
     assert!(blocks
         .iter()
         .any(|b| b.level == 11 && !b.typed && b.payload == extended));
+}
+
+/// Replacing a level replaces its typed block. A block of that level kept
+/// verbatim (an extended L11) is source data nothing can rewrite: it stays.
+#[test]
+fn replacing_a_level_keeps_its_verbatim_block() {
+    let extended = synthetic::payload(11, 8, 3);
+    let nal = with_verbatim(true, &[(11, extended.clone())], true);
+    let mut rpu = DoviRpu::parse_unspec62_nalu(&nal).expect("fixture");
+    let dm = rpu.vdr_dm_data.as_mut().expect("fixture");
+    dm.replace_metadata_block(ExtMetadataBlock::Level11(Default::default()))
+        .expect("replace L11");
+    dm.remove_metadata_level(11);
+    rpu.modified = true;
+    let written = rpu.write_hevc_unspec62_nalu().expect("write");
+    let blocks = ext_blocks_of_nal(&written).expect("fixture");
+    let elevens: Vec<_> = blocks.iter().filter(|b| b.level == 11).collect();
+    assert_eq!(
+        elevens.len(),
+        1,
+        "the typed L11 went, the verbatim one stayed"
+    );
+    assert!(!elevens[0].typed);
+    assert_eq!(elevens[0].payload, extended);
+    assert!(bits_contain(&written, 11, &extended));
 }
 
 /// An RPU whose blocks are not in level order parses and writes back

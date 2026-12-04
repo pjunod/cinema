@@ -82,7 +82,11 @@ pub trait WithExtMetadataBlocks {
 
     fn remove_level(&mut self, level: u8) {
         let blocks = self.blocks_mut();
-        blocks.retain(|b| b.level() != level);
+        // PLURX-PATCH 6: removing or replacing a level is about its typed
+        // block. A block kept verbatim under that level number (an L5 or L11
+        // in a shape this crate cannot type) is data the source carried that
+        // nothing here can rewrite, so it stays.
+        blocks.retain(|b| matches!(b, ExtMetadataBlock::Reserved(_)) || b.level() != level);
 
         self.update_extension_block_info();
     }
@@ -120,7 +124,10 @@ pub trait WithExtMetadataBlocks {
 /// PLURX-PATCH 6: reads one extension block under a single rule. The block's
 /// `ext_block_length` payload bytes are read whole; a level this DM version
 /// has a type for is kept typed only when the typed reading accounts for
-/// every payload bit and writes the payload back byte for byte. Anything
+/// every payload bit and writes the payload back byte for byte. The write
+/// checks values, so a known level with an out-of-range value (an L6 above
+/// 10000 nits) is kept verbatim too: every RPU this parser reads, it can
+/// write. Its level number is still the level it carries. Anything
 /// else — an unknown level (CM4+ L15–L18 or later), a known level in a
 /// longer or otherwise new shape (an extended L11, an L8 of a new length),
 /// a level that belongs to the other DM version — is kept verbatim as a
