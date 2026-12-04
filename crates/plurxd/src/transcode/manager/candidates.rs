@@ -662,6 +662,8 @@ pub(crate) struct ResolvedQualityCatalog {
     pub(crate) create_receipts: Option<crate::media_pool::CreateReceiptMeasurements>,
     /// Actual selected construction availability, never a public permission.
     pub(crate) selected_unavailable: Option<String>,
+    /// Why rungs were left out (closed; the free text stays in this node's log).
+    pub(crate) omissions: Vec<crate::media_pool::CatalogOmission>,
 }
 
 #[derive(Debug)]
@@ -924,6 +926,7 @@ impl TranscodeManager {
                 candidates: Vec::new(),
                 measured_candidate_outputs: Vec::new(),
                 create_receipts: None,
+                omissions: Vec::new(),
             };
         };
         let identities = (
@@ -939,6 +942,7 @@ impl TranscodeManager {
                 candidates: Vec::new(),
                 measured_candidate_outputs: Vec::new(),
                 create_receipts: None,
+                omissions: Vec::new(),
             };
         }
         self.quality_catalog_from_snapshot_progress(
@@ -1070,25 +1074,32 @@ impl TranscodeManager {
         let probe: serde_json::Value = match snapshot.probe_json.as_deref() {
             Some(encoded) => match serde_json::from_str(encoded) {
                 Ok(probe) => probe,
-                Err(_) => {
-                    return ResolvedQualityCatalog {
-                        selected_unavailable: None,
-                        candidates: Vec::new(),
-                        measured_candidate_outputs: Vec::new(),
-                        create_receipts: None,
-                    }
+                Err(error) => {
+                    let mut omissions = crate::media_pool::CatalogOmissions::default();
+                    omissions.note(
+                        0,
+                        false,
+                        crate::media_pool::CatalogOmissionStage::SourceProbe,
+                        Some(error.to_string().as_str()),
+                    );
+                    return Self::omitted_catalog(file.id, omissions);
                 }
             },
             None => Self::catalog_plan_probe(file),
         };
         let mut source_facts = Self::quality_facts_from_probe(file, &probe);
-        let Ok(audio_claim) = plurx_core::playback::audio::AudioClaim::from_caps(caps) else {
-            return ResolvedQualityCatalog {
-                selected_unavailable: None,
-                candidates: Vec::new(),
-                measured_candidate_outputs: Vec::new(),
-                create_receipts: None,
-            };
+        let audio_claim = match plurx_core::playback::audio::AudioClaim::from_caps(caps) {
+            Ok(claim) => claim,
+            Err(error) => {
+                let mut omissions = crate::media_pool::CatalogOmissions::default();
+                omissions.note(
+                    0,
+                    false,
+                    crate::media_pool::CatalogOmissionStage::AudioClaim,
+                    Some(error),
+                );
+                return Self::omitted_catalog(file.id, omissions);
+            }
         };
         let copy_audio_claim = retained_claim.cloned().or(audio_claim);
         let audio_claim = copy_audio_claim
@@ -1314,6 +1325,8 @@ impl TranscodeManager {
             })
             .or(file.height);
         let heights = candidate_heights(source_height);
+        use crate::media_pool::CatalogOmissionStage as Omit;
+        let mut omissions = crate::media_pool::CatalogOmissions::default();
         let legacy_geometry_known = source_facts.as_ref().is_some_and(|facts| {
             facts.normalization_transform_known()
                 && facts.rotation_degrees() == Some(0)
@@ -1355,6 +1368,7 @@ impl TranscodeManager {
             {
                 Ok(resolved) => resolved,
                 Err(error) => {
+                    omissions.note(height, hdr_requested, Omit::EncoderAndGrade, Some(error.as_str()));
                     #[cfg(test)]
                     if normalized_geometry {
                         note_catalog_omission(height, "encoder_and_grade", &error);
@@ -1366,6 +1380,7 @@ impl TranscodeManager {
                 }
             };
             if hdr_requested && grade != OutputGrade::Hdr10 {
+                omissions.note(height, hdr_requested, Omit::HdrGradeUnavailable, None);
                 continue;
             }
             // A selected subtitle no graph can draw has no candidate at all;
@@ -1379,12 +1394,24 @@ impl TranscodeManager {
                 {
                     Some(Ok(burn)) => Some(burn),
                     Some(Err(refusal)) => {
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::SubtitleBurn,
+                            Some(refusal.to_string().as_str()),
+                        );
                         if selected.is_some() {
                             selected_unavailable = Some(refusal.to_string());
                         }
                         continue;
                     }
                     None => {
+                        omissions.note(
+                            height,
+                            hdr_requested,
+                            Omit::SubtitleBurn,
+                            Some("the selected subtitle stream is missing"),
+                        );
                         if selected.is_some() {
                             selected_unavailable =
                                 Some(format!("subtitle stream {subtitle_index} is missing"));
@@ -1414,10 +1441,11 @@ impl TranscodeManager {
                 options,
             ) {
                 Ok(options) => options,
-                Err(_error) => {
+                Err(error) => {
+                    omissions.note(height, hdr_requested, Omit::AudioOptions, Some(error.as_str()));
                     #[cfg(test)]
                     if normalized_geometry {
-                        note_catalog_omission(height, "audio_options", &_error);
+                        note_catalog_omission(height, "audio_options", &error);
                     }
                     continue;
                 }
@@ -1438,10 +1466,12 @@ impl TranscodeManager {
                     &mut options,
                 );
                 if options.output_codec != Some(transcode::VideoCodec::Hevc) {
+                    omissions.note(height, hdr_requested, Omit::HevcNotNegotiated, None);
                     continue;
                 }
             }
             let Some(facts) = source_facts.as_ref() else {
+                omissions.note(height, hdr_requested, Omit::SourceFacts, None);
                 #[cfg(test)]
                 if normalized_geometry {
                     note_catalog_omission(height, "facts", "source facts unavailable");
@@ -1456,10 +1486,11 @@ impl TranscodeManager {
                 &AttemptRestrictions::none(),
             ) {
                 Ok(plan) => plan,
-                Err(_error) => {
+                Err(error) => {
+                    omissions.note(height, hdr_requested, Omit::MoviePlan, Some(error.as_str()));
                     #[cfg(test)]
                     if normalized_geometry {
-                        note_catalog_omission(height, "resolve_movie_plan_with_facts", &_error);
+                        note_catalog_omission(height, "resolve_movie_plan_with_facts", &error);
                     }
                     continue;
                 }
@@ -1468,6 +1499,7 @@ impl TranscodeManager {
             let (Some(width), Some(height_px)) =
                 (contract.effective_width(), contract.effective_height())
             else {
+                omissions.note(height, hdr_requested, Omit::OutputContract, None);
                 #[cfg(test)]
                 if normalized_geometry {
                     note_catalog_omission(
@@ -1479,10 +1511,12 @@ impl TranscodeManager {
                 continue;
             };
             if height == 1440 && height_px <= 1080 {
+                omissions.note(height, hdr_requested, Omit::Collapsed1440, None);
                 continue;
             }
             if !offer_hevc && encoder == Encoder::VideoToolbox && contract.output_codec() == "hevc"
             {
+                omissions.note(height, hdr_requested, Omit::VideoToolboxHevc, None);
                 continue;
             }
             let decoder_compatible = encoded_client_compatible(caps, &plan, facts);
@@ -1490,6 +1524,7 @@ impl TranscodeManager {
                 match self.candidate_recipe_digest(&plan, presentation, reorder_frames) {
                     Ok(digest) => digest,
                     Err(error) => {
+                        omissions.note(height, hdr_requested, Omit::RecipeDigest, Some(error.as_str()));
                         #[cfg(test)]
                         if normalized_geometry {
                             note_catalog_omission(height, "candidate_recipe_digest", &error);
@@ -1515,6 +1550,7 @@ impl TranscodeManager {
             // An unnormalized route is offered only when its exact legacy
             // bytes already exist and passed the same integrity/source checks.
             if !normalized_geometry && !complete_cache {
+                omissions.note(height, hdr_requested, Omit::UnnormalizedUncached, None);
                 continue;
             }
             let sustainable = self
@@ -1727,11 +1763,46 @@ impl TranscodeManager {
                 result.splice(0..0, hints);
             }
         }
+        Self::log_catalog_omissions(file.id, result.len(), &omissions);
         ResolvedQualityCatalog {
             selected_unavailable,
             candidates: result,
             measured_candidate_outputs,
             create_receipts,
+            omissions: omissions.omissions,
+        }
+    }
+
+    /// An empty catalog that says why, for a refusal before the rung loop.
+    fn omitted_catalog(
+        file_id: i64,
+        omissions: crate::media_pool::CatalogOmissions,
+    ) -> ResolvedQualityCatalog {
+        Self::log_catalog_omissions(file_id, 0, &omissions);
+        ResolvedQualityCatalog {
+            selected_unavailable: None,
+            candidates: Vec::new(),
+            measured_candidate_outputs: Vec::new(),
+            create_receipts: None,
+            omissions: omissions.omissions,
+        }
+    }
+
+    /// A catalog that offers nothing is what a viewer meets as
+    /// `candidate_encode_route_unavailable`; its rungs' reasons, free text
+    /// included, belong in this node's log at WARN. Otherwise they are routine.
+    fn log_catalog_omissions(
+        file_id: i64,
+        candidates: usize,
+        omissions: &crate::media_pool::CatalogOmissions,
+    ) {
+        let summary = crate::media_pool::catalog_omission_summary(&omissions.omissions);
+        if candidates == 0 {
+            tracing::warn!(target: "plurxd::transcode", file_id, omissions = %summary,
+                details = ?omissions.details, "quality catalog resolved no candidates");
+        } else {
+            tracing::debug!(target: "plurxd::transcode", file_id, candidates, omissions = %summary,
+                details = ?omissions.details, "quality catalog omitted rungs");
         }
     }
 

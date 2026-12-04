@@ -1975,12 +1975,14 @@ fn quality_catalog_result_heap_bytes(
     }
     if let Some(crate::media_pool::LocalCatalogMeasurements {
         binding,
+        omissions,
         outputs,
         create_receipts,
     }) = local_measurements
     {
         bytes = bytes
             .checked_add(planning_binding_heap_bytes(binding))?
+            .checked_add(requested_vec_capacity_bytes(omissions)?)?
             .checked_add(requested_vec_capacity_bytes(outputs)?)?;
         for output in outputs {
             bytes = bytes.checked_add(measured_output_heap_bytes(output)?)?;
@@ -2607,6 +2609,7 @@ mod requested_heap_tests {
                 complete: true,
                 causes: Vec::new(),
                 local_measurements: Some(crate::media_pool::LocalCatalogMeasurements {
+                    omissions: Vec::new(),
                     binding: crate::media_pool::PlanningBinding {
                         generation: 1,
                         source_digest: String::with_capacity(40),

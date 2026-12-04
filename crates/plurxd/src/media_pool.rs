@@ -582,6 +582,163 @@ pub(crate) enum CatalogCause {
     PeerProtocol,
 }
 
+/// Why the local resolver offered no Encode candidate for one rung. Explains a
+/// catalog; never classifies it, so it stays out of `causes` (which drive
+/// aggregation and retry) and off the media-pool wire: a peer's omissions are
+/// in that peer's own log, named by the ingress's discovery line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatalogOmissionStage {
+    // Failed: the rung was wanted and a step refused it.
+    EncoderAndGrade,
+    SubtitleBurn,
+    AudioOptions,
+    SourceFacts,
+    MoviePlan,
+    OutputContract,
+    RecipeDigest,
+    /// Whole catalog: the stored probe could not be read.
+    SourceProbe,
+    /// Whole catalog: the device's audio claim was refused.
+    AudioClaim,
+    // Excluded: policy left the rung out, as intended for this source/device.
+    HdrGradeUnavailable,
+    HevcNotNegotiated,
+    VideoToolboxHevc,
+    Collapsed1440,
+    UnnormalizedUncached,
+}
+
+impl CatalogOmissionStage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::EncoderAndGrade => "encoder_and_grade",
+            Self::SubtitleBurn => "subtitle_burn",
+            Self::AudioOptions => "audio_options",
+            Self::SourceFacts => "source_facts",
+            Self::MoviePlan => "movie_plan",
+            Self::OutputContract => "output_contract",
+            Self::RecipeDigest => "recipe_digest",
+            Self::SourceProbe => "source_probe",
+            Self::AudioClaim => "audio_claim",
+            Self::HdrGradeUnavailable => "hdr_grade_unavailable",
+            Self::HevcNotNegotiated => "hevc_not_negotiated",
+            Self::VideoToolboxHevc => "videotoolbox_hevc",
+            Self::Collapsed1440 => "collapsed_1440",
+            Self::UnnormalizedUncached => "unnormalized_uncached",
+        }
+    }
+
+    pub(crate) fn failed(self) -> bool {
+        matches!(
+            self,
+            Self::EncoderAndGrade
+                | Self::SubtitleBurn
+                | Self::AudioOptions
+                | Self::SourceFacts
+                | Self::MoviePlan
+                | Self::OutputContract
+                | Self::RecipeDigest
+                | Self::SourceProbe
+                | Self::AudioClaim
+        )
+    }
+}
+
+/// One rung the local resolver left out, and the stage that left it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogOmission {
+    pub height: i64,
+    pub hdr: bool,
+    pub stage: CatalogOmissionStage,
+}
+
+impl std::fmt::Display for CatalogOmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}p{} {} {}",
+            self.height,
+            if self.hdr { " hdr" } else { "" },
+            if self.stage.failed() { "failed" } else { "excluded" },
+            self.stage.as_str()
+        )
+    }
+}
+
+/// Bounded, de-duplicated by rung and stage. `omissions` is the closed part;
+/// the free-text detail of a failed stage is for this node's log only.
+#[derive(Default)]
+pub(crate) struct CatalogOmissions {
+    pub omissions: Vec<CatalogOmission>,
+    pub details: Vec<String>,
+}
+
+impl CatalogOmissions {
+    /// Per kind, so routine exclusions can never crowd out a failure.
+    const LIMIT_PER_KIND: usize = 32;
+
+    pub(crate) fn note(
+        &mut self,
+        height: i64,
+        hdr: bool,
+        stage: CatalogOmissionStage,
+        detail: Option<&str>,
+    ) {
+        let omission = CatalogOmission { height, hdr, stage };
+        let same_kind = self
+            .omissions
+            .iter()
+            .filter(|kept| kept.stage.failed() == stage.failed())
+            .count();
+        if same_kind >= Self::LIMIT_PER_KIND || self.omissions.contains(&omission) {
+            return;
+        }
+        self.omissions.push(omission);
+        if let Some(detail) = detail {
+            let detail: String = detail.chars().take(240).collect();
+            self.details.push(format!("{omission}: {detail}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod catalog_omission_tests {
+    use super::{catalog_omission_summary, CatalogOmissionStage as Stage, CatalogOmissions};
+
+    #[test]
+    fn omissions_name_each_rung_once_and_keep_failures_past_a_flood_of_exclusions() {
+        let mut record = CatalogOmissions::default();
+        record.note(2160, true, Stage::HdrGradeUnavailable, None);
+        record.note(2160, true, Stage::HdrGradeUnavailable, None);
+        for height in 0..100 {
+            record.note(height, false, Stage::UnnormalizedUncached, None);
+        }
+        record.note(2160, false, Stage::MoviePlan, Some("CANARY detail stays local"));
+        assert_eq!(
+            record.omissions.iter().filter(|o| !o.stage.failed()).count(),
+            32
+        );
+        assert!(record
+            .omissions
+            .iter()
+            .any(|o| o.stage == Stage::MoviePlan && o.height == 2160));
+        let summary = catalog_omission_summary(&record.omissions);
+        assert!(summary.starts_with("2160p hdr excluded hdr_grade_unavailable, "));
+        assert!(summary.ends_with("2160p failed movie_plan"));
+        assert!(!summary.contains("CANARY"), "free text never joins the closed summary");
+        assert_eq!(record.details, ["2160p failed movie_plan: CANARY detail stays local"]);
+    }
+}
+
+/// The ingress log's rendering of a local catalog's omissions.
+pub(crate) fn catalog_omission_summary(omissions: &[CatalogOmission]) -> String {
+    omissions
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlanningBinding {
@@ -1393,6 +1550,8 @@ pub(crate) struct QualityCatalogResult {
 #[derive(Clone, Debug)]
 pub(crate) struct LocalCatalogMeasurements {
     pub binding: PlanningBinding,
+    /// Why this node's resolver left rungs out; see [`CatalogOmission`].
+    pub omissions: Vec<CatalogOmission>,
     pub outputs: Vec<crate::vodserve::retained::MeasuredCandidateOutput>,
     pub create_receipts: Option<CreateReceiptMeasurements>,
 }
@@ -2927,6 +3086,14 @@ impl MediaPool {
             results
         };
         let (mut result, remote) = tokio::join!(local, remote);
+        // Where the rows came from, so `candidate_count=0` points at the log
+        // that explains it: this node's omissions are below, a peer's in its own.
+        let local_candidates = result.candidates.len();
+        let peer_catalogs = remote.len();
+        let local_omissions = result
+            .local_measurements
+            .as_ref()
+            .map(|local| catalog_omission_summary(&local.omissions));
         for mut outcome in remote {
             result.complete &= outcome.complete;
             result.authority_refused |= outcome.authority_refused;
@@ -2948,6 +3115,8 @@ impl MediaPool {
         }
         tracing::info!(file_id = request.file_id, video_entries = request.caps.video.len(),
             candidate_count = result.candidates.len(), complete = result.complete, causes = ?result.causes,
+            local_candidates, peer_catalogs,
+            local_omissions = local_omissions.as_deref().unwrap_or("not resolved here"),
             elapsed_ms = started.elapsed().as_millis(), "quality catalog discovery finished");
         result
     }
@@ -3541,6 +3710,7 @@ pub(crate) async fn local_quality_catalog(
         local_measurements: binding.zip(outputs).map(|(binding, resolved)| {
             LocalCatalogMeasurements {
                 binding,
+                omissions: resolved.omissions,
                 outputs: resolved.measured_candidate_outputs,
                 create_receipts: resolved.create_receipts,
             }

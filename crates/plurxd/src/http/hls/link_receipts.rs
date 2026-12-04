@@ -1718,6 +1718,7 @@ mod tests {
             causes: Vec::new(),
             local_measurements: Some(LocalCatalogMeasurements {
                 binding,
+                omissions: Vec::new(),
                 outputs: vec![output("aac", true).output],
                 create_receipts: Some(CreateReceiptMeasurements {
                     audio_index: None,
