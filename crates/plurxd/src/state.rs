@@ -4,6 +4,10 @@
 mod cache_preparation;
 #[path = "library_work.rs"]
 mod library_work;
+#[path = "maintenance_runs.rs"]
+mod maintenance_runs;
+pub use maintenance_runs::{JobRun, MaintenanceJob, MaintenanceRuns, RunNowError, RunResult};
+use maintenance_runs::RunTrigger;
 pub use library_work::ScanAdmission;
 #[path = "subtitle_work.rs"]
 mod subtitle_work;
@@ -7392,6 +7396,7 @@ impl JobManager {
     /// local cadence override so real-daemon tests can wait on scheduler-owned
     /// prerequisites without adding a full minute to every fixture.
     pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {
+        self.close_interrupted_runs().await;
         self.scan_on_startup().await;
         #[cfg(feature = "cluster-integration-tests")]
         let interval = std::env::var("PLURX_TEST_SCHEDULER_TICK_MS")
@@ -7466,11 +7471,15 @@ impl JobManager {
                 return;
             }
         };
+        let run = self.begin_run(RunTrigger::Startup);
+        let mut queued = 0;
         for library in libraries {
             if self.trigger_scan_as(library.id, ScanTrigger::Startup).await {
+                queued += 1;
                 tracing::info!(library = library.id, name = %library.name, "startup scan started");
             }
         }
+        self.record_startup_scan(run, queued).await;
     }
 
     /// Independent durable consumers: discovery keeps its existing cadence,
@@ -7746,32 +7755,8 @@ impl JobManager {
                 // cannot retry every minute forever.
                 DueJob::RetryProbes => {
                     if let Some(lease) = self.acquire_job("repair:probe".to_owned()).await? {
-                        let lost = lease.loss_token();
-                        let publisher = lease.publisher(self.store.as_ref());
-                        self.stamp(keys::JOB_LAST_PROBE_RETRY, &publisher).await;
-                        let result: Result<(), StoreError> = tokio::select! {
-                            result = async {
-                                let files = self.store.files_missing_probe(None).await?;
-                                if !files.is_empty() {
-                                    let report =
-                                        scan::reprobe_files_with_publication(&publisher, &files)
-                                            .await?;
-                                    tracing::info!(
-                                        attempted = report.attempted,
-                                        repaired = report.repaired,
-                                        still_failing = report.still_failing,
-                                        "scheduled re-probe finished"
-                                    );
-                                }
-                                Ok(())
-                            } => result,
-                            () = lost.cancelled() => Err(StoreError::Task(
-                                "cluster probe-repair lease was lost".to_owned(),
-                            )),
-                        };
-                        drop(publisher);
-                        let _ = lease.release().await;
-                        result?;
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_probe_retry(lease, run).await?;
                     }
                 }
                 DueJob::RetryArtwork => {
@@ -7782,24 +7767,8 @@ impl JobManager {
                     tokio::spawn(async move { state.artwork_retry_pass().await });
                 }
                 DueJob::CleanupTranscode => {
-                    self.stamp_local(keys::JOB_LAST_TRANSCODE_CLEANUP).await;
-                    // Startup clears proven previous-process scratch under the daemon
-                    // lock before admission. Retirement alone owns live-process paths.
-                    // The cache is swept here as well as before each producer
-                    // run, and the redundancy is the point: production and
-                    // eviction are different settings, and a server whose
-                    // producer was turned off after filling the cache still has
-                    // to be able to get its disk back.
-                    if let Some((root, node)) = transcode.cache_location() {
-                        crate::cachekeep::sweep_with_readers(
-                            &self.store,
-                            root,
-                            node,
-                            transcode.cache_readers(),
-                            now(),
-                        )
-                        .await;
-                    }
+                    let run = self.begin_run(RunTrigger::Scheduled);
+                    self.run_transcode_cleanup(transcode, run).await;
                 }
                 DueJob::PruneTelemetry => {
                     let removed = self.prune_telemetry(now()).await?;
@@ -7931,32 +7900,11 @@ impl JobManager {
             tracing::debug!("an artwork retry pass is already running; skipping this one");
             return;
         }
-        let _guard = ArtworkRetryGuard(Arc::clone(&self));
+        let guard = ArtworkRetryGuard(Arc::clone(&self));
         match self.acquire_job("provider:artwork".to_owned()).await {
             Ok(Some(lease)) => {
-                let lost = lease.loss_token();
-                let publisher = lease.publisher(self.store.as_ref());
-                self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
-                let result = tokio::select! {
-                    result = self.sweep_artwork_with_publication(
-                        keys::ARTWORK_RETRY_BACKOFF_SECS,
-                        &publisher,
-                    ) => result,
-                    () = lost.cancelled() => Err(StoreError::Task(
-                        "cluster artwork lease was lost".to_owned(),
-                    )),
-                };
-                match result {
-                    Ok(report) => tracing::debug!(
-                        repaired = report.repaired,
-                        "cluster artwork retry publication complete"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "artwork retry sweep failed");
-                    }
-                }
-                drop(publisher);
-                let _ = lease.release().await;
+                let run = self.begin_run(RunTrigger::Scheduled);
+                self.run_artwork_retry(lease, guard, run).await;
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(error = %error, "artwork retry lease failed"),
@@ -8081,12 +8029,16 @@ impl JobManager {
         };
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_CACHE_PRODUCE, &publisher).await;
+        let run = self.begin_run(RunTrigger::Scheduled);
+        self.record_cache_produce(&run, &publisher, None).await;
         let lost = lease.loss_token();
         use crate::produce;
         let discoveries = match self.prediction_discoveries().await {
             Ok(discoveries) => discoveries,
             Err(error) => {
                 tracing::warn!(%error, "candidate generator could not read demand");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -8131,6 +8083,8 @@ impl JobManager {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(%error, "candidate generation could not read transcode policy");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -8276,6 +8230,12 @@ impl JobManager {
                 ..PlaybackEvent::default()
             },
         );
+        self.record_cache_produce(
+            &run,
+            &publisher,
+            Some(Ok(RunResult::CacheProduce { enqueued, skipped })),
+        )
+        .await;
         drop(publisher);
         let _ = lease.release().await;
     }
