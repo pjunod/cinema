@@ -2,8 +2,8 @@
 use super::super::{acquired, for_each_backend, for_each_strandable_backend, StrandedFieldOrder};
 use super::{active, bound, demand, enqueue, probe, publication, reprobe, seed};
 use plurx_core::{
-    domain::MediaFile,
-    scan::dv_title::PROBE_FIELD,
+    domain::{MediaFile, ProbeResult},
+    scan::{dv_levels::DvLevelsRecord, dv_title::PROBE_FIELD},
     store::{background_jobs::*, background_jobs_probe::*, Store},
 };
 use std::sync::Arc;
@@ -13,8 +13,24 @@ enum Decoration {
     Chapters,
     Hevc,
     Encoding,
+    DvLevels,
 }
-const DECORATIONS: [Decoration; 3] = [Decoration::Chapters, Decoration::Hevc, Decoration::Encoding];
+const DECORATIONS: [Decoration; 4] = [
+    Decoration::Chapters,
+    Decoration::Hevc,
+    Decoration::Encoding,
+    Decoration::DvLevels,
+];
+
+fn levels_record(top_level: u8) -> DvLevelsRecord {
+    DvLevelsRecord::Recorded {
+        schema: 1,
+        levels: vec![1, top_level],
+        cm_v40: false,
+        rpus: 4,
+        unparsed: 0,
+    }
+}
 
 async fn decorate(store: &Arc<dyn Store>, file: &MediaFile, kind: Decoration, value: i32) {
     let body = format!(r#"{{"witness":{value}}}"#);
@@ -31,6 +47,15 @@ async fn decorate(store: &Arc<dyn Store>, file: &MediaFile, kind: Decoration, va
             .merge_file_probe_content_encoding(file.id, file.size, file.mtime, &body)
             .await
             .expect("encoding graft")),
+        Decoration::DvLevels => assert!(store
+            .merge_file_probe_dv_levels(
+                file.id,
+                file.size,
+                file.mtime,
+                &levels_record(2 + value as u8)
+            )
+            .await
+            .expect("DV levels graft")),
     }
 }
 async fn aggregate(store: &Arc<dyn Store>, file: i64) -> serde_json::Value {
@@ -110,7 +135,7 @@ async fn title_decorations_preserve_queued_running_published_and_cancelled_gener
                     );
                     assert_eq!(
                         store
-                            .bind_dv_title_demand(current.probe_revision, &scanner)
+                            .bind_dv_title_demand(current.probe_revision, &scanner, 1, 1_000)
                             .await
                             .expect("same scanner"),
                         Some(current.probe_revision)
@@ -430,4 +455,311 @@ async fn title_command_probe_application_rotates_only_on_admitted_ordinary_publi
         assert!(demand(&store, file.id, &scanner).await.probe_revision > fresh.probe_revision);
     })
     .await;
+}
+
+async fn probe_text(store: &Arc<dyn Store>, file: i64) -> String {
+    store
+        .get_file_probe_json(file)
+        .await
+        .expect("probe")
+        .expect("probe")
+}
+
+fn missing_ids(page: &[MediaFile]) -> Vec<i64> {
+    page.iter().map(|f| f.id).collect()
+}
+
+#[tokio::test]
+async fn dv_levels_graft_is_source_fenced_and_dropped_by_a_probe_republish() {
+    for_each_backend(|store, backend| async move {
+        let file = seed(&store, "dv-levels-graft").await;
+        let record = levels_record(3);
+        let before = probe_text(&store, file.id).await;
+        assert!(DvLevelsRecord::from_probe_json(&before).is_none());
+
+        for (id, size, mtime) in [
+            (file.id, file.size + 1, file.mtime),
+            (file.id, file.size, file.mtime + 1),
+            (i64::MAX, file.size, file.mtime),
+        ] {
+            assert!(
+                !store
+                    .merge_file_probe_dv_levels(id, size, mtime, &record)
+                    .await
+                    .expect("fenced graft"),
+                "{backend}: stale or absent source is refused"
+            );
+        }
+        assert_eq!(
+            probe_text(&store, file.id).await,
+            before,
+            "{backend}: refused writes leave the probe untouched"
+        );
+
+        assert!(store
+            .merge_file_probe_dv_levels(file.id, file.size, file.mtime, &record)
+            .await
+            .expect("current graft"));
+        let after = probe_text(&store, file.id).await;
+        assert_eq!(
+            DvLevelsRecord::from_probe_json(&after),
+            Some(record.clone())
+        );
+        let mut expected: serde_json::Value = serde_json::from_str(&before).expect("before");
+        expected["plurx_dv_levels_v1"] = serde_json::to_value(&record).expect("record");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&after).expect("after"),
+            expected,
+            "{backend}: only the levels member changes"
+        );
+        let grafted = store.get_file(file.id).await.expect("file").expect("file");
+        assert_eq!(
+            (
+                grafted.size,
+                grafted.mtime,
+                &grafted.path,
+                grafted.scanned_at
+            ),
+            (file.size, file.mtime, &file.path, file.scanned_at),
+            "{backend}: no file column moves"
+        );
+
+        reprobe(&store, &file).await;
+        assert!(
+            DvLevelsRecord::from_probe_json(&probe_text(&store, file.id).await).is_none(),
+            "{backend}: an ordinary probe republish drops the record"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn dv_levels_selection_pages_only_ungrafted_dolby_vision_hevc_sources() {
+    for_each_backend(|store, backend| async move {
+        let first = seed(&store, "dv-levels-page-a").await;
+        let second = seed(&store, "dv-levels-page-b").await;
+        // An h264 source and an unprobed file are never eligible.
+        let plain = seed(&store, "dv-levels-page-plain").await;
+        store
+            .upsert_file(
+                plain.item_id,
+                plain.path.to_str().expect("path"),
+                plain.size,
+                plain.mtime,
+                &ProbeResult {
+                    video_codec: Some("h264".into()),
+                    raw_json: Some(r#"{"streams":[]}"#.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("plain probe");
+        let unprobed = seed_unprobed(&store, "dv-levels-page-unprobed").await;
+
+        let all = store.files_missing_dv_levels(0, 100).await.expect("page");
+        assert_eq!(
+            missing_ids(&all),
+            vec![first.id, second.id],
+            "{backend}: eligible files only, by id"
+        );
+        assert!(!missing_ids(&all).contains(&plain.id));
+        assert!(!missing_ids(&all).contains(&unprobed));
+        let page = store.files_missing_dv_levels(0, 1).await.expect("limit");
+        assert_eq!(missing_ids(&page), vec![first.id], "{backend}: limit");
+        let rest = store
+            .files_missing_dv_levels(first.id, 100)
+            .await
+            .expect("after");
+        assert_eq!(missing_ids(&rest), vec![second.id], "{backend}: after_id");
+
+        let scanner = "a".repeat(64);
+        let demand_before = demand(&store, first.id, &scanner).await;
+        assert!(store
+            .merge_file_probe_dv_levels(first.id, first.size, first.mtime, &levels_record(3))
+            .await
+            .expect("graft"));
+        let remaining = store.files_missing_dv_levels(0, 100).await.expect("page");
+        assert_eq!(
+            missing_ids(&remaining),
+            vec![second.id],
+            "{backend}: a grafted file leaves the selection"
+        );
+        let demand_after = demand(&store, first.id, &scanner).await;
+        assert_eq!(
+            demand_after.probe_revision, demand_before.probe_revision,
+            "{backend}: the graft does not disturb title demand"
+        );
+
+        reprobe(&store, &first).await;
+        assert_eq!(
+            missing_ids(&store.files_missing_dv_levels(0, 100).await.expect("page")),
+            vec![first.id, second.id],
+            "{backend}: a republish makes the file eligible again"
+        );
+    })
+    .await;
+}
+
+async fn seed_unprobed(store: &Arc<dyn Store>, name: &str) -> i64 {
+    super::super::seed_file(store, name).await.1
+}
+
+#[tokio::test]
+async fn dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication() {
+    for fixture in super::super::sqlite_fixtures() {
+        levels_job_contract(&fixture.store, fixture.name).await;
+    }
+    #[cfg(feature = "hiqlite-contract-tests")]
+    {
+        use super::super::{open_contract_hiqlite_store, ContractCluster, HIQLITE_CASE};
+        let _case = HIQLITE_CASE.lock().await;
+        let cluster = ContractCluster::start().await;
+        let store: Arc<dyn Store> = Arc::new(open_contract_hiqlite_store(&cluster).await);
+        levels_job_contract(&store, "hiqlite-3-voter").await;
+    }
+}
+
+async fn levels_job_contract(store: &Arc<dyn Store>, backend: &str) {
+    let file = seed(store, "levels-job").await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let request = EnqueueJob {
+        id: id.clone(),
+        payload: JobPayload::DvLevelsScan {
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+        },
+        dedupe_key: format!("dv-levels-v1:{}:{}:{}", file.id, file.size, file.mtime),
+        priority: 0,
+        not_before_ms: 1000,
+        now_ms: 1000,
+        request: JobRequest {
+            scope: "dv-levels".into(),
+            request_id: "one".into(),
+            request_digest: "a".repeat(64),
+            consumer_kind: "dv_levels_scan".into(),
+            consumer_ref: file.id.to_string(),
+            target_node_id: None,
+            deadline_ms: None,
+            retain_identity: false,
+        },
+    };
+    let first = store
+        .enqueue_job(request.clone())
+        .await
+        .expect("enqueue generation");
+    assert!(
+        matches!(first, EnqueueOutcome::Accepted { .. }),
+        "{backend}: {first:?}"
+    );
+    let mut duplicate = request.clone();
+    duplicate.id = uuid::Uuid::new_v4().to_string();
+    duplicate.request.request_id = "two".into();
+    let duplicate = store
+        .enqueue_job(duplicate)
+        .await
+        .expect("second discoverer");
+    assert!(
+        matches!(duplicate, EnqueueOutcome::Accepted { job_id, .. } | EnqueueOutcome::Existing { job_id, .. } if job_id == id),
+        "{backend}"
+    );
+    let candidate = store
+        .active_dv_levels_job(&request.dedupe_key)
+        .await
+        .expect("lookup")
+        .expect("active");
+    let claim = |node: &str| ClaimJob {
+        job_id: id.clone(),
+        expected_revision: candidate.revision,
+        node_id: node.into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::DvLevelsScan,
+        payload_version: 1,
+        now_ms: 1000,
+        dispatched_at_ms: 1000,
+    };
+    let (a, b) = tokio::join!(
+        store.claim_job(claim("levels-a")),
+        store.claim_job(claim("levels-b"))
+    );
+    let outcomes = [a.expect("claim a"), b.expect("claim b")];
+    let mut won = outcomes.iter().filter_map(|reply| match reply {
+        ClaimOutcome::Claimed { job } => job.token.clone(),
+        _ => None,
+    });
+    let token = won.next().expect("one winner");
+    assert!(
+        won.next().is_none(),
+        "{backend}: same file generation has one winner"
+    );
+    let holders = store.source_io_holders(1001).await.expect("source holders");
+    assert!(
+        holders.iter().any(|holder| holder.work_id == id
+            && holder.active_occupancy
+            && !holder.live_demand
+            && holder.priority == "maintenance"
+            && holder.origin_node_id.as_ref() == Some(&token.node_id)),
+        "{backend}: original source is charged as maintenance"
+    );
+    let mut stale = token.clone();
+    stale.claim_id = uuid::Uuid::new_v4().to_string();
+    assert!(!store
+        .publish_dv_levels_job(stale, &levels_record(2), 1002)
+        .await
+        .expect("refused"));
+    // A pre-upgrade voter can finish its scan without acquiring this job.
+    assert!(store
+        .merge_file_probe_dv_levels(file.id, file.size, file.mtime, &levels_record(2))
+        .await
+        .expect("legacy publication"));
+    assert!(!store
+        .publish_dv_levels_job(token.clone(), &levels_record(4), 1003)
+        .await
+        .expect("another result cannot acknowledge our publication"));
+    assert_eq!(
+        DvLevelsRecord::from_probe_json(&probe_text(store, file.id).await),
+        Some(levels_record(2))
+    );
+    reprobe(store, &file).await;
+    assert!(store
+        .publish_dv_levels_job(token.clone(), &levels_record(4), 1003)
+        .await
+        .expect("published"));
+    assert!(store
+        .publish_dv_levels_job(token.clone(), &levels_record(4), 1004)
+        .await
+        .expect("replay"));
+    assert!(!store
+        .publish_dv_levels_job(token.clone(), &levels_record(2), 1005)
+        .await
+        .expect("changed replay refused"));
+    let doc: serde_json::Value =
+        serde_json::from_str(&probe_text(store, file.id).await).expect("probe document");
+    assert_eq!(
+        doc["plurx_dv_levels_v1"],
+        serde_json::to_value(levels_record(4)).expect("levels JSON"),
+        "{backend}"
+    );
+    assert!(store
+        .active_dv_levels_job(&request.dedupe_key)
+        .await
+        .expect("lookup")
+        .is_none());
+    let mut late = request;
+    late.id = uuid::Uuid::new_v4().to_string();
+    late.request.request_id = "late".into();
+    assert!(matches!(
+        store.enqueue_job(late).await.expect("stale candidate"),
+        EnqueueOutcome::NoDemand
+    ));
+    reprobe(store, &file).await;
+    assert!(store
+        .publish_dv_levels_job(token, &levels_record(4), 1006)
+        .await
+        .expect("committed receipt"));
+    assert!(
+        DvLevelsRecord::from_probe_json(&probe_text(store, file.id).await).is_none(),
+        "{backend}: replay leaves fresh probe alone"
+    );
 }

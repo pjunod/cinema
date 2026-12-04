@@ -688,6 +688,7 @@ async fn takeover_authority_attribution_settings_pair_reaches_timed_client_retri
         });
         let store = HiqliteAuthStore {
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
             client: TimedClient {
                 inner: TimedClientInner::InjectedConsistentRead(Arc::clone(&io)),
                 facts: super::super::applied_view::SettingsWriteFloor::detached(),
@@ -2699,4 +2700,53 @@ async fn an_unclaimed_scope_folds_into_the_background_table_when_dropped() {
     assert_eq!(counted(LABEL), None, "still held: in no family yet");
     drop(counts);
     assert_eq!(counted(LABEL), Some([0, 1, 0]));
+}
+
+#[test]
+fn token_policy_write_checks_the_exact_claim_in_its_replicated_statement() {
+    validate_sql(AUTH_TOKEN_POLICY_WRITE_SQL).expect("actual statement parameter order");
+    let connection = rusqlite::Connection::open_in_memory().expect("open policy claim SQL fixture");
+    connection.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT,updated_at INTEGER);        CREATE TABLE cluster_credential_guard_activation(singleton INTEGER PRIMARY KEY);        CREATE TABLE cluster_cache_admin_revocation_leases(claim_id TEXT PRIMARY KEY);        INSERT INTO cluster_credential_guard_activation VALUES(1);        INSERT INTO cluster_cache_admin_revocation_leases VALUES('current-claim');").expect("install exact policy exclusion fixture");
+    for claim in ["", "retired-claim"] {
+        assert_eq!(
+            connection
+                .execute(
+                    AUTH_TOKEN_POLICY_WRITE_SQL,
+                    rusqlite::params![keys::AUTH_TOKEN_IDLE_DAYS, "1", 100, claim]
+                )
+                .expect("execute policy write under absent or wrong claim"),
+            0
+        );
+    }
+    assert_eq!(
+        connection
+            .execute(
+                AUTH_TOKEN_POLICY_WRITE_SQL,
+                rusqlite::params![keys::AUTH_TOKEN_IDLE_DAYS, "1", 100, "current-claim"]
+            )
+            .expect("execute policy write under installed claim"),
+        1
+    );
+    connection
+        .execute("DELETE FROM cluster_cache_admin_revocation_leases", [])
+        .expect("release installed policy exclusion");
+    assert_eq!(
+        connection
+            .execute(
+                AUTH_TOKEN_POLICY_WRITE_SQL,
+                rusqlite::params![keys::AUTH_TOKEN_IDLE_DAYS, "30", 101, "current-claim"]
+            )
+            .expect("execute policy write under released claim"),
+        0
+    );
+    assert_eq!(
+        connection
+            .query_row(
+                "SELECT value FROM settings WHERE key=?1",
+                [keys::AUTH_TOKEN_IDLE_DAYS],
+                |row| row.get::<_, String>(0)
+            )
+            .expect("read policy after refused released-claim write"),
+        "1"
+    );
 }

@@ -280,6 +280,110 @@ async fn binding_row<T: Backend>(
         .transpose()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupersededRow {
+    binding: BindingRow,
+    routing_boot: String,
+    initial_credential_hash: String,
+    grant_token_hash: Option<String>,
+    owner_identity: String,
+}
+/// The session and control epoch the dead process published for this
+/// incarnation, read from its durable Start response.
+fn published_lineage(response: Option<&str>) -> Option<(Uuid, i64)> {
+    let value: serde_json::Value = serde_json::from_str(response?).ok()?;
+    let session = Uuid::parse_str(value.get("session_id")?.as_str()?).ok()?;
+    let epoch = match value.get("control") {
+        Some(control) => control.get("control_epoch"),
+        None => value.get("control_epoch"),
+    }?
+    .as_i64()?;
+    (epoch > 0).then_some((session, epoch))
+}
+/// Dispatched Source incarnations whose custody routes to `owner` under a
+/// registry boot other than `current_boot`, read only while `owner`'s live
+/// membership publishes `current_boot`. Held and released bindings are both
+/// returned: a released one answers an exact End or ACK replay. Without
+/// `incarnation`, held ones after `after` in incarnation order, so a caller
+/// pages past incarnations that cannot settle yet.
+async fn superseded_incarnations<T: Backend>(
+    backend: &T,
+    owner: &str,
+    current_boot: Uuid,
+    incarnation: Option<Uuid>,
+    after: Option<Uuid>,
+    members: &SourceAdmissionMembers,
+    limit: usize,
+) -> Result<Vec<SupersededSourceIncarnation>, StoreError> {
+    if owner.is_empty()
+        || owner.len() > 256
+        || current_boot.is_nil()
+        || current_boot.get_version_num() != 4
+        || !(1..=64).contains(&limit)
+        || !present(backend).await?
+    {
+        return Ok(Vec::new());
+    }
+    let only = match incarnation {
+        Some(incarnation) => format!("b.incarnation_id='{incarnation}'"),
+        None => match after {
+            Some(after) => format!("b.reservation_state='held' AND b.incarnation_id>'{after}'"),
+            None => "b.reservation_state='held'".to_owned(),
+        },
+    };
+    let rows = backend
+        .sharing_read(
+            &format!(
+                "SELECT json_object('binding',json({BINDING_JSON}),'routing_boot',json_extract(c.custody_json,'$.source_routing.registry_boot_id'),'initial_credential_hash',json_extract(c.custody_json,'$.source_routing.initial_credential_hash'),'grant_token_hash',(SELECT e.token_hash FROM sharing_exports e WHERE e.id=b.share_grant_id),'owner_identity',c.owner_identity) AS payload
+         FROM sharing_source_session_bindings b
+         JOIN media_session_requests r ON r.owner_key=b.owner_key
+           AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id
+           AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id
+           AND r.principal_kind='sharing' AND r.user_id IS NULL
+           AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key
+         JOIN sharing_ingress_custody c ON c.principal_kind='source' AND c.incarnation_id=b.incarnation_id
+         WHERE {only} AND b.dispatch_generation=1 AND r.owner_node_id=$1
+           AND json_extract(c.custody_json,'$.source_routing.owner_node_id')=$1
+           AND json_extract(c.custody_json,'$.source_routing.registry_boot_id')<>$2
+           AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities k ON k.node_id=n.node_id AND k.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND k.capability='sharing_ingress_boot_v1:'||$2)
+           AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities k WHERE k.node_id=$1
+             AND k.capability='sharing_ingress_boot_v1:'||json_extract(c.custody_json,'$.source_routing.registry_boot_id'))
+         ORDER BY b.incarnation_id LIMIT {limit}"
+            ),
+            vec![owner.to_owned().into(), current_boot.to_string().into()],
+        )
+        .await?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row: SupersededRow = serde_json::from_str(&row).map_err(|_| invalid())?;
+        let dead_boot = canonical_uuid(&row.routing_boot)?;
+        if dead_boot == current_boot || !is_hash(&row.initial_credential_hash) {
+            return Err(invalid());
+        }
+        let assignment = SourceDispatchAssignment {
+            binding: row.binding.handle()?,
+            owner_node_id: owner.to_owned(),
+            dispatch_generation: 1,
+            members: members.clone(),
+        };
+        // The ledger row is keyed by the exact custody identity this
+        // assignment derives; any other row is not this dispatch's ledger.
+        if assignment.custody_identity() != row.owner_identity {
+            continue;
+        }
+        let lineage = published_lineage(row.binding.response.as_deref());
+        found.push(SupersededSourceIncarnation {
+            assignment,
+            dead_boot,
+            initial_credential_hash: row.initial_credential_hash,
+            grant_token_hash: row.grant_token_hash.filter(|hash| is_hash(hash)),
+            published: lineage,
+        });
+    }
+    Ok(found)
+}
+
 const OCCUPANCY: &str = "WITH obligations(incarnation_id,grant_id) AS (
  SELECT incarnation_id,share_grant_id FROM sharing_source_session_bindings WHERE reservation_state='held'
  UNION SELECT incarnation_id,share_grant_id FROM media_session_requests WHERE principal_kind='sharing' AND state='starting'
@@ -379,8 +483,8 @@ fn designation_retirable(d: &str) -> String {
  AND NOT EXISTS(SELECT 1 FROM analysis_requests analysis WHERE analysis.file_id=CAST({d}.file_id AS INTEGER) AND analysis.state IN('queued','running','submitted'))
  AND NOT EXISTS(SELECT 1 FROM analysis_coordination_roles role WHERE role.file_id=CAST({d}.file_id AS INTEGER) AND role.active_custody_id IS NOT NULL)
  AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER) AND job.state IN('queued','running','cancelling'))
- AND NOT EXISTS(SELECT 1 FROM background_source_custody custody JOIN analysis_requests analysis ON custody.owner_kind='analysis' AND custody.work_id=analysis.request_id WHERE analysis.file_id=CAST({d}.file_id AS INTEGER))
- AND NOT EXISTS(SELECT 1 FROM background_source_custody custody JOIN background_jobs job ON custody.owner_kind='job' AND custody.work_id=job.id WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER))")
+ AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN analysis_requests analysis ON custody.owner_kind='analysis' AND custody.work_id=analysis.request_id WHERE analysis.file_id=CAST({d}.file_id AS INTEGER))
+ AND NOT EXISTS(SELECT 1 FROM source_leases custody JOIN background_jobs job ON custody.owner_kind='job' AND custody.work_id=job.id WHERE job.kind='fragment_index_build' AND json_extract(job.payload_json,'$.file_id')=CAST({d}.file_id AS INTEGER))")
 }
 fn designation_fence_guard(binding: &str) -> String {
     format!("(NOT EXISTS(SELECT 1 FROM copy_source_designation_bindings epoch WHERE epoch.incarnation_id={binding}.incarnation_id) OR EXISTS(SELECT 1 FROM copy_source_designation_bindings epoch JOIN copy_source_owner_designations current ON current.server_id=epoch.server_id AND current.catalogue_epoch=epoch.catalogue_epoch AND current.file_id=epoch.file_id AND current.file_revision=epoch.file_revision AND current.owner_node_id=epoch.owner_node_id AND current.designation_epoch=epoch.designation_epoch WHERE epoch.incarnation_id={binding}.incarnation_id AND epoch.server_id={binding}.source_server_id AND epoch.catalogue_epoch={binding}.catalogue_epoch AND epoch.file_id={binding}.file_id AND epoch.file_revision={binding}.file_revision))")
@@ -465,18 +569,36 @@ fn source_index_preparation_condition(
     Ok(Some((condition, values)))
 }
 
+enum SourceIndexPermissionRead {
+    Ready,
+    Unavailable,
+    AssertionRefused,
+}
+
 async fn source_index_permission<B: Backend>(
     backend: &B,
     authority: &SourceSessionWriteAuthority,
 ) -> Result<bool, StoreError> {
+    Ok(matches!(
+        source_index_permission_read(backend, authority).await?,
+        SourceIndexPermissionRead::Ready
+    ))
+}
+
+async fn source_index_permission_read<B: Backend>(
+    backend: &B,
+    authority: &SourceSessionWriteAuthority,
+) -> Result<SourceIndexPermissionRead, StoreError> {
     let Some((condition, values)) = source_index_preparation_condition(authority)? else {
-        return Ok(false);
+        // A preflight refusal executed no assertion. It cannot establish the
+        // concrete guarded-write rejection required for heartbeat refresh.
+        return Ok(SourceIndexPermissionRead::Unavailable);
     };
     let assertion = format!("INSERT INTO sharing_source_session_bindings(incarnation_id) SELECT NULL WHERE NOT ({condition})");
     match backend.sharing_txn(vec![(assertion, values)]).await {
-        Ok(counts) if counts.as_slice() == [0] => Ok(true),
+        Ok(counts) if counts.as_slice() == [0] => Ok(SourceIndexPermissionRead::Ready),
         Ok(_) => Err(invalid()),
-        Err(error) if lost_proposal(&error) => Ok(false),
+        Err(error) if lost_proposal(&error) => Ok(SourceIndexPermissionRead::AssertionRefused),
         Err(error) => Err(error),
     }
 }
@@ -615,6 +737,7 @@ struct DispatchPrepared {
 }
 enum DispatchPreparedRead {
     Ready(Box<DispatchPrepared>),
+    NoAdmission(Box<DispatchPrepared>),
     Unavailable,
     Capacity,
 }
@@ -623,6 +746,7 @@ async fn assign_dispatch_prepared<T: Backend>(
     binding: &SourceBindingHandle,
     credential: &CredentialKey,
     members: &SourceAdmissionMembers,
+    assigned_only: bool,
 ) -> Result<DispatchPreparedRead, StoreError> {
     if binding.released || !present(backend).await? {
         return Ok(DispatchPreparedRead::Unavailable);
@@ -642,6 +766,7 @@ async fn assign_dispatch_prepared<T: Backend>(
         || row.reservation != "held"
         || row.start_resolved.is_some()
         || !matches!(row.dispatch, 0 | 1)
+        || (assigned_only && row.dispatch != 1)
         || row.request_state.as_deref() != Some("starting")
     {
         return Ok(DispatchPreparedRead::Unavailable);
@@ -714,27 +839,92 @@ async fn assign_dispatch_prepared<T: Backend>(
     let request_exact = "r.incarnation_id=b.incarnation_id AND r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key AND r.state='starting' AND r.claim_expires_at_ms=$19 AND r.claim_expires_at_ms>$3";
     let owned_route = "s.incarnation_id=$10 AND s.owner_key=$4 AND s.principal_kind='sharing' AND s.user_id IS NULL AND s.share_grant_id=$5 AND s.share_viewer_key=$6 AND s.playback_id=$9 AND s.request_fingerprint=$8 AND s.owner_node_id=$22 AND s.owner_epoch=1 AND s.state='active' AND s.lease_expires_at_ms>$3";
     let local = format!("EXISTS(SELECT 1 FROM cluster_nodes WHERE raft_id=$21 AND node_id=$22 AND removed_at IS NULL) AND $23 IN(0,1) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$24) AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$10 AND ($23=0 OR NOT ({owned_route}))) AND NOT EXISTS(SELECT 1 FROM job_leases j WHERE j.resource='session:'||$10 AND ($23=0 OR NOT EXISTS(SELECT 1 FROM media_sessions s WHERE {owned_route} AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision>0))) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins p WHERE p.consumer_kind='media_session' AND p.consumer_id=$10 AND ($23=0 OR NOT EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms WHERE {owned_route}))) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)");
-    let statements = vec![
+    let mut statements = vec![
             (format!("UPDATE sharing_source_session_bindings AS b SET dispatch_generation=1 WHERE {exact} AND b.dispatch_generation=0 AND {guard} AND {local} AND EXISTS(SELECT 1 FROM media_session_requests r WHERE {request_exact} AND r.owner_node_id IS NULL)"),values.clone()),
             (format!("UPDATE media_session_requests AS r SET owner_node_id=$22,updated_at_ms=$3 WHERE $23=0 AND r.owner_node_id IS NULL AND EXISTS(SELECT 1 FROM sharing_source_session_bindings b WHERE {exact} AND b.dispatch_generation=1 AND {request_exact} AND {guard} AND {local})"),values.clone()),
             (format!("INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms) SELECT NULL,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 WHERE NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON {request_exact} WHERE {exact} AND b.dispatch_generation=1 AND r.owner_node_id=$22 AND {guard} AND {local})"),values),
         ];
+    // Refresh of an already assigned startup never executes either ownership
+    // UPDATE. The exact original final assertion still checks every fence.
+    if assigned_only {
+        statements.drain(..2);
+    }
+    let prepared = Box::new(DispatchPrepared {
+        intent,
+        assignment: SourceDispatchAssignment {
+            binding: binding.clone(),
+            owner_node_id: current.node,
+            dispatch_generation: 1,
+            members: members.clone(),
+        },
+    });
     match backend.sharing_txn(statements).await {
-        Ok(counts) if counts.as_slice() == [1, 1, 0] || counts.as_slice() == [0, 0, 0] => {
-            Ok(DispatchPreparedRead::Ready(Box::new(DispatchPrepared {
-                intent,
-                assignment: SourceDispatchAssignment {
-                    binding: binding.clone(),
-                    owner_node_id: current.node,
-                    dispatch_generation: 1,
-                    members: members.clone(),
-                },
-            })))
+        Ok(counts)
+            if (assigned_only && counts.as_slice() == [0])
+                || (!assigned_only
+                    && (counts.as_slice() == [1, 1, 0] || counts.as_slice() == [0, 0, 0])) =>
+        {
+            Ok(DispatchPreparedRead::Ready(prepared))
         }
         Ok(_) => Err(invalid()),
+        Err(error) if lost_proposal(&error) && assigned_only => {
+            Ok(DispatchPreparedRead::NoAdmission(prepared))
+        }
         Err(error) if lost_proposal(&error) => Ok(DispatchPreparedRead::Unavailable),
         Err(error) => Err(error),
     }
+}
+
+async fn prepare_media_authority<B: Backend>(
+    backend: &B,
+    refresh: &mut SourcePreparationRefresh,
+    credential: &CredentialKey,
+    members: &SourceAdmissionMembers,
+) -> Result<SourcePreparationAuthorityRead, StoreError> {
+    if !refresh.begin(members) {
+        return Ok(SourcePreparationAuthorityRead::Unavailable);
+    }
+    let (prepared, rejected) = match assign_dispatch_prepared(
+        backend,
+        &refresh.scope.assignment.binding,
+        credential,
+        members,
+        true,
+    )
+    .await?
+    {
+        DispatchPreparedRead::Ready(prepared) => (prepared, false),
+        DispatchPreparedRead::NoAdmission(prepared) => (prepared, true),
+        DispatchPreparedRead::Unavailable => {
+            return Ok(SourcePreparationAuthorityRead::Unavailable)
+        }
+        DispatchPreparedRead::Capacity => return Ok(SourcePreparationAuthorityRead::Capacity),
+    };
+    let authority = SourceSessionWriteAuthority {
+        assignment: prepared.assignment,
+        intent: prepared.intent,
+    };
+    if !refresh.scope.matches(&authority) {
+        return Ok(SourcePreparationAuthorityRead::Unavailable);
+    }
+    let rejected_phase = if rejected {
+        Some(SourcePreparationPhase::Activation)
+    } else {
+        match source_index_permission_read(backend, &authority).await? {
+            SourceIndexPermissionRead::Ready => None,
+            SourceIndexPermissionRead::AssertionRefused => {
+                Some(SourcePreparationPhase::Preparation)
+            }
+            SourceIndexPermissionRead::Unavailable => {
+                return Ok(SourcePreparationAuthorityRead::Unavailable)
+            }
+        }
+    };
+    if let Some(phase) = rejected_phase {
+        refresh.refused(members);
+        return Ok(SourcePreparationAuthorityRead::NoAdmission(phase));
+    }
+    Ok(SourcePreparationAuthorityRead::Ready(Box::new(authority)))
 }
 
 fn owned_route_condition(
@@ -748,9 +938,23 @@ fn route_condition(
     phase: SourcePublicationPhase,
     now: i64,
 ) -> Result<Option<Statement>, StoreError> {
+    route_condition_with_floor(authority, phase, now, false)
+}
+
+fn route_condition_with_floor(
+    authority: &SourceOwnedRouteAuthority,
+    phase: SourcePublicationPhase,
+    now: i64,
+    check_heartbeat_after_read: bool,
+) -> Result<Option<Statement>, StoreError> {
     let assignment = &authority.assignment;
     let members = &assignment.members;
-    let Ok((floor, roster, cutoff, observed)) = members.write_guard(now, 1, 2, 3) else {
+    let floor = if check_heartbeat_after_read {
+        members.route_read_guard(now)
+    } else {
+        members.write_guard(now, 1, 2, 3)
+    };
+    let Ok((floor, roster, cutoff, observed)) = floor else {
         return Ok(None);
     };
     let Ok(raft) = i64::try_from(members.actual_local_raft_id()) else {
@@ -834,9 +1038,11 @@ async fn prepare_owned_route<T: Backend>(
             {
                 SourceOwnedRouteAuthorityRead::Ready(Box::new(authority.owned))
             }
-            SourcePublicationAuthorityRead::Ready(_)
-            | SourcePublicationAuthorityRead::Unavailable => {
-                SourceOwnedRouteAuthorityRead::Unavailable
+            SourcePublicationAuthorityRead::Ready(_) => {
+                SourceOwnedRouteAuthorityRead::Unavailable(SourceRouteUnavailable::NotPublished)
+            }
+            SourcePublicationAuthorityRead::Unavailable(reason) => {
+                SourceOwnedRouteAuthorityRead::Unavailable(reason)
             }
             SourcePublicationAuthorityRead::Capacity => SourceOwnedRouteAuthorityRead::Capacity,
         },
@@ -850,15 +1056,20 @@ async fn prepare_publication_route<T: Backend>(
     members: &SourceAdmissionMembers,
 ) -> Result<SourcePublicationAuthorityRead, StoreError> {
     let now = now_ms()?;
+    let refused = SourcePublicationAuthorityRead::Unavailable(SourceRouteUnavailable::Refused);
     if assignment.binding.released
         || assignment.dispatch_generation != 1
         || !present(backend).await?
-        || members.write_guard(now, 1, 2, 3).is_err()
     {
-        return Ok(SourcePublicationAuthorityRead::Unavailable);
+        return Ok(refused);
+    }
+    if members.write_guard(now, 1, 2, 3).is_err() {
+        return Ok(SourcePublicationAuthorityRead::Unavailable(
+            SourceRouteUnavailable::MembershipStale,
+        ));
     }
     let Ok(raft) = i64::try_from(members.actual_local_raft_id()) else {
-        return Ok(SourcePublicationAuthorityRead::Unavailable);
+        return Ok(refused);
     };
     let binding = &assignment.binding;
     #[derive(Deserialize)]
@@ -868,6 +1079,10 @@ async fn prepare_publication_route<T: Backend>(
         session: String,
         lease: i64,
         revision: i64,
+        epoch: i64,
+        produced: i64,
+        fetched: i64,
+        sequence: i64,
         pending: i64,
     }
     // The observation read and the guard read below are separate. A renewal
@@ -877,13 +1092,14 @@ async fn prepare_publication_route<T: Backend>(
     #[cfg_attr(not(feature = "hiqlite-store"), allow(unused_mut, unused_variables))]
     let mut attempts = 0;
     loop {
-        let rows=backend.sharing_read("SELECT json_object('hash',e.token_hash,'expires',r.claim_expires_at_ms,'session',s.session_id,'lease',s.lease_expires_at_ms,'revision',j.revision,'pending',CASE WHEN r.state='starting' AND b.start_resolved_at_ms IS NULL AND s.publication_ready_at_ms=9223372036854775807 THEN 1 WHEN r.state='resolved' AND b.start_resolved_at_ms IS NOT NULL AND s.publication_ready_at_ms=0 THEN 0 ELSE -1 END) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id JOIN media_sessions s ON s.incarnation_id=b.incarnation_id JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms JOIN sharing_exports e ON e.id=b.share_grant_id JOIN cluster_nodes n ON n.raft_id=$1 AND n.node_id=s.owner_node_id AND n.removed_at IS NULL WHERE b.incarnation_id=$2 AND b.owner_key=$3 AND s.owner_node_id=$4 AND b.reservation_state='held' AND b.dispatch_generation=1 AND s.state='active' AND s.owner_epoch=1 AND s.lease_expires_at_ms>$5 AND length(s.session_id) BETWEEN 1 AND 256 AND length(e.token_hash)=64 AND j.revision>0 AND j.revision<9223372036854775807",vec![raft.into(),binding.incarnation_id.into(),binding.principal.owner_key().into(),assignment.owner_node_id.clone().into(),now.into()]).await?;
+        // No active, owned, unexpired route for this binding.
+        let rows=backend.sharing_read("SELECT json_object('hash',e.token_hash,'expires',r.claim_expires_at_ms,'session',s.session_id,'lease',s.lease_expires_at_ms,'revision',j.revision,'epoch',s.owner_epoch,'produced',s.produced_playable_through_ms,'fetched',s.fetched_through_ms,'sequence',s.media_sequence,'pending',CASE WHEN r.state='starting' AND b.start_resolved_at_ms IS NULL AND s.publication_ready_at_ms=9223372036854775807 THEN 1 WHEN r.state='resolved' AND b.start_resolved_at_ms IS NOT NULL AND s.publication_ready_at_ms=0 THEN 0 ELSE -1 END) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id JOIN media_sessions s ON s.incarnation_id=b.incarnation_id JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms JOIN sharing_exports e ON e.id=b.share_grant_id JOIN cluster_nodes n ON n.raft_id=$1 AND n.node_id=s.owner_node_id AND n.removed_at IS NULL WHERE b.incarnation_id=$2 AND b.owner_key=$3 AND s.owner_node_id=$4 AND b.reservation_state='held' AND b.dispatch_generation=1 AND s.state='active' AND s.owner_epoch=1 AND s.lease_expires_at_ms>$5 AND length(s.session_id) BETWEEN 1 AND 256 AND length(e.token_hash)=64 AND j.revision>0 AND j.revision<9223372036854775807",vec![raft.into(),binding.incarnation_id.into(),binding.principal.owner_key().into(),assignment.owner_node_id.clone().into(),now.into()]).await?;
         let [row] = rows.as_slice() else {
-            return Ok(SourcePublicationAuthorityRead::Unavailable);
+            return Ok(refused);
         };
         let current: Current = serde_json::from_str(row).map_err(|_| invalid())?;
         if !matches!(current.pending, 0 | 1) || !is_hash(&current.hash) {
-            return Ok(SourcePublicationAuthorityRead::Unavailable);
+            return Ok(refused);
         }
         let Some(routing) = super::sharing_source_ingress_custody::routing(
             backend,
@@ -892,7 +1108,7 @@ async fn prepare_publication_route<T: Backend>(
         )
         .await?
         else {
-            return Ok(SourcePublicationAuthorityRead::Unavailable);
+            return Ok(refused);
         };
         let request = SourceSessionRequest {
             principal: binding.principal.clone(),
@@ -910,13 +1126,11 @@ async fn prepare_publication_route<T: Backend>(
         };
         let intent = match prepare_intent(backend, request, credential, true).await? {
             SourceIntentRead::Ready(i) => i,
-            SourceIntentRead::Unavailable => {
-                return Ok(SourcePublicationAuthorityRead::Unavailable)
-            }
+            SourceIntentRead::Unavailable => return Ok(refused),
             SourceIntentRead::Capacity => return Ok(SourcePublicationAuthorityRead::Capacity),
         };
         if !agrees(binding, &intent) {
-            return Ok(SourcePublicationAuthorityRead::Unavailable);
+            return Ok(refused);
         }
         // Bare Core has an uninhabited observation; this construction cannot
         // complete there, even though the shared source body remains type-checked.
@@ -932,30 +1146,89 @@ async fn prepare_publication_route<T: Backend>(
             session_id: current.session,
             lease_expires_at_ms: current.lease,
             lease_revision: current.revision,
+            renewal: crate::domain::MediaSessionRenewal {
+                incarnation_id: binding.incarnation_id.to_string(),
+                owner_epoch: current.epoch,
+                produced_playable_through_ms: current.produced,
+                fetched_through_ms: current.fetched,
+                media_sequence: current.sequence,
+            },
         };
         let phase = if current.pending == 1 {
             SourcePublicationPhase::Pending
         } else {
             SourcePublicationPhase::Published
         };
-        let Some((condition, values)) = route_condition(&authority, phase, now_ms()?)? else {
-            return Ok(SourcePublicationAuthorityRead::Unavailable);
+        let Some((condition, values)) =
+            route_condition_with_floor(&authority, phase, now_ms()?, true)?
+        else {
+            return Ok(SourcePublicationAuthorityRead::Unavailable(
+                SourceRouteUnavailable::MembershipStale,
+            ));
         };
+        // The read's timestamp cannot precede the snapshot it verifies. A
+        // healthy heartbeat can commit while this consistent query waits.
         let rows = backend
             .sharing_read(
-                &format!("SELECT json_quote(CASE WHEN {condition} THEN 1 ELSE 0 END) AS payload"),
+                &format!("SELECT json_object('ready',CASE WHEN {condition} THEN 1 ELSE 0 END,'oldest',MIN(last_seen_at),'newest',MAX(last_seen_at)) AS payload FROM cluster_nodes WHERE removed_at IS NULL"),
                 values,
             )
             .await?;
-        if rows.first().map(String::as_str) != Some("1") {
+        let completed_at_ms = now_ms()?;
+        #[derive(Deserialize)]
+        struct RouteSnapshot {
+            ready: i64,
+            oldest: Option<i64>,
+            newest: Option<i64>,
+        }
+        let [row] = rows.as_slice() else {
+            return Ok(refused);
+        };
+        let snapshot: RouteSnapshot = serde_json::from_str(row).map_err(|_| invalid())?;
+        if !snapshot
+            .oldest
+            .zip(snapshot.newest)
+            .is_some_and(|(oldest, newest)| {
+                SourceAdmissionMembers::route_read_heartbeats_current(
+                    oldest,
+                    newest,
+                    completed_at_ms,
+                )
+            })
+            || authority
+                .validate_observation_freshness(completed_at_ms)
+                .is_err()
+        {
+            return Ok(SourcePublicationAuthorityRead::Unavailable(
+                SourceRouteUnavailable::MembershipStale,
+            ));
+        }
+        // An exact route can expire while the read is in flight. If the
+        // lease revision advanced too, re-observe the current owner's route
+        // before treating the expiration as terminal.
+        if snapshot.ready != 1 || authority.lease_expires_at_ms <= completed_at_ms {
             attempts += 1;
-            if attempts < 4
-                && lease_revision_moved(backend, binding.incarnation_id, authority.lease_revision)
-                    .await?
-            {
+            let moved =
+                lease_revision_moved(backend, binding.incarnation_id, authority.lease_revision)
+                    .await?;
+            if moved && attempts < 4 {
                 continue;
             }
-            return Ok(SourcePublicationAuthorityRead::Unavailable);
+            // The guard failed with the lease revision still moving: every
+            // attempt lost to this owner's own renewals. An unmoved revision
+            // is a real refusal.
+            //
+            // A moved revision is read as this owner's own renewal, but the
+            // revision alone cannot say whose it was. A foreign takeover that
+            // committed between the guard and this read is labelled
+            // RaceExhausted once; the caller's next read observes the new
+            // owner's route and refuses it as Refused, so the mislabel costs
+            // one retry and never keeps a lost session alive.
+            return Ok(SourcePublicationAuthorityRead::Unavailable(if moved {
+                SourceRouteUnavailable::RaceExhausted
+            } else {
+                SourceRouteUnavailable::Refused
+            }));
         }
         return Ok(SourcePublicationAuthorityRead::Ready(Box::new(
             SourcePublicationAuthority {
@@ -1378,6 +1651,14 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         authority: &SourceSessionWriteAuthority,
     ) -> Result<bool, StoreError>;
+    /// Reobserve one already assigned preparation. Only an assertion-only
+    /// rejection can consume a subsequent same-floor heartbeat attempt.
+    async fn prepare_source_media_authority(
+        &self,
+        refresh: &mut SourcePreparationRefresh,
+        credential: &CredentialKey,
+        members: &SourceAdmissionMembers,
+    ) -> Result<SourcePreparationAuthorityRead, StoreError>;
     async fn prepare_source_activation_authority(
         &self,
         assignment: &SourceDispatchAssignment,
@@ -1424,6 +1705,18 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         intent: &SourceSessionIntent,
     ) -> Result<SourceReleaseOutcome, StoreError>;
+    /// Dispatched incarnations `owner` routed under a registry boot it has
+    /// superseded (see [`SupersededSourceIncarnation`]). With `incarnation`,
+    /// that one incarnation, held or released; without, held ones only.
+    async fn superseded_source_incarnations(
+        &self,
+        owner: &str,
+        current_boot: Uuid,
+        incarnation: Option<Uuid>,
+        after: Option<Uuid>,
+        members: &SourceAdmissionMembers,
+        limit: usize,
+    ) -> Result<Vec<SupersededSourceIncarnation>, StoreError>;
     /// This callback is limited to the immutable, provably undispatched CAS.
     async fn release_source_never_dispatched(
         &self,
@@ -1439,6 +1732,26 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         terminal: &crate::domain::MediaSessionRoute,
     ) -> Result<SourceReleaseOutcome, StoreError> {
         settle_terminal_worker(self, assignment, terminal).await
+    }
+    async fn superseded_source_incarnations(
+        &self,
+        owner: &str,
+        current_boot: Uuid,
+        incarnation: Option<Uuid>,
+        after: Option<Uuid>,
+        members: &SourceAdmissionMembers,
+        limit: usize,
+    ) -> Result<Vec<SupersededSourceIncarnation>, StoreError> {
+        superseded_incarnations(
+            self,
+            owner,
+            current_boot,
+            incarnation,
+            after,
+            members,
+            limit,
+        )
+        .await
     }
     async fn settle_source_assigned_without_activation(
         &self,
@@ -1475,9 +1788,11 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         members: &SourceAdmissionMembers,
     ) -> Result<Option<SourceDispatchAssignment>, StoreError> {
         Ok(
-            match assign_dispatch_prepared(self, binding, credential, members).await? {
+            match assign_dispatch_prepared(self, binding, credential, members, false).await? {
                 DispatchPreparedRead::Ready(prepared) => Some(prepared.assignment),
-                DispatchPreparedRead::Unavailable | DispatchPreparedRead::Capacity => None,
+                DispatchPreparedRead::NoAdmission(_)
+                | DispatchPreparedRead::Unavailable
+                | DispatchPreparedRead::Capacity => None,
             },
         )
     }
@@ -1602,13 +1917,24 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         source_index_permission(self, authority).await
     }
 
+    async fn prepare_source_media_authority(
+        &self,
+        refresh: &mut SourcePreparationRefresh,
+        credential: &CredentialKey,
+        members: &SourceAdmissionMembers,
+    ) -> Result<SourcePreparationAuthorityRead, StoreError> {
+        prepare_media_authority(self, refresh, credential, members).await
+    }
+
     async fn prepare_source_activation_authority(
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
         members: &SourceAdmissionMembers,
     ) -> Result<SourceWriteAuthorityRead, StoreError> {
-        match assign_dispatch_prepared(self, &assignment.binding, credential, members).await? {
+        match assign_dispatch_prepared(self, &assignment.binding, credential, members, false)
+            .await?
+        {
             DispatchPreparedRead::Ready(prepared)
                 if prepared.assignment.owner_node_id == assignment.owner_node_id
                     && prepared.assignment.dispatch_generation
@@ -1621,9 +1947,9 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
                     },
                 )))
             }
-            DispatchPreparedRead::Ready(_) | DispatchPreparedRead::Unavailable => {
-                Ok(SourceWriteAuthorityRead::Unavailable)
-            }
+            DispatchPreparedRead::Ready(_)
+            | DispatchPreparedRead::NoAdmission(_)
+            | DispatchPreparedRead::Unavailable => Ok(SourceWriteAuthorityRead::Unavailable),
             DispatchPreparedRead::Capacity => Ok(SourceWriteAuthorityRead::Capacity),
         }
     }
@@ -1665,25 +1991,35 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         intent: &SourceSessionIntent,
         members: &SourceAdmissionMembers,
     ) -> Result<SourceClaimOutcome, StoreError> {
+        // Every "unavailable" below is the same answer to the caller and the
+        // same message to a viewer. Each names its own cause here, once.
+        let refused = |stage: &'static str| -> Result<SourceClaimOutcome, StoreError> {
+            tracing::warn!(target: "plurx::sharing", stage, error_class = "unavailable", operation = "start", request_id = %intent.request.request_id, "Source claim refused");
+            Ok(SourceClaimOutcome::Unavailable)
+        };
         if !present(self).await? {
-            return Ok(SourceClaimOutcome::Unavailable);
+            return refused("source_claim.schema");
         }
         let now = now_ms()?;
         let Ok((floor, roster, cutoff, observed)) = members.write_guard(now, 1, 2, 3) else {
-            return Ok(SourceClaimOutcome::Unavailable);
+            return refused("source_claim.member_observation");
         };
         let guard = authority_guard(&floor);
         let values = claim_values(intent, roster, cutoff, observed);
         let owner = intent.request.principal.owner_key();
         if let Some(row) = binding_row(self, &owner, &intent.request.request_id).await? {
-            return replay(self, row, intent, &guard, values).await;
+            let outcome = replay(self, row, intent, &guard, values).await?;
+            if matches!(outcome, SourceClaimOutcome::Unavailable) {
+                return refused("source_claim.replay");
+            }
+            return Ok(outcome);
         }
         let raft = i64::try_from(members.actual_local_raft_id()).map_err(|_| invalid())?;
         let boot = intent.request.ingress_registry_boot_id;
         let marker = format!("sharing_ingress_boot_v1:{boot}");
         let rows=self.sharing_read("SELECT json_quote(n.node_id) AS payload FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.raft_id=$1 AND n.removed_at IS NULL AND c.capability=$2 LIMIT 2",vec![raft.into(),marker.clone().into()]).await?;
         let [node] = rows.as_slice() else {
-            return Ok(SourceClaimOutcome::Unavailable);
+            return refused("source_claim.ingress_boot_marker");
         };
         let node: String = serde_json::from_str(node).map_err(|_| invalid())?;
         let mut routing = crate::sharing_ingress_custody::IngressCustodyState::default();
@@ -1757,10 +2093,28 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
             Ok(_) => Err(invalid()),
             Err(error) if lost_proposal(&error) => {
                 if let Some(row) = binding_row(self, &owner, &intent.request.request_id).await? {
-                    return replay(self, row, intent, &guard, values).await;
+                    let outcome = replay(self, row, intent, &guard, values).await?;
+                    if matches!(outcome, SourceClaimOutcome::Unavailable) {
+                        return refused("source_claim.lost_proposal_replay");
+                    }
+                    return Ok(outcome);
                 }
                 if !authorized(self, &guard, values.clone()).await? {
-                    return Ok(SourceClaimOutcome::Unavailable);
+                    // The composed guard is one predicate. Read its member
+                    // floors apart, on this refusal only, to say which part.
+                    // Both floors read only the member parameters $1..$3.
+                    let members = values[..3].to_vec();
+                    let member = authorized(self, &floor, members.clone()).await;
+                    let ingress = authorized(self, &ingress_floor, members).await;
+                    let stage = match (member, ingress) {
+                        (Ok(false), _) => "source_claim.member_floor",
+                        (Ok(true), Ok(false)) => "source_claim.ingress_custody_floor",
+                        (Ok(true), Ok(true)) => "source_claim.authority_guard",
+                        // The diagnostic read itself failed: say only that
+                        // the composed guard refused.
+                        _ => "source_claim.guard",
+                    };
+                    return refused(stage);
                 }
                 let unassigned=format!("({guard}) AND EXISTS(SELECT 1 FROM copy_source_owner_designations d WHERE d.server_id=$11 AND d.catalogue_epoch=$12 AND d.file_id=$15 AND d.file_revision=$16 AND d.owner_node_id<>{}) AND NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings b WHERE b.incarnation_id=$10 OR (b.owner_key=$4 AND b.request_id=$7)) AND NOT EXISTS(SELECT 1 FROM media_session_requests r WHERE r.incarnation_id=$10 OR (r.owner_key=$4 AND r.request_id=$7)) AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id=$10) AND NOT EXISTS(SELECT 1 FROM sharing_ingress_custody WHERE principal_kind='source' AND incarnation_id=$10) AND NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$10) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$10) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)",quote(&node));
                 if authorized(self, &unassigned, values.clone()).await? {
@@ -1769,10 +2123,12 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
                 let PlaybackPrincipal::Sharing { grant_id, .. } = intent.request.principal else {
                     return Err(invalid());
                 };
-                Ok(capacity(self, grant_id)
-                    .await?
-                    .map(SourceClaimOutcome::Capacity)
-                    .unwrap_or(SourceClaimOutcome::Unavailable))
+                match capacity(self, grant_id).await? {
+                    Some(occupancy) => Ok(SourceClaimOutcome::Capacity(occupancy)),
+                    // The guard holds and no limit is reached: the claim's
+                    // own transaction refused for a reason neither names.
+                    None => refused("source_claim.transaction"),
+                }
             }
             Err(error) => Err(error),
         }

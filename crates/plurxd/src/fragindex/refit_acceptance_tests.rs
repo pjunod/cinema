@@ -175,7 +175,7 @@ async fn measured_landing(
     seek: f64,
     timescale: u32,
     dir: &Path,
-) -> crate::vodgen::LandingTime {
+) -> (u64, u64) {
     let mut times = Vec::new();
     for (label, at) in [("origin", None), ("landing", Some(seek))] {
         let mut args = vec!["-copyts".into()];
@@ -223,10 +223,7 @@ async fn measured_landing(
         "measured seek landed before the source origin"
     );
     let ticks = |seconds: f64| (seconds.max(0.0) * f64::from(timescale)).round() as u64;
-    crate::vodgen::LandingTime {
-        ticks: ticks(seconds),
-        frame_ticks: ticks(frame).max(1),
-    }
+    (ticks(seconds), ticks(frame).max(1))
 }
 
 fn split(feed: &[u8]) -> (Init, Vec<Fragment>) {
@@ -352,15 +349,18 @@ async fn publish(
         Box::new(move || Box::pin(async move { Ok(time) }))
     });
     let generation = crate::vodgen::Generation {
+        hdr10plus: None,
         plan: plan.clone(),
         index: Some(index.clone()),
         landing_clock,
         encoded_audio_anchor: None,
+        source_audio: None,
         encoded_frame_ticks: None,
         encoded_video_origin: None,
         identity,
         convert_dolby_vision: true,
         dv_refit: Some(table),
+        hdr10plus_copy: None,
         retain_hevc_parameter_sets: false,
         start_entry: start.0,
         policy,
@@ -507,8 +507,11 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
     )
     .expect("rational base");
     let first_pts = packet["pts"].as_i64().expect("first PTS");
-    let packet_hash_output =
-        output(&ffmpeg, &filtered_packet_hash_args(&source, stream, false)).await;
+    let packet_hash_output = output(
+        &ffmpeg,
+        &filtered_packet_hash_args(&source, stream, false, None),
+    )
+    .await;
     std::fs::write(
         dir.join("source-first-filtered.framehash"),
         &packet_hash_output,
@@ -559,6 +562,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         None,
         Some(Arc::clone(&table)),
         Some(origin),
+        None,
     )
     .await
     {
@@ -581,7 +585,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
     .expect("index clock");
     // Independent source census: prove every indexed coded picture and its
     // source PTS, rather than checking the fitted clock against itself.
-    let mut census_args = filtered_packet_hash_args(&source, stream, false);
+    let mut census_args = filtered_packet_hash_args(&source, stream, false, None);
     let limit = census_args
         .iter()
         .position(|arg| arg == "-frames:v")
@@ -812,7 +816,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
     } else {
         seek_seconds
     };
-    let measured = measured_landing(
+    let (measured_ticks, measured_frame_ticks) = measured_landing(
         &ffmpeg,
         &source,
         stream,
@@ -837,7 +841,13 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         &plan,
         policy,
         Arc::clone(&table),
-        (target.index, Some(measured)),
+        (
+            target.index,
+            Some(crate::vodgen::LandingTime::from_ticks(
+                measured_ticks,
+                measured_frame_ticks,
+            )),
+        ),
         &dir.join("seek"),
     )
     .await;
@@ -892,7 +902,7 @@ async fn real_fitted_index_and_seek_publish_stored_curves() {
         "candidate_sha": candidate, "helper_path": helper, "helper_sha256": key.helper_identity,
         "ffmpeg_path": ffmpeg, "ffprobe_path": ffprobe, "curve_digest": table.digest(), "source_origin": index.dv_refit_origin,
         "seek_seconds": seek_seconds, "seek_entry": target.index,
-        "measured_landing_ticks": measured.ticks, "measured_frame_ticks": measured.frame_ticks, "frames": full.len(),
+        "measured_landing_ticks": measured_ticks, "measured_frame_ticks": measured_frame_ticks, "frames": full.len(),
         "fitted_frames": fitted_count, "seek_frames": seek_frames,
         "served_init_sha256": hex::encode(Sha256::digest(&served.bytes)),
         "patch_readback_origin": "first fitted RPU parsed from whole/seg*.m4s actual publisher output"});
@@ -1053,7 +1063,7 @@ async fn missing_dts_probe_refuses_retention_lost_by_the_mp4_muxer() {
             .with_parameter_set_retention(retain);
         let hash_output = output(
             &ffmpeg,
-            &filtered_packet_hash_args(source, 0, video.retains_hevc_parameter_sets()),
+            &filtered_packet_hash_args(source, 0, video.retains_hevc_parameter_sets(), None),
         )
         .await;
         let hash =

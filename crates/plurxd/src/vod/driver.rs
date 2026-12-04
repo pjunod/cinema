@@ -22,6 +22,21 @@ pub(super) fn spawn_driver(
     shared: Arc<Shared>,
     rendition: Arc<Rendition>,
 ) -> tokio::task::JoinHandle<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(producer) = rendition.dir.finite_producer() {
+        let completion = producer.begin_driver();
+        // Publication retains this original handle before activation. A
+        // pre-publication wake must not authorize native producer entry.
+        return tokio::spawn(finite_software::run(
+            shared, rendition, producer, completion,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if rendition.dir.is_finite() {
+        // A recovered retained S is complete and has no producer slot to
+        // drive. Its counted output remains owned by the rendition directory.
+        return tokio::spawn(async {});
+    }
     if let Some(driver) = shared
         .hooks
         .get()
@@ -46,7 +61,12 @@ pub(super) fn spawn_driver(
                     false,
                 )
                 .holds_permit;
-            if encoded_waiting || stopped_permit_owner {
+            if let Some(dispatch) = rendition.resume_preparation() {
+                tokio::select! {
+                    _ = rendition.wake.notified() => {},
+                    _ = dispatch.work.wait_for_stop() => {},
+                }
+            } else if encoded_waiting || stopped_permit_owner {
                 // One owned driver, not one retry task per GET. Pool releases
                 // outside VOD cannot notify this registry. A queued rendition
                 // retries admission quickly; a stopped permit owner polls slowly
@@ -68,6 +88,10 @@ pub(super) fn spawn_driver(
                 rendition.wake.notified().await;
             }
             if rendition.closed.load(Relaxed) {
+                drop(rendition.readers.lock().await.take_initial_hardware());
+                if drive_resume_preparation(&shared, &rendition).await {
+                    continue;
+                }
                 if let Some(encoding) = &rendition.recipe.encoding {
                     encoding.cancel_wait();
                 }
@@ -85,6 +109,23 @@ pub(super) fn spawn_driver(
             driver_pass(&shared, &rendition).await;
         }
     })
+}
+
+/// Register the original task before Store Prepared, without authorizing
+/// native producer entry. Adopt later installs this same handle and wakes it.
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_prepared_finite_driver(
+    shared: Arc<Shared>,
+    rendition: Arc<Rendition>,
+) -> tokio::task::JoinHandle<()> {
+    let producer = rendition
+        .dir
+        .finite_producer()
+        .expect("prepared finite rendition owns its original producer");
+    let completion = producer.begin_driver();
+    tokio::spawn(finite_software::run(
+        shared, rendition, producer, completion,
+    ))
 }
 
 /// Reclaim what a rendition that has already failed is still holding.
@@ -135,25 +176,48 @@ async fn retire_failed_rendition(shared: &Shared, rendition: &Arc<Rendition>) {
     .await;
 }
 
-fn record_performed_step(shared: &Shared, rendition: &Rendition, step: Step) {
+fn record_performed_step(
+    shared: &Shared,
+    rendition: &Rendition,
+    step: Step,
+    effect: crate::prodrun::StepEffect,
+) {
     if let Some(encoding) = &rendition.recipe.encoding {
-        match step {
-            Step::Start { .. } | Step::Restart { .. } => {
-                #[cfg(target_os = "linux")]
-                if encoding.dv_runtime.is_some() {
-                    // spawn_generation checks exact credit and contiguous
-                    // entry before continuing the logical processing episode.
-                    return record_performed_step_metrics(shared, rendition, step);
-                }
-                encoding.reset_active_production(rendition.gen_epoch.load(Relaxed), true)
+        use plurx_core::resource_observation::WorkPhase;
+        let transition = match step {
+            Step::Start { .. } => Some((WorkPhase::Preparing, true)),
+            Step::Restart { .. } => Some((WorkPhase::Retrying, true)),
+            Step::Resume => Some((WorkPhase::Producing, true)),
+            Step::Stop => Some((WorkPhase::BufferPaced, false)),
+            Step::Terminate { .. } => Some((WorkPhase::Retiring, false)),
+            _ => None,
+        };
+        // A held or ended rendition asks for no next window: release the
+        // helper run's GPU, lane and source reader now.
+        #[cfg(target_os = "linux")]
+        if matches!(step, Step::Stop | Step::Terminate { .. }) {
+            if let Some(runtime) = encoding.dv_runtime.as_ref() {
+                runtime.end_window_run();
             }
-            Step::Resume => {
-                encoding.reset_active_production(rendition.gen_epoch.load(Relaxed), true)
-            }
-            Step::Stop | Step::Terminate { .. } => {
-                encoding.reset_active_production(rendition.gen_epoch.load(Relaxed), false)
-            }
-            _ => {}
+        }
+        if let Some((phase, active)) = transition {
+            let reset_active = Some(active);
+            #[cfg(target_os = "linux")]
+            let reset_active = if matches!(step, Step::Start { .. } | Step::Restart { .. })
+                && encoding.dv_runtime.is_some()
+            {
+                // spawn_generation checks exact credit and contiguous entry
+                // before continuing the original logical processing episode.
+                None
+            } else {
+                reset_active
+            };
+            encoding.note_performed_resource_phase(
+                rendition.gen_epoch.load(Relaxed),
+                phase,
+                reset_active,
+                effect,
+            );
         }
     }
     record_performed_step_metrics(shared, rendition, step);
@@ -218,6 +282,7 @@ pub(super) async fn request_registered_driver_retirement(
             Step::Terminate {
                 why: Termination::Idle,
             },
+            crate::prodrun::StepEffect::Performed,
         );
     }
     Ok(())
@@ -228,6 +293,18 @@ pub(super) async fn perform_driver_step(
     rendition: &Rendition,
     step: Step,
 ) -> std::io::Result<Performed> {
+    #[cfg(target_os = "linux")]
+    if let Some(producer) = rendition.dir.finite_producer() {
+        let performed = producer.perform(step).await?;
+        rendition.kick();
+        return Ok(performed);
+    }
+    #[cfg(target_os = "linux")]
+    if rendition.dir.is_finite() {
+        return Err(std::io::Error::other(
+            "recovered finite output has no producer to control",
+        ));
+    }
     if matches!(
         step,
         Step::Resume | Step::Start { .. } | Step::Restart { .. }
@@ -245,8 +322,8 @@ pub(super) async fn perform_driver_step(
             }
         }
     }
-    let performed = rendition.slot.perform(step, || {}).await?;
-    record_performed_step(shared, rendition, step);
+    let (performed, effect) = rendition.slot.perform_with_effect(step, || {}).await?;
+    record_performed_step(shared, rendition, step, effect);
     project_source_sharing(shared, rendition).await;
     Ok(performed)
 }
@@ -303,7 +380,19 @@ async fn project_source_sharing(shared: &Shared, rendition: &Rendition) {
         let _ = observer.companion_service().await;
         return;
     }
-    let readers = rendition.readers.lock().await.clone();
+    let readers = rendition
+        .readers
+        .lock()
+        .await
+        .iter()
+        .map(|(id, reader)| {
+            (
+                id.clone(),
+                reader.frontier,
+                reader.authority_only || reader.draining_after_prepared_commit,
+            )
+        })
+        .collect::<Vec<_>>();
     let sessions = shared.sessions.lock().await;
     let manifest = rendition.manifest.lock().await;
     let mut lead = None::<u64>;
@@ -311,8 +400,8 @@ async fn project_source_sharing(shared: &Shared, rendition: &Rendition) {
     let mut high = 2_u64;
     let mut fresh = !readers.is_empty();
     let mut telemetry_capable = false;
-    for (id, reader) in &readers {
-        if reader.authority_only || reader.draining_after_prepared_commit {
+    for (id, frontier, inactive) in &readers {
+        if *inactive {
             continue;
         }
         let Some(session) = source_control_session(&sessions, rendition, id) else {
@@ -339,7 +428,7 @@ async fn project_source_sharing(shared: &Shared, rendition: &Rendition) {
         low = low.max(reserve);
         high = high.max(reserve.saturating_add((32_000.0 * rate).ceil() as u64));
         let mut end = None;
-        for index in reader.frontier..rendition.plan.len() as u32 {
+        for index in *frontier..rendition.plan.len() as u32 {
             if !matches!(manifest.state(index), Some(SegState::Materialized { .. })) {
                 break;
             }
@@ -860,17 +949,100 @@ fn arm_handoff_expiry(rendition: &Arc<Rendition>) {
 }
 
 /// One pass: demand → decide → step → carry it out.
+/// Run at most one background generation before yielding control back to
+/// ordinary demand. A matching live reader can consume the bounded output;
+/// every other arrival yields through the same driver and exact reaper.
+async fn drive_resume_preparation(shared: &Arc<Shared>, rendition: &Arc<Rendition>) -> bool {
+    let Some(dispatch) = rendition.resume_preparation() else {
+        return false;
+    };
+    let accepts_consumers = dispatch
+        .work
+        .accepts_consumers(rendition, &shared.pool)
+        .await;
+    let manifest = rendition.manifest.lock().await;
+    let must_yield = rendition.closed.load(Acquire)
+        || rendition.failure().is_some()
+        || rendition.preparation().is_some()
+        || !accepts_consumers
+        || shared.working_set.load(Relaxed) >= rendition.working_set_budget;
+    let next = (!must_yield)
+        .then(|| dispatch.work.next_gap(&manifest))
+        .flatten();
+    if let Some(epoch) = dispatch.epoch {
+        if next.is_some() {
+            return true;
+        }
+        dispatch.work.cancel();
+        // Fence a staged sink write before releasing the manifest to its reaper.
+        let _ =
+            rendition
+                .gen_epoch
+                .compare_exchange(epoch, epoch.saturating_add(1), AcqRel, Acquire);
+        drop(manifest);
+        if let Err(error) = rendition.slot.retire_storage().await {
+            tracing::warn!(target: "plurxd::vodserve", %error, rendition = %rendition.key, "resume preparation still owns its producer");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return true;
+        }
+        if rendition.settle_resume_preparation(&dispatch.work) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        return true;
+    }
+    let Some(at) =
+        next.filter(|_| matches!(rendition.slot.try_belief(), Some(Producer::Absent { .. })))
+    else {
+        rendition.settle_resume_preparation(&dispatch.work);
+        return false;
+    };
+    let epoch = rendition.gen_epoch.fetch_add(1, AcqRel).saturating_add(1);
+    rendition.dispatch_resume_preparation(&dispatch.work, epoch);
+    drop(manifest);
+    match perform_driver_step(shared, rendition, Step::Start { at }).await {
+        Ok(Performed::NeedsSpawn { at }) => {
+            spawn_generation(shared, rendition, at, None, None).await;
+            // Early failures can precede the owned registration. The same slot
+            // verifies settlement rather than treating an absent belief as a
+            // physical reap receipt.
+            if matches!(rendition.slot.try_belief(), Some(Producer::Absent { .. })) {
+                dispatch.work.cancel();
+                rendition.kick();
+            }
+        }
+        Ok(Performed::Done) | Err(_) => {
+            dispatch.work.cancel();
+            rendition.kick();
+        }
+    }
+    true
+}
+
 pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>) {
+    #[cfg(target_os = "linux")]
+    if rendition.dir.is_finite() {
+        if rendition.dir.finite_producer().is_some() {
+            rendition.kick();
+        }
+        return;
+    }
+
+    if drive_resume_preparation(shared, rendition).await {
+        return;
+    }
     project_source_sharing(shared, rendition).await;
     let mut prepared_permit = None;
     loop {
         if rendition.closed.load(Relaxed) {
+            drop(rendition.readers.lock().await.take_initial_hardware());
             if let Some(encoding) = &rendition.recipe.encoding {
                 encoding.cancel_wait();
             }
             return;
         }
         if rendition.failure().is_some() {
+            drop(rendition.readers.lock().await.take_initial_hardware());
             if let Some(encoding) = &rendition.recipe.encoding {
                 encoding.cancel_wait();
             }
@@ -907,8 +1079,9 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
         // while this one's manifest is held.
         let permit_wanted = new_start_wants_permit(shared, rendition, belief).await;
         let manifest = rendition.manifest.lock().await;
-        let (demands, prewarm_ledgers) = {
-            let readers = rendition.readers.lock().await;
+        let (demands, prewarm_ledgers, initial_hardware) = {
+            let mut readers = rendition.readers.lock().await;
+            let initial_hardware = readers.take_initial_hardware();
             if !readers.is_empty() {
                 rendition.revoke_preparation();
             }
@@ -918,7 +1091,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 .filter(|reader| !reader.authority_only && !reader.draining_after_prepared_commit)
                 .map(|reader| Arc::clone(&reader.marker_prewarm))
                 .collect::<Vec<_>>();
-            (demands, ledgers)
+            (demands, ledgers, initial_hardware)
         };
         let handoff_requested = handoff.is_some();
         let copy_admissions = rendition.source_owners.copy_admissions();
@@ -969,6 +1142,16 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 encoding.reset_active_production(epoch, false);
             }
         }
+        if matches!(
+            decision.action,
+            Action::Suspend {
+                reason: crate::prodsched::Hold::NoRoom { .. },
+                ..
+            }
+        ) && shared.pool.blocked_on(&rendition.key).is_some()
+        {
+            shared.reclaim_working_set(&rendition.key, position.working_set.release_limit());
+        }
         // Record only this pass's decision. A later non-capacity decision
         // clears the reason, so the status cannot outlive the condition that
         // produced it.
@@ -985,6 +1168,17 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
             next_step(belief, decision.action),
         );
         let step = yield_step(belief, step, contention);
+        let mut initial_start = None;
+        if let Some((initial, permit)) = initial_hardware {
+            if prepared_permit.is_none()
+                && matches!(step, Step::Start { at } if at == initial.entry)
+            {
+                // Keep the original authority even when it expired. This
+                // Start cannot re-enter through ordinary unscoped admission.
+                initial_start = Some(initial);
+                prepared_permit = Some(permit);
+            }
+        }
         let yielding_for_handoff = handoff_requested
             && matches!(
                 step,
@@ -1002,7 +1196,12 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                     continue;
                 }
             }
-            if let Some(encoding) = &rendition.recipe.encoding {
+            if let Some(encoding) = rendition
+                .recipe
+                .encoding
+                .as_ref()
+                .filter(|encoding| encoding.needs_generation_child())
+            {
                 // The old child may own this pool's only permit. Retire it before
                 // admission, but never hold the manifest over process or Store I/O:
                 // already-materialized GETs and in-flight publication must drain.
@@ -1197,7 +1396,14 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                                 Release,
                             );
                         }
-                        spawn_generation(shared, rendition, at, prepared_permit.take()).await;
+                        spawn_generation(
+                            shared,
+                            rendition,
+                            at,
+                            prepared_permit.take(),
+                            initial_start.as_ref(),
+                        )
+                        .await;
                     }
                     Ok(Performed::Done) => {}
                     Err(error) => {
@@ -1214,10 +1420,10 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                 // through verification and durable reservation. Query outside
                 // the manifest lock so cached GETs can drain during Store I/O.
                 drop(manifest);
-                let _dependency_guard = shared
-                    .rendition_build_gate(&rendition.key)
-                    .lock_owned()
-                    .await;
+                let Ok(gate) = shared.rendition_build_gate(&rendition.key) else {
+                    return;
+                };
+                let _dependency_guard = gate.lock_owned().await;
                 let intervals = match shared
                     .store
                     .quality_reserved_intervals(&rendition.key)
@@ -1278,6 +1484,13 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                         // Room may now exist; decide again promptly — and the
                         // freed bytes are node-wide news, so every other
                         // rendition's driver re-examines its hold too.
+                        if freed.bytes < wanted && shared.pool.blocked_on(&rendition.key).is_some()
+                        {
+                            shared.reclaim_working_set(
+                                &rendition.key,
+                                position.working_set.release_limit(),
+                            );
+                        }
                         if freed.bytes > 0 {
                             rendition.kick();
                             shared.kick_all();
@@ -1329,7 +1542,7 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
 pub(super) fn reader_admission_priority(
     pool: &WaitPool,
     rendition: &Rendition,
-    readers: &HashMap<String, Reader>,
+    readers: &ReaderTable,
 ) -> Option<crate::admission::Priority> {
     use crate::admission::Priority;
     let mut priority = None;
@@ -1338,10 +1551,9 @@ pub(super) fn reader_admission_priority(
             priority = Some(purpose);
         }
     };
-    for reader in readers
-        .values()
-        .filter(|reader| !reader.authority_only && !reader.draining_after_prepared_commit)
-    {
+    for reader in readers.values().filter(|reader| {
+        !reader.authority_only && !reader.on_demand_only && !reader.draining_after_prepared_commit
+    }) {
         include(reader.admission_priority);
     }
     for request in pool.demands(&rendition.key) {
@@ -1354,10 +1566,57 @@ pub(super) fn reader_admission_priority(
     priority
 }
 
+/// Where a finite rendition's readers need its producer to be, if its one
+/// suffix pass cannot get there: an owed entry before its start, or further
+/// ahead than a restart costs. The same placement rule as the legacy
+/// scheduler (`prodsched::decide`), with the producer positioned at its own
+/// start entry whether or not it has started.
+#[cfg(target_os = "linux")]
+pub(super) async fn finite_reposition(
+    shared: &Arc<Shared>,
+    rendition: &Arc<Rendition>,
+    producer: &super::finite_software::FiniteSoftwareProducer,
+) -> Option<u32> {
+    if rendition.closed.load(Relaxed)
+        || rendition.failure().is_some()
+        || rendition.build_settings.is_none()
+        || rendition.ephemeral_processing
+        || rendition.private_storage.is_some()
+        || rendition.dir.borrows_retained_output()
+    {
+        return None;
+    }
+    let belief = producer.belief();
+    let manifest = rendition.manifest.lock().await;
+    let demands = {
+        let readers = rendition.readers.lock().await;
+        playback_demands(&shared.pool, rendition, &readers, &manifest)
+    };
+    if demands.is_empty() {
+        return None;
+    }
+    let position = Position {
+        produced_through: belief.produced_through(),
+        positioned_at: Some(producer.start_entry()),
+        seconds_per_segment: rendition.seconds_per_segment,
+        ahead_held: false,
+        permit_wanted: false,
+        working_set: WorkingSet {
+            used_bytes: 0,
+            budget_bytes: 0,
+            held: false,
+        },
+    };
+    match crate::prodsched::decide(&manifest, &demands, position, &[]) {
+        crate::prodsched::Action::Reposition { to } => Some(to),
+        _ => None,
+    }
+}
+
 pub(super) fn playback_demands(
     pool: &WaitPool,
     rendition: &Rendition,
-    readers: &HashMap<String, Reader>,
+    readers: &ReaderTable,
     manifest: &Manifest,
 ) -> Vec<Demand> {
     let blocked = pool
@@ -1425,7 +1684,11 @@ pub(super) fn playback_demands(
     demands.extend(
         readers
             .values()
-            .filter(|reader| !reader.authority_only && !reader.draining_after_prepared_commit)
+            .filter(|reader| {
+                !reader.authority_only
+                    && !reader.on_demand_only
+                    && !reader.draining_after_prepared_commit
+            })
             .map(|reader| match reader.preparation_frontier {
                 Some(frontier) => {
                     // Admission records an actual bounded Prepare request,

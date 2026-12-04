@@ -359,6 +359,39 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         with self.assertRaises(ReceiptError):
             terminal_status({"state": "success", "status": "failure"})
 
+    def test_input_digest_matches_reference_without_scanning_literal_paths(self):
+        import hashlib
+
+        files = {
+            "src/tool": ("100755", "blob", "1" * 40),
+            "src/lib.rs": ("100644", "blob", "2" * 40),
+            "src/nested/mod.rs": ("100644", "blob", "3" * 40),
+            "notes/index.md": ("100644", "blob", "4" * 40),
+        }
+        rows = (
+            {"inputs": ["missing", "src/tool", "src/tool"],
+             "pathsets": ["notes/index.md", "notes/absent.md"]},
+            {"inputs": ["missing", "src/tool", "src/lib.rs", "src/**/*.rs"],
+             "pathsets": ["notes/index.md", "notes/*.md", "src/?ib.rs"]},
+        )
+        for row in rows:
+            with self.subTest(row=row):
+                inputs, pathsets = row["inputs"], row["pathsets"]
+                payload = [(path, files[path]) for path in sorted(files)
+                           if any(adoption.matches_input(path, pattern) for pattern in inputs)]
+                membership = [path for path in sorted(files)
+                              if any(adoption.matches_input(path, pattern) for pattern in pathsets)]
+                expected = hashlib.sha256(
+                    json.dumps([inputs, payload, pathsets, membership], sort_keys=True).encode()
+                ).hexdigest()
+                with mock.patch.object(adoption, "_TREE_CACHE", {CURRENT: files}), \
+                     mock.patch.object(adoption, "_DIGEST_CACHE", {}), \
+                     mock.patch.object(adoption, "matches_input", wraps=adoption.matches_input) as matcher:
+                    self.assertEqual(adoption.input_digest(CURRENT, row), expected)
+                scanned = {call.args[1] for call in matcher.call_args_list}
+                self.assertEqual(scanned, {pattern for pattern in inputs + pathsets
+                                           if any(marker in pattern for marker in "*?[")})
+
     def test_content_and_pathset_changes_are_distinct_declared_inputs(self):
         old, new = "a" * 40, "b" * 40
         saved = dict(adoption._TREE_CACHE)
@@ -391,7 +424,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         old, new = "6" * 40, "7" * 40
         files = {path: ("100644", "blob", "1" * 40) for path in
                  ("Dockerfile", "Dockerfile.media-runtime", "scripts/build-static-ffprobe",
-                  ".github/workflows/ci.yml", "unrelated.txt")}
+                  ".forgejo/workflows/ci.yml", "unrelated.txt")}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
              mock.patch.dict(adoption._DIGEST_CACHE, {}, clear=True):
             for name in media_only + both:
@@ -411,7 +444,7 @@ class MainPreflightAdoptionCase(unittest.TestCase):
             "operations:test_release_publication.ReleasePublicationContractCase."
             "test_normal_package_ci_reuses_media_base_and_legacy_publication_remains_supported", rows)
         old, new = "6" * 40, "7" * 40
-        paths = ("Dockerfile", ".github/workflows/ci.yml", ".github/workflows/publish-release.yml",
+        paths = ("Dockerfile", ".forgejo/workflows/ci.yml", ".forgejo/workflows/publish-release.yml",
                  "Dockerfile.media-runtime", "unrelated.txt")
         files = {path: ("100644", "blob", "1" * 40) for path in paths}
         with mock.patch.dict(adoption._TREE_CACHE, {old: files}, clear=True), \
@@ -474,8 +507,8 @@ class MainPreflightAdoptionCase(unittest.TestCase):
         from validation.regression_field import executed_suites
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / ".github/workflows").mkdir(parents=True)
-            lane = root / ".github/workflows/main-fast-lane.yml"
+            (root / ".forgejo/workflows").mkdir(parents=True)
+            lane = root / ".forgejo/workflows/main-fast-lane.yml"
             (root / "Makefile").write_text("")
             lane.write_text("jobs:\n  preflight:\n    steps:\n"
                             "      # python3 -m validation.main_preflight_adoption node\n"
@@ -594,5 +627,27 @@ class MainPreflightAdoptionCase(unittest.TestCase):
                     adoption.bind_event(run(action, changed), scope)
         with self.assertRaises(ReceiptError):
             adoption.bind_event(run("synchronizing"), scope)
+
+    def test_requested_lane_label_event_binds_like_a_push_and_stays_ready_only(self):
+        # docs/ci/REQUESTED-LANE.md: the full lane is a pull_request label event.
+        import json
+        repo = {"id": 1, "full_name": "owner/repository"}
+        pull = {"number": 845, "draft": False, "state": "open", "labels": [{"name": "lane"}],
+                "head": {"repo": repo, "sha": "a" * 40},
+                "base": {"repo": repo, "ref": "main"}}
+        def run(action, changed_pull=None):
+            return {"repository": repo, "commit_sha": "a" * 40, "workflow_id": "main-fast-lane.yml",
+                    "event": "pull_request", "event_payload": json.dumps({"number": 845,
+                        "repository": repo, "pull_request": changed_pull or pull, "action": action})}
+        scope = {"repository": 1, "pr": 845}
+        for action in ("label_updated", "labeled"):
+            self.assertEqual(adoption.bind_event(run(action), scope)["action"], action)
+            for changed in ({**pull, "draft": True}, {**pull, "head": {"repo": repo, "sha": "b" * 40}}):
+                with self.assertRaises(ReceiptError):
+                    adoption.bind_event(run(action, changed), scope)
+        # The workflow does not run on these, so no run can carry them.
+        for action in ("label_cleared", "unlabeled"):
+            with self.assertRaises(ReceiptError):
+                adoption.bind_event(run(action), scope)
 
 

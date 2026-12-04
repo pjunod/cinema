@@ -103,6 +103,12 @@ pub(crate) enum PeerError {
     },
     /// An authenticated Start refusal, never a physical cleanup receipt.
     DolbyVisionUnsupported,
+    /// A Source's typed 422 refusal of the title itself, one of
+    /// [`crate::http::shared_source_playback::SOURCE_START_REFUSAL_CODES`],
+    /// carried as its code so the viewer is told the cause.
+    SourceRefused {
+        code: &'static str,
+    },
     /// A Source's typed 503 `startup_timeout` to a Start that carried the
     /// viewer's start clock: its owned work goes on, and the same request
     /// rejoins it. Distinct from `Busy` (429: no capacity right now), which
@@ -119,6 +125,40 @@ pub(crate) enum PeerError {
 /// answers typed retries only to a Start that carried it, so an older peer on
 /// either side sees exactly the shapes it always has.
 pub(crate) const START_BUDGET_FEATURE: &str = "start_budget_v1";
+
+/// A Source that advertises this accepts `POST /sharing/v1/grant/end`: the
+/// recipient holding the credential ends its own grant. A receiver sends it
+/// only to a Source that advertises it, and otherwise keeps the end pending
+/// until the Source upgrades, so no grant is silently left behind.
+pub(crate) const GRANT_END_FEATURE: &str = "grant_end_v1";
+/// One catalogue page read: search, position, size and, only for a Source
+/// that advertises [`CATALOGUE_BROWSE_FEATURE`], the browse v2 order.
+pub(crate) struct PageQuery<'a> {
+    pub q: &'a str,
+    pub cursor: Option<&'a str>,
+    pub limit: usize,
+    pub browse: Option<plurx_core::sharing_catalogue::CatalogueSort>,
+}
+// Older catalogue receivers expect closed JSON shapes. The request header opts in.
+pub(crate) const ARTWORK_REVISION_HEADER: &str = "cinemashare-artwork-revision";
+pub(crate) const POSTER_REVISION_HEADER: &str = "x-plurx-poster-revision";
+pub(crate) fn valid_poster_revision(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Every additive capability this Cinema advertises as a Source.
+/// A Source that advertises this answers browse v2 page reads (`browse=2`,
+/// optional `sort`) with a `total` and per-item `resolution`. A receiver
+/// sends that form only to a Source that advertises it.
+pub(crate) const CATALOGUE_BROWSE_FEATURE: &str = "catalogue_browse_v2";
+pub(crate) const SOURCE_FEATURES: &[&str] = &[
+    START_BUDGET_FEATURE,
+    GRANT_END_FEATURE,
+    CATALOGUE_BROWSE_FEATURE,
+];
 
 /// A retryable shared Start answer as B gives it to its viewer: the codes and
 /// `Retry-After` a local create answers with (`create_503_not_yet` in the
@@ -199,6 +239,7 @@ pub(crate) struct PeerArtwork {
     pub bytes: axum::body::Bytes,
     pub digest: [u8; 32],
     pub mime: &'static str,
+    pub poster_revision: Option<String>,
 }
 pub(crate) struct PeerConnection {
     sender: SendRequest<Body>,
@@ -392,6 +433,19 @@ impl PeerConnection {
         .await
         .map_err(|_| PeerError::Unavailable)?
     }
+    /// The receiver's own connection over an already-open fixture stream, as
+    /// though `verified_with_lifetime` had pinned `endpoint`: what a Source
+    /// fixture on loopback uses to drive the exact receiver exchanges.
+    #[cfg(test)]
+    pub(crate) async fn fixture_verified(
+        stream: tokio::net::TcpStream,
+        endpoint: Endpoint,
+    ) -> Result<Self, PeerError> {
+        let host = format!("{}:{}", endpoint.ts_fqdn, endpoint.port);
+        let mut peer = Self::from_stream(stream, host).await?;
+        peer.verified_endpoint = Some(endpoint);
+        Ok(peer)
+    }
     #[cfg(test)]
     async fn from_stream<
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -491,6 +545,10 @@ impl PeerConnection {
                     crate::http::shared_source_playback::receiver_presentation::DOLBY_VISION_RECEIVER_HEADER_VALUE,
                 )
                 .header(
+                    crate::http::shared_source_playback::receiver_presentation::SPLIT_RECEIVER_HEADER,
+                    crate::http::shared_source_playback::receiver_presentation::SPLIT_RECEIVER_HEADER_VALUE,
+                )
+                .header(
                     crate::http::shared_source_playback::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
                     crate::http::shared_source_playback::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER_VALUE,
                 );
@@ -502,6 +560,9 @@ impl PeerConnection {
             }
             if payload.is_some() {
                 request = request.header(header::CONTENT_TYPE, "application/json");
+            }
+            if matches!(budget, ResponseBudget::Catalogue) {
+                request = request.header(ARTWORK_REVISION_HEADER, "1");
             }
             let request = request
                 .body(
@@ -523,6 +584,7 @@ impl PeerConnection {
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
             let status = response.status();
+            let retry_after = response.headers().get(header::RETRY_AFTER).cloned();
             // Limit the stream even when Content-Length is absent or false.
             let bytes = axum::body::to_bytes(
                 Body::new(
@@ -547,7 +609,8 @@ impl PeerConnection {
                 return Err(PeerError::ProtocolUnsupported);
             }
             if !status.is_success() {
-                return Err(PeerError::Rejected(status));
+                // A typed wait (429 or 503 with Retry-After) stays a wait.
+                return Err(peer_status_refusal(status, retry_after.as_ref()));
             }
             serde_json::from_slice(&bytes).map_err(|_| PeerError::InvalidResponse)
         })
@@ -594,12 +657,8 @@ impl PeerConnection {
                     .map_err(|_| PeerError::InvalidResponse)?;
                 return Err(if status == StatusCode::UNAUTHORIZED {
                     PeerError::Authentication
-                } else if status == StatusCode::TOO_MANY_REQUESTS {
-                    PeerError::Busy {
-                        retry_after_secs: peer_retry_after_secs(retry_after.as_ref()),
-                    }
                 } else {
-                    PeerError::Rejected(status)
+                    peer_status_refusal(status, retry_after.as_ref())
                 });
             }
             let headers = response.headers();
@@ -649,6 +708,12 @@ impl PeerConnection {
                 "image/webp" => "image/webp",
                 _ => return Err(PeerError::InvalidResponse),
             };
+            let poster_revision = headers
+                .get(POSTER_REVISION_HEADER)
+                .filter(|_| headers.get_all(POSTER_REVISION_HEADER).iter().count() == 1)
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| valid_poster_revision(value))
+                .map(str::to_owned);
             let mut body = response.into_body();
             let mut bytes = Vec::with_capacity(len);
             while let Some(frame) = body.frame().await {
@@ -669,6 +734,7 @@ impl PeerConnection {
                 bytes: axum::body::Bytes::from(bytes),
                 digest,
                 mime,
+                poster_revision,
             })
         })
         .await
@@ -730,6 +796,10 @@ impl PeerConnection {
                 .header(
                     crate::http::shared_source_playback::receiver_presentation::DOLBY_VISION_RECEIVER_HEADER,
                     crate::http::shared_source_playback::receiver_presentation::DOLBY_VISION_RECEIVER_HEADER_VALUE,
+                )
+                .header(
+                    crate::http::shared_source_playback::receiver_presentation::SPLIT_RECEIVER_HEADER,
+                    crate::http::shared_source_playback::receiver_presentation::SPLIT_RECEIVER_HEADER_VALUE,
                 )
                 .header(
                     crate::http::shared_source_playback::receiver_presentation::PROCESSED_UPGRADE_RECEIVER_HEADER,
@@ -869,10 +939,14 @@ impl PeerConnection {
         credential: &Secret,
         library: &SourceId,
         parent: Option<&SourceId>,
-        q: &str,
-        cursor: Option<&str>,
-        limit: usize,
+        page: PageQuery<'_>,
     ) -> Result<CataloguePeerPage, PeerError> {
+        let PageQuery {
+            q,
+            cursor,
+            limit,
+            browse,
+        } = page;
         if q.len() > 512
             || q.chars().any(char::is_control)
             || cursor.is_some_and(|s| s.len() > MAX_CURSOR_BYTES)
@@ -885,6 +959,14 @@ impl PeerConnection {
             Some(parent) => format!("/sharing/v1/items/{}/children", parent.as_str()),
         };
         path.push_str(&format!("?limit={limit}&q={}", query_component(q)));
+        // The v2 form only to a Source that advertised it (the caller checks).
+        if let Some(sort) = browse {
+            path.push_str("&browse=2");
+            if sort != plurx_core::sharing_catalogue::CatalogueSort::Title {
+                path.push_str("&sort=");
+                path.push_str(sort.label());
+            }
+        }
         if let Some(cursor) = cursor {
             path.push_str("&cursor=");
             path.push_str(&query_component(cursor));
@@ -970,6 +1052,16 @@ impl PeerConnection {
     ) -> Result<T, PeerError> {
         self.request(Method::GET, "/sharing/v1/grant", Some(credential), None)
             .await
+    }
+    /// End this recipient's own grant. Only reduces access.
+    pub async fn end_grant(&mut self, credential: &Secret) -> Result<serde_json::Value, PeerError> {
+        self.request(
+            Method::POST,
+            "/sharing/v1/grant/end",
+            Some(credential),
+            None,
+        )
+        .await
     }
     pub async fn endpoints<T: DeserializeOwned>(
         &mut self,
@@ -1407,9 +1499,12 @@ mod tests {
                 &credential,
                 &SourceId::parse("12").expect("synthetic catalogue fixture"),
                 None,
-                "A &雪/?",
-                Some("x+=/"),
-                60,
+                PageQuery {
+                    q: "A &雪/?",
+                    cursor: Some("x+=/"),
+                    limit: 60,
+                    browse: None,
+                },
             )
             .await
             .expect("synthetic catalogue fixture");
@@ -1418,6 +1513,41 @@ mod tests {
             requests.lock().expect("synthetic catalogue fixture")[0].0,
             "/sharing/v1/libraries/12/items?limit=60&q=A%20%26%E9%9B%AA%2F%3F&cursor=x%2B%3D%2F"
         );
+        {
+            // Browse v2 only when the caller chose it; title adds no sort key,
+            // so title cursors keep their v1 digest.
+            let v2 = serde_json::json!({"items":[catalogue_item("1")],"next_cursor":null,"catalogue_revision":1,"scope_generation":1,"catalogue_generation":1,"total":412});
+            for (sort, expected) in [
+                (
+                    plurx_core::sharing_catalogue::CatalogueSort::Year,
+                    "/sharing/v1/libraries/12/items?limit=60&q=&browse=2&sort=year",
+                ),
+                (
+                    plurx_core::sharing_catalogue::CatalogueSort::Title,
+                    "/sharing/v1/libraries/12/items?limit=60&q=&browse=2",
+                ),
+            ] {
+                let (mut peer, requests, server) = fixture(StatusCode::OK, v2.clone()).await;
+                let page = peer
+                    .catalogue_page(
+                        &credential,
+                        &SourceId::parse("12").expect("ID"),
+                        None,
+                        PageQuery {
+                            q: "",
+                            cursor: None,
+                            limit: 60,
+                            browse: Some(sort),
+                        },
+                    )
+                    .await
+                    .expect("browse v2 page");
+                assert_eq!(page.total, Some(412));
+                assert_eq!(requests.lock().expect("requests")[0].0, expected);
+                server.abort();
+                let _ = server.await;
+            }
+        }
         assert!(matches!(
             peer.request::<serde_json::Value>(
                 Method::GET,
@@ -1621,6 +1751,14 @@ mod driver_lifetime_tests {
 /// then are retryable answers decoded (a 429 as `Busy`, a typed 503
 /// `startup_timeout` as `StartNotYet`, each with the bounded `Retry-After`
 /// every peer wait uses), so every other Start keeps today's mapping.
+/// The code a Source answers a passing live refusal with (a 503 with
+/// `Retry-After`); see `shared_source_playback::live_refusal_retry`.
+pub(crate) const SOURCE_LIVE_RETRY_CODE: &str = "sharing_source_retry";
+
+/// Not `peer_status_refusal`: a Start's refusal carries typed bodies
+/// (`startup_timeout`, `sharing_source_not_prepared`, the live-retry code) that
+/// a status alone cannot classify, and only a budgeted Start, whose viewer
+/// sent its clock, may be told to come back.
 fn source_start_refusal(
     status: StatusCode,
     bytes: &[u8],
@@ -1646,6 +1784,13 @@ fn source_start_refusal(
                     if refusal.code == StartRetryCode::SourceNotPrepared.as_str() {
                         return PeerError::StartNotPrepared { retry_after_secs };
                     }
+                    // The Source's own answer for a refusal that passes on
+                    // its own (a store renewal, a lost lease race, its body
+                    // limit): the attempt lives on, and the same request id
+                    // rejoins it, as a startup timeout does.
+                    if refusal.code == SOURCE_LIVE_RETRY_CODE {
+                        return PeerError::StartNotYet { retry_after_secs };
+                    }
                 }
             }
         }
@@ -1658,19 +1803,50 @@ fn source_start_refusal(
             {
                 return PeerError::DolbyVisionUnsupported;
             }
+            if refusal.message.len() <= 4096 {
+                if let Some(code) = crate::http::shared_source_playback::SOURCE_START_REFUSAL_CODES
+                    .iter()
+                    .find(|code| **code == refusal.code)
+                {
+                    return PeerError::SourceRefused { code };
+                }
+            }
         }
     }
+    // The receiver's viewer is told only "unresolved" for this answer. Keep
+    // the Source's closed code here: an identifier, never its prose.
+    let source_code = serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|value| value.get("code")?.as_str().map(str::to_owned))
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        })
+        .unwrap_or_else(|| "unrecognized".to_owned());
+    tracing::warn!(target: "plurx::sharing", operation = "start", stage = "source_refusal", error_class = "rejected", http_status = status.as_u16(), source_code = %source_code, "receiver Source exchange refused");
     PeerError::Rejected(status)
 }
 
-/// A Source that cannot read its own authority answers 503 with
-/// `Retry-After`: unavailable for now, never a refusal that retires the
-/// receiver's session. Every other non-success answer is a refusal.
-pub(crate) fn peer_status_refusal(status: StatusCode, retry_after: bool) -> PeerError {
-    if status == StatusCode::SERVICE_UNAVAILABLE && retry_after {
-        PeerError::Unavailable
-    } else {
-        PeerError::Rejected(status)
+/// The one classification of a peer's non-success answer for every receiver
+/// read and session operation (Start alone reads its typed bodies first, see
+/// `source_start_refusal`). Any 429 is load, not an outage: busy, retried
+/// after its `Retry-After` or the bounded default. A Source that cannot read
+/// its own authority (fenced, in maintenance, renewing its store) answers 503
+/// with `Retry-After`: unavailable for now, a session kept but no read waited
+/// on, never a refusal that retires the receiver's session. Every other
+/// non-success answer is a refusal.
+pub(crate) fn peer_status_refusal(
+    status: StatusCode,
+    retry_after: Option<&HeaderValue>,
+) -> PeerError {
+    match (status, retry_after) {
+        (StatusCode::SERVICE_UNAVAILABLE, Some(_)) => PeerError::Unavailable,
+        (StatusCode::TOO_MANY_REQUESTS, retry_after) => PeerError::Busy {
+            retry_after_secs: peer_retry_after_secs(retry_after),
+        },
+        _ => PeerError::Rejected(status),
     }
 }
 
@@ -1679,17 +1855,49 @@ mod peer_status_refusal_tests {
     use super::*;
     #[test]
     fn a_source_outage_is_unavailable_and_a_plain_refusal_is_not() {
+        let wait = HeaderValue::from_static("1");
         assert!(matches!(
-            peer_status_refusal(StatusCode::SERVICE_UNAVAILABLE, true),
+            peer_status_refusal(StatusCode::SERVICE_UNAVAILABLE, Some(&wait)),
             PeerError::Unavailable
         ));
         assert!(matches!(
-            peer_status_refusal(StatusCode::SERVICE_UNAVAILABLE, false),
+            peer_status_refusal(StatusCode::SERVICE_UNAVAILABLE, None),
             PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
         ));
         assert!(matches!(
-            peer_status_refusal(StatusCode::GONE, true),
+            peer_status_refusal(StatusCode::GONE, Some(&wait)),
             PeerError::Rejected(StatusCode::GONE)
+        ));
+    }
+
+    /// Regression (M4 Air, 2026-11-22 22:15:30Z, 'Avatar' attempt 3): the
+    /// ingress's full credit pool answered a status renewal with its typed
+    /// 429 and `Retry-After`. The receiver read it as a refusal, retired a
+    /// session that had just published ten segments, and its viewer sat at
+    /// "preparing" on a dead session. It is busy: retried inside the lease.
+    #[test]
+    fn a_typed_busy_answer_is_retried_not_a_refusal() {
+        let wait = HeaderValue::from_static("3");
+        assert!(matches!(
+            peer_status_refusal(StatusCode::TOO_MANY_REQUESTS, Some(&wait)),
+            PeerError::Busy {
+                retry_after_secs: 3
+            }
+        ));
+        // The renewal loop defers exactly what this maps to.
+        assert!(matches!(
+            crate::http::shared_receiver_playback::peer_failure(peer_status_refusal(
+                StatusCode::TOO_MANY_REQUESTS,
+                Some(&wait)
+            )),
+            crate::http::shared_receiver_playback::ReceiverStartError::PeerUnavailable
+        ));
+        // An untyped 429 is busy too, after the bounded default wait.
+        assert!(matches!(
+            peer_status_refusal(StatusCode::TOO_MANY_REQUESTS, None),
+            PeerError::Busy {
+                retry_after_secs: PEER_BUSY_DEFAULT_RETRY_AFTER_SECS
+            }
         ));
     }
 }
@@ -1697,6 +1905,23 @@ mod peer_status_refusal_tests {
 #[cfg(test)]
 mod source_start_refusal_tests {
     use super::*;
+    /// A Source's typed live retry is a Start that lives on: the receiver
+    /// rejoins it with the same request id. Unbudgeted, it stays a refusal.
+    #[test]
+    fn a_source_live_retry_rejoins_the_start() {
+        let body = br#"{"code":"sharing_source_retry","message":"Shared playback is briefly unavailable"}"#;
+        let wait = HeaderValue::from_static("1");
+        assert!(matches!(
+            source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, Some(Some(&wait))),
+            PeerError::StartNotYet {
+                retry_after_secs: 1
+            }
+        ));
+        assert!(matches!(
+            source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, None),
+            PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+    }
     #[test]
     fn source_not_prepared_is_a_bounded_retry_only_for_budgeted_start() {
         let body = br#"{"code":"sharing_source_not_prepared","message":"Source has not prepared"}"#;
@@ -1747,6 +1972,29 @@ mod source_start_refusal_tests {
                 Some(Some(&oversized_wait)),
             ),
             PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+    }
+
+    /// Avatar 6751 (2026-11-23): a Source refused the title with a typed 422
+    /// and the receiver told its viewer "unresolved". A listed code is carried
+    /// as itself; an unlisted one, or the same code on another status, is not.
+    #[test]
+    fn a_typed_source_refusal_of_the_title_is_carried_as_its_code() {
+        let body = br#"{"code":"copy_range_input_limit","message":"Shared start is unavailable"}"#;
+        assert!(matches!(
+            source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, body, None),
+            PeerError::SourceRefused {
+                code: "copy_range_input_limit"
+            }
+        ));
+        assert!(matches!(
+            source_start_refusal(StatusCode::SERVICE_UNAVAILABLE, body, None),
+            PeerError::Rejected(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        let unknown = br#"{"code":"some_future_code","message":"x"}"#;
+        assert!(matches!(
+            source_start_refusal(StatusCode::UNPROCESSABLE_ENTITY, unknown, None),
+            PeerError::Rejected(StatusCode::UNPROCESSABLE_ENTITY)
         ));
     }
 

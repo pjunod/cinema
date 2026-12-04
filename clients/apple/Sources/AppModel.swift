@@ -47,6 +47,7 @@ final class AppModel: ObservableObject {
     @Published var posterSize: PosterSize
     @Published var subtitleReadiness: SubtitleReadiness
     @Published var playbackQuality: PlaybackQuality
+    @Published var hdrDisplayPeak: HDRDisplayPeak
     @Published var autoSkip: Bool
     @Published var offlineQuality: OfflineQuality
     @Published var offlineNetwork: OfflineNetworkPolicy
@@ -74,6 +75,7 @@ final class AppModel: ObservableObject {
     private var transientAuthentication = false
     #if DEBUG
     var testAcceptanceLaunch: PlaybackAcceptanceLaunch?
+    var testAcceptanceEnvironment: [String: String]?
     #endif
     private var api: PlurxAPI?
     private var homeLoadTask: Task<Void, Never>?
@@ -106,6 +108,7 @@ final class AppModel: ObservableObject {
         posterSize = settings.posterSize
         subtitleReadiness = settings.subtitleReadiness
         playbackQuality = settings.playbackQuality
+        hdrDisplayPeak = settings.hdrDisplayPeak
         autoSkip = settings.autoSkip
         libraryGrouping = settings.libraryGrouping
         offlineQuality = settings.offlineQuality
@@ -158,7 +161,7 @@ final class AppModel: ObservableObject {
 
     /// Read live for every decision. In particular, Apple TV output format can
     /// change in Settings without the app relaunching.
-    func caps() -> DeviceCaps { Caps.capsDocument() }
+    func caps() -> DeviceCaps { Caps.capsDocument(displayPeak: hdrDisplayPeak) }
 
     // MARK: - Session lifecycle
 
@@ -171,13 +174,26 @@ final class AppModel: ObservableObject {
         let acceptance = testAcceptanceLaunch ?? PlaybackAcceptanceLaunch.current()
         transientAuthentication = acceptance != nil
         let savedOrigin = acceptance?.requestedOrigin ?? settings.origin
+        let savedToken: String?
+        let expectedInstance: String?
+        if acceptance != nil {
+            guard let credentials = settings.acceptanceBootstrapCredentials(
+                environment: testAcceptanceEnvironment ?? ProcessInfo.processInfo.environment
+            ) else {
+                authError = "Acceptance launch requires both the lab bearer and server identity."
+                phase = .reconnectFailed
+                return
+            }
+            savedToken = credentials.token
+            expectedInstance = credentials.instanceId
+        } else {
+            savedToken = settings.token
+            expectedInstance = settings.instanceId
+        }
         #else
         let savedOrigin = settings.origin
-        #endif
-        #if DEBUG
-        let savedToken = settings.acceptanceBootstrapToken(active: acceptance != nil)
-        #else
         let savedToken = settings.token
+        let expectedInstance = settings.instanceId
         #endif
         guard !savedOrigin.isEmpty else {
             #if DEBUG
@@ -202,7 +218,7 @@ final class AppModel: ObservableObject {
                 let server = try await makeAPI(savedOrigin).serverInfo()
                 guard generation == authenticationGeneration else { return }
                 guard let actual = server.instanceId,
-                      let expected = settings.instanceId,
+                      let expected = expectedInstance,
                       !expected.isEmpty,
                       actual.caseInsensitiveCompare(expected) == .orderedSame
                 else {
@@ -251,7 +267,7 @@ final class AppModel: ObservableObject {
             Session.shared.setCredentials(origin: resolved, token: nil)
             // A saved address can now name another server. Prove the saved
             // instance without credentials before sending its bearer there.
-            if let expected = settings.instanceId, !expected.isEmpty {
+            if let expected = expectedInstance, !expected.isEmpty {
                 let server = try await requireAPI().serverInfo()
                 guard generation == authenticationGeneration else { return }
                 guard server.instanceId?.caseInsensitiveCompare(expected) == .orderedSame else {
@@ -879,6 +895,13 @@ final class AppModel: ObservableObject {
         settings.playbackQuality = quality
     }
 
+    /// A change takes effect on the next playback: a playing title keeps the
+    /// peak admitted at its first decision (`DisplayCaps.withPeak(from:)`).
+    func setHdrDisplayPeak(_ peak: HDRDisplayPeak) {
+        hdrDisplayPeak = peak
+        settings.hdrDisplayPeak = peak
+    }
+
     /// Read live by the player on every clock tick, like the Android and web
     /// clients: nothing about the stream depends on it, so a change mid-film
     /// is safe to honor immediately.
@@ -1238,11 +1261,15 @@ final class AppModel: ObservableObject {
         selection: PrePlaySelection = .none,
         quality: PlaybackQuality = .auto,
         audioOffsetMs: Int = 0,
-        fileContext: PlaybackFileContext? = nil
+        fileContext: PlaybackFileContext? = nil,
+        speculative: Bool = false,
+        initialCapabilities: CapabilitySnapshot? = nil
     ) async throws -> (decision: Decision, caps: DeviceCaps) {
-        let snapshot = Caps.snapshot()
+        let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)
         var document = snapshot.document
         document.display.presentationTarget = displayAwareAuto ? Caps.PresentationContext.target : nil
+        // A re-decision of a playing title keeps the peak it was admitted with.
+        document.display = document.display.withPeak(from: Caps.PresentationContext.admittedDisplay)
         let query = quality.decisionQueryItems + selection.queryItems +
             (displayAwareAuto && displayAwareAutoProtocol == "route-v1"
                 ? [URLQueryItem(name: "audio_offset_ms", value: String(audioOffsetMs))] : [])
@@ -1252,9 +1279,24 @@ final class AppModel: ObservableObject {
                 caps: document,
                 query: query,
                 legacyQuery: { snapshot.legacyQuery + query },
-                fileContext: fileContext
+                fileContext: fileContext,
+                speculative: speculative
             )
             return (decision, document)
+        } catch {
+            if !speculative { noteAuthFailure(error) }
+            throw error
+        }
+    }
+
+    /// The item window's Picture row for this device: the same capability
+    /// document a decision carries, sent to the picture route.
+    func pictureOutlook(fileId: Int) async throws -> PictureOutlook? {
+        var document = Caps.snapshot(displayPeak: hdrDisplayPeak).document
+        document.display.presentationTarget = displayAwareAuto ? Caps.PresentationContext.target : nil
+        document.display = document.display.withPeak(from: Caps.PresentationContext.admittedDisplay)
+        do {
+            return try await requireAPI().picture(fileId: fileId, caps: document)
         } catch {
             noteAuthFailure(error)
             throw error
@@ -1319,7 +1361,7 @@ final class AppModel: ObservableObject {
             let context = try await PlaybackFileContext.authenticatedDetail(reference: reference, fileId: fileId)
             guard !Task.isCancelled, current?() ?? true, context.lifecycleGeneration == detail.lifecycleGeneration else { throw APIError.badURL }
             let client = try SharedDecisionClient()
-            let result = try await client.decision(context: context, quality: playbackQuality)
+            let result = try await client.decision(context: context, quality: playbackQuality, displayPeak: hdrDisplayPeak)
             guard !Task.isCancelled, current?() ?? true else { throw CancellationError() }
             let position = detail.watch.map { $0.watched ? 0 : $0.positionMs } ?? 0
             let subject = SharedPlaybackSubject(context: context, title: detail.item.title, resumeMs: position, watchSequence: detail.watch?.sequence ?? 0)
@@ -1350,6 +1392,10 @@ final class AppModel: ObservableObject {
             noteAuthFailure(error)
             throw error
         }
+    }
+
+    func prepareHlsStartup(fileId: Int, body: CreateSessionRequest) async throws {
+        try await requireAPI().prepareHlsStartup(fileId: fileId, body: body)
     }
 
     func hlsStatus(_ sessionId: String) async throws -> PlaybackSessionStatus {

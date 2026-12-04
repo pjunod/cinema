@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SCHEMA_V1: &str = include_str!("dv_title_jobs.sql");
 pub(crate) const MIGRATION_V2: &str = include_str!("dv_title_jobs_v2.sql");
-pub(crate) const SCHEMA: &str = concat!(
+pub(crate) const MIGRATION_V3: &str = include_str!("dv_title_jobs_v3.sql");
+pub(crate) const MIGRATION_V4: &str = include_str!("dv_title_jobs_v4.sql");
+pub(crate) const SCHEMA_V2: &str = concat!(
     include_str!("dv_title_jobs.sql"),
     "\n-- next statement\n",
     include_str!("dv_title_jobs_v2.sql")
@@ -35,7 +37,13 @@ pub struct TitleDemand {
     #[serde(default)]
     pub scanner_digest: Option<String>,
     #[serde(default)]
+    pub scanner_generation: i64,
+    #[serde(default)]
+    pub aggregate_current: bool,
+    #[serde(default)]
     pub fel_head_target: Option<String>,
+    #[serde(default)]
+    pub fel_head_recipe: Option<String>,
 }
 /// Node-local maintenance discovery. A source may become admissible after
 /// this worker has passed it, while new revisions keep the forward walk busy.
@@ -54,6 +62,7 @@ impl TitleMaintenanceCursor {
         &mut self,
         store: &dyn super::BackgroundJobStore,
         scanner: &str,
+        generation: i64,
         now_ms: i64,
     ) -> Result<(Vec<TitleDemand>, &mut i64), StoreError> {
         if self.revisit_next {
@@ -67,7 +76,13 @@ impl TitleMaintenanceCursor {
             // contains an observation this worker cannot decode or read.
             self.revisit_next = false;
             let rows = store
-                .dv_title_demands_through(scanner, self.revisit_after, self.revisit_through, now_ms)
+                .dv_title_demands_through(
+                    scanner,
+                    Some(generation),
+                    self.revisit_after,
+                    self.revisit_through,
+                    now_ms,
+                )
                 .await?;
             if !rows.is_empty() {
                 return Ok((rows, &mut self.revisit_after));
@@ -81,7 +96,13 @@ impl TitleMaintenanceCursor {
         // eligible for its turn. At startup that prefix is still empty.
         self.revisit_next = self.forward_after > 0;
         let rows = store
-            .dv_title_demands(scanner, self.forward_after, now_ms)
+            .dv_title_demands_through(
+                scanner,
+                Some(generation),
+                self.forward_after,
+                i64::MAX,
+                now_ms,
+            )
             .await?;
         if rows.is_empty() {
             *self = Self::default();
@@ -99,17 +120,19 @@ pub struct TitleViewerRequest {
     pub viewer: String,
     pub request: crate::transcode::dv_fel_qualification::FelRecipeRequest,
     pub scanner_digest: String,
+    pub scanner_generation: i64,
     pub deadline_ms: i64,
     pub now_ms: i64,
 }
 
-/// Rebuild already admitted output on a worker with a missing local head.
+/// Prepare native output on the target worker using the exact recipe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FelHeadRequest {
     pub file_id: i64,
     pub node: String,
     pub scanner_digest: String,
     pub request: crate::transcode::dv_fel_qualification::FelRecipeRequest,
+    pub measure_if_missing: bool,
     pub now_ms: i64,
     pub deadline_ms: i64,
 }
@@ -131,6 +154,7 @@ pub struct AnalysisTitleOutput {
     pub source_size: i64,
     pub source_mtime: i64,
     pub scanner_digest: String,
+    pub scanner_generation: i64,
     pub stats: DvTitleStats,
 }
 /// What became of an analysis pass's aggregate.
@@ -153,12 +177,30 @@ pub enum AnalysisTitleOutcome {
 pub struct PublishTitleJob {
     pub token: JobToken,
     pub output: TitleOutput,
+    /// The M7 evaluation's outcome, recorded with the aggregate in the same
+    /// command. `None` leaves the generation's record as it was: M7 did not
+    /// run (a viewer's or probe-only attempt, a native FEL head rebuild, no
+    /// experiment directory).
+    #[serde(default)]
+    pub m7: Option<super::dv_m7_outcomes::M7TitleOutcome>,
     pub now_ms: i64,
 }
 
 const DEMAND_ROWS: &str = r#"
 WITH candidates AS (
- SELECT d.revision,d.terminal,d.scanner_digest,file.id,file.size,file.mtime,file.probe_json,
+ SELECT d.revision,d.terminal,d.scanner_digest,d.scanner_generation,d.aggregate_revision,file.id,file.size,file.mtime,file.probe_json,
+ (SELECT json_object('node',w.target_node_id,'recipe',w.request_digest)
+  FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
+  WHERE w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now')
+    AND w.state IN ('pending','awaiting_hydration')
+    AND j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
+    AND json_extract(j.payload_json,'$.file_id')=file.id
+    AND json_extract(j.payload_json,'$.source_size')=file.size
+    AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
+    AND json_extract(j.payload_json,'$.probe_revision')=d.revision
+    AND json_extract(j.payload_json,'$.scanner_digest')=d.scanner_digest
+  ORDER BY w.created_at_ms,w.request_id LIMIT 1) AS fel_head,
+
  (SELECT json_group_array(DISTINCT w.consumer_ref)
   FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
   JOIN json_each(CASE WHEN json_type(file.probe_json,'$.plurx_dv_fel_requests_v3')='object'
@@ -177,16 +219,11 @@ WITH candidates AS (
 )
 SELECT json_object('file_id',file.id,'probe_revision',file.revision,
  'source_size',file.size,'source_mtime',file.mtime,'probe_json',file.probe_json,
- 'scanner_digest',file.scanner_digest,'playback_recipes',json(file.playback_recipes),
+ 'scanner_digest',file.scanner_digest,'scanner_generation',file.scanner_generation,
+ 'aggregate_current',json(CASE WHEN file.aggregate_revision=file.revision THEN 'true' ELSE 'false' END),'playback_recipes',json(file.playback_recipes),
  'playback_requested',json(CASE WHEN json_array_length(file.playback_recipes)>0 THEN 'true' ELSE 'false' END),
- 'fel_head_target',(SELECT w.target_node_id FROM background_jobs j JOIN background_job_waiters w ON w.job_id=j.id
-  WHERE w.consumer_kind='native_fel_head' AND w.deadline_ms>json_extract($1,'$.now')
-    AND w.state IN ('pending','awaiting_hydration')
-    AND j.kind='dv_title_scan' AND j.state IN ('queued','running')
-    AND json_extract(j.payload_json,'$.file_id')=file.id
-    AND json_extract(j.payload_json,'$.probe_revision')=file.revision
-    AND json_extract(j.payload_json,'$.scanner_digest')=file.scanner_digest
-  ORDER BY w.created_at_ms,w.request_id LIMIT 1),
+ 'fel_head_target',json_extract(file.fel_head,'$.node'),
+ 'fel_head_recipe',json_extract(file.fel_head,'$.recipe'),
  'active_job_id',(SELECT j.id FROM background_jobs j WHERE j.kind='dv_title_scan' AND j.payload_version=1 AND j.state IN ('queued','running')
   AND json_extract(j.payload_json,'$.file_id')=file.id AND json_extract(j.payload_json,'$.probe_revision')=file.revision
   AND json_extract(j.payload_json,'$.source_size')=file.size AND json_extract(j.payload_json,'$.source_mtime')=file.mtime
@@ -205,6 +242,9 @@ fn maintenance_demands_sql() -> String {
         "{DEMAND_ROWS} {}",
         r#"
 WHERE file.revision>json_extract($1,'$.after') AND file.revision<=json_extract($1,'$.through')
+ AND (json_extract($1,'$.file_id') IS NULL OR file.id=json_extract($1,'$.file_id'))
+ AND (json_extract($1,'$.generation') IS NULL OR file.scanner_generation<json_extract($1,'$.generation')
+  OR (file.scanner_generation=json_extract($1,'$.generation') AND file.scanner_digest IS json_extract($1,'$.scanner')))
  AND (file.terminal=0 OR file.scanner_digest IS NOT json_extract($1,'$.scanner'))
  AND (json_array_length(file.playback_recipes)>0 OR NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(file.probe_json,'$.plurx_dv_fel_requests_v3')='object'
  THEN json_extract(file.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END))
@@ -217,17 +257,25 @@ ORDER BY file.revision LIMIT 128"#
 pub(super) async fn demands<T: QueueSql>(
     store: &T,
     scanner: &str,
+    generation: Option<i64>,
     after: i64,
     through: i64,
     now_ms: i64,
+    file_id: Option<i64>,
 ) -> Result<Vec<TitleDemand>, StoreError> {
-    if !digest(scanner) || after < 0 || through < after || now_ms < 0 {
+    if !digest(scanner)
+        || generation.is_some_and(|generation| generation <= 0)
+        || after < 0
+        || through < after
+        || now_ms < 0
+        || file_id.is_some_and(|id| id <= 0)
+    {
         return Err(StoreError::Task("invalid title demand query".into()));
     }
     let rows = store
         .queue_sql(
             maintenance_demands_sql(),
-            encode(&serde_json::json!({"scanner":scanner,"after":after,"through":through,"now":now_ms}))?,
+            encode(&serde_json::json!({"scanner":scanner,"generation":generation,"after":after,"through":through,"now":now_ms,"file_id":file_id}))?,
             false,
             true,
         )
@@ -252,7 +300,7 @@ WITH live AS MATERIALIZED (
  WHERE consumer_kind='playback_qualification' AND state IN ('pending','awaiting_hydration')
   AND deadline_ms>json_extract($1,'$.now') AND length(consumer_ref)=64
 ), eligible AS (
- SELECT d.revision,d.scanner_digest,f.id,f.size,f.mtime,f.probe_json,w.consumer_ref,j.id AS job_id,j.state,j.lease_expires_ms
+ SELECT d.revision,d.scanner_digest,d.scanner_generation,d.aggregate_revision,f.id,f.size,f.mtime,f.probe_json,w.consumer_ref,j.id AS job_id,j.state,j.lease_expires_ms
  FROM live w JOIN background_jobs j ON j.id=w.job_id
  JOIN dv_title_jobs_demand d ON d.file_id=json_extract(j.payload_json,'$.file_id')
  JOIN files f ON f.id=d.file_id
@@ -267,12 +315,18 @@ WITH live AS MATERIALIZED (
    OR (json_extract($1,'$.file') IS NULL AND d.revision>json_extract($1,'$.after')))
 )
 SELECT json_object('file_id',id,'probe_revision',revision,'source_size',size,'source_mtime',mtime,
- 'probe_json',probe_json,'scanner_digest',scanner_digest,'playback_requested',json('true'),
+ 'probe_json',probe_json,'scanner_digest',scanner_digest,'scanner_generation',scanner_generation,
+ 'aggregate_current',json(CASE WHEN aggregate_revision=revision THEN 'true' ELSE 'false' END),'playback_requested',json('true'),
  'playback_recipes',json_group_array(DISTINCT consumer_ref),
  'active_job_id',COALESCE(min(CASE WHEN state='running' AND lease_expires_ms>json_extract($1,'$.now') THEN job_id END),min(CASE WHEN state='queued' THEN job_id END),min(job_id)),'queued_job_id',min(CASE WHEN state='queued' THEN job_id ELSE NULL END)) AS result_json
 FROM eligible GROUP BY revision ORDER BY revision LIMIT 128
 "#.into(),encode(&serde_json::json!({"after":after,"now":now_ms,"file":file_id}))?,false,true).await?;
     rows.iter().map(|row| decode(row)).collect()
+}
+
+pub(super) enum BindAdmission {
+    Worker { now_ms: i64 },
+    Analysis,
 }
 
 /// Bind a trusted installed scanner to this revision. The command atomically
@@ -281,11 +335,17 @@ pub(super) async fn bind<T: QueueSql>(
     store: &T,
     revision: i64,
     scanner: &str,
+    generation: i64,
+    admission: BindAdmission,
 ) -> Result<Option<i64>, StoreError> {
-    if revision <= 0 || !digest(scanner) {
+    let now_ms = match admission {
+        BindAdmission::Worker { now_ms } => Some(now_ms),
+        BindAdmission::Analysis => None,
+    };
+    if revision <= 0 || !digest(scanner) || generation <= 0 || now_ms.is_some_and(|now| now < 0) {
         return Err(StoreError::Task("invalid title scanner binding".into()));
     }
-    let body = serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"revision":revision,"scanner":scanner});
+    let body = serde_json::json!({"id":uuid::Uuid::new_v4().to_string(),"revision":revision,"scanner":scanner,"generation":generation,"now_ms":now_ms});
     let rows=store.queue_sql(r#"
 INSERT INTO background_job_commands(id,operation,request_json,result_json)
 SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
@@ -293,10 +353,22 @@ SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
  'revision',CASE WHEN scanner_digest IS NOT NULL AND scanner_digest IS NOT json_extract($1,'$.scanner')
   THEN (SELECT seq+1 FROM sqlite_sequence WHERE name='dv_title_jobs_demand') ELSE revision END,
  'rotate',scanner_digest IS NOT NULL AND scanner_digest IS NOT json_extract($1,'$.scanner'),
- 'changed',scanner_digest IS NOT json_extract($1,'$.scanner'),'bound',json('true'))
-FROM dv_title_jobs_demand WHERE revision=json_extract($1,'$.revision')
+ 'changed',scanner_digest IS NOT json_extract($1,'$.scanner'),'bound',json('true'),
+ 'prepare_until_ms',prepare_until_ms)
+FROM dv_title_jobs_demand d WHERE revision=json_extract($1,'$.revision')
+ AND (scanner_generation<json_extract($1,'$.generation') OR
+  (scanner_generation=json_extract($1,'$.generation') AND scanner_digest IS json_extract($1,'$.scanner')))
  AND (scanner_digest IS NULL OR scanner_digest IS json_extract($1,'$.scanner')
-  OR (SELECT seq FROM sqlite_sequence WHERE name='dv_title_jobs_demand')<9223372036854775807)
+  OR ((SELECT seq FROM sqlite_sequence WHERE name='dv_title_jobs_demand')<9223372036854775807
+   AND NOT EXISTS(SELECT 1 FROM background_jobs j
+    WHERE j.kind='dv_title_scan' AND j.state IN ('queued','running','cancelling')
+     AND json_extract(j.payload_json,'$.file_id')=d.file_id
+     AND json_extract(j.payload_json,'$.probe_revision')=d.revision
+     AND (json_extract($1,'$.now_ms') IS NULL OR EXISTS(
+      SELECT 1 FROM background_job_waiters w WHERE w.job_id=j.id
+       AND w.consumer_kind IN ('playback_qualification','native_fel_head')
+       AND w.state IN ('pending','awaiting_hydration')
+       AND w.deadline_ms>json_extract($1,'$.now_ms'))))))
 RETURNING result_json
 "#.into(),encode(&body)?,true,true).await?;
     #[derive(Deserialize)]
@@ -308,11 +380,95 @@ RETURNING result_json
         .transpose()
 }
 
+/// Title demand a predecessor scanner left with a complete published
+/// aggregate, settled or still open (an index pass's ride-along, or a title
+/// reopened for FEL recipes): `scanner` reproduces exactly that aggregate.
+/// Refusals are never carried: a terminal row without an aggregate may be a
+/// cancellation or an exhausted retry rather than a verdict on the bytes, and
+/// the catalogue's container is the file extension, not what the scanner
+/// sniffs. Nothing with title work in flight.
+const CARRY_FORWARD_FROM: &str = r#"
+FROM dv_title_jobs_demand AS d JOIN files AS f ON f.id=d.file_id
+WHERE json_valid(f.probe_json)
+ AND d.scanner_generation<json_extract($1,'$.generation')
+ AND d.aggregate_revision=d.revision
+ AND d.scanner_digest IN (SELECT value FROM json_each(json_extract($1,'$.predecessors')))
+ AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
+ AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan'
+  AND j.state IN ('queued','running','cancelling')
+  AND json_extract(j.payload_json,'$.file_id')=d.file_id)
+"#;
+
+/// Re-point title demand from a predecessor scanner to `scanner` in place,
+/// keeping its generation, its terminal state and its published aggregate,
+/// instead of the rotation [`bind`] performs, which requires a fresh read.
+/// Everything else still rotates when the worker reaches it. A read decides first, so a pass with nothing
+/// to carry writes nothing. Returns how many titles were carried.
+pub(super) async fn carry_forward<T: QueueSql>(
+    store: &T,
+    scanner: &str,
+    generation: i64,
+    predecessors: &[String],
+) -> Result<u64, StoreError> {
+    if !digest(scanner)
+        || generation <= 0
+        || predecessors
+            .iter()
+            .any(|predecessor| !digest(predecessor) || predecessor == scanner)
+    {
+        return Err(StoreError::Task(
+            "invalid title scanner carry-forward".into(),
+        ));
+    }
+    if predecessors.is_empty() {
+        return Ok(0);
+    }
+    let body = encode(
+        &serde_json::json!({"scanner": scanner, "generation": generation, "predecessors": predecessors}),
+    )?;
+    #[derive(Deserialize)]
+    struct Count {
+        count: u64,
+    }
+    // Consult the local replica first. The write rechecks compatibility
+    // and scanner authority against the committed state.
+    let count = format!("SELECT json_object('count',count(*)) AS result_json {CARRY_FORWARD_FROM}");
+    let pending = match store.local_replica_sql(count.clone(), body.clone()).await? {
+        Some(rows) => rows,
+        None => store.queue_sql(count, body.clone(), false, true).await?,
+    };
+    let pending = pending
+        .first()
+        .map(|row| decode::<Count>(row).map(|count| count.count))
+        .transpose()?
+        .unwrap_or(0);
+    if pending == 0 {
+        return Ok(0);
+    }
+    let carried = store
+        .queue_sql(
+            format!(
+                "UPDATE dv_title_jobs_demand SET scanner_digest=json_extract($1,'$.scanner'),
+ scanner_generation=json_extract($1,'$.generation')
+WHERE revision IN (SELECT d.revision {CARRY_FORWARD_FROM})
+RETURNING 'true' AS result_json"
+            ),
+            body,
+            true,
+            true,
+        )
+        .await?;
+    Ok(carried.len() as u64)
+}
+
 pub(super) async fn publish<T: QueueSql>(
     store: &T,
     input: PublishTitleJob,
 ) -> Result<JobPublishOutcome, StoreError> {
     input.token.validate()?;
+    if let Some(m7) = &input.m7 {
+        m7.validate()?;
+    }
     let out = &input.output;
     if input.now_ms < 0
         || out.file_id <= 0
@@ -330,7 +486,18 @@ pub(super) async fn publish<T: QueueSql>(
     }
     let body = serde_json::to_value(input).map_err(|e| StoreError::Task(e.to_string()))?;
     let rows = store
-        .queue_sql(PUBLISH_SQL.into(), encode(&body)?, true, true)
+        .queue_sql(
+            PUBLISH_SQL
+                .replace("__TITLE_JOB_OWNS__", TITLE_JOB_OWNERSHIP)
+                .replace(
+                    "__CURRENT_FIT_TABLE__",
+                    &super::dv_m7_outcomes::CURRENT_FIT_TABLE
+                        .replace("$1", "json_extract(body,'$.m7')"),
+                ),
+            encode(&body)?,
+            true,
+            true,
+        )
         .await?;
     decode(
         rows.first()
@@ -340,8 +507,8 @@ pub(super) async fn publish<T: QueueSql>(
 
 /// Offer an analysis pass's aggregate to the title's demand. The demand is
 /// first bound to the pass's scanner exactly as the title worker binds it, so
-/// a different scanner's generation is rotated away and its aggregate dropped;
-/// the aggregate is then stored through the same `publish_dv_title` command a
+/// a successor may rotate demand. The fresh aggregate then replaces any
+/// retained result through the same `publish_dv_title` command a
 /// job uses, with no job attached. The demand stays open: the title worker
 /// finds this revision's aggregate already stored and settles the job without
 /// a second read of the file (and qualifies a FEL title while it holds it).
@@ -353,6 +520,7 @@ pub(super) async fn publish_from_analysis<T: QueueSql>(
         || output.source_size < 0
         || output.source_mtime < 0
         || !digest(&output.scanner_digest)
+        || output.scanner_generation <= 0
         || !output.stats.complete
         || output.stats.eligibility() == TitleEligibility::InvalidAggregate
         || encode(&output)?.len() > 64 * 1024
@@ -380,12 +548,16 @@ pub(super) async fn publish_from_analysis<T: QueueSql>(
             ("current", _) => return Ok(AnalysisTitleOutcome::Current),
             ("busy", _) => return Ok(AnalysisTitleOutcome::Busy),
             ("unbound", Some(revision)) => {
-                if bind(store, revision, &output.scanner_digest)
-                    .await?
-                    .is_none()
-                {
-                    return Ok(AnalysisTitleOutcome::NoDemand);
-                }
+                // The bind compares in-flight work again in its own write.
+                // Re-read the verdict if a concurrent enqueue wins the race.
+                bind(
+                    store,
+                    revision,
+                    &output.scanner_digest,
+                    output.scanner_generation,
+                    BindAdmission::Analysis,
+                )
+                .await?;
             }
             _ => return Ok(AnalysisTitleOutcome::NoDemand),
         }
@@ -403,12 +575,15 @@ WITH input AS (SELECT json($1) AS body), verdict AS (
    OR f.mtime IS NOT json_extract(body,'$.output.source_mtime')
    OR NOT (f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1
     AND json_valid(f.probe_json)) THEN 'no_demand'
+  WHEN d.scanner_generation>json_extract(body,'$.output.scanner_generation')
+   OR (d.scanner_generation=json_extract(body,'$.output.scanner_generation')
+    AND d.scanner_digest IS NOT json_extract(body,'$.output.scanner_digest')) THEN 'no_demand'
   WHEN d.scanner_digest IS NOT json_extract(body,'$.output.scanner_digest')
    AND EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
     AND job.state IN ('queued','running','cancelling')
     AND json_extract(job.payload_json,'$.file_id')=d.file_id) THEN 'busy'
-  WHEN d.scanner_digest IS NOT json_extract(body,'$.output.scanner_digest') THEN 'unbound'
-  WHEN d.terminal=1 AND json_type(f.probe_json,'$.plurx_dv_title_v1') IS NOT NULL THEN 'current'
+  WHEN d.scanner_generation<json_extract(body,'$.output.scanner_generation') THEN 'unbound'
+  WHEN d.terminal=1 AND d.aggregate_revision=d.revision THEN 'current'
   ELSE 'published' END AS outcome
  FROM input LEFT JOIN dv_title_jobs_demand d ON d.file_id=json_extract(body,'$.output.file_id')
  LEFT JOIN files f ON f.id=d.file_id
@@ -475,12 +650,9 @@ WHERE job.id=json_extract($1,'$.probe') AND job.kind='media_probe' AND job.paylo
     Ok(!rows.is_empty())
 }
 
-const PUBLISH_SQL: &str = r#"
-WITH input AS (SELECT json($1) AS body), observation AS (
- SELECT body,job.id,job.state,job.result_ref,json_extract(body,'$.output') AS output,
- EXISTS(SELECT 1 FROM background_job_attempts a WHERE a.job_id=job.id
-  AND a.fence=job.fence AND a.fence=json_extract(body,'$.token.fence') AND a.claim_id=json_extract(body,'$.token.claim_id')
-  AND a.owner_node_id=json_extract(body,'$.token.node_id') AND a.owner_boot_id=json_extract(body,'$.token.boot_id')) AS same_attempt,
+// Both terminal title publication and the nonterminal M7 write must
+// recognize the same live attempt and source generation.
+pub(super) const TITLE_JOB_OWNERSHIP: &str = r#"
  job.state='running' AND job.kind='dv_title_scan' AND job.payload_version=1
  AND job.owner_node_id=json_extract(body,'$.token.node_id') AND job.owner_boot_id=json_extract(body,'$.token.boot_id')
  AND job.claim_id=json_extract(body,'$.token.claim_id') AND job.fence=json_extract(body,'$.token.fence')
@@ -501,11 +673,24 @@ WITH input AS (SELECT json($1) AS body), observation AS (
   WHERE d.revision=json_extract(body,'$.output.probe_revision') AND d.file_id=json_extract(body,'$.output.file_id')
   AND d.scanner_digest=json_extract(body,'$.output.scanner_digest') AND d.terminal=0
   AND f.size=json_extract(body,'$.output.source_size') AND f.mtime=json_extract(body,'$.output.source_mtime')
-  AND f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1 AND json_valid(f.probe_json)) AS owns
+  AND f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1 AND json_valid(f.probe_json))
+"#;
+
+const PUBLISH_SQL: &str = r#"
+WITH input AS (SELECT json($1) AS body), observation AS (
+ SELECT body,job.id,job.state,job.result_ref,json_extract(body,'$.output') AS output,
+ EXISTS(SELECT 1 FROM background_job_attempts a WHERE a.job_id=job.id
+  AND a.fence=job.fence AND a.fence=json_extract(body,'$.token.fence') AND a.claim_id=json_extract(body,'$.token.claim_id')
+  AND a.owner_node_id=json_extract(body,'$.token.node_id') AND a.owner_boot_id=json_extract(body,'$.token.boot_id')) AS same_attempt,
+ __TITLE_JOB_OWNS__ AS owns
  FROM input LEFT JOIN background_jobs job ON job.id=json_extract(body,'$.token.job_id')
 ), verdict AS (
  SELECT *,CASE WHEN state='succeeded' AND same_attempt AND result_ref=output THEN 'already_published'
- WHEN NOT COALESCE(owns,0) THEN 'lost_ownership' ELSE 'published' END AS outcome FROM observation
+ WHEN NOT COALESCE(owns,0) THEN 'lost_ownership'
+ WHEN json_extract(body,'$.m7.observed_fit_table') IS NOT NULL
+  AND json_extract(body,'$.m7.observed_fit_table') IS NOT
+   (SELECT __CURRENT_FIT_TABLE__ FROM files f WHERE f.id=json_extract(body,'$.output.file_id'))
+ THEN 'artifact_conflict' ELSE 'published' END AS outcome FROM observation
 )
 INSERT INTO background_job_commands(id,operation,request_json,result_json)
 SELECT json_extract(body,'$.token.claim_id'),'publish_dv_title',body,
@@ -635,48 +820,52 @@ RETURNING 'true' AS result_json",
     Ok(!rows.is_empty())
 }
 
-/// Ask for one title to be rescanned and re-qualified: rebind its title
-/// demand to `binding`, which no scanner digest equals, so the title worker
-/// rebinds it to its scanner and runs the title job again. `false` when the
-/// title has no demand (not a Dolby Vision title the scanner covers), or when
-/// a title job for it is already queued, running or cancelling: rotating the
-/// demand would cancel that attempt, and the attempt qualifies the title
-/// anyway if it is due.
+/// Request a fresh title read for FEL requalification. The same scanner
+/// retains authority while the new revision fences old jobs and aggregate reuse.
 pub(super) async fn request_requalification<T: QueueSql>(
     store: &T,
     file_id: i64,
-    binding: &str,
+    scanner: &str,
+    generation: i64,
 ) -> Result<bool, StoreError> {
-    if file_id <= 0 || !digest(binding) {
+    if file_id <= 0 || !digest(scanner) || generation <= 0 {
         return Err(StoreError::Task("invalid FEL re-qualification".into()));
     }
-    #[derive(Deserialize)]
-    struct Revision {
-        revision: i64,
-    }
+    let body = encode(&serde_json::json!({
+        "id": uuid::Uuid::new_v4().to_string(),
+        "file_id": file_id,
+        "scanner": scanner,
+        "generation": generation,
+        "rescan": true
+    }))?;
     let rows = store
         .queue_sql(
-            "SELECT json_object('revision',d.revision) AS result_json FROM dv_title_jobs_demand d
-WHERE d.file_id=json_extract($1,'$.file_id')
+            r#"
+INSERT INTO background_job_commands(id,operation,request_json,result_json)
+SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
+ 'file_id',d.file_id,'previous_revision',d.revision,'revision',seq.seq+1,'rotate',1,
+ 'prepare_until_ms',d.prepare_until_ms)
+FROM dv_title_jobs_demand d JOIN sqlite_sequence seq ON seq.name='dv_title_jobs_demand'
+WHERE d.file_id=json_extract($1,'$.file_id') AND seq.seq<9223372036854775807
+ AND d.scanner_digest=json_extract($1,'$.scanner')
+ AND d.scanner_generation<=json_extract($1,'$.generation')
  AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
   AND job.state IN ('queued','running','cancelling')
-  AND json_extract(job.payload_json,'$.file_id')=d.file_id)"
-                .into(),
-            encode(&serde_json::json!({"file_id": file_id}))?,
-            false,
+  AND json_extract(job.payload_json,'$.file_id')=d.file_id)
+RETURNING result_json
+"#
+            .into(),
+            body,
+            true,
             true,
         )
         .await?;
-    let Some(row) = rows.first() else {
-        return Ok(false);
-    };
-    let revision = decode::<Revision>(row)?.revision;
-    Ok(bind(store, revision, binding).await?.is_some())
+    Ok(!rows.is_empty())
 }
 
-/// Reopen the same generation only when a complete title scan and its
-/// current admitting verdict already exist. A fresh ordinary episode works
-/// after a previously succeeded generation's request receipt is retained.
+/// Reopen the same complete title generation to build an admitted head
+/// or, for the current prewarm target, measure the exact missing recipe first.
+/// The existing aggregate and active title attempts retain their authority.
 pub(super) async fn request_fel_head<T: QueueSql>(
     store: &T,
     input: FelHeadRequest,
@@ -747,6 +936,9 @@ WHERE file_id=json_extract($1,'$.file_id')
     enqueue.validate()?;
     let mut body = enqueue_body(store, &enqueue).await?;
     body["native_fel_head_reopen"] = 1.into();
+    if input.measure_if_missing {
+        body["native_fel_head_measure_missing"] = 1.into();
+    }
     let body = encode(&body)?;
     // Enqueue may admit this exact settled title within the transaction. Only
     // the resulting job and waiter authorize reopening it. A refusal leaves
@@ -819,6 +1011,194 @@ ORDER BY d.revision LIMIT json_extract($1,'$.limit')",
     rows.iter()
         .map(|row| decode::<Title>(row).map(|title| title.file_id))
         .collect()
+}
+
+/// Reopen settled Profile 7 enhancement-layer titles whose M7 evaluation is
+/// stale for `identity` (the running M7 build and tools) and the current
+/// fitted F+ table under `fit_version`, each with a queued title job. Returns
+/// the titles reopened; one claimed or changed in between stays as it was.
+///
+/// A title is stale when its generation has no recorded M7 outcome, or when
+/// its outcome is `unsupported` (or the sweep's own `pending`) and was
+/// recorded under another identity or another fitted table. `result`,
+/// `not_applicable` and other `inconclusive` outcomes remain terminal. A
+/// legacy target-bound stop can reopen once under a new M7 identity while
+/// its fitted table still matches. The original outcome is archived. The reopen keeps
+/// the generation, so the title job reuses its stored aggregate instead of
+/// reading the source again, and records `pending` under this identity and
+/// table in the same transaction: the loop-breaker, so a title reopens at most
+/// once per (identity, fitted table) whatever its job then does, including
+/// being cancelled or failing.
+pub(super) async fn reopen_stale_m7<T: QueueSql>(
+    store: &T,
+    identity: &str,
+    fit_version: &str,
+    limit: u32,
+    now_ms: i64,
+) -> Result<Vec<i64>, StoreError> {
+    if !digest(identity)
+        || !super::dv_refit_jobs::valid_fit_version(fit_version)
+        || limit == 0
+        || limit > 128
+        || now_ms < 0
+    {
+        return Err(StoreError::Task("invalid M7 title reopen".into()));
+    }
+    use super::background_jobs::{
+        enqueue_body, BackgroundJobStore, EnqueueJob, JobPayload, JobRequest, ENQUEUE_SQL,
+    };
+    #[derive(Deserialize)]
+    struct Title {
+        file_id: i64,
+        revision: i64,
+        scanner_digest: String,
+        source_size: i64,
+        source_mtime: i64,
+    }
+    let current = super::dv_m7_outcomes::CURRENT_FIT_TABLE;
+    let rate_gate = super::dv_m7_attempts::legacy_rate_gate_sql("o.gate");
+    let legacy_stop = format!(
+        "(o.outcome='inconclusive' AND o.fit_table<>'' AND o.fit_table={current}
+ AND o.identity IS NOT json_extract($1,'$.identity')
+ AND {rate_gate}
+ AND NOT EXISTS(SELECT 1 FROM dv_m7_rate_supersessions_v1 history WHERE history.revision=d.revision))"
+    );
+    let candidates = format!(
+        "FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+ LEFT JOIN dv_m7_title_outcomes_v1 o ON o.revision=d.revision
+WHERE d.terminal=1 AND d.scanner_digest IS NOT NULL
+ AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+ AND json_type(f.probe_json,'$.{field}')='object'
+ AND (o.revision IS NULL OR (o.outcome IN ('unsupported','pending')
+  AND (o.identity IS NOT json_extract($1,'$.identity') OR o.fit_table IS NOT {current})) OR {legacy_stop})
+ AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
+  AND job.state IN ('queued','running','cancelling')
+  AND json_extract(job.payload_json,'$.file_id')=f.id)",
+        field = crate::scan::dv_title::PROBE_FIELD
+    );
+    let rows = store
+        .queue_sql(
+            format!(
+                "SELECT json_object('file_id',f.id,'revision',d.revision,'scanner_digest',d.scanner_digest,
+ 'source_size',f.size,'source_mtime',f.mtime) AS result_json {candidates}
+ORDER BY d.revision LIMIT json_extract($1,'$.limit')"
+            ),
+            encode(&serde_json::json!({
+                "identity": identity, "fit_version": fit_version, "limit": limit,
+            }))?,
+            false,
+            true,
+        )
+        .await?;
+    let titles = rows
+        .iter()
+        .map(|row| decode::<Title>(row))
+        .collect::<Result<Vec<_>, _>>()?;
+    let provided = format!(
+        "WITH provided AS (SELECT json($1) AS body WHERE EXISTS(SELECT 1 {candidates}
+ AND d.file_id=json_extract($1,'$.payload.file_id') AND d.revision=json_extract($1,'$.payload.probe_revision'))), input AS MATERIALIZED ("
+    );
+    let guarded_enqueue = ENQUEUE_SQL.replacen(
+        "WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (",
+        &provided,
+        1,
+    );
+    let mut reopened = Vec::new();
+    for title in titles {
+        // The title's own request identity still names the settled job, whose
+        // receipt would answer a new request with it; the reopened attempt is
+        // a fresh request, enqueued in the same transaction that reopens it.
+        let request = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let enqueue = EnqueueJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            payload: JobPayload::DvTitleScan {
+                file_id: title.file_id,
+                source_size: title.source_size,
+                source_mtime: title.source_mtime,
+                probe_revision: title.revision,
+                scanner_digest: title.scanner_digest.clone(),
+            },
+            dedupe_key: format!(
+                "dv-title-generation:{}:{}:{}",
+                title.file_id, title.revision, title.scanner_digest
+            ),
+            priority: 0,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "dv-title".into(),
+                request_id: request.clone(),
+                request_digest: request,
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: title.file_id.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        };
+        enqueue.validate()?;
+        let mut body = enqueue_body(store, &enqueue).await?;
+        body["m7_reopen"] = 1.into();
+        body["identity"] = identity.into();
+        body["fit_version"] = fit_version.into();
+        let body = encode(&body)?;
+        let guard = encode(&serde_json::json!({
+            "identity": identity,
+            "fit_version": fit_version,
+            "file": title.file_id,
+            "revision": title.revision,
+            "job": enqueue.id,
+            "now": now_ms,
+        }))?;
+        // Admit only a title that still meets the sweep conditions. The
+        // newly queued job authorizes reopening and marking its generation.
+        store
+            .queue_transaction(vec![
+                (guarded_enqueue.clone(), body),
+                (
+                    "UPDATE dv_title_jobs_demand SET terminal=0
+WHERE revision=json_extract($1,'$.revision') AND file_id=json_extract($1,'$.file') AND terminal=1
+ AND EXISTS(SELECT 1 FROM background_jobs j WHERE j.id=json_extract($1,'$.job')
+  AND j.kind='dv_title_scan' AND j.state='queued')"
+                        .to_owned(),
+                    guard.clone(),
+                ),
+                (
+                    format!(
+                        "INSERT INTO dv_m7_rate_supersessions_v1(revision,file_id,old_identity,new_identity,fit_table,gate,at_ms)
+SELECT d.revision,d.file_id,o.identity,json_extract($1,'$.identity'),o.fit_table,o.gate,o.at_ms
+FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+JOIN dv_m7_title_outcomes_v1 o ON o.revision=d.revision
+WHERE d.revision=json_extract($1,'$.revision') AND d.file_id=json_extract($1,'$.file') AND d.terminal=0
+ AND {legacy_stop} AND EXISTS(SELECT 1 FROM background_jobs j WHERE j.id=json_extract($1,'$.job')
+  AND j.kind='dv_title_scan' AND j.state='queued')"
+                    ),
+                    guard.clone(),
+                ),
+                (
+                    format!(
+                        "INSERT INTO dv_m7_title_outcomes_v1(revision,file_id,identity,fit_table,outcome,gate,at_ms)
+SELECT d.revision,d.file_id,json_extract($1,'$.identity'),{current},'pending',NULL,json_extract($1,'$.now')
+FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
+WHERE d.revision=json_extract($1,'$.revision') AND d.file_id=json_extract($1,'$.file') AND d.terminal=0
+ AND EXISTS(SELECT 1 FROM background_jobs j WHERE j.id=json_extract($1,'$.job')
+  AND j.kind='dv_title_scan' AND j.state='queued')
+ON CONFLICT(revision) DO UPDATE SET identity=excluded.identity,fit_table=excluded.fit_table,
+ outcome='pending',gate=NULL,at_ms=excluded.at_ms"
+                    ),
+                    guard,
+                ),
+            ])
+            .await?;
+        if store.background_job(&enqueue.id).await?.is_some() {
+            reopened.push(title.file_id);
+        }
+    }
+    Ok(reopened)
 }
 
 /// How many titles hold a FEL verdict for `identity`, and how many of those
@@ -958,6 +1338,7 @@ pub(super) async fn attach_viewer<T: QueueSql>(
         || input.now_ms < 0
         || input.deadline_ms <= input.now_ms
         || !digest(&input.scanner_digest)
+        || input.scanner_generation <= 0
         || !input.request.valid()
     {
         return Err(StoreError::Task("invalid title viewer demand".into()));
@@ -967,8 +1348,10 @@ pub(super) async fn attach_viewer<T: QueueSql>(
     // installed scanner's authority. Reopening happens at the explicit event,
     // never in the scheduler's read-only discovery loop.
     let rows=store.queue_sql(r#"
-UPDATE dv_title_jobs_demand AS d SET scanner_digest=COALESCE(scanner_digest,json_extract($1,'$.scanner_digest')),terminal=0
+UPDATE dv_title_jobs_demand AS d SET scanner_digest=json_extract($1,'$.scanner_digest'),
+ scanner_generation=json_extract($1,'$.scanner_generation'),terminal=0
 WHERE d.file_id=json_extract($1,'$.file_id') AND (scanner_digest IS NULL OR scanner_digest=json_extract($1,'$.scanner_digest'))
+ AND scanner_generation<=json_extract($1,'$.scanner_generation')
  AND NOT EXISTS(SELECT 1 FROM background_job_waiters w JOIN background_jobs j ON j.id=w.job_id
   WHERE w.request_scope='playback-qualification' AND w.request_id=json_extract($1,'$.viewer')
    AND (w.consumer_ref=json_extract($1,'$.request.identity') OR w.consumer_ref=json_extract($1,'$.viewer'))
@@ -1083,6 +1466,228 @@ RETURNING 'true' AS result_json
     Ok(!rows.is_empty())
 }
 
+/// How long a Prepare request keeps the title ahead of the maintenance walk.
+pub const PREPARE_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+/// Unexpired Prepare requests the whole cluster holds at once. A request
+/// beyond it is refused with a retry, not queued behind the others.
+pub const PREPARE_LIMIT: i64 = 64;
+
+/// A viewer asked, from the item window, for one title's scan ahead of play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct PrepareTitleRequest {
+    pub file_id: i64,
+    /// The source the viewer saw; a changed file is refused, not prepared.
+    pub source_size: i64,
+    pub source_mtime: i64,
+    pub now_ms: i64,
+    pub ttl_ms: i64,
+    pub limit: i64,
+}
+
+/// What a Prepare request found. Only `Requested` and `Joined` leave work for
+/// the dispatcher; every other answer wrote nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepareTitleOutcome {
+    /// The request is recorded until `until_ms`.
+    Requested { until_ms: i64 },
+    /// An unexpired request already stands; it keeps its own expiry.
+    Joined { until_ms: i64 },
+    /// The title's aggregate is stored; there is nothing to prepare.
+    Ready,
+    /// The current generation ended without an aggregate (a scanner verdict,
+    /// a cancellation, an exhausted retry). Only a new source or scanner
+    /// reopens it.
+    Settled,
+    /// The catalogue no longer describes the source the viewer saw, or it
+    /// awaits fresh probe facts.
+    SourceChanged,
+    /// Not a source the title scan reads.
+    NotApplicable,
+    /// [`PREPARE_LIMIT`] requests already stand.
+    QueueFull,
+}
+
+/// One unexpired Prepare request, in dispatch order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct PreparedTitle {
+    pub file_id: i64,
+    pub revision: i64,
+    pub prepare_until_ms: i64,
+}
+
+/// Record a Prepare request on the title's demand row. The request is a
+/// dispatch hint with an expiry: the job token still owns execution, and
+/// publication or settlement clears it (`dv_title_jobs_v4.sql`). One write
+/// decides the request and the cluster-wide cap; a read only explains a
+/// refusal.
+pub(super) async fn request_prepare<T: QueueSql>(
+    store: &T,
+    request: PrepareTitleRequest,
+) -> Result<PrepareTitleOutcome, StoreError> {
+    if request.file_id <= 0
+        || request.source_size < 0
+        || request.source_mtime < 0
+        || request.now_ms < 0
+        || request.ttl_ms <= 0
+        || request.limit <= 0
+    {
+        return Err(StoreError::Task("invalid title prepare request".into()));
+    }
+    let until = request
+        .now_ms
+        .checked_add(request.ttl_ms)
+        .ok_or_else(|| StoreError::Task("invalid title prepare expiry".into()))?;
+    let body = encode(&serde_json::json!({
+        "file_id": request.file_id,
+        "size": request.source_size,
+        "mtime": request.source_mtime,
+        "now": request.now_ms,
+        "until": until,
+        "limit": request.limit,
+    }))?;
+    #[derive(Deserialize)]
+    struct Recorded {
+        until_ms: i64,
+        requested: bool,
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+UPDATE dv_title_jobs_demand SET prepare_until_ms=CASE
+  WHEN prepare_until_ms>json_extract($1,'$.now') THEN prepare_until_ms
+  ELSE json_extract($1,'$.until') END
+WHERE file_id=json_extract($1,'$.file_id') AND terminal=0
+ AND aggregate_revision IS NOT revision
+ AND EXISTS(SELECT 1 FROM files f WHERE f.id=dv_title_jobs_demand.file_id
+  AND f.size=json_extract($1,'$.size') AND f.mtime=json_extract($1,'$.mtime')
+  AND json_valid(f.probe_json) AND json_type(f.probe_json,'$.plurx_dv_title_v1') IS NULL)
+ AND (prepare_until_ms>json_extract($1,'$.now')
+  OR (SELECT count(*) FROM dv_title_jobs_demand o WHERE o.prepare_until_ms IS NOT NULL
+   AND o.prepare_until_ms>json_extract($1,'$.now'))<json_extract($1,'$.limit'))
+RETURNING json_object('until_ms',prepare_until_ms,'requested',
+ json(CASE WHEN prepare_until_ms=json_extract($1,'$.until') THEN 'true' ELSE 'false' END)) AS result_json
+"#
+            .into(),
+            body.clone(),
+            true,
+            true,
+        )
+        .await?;
+    if let Some(row) = rows.first() {
+        let recorded = decode::<Recorded>(row)?;
+        return Ok(if recorded.requested {
+            PrepareTitleOutcome::Requested {
+                until_ms: recorded.until_ms,
+            }
+        } else {
+            PrepareTitleOutcome::Joined {
+                until_ms: recorded.until_ms,
+            }
+        });
+    }
+    #[derive(Deserialize)]
+    struct Refusal {
+        outcome: String,
+        until_ms: Option<i64>,
+    }
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('outcome',CASE
+ WHEN f.id IS NULL THEN 'not_applicable'
+ WHEN f.size IS NOT json_extract($1,'$.size') OR f.mtime IS NOT json_extract($1,'$.mtime') THEN 'source_changed'
+ WHEN NOT COALESCE(f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1,0) THEN 'not_applicable'
+ WHEN json_valid(f.probe_json) AND json_type(f.probe_json,'$.plurx_dv_title_v1') IS NOT NULL THEN 'ready'
+ WHEN d.revision IS NULL THEN 'source_changed'
+ WHEN d.aggregate_revision IS d.revision THEN 'ready'
+ WHEN d.terminal=1 THEN 'settled'
+ WHEN d.prepare_until_ms>json_extract($1,'$.now') THEN 'joined'
+ ELSE 'queue_full' END,'until_ms',d.prepare_until_ms) AS result_json
+FROM (SELECT json_extract($1,'$.file_id') AS id) q
+LEFT JOIN files f ON f.id=q.id LEFT JOIN dv_title_jobs_demand d ON d.file_id=f.id
+"#
+            .into(),
+            body,
+            false,
+            true,
+        )
+        .await?;
+    let refusal = decode::<Refusal>(
+        rows.first()
+            .ok_or_else(|| StoreError::Task("no title prepare verdict".into()))?,
+    )?;
+    Ok(match (refusal.outcome.as_str(), refusal.until_ms) {
+        ("joined", Some(until_ms)) => PrepareTitleOutcome::Joined { until_ms },
+        ("ready", _) => PrepareTitleOutcome::Ready,
+        ("settled", _) => PrepareTitleOutcome::Settled,
+        ("source_changed", _) => PrepareTitleOutcome::SourceChanged,
+        ("not_applicable", _) => PrepareTitleOutcome::NotApplicable,
+        _ => PrepareTitleOutcome::QueueFull,
+    })
+}
+
+/// Unexpired Prepare requests after `after` (expiry, revision), oldest
+/// expiry first: the request made earliest is dispatched first.
+pub(super) async fn prepared<T: QueueSql>(
+    store: &T,
+    after: (i64, i64),
+    now_ms: i64,
+    limit: usize,
+) -> Result<Vec<PreparedTitle>, StoreError> {
+    if after.0 < 0 || after.1 < 0 || now_ms < 0 || !(1..=128).contains(&limit) {
+        return Err(StoreError::Task("invalid prepared title query".into()));
+    }
+    let rows = store
+        .queue_sql(
+            format!(
+                r#"
+SELECT json_object('file_id',file_id,'revision',revision,'prepare_until_ms',prepare_until_ms) AS result_json
+FROM dv_title_jobs_demand
+WHERE prepare_until_ms IS NOT NULL AND prepare_until_ms>json_extract($1,'$.now') AND terminal=0
+ AND (prepare_until_ms>json_extract($1,'$.until')
+  OR (prepare_until_ms=json_extract($1,'$.until') AND revision>json_extract($1,'$.revision')))
+ORDER BY prepare_until_ms,revision LIMIT {limit}"#
+            ),
+            encode(&serde_json::json!({"until": after.0, "revision": after.1, "now": now_ms}))?,
+            false,
+            true,
+        )
+        .await?;
+    rows.iter().map(|row| decode(row)).collect()
+}
+
+/// The unexpired Prepare request standing on `file_id`, if any.
+pub(super) async fn prepare_until<T: QueueSql>(
+    store: &T,
+    file_id: i64,
+    now_ms: i64,
+) -> Result<Option<i64>, StoreError> {
+    if file_id <= 0 || now_ms < 0 {
+        return Err(StoreError::Task("invalid title prepare lookup".into()));
+    }
+    #[derive(Deserialize)]
+    struct Until {
+        until_ms: i64,
+    }
+    // Read-your-writes: the item window shows the request its viewer just made.
+    let rows = store
+        .queue_sql(
+            r#"
+SELECT json_object('until_ms',prepare_until_ms) AS result_json FROM dv_title_jobs_demand
+WHERE file_id=json_extract($1,'$.file_id') AND terminal=0
+ AND prepare_until_ms IS NOT NULL AND prepare_until_ms>json_extract($1,'$.now')
+"#
+            .into(),
+            encode(&serde_json::json!({"file_id": file_id, "now": now_ms}))?,
+            false,
+            true,
+        )
+        .await?;
+    rows.first()
+        .map(|row| decode::<Until>(row).map(|until| until.until_ms))
+        .transpose()
+}
+
 /// Conservative advisory handoff. Real typed claim still owns admission.
 pub(super) async fn title_can_preempt<T: QueueSql>(
     store: &T,
@@ -1120,26 +1725,14 @@ WHERE job.id=json_extract($1,'$.candidate') AND job.kind='dv_title_scan' AND job
   WHERE w.job_id=job.id AND w.consumer_kind='playback_qualification' AND w.state IN ('pending','awaiting_hydration')
   AND w.deadline_ms>json_extract($1,'$.now') AND json_extract(r.value,'$.identity')=w.consumer_ref
   AND json_extract(r.value,'$.source_size')=f.size AND json_extract(r.value,'$.source_mtime')=f.mtime)
- AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r JOIN source_io_occupancy h
-  ON (h.resource_key=r.resource_key OR (h.resource_key LIKE 'source_io%' AND r.resource_key LIKE 'source_io%'
-   AND (h.resource_key='source_io' OR r.resource_key='source_io')))
-  WHERE r.job_id=job.id AND h.custody_id IS NOT NULL AND h.active_occupancy=1
-   AND h.expires_at_ms<=json_extract($1,'$.now'))
- AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r JOIN foreground_source_permissions fg
-  ON r.resource_key LIKE 'source_io%' AND (fg.resource_key=r.resource_key OR fg.resource_key='source_io' OR r.resource_key='source_io')
-  WHERE r.job_id=job.id AND (fg.lease_expires_at_ms>json_extract($1,'$.now') OR fg.custody_held=1)
-   AND (fg.lease_expires_at_ms<=json_extract($1,'$.now') OR COALESCE(fg.permits_through_ms,0)<=json_extract($1,'$.now')))
+ -- The claim's own source terms, with the job it would preempt left out.
  AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r WHERE r.job_id=job.id AND r.resource_key LIKE 'source_io%'
-  AND (SELECT count(DISTINCT json_array(h.owner_kind,h.work_id,h.fence)) FROM source_io_occupancy h
-   WHERE (h.resource_key=r.resource_key OR (h.resource_key LIKE 'source_io%' AND r.resource_key LIKE 'source_io%'
-    AND (h.resource_key='source_io' OR r.resource_key='source_io'))) AND h.active_occupancy=1
-    AND (h.expires_at_ms>json_extract($1,'$.now') OR h.custody_id IS NOT NULL)
-    AND NOT (h.owner_kind='job' AND h.work_id=current.id AND h.fence=current.fence))>=2)
+  AND ({SOURCE_TERMS}))
  AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r WHERE r.job_id=job.id AND r.resource_key NOT LIKE 'source_io%'
   AND (EXISTS(SELECT 1 FROM background_job_reservations h WHERE h.resource_key=r.resource_key
    AND h.job_id!=current.id AND h.expires_at_ms>json_extract($1,'$.now'))
   OR EXISTS(SELECT 1 FROM analysis_source_reservations h WHERE h.resource_key=r.resource_key AND h.expires_at_ms>json_extract($1,'$.now'))))
-"#.into(),encode(&serde_json::json!({"candidate":candidate_id,"current":current_id,"node":node,"now":now}))?,false,true).await?;
+"#.replace("{SOURCE_TERMS}",&format!("{} OR {}",super::source_leases::foreground_window("r.resource_key","json_extract($1,'$.now')"),super::source_leases::source_holders_except("r.resource_key","json_extract($1,'$.node')","json_extract($1,'$.now')"," AND NOT (held.owner_kind='job' AND held.work_id=current.id)"))),encode(&serde_json::json!({"candidate":candidate_id,"current":current_id,"node":node,"now":now}))?,false,true).await?;
     Ok(!rows.is_empty())
 }
 

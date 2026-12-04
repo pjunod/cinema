@@ -1,7 +1,7 @@
 //! The same source/attempt-fenced title lifecycle on every store backend.
 #[path = "dv_title_probe_provenance.rs"]
 mod probe_provenance;
-use super::{for_each_backend, seed_file};
+use super::{for_each_backend, for_each_fresh_backend, seed_file};
 use plurx_core::{
     domain::{DolbyVisionFacts, MediaFile, ProbeResult},
     scan::dv_title::{DvTitleStats, TitleConstant, PROBE_FIELD},
@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 fn probe() -> ProbeResult {
     ProbeResult {
+        container: Some("mkv".into()),
         video_codec: Some("hevc".into()),
         dolby_vision: DolbyVisionFacts {
             profile: Some(7),
@@ -66,7 +67,7 @@ async fn demand(store: &Arc<dyn Store>, file: i64, scanner: &str) -> TitleDemand
 async fn bound(store: &Arc<dyn Store>, file: i64, scanner: &str) -> TitleDemand {
     let current = demand(store, file, scanner).await;
     store
-        .bind_dv_title_demand(current.probe_revision, scanner)
+        .bind_dv_title_demand(current.probe_revision, scanner, 1, 1_000)
         .await
         .expect("bind installed scanner");
     demand(store, file, scanner).await
@@ -76,6 +77,15 @@ async fn enqueue(
     demand: &TitleDemand,
     scanner: &str,
     now: i64,
+) -> EnqueueOutcome {
+    enqueue_at(store, demand, scanner, now, now).await
+}
+async fn enqueue_at(
+    store: &Arc<dyn Store>,
+    demand: &TitleDemand,
+    scanner: &str,
+    now: i64,
+    not_before: i64,
 ) -> EnqueueOutcome {
     let identity = hex::encode(Sha256::digest(
         serde_json::to_vec(&(
@@ -98,7 +108,7 @@ async fn enqueue(
             },
             dedupe_key: format!("dv-title:{identity}"),
             priority: 0,
-            not_before_ms: now,
+            not_before_ms: not_before,
             now_ms: now,
             request: JobRequest {
                 scope: "dv-title".into(),
@@ -165,6 +175,7 @@ fn publication(
             scanner_digest: scanner.into(),
             stats: stats(),
         },
+        m7: None,
         now_ms: now,
     }
 }
@@ -290,7 +301,7 @@ async fn title_manual_cancel_wins_publication_and_does_not_become_scheduler_yiel
         );
         assert_eq!(
             store
-                .bind_dv_title_demand(demand.probe_revision, &scanner)
+                .bind_dv_title_demand(demand.probe_revision, &scanner, 1, 1_000)
                 .await
                 .expect("idempotent scanner binding"),
             Some(demand.probe_revision),
@@ -311,6 +322,65 @@ async fn title_manual_cancel_wins_publication_and_does_not_become_scheduler_yiel
             demand.probe_revision < demand_for(&store, file.id, &scanner).await,
             "{backend}: explicit reprobe changes generation"
         );
+    })
+    .await;
+}
+
+/// A scanner verdict (`title_scan_refused`) fails the title job once, with
+/// attempts to spare, and closes only that probe revision under that
+/// scanner: a new scanner or a changed file demands the title again.
+#[tokio::test]
+async fn title_scan_refusal_settles_the_demand_until_the_source_or_scanner_changes() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed(&store, "title-refused").await;
+        let (demand, job) = active(&store, file.id, &scanner, 1_000).await;
+        assert!(
+            store
+                .settle_job(SettleJob {
+                    token: job.token.clone().expect("token"),
+                    settlement: JobSettlement::Fail {
+                        error_code: "title_scan_refused".into(),
+                    },
+                    now_ms: 1_001,
+                })
+                .await
+                .expect("verdict"),
+            "{backend}"
+        );
+        let failed = store
+            .background_job(&job.id)
+            .await
+            .expect("job")
+            .expect("job");
+        assert_eq!(failed.state, JobState::Failed, "{backend}");
+        assert!(failed.failed_attempts < failed.attempt_limit, "{backend}");
+        assert_eq!(
+            failed.last_error_code.as_deref(),
+            Some("title_scan_refused")
+        );
+        let open = |scanner: String| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .dv_title_demands(&scanner, 0, 2_000)
+                    .await
+                    .expect("demands")
+                    .into_iter()
+                    .find(|d| d.file_id == file.id)
+            }
+        };
+        assert!(
+            open(scanner.clone()).await.is_none(),
+            "{backend}: the refused revision is not scanned again by the same scanner"
+        );
+        assert!(
+            open("b".repeat(64)).await.is_some(),
+            "{backend}: a new scanner demands the title again"
+        );
+        reprobe(&store, &file).await;
+        let reopened = open(scanner.clone()).await.expect("a changed file reopens");
+        assert!(reopened.probe_revision > demand.probe_revision, "{backend}");
     })
     .await;
 }
@@ -386,12 +456,29 @@ async fn title_reprobe_and_scanner_aba_never_reuse_a_request_or_attach_old_resul
         let scanner_b = "b".repeat(64);
         let file = seed(&store, "title-aba").await;
         let (first, first_job) = active(&store, file.id, &scanner_a, 1_000).await;
-        let second = bound(&store, file.id, &scanner_b).await;
-        let third = bound(&store, file.id, &scanner_a).await;
+        let second = store
+            .bind_dv_title_demand(first.probe_revision, &scanner_b, 2, 1_001)
+            .await
+            .expect("bind successor")
+            .expect("successor revision");
+        assert_eq!(
+            store
+                .bind_dv_title_demand(second, &scanner_a, 1, 1_002)
+                .await
+                .expect("refuse downgrade"),
+            None,
+            "{backend}: the old A cannot reclaim its binding"
+        );
+        let third_revision = store
+            .bind_dv_title_demand(second, &scanner_a, 3, 1_002)
+            .await
+            .expect("bind a new release with A's bytes")
+            .expect("third revision");
+        let third = demand(&store, file.id, &scanner_a).await;
+        assert_eq!(third.probe_revision, third_revision);
         assert!(
-            first.probe_revision < second.probe_revision
-                && second.probe_revision < third.probe_revision,
-            "{backend}: scanner A->B->A needs monotonic generations"
+            first.probe_revision < second && second < third.probe_revision,
+            "{backend}: revisions increase even when scanner bytes repeat"
         );
         assert!(matches!(
             store
@@ -530,7 +617,7 @@ async fn title_demand_and_manual_cancel_suppression_survive_store_reopen() {
         .is_empty());
     assert_eq!(
         store
-            .bind_dv_title_demand(current.probe_revision, &scanner)
+            .bind_dv_title_demand(current.probe_revision, &scanner, 1, 1_000)
             .await
             .expect("same scanner"),
         Some(current.probe_revision)
@@ -543,12 +630,198 @@ async fn title_demand_and_manual_cancel_suppression_survive_store_reopen() {
 }
 
 #[tokio::test]
+async fn admin_title_priority_preserves_retry_timing_and_selects_the_exact_job() {
+    for_each_fresh_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let ordinary = seed(&store, "ordinary-title").await;
+        let expedited = seed(&store, "expedited-title").await;
+        let normal_demand = bound(&store, ordinary.id, &scanner).await;
+        let demand = bound(&store, expedited.id, &scanner).await;
+        assert!(matches!(
+            enqueue(&store, &normal_demand, &scanner, 1_001).await,
+            EnqueueOutcome::Accepted { .. }
+        ));
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue_at(&store, &demand, &scanner, 1_002, 2_000).await
+        else {
+            panic!("{backend}: expected queued title");
+        };
+        let baseline = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_500)
+            .await
+            .expect("promote"));
+        assert_eq!(
+            store
+                .enhancement_job_priority(&job_id)
+                .await
+                .expect("read preference"),
+            Some(true)
+        );
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_600)
+            .await
+            .expect("repeat"));
+        let promoted = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert_eq!(promoted.priority, baseline.priority);
+        assert_eq!(promoted.revision, baseline.revision);
+        assert_eq!(promoted.updated_at_ms, baseline.updated_at_ms);
+        assert_eq!(promoted.not_before_ms, 2_000);
+        assert_eq!(promoted.failed_attempts, 0);
+        assert!(promoted.token.is_none());
+        assert!(store
+            .prioritized_enhancement_jobs("title-node", "", 1_999)
+            .await
+            .expect("priority page")
+            .is_empty());
+        assert_eq!(
+            store
+                .prioritized_enhancement_jobs("title-node", "", 2_000)
+                .await
+                .expect("priority page"),
+            vec![PrioritizedEnhancementJob {
+                id: job_id.clone(),
+                file_id: expedited.id,
+                kind: JobKind::DvTitleScan
+            }]
+        );
+        assert!(store
+            .prioritized_enhancement_jobs("title-node", &job_id, 2_000)
+            .await
+            .expect("past priority job")
+            .is_empty());
+        let running = claim(&store, &job_id, 2_000).await;
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 2_001)
+            .await
+            .expect("repeat after claim"));
+        let after_claim = store
+            .background_job(&job_id)
+            .await
+            .expect("job lookup")
+            .expect("job");
+        assert_eq!(after_claim.priority, baseline.priority);
+        assert_eq!(after_claim.revision, running.revision);
+        assert_eq!(after_claim.token, running.token);
+    })
+    .await;
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
+#[tokio::test]
+async fn queued_title_remains_visible_before_replica_priority_schema_arrives() {
+    let _case = super::HIQLITE_CASE.lock().await;
+    let cluster = super::ContractCluster::start().await;
+    let store: Arc<dyn Store> = Arc::new(super::open_contract_hiqlite_store(&cluster).await);
+    let scanner = "a".repeat(64);
+    let file = seed(&store, "title-priority-rollout").await;
+    let demand = bound(&store, file.id, &scanner).await;
+    let EnqueueOutcome::Accepted { job_id, .. } = enqueue(&store, &demand, &scanner, 1_001).await
+    else {
+        panic!("expected queued title");
+    };
+    let client = super::Client::remote(
+        cluster.addresses.clone(),
+        true,
+        true,
+        super::CONTRACT_API_SECRET.to_owned(),
+        false,
+        None,
+    )
+    .await
+    .expect("connect isolated reader");
+    // Recreate the preceding additive catalogue on this disposable cluster.
+    client
+        .execute(
+            "DROP TABLE background_job_admin_priorities",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("preference table removed");
+    let reader = super::HiqliteAuthStore::open(
+        client,
+        &cluster._root.path().join("priority-reader-telemetry.db"),
+    )
+    .await
+    .expect("open without schema migrations");
+    assert!(reader
+        .background_job(&job_id)
+        .await
+        .expect("job lookup")
+        .is_some());
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read capability"),
+        None
+    );
+    assert!(!reader
+        .prioritize_enhancement_job(&job_id, 1_002)
+        .await
+        .expect("prioritize unavailable"));
+    assert!(reader
+        .prioritized_enhancement_jobs("title-node", "", 1_002)
+        .await
+        .expect("priority poll")
+        .is_empty());
+
+    let _voter = super::open_contract_hiqlite_store(&cluster).await;
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read capability after migration"),
+        Some(false)
+    );
+    assert!(reader
+        .prioritize_enhancement_job(&job_id, 1_003)
+        .await
+        .expect("prioritize available"));
+    assert_eq!(
+        reader
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read marked preference"),
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn title_priority_observation_requires_live_higher_priority_same_node_work() {
     use plurx_core::store::background_jobs_probe::{generation, ProbeCoordinator};
-    for_each_backend(|store, backend| async move {
+    for_each_fresh_backend(|store, backend| async move {
+        // One background reader per node beside the live slot: the numbers this
+        // contract was written against.
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("source readers per root");
         let scanner = "a".repeat(64);
         let file = seed(&store, "title-priority").await;
-        let (_, title) = active(&store, file.id, &scanner, 1_000).await;
+        let demand = bound(&store, file.id, &scanner).await;
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue(&store, &demand, &scanner, 1_000).await
+        else {
+            panic!("{backend}: expected queued title");
+        };
+        assert!(store
+            .prioritize_enhancement_job(&job_id, 1_000)
+            .await
+            .expect("prioritize the queued job"));
+        let title = claim(&store, &job_id, 1_000).await;
+        assert_eq!(
+            title.priority, 0,
+            "{backend}: scheduling preference leaves running priority intact"
+        );
         let plurx_core::cluster::coordination::LeaseClaim::Acquired(lease) = store
             .acquire_lease("repair:probe", "coordinator", 1_000, 60_000)
             .await
@@ -887,7 +1160,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
             .is_empty());
         assert!(
             store
-                .request_dv_fel_requalification(file.id, &q::requalify_binding(&scanner, &identity))
+                .request_dv_fel_requalification(file.id, &scanner, 1)
                 .await
                 .expect("requalify"),
             "{backend}"
@@ -899,7 +1172,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_requalification_reruns_the
         let (attempt, attempt_job) = active(&store, file.id, &scanner, 3_000).await;
         assert!(
             !store
-                .request_dv_fel_requalification(file.id, &q::requalify_binding(&scanner, &identity))
+                .request_dv_fel_requalification(file.id, &scanner, 1)
                 .await
                 .expect("requalify during a scan"),
             "{backend}"
@@ -941,6 +1214,7 @@ fn analysis(file: &MediaFile, scanner: &str) -> AnalysisTitleOutput {
         source_size: file.size,
         source_mtime: file.mtime,
         scanner_digest: scanner.into(),
+        scanner_generation: 1,
         stats: stats(),
     }
 }
@@ -1002,7 +1276,7 @@ async fn analysis_title_aggregate_is_fenced_to_source_scanner_and_generation() {
         );
         assert_eq!(
             store
-                .bind_dv_title_demand(open.probe_revision, &scanner)
+                .bind_dv_title_demand(open.probe_revision, &scanner, 1, 1_000)
                 .await
                 .expect("rebind"),
             Some(open.probe_revision),
@@ -1014,49 +1288,91 @@ async fn analysis_title_aggregate_is_fenced_to_source_scanner_and_generation() {
             "{backend}"
         );
 
-        // Another scanner rotates the generation away with its aggregate.
+        // Equal generations cannot select different scanner digests.
         let other = "b".repeat(64);
+        assert_eq!(
+            store
+                .bind_dv_title_demand(open.probe_revision, &other, 1, 1_000)
+                .await
+                .expect("conflicting bind"),
+            None,
+            "{backend}"
+        );
+
+        // The successor rotates demand while retaining the published aggregate.
         let rotated = store
-            .bind_dv_title_demand(open.probe_revision, &other)
+            .bind_dv_title_demand(open.probe_revision, &other, 2, 1_000)
             .await
             .expect("rotate")
             .expect("rotated");
         assert_ne!(rotated, open.probe_revision, "{backend}");
-        assert_eq!(stored_aggregate(&store, file.id).await, None, "{backend}");
+        assert_eq!(
+            stored_aggregate(&store, file.id).await,
+            Some(stats()),
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .bind_dv_title_demand(rotated, &scanner, 1, 1_000)
+                .await
+                .expect("old worker"),
+            None,
+            "{backend}"
+        );
+        assert!(!demand(&store, file.id, &other).await.aggregate_current);
+        assert!(store
+            .dv_title_demand_for_file(&scanner, 1, file.id, 1_000)
+            .await
+            .expect("old worker discovery")
+            .is_none());
+        assert_eq!(
+            store
+                .publish_dv_title_from_analysis(analysis(&file, &scanner))
+                .await
+                .expect("old analysis worker"),
+            AnalysisTitleOutcome::NoDemand,
+            "{backend}"
+        );
 
         // That scanner's queued job keeps its generation: the pass does not
         // rotate it away, and the job publishes its own answer.
         let other_demand = demand(&store, file.id, &other).await;
-        assert!(matches!(
-            enqueue(&store, &other_demand, &other, 4_000).await,
-            EnqueueOutcome::Accepted { .. }
-        ));
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue(&store, &other_demand, &other, 4_000).await
+        else {
+            panic!("successor demand must enqueue");
+        };
         assert_eq!(
             store
-                .publish_dv_title_from_analysis(analysis(&file, &scanner))
+                .publish_dv_title_from_analysis(AnalysisTitleOutput {
+                    scanner_generation: 3,
+                    ..analysis(&file, &scanner)
+                })
                 .await
                 .expect("busy"),
             AnalysisTitleOutcome::Busy,
             "{backend}"
         );
         assert_eq!(
-            demand(&store, file.id, &scanner).await.probe_revision,
-            rotated,
-            "{backend}: not rotated"
+            demand(&store, file.id, &other).await.probe_revision,
+            rotated
         );
 
-        // A job's completed answer for this scanner is not replaced.
-        let (job_demand, job) = active(&store, file.id, &scanner, 5_000).await;
+        // The successor replaces the retained aggregate and settles the demand.
+        let job = claim(&store, &job_id, 4_001).await;
         assert!(matches!(
             store
-                .publish_dv_title_job(publication(&job_demand, &job, &scanner, 5_001))
+                .publish_dv_title_job(publication(&other_demand, &job, &other, 4_002))
                 .await
                 .expect("job publication"),
             JobPublishOutcome::Published { .. }
         ));
         assert_eq!(
             store
-                .publish_dv_title_from_analysis(analysis(&file, &scanner))
+                .publish_dv_title_from_analysis(AnalysisTitleOutput {
+                    scanner_generation: 2,
+                    ..analysis(&file, &other)
+                })
                 .await
                 .expect("settled"),
             AnalysisTitleOutcome::Current,
@@ -1181,7 +1497,7 @@ async fn fel_recipe_variants_preserve_peers_and_late_requests_reopen_the_title_o
             q::VerdictState::Current(_)
         ));
         assert!(store.attach_dv_title_viewer(TitleViewerRequest {
-            file_id:id,viewer:"late-exact-viewer".into(),request:second.clone(),scanner_digest:scanner.clone(),
+            file_id:id,viewer:"late-exact-viewer".into(),request:second.clone(),scanner_digest:scanner.clone(),scanner_generation:1,
             deadline_ms:60_000,now_ms:1007,
         }).await.expect("late exact viewer"));
         assert!(matches!(
@@ -1437,8 +1753,17 @@ async fn title_expired_unbounded_cancelled_and_stale_playback_do_not_promote() {
                         .expect("replace source");
                 }
                 "scanner" => {
+                    let successor = "c".repeat(64);
+                    assert_eq!(
+                        store
+                            .bind_dv_title_demand(requested.probe_revision, &successor, 2, 1_001)
+                            .await
+                            .expect("live viewer fences rotation"),
+                        None,
+                        "{backend}"
+                    );
                     store
-                        .bind_dv_title_demand(requested.probe_revision, &"c".repeat(64))
+                        .bind_dv_title_demand(requested.probe_revision, &successor, 2, 5_000)
                         .await
                         .expect("replace scanner generation");
                 }
@@ -1555,7 +1880,7 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
             .await
             .expect("retain recipe with no active viewer"));
         use plurx_core::store::background_jobs_resources::{
-            BackgroundSourceOwner, BackgroundSourceRegistration, SOURCE_AUTHORITY_REAP_GRACE_MS,
+            BackgroundSourceOwner, BackgroundSourceRegistration, SOURCE_LEASE_GRACE_MS,
         };
         let token = old.token.clone().expect("claim");
         let expiry = token.lease_expires_ms;
@@ -1564,12 +1889,8 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
             .await
             .expect("register source")
         else {
-            panic!("expected charged source custody on {backend}")
+            panic!("expected charged source lease on {backend}")
         };
-        assert!(store
-            .activate_background_source_custody(custody.clone(), uuid::Uuid::new_v4().to_string())
-            .await
-            .expect("activate reader"));
         for (now, expired) in [(expiry - 1, false), (expiry, true)] {
             let counts = store.job_counts(now).await.expect("counts");
             let row = counts
@@ -1593,7 +1914,10 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
                 "{backend}"
             );
         }
-        let contend = store
+        // The replacement takes the job over at a new fence at once; the old
+        // fence's lease is not deleted and keeps charging every other reader
+        // through its grace, and the old worker loses publication by fence.
+        let takeover = store
             .claim_job(ClaimJob {
                 job_id: old.id.clone(),
                 expected_revision: old.revision,
@@ -1606,11 +1930,24 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
                 dispatched_at_ms: expiry,
             })
             .await
-            .expect("attempt replacement while physical reader is still charged");
-        assert!(
-            matches!(contend, ClaimOutcome::Contended),
-            "{backend}: {contend:?}"
-        );
+            .expect("replacement claim at expiry");
+        let ClaimOutcome::Claimed { job: current } = takeover else {
+            panic!("{backend}: replacement takes the expired attempt over: {takeover:?}")
+        };
+        // The expired-lease sweep does not revoke the replacement: it reaches
+        // only a lease expired by its grace, and the old fence's lease is no
+        // longer the job's.
+        store
+            .requeue_expired_running_jobs(expiry + SOURCE_LEASE_GRACE_MS)
+            .await
+            .expect("sweep after the takeover");
+        let live = store
+            .background_job(&old.id)
+            .await
+            .expect("job")
+            .expect("job");
+        assert_eq!(live.state, JobState::Running, "{backend}");
+        assert_eq!(live.revision, current.revision, "{backend}");
         assert!(store
             .resolve_background_source_custody(custody.clone())
             .await
@@ -1655,11 +1992,23 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
         };
         assert!(
             claim_analysis(expiry).await.is_none(),
-            "{backend}: analysis must leave the second reader to playback"
+            "{backend}: the old reader stays charged, so analysis leaves the live slot to playback"
         );
-        let recovered_at = expiry + SOURCE_AUTHORITY_REAP_GRACE_MS;
+        assert!(store
+            .settle_job(SettleJob {
+                token: current.token.expect("new token"),
+                settlement: JobSettlement::Yield {
+                    error_code: Some("title_interrupted".into()),
+                    not_before_ms: expiry + 2,
+                    checkpoint: None,
+                },
+                now_ms: expiry + 1,
+            })
+            .await
+            .expect("new owner can settle"));
+        let recovered_at = expiry + SOURCE_LEASE_GRACE_MS;
         store
-            .reap_settled_source_custody(recovered_at)
+            .reap_expired_source_leases(recovered_at)
             .await
             .expect("normal bounded sweep");
         assert!(store
@@ -1667,7 +2016,6 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
             .await
             .expect("observe release")
             .is_none());
-        let current = claim(&store, &old.id, recovered_at).await;
         assert!(current.fence > old.fence, "{backend}");
         let attempts = store.job_attempts(&old.id).await.expect("attempts");
         assert_eq!(attempts.len(), 2, "{backend}");
@@ -1681,18 +2029,6 @@ async fn title_maintenance_rediscovers_expired_fel_attempt_and_fences_old_worker
                 .expect("late publication"),
             JobPublishOutcome::LostOwnership
         ));
-        assert!(store
-            .settle_job(SettleJob {
-                token: current.token.expect("new token"),
-                settlement: JobSettlement::Yield {
-                    error_code: Some("title_interrupted".into()),
-                    not_before_ms: recovered_at + 2,
-                    checkpoint: None,
-                },
-                now_ms: recovered_at + 1,
-            })
-            .await
-            .expect("new owner can settle"));
         assert_eq!(
             claim_analysis(recovered_at + 2)
                 .await
@@ -1725,6 +2061,7 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             node: "title-node".into(),
             scanner_digest: scanner.clone(),
             request: recipe.clone(),
+            measure_if_missing: false,
             now_ms,
             deadline_ms: now_ms + 120_000,
         };
@@ -1769,8 +2106,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
         let original = store
             .get_file_probe_json(file.id)
             .await
-            .expect("read source probe")
-            .expect("source probe exists");
+            .expect("read the existing file probe")
+            .expect("the file has its original probe");
         let mut stale = request(1_004);
         stale.request = q::FelRecipeRequest::new(
             recipe.backend_identity.clone(),
@@ -1812,8 +2149,8 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
         let queued = store
             .background_job(&id)
             .await
-            .expect("read background job")
-            .expect("background job exists");
+            .expect("read the requeued title job")
+            .expect("the original title job remains queued");
         assert_eq!(queued.state, JobState::Queued);
         let wrong_node = store
             .claim_job(ClaimJob {
@@ -1842,11 +2179,71 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
             .request_dv_fel_head(request(2_000))
             .await
             .expect("rebuild after restart"));
-        let later = demand(&store, file.id, &scanner).await;
+        let later = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, 2_000)
+            .await
+            .expect("look up the warm target independent of the cursor")
+            .expect("existing head episode");
         assert_ne!(later.active_job_id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            later.fel_head_recipe.as_deref(),
+            Some(recipe.identity.as_str())
+        );
         assert_eq!(later.probe_revision, settled.probe_revision);
         assert_eq!(later.probe_json, original);
         assert!(q::pending_recipes(&later.probe_json, file.size, file.mtime).is_empty());
+        let later_job = later.active_job_id.expect("later head episode");
+        let worker = claim(&store, &later_job, 2_001).await;
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&settled, &worker, &scanner, 2_002))
+                .await
+                .expect("settle head"),
+            JobPublishOutcome::Published { .. }
+        ));
+
+        // A changed backend must measure its exact recipe in the same generation.
+        let mut refresh = request(2_004);
+        refresh.measure_if_missing = true;
+        refresh.request = q::FelRecipeRequest::new(
+            "d".repeat(64),
+            file.size,
+            file.mtime,
+            recipe.envelope,
+            recipe.output,
+        );
+        assert_ne!(recipe.identity, refresh.request.identity);
+        assert!(store
+            .request_dv_fel_head(refresh.clone())
+            .await
+            .expect("stale backend refresh"));
+        assert!(!store
+            .request_dv_fel_head(refresh.clone())
+            .await
+            .expect("deduplicated refresh"));
+        let pending = store
+            .dv_title_demand_for_file(&scanner, 1, file.id, 2_005)
+            .await
+            .expect("read prewarm demand")
+            .expect("queued refresh");
+        assert_eq!(pending.probe_revision, settled.probe_revision);
+        assert_eq!(
+            pending.probe_json, original,
+            "title aggregate and old verdict remain intact"
+        );
+        assert_eq!(
+            pending.fel_head_recipe.as_deref(),
+            Some(refresh.request.identity.as_str())
+        );
+        assert!(matches!(
+            q::verdict_state(
+                Some(&pending.probe_json),
+                file.size,
+                file.mtime,
+                &refresh.request.identity,
+            ),
+            q::VerdictState::Missing
+        ));
     })
     .await;
 }
@@ -1913,6 +2310,7 @@ async fn title_viewer_bootstraps_current_work_and_keeps_recipe_interest_exact() 
             viewer: "viewer".into(),
             request,
             scanner_digest: scanner.clone(),
+            scanner_generation: 1,
             deadline_ms: now + 60_000,
             now_ms: now,
         };
@@ -2042,18 +2440,18 @@ async fn failed_title_revisit_leaves_the_next_discovery_turn_available() {
         let new = seed(&store, "title-after-error").await;
         let mut cursor = TitleMaintenanceCursor::default();
         let (rows, after) = cursor
-            .next_page(store.as_ref(), &scanner, 1000)
+            .next_page(store.as_ref(), &scanner, 1, 1000)
             .await
             .expect("discovery");
         assert_eq!(rows[0].file_id, old.id, "{backend}");
         *after = rows[0].probe_revision;
         // Make just the revisit read fail, before it can return or advance a row.
         assert!(cursor
-            .next_page(store.as_ref(), "invalid scanner", 1001)
+            .next_page(store.as_ref(), "invalid scanner", 1, 1001)
             .await
             .is_err());
         let (rows, after) = cursor
-            .next_page(store.as_ref(), &scanner, 1002)
+            .next_page(store.as_ref(), &scanner, 1, 1002)
             .await
             .expect("next turn");
         assert_eq!(
@@ -2062,17 +2460,17 @@ async fn failed_title_revisit_leaves_the_next_discovery_turn_available() {
         );
         *after = rows[0].probe_revision;
         let (rows, after) = cursor
-            .next_page(store.as_ref(), &scanner, 1003)
+            .next_page(store.as_ref(), &scanner, 1, 1003)
             .await
             .expect("historical turn");
         assert_eq!(rows[0].file_id, old.id, "{backend}");
         *after = rows[0].probe_revision;
         assert!(cursor
-            .next_page(store.as_ref(), "invalid scanner", 1004)
+            .next_page(store.as_ref(), "invalid scanner", 1, 1004)
             .await
             .is_err());
         let (rows, _) = cursor
-            .next_page(store.as_ref(), &scanner, 1005)
+            .next_page(store.as_ref(), &scanner, 1, 1005)
             .await
             .expect("retry historical work");
         assert_eq!(
@@ -2088,6 +2486,10 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
     use plurx_core::store::background_jobs_resources::StorageDomainMapping;
 
     for_each_backend(|store, backend| async move {
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one maintenance reader per root");
         let scanner = "a".repeat(64);
         let old = seed(&store, "title-oldest").await;
         let (_, independent_id) = seed_file(&store, "title-independent").await;
@@ -2143,7 +2545,7 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
         // A permanently blocked prefix must leave a discovery turn for the next disk.
         for _ in 0..2 {
             let (rows, after) = cursor
-                .next_page(store.as_ref(), &scanner, 1_003)
+                .next_page(store.as_ref(), &scanner, 1, 1_003)
                 .await
                 .expect("page");
             assert_eq!(rows.len(), 128, "{backend}");
@@ -2176,14 +2578,14 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
             *after = rows.last().expect("full page").probe_revision;
         }
         let (rows, after) = cursor
-            .next_page(store.as_ref(), &scanner, 1_004)
+            .next_page(store.as_ref(), &scanner, 1, 1_004)
             .await
             .expect("next disk");
         let free = rows.first().expect("disjoint title");
         assert_eq!(free.file_id, independent.id, "{backend}");
         *after = free.probe_revision;
         store
-            .bind_dv_title_demand(free.probe_revision, &scanner)
+            .bind_dv_title_demand(free.probe_revision, &scanner, 1, 1_000)
             .await
             .expect("bind independent");
         let EnqueueOutcome::Accepted {
@@ -2212,7 +2614,7 @@ async fn maintenance_revisits_the_oldest_released_source_while_new_titles_arrive
             .await
             .expect("new demand keeps the forward walk nonempty");
         let (rows, after) = cursor
-            .next_page(store.as_ref(), &scanner, 1_006)
+            .next_page(store.as_ref(), &scanner, 1, 1_006)
             .await
             .expect("revisit released disk");
         let revisited = rows.first().expect("old demand");
@@ -2262,7 +2664,7 @@ async fn title_live_paging_reaches_after_full_page_and_direct_own_interest() {
                 .find(|demand| demand.file_id == id)
                 .expect("new source follows the setup cursor");
             store
-                .bind_dv_title_demand(current.probe_revision, &scanner)
+                .bind_dv_title_demand(current.probe_revision, &scanner, 1, 1_000)
                 .await
                 .expect("bind fixture scanner")
                 .expect("current fixture generation");
@@ -2395,6 +2797,7 @@ async fn title_terminal_episode_new_recipe_bootstraps_a_new_job() {
             viewer: "viewer".into(),
             request,
             scanner_digest: scanner.clone(),
+            scanner_generation: 1,
             deadline_ms: now + 60_000,
             now_ms: now,
         };
@@ -2465,6 +2868,7 @@ async fn title_manual_cancellation_suppresses_same_viewer_renewal_until_new_inte
             viewer: name.into(),
             request: recipe.clone(),
             scanner_digest: scanner.clone(),
+            scanner_generation: 1,
             deadline_ms: now + 60_000,
             now_ms: now,
         };
@@ -2519,6 +2923,1240 @@ async fn title_manual_cancellation_suppresses_same_viewer_renewal_until_new_inte
                 .active_job_id
                 .as_deref(),
             Some(id.as_str())
+        );
+    })
+    .await;
+}
+
+fn m7_receipt(
+    demand: &TitleDemand,
+    scanner: &str,
+    probe: &plurx_core::transcode::dv_m7_receipt::M7SourceProbe,
+    experiment: u8,
+) -> plurx_core::transcode::dv_m7_receipt::M7Receipt {
+    use plurx_core::transcode::{
+        dv_m7_receipt::{CalibrationWindow, M7Binding, M7Receipt, WindowBinding, MODEL_VERSION},
+        dv_m7_scoring::{
+            aggregation::{Aggregator, FrozenMargin, WindowShape, AGGREGATION_REVISION},
+            ModelSampleScore, SCORING_REVISION,
+        },
+        dv_refit::FIT_VERSION,
+        Rational,
+    };
+    let clock = Rational::new(1, 1_000).expect("clock");
+    let binding = M7Binding {
+        file_id: demand.file_id,
+        source_size: demand.source_size,
+        source_mtime: demand.source_mtime,
+        probe_revision: demand.probe_revision,
+        source_sha256: [1; 32],
+        held_source_version: "attested-source".into(),
+        probe_sha256: probe.sha256(),
+        scanner_digest: scanner.into(),
+        renderer_digest: "b".repeat(64),
+        scorer_sha256: [2; 32],
+        model_version: MODEL_VERSION.into(),
+        scoring_revision: SCORING_REVISION,
+        aggregation_revision: AGGREGATION_REVISION,
+        protocol_sha256: [3; 32],
+        recipe_sha256: [experiment; 32],
+        fit_method: FIT_VERSION.into(),
+        fit_table_sha256: [4; 32],
+        calibration: vec![CalibrationWindow {
+            first_ordinal: 0,
+            last_ordinal: 0,
+            first_pts: 0,
+            end_pts: 1,
+            time_base: clock,
+            receipt_sha256: [5; 32],
+        }],
+        margin: 0.12345678901234567,
+        windows: vec![WindowBinding {
+            first_ordinal: 1,
+            last_ordinal: 1,
+            first_pts: 1,
+            end_pts: 2,
+            time_base: clock,
+            frames: 1,
+            sites_per_frame: 2,
+            source_census_sha256: [6; 32],
+            candidate_census_sha256: [7; 32],
+            authored_crop_sha256: [8; 32],
+            encoder_sha256: [9; 32],
+            encoded_sha256: [10; 32],
+            authored_sha256: [11; 32],
+            authoring_receipt_sha256: [12; 32],
+            source_vcl_sha256: [13; 32],
+            whole_publication_sha256: [14; 32],
+            whole_readback_sha256: [15; 32],
+            whole_rpu_sha256: [16; 32],
+            seek_publication_sha256: [17; 32],
+            seek_readback_sha256: [18; 32],
+            seek_rpu_sha256: [19; 32],
+        }],
+    };
+    let scratch = tempfile::tempdir().expect("scratch");
+    let plan = [WindowShape {
+        frames: 1,
+        sites_per_frame: 2,
+    }];
+    let mut aggregate = Aggregator::new(
+        scratch.path(),
+        &plan,
+        FrozenMargin::new(binding.margin).expect("margin"),
+        Aggregator::required_spill_bytes(&plan).expect("bound"),
+    )
+    .expect("aggregator");
+    let sample = |nits| {
+        [ModelSampleScore {
+            reference_luminance_nits: nits,
+            served_fplus_delta_e_itp: 10.123456789012345,
+            candidate_delta_e_itp: if experiment == 1 { 12.34 } else { 2.34 },
+        }; 4]
+    };
+    aggregate
+        .push_frame(
+            &[
+                sample(0.02),
+                sample(if experiment == 2 { 0.03 } else { 0.5 }),
+            ],
+            || false,
+        )
+        .expect("score");
+    let report = aggregate.finish(|| false).expect("report");
+    let mut raw = Vec::new();
+    let receipt = M7Receipt::from_report(binding, 1_000 + i64::from(experiment), &report, &mut raw)
+        .expect("receipt");
+    assert_eq!(
+        receipt.report_sha256(),
+        <[u8; 32]>::from(Sha256::digest(&raw))
+    );
+    receipt
+}
+
+#[tokio::test]
+async fn m7_receipts_are_fenced_bounded_and_nonterminal_on_each_backend() {
+    use plurx_core::{
+        store::dv_m7_receipts::RecordM7Receipt,
+        transcode::{
+            dv_m7_receipt::{M7SourceProbe, PROBE_KEY as M7_KEY},
+            dv_m7_scoring::aggregation::Disposition,
+        },
+    };
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed(&store, "title-m7").await;
+        let (demand, job) = active(&store, file.id, &scanner, 1_000).await;
+        let source = M7SourceProbe::from_probe_json(&demand.probe_json).expect("source probe");
+        let token = job.token.clone().expect("live claim");
+        let record = |receipt, source_probe, token: JobToken, now_ms| RecordM7Receipt {
+            token,
+            source_probe,
+            receipt,
+            now_ms,
+        };
+        let rejected = m7_receipt(&demand, &scanner, &source, 1);
+        let uncertain = m7_receipt(&demand, &scanner, &source, 2);
+        assert_eq!(rejected.disposition(), Disposition::Refused);
+        assert_eq!(uncertain.disposition(), Disposition::Inconclusive);
+
+        let mut stale_token = token.clone();
+        stale_token.revision += 1;
+        assert!(!store
+            .record_dv_m7_receipt(record(rejected.clone(), source.clone(), stale_token, 1_001,))
+            .await
+            .expect("lost revision"));
+        assert!(!store
+            .record_dv_m7_receipt(record(
+                rejected.clone(),
+                source.clone(),
+                token.clone(),
+                token.lease_expires_ms,
+            ))
+            .await
+            .expect("expired lease"));
+
+        let unrelated = M7SourceProbe::from_probe_json(
+            r#"{"streams":[{"index":0,"codec_type":"video","color_primaries":"bt2020"}]}"#,
+        )
+        .expect("different source contents");
+        let receipt = m7_receipt(&demand, &scanner, &unrelated, 3);
+        assert!(!store
+            .record_dv_m7_receipt(record(receipt, unrelated, token.clone(), 1_003,))
+            .await
+            .expect("source facts changed"));
+
+        for receipt in [&rejected, &rejected, &uncertain] {
+            assert!(
+                store
+                    .record_dv_m7_receipt(record(
+                        receipt.clone(),
+                        source.clone(),
+                        token.clone(),
+                        1_002,
+                    ))
+                    .await
+                    .expect("payload recorded"),
+                "{backend}"
+            );
+            let exact = store
+                .dv_m7_receipt(receipt.binding(), &source)
+                .await
+                .expect("lookup")
+                .expect("exact receipt");
+            assert_eq!(exact.disposition(), receipt.disposition());
+            assert_eq!(exact.report_sha256(), receipt.report_sha256());
+        }
+        let mut changed = uncertain.binding().clone();
+        changed.windows[0].seek_readback_sha256 = [200; 32];
+        assert!(store
+            .dv_m7_receipt(&changed, &source)
+            .await
+            .expect("lookup")
+            .is_none());
+        changed = uncertain.binding().clone();
+        changed.source_sha256 = [201; 32];
+        assert!(store
+            .dv_m7_receipt(&changed, &source)
+            .await
+            .expect("lookup")
+            .is_none());
+        changed = uncertain.binding().clone();
+        changed.margin += 0.001;
+        assert!(store
+            .dv_m7_receipt(&changed, &source)
+            .await
+            .expect("lookup")
+            .is_none());
+
+        for experiment in 3..=9 {
+            let receipt = m7_receipt(&demand, &scanner, &source, experiment);
+            assert!(store
+                .record_dv_m7_receipt(record(receipt, source.clone(), token.clone(), 1_020,))
+                .await
+                .expect("record an independent measurement"));
+        }
+        assert!(store
+            .dv_m7_receipt(rejected.binding(), &source)
+            .await
+            .expect("lookup")
+            .is_none());
+        assert!(store
+            .dv_m7_receipt(uncertain.binding(), &source)
+            .await
+            .expect("lookup")
+            .is_some());
+        let raw = store
+            .get_file_probe_json(file.id)
+            .await
+            .expect("read")
+            .expect("source");
+        let document: serde_json::Value = serde_json::from_str(&raw).expect("stored JSON");
+        assert_eq!(document[M7_KEY].as_object().expect("measurements").len(), 8);
+        assert_eq!(
+            M7SourceProbe::from_probe_json(&raw)
+                .expect("same source")
+                .sha256(),
+            source.sha256()
+        );
+        let live = store
+            .background_job(&job.id)
+            .await
+            .expect("job")
+            .expect("running");
+        assert_eq!(live.state, JobState::Running);
+        assert_eq!(live.token.expect("held token").revision, token.revision);
+        let waiters = store
+            .job_waiters(WaiterQuery {
+                job_id: job.id.clone(),
+                after: None,
+                limit: 20,
+            })
+            .await
+            .expect("maintenance waiter");
+        assert!(waiters
+            .waiters
+            .iter()
+            .any(|waiter| waiter.consumer_kind == "dv_title_scan" && waiter.state == "pending"));
+
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&demand, &job, &scanner, 1_021))
+                .await
+                .expect("ordinary title can still publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        assert!(store
+            .dv_m7_receipt(uncertain.binding(), &source)
+            .await
+            .expect("after title publish")
+            .is_some());
+        assert!(!store
+            .record_dv_m7_receipt(record(uncertain.clone(), source.clone(), token, 1_022,))
+            .await
+            .expect("settled claim fenced"));
+        reprobe(&store, &file).await;
+        assert!(store
+            .dv_m7_receipt(uncertain.binding(), &source)
+            .await
+            .expect("after reprobe")
+            .is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::unwrap_used,
+    reason = "fixture setup and assertions intentionally stop at the first invalid store result"
+)]
+#[expect(
+    clippy::cloned_ref_to_slice_refs,
+    reason = "the assertion compares the owned journal vector against an owned fixture slot"
+)]
+async fn m7_candidate_slots_survive_reprobe_duplicate_catalogue_ids_and_owner_change() {
+    use plurx_core::{
+        store::dv_m7_attempts::{
+            M7CandidateAnchor, M7CandidateAuthority, M7CandidateIntent, M7CandidatePlan,
+            M7CandidateReservation, M7CandidateScope,
+        },
+        transcode::dv_m7_receipt::M7SourceProbe,
+    };
+    for_each_backend(|store, backend| async move {
+        let digest = [31; 32];
+        let scanner = "a".repeat(64);
+        let old = seed(&store, "m7-replicated-old").await;
+        let mut fel_probe = probe();
+        fel_probe.dolby_vision.el_present = Some(true);
+        store
+            .upsert_file(
+                old.item_id,
+                old.path.to_str().unwrap(),
+                old.size,
+                old.mtime,
+                &fel_probe,
+            )
+            .await
+            .unwrap();
+        let alias = seed(&store, "m7-replicated-alias").await;
+        assert_ne!(old.id, alias.id);
+        let authority =
+            |demand: &TitleDemand, token: JobToken, scanner: &str, now_ms| M7CandidateAuthority {
+                token,
+                source_probe: M7SourceProbe::from_probe_json(&demand.probe_json).unwrap(),
+                scope: M7CandidateScope {
+                    file_id: demand.file_id,
+                    source_size: demand.source_size,
+                    source_mtime: demand.source_mtime,
+                    probe_revision: demand.probe_revision,
+                    scanner_digest: scanner.into(),
+                    source_sha256: digest,
+                },
+                now_ms,
+            };
+        let plan = M7CandidatePlan {
+            protocol_sha256: [32; 32],
+            recipe_sha256: [33; 32],
+            maximum_attempts: 4,
+        };
+        let intent = |slot, binding| M7CandidateIntent {
+            source_sha256: digest,
+            protocol_sha256: plan.protocol_sha256,
+            recipe_sha256: plan.recipe_sha256,
+            binding_sha256: [binding; 32],
+            slot,
+            target_kbps: 90_000 + u32::from(slot),
+            maximum_attempts: plan.maximum_attempts,
+        };
+        let (demand, job) = active(&store, old.id, &scanner, 1000).await;
+        let owner_a = authority(&demand, job.token.unwrap(), &scanner, 1001);
+        let fit_method = plurx_core::transcode::dv_refit::FIT_VERSION;
+        assert!(store
+            .dv_refit_demands(&scanner, fit_method, true, 0, 16)
+            .await
+            .unwrap()
+            .is_empty());
+        let mut complete = stats();
+        complete.el_kind = TitleConstant::Consistent(plurx_core::scan::dv_title::TitleElKind::Fel);
+        let mut expired = owner_a.clone();
+        expired.now_ms = expired.token.lease_expires_ms;
+        assert!(!store
+            .record_dv_m7_title_facts(&expired, &complete)
+            .await
+            .unwrap());
+        assert!(store
+            .record_dv_m7_title_facts(&owner_a, &complete)
+            .await
+            .unwrap());
+        assert!(store
+            .dv_refit_demands(&scanner, fit_method, true, 0, 16)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.file_id == old.id));
+        assert_eq!(
+            store
+                .background_job(&owner_a.token.job_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            JobState::Running
+        );
+        assert_eq!(
+            store.anchor_dv_m7_candidate(&owner_a, plan).await.unwrap(),
+            M7CandidateAnchor::Ready,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .reserve_dv_m7_candidate_slot(&owner_a, intent(1, 41))
+                .await
+                .unwrap(),
+            M7CandidateReservation::Conflict,
+            "slot zero must be reserved before slot one"
+        );
+        let first = intent(0, 41);
+        let (one, two) = tokio::join!(
+            store.reserve_dv_m7_candidate_slot(&owner_a, first.clone()),
+            store.reserve_dv_m7_candidate_slot(&owner_a, first.clone())
+        );
+        assert!(matches!(
+            (one.unwrap(), two.unwrap()),
+            (
+                M7CandidateReservation::Reserved,
+                M7CandidateReservation::AlreadyConsumed
+            ) | (
+                M7CandidateReservation::AlreadyConsumed,
+                M7CandidateReservation::Reserved
+            )
+        ));
+        assert!(store
+            .settle_job(SettleJob {
+                token: owner_a.token.clone(),
+                settlement: JobSettlement::Yield {
+                    error_code: Some("fixture_m7_restart".into()),
+                    checkpoint: None,
+                    not_before_ms: 1003,
+                },
+                now_ms: 1002,
+            })
+            .await
+            .unwrap());
+        assert_eq!(
+            store
+                .reserve_dv_m7_candidate_slot(&owner_a, intent(1, 41))
+                .await
+                .unwrap(),
+            M7CandidateReservation::Fenced
+        );
+
+        let alias_demand = bound(&store, alias.id, &scanner).await;
+        let EnqueueOutcome::Accepted { job_id, .. } =
+            enqueue(&store, &alias_demand, &scanner, 1003).await
+        else {
+            panic!("new catalogue file must enqueue");
+        };
+        let candidate = store.background_job(&job_id).await.unwrap().unwrap();
+        let ClaimOutcome::Claimed { job } = store
+            .claim_job(ClaimJob {
+                job_id,
+                expected_revision: candidate.revision,
+                node_id: "m7-takeover-node".into(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::DvTitleScan,
+                payload_version: 1,
+                now_ms: 1003,
+                dispatched_at_ms: 1003,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("a fresh owner must be able to claim the duplicate catalogue file");
+        };
+        let owner_b = authority(&alias_demand, job.token.unwrap(), &scanner, 1004);
+        let conflicting = M7CandidatePlan {
+            protocol_sha256: [45; 32],
+            ..plan
+        };
+        assert_eq!(
+            store
+                .anchor_dv_m7_candidate(&owner_b, conflicting)
+                .await
+                .unwrap(),
+            M7CandidateAnchor::DifferentProtocol,
+            "a current claim on a byte-identical file cannot replace the frozen source protocol"
+        );
+        assert_eq!(
+            store
+                .dv_m7_candidate_slots(&owner_b)
+                .await
+                .unwrap()
+                .unwrap()
+                .slots,
+            [first.clone()]
+        );
+        assert_eq!(
+            store
+                .reserve_dv_m7_candidate_slot(&owner_b, intent(0, 99))
+                .await
+                .unwrap(),
+            M7CandidateReservation::AlreadyConsumed
+        );
+        let mut changed_probe = owner_b.clone();
+        changed_probe.source_probe =
+            M7SourceProbe::from_probe_json(r#"{"format":{"changed":true}}"#).unwrap();
+        assert_eq!(
+            store
+                .reserve_dv_m7_candidate_slot(&changed_probe, intent(1, 41))
+                .await
+                .unwrap(),
+            M7CandidateReservation::Fenced
+        );
+        assert!(store
+            .settle_job(SettleJob {
+                token: owner_b.token.clone(),
+                settlement: JobSettlement::Yield {
+                    error_code: Some("fixture_m7_worker_finished".into()),
+                    checkpoint: None,
+                    not_before_ms: 1006,
+                },
+                now_ms: 1005,
+            })
+            .await
+            .unwrap());
+
+        reprobe(&store, &old).await;
+        let next_scanner = "b".repeat(64);
+        let (new_demand, new_job) = active(&store, old.id, &next_scanner, 1007).await;
+        let owner_c = authority(&new_demand, new_job.token.unwrap(), &next_scanner, 1008);
+        assert_eq!(
+            store.anchor_dv_m7_candidate(&owner_c, plan).await.unwrap(),
+            M7CandidateAnchor::Ready,
+        );
+        for slot in 1..4 {
+            assert_eq!(
+                store
+                    .reserve_dv_m7_candidate_slot(&owner_c, intent(slot, 41))
+                    .await
+                    .unwrap(),
+                M7CandidateReservation::Reserved,
+            );
+        }
+        let journal = store
+            .dv_m7_candidate_slots(&owner_c)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            journal.slots,
+            [first, intent(1, 41), intent(2, 41), intent(3, 41)]
+        );
+        assert!(store
+            .reserve_dv_m7_candidate_slot(&owner_c, intent(4, 41))
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .anchor_dv_m7_candidate(&owner_c, conflicting)
+                .await
+                .unwrap(),
+            M7CandidateAnchor::DifferentProtocol,
+        );
+    })
+    .await;
+}
+
+/// A per-file reader reserves only the library root holding its file, so one
+/// disk's maintenance reader does not hold back work on another disk of the
+/// same library. A file under no root still reserves every root.
+#[tokio::test]
+async fn a_per_file_reader_reserves_only_the_disk_that_holds_its_file() {
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+    use plurx_core::store::background_jobs_resources::StorageDomainMapping;
+    use plurx_core::store::NewAnalysisRequest;
+
+    for_each_backend(|store, backend| async move {
+        store
+            .put_setting(plurx_core::store::keys::JOB_SOURCE_READERS_PER_ROOT, "1")
+            .await
+            .expect("one maintenance reader per root");
+        let scanner = "a".repeat(64);
+        let mut domains = Vec::new();
+        let mut libraries = Vec::new();
+        for (name, roots) in [("Two disks", ["/scope-a", "/scope-b"])] {
+            let library = store
+                .create_library(&NewLibrary {
+                    name: name.into(),
+                    kind: LibraryKind::Movies,
+                    paths: roots.iter().map(Into::into).collect(),
+                    anime: false,
+                })
+                .await
+                .expect("two-root library");
+            for root in roots {
+                domains.push(StorageDomainMapping {
+                    library_id: library.id,
+                    root_path: root.into(),
+                    domain_id: format!("disk-{}", &root[7..]),
+                });
+            }
+            libraries.push(library.id);
+        }
+        assert!(super::set_storage_domains(store.as_ref(), domains, 1_000)
+            .await
+            .expect("install domains"));
+        let mut files = std::collections::HashMap::new();
+        for (library, path) in [
+            (libraries[0], "/scope-a/a.mkv"),
+            (libraries[0], "/scope-b/b.mkv"),
+            (libraries[0], "/scope-b/c.mkv"),
+            (libraries[0], "/scope-x/z.mkv"),
+            (libraries[0], "/scope-a/e.mkv"),
+        ] {
+            let item = store
+                .insert_item(&NewItem {
+                    library_id: library,
+                    kind: ItemKind::Movie,
+                    parent_id: None,
+                    title: path.into(),
+                    year: Some(2024),
+                    season_number: None,
+                    episode_number: None,
+                })
+                .await
+                .expect("item");
+            let file = store
+                .upsert_file(item, path, 10_000, 1, &probe())
+                .await
+                .expect("file");
+            files.insert(path, file);
+        }
+        let held = |holders: &[plurx_core::store::background_jobs::SourceIoHolder], work: &str| {
+            let mut keys = holders
+                .iter()
+                .filter(|holder| holder.work_id == work)
+                .map(|holder| holder.resource_key.clone())
+                .collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
+
+        let root_key = |path: &str| {
+            format!(
+                "source_io:root/{}/{}",
+                libraries[0],
+                hex::encode_upper(path)
+            )
+        };
+
+        // Analysis hashes only its own file, on disk-a of the same library.
+        let analysis = store
+            .enqueue_analysis_request(&NewAnalysisRequest {
+                request_id: format!("scope-analysis-{backend}"),
+                file_id: files["/scope-a/e.mkv"],
+                source_size: 10_000,
+                source_mtime: 1,
+                component: "fragment_index".to_owned(),
+                pipeline_version: "b".repeat(64),
+                video_identity: String::new(),
+                requested_generation: "scope-generation".to_owned(),
+                priority: "normal".to_owned(),
+                trigger: "background".to_owned(),
+                force_rebuild: false,
+                target_node_id: "scope-node".to_owned(),
+                not_before_ms: 1_000,
+                created_at_ms: 1_000,
+            })
+            .await
+            .expect("enqueue analysis");
+        let claimed = store
+            .claim_analysis_request("scope-node", 1_001, 31_001)
+            .await
+            .expect("claim analysis")
+            .expect("analysis claims its disk");
+        assert_eq!(claimed.request_id, analysis.request_id, "{backend}");
+        let holders = store.source_io_holders(1_001).await.expect("holders");
+        assert_eq!(
+            held(&holders, &analysis.request_id),
+            ["source_io:disk-a".to_owned(), root_key("/scope-a")],
+            "{backend}: analysis reserves only the disk holding its file"
+        );
+
+        let admission = |job_id: String, now: i64| {
+            let store = Arc::clone(&store);
+            async move {
+                let job = store
+                    .background_job(&job_id)
+                    .await
+                    .expect("read")
+                    .expect("job");
+                store
+                    .explain_job_claim(ClaimJob {
+                        job_id,
+                        expected_revision: job.revision,
+                        node_id: "title-node".into(),
+                        boot_id: uuid::Uuid::new_v4().to_string(),
+                        claim_id: uuid::Uuid::new_v4().to_string(),
+                        kind: JobKind::DvTitleScan,
+                        payload_version: 1,
+                        now_ms: now,
+                        dispatched_at_ms: now,
+                    })
+                    .await
+                    .expect("read admission")
+                    .expect("known title")
+                    .block
+            }
+        };
+        let queued = |path: &'static str, now: i64| {
+            let store = Arc::clone(&store);
+            let scanner = scanner.clone();
+            let file = files[path];
+            async move {
+                let demand = bound(&store, file, &scanner).await;
+                let EnqueueOutcome::Accepted { job_id, .. } =
+                    enqueue(&store, &demand, &scanner, now).await
+                else {
+                    panic!("new title demand must enqueue: {path}");
+                };
+                job_id
+            }
+        };
+
+        // The production starvation: with disk-a's analysis running, a title
+        // scan on disk-b of the same library still claims (v6 refused it).
+        let (_, busy) = active(&store, files["/scope-b/b.mkv"], &scanner, 1_002).await;
+        let holders = store.source_io_holders(1_002).await.expect("holders");
+        assert_eq!(
+            held(&holders, &busy.id),
+            ["source_io:disk-b".to_owned(), root_key("/scope-b")],
+            "{backend}: a title scan reserves only the disk holding its file"
+        );
+        // The unmapped file uses the node-local fallback and shares the title node's budget.
+        let nowhere = queued("/scope-x/z.mkv", 1_003).await;
+        assert_eq!(
+            admission(nowhere, 1_003).await,
+            Some(ClaimBlock::MaintenanceReader),
+            "{backend}: a file under no root respects the node-local budget"
+        );
+        // The reader on scope-a fills its root budget across nodes.
+        let analysis_disk = queued("/scope-a/a.mkv", 1_004).await;
+        assert_eq!(
+            admission(analysis_disk, 1_004).await,
+            Some(ClaimBlock::MaintenanceReader),
+            "{backend}: scope-a keeps one maintenance reader"
+        );
+        // A second reader on disk-b is still refused.
+        let same_disk = queued("/scope-b/c.mkv", 1_005).await;
+        assert_eq!(
+            admission(same_disk, 1_005).await,
+            Some(ClaimBlock::MaintenanceReader),
+            "{backend}: scope-b keeps one maintenance reader"
+        );
+    })
+    .await;
+}
+
+/// A Dolby Vision title stored as MP4, on an item of its own.
+async fn seed_mp4(store: &Arc<dyn Store>, name: &str) -> MediaFile {
+    let (item, _) = seed_file(store, name).await;
+    let id = store
+        .upsert_file(
+            item,
+            &format!("/{name}/title.mp4"),
+            20_000,
+            30,
+            &ProbeResult {
+                container: Some("mp4".into()),
+                ..probe()
+            },
+        )
+        .await
+        .expect("MP4 title");
+    store.get_file(id).await.expect("file").expect("file")
+}
+async fn refuse(store: &Arc<dyn Store>, job: BackgroundJob, now: i64) {
+    assert!(store
+        .settle_job(SettleJob {
+            token: job.token.expect("token"),
+            settlement: JobSettlement::Fail {
+                error_code: "title_scan_refused".into(),
+            },
+            now_ms: now,
+        })
+        .await
+        .expect("refusal verdict"));
+}
+
+/// A successor scanner keeps what it would only reproduce: a predecessor's
+/// complete aggregate, settled or on still-open demand. Refusals (whatever
+/// the container), open work, and another scanner's aggregate are left for
+/// the ordinary rotation, which reads them again. Nothing is written when
+/// there is nothing to carry.
+#[tokio::test]
+async fn title_verdicts_carry_forward_only_where_the_successor_reproduces_them() {
+    for_each_backend(|store, backend| async move {
+        let predecessor = "a".repeat(64);
+        let successor = "b".repeat(64);
+        let stranger = "c".repeat(64);
+        let predecessors = vec![predecessor.clone()];
+
+        let published = seed(&store, "carry-published").await;
+        assert_eq!(published.container.as_deref(), Some("mkv"), "{backend}");
+        let (demand, job) = active(&store, published.id, &predecessor, 1_000).await;
+        let carried = demand.probe_revision;
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&demand, &job, &predecessor, 1_001))
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        let refused_mkv = seed(&store, "carry-refused-mkv").await;
+        let (_, job) = active(&store, refused_mkv.id, &predecessor, 1_000).await;
+        refuse(&store, job, 1_001).await;
+        let refused_mp4 = seed_mp4(&store, "carry-refused-mp4").await;
+        assert_eq!(refused_mp4.container.as_deref(), Some("mp4"), "{backend}");
+        let (_, job) = active(&store, refused_mp4.id, &predecessor, 1_000).await;
+        refuse(&store, job, 1_001).await;
+        let open = seed(&store, "carry-open").await;
+        let open_demand = bound(&store, open.id, &predecessor).await;
+        assert!(matches!(
+            enqueue(&store, &open_demand, &predecessor, 1_000).await,
+            EnqueueOutcome::Accepted { .. }
+        ));
+        let open_aggregate = seed(&store, "carry-open-aggregate").await;
+        assert!(matches!(
+            store
+                .publish_dv_title_from_analysis(analysis(&open_aggregate, &predecessor))
+                .await
+                .expect("index pass aggregate"),
+            AnalysisTitleOutcome::Published
+        ));
+        let foreign = seed(&store, "carry-foreign").await;
+        let (demand, job) = active(&store, foreign.id, &stranger, 1_000).await;
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&demand, &job, &stranger, 1_001))
+                .await
+                .expect("publish under another scanner"),
+            JobPublishOutcome::Published { .. }
+        ));
+
+        assert_eq!(
+            store
+                .carry_forward_dv_title_verdicts(&successor, 2, &predecessors)
+                .await
+                .expect("carry"),
+            2,
+            "{backend}: the settled and the open aggregate"
+        );
+        assert_eq!(
+            store
+                .carry_forward_dv_title_verdicts(&successor, 2, &predecessors)
+                .await
+                .expect("carry again"),
+            0,
+            "{backend}: nothing left to carry"
+        );
+        let mut reread: Vec<i64> = store
+            .dv_title_demands(&successor, 0, 2_000)
+            .await
+            .expect("successor demands")
+            .into_iter()
+            .map(|d| d.file_id)
+            .collect();
+        reread.sort_unstable();
+        let mut expected = vec![
+            refused_mkv.id,
+            refused_mp4.id,
+            open.id,
+            open_aggregate.id,
+            foreign.id,
+        ];
+        expected.sort_unstable();
+        assert_eq!(
+            reread, expected,
+            "{backend}: what the successor reads again"
+        );
+        assert_eq!(
+            stored_aggregate(&store, published.id).await,
+            Some(stats()),
+            "{backend}: the carried aggregate stays published"
+        );
+        let reopened = store
+            .dv_title_demands(&successor, 0, 2_000)
+            .await
+            .expect("successor demands")
+            .into_iter()
+            .find(|d| d.file_id == open_aggregate.id)
+            .expect("open demand stays open");
+        assert_eq!(
+            DvTitleStats::from_probe_json(&reopened.probe_json),
+            Some(stats()),
+            "{backend}: the open title settles from its carried aggregate, without a read"
+        );
+        // The carried generation is the successor's own: binding it is a no-op,
+        // and it still reopens when the source changes.
+        assert_eq!(
+            store
+                .bind_dv_title_demand(carried, &successor, 2, 1_000)
+                .await
+                .expect("bind carried"),
+            Some(carried),
+            "{backend}"
+        );
+        assert_eq!(stored_aggregate(&store, published.id).await, Some(stats()));
+        reprobe(&store, &published).await;
+        assert!(
+            demand_for(&store, published.id, &successor).await > carried,
+            "{backend}: a changed source is read again"
+        );
+
+        for invalid in [vec!["not a digest".to_owned()], vec![successor.clone()]] {
+            assert!(
+                store
+                    .carry_forward_dv_title_verdicts(&successor, 2, &invalid)
+                    .await
+                    .is_err(),
+                "{backend}: {invalid:?}"
+            );
+        }
+        assert_eq!(
+            store
+                .carry_forward_dv_title_verdicts(&successor, 2, &[])
+                .await
+                .expect("no predecessors"),
+            0
+        );
+    })
+    .await;
+}
+
+/// A scanner whose sources change without a generation advance leaves its
+/// predecessor's titles stranded: at the same generation no worker may rebind
+/// them and no viewer may attach, so the scan queued for the old digest waits
+/// for an executable no node runs (one title in production, 2026-11-29). Advancing
+/// the generation lets the installed scanner take the title and the viewer
+/// attach to fresh work under it.
+#[tokio::test]
+async fn a_title_stranded_on_a_same_generation_digest_returns_after_an_advance() {
+    for_each_backend(|store, backend| async move {
+        let previous = "a".repeat(64);
+        let installed = "c".repeat(64);
+        let file = seed_playback(&store, "title-stranded-digest").await;
+        let stranded = bound(&store, file.id, &previous).await;
+        let EnqueueOutcome::Accepted {
+            job_id: old_job, ..
+        } = enqueue(&store, &stranded, &previous, 1_000).await
+        else {
+            panic!("the previous scanner's work must enqueue");
+        };
+        let recipe = playback_recipe(&stranded);
+        assert!(store
+            .request_dv_fel_variant(file.id, &recipe)
+            .await
+            .expect("register the viewer's recipe"));
+        let viewer = |generation, now| TitleViewerRequest {
+            file_id: file.id,
+            viewer: "viewer".into(),
+            request: recipe.clone(),
+            scanner_digest: installed.clone(),
+            scanner_generation: generation,
+            deadline_ms: now + 60_000,
+            now_ms: now,
+        };
+        assert!(
+            !store
+                .attach_dv_title_viewer(viewer(1, 1_001))
+                .await
+                .expect("same-generation viewer"),
+            "{backend}: a viewer never rotates another scanner's binding"
+        );
+        assert_eq!(
+            store
+                .bind_dv_title_demand(stranded.probe_revision, &installed, 1, 1_002)
+                .await
+                .expect("same-generation worker"),
+            None,
+            "{backend}: the same generation keeps the previous scanner's binding"
+        );
+        let rotated = store
+            .bind_dv_title_demand(stranded.probe_revision, &installed, 2, 1_003)
+            .await
+            .expect("advanced worker")
+            .expect("an advance rebinds the stranded title");
+        assert_ne!(
+            rotated, stranded.probe_revision,
+            "{backend}: a new scanner reads again"
+        );
+        assert!(
+            store
+                .attach_dv_title_viewer(viewer(2, 1_004))
+                .await
+                .expect("advanced viewer"),
+            "{backend}: the viewer attaches once the title is bound to its scanner"
+        );
+        let live = store
+            .dv_title_playback_demands(0, 1_005, None)
+            .await
+            .expect("live viewer demand");
+        let title = live
+            .iter()
+            .find(|demand| demand.file_id == file.id)
+            .expect("the viewer's title is live work");
+        let job = title
+            .queued_job_id
+            .as_deref()
+            .expect("fresh work for the installed scanner");
+        assert_ne!(
+            job, old_job,
+            "{backend}: the previous scanner's job is not reused"
+        );
+        assert_eq!(title.scanner_digest.as_deref(), Some(installed.as_str()));
+    })
+    .await;
+}
+
+fn prepare(file: &MediaFile, now: i64, limit: i64) -> PrepareTitleRequest {
+    PrepareTitleRequest {
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+        now_ms: now,
+        ttl_ms: 10_000,
+        limit,
+    }
+}
+
+/// Prepare records one expiring request on the title's demand row: a repeat
+/// joins it, the cluster-wide cap refuses a new one, a scanner rotation
+/// carries it, and publication answers it.
+#[tokio::test]
+async fn title_prepare_request_joins_caps_rides_rotation_and_ends_at_publication() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let successor = "b".repeat(64);
+        let file = seed(&store, "title-prepare").await;
+        let other = seed(&store, "title-prepare-other").await;
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 1_000, 1))
+                .await
+                .expect("request"),
+            PrepareTitleOutcome::Requested { until_ms: 11_000 },
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 2_000, 1))
+                .await
+                .expect("repeat"),
+            PrepareTitleOutcome::Joined { until_ms: 11_000 },
+            "{backend}: a repeat keeps the standing expiry"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&other, 2_000, 1))
+                .await
+                .expect("capped"),
+            PrepareTitleOutcome::QueueFull,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .dv_title_prepare_until(other.id, 2_000)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: a refusal writes nothing"
+        );
+        let changed = PrepareTitleRequest {
+            source_size: other.size + 1,
+            ..prepare(&other, 2_000, 2)
+        };
+        assert_eq!(
+            store
+                .request_dv_title_prepare(changed)
+                .await
+                .expect("changed source"),
+            PrepareTitleOutcome::SourceChanged,
+            "{backend}"
+        );
+        let listed = store
+            .dv_title_prepared_files((0, 0), 2_000, 16)
+            .await
+            .expect("prepared");
+        assert_eq!(listed.len(), 1, "{backend}");
+        assert_eq!(listed[0].file_id, file.id);
+        assert_eq!(listed[0].prepare_until_ms, 11_000);
+        assert!(
+            store
+                .dv_title_prepared_files(
+                    (listed[0].prepare_until_ms, listed[0].revision),
+                    2_000,
+                    16
+                )
+                .await
+                .expect("after cursor")
+                .is_empty(),
+            "{backend}: the cursor moves past what it read"
+        );
+
+        // A scanner rotation replaces the demand row and keeps the request.
+        let first = bound(&store, file.id, &scanner).await;
+        let rotated = store
+            .bind_dv_title_demand(first.probe_revision, &successor, 2, 2_000)
+            .await
+            .expect("rotate")
+            .expect("unowned title rotates");
+        assert!(rotated > first.probe_revision, "{backend}");
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 2_000)
+                .await
+                .expect("lookup"),
+            Some(11_000),
+            "{backend}: rotation carries the request"
+        );
+
+        // Publication answers it; a later Prepare finds the title ready.
+        let (demand, job) = {
+            let demand = demand(&store, file.id, &successor).await;
+            let EnqueueOutcome::Accepted { job_id, .. } =
+                enqueue(&store, &demand, &successor, 2_000).await
+            else {
+                panic!("{backend}: rotated title enqueues");
+            };
+            let job = claim(&store, &job_id, 2_000).await;
+            (demand, job)
+        };
+        assert!(matches!(
+            store
+                .publish_dv_title_job(publication(&demand, &job, &successor, 2_001))
+                .await
+                .expect("publish"),
+            JobPublishOutcome::Published { .. }
+        ));
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 2_002)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: publication clears the request"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 2_002, 64))
+                .await
+                .expect("ready"),
+            PrepareTitleOutcome::Ready,
+            "{backend}"
+        );
+        // The cap counted only a standing request; it is free again.
+        assert!(matches!(
+            store
+                .request_dv_title_prepare(prepare(&other, 2_002, 1))
+                .await
+                .expect("request other"),
+            PrepareTitleOutcome::Requested { .. }
+        ));
+    })
+    .await;
+}
+
+/// A settled generation ends its request and refuses a new one; an expired
+/// request no longer counts, lists or shows, and a fresh one replaces it. A
+/// file the scan does not read is refused without a write.
+#[tokio::test]
+async fn title_prepare_request_expires_ends_at_settlement_and_refuses_non_titles() {
+    for_each_backend(|store, backend| async move {
+        let scanner = "a".repeat(64);
+        let file = seed(&store, "title-prepare-settled").await;
+        assert!(matches!(
+            store
+                .request_dv_title_prepare(prepare(&file, 1_000, 64))
+                .await
+                .expect("request"),
+            PrepareTitleOutcome::Requested { .. }
+        ));
+        assert!(store
+            .dv_title_prepared_files((0, 0), 11_000, 16)
+            .await
+            .expect("expired")
+            .is_empty());
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 11_000)
+                .await
+                .expect("expired lookup"),
+            None,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 11_000, 1))
+                .await
+                .expect("fresh request"),
+            PrepareTitleOutcome::Requested { until_ms: 21_000 },
+            "{backend}: an expired request neither joins nor holds the cap"
+        );
+        let (_, job) = active(&store, file.id, &scanner, 11_000).await;
+        assert_eq!(
+            store
+                .active_file_job(JobKind::DvTitleScan, file.id, file.size, file.mtime)
+                .await
+                .expect("in-flight job")
+                .map(|active| active.id),
+            Some(job.id.clone()),
+            "{backend}: the Picture row's job lookup finds the running scan"
+        );
+        store
+            .cancel_job(CancelJob {
+                job_id: job.id.clone(),
+                now_ms: 11_001,
+            })
+            .await
+            .expect("cancel");
+        assert_eq!(
+            store
+                .dv_title_prepare_until(file.id, 11_002)
+                .await
+                .expect("lookup"),
+            None,
+            "{backend}: settlement clears the request"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&file, 11_002, 64))
+                .await
+                .expect("settled"),
+            PrepareTitleOutcome::Settled,
+            "{backend}"
+        );
+        let (_, plain) = super::seed_file(&store, "title-prepare-plain").await;
+        let plain = store.get_file(plain).await.expect("file").expect("file");
+        assert_eq!(
+            store
+                .request_dv_title_prepare(prepare(&plain, 11_002, 64))
+                .await
+                .expect("plain"),
+            PrepareTitleOutcome::NotApplicable,
+            "{backend}"
+        );
+        assert_eq!(
+            store
+                .request_dv_title_prepare(PrepareTitleRequest {
+                    file_id: i64::MAX,
+                    ..prepare(&plain, 11_002, 64)
+                })
+                .await
+                .expect("missing"),
+            PrepareTitleOutcome::NotApplicable,
+            "{backend}"
         );
     })
     .await;

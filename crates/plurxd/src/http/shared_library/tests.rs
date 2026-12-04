@@ -2262,6 +2262,7 @@ async fn sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_s
                             q: String::new(),
                             cursor: None,
                             limit: 200,
+                            sort: Default::default(),
                         },
                     )
                     .await
@@ -2462,7 +2463,8 @@ async fn sharing_receiver_pinned_source_blocked_http1_http2_revalidate_current_s
                                     parent: None,
                                     q: String::new(),
                                     cursor: None,
-                                    limit: 200
+                                    limit: 200,
+                                    sort: Default::default(),
                                 }
                             )
                             .await
@@ -3275,6 +3277,25 @@ fn sharing_catalogue_http_rejects_unknown_duplicate_and_oversized_queries() {
     assert!(query(Some(&format!("q={}", "a".repeat(513)))).is_err());
     assert!(query(Some(&format!("cursor={}", "a".repeat(4097)))).is_err());
     assert!(query(Some("q=film&limit=60")).is_ok());
+    // Browse v2 and the receiver's own watch filter are closed vocabularies.
+    for raw in [
+        "browse=1",
+        "browse=3",
+        "sort=rating",
+        "show=recent",
+        "sort=year&sort=title",
+        "show=all&show=watched",
+    ] {
+        assert!(query(Some(raw)).is_err(), "{raw}");
+    }
+    for raw in [
+        "browse=2&sort=year",
+        "sort=added",
+        "show=unwatched",
+        "show=inprogress&q=a",
+    ] {
+        assert!(query(Some(raw)).is_ok(), "{raw}");
+    }
 }
 #[tokio::test]
 async fn sharing_catalogue_detail_presentation_is_opt_in_and_uses_cached_public_fields() {
@@ -3439,10 +3460,13 @@ async fn sharing_source_preparation_uses_complete_live_file_and_real_principal_e
     let session = uuid::Uuid::new_v4().to_string();
     let incarnation = uuid::Uuid::new_v4().to_string();
     let info = crate::transcode::StartInfo {
+        hdr10plus_carried: false,
+        hdr10plus_generated: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         processed_dv_profile: None,
         processed_fel: None,
         degraded_processing: None,
-        processing_note: None,
         audio_delivery: prepared.request().audio_delivery.clone(),
         retained_output: None,
         session_id: session.clone(),
@@ -3910,6 +3934,7 @@ async fn shared_decision_reports_a_locally_indexed_dolby_vision_title_as_indexed
             bytes: 100_000,
             video_bytes: 99_000,
             class: plurx_core::fmp4::CutClass::CleanIdr,
+            first_cto: None,
         }],
         "sha",
         crate::fragindex::identity_for(&file, local),
@@ -3988,4 +4013,79 @@ async fn shared_decision_withholds_dolby_vision_from_an_unaffirmed_receiver() {
     let affirmed = decide(affirming).await;
     assert!(affirmed.decision.preserve_dolby_vision);
     assert_eq!(affirmed.decision.delivered_dynamic_range, "dolby_vision");
+}
+
+/// Regression (M4 Air, 2026-11-22, 'Avatar' and '69 Minutes'): every shared
+/// watch-progress beat committed on B and then answered 503
+/// `sharing_body_authority_unavailable` nine milliseconds later, because the
+/// receiver content guard refused a success body without Source authority.
+/// B's own history is released as such; anything else unmarked is still
+/// refused.
+#[tokio::test]
+async fn sharing_private_history_answers_pass_the_receiver_content_guard() {
+    let (_, state) = super::super::tests::test_app_with_state();
+    let app = Router::new()
+        .route(
+            "/history",
+            axum::routing::post(|| async {
+                receiver_private_history(StatusCode::OK, json!({"sequence": 1}))
+            }),
+        )
+        .route(
+            "/conflict",
+            axum::routing::post(|| async {
+                receiver_private_history(
+                    StatusCode::CONFLICT,
+                    json!({"code": "sharing_progress_stale", "current_sequence": 2}),
+                )
+            }),
+        )
+        .route(
+            "/unmarked",
+            axum::routing::post(|| async {
+                (StatusCode::OK, Json(json!({"sequence": 1}))).into_response()
+            }),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            receiver_content_guard,
+        ))
+        .with_state(state);
+    for (path, status) in [
+        ("/history", StatusCode::OK),
+        ("/conflict", StatusCode::CONFLICT),
+        ("/unmarked", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("guarded response");
+        assert_eq!(response.status(), status, "{path}");
+        if status == StatusCode::OK {
+            assert_eq!(
+                response
+                    .headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("no-store")
+            );
+        }
+    }
+    // Both B-private history writers answer through the marker.
+    let source = include_str!("../shared_library.rs");
+    for handler in ["async fn viewer_progress(", "async fn viewer_watched("] {
+        let body = &source[source.find(handler).expect(handler)..];
+        let body = &body[..body[1..]
+            .find("\nasync fn ")
+            .map_or(body.len(), |end| end + 1)];
+        assert!(body.contains("receiver_private_history("), "{handler}");
+        assert!(!body.contains(".into_response())"), "{handler}");
+    }
 }

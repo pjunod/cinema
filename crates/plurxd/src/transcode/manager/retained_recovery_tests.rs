@@ -67,6 +67,47 @@ fn ready_native_fel_admission_is_limited_to_the_original_auto_copy() {
     assert!(may_start_native_fel(&resume));
     assert!(!may_prefer_prepared_native_fel(&resume));
 
+    let mut negotiated = resume;
+    negotiated
+        .candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .transports
+        .push("hls-split-av-v1".into());
+    assert!(!negotiated.split_audio);
+    assert!(!may_start_native_fel(&negotiated));
+    negotiated.start_seconds = 0.0;
+    assert!(!may_prefer_prepared_native_fel(&negotiated));
+    negotiated.split_audio = true;
+    assert!(may_prefer_prepared_native_fel(&negotiated));
+
+    use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+    let mut eac3 = negotiated.clone();
+    eac3.candidate_context
+        .as_mut()
+        .and_then(|context| context.canonical_caps.as_mut())
+        .expect("native HLS capabilities")
+        .audio
+        .push("eac3".into());
+    eac3.audio_delivery = Some(AudioDelivery {
+        action: AudioAction::Encode {
+            codec: "eac3".to_owned(),
+            channels: 6,
+            layout: Some("5.1".to_owned()),
+            bitrate_kbps: 640,
+            sample_rate: 48_000,
+        },
+        downmix: None,
+        reason: String::new(),
+    });
+    assert!(may_start_native_fel(&eac3));
+    assert!(!may_prefer_prepared_native_fel(&eac3), "AAC warm head");
+    eac3.start_seconds = 3533.785;
+    assert!(may_start_native_fel(&eac3), "native E-AC-3 resume");
+    eac3.split_audio = false;
+    assert!(!may_start_native_fel(&eac3), "explicit muxed retry");
+
     let exclusions: [fn(&mut SessionRequest); 8] = [
         |req| req.vod_only = true,
         |req| req.passive_vod = true,
@@ -118,7 +159,19 @@ fn native_fel_resume_requires_one_unambiguous_copy_video_stream() {
         |streams| native_copy_video_index(&serde_json::json!({"streams": streams}).to_string());
     assert_eq!(select(vec![audio.clone(), video.clone()]), Some(2));
     assert_eq!(select(vec![audio.clone(), cover.clone()]), None);
-    assert_eq!(select(vec![audio, cover, video]), None);
+    // A cover ahead of the picture is what `0:v:0` maps: refused.
+    assert_eq!(select(vec![audio.clone(), cover, video.clone()]), None);
+    // An MKV poster attachment after the picture (a library remux with an
+    // MJPEG poster at stream 45) leaves `0:v:0` on the picture: the resume
+    // keeps it.
+    let poster = serde_json::json!({
+        "index": 45, "codec_type": "video", "codec_name": "mjpeg",
+        "disposition": {"attached_pic": 1}
+    });
+    assert_eq!(select(vec![audio.clone(), video.clone(), poster]), Some(2));
+    // Two real video tracks stay ambiguous.
+    let second = serde_json::json!({"index": 3, "codec_type": "video"});
+    assert_eq!(select(vec![audio, video, second]), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -482,12 +535,16 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
         sustainable: true,
     };
     let mut request = SessionRequest {
+        split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
         dv_refit_digest: None,
         continuous_media: None,
         quality_catalog: None,
+        accepted_processed_ask: None,
         candidate_context: Some(Box::new(TranscodeManager::candidate_context(&candidate))),
         vod_only: false,
         passive_vod: false,
@@ -526,6 +583,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             file: facts.file.clone(),
             probe_json: None,
             settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
             generation: 1,
             item_title: None,
         },
@@ -544,6 +602,7 @@ async fn cached_output_attachment_skips_preparation_but_cold_candidate_enqueues(
             live_recovery: true,
             output_preparation: crate::vodserve::OutputPreparation::CopyAndEncoded,
             output_budget_bytes: 4 << 30,
+            source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
         },
         encoding: None,
         session_id: session_id.into(),

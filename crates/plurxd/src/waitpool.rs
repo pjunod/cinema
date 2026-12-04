@@ -64,6 +64,9 @@ pub enum WaitOutcome {
     Ready,
     /// The per-request budget expired → typed `segment_pending` 503.
     Deadline,
+    /// The reader moved off this incarnation and must resolve its session again.
+    #[cfg(target_os = "linux")]
+    Deferred,
     /// The rendition's producer died mid-wait → typed `producer_failed` 502.
     /// Carries the cause so the refusal body can say what actually happened.
     ProducerFailed(String),
@@ -76,8 +79,235 @@ pub enum WaitOutcome {
     /// fragment but before publication made it servable → typed
     /// `segment_publication_failed` 502.
     PublicationFailed(String),
+    /// Shared charged finite failure, retained through each HTTP body.
+    FiniteMaterialization(Arc<FiniteWaitFailure>),
     /// The rendition went terminal mid-wait → 410.
     Gone,
+}
+
+/// The same finite diagnostic is shared by every woken request and its HTTP
+/// body. Its original client slot remains live through the last body alias;
+/// no String or serialized payload is cloned once per waiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FiniteFailureKind {
+    Capacity,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Finite native producer/publication failures currently originate only on Linux; retain the shared waiter diagnostic classification and payload owner."
+        )
+    )]
+    Producer,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Finite native producer/publication failures currently originate only on Linux; retain the shared waiter diagnostic classification and payload owner."
+        )
+    )]
+    Publication,
+}
+
+pub struct FiniteWaitFailure {
+    kind: FiniteFailureKind,
+    message: String,
+    body: Vec<u8>,
+    // Destroy both payload allocations before releasing their original slot.
+    #[cfg(unix)]
+    _slot: Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
+}
+
+impl std::fmt::Debug for FiniteWaitFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FiniteWaitFailure")
+            .field("kind", &self.kind)
+            .field("message", &self.message)
+            .finish_non_exhaustive()
+    }
+}
+impl PartialEq for FiniteWaitFailure {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.message == other.message && self.body == other.body
+    }
+}
+impl Eq for FiniteWaitFailure {}
+
+impl FiniteWaitFailure {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
+        )
+    )]
+    pub(crate) const MESSAGE_BYTES: usize = 512;
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
+        )
+    )]
+    const WIRE_MESSAGE_BYTES: usize = Self::MESSAGE_BYTES + 64;
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
+        )
+    )]
+    const BODY_BYTES: usize = 4096;
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
+        )
+    )]
+    pub(crate) fn required_payload_bytes() -> Option<usize> {
+        std::mem::size_of::<Self>()
+            .checked_add(2 * std::mem::size_of::<usize>())?
+            .checked_add(Self::MESSAGE_BYTES)?
+            .checked_add(Self::WIRE_MESSAGE_BYTES)?
+            .checked_add(Self::BODY_BYTES)
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The original client-slot-backed finite failure constructor is used by Linux native workers; preserve payload lifetime and portable HTTP diagnostic accessors."
+        )
+    )]
+    #[cfg(unix)]
+    pub(crate) fn new(
+        kind: FiniteFailureKind,
+        message: String,
+        retry_after: Duration,
+        slot: Arc<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientSlot>,
+    ) -> std::io::Result<Arc<Self>> {
+        use std::fmt::Write as _;
+        if message.capacity() > Self::MESSAGE_BYTES {
+            return Err(std::io::Error::other(
+                "finite failure message exceeds its partition",
+            ));
+        }
+        // Reserve the complete escaped JSON capacity before writing. A fixed
+        // writer refuses growth, including for six-byte JSON escapes.
+        let mut wire_message = String::new();
+        wire_message
+            .try_reserve_exact(Self::WIRE_MESSAGE_BYTES)
+            .map_err(std::io::Error::other)?;
+        if wire_message.capacity() > Self::WIRE_MESSAGE_BYTES {
+            return Err(std::io::Error::other(
+                "finite wire message capacity exceeds its partition",
+            ));
+        }
+        wire_message.push_str(&message);
+        if kind == FiniteFailureKind::Capacity {
+            write!(
+                &mut wire_message,
+                "; retry in {}s",
+                retry_after.as_secs().max(1)
+            )
+            .map_err(std::io::Error::other)?;
+        }
+        let mut body = Vec::new();
+        body.try_reserve_exact(Self::BODY_BYTES)
+            .map_err(std::io::Error::other)?;
+        if body.capacity() > Self::BODY_BYTES {
+            return Err(std::io::Error::other(
+                "finite error body capacity exceeds its partition",
+            ));
+        }
+        struct FixedWriter<'a>(&'a mut Vec<u8>);
+        impl std::io::Write for FixedWriter<'_> {
+            fn write(&mut self, input: &[u8]) -> std::io::Result<usize> {
+                if self
+                    .0
+                    .len()
+                    .checked_add(input.len())
+                    .is_none_or(|len| len > self.0.capacity())
+                {
+                    return Err(std::io::Error::other(
+                        "finite error JSON exceeds its partition",
+                    ));
+                }
+                self.0.extend_from_slice(input);
+                Ok(input.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        #[derive(serde::Serialize)]
+        struct Wire<'a> {
+            code: &'static str,
+            message: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cause: Option<&'static str>,
+        }
+        let (code, cause) = match kind {
+            FiniteFailureKind::Capacity => ("segment_pending", Some("transcode_capacity_pending")),
+            FiniteFailureKind::Producer => ("producer_failed", None),
+            FiniteFailureKind::Publication => ("segment_publication_failed", None),
+        };
+        serde_json::to_writer(
+            FixedWriter(&mut body),
+            &Wire {
+                code,
+                message: &wire_message,
+                cause,
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        slot.validate_actual(
+            Self::required_payload_bytes()
+                .ok_or_else(|| std::io::Error::other("finite failure size overflow"))?,
+        )?;
+        drop(wire_message);
+        Ok(Arc::new(Self {
+            kind,
+            message,
+            body,
+            _slot: slot,
+        }))
+    }
+
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+    pub(crate) fn code(&self) -> &'static str {
+        match self.kind {
+            FiniteFailureKind::Capacity => "segment_pending",
+            FiniteFailureKind::Producer => "producer_failed",
+            FiniteFailureKind::Publication => "segment_publication_failed",
+        }
+    }
+    pub(crate) fn diagnostic_code(&self) -> &'static str {
+        if self.kind == FiniteFailureKind::Capacity {
+            "transcode_capacity_pending"
+        } else {
+            self.code()
+        }
+    }
+    pub(crate) fn status(&self) -> axum::http::StatusCode {
+        match self.kind {
+            FiniteFailureKind::Capacity => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            _ => axum::http::StatusCode::BAD_GATEWAY,
+        }
+    }
+    pub(crate) fn body(self: &Arc<Self>) -> bytes::Bytes {
+        struct BodyOwner(Arc<FiniteWaitFailure>);
+        impl AsRef<[u8]> for BodyOwner {
+            fn as_ref(&self) -> &[u8] {
+                &self.0.body
+            }
+        }
+        bytes::Bytes::from_owner(BodyOwner(Arc::clone(self)))
+    }
 }
 
 /// Why a wait was refused at the door. A refused wait touched no state:
@@ -143,6 +373,20 @@ pub struct BlockedGetMetrics {
     refused: [AtomicU64; 2],
     producer_generations: [AtomicU64; 2],
     producer_terminations: [AtomicU64; 4],
+    /// Segment GETs answered, by whether the bytes were already stored when
+    /// the GET arrived or had to be produced while it waited. `serving` is
+    /// only the number in flight; this is the running reuse ratio a split
+    /// presentation's shared renditions are measured by.
+    segment_answers: [AtomicU64; 2],
+}
+
+/// Closed segment-answer labels, in exposition order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VodSegmentAnswer {
+    /// The bytes were materialized before the GET looked.
+    Stored,
+    /// The GET waited for a producer to publish them.
+    Produced,
 }
 
 /// Closed producer-generation labels, in exposition order.
@@ -209,7 +453,26 @@ impl BlockedGetMetrics {
                 self.producer_terminations[index].load(Relaxed)
             );
         }
+        out.push_str(
+            "# HELP plurx_vod_segment_answers_total VOD segment GETs answered, by whether the bytes were already stored or were produced while the GET waited.\n\
+             # TYPE plurx_vod_segment_answers_total counter\n",
+        );
+        for (index, source) in ["stored", "produced"].iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "plurx_vod_segment_answers_total{{source=\"{source}\"}} {}",
+                self.segment_answers[index].load(Relaxed)
+            );
+        }
         out
+    }
+
+    pub(crate) fn count_segment_answer(&self, answer: VodSegmentAnswer) {
+        let index = match answer {
+            VodSegmentAnswer::Stored => 0,
+            VodSegmentAnswer::Produced => 1,
+        };
+        self.segment_answers[index].fetch_add(1, Relaxed);
     }
 
     pub(crate) fn count_producer_generation(&self, kind: VodProducerKind) {
@@ -704,6 +967,23 @@ impl WaitPool {
     /// `Gone` is the same answer their own disconnect would have produced, and
     /// each response dropping its guard is what returns the cap slots.
     pub fn retire_session(&self, rendition: &str, session: &str) {
+        for waiter in self.drain_session(rendition, session) {
+            let _ = waiter.tx.send(WaitOutcome::Gone);
+        }
+    }
+
+    /// Wake one reader's waits on `rendition` with the retryable pending
+    /// answer: its session is live but parked while a successor generation
+    /// replaces the incarnation it waited on. Each request then re-resolves
+    /// through its session, and none keeps the old incarnation alive.
+    #[cfg(target_os = "linux")]
+    pub fn defer_session(&self, rendition: &str, session: &str) {
+        for waiter in self.drain_session(rendition, session) {
+            let _ = waiter.tx.send(WaitOutcome::Deferred);
+        }
+    }
+
+    fn drain_session(&self, rendition: &str, session: &str) -> Vec<Waiter> {
         let mut drained = Vec::new();
         {
             let mut state = self.lock();
@@ -732,9 +1012,7 @@ impl WaitPool {
                 }
             }
         }
-        for waiter in drained {
-            let _ = waiter.tx.send(WaitOutcome::Gone);
-        }
+        drained
     }
 
     fn wake_rendition(&self, rendition: &str, outcome: WaitOutcome) {
@@ -1584,7 +1862,12 @@ mod tests {
         metrics.count_producer_generation(VodProducerKind::Copy);
         metrics.count_producer_generation(VodProducerKind::Encoded);
         metrics.count_producer_termination(VodProducerTermination::YieldToWaiter);
+        metrics.count_segment_answer(VodSegmentAnswer::Stored);
+        metrics.count_segment_answer(VodSegmentAnswer::Stored);
+        metrics.count_segment_answer(VodSegmentAnswer::Produced);
         let text = metrics.prometheus();
+        assert!(text.contains("plurx_vod_segment_answers_total{source=\"stored\"} 2"));
+        assert!(text.contains("plurx_vod_segment_answers_total{source=\"produced\"} 1"));
         assert!(text.contains("plurx_vod_producer_generations_total{kind=\"copy\"} 1"));
         assert!(text.contains("plurx_vod_producer_generations_total{kind=\"encoded\"} 1"));
         assert!(text.contains("plurx_vod_producer_terminations_total{why=\"yield_to_waiter\"} 1"));

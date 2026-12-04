@@ -6,20 +6,21 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use plurx_core::cluster::membership::{
-    FinalizeJoinRequest, IssuedJoinToken, MembershipError, MembershipStatus, ProtocolChange,
-    RedeemJoinRequest,
+    FinalizeJoinRequest, IssuedJoinToken, MembershipError, MembershipStatus,
+    PeerAuthAdmissionRefusal, ProtocolChange, RedeemJoinRequest,
 };
 use serde::Deserialize;
 
 use super::cluster_operations::{
-    acquire_planned_outage_preflight, local_owned_media_sessions,
+    acquire_planned_outage_preflight, local_media_drain_snapshot,
     run_serialized_planned_outage_task, PlannedOutageOperation,
 };
 use super::error::ApiError;
 use super::extract::{AdminUser, AuthUser};
 use crate::state::AppState;
 
-const MAINTENANCE_PREPARATION_DURATION: Duration = Duration::from_secs(3_600);
+const MAINTENANCE_PREPARATION_DURATION: Duration =
+    plurx_core::cluster::timing::operations::MAINTENANCE_PREPARATION_DURATION;
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -263,8 +264,7 @@ pub async fn enter_maintenance(
                 "maintenance preparation expired before pre-existing admissions settled; run preflight again",
             ));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state.cluster.operations().drain_status(active_sessions).await;
+        let (_active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
         if !drain.new_admissions_blocked {
             lease.release().await;
             return Err(ApiError::typed(
@@ -353,12 +353,7 @@ pub async fn exit_maintenance(
             }
             return Ok(Json(status));
         }
-        let active_sessions = local_owned_media_sessions(&state).await;
-        let drain = state
-            .cluster
-            .operations()
-            .drain_status(active_sessions)
-            .await;
+        let (active_sessions, _owned_work, drain) = local_media_drain_snapshot(&state).await;
         if !drain.drained {
             return Err(ApiError::typed(
                 StatusCode::CONFLICT,
@@ -498,6 +493,12 @@ pub async fn finalize_learner_join(
 
 pub(crate) fn api_error(error: MembershipError) -> ApiError {
     let status = match error {
+        // Peer authorization normally normalizes these to its original denial
+        // before this admin adapter. If propagated here, report unavailable
+        // local admission capacity, never a new admin authentication failure.
+        MembershipError::PeerAuthenticationAdmission(
+            PeerAuthAdmissionRefusal::RateLimited | PeerAuthAdmissionRefusal::ReplayCapacity,
+        ) => StatusCode::SERVICE_UNAVAILABLE,
         MembershipError::ClockUnbounded(_) => StatusCode::SERVICE_UNAVAILABLE,
         MembershipError::Unavailable => StatusCode::CONFLICT,
         MembershipError::InvalidToken
@@ -566,6 +567,28 @@ mod tests {
     use plurx_core::store::SqliteStore;
 
     use super::*;
+
+    #[test]
+    fn propagated_peer_admission_refusals_are_service_unavailable_with_exact_codes() {
+        for (refusal, expected_code) in [
+            (
+                PeerAuthAdmissionRefusal::RateLimited,
+                "cluster_peer_auth_rate_limited",
+            ),
+            (
+                PeerAuthAdmissionRefusal::ReplayCapacity,
+                "cluster_peer_auth_replay_capacity",
+            ),
+        ] {
+            match api_error(MembershipError::PeerAuthenticationAdmission(refusal)) {
+                ApiError::Typed { status, code, .. } => {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(code, expected_code);
+                }
+                other => panic!("unexpected propagated admission error: {other:?}"),
+            }
+        }
+    }
 
     fn state() -> AppState {
         let root = crate::test_temp_path(format!("plurx-cluster-route-{}", uuid::Uuid::new_v4()));
@@ -725,7 +748,7 @@ mod tests {
             .0;
         assert!(exit.contains("if !state.cluster.maintenance_active()"));
         assert!(
-            exit.find("local_owned_media_sessions")
+            exit.find("local_media_drain_snapshot")
                 .expect("local inventory")
                 < exit
                     .find(".resume_member(&node_id)")
@@ -775,7 +798,7 @@ mod tests {
         }
 
         let inventory = include_str!("cluster_operations.rs")
-            .split_once("pub(crate) async fn local_owned_media_sessions")
+            .split_once("async fn local_media_sessions")
             .expect("local work inventory")
             .1
             .split_once("fn media_drain_status")

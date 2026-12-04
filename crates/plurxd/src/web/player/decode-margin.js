@@ -357,8 +357,11 @@ function teardownHls(){
   if(PLAYER&&PLAYER.preparedRetiring)
     retirePreparedPredecessor(PLAYER,PLAYER.preparedRetiring);
   if(PLAYER) cancelHlsStartup(PLAYER,'teardown');
-  if(PLAYER?.mediaAttachment?.captionReadyCleanup)PLAYER.mediaAttachment.captionReadyCleanup();
-  if(PLAYER) PLAYER.mediaAttachment=null;
+  if(PLAYER){
+    (PLAYER.mediaAttachment||PLAYER.retainedCaptionAttachment)?.captionReadyCleanup?.();
+    PLAYER.mediaAttachment=null;
+    PLAYER.retainedCaptionAttachment=null;
+  }
   // A staged successor belongs to the stream it was prepared against. Any new
   // attach on the authoritative element — a seek, a quality change, a close —
   // is that stream ending, and §C7 requires the staging be settled rather than
@@ -385,6 +388,7 @@ function resetMediaSource(v){
   if(PLAYER){
     cancelHlsStartup(PLAYER,'media_source_reset');
     PLAYER.mediaAttachment=null;
+    PLAYER.retainedCaptionAttachment=null;
     rememberPlaybackTransportIntent(v,PLAYER);
     PLAYER.internalMediaReset=true;
   }
@@ -422,17 +426,25 @@ function retirePlaybackPredecessor(p,release=releaseSession){
 }
 // Attachment ownership is not command ownership: a native seek or Pause can
 // change the current command while this same decoder is still loading.
-function beginPlaybackMediaAttachment(p){
+// `sourceVideo` marks a sessionless attachment (direct play or progressive
+// remux): the source's video is on the wire unchanged, so its range is the
+// server's answer for that, `sourceVideoRange`. A session attachment learns
+// its range from the session instead.
+function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(typeof stopFrameDropRecorder==="function")stopFrameDropRecorder(p,"replaced");
   if(typeof translationAttachmentWillChange==="function")translationAttachmentWillChange(p);
   if(typeof sharedCaptionAttachmentWillChange==="function")sharedCaptionAttachmentWillChange(p);
   clearEffectiveProcessing(p);
+  p.selectedAudioRendition=null;
   // A Shared direct session is read by exactly one attachment; any new one on
   // this player, whatever its route, ends it.
   if(p.sharedDirect)releaseSharedDirect(p);
-  const token={id:(p._mediaAttachmentOrdinal||0)+1,audioOrdinal:typeof selectedAudioIndex==="function"?selectedAudioIndex(p):p.audio?.[p.curAudio]?.index,captionPositionReady:false,captionPositionApplied:false};
+  const token={id:(p._mediaAttachmentOrdinal||0)+1,audioOrdinal:typeof selectedAudioIndex==="function"?selectedAudioIndex(p):p.audio?.[p.curAudio]?.index,captionPositionReady:false,captionPositionApplied:false,
+    nativeSubtitles:(p.subs||[]).filter(track=>track.native===true),
+    qualityRange:sourceVideo?p.sourceVideoRange||null:null};
   p._mediaAttachmentOrdinal=token.id;
-  if(p.mediaAttachment?.captionReadyCleanup)p.mediaAttachment.captionReadyCleanup();
+  (p.mediaAttachment||p.retainedCaptionAttachment)?.captionReadyCleanup?.();
+  p.retainedCaptionAttachment=null;
   p.mediaAttachment=token;
   if(p.controlFrameRearm)p.controlFrameRearm();
   const video=typeof document!=="undefined"?document.getElementById("video"):null;

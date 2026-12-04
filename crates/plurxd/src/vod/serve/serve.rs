@@ -1,4 +1,24 @@
 use super::*;
+use crate::fragment_index_cluster::HeldSource as _;
+
+/// A successful finite R→S transfer leaves no writer that could satisfy a
+/// missing-file wait. Recovered S has the output selector without a producer;
+/// a same-boot S retains the producer control only for its terminal cleanup.
+#[cfg(target_os = "linux")]
+fn finite_retained_without_producer(rendition: &Rendition) -> bool {
+    rendition.dir.is_finite()
+        && rendition
+            .dir
+            .finite_producer()
+            .is_none_or(|producer| producer.retained_without_producer())
+}
+
+#[cfg(target_os = "linux")]
+fn retained_finite_segment_absent(index: u32) -> VodError {
+    VodError::PublicationFailed(format!(
+        "retained finite segment {index} is absent; no producer can rematerialize it"
+    ))
+}
 
 impl plurx_core::playback::continuous_quality::QualityReservationPublisher for VodServe {
     /// Publish reservations only while their verified bytes cannot be evicted
@@ -106,7 +126,7 @@ impl VodServe {
             keys.dedup();
             let mut guards = Vec::with_capacity(keys.len());
             for key in keys {
-                guards.push(self.shared.rendition_build_gate(key).lock_owned().await);
+                guards.push(self.shared.rendition_build_gate(key)?.lock_owned().await);
             }
             let mut derived_audio = Vec::new();
             for interval in current.iter().filter(|interval| !old.contains(interval)) {
@@ -126,10 +146,7 @@ impl VodServe {
                     .ok_or("reserved rendition is not locally attached")?;
                 if rendition.closed.load(Relaxed)
                     || rendition.failure().is_some()
-                    || rendition
-                        .source
-                        .as_ref()
-                        .is_none_or(|source| !source.unchanged())
+                    || rendition.source_unverified().await
                     || rendition.recipe.encoding.as_ref().is_none_or(|encoding| {
                         encoding.shared_audio.is_some()
                             || encoding.source_object_version != rung.source_object_version()
@@ -162,22 +179,16 @@ impl VodServe {
                 {
                     return Err("reserved media is not materialized on its exact clock".into());
                 }
-                let init = read_quality_artifact(&rendition.dir.path().join(INIT_NAME), 256 * 1024)
-                    .await?;
-                let media = read_quality_artifact(
-                    &rendition
-                        .dir
-                        .path()
-                        .join(segment_name(u64::from(entry.index))),
+                let init = read_rendition_artifact(&rendition, None, 256 * 1024, deadline).await?;
+                let media = read_rendition_artifact(
+                    &rendition,
+                    Some(entry.index),
                     interval.byte_length,
+                    deadline,
                 )
                 .await?;
                 verify_cached_quality_interval(&init, &media, rung, interval)?;
-                if rendition
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| !source.unchanged())
-                {
+                if rendition.source_unverified().await {
                     return Err("reservation source changed during artifact verification".into());
                 }
                 if let Some(audio) = family.audio() {
@@ -191,10 +202,7 @@ impl VodServe {
                         .ok_or("shared AAC rendition is not locally attached")?;
                     if soundtrack.closed.load(Relaxed)
                         || soundtrack.failure().is_some()
-                        || soundtrack
-                            .source
-                            .as_ref()
-                            .is_none_or(|source| !source.unchanged())
+                        || soundtrack.source.as_ref().missing_or_changed().await
                         || soundtrack.recipe.encoding.as_ref().is_none_or(|encoding| {
                             encoding.source_object_version != audio.source_object_version()
                                 || encoding
@@ -216,8 +224,7 @@ impl VodServe {
                         )
                         .map_err(|error| error.to_string())?;
                     let init =
-                        read_quality_artifact(&soundtrack.dir.path().join(INIT_NAME), 256 * 1024)
-                            .await?;
+                        read_rendition_artifact(&soundtrack, None, 256 * 1024, deadline).await?;
                     for index in dependencies {
                         let entry = soundtrack
                             .plan
@@ -232,9 +239,11 @@ impl VodServe {
                         {
                             return Err("shared AAC dependency is not materialized".into());
                         }
-                        let media = read_quality_artifact(
-                            &soundtrack.dir.path().join(segment_name(u64::from(index))),
+                        let media = read_rendition_artifact(
+                            &soundtrack,
+                            Some(index),
                             16 * 1024 * 1024,
+                            deadline,
                         )
                         .await?;
                         let dependency =
@@ -257,11 +266,7 @@ impl VodServe {
                             derived_audio.push(dependency);
                         }
                     }
-                    if soundtrack
-                        .source
-                        .as_ref()
-                        .is_none_or(|source| !source.unchanged())
-                    {
+                    if soundtrack.source.as_ref().missing_or_changed().await {
                         return Err("shared AAC source changed during artifact verification".into());
                     }
                 }
@@ -344,24 +349,79 @@ impl VodServe {
         // One registry read for the rendition and its owner, so both describe
         // the same incarnation. Same answers as `session_rendition`: a
         // tombstoned or rendition-less session has no facts.
-        let (rendition, owner) = {
+        let (rendition, owner, vod_copy_layout, selected_soundtrack) = {
             let sessions = self.shared.sessions.lock().await;
             let session = sessions.get(session_id)?;
             if session.tombstone.is_some() {
                 return None;
             }
+            let selected = if matches!(
+                session.vod_copy_layout,
+                Some(crate::transcode::VodCopyLayout::SplitV1 { .. })
+            ) {
+                session
+                    .children
+                    .iter()
+                    .map(|child| &child.rendition)
+                    .filter_map(|child| {
+                        let source = child.recipe.audio_index?;
+                        child.recipe.encoding.as_ref()?.shared_audio.as_ref()?;
+                        Some((
+                            source != session.requested_audio_index.unwrap_or(-1),
+                            source,
+                            child,
+                        ))
+                    })
+                    .min_by_key(|(not_preferred, index, _)| (*not_preferred, *index))
+                    .map(|(_, _, child)| Arc::clone(child))
+            } else {
+                None
+            };
             (
                 session.live_rendition().map(Arc::clone)?,
                 session.response_owner(),
+                session.vod_copy_layout.clone(),
+                selected,
             )
         };
+        let audio_recipe = selected_soundtrack
+            .as_ref()
+            .map_or(&rendition.recipe, |child| &child.recipe);
+        let audio_delivery = audio_recipe.audio_delivery.clone();
+        #[cfg(unix)]
+        let audio_delivery = audio_recipe
+            .prepared_truehd()
+            .and_then(|prepared| {
+                use plurx_core::playback::audio::{AudioAction, AudioDelivery};
+                let soundtrack = selected_soundtrack.as_ref()?;
+                let verified = audio_recipe
+                    .encoding
+                    .as_ref()?
+                    .verified_soundtrack(prepared.reader.init(), &soundtrack.key)
+                    .ok()?;
+                Some(AudioDelivery {
+                    action: AudioAction::Copy {
+                        codec: "truehd".into(),
+                        channels: u8::try_from(verified.facts().channels).ok()?,
+                    },
+                    downmix: None,
+                    reason: "prepared_split_soundtrack".into(),
+                })
+            })
+            .or(audio_delivery);
         Some(VodHlsFacts {
+            vod_copy_layout,
             file: rendition.recipe.file.clone(),
-            audio_index: rendition.recipe.audio_index,
-            aac: rendition.recipe.aac,
-            audio_delivery: rendition.recipe.audio_delivery.clone(),
+            audio_index: audio_recipe.audio_index,
+            aac: audio_recipe.aac
+                && !audio_recipe
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|encoding| encoding.is_source_copy()),
+            audio_delivery,
             preserve_dolby_vision: rendition.recipe.video.preserves_dolby_vision(),
             convert_dolby_vision: rendition.recipe.video.converts_dolby_vision(),
+            hdr10plus_generated_copy: rendition.recipe.video.hdr10plus_generated().is_some(),
             encoding: rendition.recipe.encoding.clone(),
             response_owner: owner,
         })
@@ -372,6 +432,21 @@ impl VodServe {
         session_id: &str,
         incarnation_id: &str,
     ) -> Option<plurx_core::transcode::dv_processing::DvEffectiveProcessingReport> {
+        self.dv_effective_report_with_display(session_id, incarnation_id)
+            .await
+            .map(|(report, _)| report)
+    }
+
+    /// The current report with the session's display-target facts, read from
+    /// the same runtime under the same fences, for the Playback info rows.
+    pub(crate) async fn dv_effective_report_with_display(
+        &self,
+        session_id: &str,
+        incarnation_id: &str,
+    ) -> Option<(
+        plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
+        crate::vodserve::DvReportDisplay,
+    )> {
         #[cfg(target_os = "linux")]
         {
             let publication = self.session_rendition(session_id).await?;
@@ -379,10 +454,7 @@ impl VodServe {
             let (rendition, _, _) = publication.result.ok()?;
             if rendition.closed.load(Relaxed)
                 || rendition.failure().is_some()
-                || rendition
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| !source.unchanged())
+                || rendition.source_unverified().await
             {
                 return None;
             }
@@ -401,7 +473,15 @@ impl VodServe {
             }
             // No await follows this final allowance check: a seek processed
             // during the owner lookup cannot return a previously cloned report.
-            runtime.effective_report(plan, incarnation_id, &owner.incarnation)
+            let report = runtime.effective_report(plan, incarnation_id, &owner.incarnation)?;
+            Some((
+                report,
+                crate::vodserve::DvReportDisplay {
+                    display: runtime.display.clone(),
+                    note: runtime.display_target_note.clone(),
+                    facts: runtime.dv_row_facts.clone(),
+                },
+            ))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -464,13 +544,19 @@ impl VodServe {
     pub async fn recovered_start(&self, session_id: &str) -> Option<RecoveredVod> {
         let sessions = self.shared.sessions.lock().await;
         let session = sessions.get(session_id)?;
-        if session.tombstone.is_some() {
+        if session.tombstone.is_some()
+            || session.encoded_split_only() && session.encoded_projection.is_none()
+        {
             return None;
         }
         Some(RecoveredVod {
             start: VodStart {
+                incarnation: Arc::clone(&session.incarnation),
                 session_id: session_id.to_owned(),
                 duration_ms: plan_duration_ms(&session.live_rendition()?.plan),
+                split: session.encoded_projection.is_some()
+                    || session.live_rendition()?.recipe.audio_excluded,
+                vod_copy_layout: session.vod_copy_layout.clone(),
             },
             target_height: session.target_height,
             kind: session.kind,
@@ -491,6 +577,11 @@ impl VodServe {
             .await;
         self.shared.preparation_storage.maintain(&self.shared).await;
         self.shared.reconcile_obsolete_encoded_generations().await;
+        #[cfg(target_os = "linux")]
+        self.shared
+            .retained_artifacts
+            .reconcile_static_policy(self.shared.store.as_ref())
+            .await;
         self.shared
             .retained_artifacts
             .collect(&self.shared.base)
@@ -561,90 +652,7 @@ impl VodServe {
         // A terminal session retains only its compact exact response owner for
         // the bounded late-410 replay window. After that window, release it
         // only when a fresh durable read proves this capability cannot be active.
-        // Store I/O stays outside both the per-id lifecycle gate and the
-        // node-wide session registry lock.
-        let mut terminal_eviction_candidates = {
-            let sessions = self.shared.sessions.lock().await;
-            sessions
-                .iter()
-                .filter_map(|(session_id, session)| {
-                    let cleanup = session.terminal_cleanup.as_ref()?;
-                    (session.tombstone.is_some()
-                        && cleanup.is_finished()
-                        && cleanup.retention_expired()
-                        && session.terminal_replay_expired())
-                    .then(|| TerminalEvictionCandidate {
-                        session_id: session_id.clone(),
-                        lifecycle: Arc::clone(&session.lifecycle),
-                        incarnation: Arc::clone(&session.incarnation),
-                        cleanup: Arc::clone(cleanup),
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        // Confirm one bounded, fair batch per tick. A Store timeout therefore
-        // costs at most one timeout interval instead of one interval per
-        // fanout wave, while rotating the start prevents a consistently bad
-        // route from pinning every candidate behind it.
-        if !terminal_eviction_candidates.is_empty() {
-            terminal_eviction_candidates
-                .sort_by(|left, right| left.session_id.cmp(&right.session_id));
-            let start = self
-                .shared
-                .terminal_eviction_cursor
-                .fetch_add(TERMINAL_ROUTE_CONFIRM_BATCH as u64, Relaxed)
-                as usize
-                % terminal_eviction_candidates.len();
-            terminal_eviction_candidates.rotate_left(start);
-            terminal_eviction_candidates.truncate(TERMINAL_ROUTE_CONFIRM_BATCH);
-        }
-        let shared = Arc::clone(&self.shared);
-        let terminal_eviction_candidates =
-            futures_util::stream::iter(terminal_eviction_candidates.into_iter().map(|candidate| {
-                let shared = Arc::clone(&shared);
-                async move {
-                    let durable_non_live = shared
-                        .terminal_route_durably_non_live(&candidate.session_id)
-                        .await;
-                    durable_non_live.then_some(candidate)
-                }
-            }))
-            .buffer_unordered(TERMINAL_ROUTE_CONFIRM_FANOUT)
-            .filter_map(std::future::ready)
-            .collect::<Vec<_>>()
-            .await;
-        for candidate in terminal_eviction_candidates {
-            let _lifecycle = candidate.lifecycle.lock().await;
-            let removed = {
-                let mut sessions = self.shared.sessions.lock().await;
-                let exact_terminal = sessions.get(&candidate.session_id).is_some_and(|session| {
-                    Arc::ptr_eq(&session.lifecycle, &candidate.lifecycle)
-                        && Arc::ptr_eq(&session.incarnation, &candidate.incarnation)
-                        && session.tombstone.is_some()
-                        && session.terminal_replay_expired()
-                        && session.terminal_cleanup.as_ref().is_some_and(|cleanup| {
-                            Arc::ptr_eq(cleanup, &candidate.cleanup)
-                                && cleanup.is_finished()
-                                && cleanup.retention_expired()
-                        })
-                });
-                if exact_terminal {
-                    if let Some(session) = sessions.get(&candidate.session_id) {
-                        session.invalidate_observational_attachment();
-                    }
-                    sessions.remove(&candidate.session_id)
-                } else {
-                    None
-                }
-            };
-            if removed.is_some() {
-                tracing::debug!(
-                    target: "plurxd::vodserve",
-                    session = %session_log_id(&candidate.session_id),
-                    "released an expired VOD terminal response-owner tombstone"
-                );
-            }
-        }
+        self.shared.release_terminal_records(None).await;
 
         let expired_grants = {
             let sessions = self.shared.sessions.lock().await;
@@ -712,6 +720,7 @@ impl VodServe {
                             std::mem::take(&mut session.children),
                             session.rendition.take(),
                             session.root_admission.take(),
+                            session.adopted_reader.take(),
                         ))
                     } else {
                         if let Some(session) = sessions.get(&id) {
@@ -722,6 +731,7 @@ impl VodServe {
                                 std::mem::take(&mut session.children),
                                 session.rendition.take(),
                                 session.root_admission.take(),
+                                session.adopted_reader.take(),
                             )
                         })
                     }
@@ -729,20 +739,25 @@ impl VodServe {
                     None
                 }
             };
-            if let Some((children, rendition, root_admission)) = expired_session {
+            if let Some((children, rendition, root_admission, adopted_reader)) = expired_session {
                 let shared = Arc::clone(&self.shared);
                 let cleanup = spawn_cancellation_independent(async move {
                     // Keep the exact per-id gate through all child detaches.
                     // Cancelling maintain cannot let a same-id resurrection
                     // race the departed parent's still-attached reader graph.
                     let _lifecycle = lifecycle_guard;
-                    let _root_admission = root_admission;
                     for child in children {
                         child.detach(&shared.pool).await;
                     }
                     if let Some(rendition) = rendition {
                         rendition.detach_reader(&shared.pool, &id).await;
-                        if rendition.ephemeral_processing {
+                        // A retained carrier leaves with its last session so
+                        // that its borrowed S stays evictable.
+                        #[cfg(target_os = "linux")]
+                        let carrier = rendition.dir.borrows_retained_output();
+                        #[cfg(not(target_os = "linux"))]
+                        let carrier = false;
+                        if rendition.ephemeral_processing || carrier {
                             shared
                                 .purge_if_dormant(&rendition.key, Duration::ZERO)
                                 .await;
@@ -754,6 +769,11 @@ impl VodServe {
                             rendition = %rendition.key,
                             "vod session idle-reaped (sliding TTL)"
                         );
+                        drop(rendition);
+                        drop(root_admission);
+                        if let Some(reader) = adopted_reader {
+                            reader.finish_detach();
+                        }
                     }
                 });
                 let _ = cleanup.await;
@@ -791,6 +811,27 @@ impl VodServe {
         };
         for (key, ttl) in dormant {
             self.shared.purge_if_dormant(&key, ttl).await;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // A finite owner leaves the rich rendition registry before its
+            // actual metadata and response users drain. Revisit only these
+            // existing owners during the ordinary maintenance pass; unknown
+            // native/journal outcomes retain the same owner and operation.
+            let closing_keys: Vec<String> = self
+                .shared
+                .finite_closing
+                .lock()
+                .await
+                .keys()
+                .cloned()
+                .collect();
+            for key in closing_keys {
+                let closing = self.shared.finite_closing.lock().await.get(&key).cloned();
+                if let Some(closing) = closing {
+                    self.shared.retry_finite_closing(key, closing).await;
+                }
+            }
         }
 
         // Kick every driver so holds and idle reclaims are re-examined.
@@ -847,8 +888,35 @@ impl VodServe {
         let sessions = self.shared.sessions.lock().await;
         let session = sessions.get(session_id)?;
         let mut owner = session.response_owner();
+        // A parked attachment is between finite incarnations: its GETs wait
+        // and re-resolve, or carry the typed refusal its successor received.
+        #[cfg(target_os = "linux")]
+        let parked = session.tombstone.is_none()
+            && session.succession.as_ref().is_some_and(|state| {
+                let key = child_rendition_id.unwrap_or(session.rendition_key.as_str());
+                state.keys.iter().any(|parked| parked == key)
+            });
+        #[cfg(not(target_os = "linux"))]
+        let parked = false;
         let result = if let Some(cause) = session.tombstone {
             Err(VodError::Gone(cause))
+        } else if parked {
+            #[cfg(target_os = "linux")]
+            let refused = session
+                .succession
+                .as_ref()
+                .and_then(|state| state.refused.clone());
+            #[cfg(not(target_os = "linux"))]
+            let refused: Option<String> = None;
+            Err(match refused {
+                Some(reason) => VodError::CapacityUnavailable {
+                    reason,
+                    retry_after: PENDING_RETRY_AFTER,
+                },
+                None => VodError::Pending {
+                    retry_after: PENDING_RETRY_AFTER,
+                },
+            })
         } else {
             let selected = match child_rendition_id {
                 None => session.live_rendition().map(Arc::clone),
@@ -858,15 +926,12 @@ impl VodServe {
                     .find(|child| {
                         child.rendition.key == id
                             && child.rendition.recipe.file.id == session.file.id
-                            && child
-                                .rendition
-                                .source
-                                .as_ref()
-                                .map(|source| source.object_version())
+                            // Finite roots and children carry no fence; each
+                            // still names the exact object it serves.
+                            && child.rendition.source_object_version()
                                 == session
                                     .live_rendition()
-                                    .and_then(|root| root.source.as_ref())
-                                    .map(|source| source.object_version())
+                                    .and_then(|root| root.source_object_version())
                     })
                     .map(|child| {
                         owner.media_child = Some(MediaReaderResponseOwner {
@@ -917,6 +982,8 @@ impl VodServe {
         // before its preparation frontier has been admitted.
         let mut demand = None;
         let deadline = Instant::now() + budget;
+        #[cfg(unix)]
+        let finite_output = rendition.dir.finite_output();
         loop {
             // Arm the notification — created AND enabled — before checking
             // the disk. `Notified` registers with its `Notify` only on first
@@ -927,17 +994,52 @@ impl VodServe {
             let notified = rendition.init_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if rendition.dir.has_init().await {
+            #[cfg(unix)]
+            let finite_init_len = match finite_output.as_ref() {
+                Some(output) => output
+                    .file_len(plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile::Init)
+                    .await
+                    .map_err(|error| VodError::Io(io::Error::other(error.to_string())))?,
+                None => None,
+            };
+            #[cfg(unix)]
+            let legacy_init_ready = finite_output.is_none() && rendition.dir.has_init().await;
+            #[cfg(not(unix))]
+            let legacy_init_ready = rendition.dir.has_init().await;
+            // A finite producer publishes init.mp4 before its observer records
+            // the init identity; the init is ready only once both exist, so
+            // no reader compares served bytes against an unknown identity.
+            #[cfg(unix)]
+            let finite_init_ready =
+                finite_init_len.is_some() && rendition.identity.lock().await.identity.is_some();
+            #[cfg(not(unix))]
+            let finite_init_ready = false;
+            if finite_init_ready || legacy_init_ready {
                 rendition.clear_demand(INIT_DEMAND_INDEX);
-                let path = rendition.dir.path().join(INIT_NAME);
-                let ready = open_with_read_custody(
-                    &path,
-                    &format!("{}-init", rendition.key),
-                    &delivery,
-                    custody,
-                )
-                .await
-                .map_err(VodError::Io)?;
+                let etag_stem = format!("{}-init", rendition.key);
+                #[cfg(unix)]
+                let ready =
+                    if let (Some(output), Some(len)) = (finite_output.as_ref(), finite_init_len) {
+                        Self::finite_ready(
+                            output.clone(),
+                            plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile::Init,
+                            len,
+                            &etag_stem,
+                            &delivery,
+                        )
+                    } else {
+                        let path = rendition.dir.path().join(INIT_NAME);
+                        open_with_read_custody(&path, &etag_stem, &delivery, custody)
+                            .await
+                            .map_err(VodError::Io)?
+                    };
+                #[cfg(not(unix))]
+                let ready = {
+                    let path = rendition.dir.path().join(INIT_NAME);
+                    open_with_read_custody(&path, &etag_stem, &delivery, custody)
+                        .await
+                        .map_err(VodError::Io)?
+                };
                 if self.source_changed(rendition) {
                     let cause =
                         "source changed while the rendition init was being opened".to_owned();
@@ -954,13 +1056,21 @@ impl VodServe {
             if let Some(cause) = rendition.failure_cause() {
                 return Err(VodError::ProducerFailed(cause));
             }
-            let demand = demand.get_or_insert_with(|| {
-                let demand = self
+            #[cfg(target_os = "linux")]
+            if finite_retained_without_producer(rendition) {
+                return Err(VodError::PublicationFailed(
+                    "retained finite init is absent; no producer can rematerialize it".into(),
+                ));
+            }
+            if demand.is_none() {
+                let clock = self
                     .shared
-                    .arm_materialize_watchdog(rendition, INIT_DEMAND_INDEX);
+                    .arm_materialize_watchdog(rendition, INIT_DEMAND_INDEX)
+                    .map_err(VodError::Io)?;
                 rendition.kick();
-                demand
-            });
+                demand = Some(clock);
+            }
+            let demand = demand.as_ref().expect("init demand was just armed");
             if let Some(verdict) = demand.expired_verdict().await {
                 return Err(verdict.into_error());
             }
@@ -1022,7 +1132,7 @@ impl VodServe {
         .await
     }
 
-    async fn serve_segment_for_with_read_custody(
+    pub(super) async fn serve_segment_for_with_read_custody(
         &self,
         rendition: &Arc<Rendition>,
         reader: (&str, &str),
@@ -1045,10 +1155,18 @@ impl VodServe {
             .open_materialized_select(rendition, index, &delivery, custody)
             .await?
         {
+            self.shared
+                .pool
+                .metrics_handle()
+                .count_segment_answer(crate::waitpool::VodSegmentAnswer::Stored);
             return Ok(ready);
         }
         if let Some(cause) = rendition.failure_cause() {
             return Err(VodError::ProducerFailed(cause));
+        }
+        #[cfg(target_os = "linux")]
+        if finite_retained_without_producer(rendition) {
+            return Err(retained_finite_segment_absent(index));
         }
         self.blocked_wait_for_with_read_custody(rendition, reader, index, budget, delivery, custody)
             .await
@@ -1113,13 +1231,18 @@ impl VodServe {
                 .map_err(VodError::Busy)?;
             let demand = self
                 .shared
-                .arm_materialize_watchdog_locked(rendition, index, &mut clocks);
+                .arm_materialize_watchdog_locked(rendition, index, &mut clocks)
+                .map_err(VodError::Io)?;
             (wait, demand)
         };
 
         // Admission comes before any persistent demand or deadline state. A
         // refused GET is not work owed by this rendition.
         rendition.kick();
+        // A finite producer cannot reposition itself; this registered demand
+        // may need a successor generation where its producer cannot reach.
+        #[cfg(target_os = "linux")]
+        self.shared.consider_finite_succession(rendition).await;
         // Register before rechecking bytes/failure to close the lost-wakeup
         // window. The registration stays alive through open_materialized,
         // protecting a just-published target from concurrent eviction.
@@ -1127,10 +1250,20 @@ impl VodServe {
             .open_materialized_select(rendition, index, &delivery, custody)
             .await?
         {
+            // Published between the first look and registration: a producer
+            // made it for this demand, not a stored hit.
+            self.shared
+                .pool
+                .metrics_handle()
+                .count_segment_answer(crate::waitpool::VodSegmentAnswer::Produced);
             return Ok(ready);
         }
         if let Some(cause) = rendition.failure_cause() {
             return Err(VodError::ProducerFailed(cause));
+        }
+        #[cfg(target_os = "linux")]
+        if finite_retained_without_producer(rendition) {
+            return Err(retained_finite_segment_absent(index));
         }
         if let Some(verdict) = demand.expired_verdict().await {
             return Err(verdict.into_error());
@@ -1140,9 +1273,20 @@ impl VodServe {
             .get()
             .after_segment_wait_registered()
             .await;
+        let waited_from = tokio::time::Instant::now();
         let outcome = wait
             .wait(deadline.saturating_duration_since(tokio::time::Instant::now()))
             .await;
+        // Pairs with `plurxd::source_input` window reads: this is how long the
+        // GET waited for its segment to be published by the producer.
+        tracing::debug!(
+            target: "plurxd::vodserve",
+            rendition = %rendition.key,
+            index,
+            waited_ms = waited_from.elapsed().as_millis() as u64,
+            outcome = ?outcome,
+            "blocked segment wait resolved"
+        );
         match outcome {
             WaitOutcome::Ready => {
                 self.shared.hooks.get().before_segment_ready_open().await;
@@ -1150,16 +1294,36 @@ impl VodServe {
                     .open_materialized_select(rendition, index, &delivery, custody)
                     .await?
                 {
-                    Some(ready) => Ok(ready),
+                    Some(ready) => {
+                        self.shared
+                            .pool
+                            .metrics_handle()
+                            .count_segment_answer(crate::waitpool::VodSegmentAnswer::Produced);
+                        Ok(ready)
+                    }
                     // An eviction already committed before registration, or an
                     // external unlink, can still remove the file. Publication
                     // during this admitted wait is protected by its narrow pin.
-                    None => Err(VodError::Pending {
-                        retry_after: PENDING_RETRY_AFTER,
-                    }),
+                    None => {
+                        #[cfg(target_os = "linux")]
+                        if finite_retained_without_producer(rendition) {
+                            return Err(retained_finite_segment_absent(index));
+                        }
+                        Err(VodError::Pending {
+                            retry_after: PENDING_RETRY_AFTER,
+                        })
+                    }
                 }
             }
+            #[cfg(target_os = "linux")]
+            WaitOutcome::Deferred => Err(VodError::Pending {
+                retry_after: PENDING_RETRY_AFTER,
+            }),
             WaitOutcome::Deadline => {
+                #[cfg(target_os = "linux")]
+                if finite_retained_without_producer(rendition) {
+                    return Err(retained_finite_segment_absent(index));
+                }
                 if let Some(verdict) = demand.expired_verdict().await {
                     return Err(verdict.into_error());
                 }
@@ -1174,6 +1338,9 @@ impl VodServe {
                 retry_after: MATERIALIZE_EXPIRY_RETAINED,
             }),
             WaitOutcome::PublicationFailed(cause) => Err(VodError::PublicationFailed(cause)),
+            WaitOutcome::FiniteMaterialization(failure) => {
+                Err(VodError::FiniteMaterialization(failure))
+            }
             // The rendition went away under the wait; the session's own
             // tombstone (if any) is the more precise cause on the next GET.
             WaitOutcome::Gone => Err(VodError::Gone(Terminal::Deleted)),
@@ -1233,14 +1400,25 @@ impl VodServe {
         // The materialization instant is part of the etag: key-index-length
         // alone collides across an evict-and-regenerate whose bytes differ
         // while its length happens to match.
-        match open_with_read_custody(
-            &path,
-            &format!("{}-{index}-{at_ms}", rendition.key),
-            delivery,
-            custody,
-        )
-        .await
-        {
+        let etag_stem = format!("{}-{index}-{at_ms}", rendition.key);
+        #[cfg(unix)]
+        let finite_output = rendition.dir.finite_output();
+        #[cfg(unix)]
+        let finite_file =
+            plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile::Segment(index);
+        #[cfg(unix)]
+        let opened = match finite_output {
+            Some(output) => output
+                .file_len(finite_file)
+                .await
+                .map_err(|error| VodError::Io(io::Error::other(error.to_string())))?
+                .map(|len| Self::finite_ready(output, finite_file, len, &etag_stem, delivery))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "finite segment absent")),
+            None => open_with_read_custody(&path, &etag_stem, delivery, custody).await,
+        };
+        #[cfg(not(unix))]
+        let opened = open_with_read_custody(&path, &etag_stem, delivery, custody).await;
+        match opened {
             Ok(mut ready) => {
                 ready.observed_media_duration_ms = plan_media_duration_ms(rendition, index);
                 Ok(Some(ready))
@@ -1251,35 +1429,65 @@ impl VodServe {
         }
     }
 
+    #[cfg(unix)]
+    fn finite_ready(
+        output: plurx_core::adaptive_resources::runtime::finite_vod::FiniteOutput,
+        file: plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile,
+        len: u64,
+        etag_stem: &str,
+        delivery: &Arc<crate::meter::Meter>,
+    ) -> SegmentReady {
+        SegmentReady {
+            observed_media_duration_ms: None,
+            file: ready_file::ReadyFile::Finite { output, file, len },
+            // Finite readers remain pinned by the original R/S output owner.
+            cache_pin: None,
+            projection_scratch: None,
+            len,
+            etag: format!("{etag_stem}-{len}"),
+            delivery: Arc::clone(delivery),
+            retained_lease: None,
+        }
+    }
+
     /// Source-only response boundary: the current no-follow path must still
     /// identify the exact held producer input, even if scanning has not updated
     /// the stored file facts. This cannot queue or rebuild a fragment index.
     #[allow(dead_code)] // The private Source HTTP actor consumer is being integrated.
+    /// The held Source input re-proven for one response. Only a failure to
+    /// read the object just now can pass; an absent or changed object, or a
+    /// response that is not a Source one, cannot.
     pub(crate) async fn source_response_physical_fence(
         &self,
         owner: &ResponseOwner,
-    ) -> Result<crate::fragment_index_cluster::SourceFence, String> {
+    ) -> Result<
+        crate::fragment_index_cluster::SourceFence,
+        crate::fragment_index_cluster::SourceFenceError,
+    > {
+        use crate::fragment_index_cluster::SourceFenceError::Changed;
         let rendition = owner
             .rendition
             .as_ref()
-            .ok_or_else(|| "Source rendition is absent".to_owned())?;
+            .ok_or_else(|| Changed("Source rendition is absent".to_owned()))?;
         if !rendition.key.starts_with("source-") {
-            return Err("Source response has no Source rendition".into());
+            return Err(Changed("Source response has no Source rendition".into()));
         }
         let held = rendition
             .source
             .as_ref()
-            .ok_or_else(|| "Source held input is absent".to_owned())?;
-        if !held.unchanged() {
-            return Err("Source held input changed".into());
+            .ok_or_else(|| Changed("Source held input is absent".to_owned()))?;
+        if !held.unchanged().await {
+            return Err(Changed("Source held input changed".into()));
         }
-        let current = crate::fragment_index_cluster::open_source_playback_fence(
+        let current = crate::fragment_index_cluster::open_source_playback_fence_classified(
             &rendition.recipe.file,
             Some(held.object_version()),
         )
         .await?;
-        if !held.unchanged() {
-            return Err("Source held input changed during response admission".into());
+        if !held.unchanged().await {
+            return Err(Changed(
+                "Source held input changed during response admission".into(),
+            ));
         }
         Ok(current)
     }
@@ -1288,7 +1496,7 @@ impl VodServe {
         rendition
             .source
             .as_ref()
-            .is_some_and(|source| !source.unchanged())
+            .is_some_and(|source| !source.unchanged_in_place())
     }
 }
 
@@ -1304,6 +1512,43 @@ async fn open_with_read_custody(
         Some(custody) => custody.open_ready(path, etag_stem, delivery).await,
         None => open_ready(path, etag_stem, delivery).await,
     }
+}
+
+pub(super) async fn read_rendition_artifact(
+    rendition: &Rendition,
+    index: Option<u32>,
+    limit: u64,
+    deadline: Instant,
+) -> Result<crate::vodserve::ReadyBytes, String> {
+    #[cfg(unix)]
+    if let Some(output) = rendition.dir.finite_output() {
+        use plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile;
+        let file = index.map_or(FiniteFile::Init, FiniteFile::Segment);
+        let len = tokio::time::timeout_at(
+            tokio::time::Instant::from_std(deadline),
+            output.file_len(file),
+        )
+        .await
+        .map_err(|_| "continuous artifact inspection deadline elapsed".to_owned())?
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "continuous artifact is missing".to_owned())?;
+        if len == 0 || len > limit {
+            return Err("continuous artifact is missing or exceeds its byte bound".into());
+        }
+        let mut ready = crate::vodserve::ReadyFile::Finite { output, file, len };
+        return ready
+            .read_all_bounded(limit, deadline)
+            .await
+            .map_err(|error| error.to_string());
+    }
+
+    let path = match index {
+        Some(index) => rendition.dir.path().join(segment_name(u64::from(index))),
+        None => rendition.dir.path().join(INIT_NAME),
+    };
+    read_quality_artifact(&path, limit)
+        .await
+        .map(crate::vodserve::ReadyBytes::Local)
 }
 
 pub(super) async fn read_quality_artifact(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -1412,12 +1657,17 @@ pub(super) fn verify_cached_shared_audio_interval(
     let Some(Unit::Init(init)) = reader.next_unit().map_err(|error| error.to_string())? else {
         return Err("shared AAC artifact has no complete init".into());
     };
+    let facts =
+        plurx_core::fmp4::aac_lc_sample_entry_facts(&init).map_err(|error| error.to_string())?;
+    let expected = audio.facts();
     if reader.buffered() != 0
         || init.tracks.len() != 1
         || init.tracks[0].kind != plurx_core::fmp4::TrackKind::Audio
         || init.tracks[0].timescale != interval.timescale
-        || &plurx_core::fmp4::aac_lc_sample_entry_facts(&init).map_err(|error| error.to_string())?
-            != audio.facts()
+        || facts.codec != expected.codec
+        || facts.channels != expected.channels
+        || facts.sample_rate != expected.sample_rate
+        || facts.samples_per_frame != expected.samples_per_frame
     {
         return Err("shared AAC init shape or clock changed".into());
     }

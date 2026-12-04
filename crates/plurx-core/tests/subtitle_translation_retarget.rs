@@ -15,7 +15,7 @@ fn fixture() -> (tempfile::TempDir, SqliteStore, rusqlite::Connection) {
     let path = dir.path().join("store.db");
     let store = SqliteStore::open(&path).expect("migrate");
     let conn = rusqlite::Connection::open(path).expect("connection");
-    conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}');").expect("catalog");
+    conn.execute_batch("INSERT INTO users(id,username,password_hash,is_admin) VALUES(1,'admin','hash',1); INSERT INTO libraries(id,name,kind,paths) VALUES(1,'movies','movies','[\"/media\"]'); INSERT INTO items(id,library_id,kind,title,sort_title) VALUES(1,1,'movie','Movie','Movie'); INSERT INTO files(id,item_id,path,size,mtime,probe_json) VALUES(1,1,'/media/movie',100,20,'{}'); INSERT INTO settings(key,value) VALUES('subtitles.translation.config.v1','{\"version\":1,\"enabled\":true}'); INSERT OR REPLACE INTO settings(key,value) VALUES('subtitles.ai.v1','{\"version\":1,\"download_match\":true,\"translate_text\":true,\"from_audio\":true,\"ahead_of_time\":false,\"who\":\"admins\",\"quality\":\"balanced\"}');").expect("catalog");
     (dir, store, conn)
 }
 fn mutation(action: TranslationAction, now: i64) -> TranslationMutation {
@@ -56,6 +56,7 @@ fn create() -> TranslationMutation {
             position_ms: 0,
             playback_rate: 1.0,
             paused: false,
+            finish: false,
             continuity_id: None,
         },
         1_000,
@@ -159,7 +160,7 @@ async fn retarget_preserves_root_epoch_and_demand_but_never_reuses_a_producer_in
 #[tokio::test]
 async fn retarget_refuses_expired_or_revoked_demand_disable_and_newer_view() {
     for change in ["UPDATE subtitle_translation_demands SET expires_at_ms=1001", "UPDATE users SET is_admin=0 WHERE id=1",
-        "UPDATE settings SET value='{\"version\":1,\"enabled\":false}' WHERE key='subtitles.translation.config.v1'",
+        "UPDATE settings SET value='{\"version\":1,\"enabled\":false}' WHERE key='subtitles.translation.config.v1'; UPDATE settings SET value=json_set(value,'$.from_audio',json('false')) WHERE key='subtitles.ai.v1';",
         "UPDATE subtitle_translation_operations SET view_revision=view_revision+1"] {
         let (_dir,store,conn)=fixture();
         let created=store.mutate_subtitle_translation(create()).await.expect("create");
@@ -192,6 +193,8 @@ fn canonical_fixture_rows(rows: Vec<(String, String)>) -> Vec<(String, String)> 
 #[tokio::test]
 async fn sqlite_recognized_legacy_trigger_upgrade_preserves_operation_and_receipt_rows() {
     let (dir, store, conn) = fixture();
+    // A complete upgrade reapplies the lease overlay atop managed v7.
+    let expected_current = fixture_schema_rows(&conn, MANAGED_SHAPE);
     let request = create();
     let created = store
         .mutate_subtitle_translation(request.clone())
@@ -305,9 +308,7 @@ async fn sqlite_recognized_legacy_trigger_upgrade_preserves_operation_and_receip
         rusqlite::Connection::open(dir.path().join("store.db")).expect("upgraded fixture");
     assert_eq!(
         fixture_schema_rows(&current, MANAGED_SHAPE),
-        source_extensions_fixture::managed_fixture_rows(
-            &source_extensions_fixture::managed_fixture_connection(6)
-        )
+        expected_current
     );
     assert_eq!(
         current
@@ -316,8 +317,8 @@ async fn sqlite_recognized_legacy_trigger_upgrade_preserves_operation_and_receip
                 [],
                 |row| row.get::<_, i64>(0)
             )
-            .expect("upgraded v6 marker"),
-        6
+            .expect("upgraded v7 marker"),
+        7
     );
     assert_eq!(current.query_row("SELECT receipt_json FROM subtitle_model_receipts WHERE node_id='fixture-node' AND model_id='fixture-model'", [], |row| row.get::<_, String>(0)).expect("retained managed model receipt"), "{}");
     assert_eq!(

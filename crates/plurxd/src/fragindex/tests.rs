@@ -2,6 +2,120 @@ use super::*;
 use plurx_core::segplan::{self, SEGPLAN_VERSION};
 use plurx_core::testfixtures;
 
+/// lab5, 2026-11-25: a host OOM killed file 206's metadata probe and the
+/// kill was recorded as a terminal refusal of that delivery route. A probe
+/// killed from outside is transient, as the index pipe already was; a probe
+/// that refuses the source is not.
+#[test]
+fn an_externally_killed_probe_is_a_transient_failure() {
+    use crate::ffmpeg::{HeldPacketProbeError, HeldProbeError};
+
+    let killed = metadata_probe_failure(HeldProbeError::Interrupted(
+        "index metadata probe exited signal: 9 (SIGKILL)".into(),
+    ));
+    assert_eq!(killed.code, IndexFailureCode::IndexProcessFailed);
+    assert!(killed.transient_allowlisted);
+    assert_eq!(
+        killed.reason,
+        "index metadata probe exited signal: 9 (SIGKILL)"
+    );
+    let refused = metadata_probe_failure(HeldProbeError::Failed(
+        "index metadata probe exited exit status: 1".into(),
+    ));
+    assert_eq!(refused.code, IndexFailureCode::IndexProcessFailed);
+    assert!(!refused.transient_allowlisted);
+    let timeout = metadata_probe_failure(HeldProbeError::Timeout(
+        "index metadata probe timed out after 30 seconds".into(),
+    ));
+    assert_eq!(timeout.code, IndexFailureCode::IndexProbeTimeout);
+    assert!(timeout.transient_allowlisted);
+
+    let packet = packet_probe_failure(HeldPacketProbeError::Interrupted("killed".into()), 0, 0);
+    assert_eq!(packet.code, IndexFailureCode::IndexProcessFailed);
+    assert!(packet.transient_allowlisted);
+    let packet = packet_probe_failure(HeldPacketProbeError::Process("refused".into()), 0, 0);
+    assert!(!packet.transient_allowlisted);
+}
+
+/// The F+ first-packet identity recorded every failure, its own deadline and
+/// an outside kill included, as a terminal `index_completion_unverified`.
+/// Only the media's answer is terminal now.
+#[test]
+fn an_interrupted_packet_identity_is_a_transient_failure() {
+    use crate::ffmpeg::HeldProbeError;
+
+    let killed = packet_identity_failure(PacketIdentityError::Probe(HeldProbeError::Interrupted(
+        "F+ first packet identity exited signal: 9 (SIGKILL)".into(),
+    )));
+    assert_eq!(killed.code, IndexFailureCode::IndexProcessFailed);
+    assert!(killed.transient_allowlisted);
+    assert_eq!(
+        killed.reason,
+        "F+ source packet identity: F+ first packet identity exited signal: 9 (SIGKILL)"
+    );
+    let timeout = packet_identity_failure(PacketIdentityError::Probe(HeldProbeError::Timeout(
+        "F+ first packet identity timed out after 30 seconds".into(),
+    )));
+    assert_eq!(timeout.code, IndexFailureCode::IndexProbeTimeout);
+    assert!(timeout.transient_allowlisted);
+    let source = packet_identity_failure(PacketIdentityError::Source("Input/output error".into()));
+    assert_eq!(source.code, IndexFailureCode::IndexSourceIo);
+    assert!(source.transient_allowlisted);
+
+    let refused = packet_identity_failure(PacketIdentityError::Probe(HeldProbeError::Failed(
+        "F+ first packet identity exited exit status: 1".into(),
+    )));
+    assert_eq!(refused.code, IndexFailureCode::IndexCompletionUnverified);
+    assert!(!refused.transient_allowlisted);
+    let unverified = packet_identity_failure(PacketIdentityError::from(
+        filtered_packet_hash(b"", 0, (1, 1000)).expect_err("no hash"),
+    ));
+    assert_eq!(unverified.code, IndexFailureCode::IndexCompletionUnverified);
+    assert!(!unverified.transient_allowlisted);
+    assert_eq!(
+        unverified.reason,
+        "F+ source packet identity: F+ packet hash has no time base"
+    );
+
+    // After a failed bridge read, the child's refusal is the read's failure.
+    for error in [
+        PacketIdentityError::Probe(HeldProbeError::Failed("exited exit status: 1".into())),
+        PacketIdentityError::Unverified("did not identify exactly one source packet".into()),
+    ] {
+        let failure = packet_identity_failure(read_failure_is_the_source(error, true));
+        assert_eq!(failure.code, IndexFailureCode::IndexSourceIo);
+        assert!(failure.transient_allowlisted);
+    }
+    let clean = read_failure_is_the_source(
+        PacketIdentityError::Unverified("did not identify exactly one source packet".into()),
+        false,
+    );
+    assert!(matches!(clean, PacketIdentityError::Unverified(_)));
+    let timeout = read_failure_is_the_source(
+        PacketIdentityError::Probe(HeldProbeError::Timeout("timed out".into())),
+        true,
+    );
+    assert!(matches!(
+        timeout,
+        PacketIdentityError::Probe(HeldProbeError::Timeout(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_external_index_process_kill_is_a_bounded_transient_failure() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    let killed = index_process_exit_failure(ExitStatus::from_raw(libc::SIGKILL), 1089);
+    assert_eq!(killed.code, IndexFailureCode::IndexProcessFailed);
+    assert!(killed.transient_allowlisted);
+    assert!(!index_process_exit_failure(ExitStatus::from_raw(256), 0).transient_allowlisted);
+    assert!(
+        !index_process_exit_failure(ExitStatus::from_raw(libc::SIGSEGV), 0).transient_allowlisted
+    );
+}
+
 /// A source with a nonzero start and reordered pictures exercises both parts
 /// of the fitted clock: the source DTS origin removed by the copy muxer and
 /// each sample's signed composition offset. This compares the real ffprobe
@@ -77,6 +191,7 @@ async fn fitted_index_clock_matches_nonzero_start_b_frame_packet_pts() {
         source.to_str().expect("fixture path"),
         0,
         false,
+        None,
     ));
     let identity = testfixtures::run(&mut identity_probe);
     let origin_probe = RefitPacketOrigin {
@@ -342,6 +457,14 @@ fn dvh1_completeness_revision_retries_only_affected_copy_indexes() {
         let video =
             transcode::CopyVideoOptions::new(true, preserve).with_parameter_set_retention(retain);
         let mut old_recipe = transcode::copy_video_args(&file, video);
+        // Every ordinary copy identity carries its landing-clock revision;
+        // only the dvh1 completeness component may differ here.
+        if video.dolby_vision_refit().is_none() {
+            old_recipe.push(format!(
+                "--plurx-copy-landing-clock={}",
+                plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
+            ));
+        }
         old_recipe.push(format!(
             "--plurx-hdr10-index={}",
             fmp4::HDR10_INDEX_METADATA_REVISION
@@ -729,7 +852,12 @@ async fn hevc_incomplete_stderr_cannot_publish_a_proofless_index() {
             std::task::Poll::Ready(Err(std::io::Error::other("failed stderr")))
         }
     }
-    let (_, _, trace) = read_stderr_tail(FailedRead, None, true).await;
+    let (_, _, trace) = read_stderr_tail(
+        FailedRead,
+        None,
+        Some(plurx_core::hevc_configuration::Trace::default()),
+    )
+    .await;
     assert!(trace.is_none());
     let mut outcome = IndexOutcome::Built(Box::new(FragmentIndex::new(
         90_000,
@@ -1986,6 +2114,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         dolby_vision: None,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
         hdr10_sei: Vec::new(),
     };
@@ -1996,6 +2125,7 @@ async fn a_film_whose_clean_starts_disagree_is_not_vod_presentable() {
         dolby_vision: None,
         dvh1_parameter_sets: Vec::new(),
         dvh1_parameter_sets_malformed: false,
+        repair_dvh1_depth: false,
         parameter_sets: vec![vec![0x40, 0x01, 0x0d]],
         hdr10_sei: Vec::new(),
     };
@@ -2245,8 +2375,8 @@ mod dv_title_companion {
             "argv carries no scan"
         );
         let spawn = source
-            .find("Some(ride) => ride.spawn(source, budget)")
-            .expect("spawn");
+            .find(".spawn(source, runtime_cache, budget, cancel)")
+            .expect("spawn with the runtime cache");
         let finish = source
             .find("let pending = ride.finish(file.id, task, lead_built, wait).await;")
             .expect("finish");
@@ -2297,7 +2427,7 @@ exec /bin/sleep 60
         let source = std::fs::File::open(source_path).expect("source descriptor");
         let (_store, _job, active) = crate::background_jobs::tests::active().await;
         let task = crate::background_jobs::budgeted(active.fence().source_budget(), async {
-            ride.spawn(&source, Duration::from_secs(60))
+            ride.spawn(&source, directory.path(), Duration::from_secs(60), None)
                 .expect("owned companion")
         })
         .await;

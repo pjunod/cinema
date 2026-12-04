@@ -77,6 +77,7 @@ pub(in crate::http::hls) fn hold_viewer_demand(
                 viewer,
                 request,
                 scanner_digest: tools.title_scanner_digest(),
+                scanner_generation: crate::dv_tools::TITLE_SCANNER_GENERATION,
                 deadline_ms: now.saturating_add(VIEWER_DEMAND_MS),
                 now_ms: now,
             })
@@ -91,7 +92,7 @@ pub(in crate::http::hls) fn hold_viewer_demand(
     });
 }
 
-// FEL measurement workers and their installed scanner exist only on Linux.
+// Live FEL measurement is scheduled only on Linux.
 #[cfg(not(target_os = "linux"))]
 pub(in crate::http::hls) fn hold_viewer_demand(
     _state: &AppState,
@@ -191,9 +192,7 @@ impl Check {
                 selection,
                 wait.intent
                     .request
-                    .candidate_context
-                    .as_ref()
-                    .map(|context| context.selected_candidate.target_height)
+                    .processed_ask_target_height()
                     .unwrap_or(wait.wait.request.output.height),
             )
         }) {
@@ -244,11 +243,18 @@ impl Check {
         }
         let playback_id = wait.intent.playback_id.clone();
         let generation = wait.intent.incarnation_id.clone();
-        let reason = reason
+        let reason: String = reason
             .chars()
             .filter(|c| !c.is_control())
             .take(512)
             .collect();
+        tracing::info!(
+            target: "plurxd::http::hls",
+            session = %crate::transcode::session_log_id(&self.session),
+            file_id = self.wait.file_id,
+            %reason,
+            "FEL qualification continuation stopped"
+        );
         entries.insert(
             self.session.clone(),
             Entry::Skipped {
@@ -273,10 +279,7 @@ impl Check {
         }
         let mut intent = wait.intent.clone();
         let mut request = request;
-        request
-            .candidate_context
-            .as_mut()?
-            .required_fel_qualification = Some(wait.wait.clone());
+        request.require_fel_qualification(wait.wait.clone())?;
         intent.auto_policy = request.automatic;
         intent.request = request;
         let report = ProcessingSkip { generation: intent.incarnation_id.clone(),
@@ -344,9 +347,7 @@ pub(in crate::http::hls) fn note_accepted_control(
     let previous_target_height = check
         .intent
         .request
-        .candidate_context
-        .as_ref()
-        .map(|context| context.selected_candidate.target_height)
+        .processed_ask_target_height()
         .unwrap_or(0);
     let inputs = ControlInputs {
         route: route.clone(),
@@ -470,13 +471,17 @@ async fn resolve_current(
         inputs.previous_target_height,
     )
     .await;
+    use super::super::preparation::QualifiedUpgradeReplanError;
     let fresh = match fresh {
         Ok(request) => request,
-        Err(reason) => return Ok(Resolution::Terminal(reason)),
+        Err(QualifiedUpgradeReplanError::Retry) => return Ok(Resolution::Pending),
+        Err(QualifiedUpgradeReplanError::Terminal(reason)) => {
+            return Ok(Resolution::Terminal(reason));
+        }
     };
     let current = state
         .transcode
-        .validate_candidate_planning_binding(&fresh, None, None)
+        .processed_planning_authority(&fresh, None)
         .await
         .map_err(|_| ())?;
     if current.as_ref().is_none_or(|current| {

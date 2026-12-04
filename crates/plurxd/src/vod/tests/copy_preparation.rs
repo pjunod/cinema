@@ -30,7 +30,8 @@ async fn manual_copy_queued_metadata_and_unsupported_versions_refuse_before_publ
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "metadata-test".into(), "test-local".into());
     let mut manual = request("metadata", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -117,7 +118,8 @@ async fn manual_copy_manager_queue_worker_and_matching_new_attachment_use_only_l
         .with_copy_test_vod(Arc::clone(&serve));
     // A real cold mid-film attachment leaves a suffix, not a complete output.
     let mut manual = request("cold-manual", 8.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -181,17 +183,17 @@ async fn manual_copy_manager_queue_worker_and_matching_new_attachment_use_only_l
         ("hdr", { let mut r = manual.clone(); r.hdr10 = true; r }),
     ] {
         let logical = Some(super::retained_manifest::LogicalOutput::resolve(&changed, None, &file, video));
-        assert!(registry.acquire_prepared_manual(&rendition, &logical, &file).await.is_none(),
+        assert!(registry.acquire_prepared_manual(&rendition.retained_probe(), &logical, &file).await.is_none(),
             "{name} cannot inherit private artifact facts");
     }
     let mut wrong_container = file.clone();
     wrong_container.container = Some("mp4".into());
     let logical = Some(super::retained_manifest::LogicalOutput::resolve(&manual, None, &file, video));
-    assert!(registry.acquire_prepared_manual(&rendition, &logical, &wrong_container).await.is_none(),
+    assert!(registry.acquire_prepared_manual(&rendition.retained_probe(), &logical, &wrong_container).await.is_none(),
         "incoming metadata, not discarded healthy Recipe, must match");
     let mut forged = later.facts();
     forged.output_identity = "f".repeat(64);
-    assert!(registry.acquire_expected_for_request(&forged, &rendition, &logical).is_none(),
+    assert!(registry.acquire_expected_for_request(&forged, &rendition.retained_probe(), &logical).is_none(),
         "serialized facts do not mint private proof");
     let restarted = local_serve(base.path().to_owned(), Arc::clone(&store));
     restarted.try_create(&manual, &file, &settings(), VodAttribution {
@@ -203,7 +205,7 @@ async fn manual_copy_manager_queue_worker_and_matching_new_attachment_use_only_l
     let mut changed_source = std::fs::OpenOptions::new().append(true).open(&file.path)
         .expect("owned source");
     std::io::Write::write_all(&mut changed_source, b"new physical incarnation").expect("source change");
-    assert!(registry.acquire_prepared_manual(&rendition, &logical, &file).await.is_none(),
+    assert!(registry.acquire_prepared_manual(&rendition.retained_probe(), &logical, &file).await.is_none(),
         "changed physical source refuses new attachment authority");
     serve.end("cold-manual", Terminal::Deleted).await;
     serve.end("later-manual", Terminal::Deleted).await;
@@ -303,6 +305,9 @@ async fn prepared_copy_consumer(control: u8) {
         // The private 64 MiB reservation coexists with the incumbent's
         // already-materialized ordinary output in the shared retention budget.
         preparation_settings.output_budget_bytes = 128 << 20;
+    } else if control == 6 {
+        // Isolate the capacity check from any completed incumbent artifact.
+        playback_settings.completed_cache_bytes = 0;
     } else if control == 17 {
         preparation_settings.output_budget_bytes = 0;
     }
@@ -382,6 +387,12 @@ async fn prepared_copy_consumer(control: u8) {
         let mut held = Some(pause.reached().await);
         let private_source = serve.shared.renditions.lock().await.values().find(|rendition| rendition.private_storage.is_some()).cloned();
         let reap_fault = Arc::new(PrivateWaitFailure { fail: AtomicBool::new(true), attempts: AtomicU64::new(0) });
+        let snapshot_source = (control == 12).then(|| private_source.as_ref().expect("installed private rendition"));
+        if let Some(source) = snapshot_source {
+            // The constructor has returned at the snapshot barrier. Hold
+            // cleanup at unlink so its reservation can be inspected after abort.
+            hooks.private_failures.lock().expect("unlink fault").insert(format!("unlink:{}", source.key));
+        }
         if control == 15 {
             let source = private_source.as_ref().expect("registered private producer");
             assert!(!matches!(source.slot.belief().await, Producer::Absent { .. }));
@@ -390,7 +401,7 @@ async fn prepared_copy_consumer(control: u8) {
         }
         task.abort(); assert!(task.await.is_err_and(|error| error.is_cancelled()));
         serve.shared.preparation_storage.maintain(&serve.shared).await;
-        assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 1, "constructor/writer/child still owns capacity");
+        assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 1, "private storage still owns capacity");
         { let ordinary = incumbent.manifest.lock().await;
             let owned = if ordinary.is_admitted() { 0 } else { ordinary.materialized_bytes() };
             assert_eq!(serve.shared.working_set.load(Relaxed), owned, "private teardown never adds to the incumbent's ordinary pressure");
@@ -426,7 +437,14 @@ async fn prepared_copy_consumer(control: u8) {
             assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 1, "unlink fault remains owned after child reap clears");
             hooks.private_failures.lock().expect("clear unlink").clear();
         }
+        if let Some(source) = snapshot_source {
+            assert!(source.dir.path().join(super::preparation_storage::MARKER).exists());
+            hooks.private_failures.lock().expect("clear unlink").remove(&format!("unlink:{}", source.key));
+        }
         drain_private_cleanup(&serve).await;
+        if let Some(source) = snapshot_source {
+            assert!(!source.dir.path().exists(), "cleanup removed the private directory");
+        }
         assert_eq!(serve.shared.preparation_media.load(Relaxed), 0);
         assert_eq!(serve.shared.retained_artifacts.test_preparation_count(), 0);
         serve.end("incumbent", Terminal::Deleted).await; active.finish().await;
@@ -464,8 +482,16 @@ async fn prepared_copy_consumer(control: u8) {
         serve.shared.test_hooks().private_failures.lock().expect("clear fault").clear();
         drain_private_cleanup(&serve).await;
         assert_eq!(serve.shared.preparation_media.load(Relaxed), 0);
-        serve.shared.retained_artifacts.collect(base.path()).await;
-        assert!(serve.shared.retained_artifacts.test_capacity_snapshot().0 < held_capacity.0, "the partial retained charge releases only after source settlement");
+        // A collection pass can defer when another owner holds the collector.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                serve.shared.retained_artifacts.collect(base.path()).await;
+                if serve.shared.retained_artifacts.test_capacity_snapshot().0 == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("the partial retained charge releases after source settlement");
         serve.end("incumbent", Terminal::Deleted).await; active.finish().await;
         return;
     }
@@ -553,7 +579,9 @@ async fn prepared_copy_consumer(control: u8) {
         serve.end("incumbent", Terminal::Deleted).await; active.finish().await;
         return;
     }
-    serve.try_create(VodRecipeRequest { admission_priority: crate::admission::Priority::Live, root_admission: None, soundtrack: None, companion: None,
+    serve.try_create(VodRecipeRequest {
+        split_soundtracks: Vec::new(),
+        admission_priority: crate::admission::Priority::Live, root_admission: None, soundtrack: None, companion: None,
         request: &incoming, encoding: None, measured_candidate: None,
         retained_capture: RetainedOutputCapture::Restore(Some(facts.clone())),
     }, &file, &settings(), VodAttribution { user_name: "paul", item_title: "fixture", supersession_user: "user" },
@@ -792,7 +820,8 @@ async fn output_prepare_rows_carry_a_deadline() {
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "d2-deadline".into(), "test-local".into());
     let mut manual = request("deadline", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -853,6 +882,217 @@ impl crate::prodrun::ProducerReapHooks for PrivateWaitFailure {
 #[tokio::test]
 async fn preparation_real_wait_and_unlink_failure_retries_preserve_capacity_and_cleanup_fairness() { prepared_copy_consumer(15).await; }
 
+#[tokio::test]
+async fn indexed_resume_preparation_reaps_before_releasing_custody_and_play_uses_its_window() {
+    use plurx_core::cluster::coordination::{LeaseClaim, StoreCoordinator};
+    use plurx_core::store::background_jobs_resources::{
+        BackgroundSourceOwner, BackgroundSourceRegistration,
+    };
+
+    let base = crate::test_tempdir().expect("resume preparation fixture");
+    let original = fixture_file();
+    let path = base.path().join("resume-source.mkv");
+    testfixtures::run(
+        std::process::Command::new(testfixtures::ffmpeg())
+            .args(["-v", "error", "-y", "-stream_loop", "4", "-i"])
+            .arg(&original.path)
+            .args(["-map", "0:v:0", "-t", "48", "-c", "copy"])
+            .arg(&path),
+    );
+    let (serve, file) = serve_on_file(base.path(), media_file_at(path, 48_000)).await;
+    let store = Arc::clone(&serve.shared.store);
+    let library = store
+        .create_library(&plurx_core::domain::NewLibrary {
+            name: "resume preparation".into(),
+            kind: plurx_core::domain::LibraryKind::Movies,
+            paths: vec![base.path().to_path_buf()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&plurx_core::domain::NewItem {
+            library_id: library.id,
+            kind: plurx_core::domain::ItemKind::Movie,
+            parent_id: None,
+            title: "resume preparation".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    assert_eq!(
+        store
+            .upsert_file(
+                item,
+                &file.path.to_string_lossy(),
+                file.size,
+                file.mtime,
+                &plurx_core::domain::ProbeResult::default(),
+            )
+            .await
+            .expect("source row"),
+        file.id,
+    );
+    let settings = settings();
+    let initial = request("prepare-resume", 0.0);
+    let (attachment, _, _) = serve
+        .resolve_rendition(&mut (&initial).into(), &file, &settings, None, None, None, true)
+        .await
+        .expect("ordinary indexed recipe");
+    let rendition = Arc::clone(&attachment.rendition);
+    drop(attachment);
+    let start = rendition
+        .plan
+        .entry(1)
+        .expect("resume entry")
+        .start_ticks as f64
+        / f64::from(rendition.timescale);
+    let start_ms = (start * 1_000.0).round() as i64;
+    let window = super::vod_startup_prediction::startup_window(&rendition.plan, start_ms)
+        .expect("startup decode window");
+    let first = window.first;
+    let last = window.last;
+    let next = rendition
+        .plan
+        .entry(last + 1)
+        .expect("continuation entry")
+        .index;
+    let coordinator = StoreCoordinator::new(Arc::clone(&store), "test-local").expect("coordinator");
+    let LeaseClaim::Acquired(lease) = coordinator
+        .acquire("subtitle-read-attest:test-local:0", Duration::from_secs(60))
+        .await
+        .expect("lease")
+    else {
+        panic!("test resume source slot is free");
+    };
+    let owner = BackgroundSourceOwner::ReadAttestation {
+        lease,
+        file_id: file.id,
+        source_size: file.size,
+        source_mtime: file.mtime,
+    };
+    let BackgroundSourceRegistration::Registered(custody) = store
+        .register_background_source_custody(owner.clone(), crate::state::clock_ms())
+        .await
+        .expect("register source custody")
+    else {
+        panic!("test source custody must be admitted");
+    };
+    // The registered read-preparation lease is already the active reader.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let budget = crate::background_jobs::SourceReadBudget::from_existing_custody(
+        Arc::clone(&store),
+        &custody,
+        cancel,
+    );
+    let reap_fault = Arc::new(PrivateWaitFailure {
+        fail: AtomicBool::new(true),
+        attempts: AtomicU64::new(0),
+    });
+    rendition.slot.set_reap_hooks(reap_fault.clone()).await;
+    let work = rendition
+        .queue_resume_preparation(
+            window,
+            8 << 20,
+            Instant::now() + Duration::from_secs(30),
+            budget,
+        )
+        .expect("queue an exact bounded preparation");
+    let reaper_started = tokio::time::timeout(Duration::from_secs(30), async {
+        while reap_fault.attempts.load(Acquire) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let early_ack = tokio::time::timeout(Duration::from_millis(200), work.wait_settled()).await;
+    let still_charged = store
+        .resolve_background_source_custody(custody.clone())
+        .await;
+    reap_fault.fail.store(false, Release);
+    reaper_started.expect("the real prepared producer reached its reaper");
+    assert!(
+        early_ack.is_err(),
+        "the reaper's failed wait must not signal settlement"
+    );
+    assert!(still_charged.expect("exact custody observation").is_some());
+    tokio::time::timeout(Duration::from_secs(10), work.wait_settled())
+        .await
+        .expect("join child, writer and source input");
+    assert!(matches!(
+        rendition.slot.belief().await,
+        Producer::Absent { .. }
+    ));
+    crate::background_jobs::settle_read_lease(&store, &owner, Some(custody.clone()), true).await;
+    assert!(store
+        .resolve_background_source_custody(custody)
+        .await
+        .expect("read settlement")
+        .is_none());
+
+    let prepared_name = segment_name(u64::from(first));
+    let prepared = tokio::fs::read(rendition.dir.path().join(&prepared_name))
+        .await
+        .expect("bounded worker produced real media");
+    {
+        let manifest = rendition.manifest.lock().await;
+        assert_eq!(
+            manifest.materialized_count(),
+            usize::try_from(last - first + 1).expect("startup window is bounded"),
+            "only the requested range was produced"
+        );
+        assert!(manifest
+            .state(last)
+            .is_some_and(|entry| entry.is_materialized()));
+        assert!(manifest
+            .state(next)
+            .is_some_and(|entry| !entry.is_materialized()));
+    }
+    let resumed = request("resume-viewer", start);
+    serve
+        .try_create(
+            &resumed,
+            &file,
+            &settings,
+            VodAttribution {
+                user_name: "paul",
+                item_title: "Fixture",
+                supersession_user: "[\"user_id\",1]",
+            },
+            "resumed".into(),
+        )
+        .await
+        .expect("ordinary create attaches the indexed resume");
+    let session_rendition = serve.shared.sessions.lock().await["resumed"]
+        .live_rendition()
+        .cloned()
+        .expect("ordinary session rendition");
+    assert!(Arc::ptr_eq(&session_rendition, &rendition));
+    assert_eq!(serve.startup_seek_ready_ms("resumed", start_ms + 100), None);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while serve.startup_seek_ready_ms("resumed", start_ms) != Some(start_ms) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the ordinary attachment observes its exact initialized decode window");
+    let mut ready = fetch(&serve, "resumed", &prepared_name).await;
+    let body = ready
+        .file
+        .read_all_bounded(ready.len, Instant::now() + Duration::from_secs(30))
+        .await
+        .expect("read prepared SEG")
+        .to_vec();
+    assert_eq!(body, prepared);
+    let continued = fetch(&serve, "resumed", &segment_name(u64::from(next))).await;
+    assert!(
+        continued.len > 0,
+        "ordinary play continues past the prepared range"
+    );
+    serve.end("resumed", Terminal::Deleted).await;
+}
+
 /// The viewer's mid-playback opt-out cancels the preparation row its own start
 /// created while it is still queued, and never a row another session joined.
 #[tokio::test]
@@ -885,7 +1125,8 @@ async fn retain_output_off_cancels_only_an_unshared_queued_own_preparation() {
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "metadata-test".into(), "test-local".into());
     let mut manual = request("metadata", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(
@@ -956,7 +1197,8 @@ async fn retain_output_off_never_cancels_a_running_preparation() {
         plurx_core::transcode::EncoderCaps::default(), plurx_core::transcode::Pipeline::Cpu,
     ).with_cache(base.path().join("cache"), "metadata-test".into(), "test-local".into());
     let mut manual = request("metadata", 0.0);
-    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+    manual.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()], sinks: vec![],
     });
     manual.audio_delivery = Some(plurx_core::playback::audio::resolve_audio(

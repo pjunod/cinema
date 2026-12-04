@@ -1026,7 +1026,7 @@ mod restore_endpoints {
                 let context = candidate;
                 install_default_crypto_provider();
                 let source = source_directory();
-                let config = membership_test_config(source.path());
+                let mut config = membership_test_config(source.path());
                 if matches!(context.probe, Probe::Unknown | Probe::WrongEndpoint) {
                     let occupied = std::io::Error::from_raw_os_error(libc::EADDRINUSE);
                     let address = if context.probe == Probe::WrongEndpoint {
@@ -1049,11 +1049,17 @@ mod restore_endpoints {
                     );
                     std::process::exit(COLLISION);
                 }
+                // The collider is its own socket, and the source binds the
+                // Raft address it holds: the config's owned sockets are for
+                // another address, so this start binds rather than borrows.
                 let _collider = (context.probe == Probe::AlwaysCollision
                     || (context.probe == Probe::FirstCollision && context.attempt == 1))
                     .then(|| {
-                        std::net::TcpListener::bind(config.cluster.raft_bind)
-                            .expect("controlled real source collision")
+                        let collider = std::net::TcpListener::bind("127.0.0.1:0")
+                            .expect("controlled real source collision");
+                        config.cluster.raft_bind =
+                            collider.local_addr().expect("collision address");
+                        collider
                     });
                 drop(
                     SqliteStore::open(&source.path().join(SQLITE_FILENAME))
@@ -1540,7 +1546,7 @@ async fn restored_voter_join_fixture() {
         .await
         .expect("restore real snapshot");
     let restored = observed
-        .select(&target_config, false)
+        .select(&target_config, None)
         .await
         .expect("restored voter starts");
     let restored_client = restored.local_client().expect("restored client");
@@ -1588,16 +1594,14 @@ async fn restored_voter_join_fixture() {
     let token_path = joining_dir.path().join("join.token");
     std::fs::write(&token_path, format!("{}\n", issued.token)).expect("joining token file");
     let mut joining_config = membership_test_config(joining_dir.path());
-    joining_config.server.bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("joining clock bind");
+    let joining_config_http = owned_http_origin(&mut joining_config);
     joining_config.cluster.join_token_file = token_path;
     // Without a transferable snapshot the joiner never finishes opening
     // a store whose schema it was never sent; bound that instead of
     // hanging the suite.
     let joined = tokio::time::timeout(
         Duration::from_secs(90),
-        observed.select(&joining_config, true),
+        observed.select(&joining_config, Some(&joining_config_http)),
     )
     .await
     .expect("the joiner never finished joining the restored cluster")
@@ -2250,7 +2254,7 @@ fn k06_vendor_start_and_catchup_do_not_spend_the_admission_phase() {
         .expect("start_voter boundary")
         .0;
     let vendor_start = start
-        .find("hiqlite::start_node_for_clock_observation(")
+        .find("hiqlite::start_node_for_clock_observation_with_resources(")
         .expect("observation start");
     let health = start
         .find("client.wait_until_healthy_db()")
@@ -2291,7 +2295,7 @@ fn k06_vendor_start_and_catchup_do_not_spend_the_admission_phase() {
         .find("tokio::time::timeout(vendor_timeout, vendor_start)")
         .expect("vendor start is bounded");
     let normal_start = start
-        .find("hiqlite::start_node_with_membership_admission(")
+        .find("hiqlite::start_node_with_membership_admission_and_resources(")
         .expect("normal start");
     assert!(budget < vendor_start && vendor_start < bounded);
     assert!(normal_start < bounded && bounded < health);
@@ -2372,9 +2376,11 @@ fn readdress_completion_waits_for_a_transferable_database_snapshot() {
         .split_once("fn install_default_crypto_provider")
         .expect("daemon selection boundary")
         .0;
+    let active_open = selection
+        .find("Box::pin(open_active_store(")
+        .expect("snapshot-owning active-store open");
     assert!(
-        selection.contains("let selected = Box::pin(open_active_store(")
-            && selection.contains("finish_readdress(&config.storage.data_dir)?"),
+        selection[active_open..].contains("finish_readdress(&config.storage.data_dir)?"),
         "readdress cleanup must remain after the snapshot-owning active-store open"
     );
     let hiqlite_management = include_str!("../../../../../vendor/hiqlite/src/client/mgmt.rs");
@@ -2882,53 +2888,106 @@ fn readdress_directory_swap_recovers_both_crash_boundaries() {
         .exists());
 }
 
+/// A loopback address for a peer this test never starts, used only as that
+/// peer's identity. Each address is distinct from every other one this
+/// returns, but the port goes back to the ephemeral pool, so a later bind
+/// anywhere on the host may be given it: never connect to it expecting a
+/// refusal.
+/// A node the test does start owns its sockets instead, through
+/// [`membership_test_config`] and [`owned_http_origin`].
 #[cfg(feature = "hiqlite-store")]
-fn free_test_port() -> u16 {
-    static USED_PORTS: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<u16>>> =
+fn unserved_test_address() -> std::net::SocketAddr {
+    static ISSUED: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<u16>>> =
         std::sync::OnceLock::new();
 
     loop {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test port");
-        let port = listener.local_addr().expect("test port address").port();
-        let inserted = USED_PORTS
+        let address = listener.local_addr().expect("test port address");
+        let inserted = ISSUED
             .get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
             .lock()
             .expect("test port registry")
-            .insert(port);
+            .insert(address.port());
         if inserted {
-            return port;
+            return address;
         }
     }
 }
 
+/// A fixture that reads a port from a listener and drops it can lose that
+/// port to any other socket before the voter binds it (hosted run 8904:
+/// `bind API listener 127.0.0.1:36959: Address already in use`). Fresh
+/// activation has a second such window, between its staging voter's shutdown
+/// and the active voter's bind. Owned listeners close both. The config holds
+/// its sockets throughout, so any generation that bound or probe-bound its
+/// address instead of serving the lent socket would fail with
+/// `Address already in use`; both must serve the lent sockets to activate.
 #[cfg(feature = "hiqlite-store")]
 #[test]
-fn membership_test_configs_do_not_reuse_released_ephemeral_ports() {
-    let dir = tempfile::tempdir().expect("unique membership port dir");
-    let mut ports = std::collections::BTreeSet::new();
-    for _ in 0..64 {
-        let config = membership_test_config(dir.path());
-        assert!(ports.insert(config.cluster.raft_bind.port()));
-        assert!(ports.insert(config.cluster.api_bind.port()));
-    }
-    assert_eq!(ports.len(), 128);
+fn fresh_activation_serves_both_generations_on_the_config_owned_listeners() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("build owned-listener runtime")
+                .block_on(Box::pin(async {
+                    install_default_crypto_provider();
+                    let dir = tempfile::tempdir().expect("owned-listener data dir");
+                    let config = membership_test_config(dir.path());
+                    assert!(config.cluster.listeners.is_owned());
+                    drop(
+                        SqliteStore::open(&dir.path().join(SQLITE_FILENAME))
+                            .expect("source SQLite"),
+                    );
+
+                    let selected = Box::pin(startup_observer::select_applied_singleton(&config))
+                        .await
+                        .expect("activation serves on the owned listeners");
+                    selected
+                        .shutdown()
+                        .await
+                        .expect("owned-listener voter shutdown");
+                }));
+        })
+        .expect("spawn owned-listener thread")
+        .join()
+        .expect("owned-listener thread");
 }
 
 #[cfg(feature = "hiqlite-store")]
+/// A loopback node whose Raft and API sockets the config owns: every voter
+/// start from it, or from a clone of it, serves on those sockets, so neither
+/// port is unbound between choosing it and serving it. A test that needs a
+/// port released or refused takes the sockets back out
+/// (`config.cluster.listeners = ClusterListeners::default()`) once its voter
+/// holds its own duplicates, or points a bind at another socket.
 fn membership_test_config(data_dir: &Path) -> Config {
     let mut config = Config::default();
     config.storage.data_dir = data_dir.to_owned();
-    config.cluster.raft_bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("Raft bind");
-    config.cluster.api_bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("cluster API bind");
+    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("owned Raft port");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("owned API port");
+    config.cluster.raft_bind = raft.local_addr().expect("owned Raft address");
+    config.cluster.api_bind = api.local_addr().expect("owned API address");
+    config.cluster.listeners = crate::config::ClusterListeners::owned(raft, api);
     // `localhost` is reachable on this machine but is not parsed as a
     // loopback SocketAddr. Tests can therefore distinguish committed
     // advertised membership from the old hard-coded 127.0.0.1 record.
     config.cluster.advertise_host = "localhost".to_owned();
     config
+}
+
+/// Bind this node's HTTP origin and name it in `config.server.bind`. Hand
+/// the socket to the startup observer, which serves the node's clock on it,
+/// rather than letting it bind the address again.
+#[cfg(feature = "hiqlite-store")]
+fn owned_http_origin(config: &mut Config) -> std::net::TcpListener {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("owned HTTP origin");
+    config.server.bind = listener.local_addr().expect("owned HTTP origin address");
+    listener
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -2945,7 +3004,7 @@ fn k06_post_client_cancellation_retains_actual_daemon_lock_until_tls_drain() {
                 .expect("build cleanup control runtime")
                 .block_on(Box::pin(async {
                     let root = tempfile::tempdir().expect("create owned fixture root");
-                    let config = membership_test_config(root.path());
+                    let mut config = membership_test_config(root.path());
                     let identity = super::super::initialize_identity(
                         root.path(),
                         &uuid::Uuid::now_v7().to_string(),
@@ -2968,9 +3027,14 @@ fn k06_post_client_cancellation_retains_actual_daemon_lock_until_tls_drain() {
                         Some(retained_lock),
                         true,
                         true,
+                        None,
                     ))
                     .await
                     .expect("start actual staged client");
+                    // The voter serves on its own duplicates now; give up the
+                    // config's, so the rebinds below prove the drain released
+                    // the ports.
+                    config.cluster.listeners = crate::config::ClusterListeners::default();
                     let pending = pending.expect("guard transferred from actual Client receipt");
                     let membership = client
                         .local_db_raft_metrics()
@@ -3059,7 +3123,7 @@ fn k06_post_client_uncertain_cleanup_keeps_actual_lock_without_runtime_or_after_
             std::fs::create_dir(&target).expect("active directory");
             let (client, _, _) = runtime
                 .block_on(Box::pin(start_voter(
-                    &config, &target, &secrets, &identity, None, true, None, true, true,
+                    &config, &target, &secrets, &identity, None, true, None, true, true, None,
                 )))
                 .expect("actual staged Client");
             let make_owned = |name: &str| {
@@ -3232,7 +3296,7 @@ fn actual_live_source_activation_three_running_voters_preserves_local_renewal() 
                 .expect("baseline SQLite"),
         );
         let source = observed
-            .select(&config, false)
+            .select(&config, None)
             .await
             .expect("actual first voter");
         let manager = source.membership_manager();
@@ -3256,13 +3320,11 @@ fn actual_live_source_activation_three_running_voters_preserves_local_renewal() 
             let path = directory.path().join("join.token");
             std::fs::write(&path, format!("{}\n", token.token)).expect("isolated token file");
             let mut joined_config = membership_test_config(directory.path());
-            joined_config.server.bind = format!("127.0.0.1:{}", free_test_port())
-                .parse()
-                .expect("distinct node HTTP origin");
+            let joined_config_http = owned_http_origin(&mut joined_config);
             joined_config.cluster.join_token_file = path;
             members.push(
                 observed
-                    .select(&joined_config, true)
+                    .select(&joined_config, Some(&joined_config_http))
                     .await
                     .expect("actual joined voter"),
             );
@@ -4099,16 +4161,16 @@ async fn daemon_join_observation_fixture() {
     // membership.json, must become remotely usable without losing data.
     // A real daemon restart drops the old runtime and frees these ports;
     // this in-process test uses fresh ports because Hiqlite 0.14 leaves its
-    // TLS listener task alive until the test runtime itself exits.
-    source_config.cluster.raft_bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("readdressed Raft bind");
-    source_config.cluster.api_bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("readdressed cluster API bind");
+    // TLS listener task alive until the test runtime itself exits. The config
+    // owns the fresh sockets too, so the readdressed voter serves on them.
+    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("readdressed Raft port");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("readdressed API port");
+    source_config.cluster.raft_bind = raft.local_addr().expect("readdressed Raft bind");
+    source_config.cluster.api_bind = api.local_addr().expect("readdressed cluster API bind");
+    source_config.cluster.listeners = crate::config::ClusterListeners::owned(raft, api);
     source_config.cluster.advertise_host = "localhost".to_owned();
     let source = observed
-        .select(&source_config, false)
+        .select(&source_config, None)
         .await
         .expect("readdress existing source voter");
     assert_eq!(source.identity.cluster_id, cluster_id);
@@ -4226,9 +4288,7 @@ async fn daemon_join_observation_fixture() {
     let token_path = joining_dir.path().join("join.token");
     std::fs::write(&token_path, format!("{}\n", issued.token)).expect("joining token file");
     let mut joining_config = membership_test_config(joining_dir.path());
-    joining_config.server.bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("joining clock bind");
+    let joining_config_http = owned_http_origin(&mut joining_config);
     joining_config.cluster.join_token_file = token_path.clone();
     let staged_identity =
         crate::cluster::initialize_join_identity(joining_dir.path(), &cluster_id, issued.raft_id)
@@ -4274,7 +4334,7 @@ async fn daemon_join_observation_fixture() {
         .await
         .expect("repeat the expired identity-bound redemption");
     let joined = observed
-        .select(&joining_config, true)
+        .select(&joining_config, Some(&joining_config_http))
         .await
         .expect("resume an expired identity-bound join through daemon store selection");
     assert_eq!(joined.identity.cluster_id, cluster_id);
@@ -5232,7 +5292,7 @@ async fn learner_join_observation_fixture() {
     source_config.cluster.join_url = format!("http://{coordinator_addr}");
     drop(SqliteStore::open(&source_dir.path().join(SQLITE_FILENAME)).expect("source SQLite"));
     let source = observed
-        .select(&source_config, false)
+        .select(&source_config, None)
         .await
         .expect("activate the source voter");
     let coordinator = source.membership_manager();
@@ -5316,12 +5376,10 @@ async fn learner_join_observation_fixture() {
     let token_path = learner_dir.path().join("join.token");
     std::fs::write(&token_path, format!("{}\n", learner_token.token)).expect("learner token file");
     let mut learner_config = membership_test_config(learner_dir.path());
-    learner_config.server.bind = format!("127.0.0.1:{}", free_test_port())
-        .parse()
-        .expect("learner clock bind");
+    let learner_config_http = owned_http_origin(&mut learner_config);
     learner_config.cluster.join_token_file = token_path.clone();
     let learner = observed
-        .select(&learner_config, true)
+        .select(&learner_config, Some(&learner_config_http))
         .await
         .expect("admit the learner");
     assert_eq!(learner.identity.raft_id, learner_token.raft_id);
@@ -5507,7 +5565,7 @@ async fn learner_join_observation_fixture() {
     // Real shutdown drains the vendor listeners; restart observes the
     // actual cluster again without promoting the durable learner role.
     let restart = observed
-        .select(&learner_config, true)
+        .select(&learner_config, Some(&learner_config_http))
         .await
         .expect("restart the durable learner with real observation");
     assert_eq!(restart.identity.raft_id, learner_token.raft_id);
@@ -5946,4 +6004,413 @@ async fn the_heartbeat_purpose_factory_reads_no_authority_while_sharing_is_off()
     );
 
     selected.shutdown().await.expect("stop the voter");
+}
+
+#[cfg(feature = "hiqlite-store")]
+async fn owned_listener_config(data_dir: &Path) -> (Config, StartupListeners) {
+    let raft = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve Raft");
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve API");
+    let mut config = Config::default();
+    config.storage.data_dir = data_dir.to_owned();
+    config.cluster.raft_bind = raft.local_addr().expect("Raft address");
+    config.cluster.api_bind = api.local_addr().expect("API address");
+    config.cluster.advertise_host = "localhost".into();
+    (
+        config,
+        StartupListeners::new(raft, api).expect("own listener pair"),
+    )
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn owned_listeners_survive_actual_import_and_serve_the_same_committed_endpoints() {
+    startup_observer::run_full_hiqlite_fixture("owned-listener-import", || async {
+        let root = tempfile::tempdir().expect("owned store fixture");
+        let (config, listeners) = owned_listener_config(root.path()).await;
+        for address in [config.cluster.raft_bind, config.cluster.api_bind] {
+            assert!(
+                std::net::TcpListener::bind(address).is_err(),
+                "reservation must already own {address}"
+            );
+        }
+        let selected = Box::pin(select_daemon_store_observing_with_listeners(
+            &config,
+            Some(&startup_observer::AppliedSingletonObserver),
+            listeners,
+        ))
+        .await
+        .expect("actual import then active startup on reserved sockets");
+        selected
+            .store
+            .put_setting("owned-listener-regression", "committed")
+            .await
+            .expect("actual Raft write");
+        assert_eq!(
+            selected
+                .store
+                .get_setting("owned-listener-regression")
+                .await
+                .expect("actual read")
+                .as_deref(),
+            Some("committed")
+        );
+        let local = read_local_membership(root.path())
+            .expect("membership file")
+            .expect("committed local membership")
+            .local;
+        assert_eq!(
+            local.raft_address,
+            format!("localhost:{}", config.cluster.raft_bind.port())
+        );
+        assert_eq!(
+            local.api_address,
+            format!("localhost:{}", config.cluster.api_bind.port())
+        );
+        let http = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .expect("test client");
+        assert!(http
+            .get(format!("https://{}/ping", config.cluster.api_bind))
+            .send()
+            .await
+            .expect("actual reserved API endpoint")
+            .status()
+            .is_success());
+        selected
+            .shutdown()
+            .await
+            .expect("confirmed selected store shutdown");
+        drop(selected);
+        let _raft =
+            std::net::TcpListener::bind(config.cluster.raft_bind).expect("Raft listener drained");
+        let _api =
+            std::net::TcpListener::bind(config.cluster.api_bind).expect("API listener drained");
+    });
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn owned_listener_selection_rejects_a_swapped_pair_before_store_mutation() {
+    let root = tempfile::tempdir().expect("owned refusal fixture");
+    let data = root.path().join("untouched");
+    let (mut config, listeners) = owned_listener_config(&data).await;
+    let raft = config.cluster.raft_bind;
+    let api = config.cluster.api_bind;
+    std::mem::swap(&mut config.cluster.raft_bind, &mut config.cluster.api_bind);
+    let result = Box::pin(select_daemon_store_observing_with_listeners(
+        &config, None, listeners,
+    ))
+    .await;
+    assert!(
+        matches!(result, Err(StoreError::Migration(_))),
+        "wrong socket roles must be refused"
+    );
+    assert!(
+        !data.exists(),
+        "validation must precede even data directory creation"
+    );
+    let _raft = std::net::TcpListener::bind(raft).expect("rejected Raft ownership released");
+    let _api = std::net::TcpListener::bind(api).expect("rejected API ownership released");
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[test]
+fn cancelled_owned_listener_selection_drains_the_actual_client_before_releasing_the_directory() {
+    startup_observer::run_full_hiqlite_fixture("owned-listener-cancel", || async {
+        struct HoldObservation(tokio::sync::Notify);
+        impl StartupClockObserver for HoldObservation {
+            fn start(
+                &self,
+                _manager: MembershipManager,
+                _node: String,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), StoreError>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    self.0.notify_one();
+                    std::future::pending().await
+                })
+            }
+        }
+        let root = tempfile::tempdir().expect("owned cancellation fixture");
+        let (config, listeners) = owned_listener_config(root.path()).await;
+        let raft = config.cluster.raft_bind;
+        let api = config.cluster.api_bind;
+        let observer = Arc::new(HoldObservation(tokio::sync::Notify::new()));
+        let task_observer = Arc::clone(&observer);
+        let mut task = tokio::spawn(async move {
+            Box::pin(select_daemon_store_observing_with_listeners(
+                &config,
+                Some(task_observer.as_ref()),
+                listeners,
+            ))
+            .await
+        });
+        tokio::select! {
+            () = observer.0.notified() => {}
+            result = &mut task => panic!("selection ended before Client observation: {:?}", result.map(|result| result.err())),
+        }
+        // This callback runs after actual vendor Client handoff, under the
+        // core pending owner, rather than cancelling an unpolled constructor.
+        assert!(std::net::TcpListener::bind(raft).is_err());
+        assert!(std::net::TcpListener::bind(api).is_err());
+        let probe =
+            File::open(root.path().join(DAEMON_LOCK_FILENAME)).expect("actual directory lease");
+        assert!(probe.try_lock().is_err());
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if probe.try_lock().is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("cleanup must confirm listener and storage drainage");
+        let _raft = std::net::TcpListener::bind(raft).expect("cancelled Raft listener drained");
+        let _api = std::net::TcpListener::bind(api).expect("cancelled API listener drained");
+    });
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn owned_listener_singleton_import_refuses_each_wildcard_role_before_store_mutation() {
+    for wildcard_raft in [true, false] {
+        let root = tempfile::tempdir().expect("owned interface refusal fixture");
+        let data = root.path().join("untouched");
+        let raft_host = if wildcard_raft {
+            "0.0.0.0:0"
+        } else {
+            "127.0.0.1:0"
+        };
+        let api_host = if wildcard_raft {
+            "127.0.0.1:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let raft = tokio::net::TcpListener::bind(raft_host)
+            .await
+            .expect("reserve configured Raft interface");
+        let api = tokio::net::TcpListener::bind(api_host)
+            .await
+            .expect("reserve configured API interface");
+        let mut config = Config::default();
+        config.storage.data_dir = data.clone();
+        config.cluster.raft_bind = raft.local_addr().expect("Raft address");
+        config.cluster.api_bind = api.local_addr().expect("API address");
+        config.cluster.advertise_host = "localhost".into();
+        let listeners = StartupListeners::new(raft, api).expect("own matching configured sockets");
+        let result = Box::pin(select_daemon_store_observing_with_listeners(
+            &config, None, listeners,
+        ))
+        .await;
+        let error = result
+            .err()
+            .expect("fresh import must preserve cleartext loopback confinement");
+        assert!(
+            error.to_string().contains(
+                "fresh singleton import requires owned Raft and API listeners on loopback"
+            ),
+            "{error}"
+        );
+        assert!(
+            !data.exists(),
+            "interface refusal must precede any store mutation"
+        );
+        let _raft = std::net::TcpListener::bind(config.cluster.raft_bind)
+            .expect("refused Raft reservation released");
+        let _api = std::net::TcpListener::bind(config.cluster.api_bind)
+            .expect("refused API reservation released");
+    }
+}
+
+#[cfg(all(feature = "hiqlite-store", feature = "fixtures", unix))]
+#[test]
+fn cancelled_pre_client_startup_keeps_root_lease_until_actual_storage_drains() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // The Hiqlite apply pause is process-wide. A different test's store
+    // must not be able to satisfy this fixture's pause observation.
+    const CHILD_COMPLETION: &str = "PLURX_PRE_CLIENT_ROOT_LEASE_CHILD_COMPLETION";
+    let Some(completed) = std::env::var_os(CHILD_COMPLETION) else {
+        let thread = std::thread::current();
+        let test_name = thread.name().expect("named libtest case").to_owned();
+        startup_observer::run_plural_fixture("pre-client-root-lease-child", move || async move {
+            let root = tempfile::tempdir().expect("owned child receipt directory");
+            let completed = root.path().join("completed");
+            let mut child = tokio::process::Command::new(
+                std::env::current_exe().expect("current libtest executable"),
+            );
+            child
+                .args(["--exact", &test_name, "--nocapture", "--test-threads=1"])
+                .env(CHILD_COMPLETION, &completed);
+            let output = crate::process::bounded::output_command_inherited_env(
+                &mut child,
+                Duration::from_secs(90),
+                64 * 1024,
+                crate::process::ChildWork::background("pre-client root lease fixture"),
+            )
+            .await
+            .expect("bounded root lease fixture child");
+            assert!(
+                output.status.success() && completed.is_file(),
+                "root lease fixture child did not complete ({})\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        });
+        return;
+    };
+
+    startup_observer::run_full_hiqlite_fixture("pre-client-root-lease", || async {
+        struct ResumeApply;
+        impl Drop for ResumeApply {
+            fn drop(&mut self) {
+                hiqlite::validation_resume_apply();
+            }
+        }
+        struct CancelStartup(tokio::task::AbortHandle);
+        impl Drop for CancelStartup {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let root = tempfile::tempdir().expect("owned pre-Client fixture");
+        let (config, listeners) = owned_listener_config(root.path()).await;
+        let source = root.path().join(SQLITE_FILENAME);
+        drop(SqliteStore::open(&source).expect("current real SQLite source"));
+        let source_hash = sha256_file(&source).expect("source hash before startup");
+        hiqlite::validation_pause_apply();
+        let resume = ResumeApply;
+        let task_config = config.clone();
+        let mut startup = tokio::spawn(async move {
+            Box::pin(select_daemon_store_observing_with_listeners(
+                &task_config,
+                None,
+                listeners,
+            ))
+            .await
+        });
+        let _cancel = CancelStartup(startup.abort_handle());
+        tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                () = hiqlite::validation_wait_until_apply_paused() => {}
+                result = &mut startup => panic!("startup ended before actual apply pause: {:?}", result.map(|result| result.err())),
+            }
+        }).await.expect("actual pre-Client apply reached");
+        let incoming = root.path().join(HIQLITE_INCOMING_DIRNAME);
+        let before = std::fs::metadata(&incoming).expect("actual incoming directory");
+        let database = incoming
+            .join("state_machine/db")
+            .join(HIQLITE_DATABASE_FILENAME);
+        let database_hash = sha256_file(&database).expect("actual pre-Client database");
+        startup.abort();
+        assert!(matches!(startup.await, Err(error) if error.is_cancelled()));
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(root.path().join(DAEMON_LOCK_FILENAME))
+            .expect("root lease probe");
+        assert!(
+            matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "request cancellation is not storage drainage"
+        );
+        assert!(
+            Box::pin(select_daemon_store(&config)).await.is_err(),
+            "another selector must not enter incoming recovery"
+        );
+        let after =
+            std::fs::metadata(&incoming).expect("incoming must not be removed while draining");
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        assert_eq!(sha256_file(&source).expect("source preserved"), source_hash);
+        assert_eq!(
+            sha256_file(&database).expect("incoming preserved"),
+            database_hash
+        );
+        // The kernel lock waiter observes actual lease release; no polling or sleep.
+        let released = tokio::task::spawn_blocking(move || {
+            probe.lock().expect("root lease released after drainage");
+            probe
+        });
+        drop(resume);
+        let probe = tokio::time::timeout(Duration::from_secs(15), released)
+            .await
+            .expect("storage drainage releases root lease")
+            .expect("kernel waiter joined");
+        let _raft = std::net::TcpListener::bind(config.cluster.raft_bind)
+            .expect("cancelled Raft socket closed");
+        let _api = std::net::TcpListener::bind(config.cluster.api_bind)
+            .expect("cancelled API socket closed");
+        assert_eq!(
+            sha256_file(&source).expect("source remains unchanged"),
+            source_hash
+        );
+        drop(probe);
+    });
+    std::fs::write(completed, b"completed\n").expect("record completed root lease assertions");
+}
+
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test]
+async fn owned_non_loopback_listeners_allow_interrupted_readdress_recovery() {
+    let data = tempfile::tempdir().expect("readdress recovery directory");
+    let raft = tokio::net::TcpListener::bind("0.0.0.0:0")
+        .await
+        .expect("reserve wildcard Raft listener");
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve loopback API listener");
+    let mut config = Config::default();
+    config.storage.data_dir = data.path().to_owned();
+    config.cluster.raft_bind = raft.local_addr().expect("Raft address");
+    config.cluster.api_bind = api.local_addr().expect("API address");
+    let backup = data.path().join(HIQLITE_READDRESS_BACKUP_DIRNAME);
+    std::fs::create_dir(&backup).expect("authoritative backup");
+    std::fs::write(backup.join("preserved"), b"old target").expect("old target contents");
+    let incoming = data.path().join(HIQLITE_INCOMING_DIRNAME);
+    std::fs::create_dir(&incoming).expect("prepared target");
+    write_readdress_record(
+        data.path(),
+        &LocalMembership {
+            version: 1,
+            cluster_id: "cluster-a".into(),
+            node_id: "node-a".into(),
+            raft_id: 1,
+            local: ClusterPeer {
+                raft_id: 1,
+                raft_address: config.cluster.raft_bind.to_string(),
+                api_address: config.cluster.api_bind.to_string(),
+            },
+            bootstrap: vec![],
+            join_token_digest: None,
+            role: ClusterRole::Voter,
+        },
+    )
+    .expect("readdress marker");
+
+    let listeners = StartupListeners::new(raft, api).expect("owned listener pair");
+    assert!(
+        Box::pin(select_daemon_store_observing_with_listeners(
+            &config, None, listeners,
+        ))
+        .await
+        .is_err(),
+        "fixture has no real database to open after directory recovery"
+    );
+    assert_eq!(
+        std::fs::read(data.path().join(HIQLITE_ACTIVE_DIRNAME).join("preserved"))
+            .expect("authoritative target restored"),
+        b"old target"
+    );
+    assert!(!backup.exists());
+    assert!(!incoming.exists());
+    assert!(!data.path().join(HIQLITE_READDRESS_MARKER_FILENAME).exists());
 }

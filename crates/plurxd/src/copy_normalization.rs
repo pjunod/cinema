@@ -2,7 +2,7 @@
 //! range copies. It does not issue whole-source parameter-constancy proof.
 use plurx_core::{
     domain::MediaFile,
-    fmp4::{self, Fragment, Init, PromotionInputs},
+    fmp4::{self, Fragment, Init, PromotionInputs, TrimmedFragment},
     transcode::CopyVideoOptions,
 };
 
@@ -44,6 +44,9 @@ impl CopyNormalizationContract {
     ) -> Result<Self, CopyNormalizationError> {
         let mut raw_parameters = PromotionInputs::from_fragment(head_fragment, head_init);
         let mut promotion = raw_parameters.clone();
+        promotion
+            .prove_dvh1_depth_repair(head_init)
+            .map_err(|error| CopyNormalizationError::Init(error.to_string()))?;
         if video.converts_dolby_vision() {
             promotion.dolby_vision = Some(
                 crate::fragindex::converted_dolby_vision_record(file)
@@ -77,8 +80,13 @@ impl CopyNormalizationContract {
         canonical_init: Init,
         av_init: Init,
     ) -> Result<CopyNormalizers, CopyNormalizationError> {
-        let canonical = self.pipe(canonical_init)?;
-        let av = self.pipe(av_init)?;
+        let canonical = self.pipe(canonical_init, None)?;
+        // The AV output carries audio too, and its audio may add file-type
+        // brands the video-only head and canonical outputs lack. It must name
+        // the canonical output's video, not repeat the persisted bytes.
+        let companion = fmp4::copy_video_companion_init_sha256(&canonical.served_init)
+            .map_err(|error| CopyNormalizationError::Init(error.to_string()))?;
+        let av = self.pipe(av_init, Some(&companion))?;
         Ok(CopyNormalizers {
             canonical,
             av,
@@ -87,12 +95,28 @@ impl CopyNormalizationContract {
         })
     }
 
-    fn pipe(&self, raw_init: Init) -> Result<PipeNormalizer, CopyNormalizationError> {
+    /// `companion` is `None` for the canonical output, which must carry the
+    /// head's exact contract, and the canonical output's companion digest for
+    /// the AV output.
+    fn pipe(
+        &self,
+        raw_init: Init,
+        companion: Option<&str>,
+    ) -> Result<PipeNormalizer, CopyNormalizationError> {
         let mut served_init = raw_init.clone();
         normalize_init(&mut served_init, &self.promotion)?;
-        let digest = fmp4::copy_video_init_contract_sha256(&served_init)
-            .map_err(|error| CopyNormalizationError::Init(error.to_string()))?;
-        if digest != self.init_contract_sha256 {
+        let (digest, expected) = match companion {
+            None => (
+                fmp4::copy_video_init_contract_sha256(&served_init),
+                self.init_contract_sha256.as_str(),
+            ),
+            Some(companion) => (
+                fmp4::copy_video_companion_init_sha256(&served_init),
+                companion,
+            ),
+        };
+        let digest = digest.map_err(|error| CopyNormalizationError::Init(error.to_string()))?;
+        if digest != expected {
             return Err(CopyNormalizationError::ContractChanged);
         }
         // The live copy engine has no candidate index row for its rebased
@@ -127,7 +151,7 @@ pub(crate) fn served_init_contract_sha256(
         .map_err(|error| CopyNormalizationError::Init(error.to_string()))
 }
 
-fn normalize_init(
+pub(crate) fn normalize_init(
     init: &mut Init,
     promotion: &PromotionInputs,
 ) -> Result<(), CopyNormalizationError> {
@@ -154,16 +178,32 @@ impl CopyNormalizers {
     pub(crate) fn av_init(&self) -> &Init {
         &self.av.served_init
     }
+    /// Normalize one pair. The canonical twin is kept without its slice
+    /// data, which neither its parameter sets nor the conversion read: the
+    /// same conversion runs on what is kept, so its sizes after conversion
+    /// are its own, and a refusal of it fails the pair as it always did.
     pub(crate) fn normalize_pair(
         &mut self,
-        canonical: &mut Fragment,
+        canonical: &mut TrimmedFragment,
         av: &mut Fragment,
     ) -> Result<(), CopyNormalizationError> {
         if self.failed {
             return Err(CopyNormalizationError::Failed);
         }
-        let result = normalize_fragment(&mut self.canonical, canonical, &self.raw_parameters)
-            .and_then(|()| normalize_fragment(&mut self.av, av, &self.raw_parameters));
+        let kept = canonical.kept_mut();
+        let result = match normalize_fragment(&mut self.canonical, kept, &self.raw_parameters) {
+            Ok(()) => normalize_fragment(&mut self.av, av, &self.raw_parameters),
+            // A conversion refusal names a byte offset in its sample, and the
+            // canonical one counts only what was kept. The AV twin refuses
+            // the same sample at its real offset, so that is the one reported.
+            Err(CopyNormalizationError::Conversion(canonical)) => Err(
+                match normalize_fragment(&mut self.av, av, &self.raw_parameters) {
+                    Err(av @ CopyNormalizationError::Conversion(_)) => av,
+                    _ => CopyNormalizationError::Conversion(canonical),
+                },
+            ),
+            Err(other) => Err(other),
+        };
         if result.is_err() {
             self.failed = true;
         }
@@ -189,4 +229,4 @@ fn normalize_fragment(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

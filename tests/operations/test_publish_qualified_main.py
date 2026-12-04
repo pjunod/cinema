@@ -40,7 +40,7 @@ class PublishQualifiedMainCase(unittest.TestCase):
         self.record = {'schema': 1, 'kind': 'effort-qualification', 'repository': self.slug,
                        'pull_request': 19, 'head_ref': self.branch, 'base_ref': 'main',
                        'head_sha': self.head, 'base_sha': self.base, 'tested_sha': self.head,
-                       'tested_tree': self.tree, 'workflow_ref': self.slug + '/.github/workflows/ci.yml@refs/heads/' + self.branch,
+                       'tested_tree': self.tree, 'workflow_ref': self.slug + '/.forgejo/workflows/ci.yml@refs/heads/' + self.branch,
                        'run_id': '32', 'run_attempt': '1', 'jobs': dict.fromkeys(qualification.REQUIRED_JOBS, 'success'),
                        'retained_unit_evidence': None, 'binding_mode': 'authenticated-manual-promotion'}
         self.archive()

@@ -20,9 +20,10 @@ from typing import Callable, Optional
 
 from . import DEVICE_NAME, VERSION
 from .api import ApiError, Http, error_text
+from .audio_route import RouteMonitor
 from .caps import device_caps
 from .handoff import HandoffUrlError, normalize_origin, parse_handoff_url
-from .mpv import Mpv, MpvError, native_dovi_capable, resolve_binary
+from .mpv import Mpv, MpvError, resolve_renderer
 from .playback import Playback, PlaybackError, Timing
 from .trust import TrustStore, default_config_dir, ensure_trusted, zenity_confirm, zenity_error
 
@@ -89,6 +90,9 @@ class Deps:
     runtime_dir: Optional[str] = None
     install_signals: bool = True
     session_environment: Callable[[], str] = systemd_user_environment
+    # The audio output follower (audio_route.RouteMonitor): what the current
+    # output accepts decides mpv's local audio-spdif option.
+    audio_routes: Callable[[], object] = lambda: RouteMonitor(lambda route: None)
 
 
 class Terminated(BaseException):
@@ -137,7 +141,8 @@ def parse_args(argv):
                         help="extra CA certificate for a server with a private certificate; "
                              "remembered for that server")
     parser.add_argument("--mpv", metavar="PATH",
-                        help="mpv binary (default: /usr/bin/mpv, then mpv on PATH)")
+                        help="mpv binary (default: compatible Cinema Jellyfin wrapper when installed, "
+                             "then /usr/bin/mpv, then mpv on PATH)")
     parser.add_argument("--version", action="version", version=f"plurx-player {VERSION}")
     return parser.parse_args(argv)
 
@@ -198,25 +203,34 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         return EXIT_REDEEM
     runtime = mpv = playback = None
     failure = None
+    routes = None
     try:
         # Stored inside the region whose finally revokes it; a signal that
         # arrived while redeeming is raised by arm(), after this line.
         http.token = redeemed.pop("token")
         gate.arm()
         _check_redeemed(redeemed, handoff.server)
-        binary = resolve_binary(args.mpv)
+        binary, native_dovi = resolve_renderer(args.mpv)
         if not binary:
             raise PlaybackError("mpv is not installed")
-        caps = device_caps(VERSION, native_dovi=native_dovi_capable(binary))
-        runtime = tempfile.mkdtemp(prefix="plurx-player-", dir=_runtime_base(deps))
-        mpv = Mpv(binary, os.path.join(runtime, "mpv.sock"),
+        # Only the fixed companion launcher has verified split TrueHD carriage
+        # with the scoped Jellyfin runtime. The ordinary split transport
+        # also supports mpv builds without that TrueHD sample entry.
+        split_truehd = os.path.abspath(binary) == "/usr/lib/plurx/cinema-jellyfin/mpv"
+        routes = deps.audio_routes()
+        routes.start()  # Reads the output once, then follows it.
+        runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
+        mpv = Mpv(binary, os.path.join(runtime, SOCKET_NAME),
                   config_dir=os.path.join(deps.config_dir or default_config_dir(), "mpv"))
         mpv.start()
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
+            caps = device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
+                               route=routes.current if split_truehd else None)
             playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
-                                deps.timing, log, preferences)
+                                deps.timing, log, preferences,
+                                routes=routes)
             code = playback.run()
             if playback.next_handoff is None or mpv.closed:
                 break
@@ -232,7 +246,11 @@ def _redeem_and_play(args, deps, handoff, http, gate):
             playback.failure = f"plurx Player crashed: {type(error).__name__}"
         raise
     finally:
-        _teardown(http, playback, mpv, runtime, deps)
+        try:
+            if routes is not None:
+                routes.stop()
+        finally:
+            _teardown(http, playback, mpv, runtime, deps)
     # After the release: a dialog waits for the viewer, and the session and
     # token must not wait with it.
     if failure:
@@ -254,9 +272,27 @@ def _check_redeemed(redeemed, server):
         raise PlaybackError("the server's handoff named no file")
 
 
+# mpv binds its IPC socket at <base>/plurx-player-XXXXXXXX/mpv.sock, and a
+# Linux AF_UNIX path holds at most 107 bytes (103 on macOS, where developers
+# run the tests). A deep TMPDIR (a CI workspace, a sandboxed session) would
+# otherwise make mpv exit before it is ready.
+SOCKET_NAME = "mpv.sock"
+RUNTIME_PREFIX = "plurx-player-"
+SUN_PATH_MAX = 103 if sys.platform == "darwin" else 107
+_MKDTEMP_SUFFIX = 8
+
+
+def socket_fits(base):
+    path = os.path.join(os.path.abspath(base), RUNTIME_PREFIX + "x" * _MKDTEMP_SUFFIX, SOCKET_NAME)
+    return len(os.fsencode(path)) <= SUN_PATH_MAX
+
+
 def _runtime_base(deps):
-    base = deps.runtime_dir or os.environ.get("XDG_RUNTIME_DIR")
-    return base if base and os.path.isdir(base) else None
+    """The first private-capable directory whose socket path mpv can bind."""
+    for base in (deps.runtime_dir, os.environ.get("XDG_RUNTIME_DIR"), tempfile.gettempdir(), "/tmp"):
+        if base and os.path.isdir(base) and socket_fits(base):
+            return base
+    raise PlaybackError("no runtime directory is short enough for mpv's control socket")
 
 
 def _teardown(http, playback, mpv, runtime, deps):

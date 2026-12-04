@@ -1122,6 +1122,94 @@ fn exact_packet_clock_is_scoped_to_a_third_output_on_the_same_input() {
     }
 }
 
+/// Regression (Countdown, file 1421, restarted at 18.493 s): Matroska stores
+/// no decode times, so FFmpeg synthesizes them after every input start and
+/// rounds each into its output's own time base. The MP4 track is 1/16000;
+/// a 1/1000 clock read 16016 ms where the MP4 wrote 256259 ticks, and no
+/// sample of the first fragment could be associated (`copy_clock_unknown`).
+/// The clock output, and only it, is retimed to the MP4 track's timescale.
+#[test]
+fn the_packet_clock_is_written_in_the_mp4_tracks_own_timescale() {
+    let probe = |time_base: &str| {
+        format!(
+            r#"{{"streams":[{{"codec_type":"audio","time_base":"1/48000"}},{{"codec_type":"video","time_base":"{time_base}"}},{{"codec_type":"video","time_base":"1/90000","disposition":{{"attached_pic":1}}}}]}}"#
+        )
+    };
+    for (time_base, timescale) in [
+        ("1/1000", Some(16000)),
+        ("1/90000", Some(90000)),
+        ("1/24000", Some(24000)),
+        ("1001/24000", Some(24000)),
+        ("1/25", Some(12800)),
+        ("0/1000", None),
+        ("1/0", None),
+    ] {
+        assert_eq!(
+            copy_mp4_video_timescale(Some(&probe(time_base))),
+            timescale,
+            "{time_base}"
+        );
+    }
+    // `-map 0:v:0` takes the first video stream, a cover picture included.
+    assert_eq!(
+        copy_mp4_video_timescale(Some(
+            r#"{"streams":[{"codec_type":"video","time_base":"1/90000","disposition":{"attached_pic":1}},{"codec_type":"video","time_base":"1/1000"}]}"#
+        )),
+        Some(90000)
+    );
+    assert_eq!(copy_mp4_video_timescale(None), None);
+    assert_eq!(copy_mp4_video_timescale(Some("{}")), None);
+
+    let mut file = hevc_dv();
+    file.hdr = None;
+    file.hdr_format = None;
+    for (codec, probe) in [("hevc", probe("1/1000")), ("h264", probe("1/1000"))] {
+        file.video_codec = Some(codec.into());
+        let video = CopyVideoOptions::from_probe(&file, Some(&probe), false, false);
+        assert_eq!(video.packet_clock_timescale(), Some(16000));
+        let args = copy_pipe_args_with_index_and_packet_clock(
+            &file,
+            18.493,
+            None,
+            false,
+            Pacing::unpaced(),
+            video,
+            None,
+            "pipe:6",
+            "pipe:7",
+        )
+        .expect("clocked recipe");
+        let measurement = args
+            .iter()
+            .position(|arg| arg == "pipe:6")
+            .expect("canonical");
+        assert!(
+            !args[..measurement].iter().any(|arg| arg.contains("setts")),
+            "the served and canonical MP4 outputs keep their bytes: {args:?}"
+        );
+        let clock = &args[measurement + 1..];
+        let filters = clock
+            .iter()
+            .rposition(|arg| arg == "-bsf:v")
+            .map(|at| clock[at + 1].as_str())
+            .expect("the clock carries a filter chain");
+        assert!(
+            filters.ends_with(",setts=time_base=1/16000:pts=PTS:dts=DTS")
+                || filters == "setts=time_base=1/16000:pts=PTS:dts=DTS",
+            "{filters}"
+        );
+        assert_eq!(clock.iter().filter(|arg| *arg == "-bsf:v").count(), 1);
+        // The fragment-index identity is the video args, which do not move.
+        assert!(!copy_video_args(&file, video)
+            .iter()
+            .any(|arg| arg.contains("setts")));
+        assert_eq!(
+            copy_video_args(&file, video),
+            copy_video_args(&file, video.with_packet_clock_timescale(None))
+        );
+    }
+}
+
 #[test]
 fn packet_clock_refuses_aliased_or_non_inherited_output_descriptors() {
     let file = hevc_dv();
@@ -1397,4 +1485,70 @@ fn head_census_limits_every_output_without_changing_unbounded_measurement() {
         }
     }
     assert_eq!(recovered, full);
+}
+
+/// A rolling copy rebases its timestamps once per process, so the source
+/// clock its first fragment proves maps every later sample of the same
+/// process back to the source picture FFmpeg copied, after a seek and with
+/// audio muxed beside it. The picture clock records every picture here, so
+/// each mapped time is checked against FFmpeg's own record.
+#[test]
+fn a_rolling_copys_first_fragment_clock_maps_every_later_sample() {
+    // An open-GOP seek opens on leading pictures; timing needs no clean opening.
+    for kind in ["closed-gop", "open-gop"] {
+        rolling_copy_clock_maps_every_later_sample(kind);
+    }
+}
+
+fn rolling_copy_clock_maps_every_later_sample(kind: &str) {
+    use crate::fmp4::{FragmentReader, Unit};
+
+    let (stream, observed) = crate::testfixtures::rolling_copy_with_picture_clock(kind, 3.0);
+    let mut reader = FragmentReader::new();
+    reader.push(&stream);
+    let mut init = None;
+    let mut fragments = Vec::new();
+    while let Some(unit) = reader.next_unit().expect("copy parses") {
+        match unit {
+            Unit::Init(parsed) => init = Some(parsed),
+            Unit::Fragment(fragment) => fragments.push(fragment),
+            Unit::Trailer => {}
+        }
+    }
+    let init = init.expect("init");
+    let video = init.video().expect("video").clone();
+    assert!(fragments.len() >= 3, "{} fragments", fragments.len());
+    let first_count = fragments[0]
+        .track(video.id)
+        .expect("first video")
+        .sample_count();
+    let clock = crate::fmp4::video_splice::observe_copy_picture_timing(
+        &fragments[0],
+        &init,
+        &observed[..first_count],
+    )
+    .expect("the first fragment binds");
+
+    let mut index = 0;
+    let mut next_decode = None;
+    for fragment in &fragments {
+        let track = fragment.track(video.id).expect("video fragment");
+        if let Some(next) = next_decode {
+            assert_eq!(track.base_decode_time, next, "fragments follow one another");
+        }
+        let mut dts = track.base_decode_time;
+        for (sample, _) in fragment.samples_with_bytes(video.id) {
+            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto))
+                .expect("a presented sample");
+            assert_eq!(
+                clock.source_pts(media_pts, index == 0),
+                Some(observed[index].pts),
+                "{kind} sample {index}"
+            );
+            dts += u64::from(sample.duration);
+            index += 1;
+        }
+        next_decode = Some(dts);
+    }
+    assert_eq!(index, observed.len(), "every picture was checked");
 }

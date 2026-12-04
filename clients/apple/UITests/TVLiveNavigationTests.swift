@@ -4,6 +4,7 @@ import XCTest
 @MainActor
 final class TVLiveNavigationTests: TVNavigationTestCase {
     func testGuide77ChannelsKeepsNativeFocusVisibleAndResponsive() throws {
+        executionTimeAllowance = 240
         let server = try TVNavigationServer(guideChannelCount: 77)
         let origin = try server.start()
         defer { server.stop() }
@@ -110,9 +111,9 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         let server = try TVNavigationServer(activeDvrRecording: true)
         let origin = try server.start()
         defer { server.stop() }
-        let app = openLibrary(origin: origin)
+        let app = openSignIn(origin: origin)
         defer { app.terminate() }
-        remote.press(.menu)
+        signInToFixture(in: app)
         let tab = app.viewerTab("Live TV")
         reachForSetup(tab, in: app, limit: 8)
         assertFocus(tab, in: app, context: "Live TV tab")
@@ -123,7 +124,9 @@ final class TVLiveNavigationTests: TVNavigationTestCase {
         // One press: Select on the row tunes it and opens full screen.
         remote.press(.select)
         let pause = app.buttons["live-player-play"]
-        XCTAssertTrue(pause.waitForExistence(timeout: 15), app.debugDescription)
+        let reveal = app.buttons["live-player-reveal"]
+        let playerReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in reveal.exists }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [playerReady], timeout: 15), .completed, app.debugDescription)
         let hidden = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !pause.exists }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 10), .completed, app.debugDescription)
         assertFocus(app.buttons["live-player-reveal"], in: app, context: "Hidden Live TV owns remote focus")

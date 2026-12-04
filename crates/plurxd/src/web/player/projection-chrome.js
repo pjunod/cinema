@@ -30,12 +30,6 @@ function playerInputSurface(){ return "desktop"; }
 // `_seekPending`, a pointer drag sets `_seekPreview`. Either one means the
 // bar is showing a time the film is not at yet.
 function playerSeekPending(){ return !!(PLAYER&&(PLAYER._seekPending!=null||PLAYER._seekPreview!=null)); }
-// Intrinsic dimensions belong to the presented picture. Requested rungs and
-// source metadata can describe another stream while a change is still pending.
-function playbackQualityResolution(width,height){
-  return [144,240,360,480,540,576,720,1080,1440,2160,4320].includes(height)
-    ?`${height}p`:`${width}×${height}`;
-}
 function updatePlaybackQualityChrome(v,p){
   if(!v||!p||PLAYER!==p||document.getElementById("video")!==v) return;
   const now=performance.now(),presentation=p.transportPresentation;
@@ -45,17 +39,30 @@ function updatePlaybackQualityChrome(v,p){
   if(owns&&!p.preparedCommitting&&!v.seeking&&width>0&&height>0
     &&presentation?.element===v&&presentation.attachment===p.mediaAttachment
     &&Number.isFinite(p.presentationAdvancedAt)&&current?.proof!==p.presentationAdvancedAt){
-    const label=playbackQualityResolution(width,height);
-    const grade=["sdr","hdr10","hdr10plus","hlg","dolby_vision"].includes(p.deliveredRange)?p.deliveredRange:null;
+    // Intrinsic dimensions belong to the presented picture. The menu and
+    // source metadata can describe another stream during a pending change.
+    const label=playbackQualityResolution(width,height)||`${width}×${height}`;
+    const attachedRange=statsStreamFormat(p)?.dynamic_range||p.mediaAttachment?.qualityRange;
+    const grade=["sdr","hdr10","hdr10plus","hlg","dolby_vision"].includes(attachedRange)?attachedRange:null;
     const candidate=(p.qualityCandidates||[]).find(row=>row.id===p.qualityCandidateId);
     const codec=["h264","hevc","av1","vp9","vp8"].includes(candidate?.planned_codec)?candidate.planned_codec:null;
+    // A new raster is a quality change even inside one tier (the 1608 and
+    // 1440 rungs of a scope title are both wide); the label names it when it
+    // can, the raster when both sides share a label.
     const resized=!!current&&(current.width!==width||current.height!==height);
-    const changed=resized||!!current&&(current.grade&&grade&&current.grade!==grade
-      ||current.codec&&codec&&current.codec!==codec);
-    const range=grade&&grade!=="sdr"?` · ${grade==="dolby_vision"?"Dolby Vision":grade.toUpperCase()}`:"";
-    current=p.qualityChrome={width,height,label,grade,codec,proof:p.presentationAdvancedAt,
-      notice:changed?resized?`Quality changed: ${current.label} → ${label}`:`Quality changed: ${label}${range}${codec?` · ${codec.toUpperCase()}`:""}`:current?.notice||"",
-      until:changed?now+3500:current?.until||0};
+    const rangeChanged=!!current&&current.grade&&grade&&current.grade!==grade;
+    const codecChanged=!!current&&current.codec&&codec&&current.codec!==codec;
+    const changed=resized||rangeChanged||codecChanged;
+    const range=grade?(grade==="dolby_vision"?"Dolby Vision":grade.toUpperCase()):"";
+    const transition=!resized?label:current.label!==label?`${current.label} → ${label}`
+      :`${current.width}×${current.height} → ${width}×${height}`;
+    const noticeRange=(rangeChanged||(!resized&&range!=="SDR"))?range:"";
+    const noticeCodec=!resized&&codec?codec.toUpperCase():"";
+    const notice=[transition,noticeRange,noticeCodec].filter(Boolean).join(" · ");
+    const rangeEvidenceLost=!!current?.grade&&!grade;
+    current=p.qualityChrome={width,height,label,grade,range,codec,proof:p.presentationAdvancedAt,
+      notice:changed?`Quality changed: ${notice}`:rangeEvidenceLost?"":current?.notice||"",
+      until:changed?now+3500:rangeEvidenceLost?0:current?.until||0};
   }
   const selected=playQuality();
   const mode=selected==="auto"?"Auto":["original","nomse"].includes(selected)?"Original":"Manual";
@@ -64,7 +71,7 @@ function updatePlaybackQualityChrome(v,p){
   if(resolution) resolution.textContent=current?.label||"—";
   const button=document.getElementById("pbquality");
   if(button){
-    const detail=current?`${mode} · ${current.label} (${current.width}×${current.height})`:`${mode} · awaiting picture`;
+    const detail=current?`${mode} · ${current.label} (${current.width}×${current.height})${current.range?` · ${current.range}`:""}`:`${mode} · awaiting picture`;
     button.title=`Playback quality: ${detail}`;
     button.setAttribute("aria-label",`Playback quality: ${detail}`);
   }
@@ -139,10 +146,9 @@ function renderPlayerInfo(){
     +(bits.length?`<div class="pimeta">${bits.join(' <i>·</i> ')}</div>`:``)
     +(m.overview?`<p>${esc(m.overview)}</p>`:``)
     +(PLAYER&&PLAYER.libraryChannel?`<div class="lc-actions"><button onclick="libraryChannelWatchFromStart()">Watch from start</button><span class="pill">FOLLOWING</span></div>`:``)
-    +(WATCH?.page?watchGenerationAction(watchCurrentFile())+watchTranslationAction(watchCurrentFile()):"")
+    +(WATCH?.page?watchTranslationAction(watchCurrentFile()):"")
     +(m.return_channel_id?`<div class="lc-actions"><button onclick="returnToLibraryChannel()">Return to channel</button></div>`:``);
   c.querySelector("[data-watch-translate]")?.addEventListener("click",event=>watchTranslateSubtitles(event.currentTarget));
-  c.querySelector("[data-watch-generate]")?.addEventListener("click",event=>watchGenerateSubtitles(event.currentTarget));
 }
 // Build the panel's payload from an item (plus its ancestors, so an episode can
 // name its show). Kept next to the renderer so the two stay in step.

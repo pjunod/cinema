@@ -153,6 +153,8 @@ pub(super) fn audio_sample_type(codec: Option<&str>) -> Option<&'static str> {
         Some("mp3") => Some("mp4a.40.34"),
         Some("alac") => Some("alac"),
         Some("flac") => Some("fLaC"),
+        Some("truehd") => Some("mlpa"),
+        Some("dts") => Some("mp4a.A9"),
         _ => None,
     }
 }

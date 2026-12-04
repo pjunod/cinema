@@ -12,9 +12,9 @@ final class AttemptScopesTests: XCTestCase {
     /// A snapshot whose nine counters are all different, so a case that reads
     /// the wrong field cannot accidentally read the right value. Passing a
     /// scope advances that one counter and leaves the other eight alone.
-    private static func attempt(bumping moved: Attempt.Scope?) -> Attempt {
+    private static func attempt(bumping moved: Attempt.Scope?, also other: Attempt.Scope? = nil) -> Attempt {
         func value(_ scope: Attempt.Scope, _ base: Int) -> Int {
-            scope == moved ? base + 1 : base
+            scope == moved || scope == other ? base + 1 : base
         }
         return Attempt(
             lifecycle: value(.lifecycle, 11),
@@ -82,6 +82,7 @@ final class AttemptScopesTests: XCTestCase {
         .seekPresentationDeadline: [.open, .viewerAction, .seek],
         // A seek beacon survives Pause/reopen and ends only with its destination.
         .seekTelemetrySupersession: [.seek],
+        .seekPreparationDestination: [.viewerAction, .seek],
         // `self.isCurrentLifecycle(lifecycle)`,
         // `self.viewerActionEpoch == actionEpoch`
         .blackFrameDecodeFailure: [.lifecycle, .viewerAction],
@@ -125,6 +126,9 @@ final class AttemptScopesTests: XCTestCase {
         .preparedCommit: [.viewerAction],
         // `self.viewerActionEpoch == actionEpoch` after the intent report.
         .retainedQualityRestart: [.viewerAction],
+        .splitAudioSelectionOwner: [.viewerAction],
+        .splitAudioSelectionCompletion: [.viewerAction],
+        .audioReopenAfterControl: [.viewerAction, .seek],
         .subtitleReopenCompletion: [.viewerAction],
         .progressiveCaptionCleanup: [.viewerAction],
         .progressiveCaptionAfterControl: [.viewerAction],
@@ -145,6 +149,14 @@ final class AttemptScopesTests: XCTestCase {
                 "\(fence) no longer compares what its conjunction compared"
             )
         }
+    }
+
+    func testSeekPreparationDestinationSurvivesEitherAuthorityButNotLosingBoth() {
+        let fence = AttemptFence.seekPreparationDestination
+        let captured = Self.attempt(bumping: nil)
+        XCTAssertTrue(fence.isCurrent(captured, now: Self.attempt(bumping: .viewerAction)))
+        XCTAssertTrue(fence.isCurrent(captured, now: Self.attempt(bumping: .seek)))
+        XCTAssertFalse(fence.isCurrent(captured, now: Self.attempt(bumping: .viewerAction, also: .seek)))
     }
 
     @MainActor
@@ -174,7 +186,8 @@ final class AttemptScopesTests: XCTestCase {
                 "a Pause is expected to move the viewer-action epoch and nothing else"
             )
             if fence == .recoveryEvidencePoll || fence == .recoveryEvidenceAfterStagedPoll
-                || fence == .seekTelemetrySupersession || fence == .autoInitialLayout
+                || fence == .seekTelemetrySupersession || fence == .seekPreparationDestination
+                || fence == .autoInitialLayout
                 || fence == .preparedPipelineRollback {
                 XCTAssertTrue(controller.attemptStillCurrent(captured, fence: fence),
                               "status sampling, seek telemetry and prepared rollback must survive a viewer Pause")
@@ -202,6 +215,7 @@ final class AttemptScopesTests: XCTestCase {
         let attachScope: [AttemptFence: Attempt.Scope] = [
             .seekPresentationDeadline: .open,
             .seekTelemetrySupersession: .seek,
+            .seekPreparationDestination: .seek,
             .blackFrameDecodeFailure: .lifecycle,
             .stallRecovery: .open,
             .itemFailureLadder: .open,
@@ -224,6 +238,9 @@ final class AttemptScopesTests: XCTestCase {
             .preparedPipelineRollback: .lifecycle,
             .preparedCommit: .viewerAction,
             .retainedQualityRestart: .viewerAction,
+            .splitAudioSelectionOwner: .viewerAction,
+            .splitAudioSelectionCompletion: .viewerAction,
+            .audioReopenAfterControl: .viewerAction,
             .subtitleReopenCompletion: .viewerAction,
             .progressiveCaptionCleanup: .viewerAction,
             .progressiveCaptionAfterControl: .viewerAction,

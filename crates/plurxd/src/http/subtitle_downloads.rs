@@ -14,10 +14,14 @@ use serde_json::{json, Value};
 const KEY: &str = "subtitles.opensubtitles.api_key";
 const USERNAME: &str = "subtitles.opensubtitles.username";
 const PASSWORD: &str = "subtitles.opensubtitles.password";
-const AUTO: &str = "subtitles.automatic";
+const AUTO: &str = AUTOMATIC_KEY;
+/// The automatic subtitle download switch; AI subtitles derives its
+/// `download_match` default from it.
+pub(crate) const AUTOMATIC_KEY: &str = "subtitles.automatic";
 const LANGUAGES: &str = "subtitles.languages";
 const CURSOR: &str = "subtitles.auto_cursor";
-const NEXT_RUN: &str = "subtitles.auto_next_run";
+pub(crate) const AUTOMATIC_LEASE: &str = "subtitles:automatic";
+pub(crate) const NEXT_RUN: &str = "subtitles.auto_next_run";
 
 async fn setting(state: &AppState, key: &str) -> Result<String, ApiError> {
     Ok(state.store.get_setting(key).await?.unwrap_or_default())
@@ -149,10 +153,10 @@ pub(crate) async fn automatic_loop(state: AppState, shutdown: tokio_util::sync::
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {_ = shutdown.cancelled()=>return,_ = interval.tick()=>{}}
-        if setting(&state, AUTO).await.ok().as_deref() != Some("true") {
+        if !scheduled(&state).await {
             continue;
         }
-        let Ok(Some(lease)) = state.jobs.acquire_job("subtitles:automatic".into()).await else {
+        let Ok(Some(lease)) = state.jobs.acquire_job(AUTOMATIC_LEASE.into()).await else {
             continue;
         };
         let lost = lease.loss_token();
@@ -166,6 +170,18 @@ pub(crate) async fn automatic_loop(state: AppState, shutdown: tokio_util::sync::
         }
         let _ = lease.release().await;
     }
+}
+
+async fn scheduled(state: &AppState) -> bool {
+    crate::ai_subtitles::settings::read_store(state.store.as_ref())
+        .await
+        .is_ok_and(|snapshot| {
+            let settings = snapshot.settings;
+            settings.download_match
+                && settings.ahead_of_time
+                && !settings.translate_text
+                && !settings.from_audio
+        })
 }
 
 async fn automatic_page(
@@ -188,7 +204,7 @@ async fn automatic_page(
     // Persist the cooldown before making requests so a restart cannot cause
     // an immediate repeat against the provider.
     publisher
-        .put_setting(NEXT_RUN, &(now + 180).to_string())
+        .put_setting(NEXT_RUN, &next_provider_attempt(now, None).to_string())
         .await?;
     if files.is_empty() {
         publisher.put_setting(CURSOR, "0").await?;
@@ -198,7 +214,7 @@ async fn automatic_page(
         return Ok(());
     }
     for id in files {
-        if setting(state, AUTO).await? != "true" {
+        if !scheduled(state).await {
             return Ok(());
         }
         let Some(file_lease) = state
@@ -215,15 +231,11 @@ async fn automatic_page(
         };
         file_lease.release().await?;
         if let Err(error) = result {
-            let retry = match &error {
-                ApiError::TypedRetry {
-                    retry_after_seconds,
-                    ..
-                } => *retry_after_seconds,
-                _ => 3600,
-            };
             publisher
-                .put_setting(NEXT_RUN, &(now + retry.max(180) as i64).to_string())
+                .put_setting(
+                    NEXT_RUN,
+                    &next_provider_attempt(now, Some(&error)).to_string(),
+                )
                 .await?;
             return Err(error);
         }
@@ -232,10 +244,53 @@ async fn automatic_page(
     Ok(())
 }
 
+pub(crate) fn next_provider_attempt(now: i64, failure: Option<&ApiError>) -> i64 {
+    let seconds = match failure {
+        Some(ApiError::TypedRetry {
+            retry_after_seconds,
+            ..
+        }) => (*retry_after_seconds).max(180),
+        Some(_) => 3600,
+        None => 180,
+    };
+    now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
+}
+
 fn missing_language(tracks: &[plurx_core::domain::SubtitleStream], language: &str) -> bool {
-    !tracks
-        .iter()
-        .any(|s| !s.forced && plurx_core::tracks::lang_matches(&s.language, language))
+    !tracks.iter().any(|track| {
+        crate::ai_subtitles::selection::full_text(track)
+            && plurx_core::tracks::lang_matches(&track.language, language)
+    })
+}
+
+pub(crate) async fn configured(state: &AppState) -> Result<bool, ApiError> {
+    Ok(!setting(state, KEY).await?.trim().is_empty())
+}
+
+pub(crate) async fn try_english_match(state: &AppState, id: i64) -> Result<(), ApiError> {
+    if !configured(state).await? {
+        return Ok(());
+    }
+    let Some(lease) = state
+        .jobs
+        .acquire_job(format!("subtitles:file:{id}"))
+        .await?
+    else {
+        return Err(ApiError::ServiceUnavailable(
+            "Subtitle search is in use".into(),
+        ));
+    };
+    let lost = lease.loss_token();
+    let provider = provider(state);
+    let result = tokio::select! {
+        _ = lost.cancelled() => Err(ApiError::ServiceUnavailable("Subtitle search ownership changed".into())),
+        result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let provider = provider.await?;
+            automatic_file(state, id, &["en".to_owned()], &provider, &lease).await
+        }) => result.unwrap_or_else(|_|Err(ApiError::ServiceUnavailable("Subtitle search timed out".into()))),
+    };
+    lease.release().await?;
+    result
 }
 
 async fn automatic_file(
@@ -391,8 +446,24 @@ async fn movie_hash(state: &AppState, file: &MediaFile) -> Option<String> {
     .ok()?
 }
 
-fn hash_held_source(mut handle: std::fs::File, size: u64, mtime: i64) -> Option<String> {
-    use std::io::{Read, Seek, SeekFrom};
+trait HeldSource: std::io::Read + std::io::Seek {
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata>;
+}
+
+impl HeldSource for std::fs::File {
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        std::fs::File::metadata(self)
+    }
+}
+
+impl HeldSource for crate::fragment_index_cluster::SourceHandle {
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.as_ref().metadata()
+    }
+}
+
+fn hash_held_source(mut handle: impl HeldSource, size: u64, mtime: i64) -> Option<String> {
+    use std::io::SeekFrom;
     let before = handle.metadata().ok()?;
     let stamp = crate::fragment_index_cluster::source_stamp(&before);
     if !before.is_file() || size < 128 * 1024 || stamp.size != size || stamp.mtime != mtime {
@@ -587,12 +658,21 @@ mod tests {
     fn forced_tracks_do_not_satisfy_a_missing_full_language() {
         let mut track = plurx_core::domain::SubtitleStream {
             language: Some("eng".into()),
+            codec: "subrip".into(),
             forced: true,
             ..Default::default()
         };
-        assert!(missing_language(&[track.clone()], "en"));
+        assert!(missing_language(std::slice::from_ref(&track), "en"));
         track.forced = false;
-        assert!(!missing_language(&[track.clone()], "en"));
+        track.title = Some("English (Forced)".into());
+        assert!(missing_language(std::slice::from_ref(&track), "en"));
+        track.title = None;
+        for codec in ["dvb_subtitle", "dvb_teletext"] {
+            track.codec = codec.into();
+            assert!(missing_language(std::slice::from_ref(&track), "en"));
+        }
+        track.codec = "subrip".into();
+        assert!(!missing_language(std::slice::from_ref(&track), "en"));
         assert!(missing_language(&[track], "fr"));
     }
 }

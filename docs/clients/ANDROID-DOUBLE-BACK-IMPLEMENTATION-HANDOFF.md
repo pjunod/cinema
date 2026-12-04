@@ -364,14 +364,14 @@ pending, not passed. Do not claim release acceptance without them.
 
 ### 7.2 Do not confuse the two CI lanes
 
-[Full CI](../../.github/workflows/ci.yml) runs the entire instrumented suite
+[Full CI](../../.forgejo/workflows/ci.yml) runs the entire instrumented suite
 on a disposable Android TV API 36 emulator via the
 [Makefile](../../Makefile) target `android-instrumentation-run`. There is no
 class filter, so the new regressions are included automatically. Test
 failures propagate; only a pre-test emulator startup failure may retry.
 
 That workflow runs on manual dispatch or release tags. The ordinary
-[main PR fast lane](../../.github/workflows/main-fast-lane.yml) compiles the
+[main PR fast lane](../../.forgejo/workflows/main-fast-lane.yml) compiles the
 affected Android app and does not run this instrumented suite. The PR must
 therefore name the focused local run explicitly. No workflow changes are
 needed to register the new tests.

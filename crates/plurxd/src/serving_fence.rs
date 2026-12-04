@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plurx_core::cluster::migration::status::{PassiveRaftMetrics, ServingProof};
 
-const SERVING_FENCE_POLL: Duration = Duration::from_millis(25);
+const SERVING_FENCE_POLL: Duration = plurx_core::cluster::timing::serving::SERVING_FENCE_POLL;
 
 pub(crate) const SERVING_FENCED_MESSAGE: &str = "this node has lost quorum serving authority";
 pub(crate) const SERVING_FENCED_JSON: &str =
@@ -31,6 +31,56 @@ pub(crate) struct RestartDrainStatus {
     pub(crate) admissions_in_flight: u64,
     pub(crate) expires_at_unix_ms: Option<u64>,
     pub(crate) drained: bool,
+}
+
+/// Original registered ownership, not utilization telemetry or close proof.
+/// Counts can overlap (an attempt may own P/M); every nonzero field blocks.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct OwnedWorkCounts {
+    pub registered_adaptive_attempts: usize,
+    pub planning_metadata_roles: usize,
+    pub native_producer_roles: usize,
+    pub unknown_resource_roles: usize,
+    pub legacy_hardware_slots: usize,
+    pub legacy_software_threads: usize,
+    pub legacy_live_waiters: usize,
+    pub legacy_reservations: usize,
+    pub legacy_background_active: bool,
+    pub background_heavy_held: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OwnedWorkUnknown {
+    NotSampled,
+    AdmissionsInFlight,
+    InventoryBusy,
+    AdaptiveRegistryUnavailable,
+    ResourceLedgerUnavailable,
+    CounterOverflow,
+    NativeCleanupUncertain {
+        collector_dropped: bool,
+        leader_reap_failed: bool,
+        pipe_drain_failed: bool,
+        runtime_unavailable: bool,
+    },
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum OwnedWorkInventory {
+    Known { counts: OwnedWorkCounts },
+    Unknown { reason: OwnedWorkUnknown },
+}
+impl Default for OwnedWorkInventory {
+    fn default() -> Self {
+        Self::Unknown {
+            reason: OwnedWorkUnknown::NotSampled,
+        }
+    }
+}
+impl OwnedWorkInventory {
+    pub(crate) fn is_empty(self) -> bool {
+        matches!(self, Self::Known { counts } if counts == OwnedWorkCounts::default())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -72,6 +122,12 @@ struct RestartDrain {
     state: tokio::sync::Mutex<RestartDrainState>,
     admissions: AtomicU64,
     next_generation: AtomicU64,
+    // Persistent restart-drain diagnostic, not an intake fence. Existing P/R
+    // charges and native selectors stay with their original owners; this bit creates
+    // or refunds no reservation. Other work may enter while the phase is open
+    // and its own resource checks admit it. No timeout, successful unrelated
+    // work or response may turn this uncertainty into a drained verdict.
+    native_cleanup_uncertainty: AtomicU64,
     unresolved_releases: std::sync::Mutex<HashSet<PlannedOutageFenceToken>>,
     operation_gate: Arc<tokio::sync::Mutex<()>>,
     changed: tokio::sync::Notify,
@@ -79,6 +135,37 @@ struct RestartDrain {
 
 pub(crate) struct RestartAdmission {
     drain: Arc<RestartDrain>,
+}
+
+impl RestartAdmission {
+    pub(crate) fn retain_native_cleanup_uncertainty(
+        &self,
+        reason: plurx_core::process::bounded::OriginalWorkUncertainty,
+    ) {
+        use plurx_core::process::bounded::OriginalWorkUncertainty;
+        let bit = match reason {
+            OriginalWorkUncertainty::CollectorDropped => 1,
+            OriginalWorkUncertainty::LeaderReapFailed => 2,
+            OriginalWorkUncertainty::PipeDrainFailed => 4,
+            OriginalWorkUncertainty::RuntimeUnavailable => 8,
+        };
+        self.drain
+            .native_cleanup_uncertainty
+            .fetch_or(bit, Ordering::AcqRel);
+        self.drain.changed.notify_waiters();
+    }
+}
+
+impl RestartDrain {
+    fn native_cleanup_unknown(&self) -> Option<OwnedWorkUnknown> {
+        let reasons = self.native_cleanup_uncertainty.load(Ordering::Acquire);
+        (reasons != 0).then_some(OwnedWorkUnknown::NativeCleanupUncertain {
+            collector_dropped: reasons & 1 != 0,
+            leader_reap_failed: reasons & 2 != 0,
+            pipe_drain_failed: reasons & 4 != 0,
+            runtime_unavailable: reasons & 8 != 0,
+        })
+    }
 }
 
 impl Drop for RestartAdmission {
@@ -214,6 +301,64 @@ impl ServingAuthority {
         Some(RestartAdmission {
             drain: Arc::clone(&self.restart_drain),
         })
+    }
+
+    pub(crate) fn try_restart_admission_now(&self) -> Option<RestartAdmission> {
+        let mut state = self.restart_drain.state.try_lock().ok()?;
+        expire_restart_drain(&mut state);
+        if state.committed
+            || state.token.is_some()
+            || !self
+                .restart_drain
+                .unresolved_releases
+                .lock()
+                .ok()?
+                .is_empty()
+        {
+            return None;
+        }
+        self.restart_drain.admissions.fetch_add(1, Ordering::AcqRel);
+        Some(RestartAdmission {
+            drain: Arc::clone(&self.restart_drain),
+        })
+    }
+
+    // Shared original outage ownership. No metrics/name/path clone is needed
+    // to inspect the exact fence or retain its original operation mutex.
+    pub(crate) async fn current_planned_outage(&self) -> Option<PlannedOutageFenceToken> {
+        let mut state = self.restart_drain.state.lock().await;
+        expire_restart_drain(&mut state);
+        state.token.or_else(|| {
+            self.restart_drain
+                .unresolved_releases
+                .lock()
+                .expect("planned-outage release set")
+                .iter()
+                .copied()
+                .max_by_key(|token| token.generation)
+        })
+    }
+
+    pub(crate) async fn planned_outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
+        self.current_planned_outage().await == Some(token)
+    }
+
+    /// Same read-only placement observation as ServingFence: preserve its two
+    /// original ready/pending loads and original outage. Native uncertainty
+    /// holds the original work and restart drain, not unrelated placement.
+    /// This does not acquire admission or substitute the generation loop.
+    pub(crate) async fn accepting_new_media(&self) -> bool {
+        self.word.load().ready
+            && self.loss_transitions_pending.load(Ordering::Acquire) == 0
+            && self.current_planned_outage().await.is_none()
+    }
+
+    pub(crate) fn try_planned_outage_operation_guard(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, &'static str> {
+        Arc::clone(&self.restart_drain.operation_gate)
+            .try_lock_owned()
+            .map_err(|_| "planned-outage operation already in progress")
     }
 
     pub(crate) fn state(&self) -> ServingState {
@@ -412,7 +557,8 @@ impl ServingState {
 /// generation exactly as before.
 // Real-media qualification exercises the same 2468 ms outage and five-second
 // boundary as production; an accelerated test-only budget would retire it.
-pub(crate) const SERVING_FENCE_SESSION_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const SERVING_FENCE_SESSION_GRACE: Duration =
+    plurx_core::cluster::timing::serving::SERVING_FENCE_SESSION_GRACE;
 
 /// How one loss of serving authority ended for an owner of running work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -663,8 +809,34 @@ pub(crate) struct ServingHttpPolicy {
     pub(crate) code: Option<&'static str>,
 }
 
+/// Passive lateness of the existing serving monitor's sleep wake.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MonitorWakeObservation {
+    pub instance: u64,
+    pub samples: u64,
+    pub total: std::time::Duration,
+    pub maximum: std::time::Duration,
+    pub last: std::time::Duration,
+}
+impl MonitorWakeObservation {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            instance: NEXT.fetch_add(1, Ordering::Relaxed),
+            ..Self::default()
+        }
+    }
+    fn record(&mut self, late: std::time::Duration) {
+        self.samples = self.samples.saturating_add(1);
+        self.total = self.total.saturating_add(late);
+        self.maximum = self.maximum.max(late);
+        self.last = late;
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ServingFence {
+    monitor_wake: Arc<StdMutex<MonitorWakeObservation>>,
     metrics: PassiveRaftMetrics,
     quorum_managed: Arc<AtomicBool>,
     word: AuthorityWord,
@@ -701,6 +873,7 @@ impl ServingFence {
             state,
             restart_drain: Arc::new(RestartDrain::default()),
             retained_proof: Arc::new(StdMutex::new(None)),
+            monitor_wake: Arc::new(StdMutex::new(MonitorWakeObservation::new())),
         }
     }
 
@@ -855,28 +1028,18 @@ impl ServingFence {
     /// owner is still live. Existing playback control uses this as relocation
     /// intent; it never treats a quorum-authority loss as a planned handoff.
     pub(crate) async fn current_planned_outage(&self) -> Option<PlannedOutageFenceToken> {
-        let mut state = self.restart_drain.state.lock().await;
-        expire_restart_drain(&mut state);
-        state.token.or_else(|| {
-            self.restart_drain
-                .unresolved_releases
-                .lock()
-                .expect("planned-outage release set")
-                .iter()
-                .copied()
-                .max_by_key(|token| token.generation)
-        })
+        self.authority().current_planned_outage().await
     }
 
     pub(crate) async fn planned_outage_is_current(&self, token: PlannedOutageFenceToken) -> bool {
-        self.current_planned_outage().await == Some(token)
+        self.authority().planned_outage_is_current(token).await
     }
 
     /// Read-only placement predicate. Unlike `try_restart_admission`, it does
     /// not hold an admission open; the eventual start/prime endpoint acquires
     /// that real guard again before allocating anything.
     pub(crate) async fn accepting_new_media(&self) -> bool {
-        self.is_ready() && self.current_planned_outage().await.is_none()
+        self.authority().accepting_new_media().await
     }
 
     /// Admit one direct prepare/cancel handler without queuing request futures.
@@ -885,9 +1048,7 @@ impl ServingFence {
     pub(crate) fn try_planned_outage_operation_guard(
         &self,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, &'static str> {
-        Arc::clone(&self.restart_drain.operation_gate)
-            .try_lock_owned()
-            .map_err(|_| "planned-outage operation already in progress")
+        self.authority().try_planned_outage_operation_guard()
     }
 
     /// Cleanup created by an already-admitted owner may wait behind that one
@@ -942,7 +1103,8 @@ impl ServingFence {
         }
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
-        if state.committed
+        if self.restart_drain.native_cleanup_unknown().is_some()
+            || state.committed
             || state.token != Some(token)
             || token.owner != PlannedOutageFenceOwner::DesktopShutdown
             || active_sessions != 0
@@ -1172,10 +1334,72 @@ impl ServingFence {
         restart_drain_status(&self.restart_drain, &state, active_sessions)
     }
 
+    #[cfg(test)]
     pub(crate) async fn restart_drain_status(&self, active_sessions: usize) -> RestartDrainStatus {
         let mut state = self.restart_drain.state.lock().await;
         expire_restart_drain(&mut state);
         restart_drain_status(&self.restart_drain, &state, active_sessions)
+    }
+
+    /// Lock order: admission state -> public session maps -> bounded original
+    /// registries/ledger. The callback sends no actor requests and performs no
+    /// Store I/O. Admission Drop is atomic and never needs this mutex. When an
+    /// admission is in flight, do not await inventory under this lock.
+    pub(crate) async fn restart_drain_status_with_owned_work<F, Fut>(
+        &self,
+        observed_public_sessions: usize,
+        snapshot: F,
+    ) -> (usize, OwnedWorkInventory, RestartDrainStatus)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = (usize, OwnedWorkInventory)>,
+    {
+        let mut state = self.restart_drain.state.lock().await;
+        expire_restart_drain(&mut state);
+        if let Some(reason) = self.restart_drain.native_cleanup_unknown() {
+            let mut status =
+                restart_drain_status(&self.restart_drain, &state, observed_public_sessions);
+            status.drained = false;
+            return (
+                observed_public_sessions,
+                OwnedWorkInventory::Unknown { reason },
+                status,
+            );
+        }
+        if self.restart_drain.admissions.load(Ordering::Acquire) != 0 {
+            let mut status =
+                restart_drain_status(&self.restart_drain, &state, observed_public_sessions);
+            status.drained = false;
+            return (
+                observed_public_sessions,
+                OwnedWorkInventory::Unknown {
+                    reason: OwnedWorkUnknown::AdmissionsInFlight,
+                },
+                status,
+            );
+        }
+        // This is a bounded map read, not a wait for physical work to finish.
+        let (sessions, inventory) =
+            match tokio::time::timeout(Duration::from_millis(100), snapshot()).await {
+                Ok(snapshot) => snapshot,
+                Err(_) => (
+                    observed_public_sessions,
+                    OwnedWorkInventory::Unknown {
+                        reason: OwnedWorkUnknown::InventoryBusy,
+                    },
+                ),
+            };
+        // A timed fence may expire during sampling; an expired fence can never
+        // yield reboot commands from an earlier empty snapshot.
+        expire_restart_drain(&mut state);
+        let inventory = self
+            .restart_drain
+            .native_cleanup_unknown()
+            .map(|reason| OwnedWorkInventory::Unknown { reason })
+            .unwrap_or(inventory);
+        let mut status = restart_drain_status(&self.restart_drain, &state, sessions);
+        status.drained &= inventory.is_empty();
+        (sessions, inventory, status)
     }
 
     pub(crate) fn http_policy(&self, path: &str) -> Option<ServingHttpPolicy> {
@@ -1422,12 +1646,25 @@ impl ServingFence {
         self.publish(ready).await;
     }
 
+    pub(crate) fn monitor_wake_observation(&self) -> MonitorWakeObservation {
+        self.monitor_wake
+            .lock()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn monitor_loop(self, shutdown: tokio_util::sync::CancellationToken) {
         loop {
             self.refresh().await;
+            let sleep = tokio::time::sleep(SERVING_FENCE_POLL);
+            let deadline = sleep.deadline();
+            tokio::pin!(sleep);
             tokio::select! {
                 () = shutdown.cancelled() => break,
-                () = tokio::time::sleep(SERVING_FENCE_POLL) => {}
+                () = &mut sleep => {
+                    let late = tokio::time::Instant::now().saturating_duration_since(deadline);
+                    if let Ok(mut observation) = self.monitor_wake.lock() { observation.record(late); }
+                }
             }
         }
     }
@@ -1464,7 +1701,9 @@ fn restart_drain_status(
                 .is_empty(),
         admissions_in_flight,
         expires_at_unix_ms: state.expires_at_unix_ms,
-        drained: active_sessions == 0 && admissions_in_flight == 0,
+        drained: active_sessions == 0
+            && admissions_in_flight == 0
+            && drain.native_cleanup_unknown().is_none(),
     }
 }
 
@@ -1496,7 +1735,277 @@ impl Drop for PendingLossTransition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn original_cleanup_unknown_survives_guard_drop_and_outage_cancel() {
+        use plurx_core::process::bounded::OriginalWorkUncertainty;
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        fence.validation_set_ready(true).await;
+        let admission = fence
+            .try_restart_admission()
+            .await
+            .expect("original admission");
+        for reason in [
+            OriginalWorkUncertainty::CollectorDropped,
+            OriginalWorkUncertainty::LeaderReapFailed,
+            OriginalWorkUncertainty::PipeDrainFailed,
+            OriginalWorkUncertainty::RuntimeUnavailable,
+        ] {
+            admission.retain_native_cleanup_uncertainty(reason);
+        }
+        drop(admission);
+        let token = fence
+            .begin_restart_preparation_until(unix_ms() + 60_000)
+            .await
+            .expect("outage identity");
+        assert!(fence.try_restart_admission().await.is_none());
+        assert!(fence.authority().try_restart_admission().await.is_none());
+        assert!(fence.authority().try_restart_admission_now().is_none());
+        assert!(!fence.accepting_new_media().await);
+        fence.cancel_planned_outage_preparation(token, 0).await;
+        let (_, inventory, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("a counter/DTO snapshot cannot resolve original cleanup uncertainty")
+            })
+            .await;
+        assert_eq!(
+            inventory,
+            OwnedWorkInventory::Unknown {
+                reason: OwnedWorkUnknown::NativeCleanupUncertain {
+                    collector_dropped: true,
+                    leader_reap_failed: true,
+                    pipe_drain_failed: true,
+                    runtime_unavailable: true,
+                }
+            }
+        );
+        assert_eq!(
+            status.admissions_in_flight, 0,
+            "report actual count, not a sentinel"
+        );
+        assert!(!status.drained);
+        assert!(!status.new_admissions_blocked);
+        assert!(fence.accepting_new_media().await);
+        let authority = fence.authority();
+        assert!(authority.accepting_new_media().await);
+        let unrelated = fence
+            .try_restart_admission()
+            .await
+            .expect("an open phase admits unrelated work");
+        let shared = authority
+            .try_restart_admission()
+            .await
+            .expect("shared authority uses the same open phase");
+        let immediate = authority
+            .try_restart_admission_now()
+            .expect("synchronous admission uses the same open phase");
+        assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 3);
+        drop((unrelated, shared, immediate));
+        let (_, retained, after) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("later successful work cannot clear original native uncertainty")
+            })
+            .await;
+        assert_eq!(retained, inventory);
+        assert_eq!(after.admissions_in_flight, 0);
+        assert!(!after.drained);
+        assert!(!after.new_admissions_blocked);
+        fence.validation_set_ready(false).await;
+        assert!(!fence.accepting_new_media().await);
+        assert!(!authority.accepting_new_media().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_uncertainty_preserves_unresolved_outage_admission_fence() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        fence.validation_set_ready(true).await;
+        let admission = fence
+            .try_restart_admission()
+            .await
+            .expect("original admission");
+        admission.retain_native_cleanup_uncertainty(
+            plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+        );
+        drop(admission);
+        let token = fence
+            .begin_maintenance_preparation_until(unix_ms() + 60_000)
+            .await
+            .expect("original maintenance fence");
+        fence.retain_planned_outage_preparation_until_cancelled(token);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        let authority = fence.authority();
+        assert!(fence.restart_drain_status(0).await.new_admissions_blocked);
+        assert!(fence.try_restart_admission().await.is_none());
+        assert!(authority.try_restart_admission().await.is_none());
+        assert!(authority.try_restart_admission_now().is_none());
+        assert!(!authority.accepting_new_media().await);
+        fence.resolve_planned_outage_release(token);
+        let unrelated = authority
+            .try_restart_admission_now()
+            .expect("confirmed outage release reopens unrelated admission");
+        drop(unrelated);
+        let (_, inventory, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("outage release is not native-close evidence")
+            })
+            .await;
+        assert!(matches!(
+            inventory,
+            OwnedWorkInventory::Unknown {
+                reason: OwnedWorkUnknown::NativeCleanupUncertain {
+                    collector_dropped: true,
+                    ..
+                }
+            }
+        ));
+        assert_eq!(status.admissions_in_flight, 0);
+        assert!(!status.new_admissions_blocked);
+        assert!(!status.drained);
+        assert!(fence.accepting_new_media().await);
+    }
+
+    #[tokio::test]
+    async fn shared_authority_observes_and_guards_the_same_original_outage() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        fence.validation_set_ready(true).await;
+        let authority = fence.authority();
+        assert!(authority.accepting_new_media().await);
+        let token = fence
+            .begin_restart_preparation_until(unix_ms() + 60_000)
+            .await
+            .expect("original outage");
+        assert_eq!(authority.current_planned_outage().await, Some(token));
+        assert!(authority.planned_outage_is_current(token).await);
+        assert!(!authority.accepting_new_media().await);
+        let original_guard = authority
+            .try_planned_outage_operation_guard()
+            .expect("original operation mutex");
+        assert!(fence.try_planned_outage_operation_guard().is_err());
+        drop(original_guard);
+        assert!(fence.try_planned_outage_operation_guard().is_ok());
+        fence.cancel_planned_outage_preparation(token, 0).await;
+        assert_eq!(authority.current_planned_outage().await, None);
+        assert!(!authority.planned_outage_is_current(token).await);
+        assert!(authority.accepting_new_media().await);
+    }
+
+    #[tokio::test]
+    async fn original_work_snapshot_follows_zero_admissions_and_blocks_on_unknown() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let admission = fence
+            .try_restart_admission()
+            .await
+            .expect("original admission");
+        fence
+            .begin_restart_preparation_until(unix_ms() + 60_000)
+            .await
+            .expect("fence");
+        let (_, inventory, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("inventory must not be polled before original admission settles")
+            })
+            .await;
+        assert_eq!(
+            inventory,
+            OwnedWorkInventory::Unknown {
+                reason: OwnedWorkUnknown::AdmissionsInFlight
+            }
+        );
+        assert!(!status.drained);
+        // Model publication by the original admitted task before dropping its
+        // guard. This is an admission-order test, not a native close witness.
+        let original_owner = OwnedWorkCounts {
+            planning_metadata_roles: 1,
+            ..OwnedWorkCounts::default()
+        };
+        drop(admission);
+        let (_, _, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                (
+                    0,
+                    OwnedWorkInventory::Known {
+                        counts: original_owner,
+                    },
+                )
+            })
+            .await;
+        assert!(!status.drained);
+        let (_, _, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                (
+                    0,
+                    OwnedWorkInventory::Unknown {
+                        reason: OwnedWorkUnknown::ResourceLedgerUnavailable,
+                    },
+                )
+            })
+            .await;
+        assert!(!status.drained);
+        let (_, _, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                (
+                    0,
+                    OwnedWorkInventory::Known {
+                        counts: OwnedWorkCounts::default(),
+                    },
+                )
+            })
+            .await;
+        assert!(status.drained);
+    }
+
+    #[tokio::test]
+    async fn inventory_sampling_holds_the_original_admission_mutex() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let sampling = {
+            let fence = fence.clone();
+            tokio::spawn(async move {
+                fence
+                    .restart_drain_status_with_owned_work(0, || async {
+                        entered_tx.send(()).expect("sampling began");
+                        release_rx.await.expect("sampling released");
+                        (
+                            0,
+                            OwnedWorkInventory::Known {
+                                counts: OwnedWorkCounts::default(),
+                            },
+                        )
+                    })
+                    .await
+            })
+        };
+        entered_rx.await.expect("inventory entered");
+        assert!(fence.authority().try_restart_admission_now().is_none());
+        release_tx.send(()).expect("release snapshot");
+        sampling.await.expect("snapshot joined");
+        assert!(fence.authority().try_restart_admission_now().is_some());
+    }
+
     use plurx_core::cluster::migration::status::ReplicationMonitor;
+
+    #[tokio::test(start_paused = true)]
+    async fn monitor_wake_lateness_is_observed_without_changing_standalone_authority() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fresh = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        assert_ne!(
+            fence.monitor_wake_observation().instance,
+            fresh.monitor_wake_observation().instance
+        );
+        let stop = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(fence.clone().monitor_loop(stop.clone()));
+        tokio::task::yield_now().await;
+        tokio::time::advance(SERVING_FENCE_POLL + Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        let observation = fence.monitor_wake_observation();
+        assert!(observation.samples >= 1);
+        assert!(observation.maximum >= Duration::from_millis(100));
+        assert!(fence.is_ready());
+        assert_eq!(fresh.monitor_wake_observation().samples, 0);
+        stop.cancel();
+        task.await.expect("stopped monitor");
+    }
 
     fn span_fence() -> (
         tokio::sync::watch::Sender<ServingState>,
@@ -2249,6 +2758,53 @@ mod desktop_shutdown_tests {
             .begin_restart_preparation_until(unix_ms() + 1000)
             .await
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn native_uncertainty_blocks_desktop_commit_but_not_open_intake() {
+        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        fence.validation_set_ready(true).await;
+        let admission = fence
+            .try_restart_admission()
+            .await
+            .expect("original admission");
+        admission.retain_native_cleanup_uncertainty(
+            plurx_core::process::bounded::OriginalWorkUncertainty::LeaderReapFailed,
+        );
+        drop(admission);
+        let unrelated = fence
+            .try_desktop_http_admission()
+            .await
+            .expect("open desktop HTTP intake is unrelated to original uncertainty");
+        drop(unrelated);
+        let token = fence
+            .begin_desktop_preparation_until(unix_ms() + 60_000)
+            .await
+            .expect("original desktop preparation");
+        assert!(fence.try_desktop_http_admission().await.is_none());
+        assert!(fence.try_restart_admission().await.is_none());
+        assert!(fence.authority().try_restart_admission().await.is_none());
+        assert!(fence.authority().try_restart_admission_now().is_none());
+        assert_eq!(fence.restart_drain_status(0).await.admissions_in_flight, 0);
+        assert!(!fence.commit_desktop_shutdown(token, 0).await);
+        fence.cancel_planned_outage_preparation(token, 0).await;
+        let (_, inventory, status) = fence
+            .restart_drain_status_with_owned_work(0, || async {
+                panic!("cancelled shutdown cannot certify native cleanup")
+            })
+            .await;
+        assert!(matches!(
+            inventory,
+            OwnedWorkInventory::Unknown {
+                reason: OwnedWorkUnknown::NativeCleanupUncertain {
+                    leader_reap_failed: true,
+                    ..
+                }
+            }
+        ));
+        assert!(!status.drained);
+        assert!(!status.new_admissions_blocked);
+        assert!(fence.accepting_new_media().await);
     }
 
     #[tokio::test]

@@ -97,22 +97,46 @@ pub const SHARING_WATCH_TABLES: &[&str] = &[
     "sharing_assignments",
 ];
 
+/// Tables that invalidate the finite trial's capture census once applied.
+#[cfg(target_os = "linux")]
+pub(super) const DVR_TRIAL_WATCH_TABLES: [&str; 2] = ["dvr_recordings", "dvr_rules"];
+
 /// Registered tables whose revision moves on a deleted row only: every
 /// active device rewrites its token each minute, and only a removed token
 /// ends a recipient's authority (its idle expiry is a time term).
 pub const APPLIED_MARK_DELETES_ONLY: &[&str] = &["tokens"];
+
+/// Work-arrival tables, appended after the original slots.
+pub const WORK_WATCH_TABLES: &[&str] = &["offline_source_probes", "offline_packages"];
+
+/// Peer proof keys, after all existing roster and work slots. A key rotation
+/// invalidates its proof without treating unrelated state writes as rotation.
+#[cfg(feature = "hiqlite-store")]
+pub const PEER_AUTH_WATCH_TABLES: &[&str] = &["cluster_node_activity_keys"];
+
+/// A durable library receipt's terminal status changes in its waiter row.
+pub const LIBRARY_RECEIPT_WATCH_TABLE: &str = "background_job_waiters";
 
 /// Every table the applied mark registers, in slot order.
 pub fn applied_mark_tables() -> impl Iterator<Item = &'static str> {
     let tables = APPLIED_VIEW_TABLES.iter().chain(SHARING_WATCH_TABLES);
     #[cfg(feature = "hiqlite-store")]
     let tables = tables.chain(crate::cluster::membership::directory::ROSTER_TABLES.iter());
-    tables.copied()
+    let tables = tables.chain(WORK_WATCH_TABLES);
+    #[cfg(feature = "hiqlite-store")]
+    let tables = tables.chain(PEER_AUTH_WATCH_TABLES);
+    let tables = tables.copied().chain([LIBRARY_RECEIPT_WATCH_TABLE]);
+    #[cfg(feature = "hiqlite-store")]
+    let tables = tables.chain(["cluster_node_capabilities"]);
+    // Linux DVR trial watches follow every shared slot.
+    #[cfg(target_os = "linux")]
+    let tables = tables.chain(DVR_TRIAL_WATCH_TABLES);
+    tables
 }
 
-/// A sharing monitor's wait for its next look (A6 M3). Armed before the
+/// A table observer's wait for its next look. Armed before the
 /// look it follows, so a change applied after arming always wakes it.
-pub enum SharingWatch {
+pub enum TableWatch {
     /// The local replica's applied mark: wakes on a watched table's change or
     /// an image replacement.
     #[cfg(feature = "hiqlite-store")]
@@ -126,7 +150,38 @@ pub enum SharingWatch {
     Notified(std::sync::Arc<tokio::sync::Notify>),
 }
 
-impl SharingWatch {
+impl TableWatch {
+    /// Whether the original trusted table/image observation is still current.
+    /// Fallback sources cannot prove quiet and must retain periodic reads.
+    pub fn unchanged(&self) -> bool {
+        match self {
+            #[cfg(feature = "hiqlite-store")]
+            Self::Applied(watch) => watch.trusted() && !watch.moved(),
+            _ => false,
+        }
+    }
+
+    /// Arm before the read this watch follows. Unknown tables or an untrusted
+    /// image conservatively retain the existing one-second re-observation.
+    #[cfg(feature = "hiqlite-store")]
+    pub fn from_applied_mark(mark: Option<&hiqlite::AppliedMarkHandle>, tables: &[&str]) -> Self {
+        let Some(mark) = mark else {
+            return Self::Interval;
+        };
+        let Some(slots) = tables
+            .iter()
+            .map(|table| mark.slot(table))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Self::Interval;
+        };
+        let watch = mark.watch(&slots);
+        if watch.trusted() {
+            Self::Applied(watch)
+        } else {
+            Self::Interval
+        }
+    }
     /// Returns once the next look is due.
     pub async fn changed(&self) {
         match self {
@@ -138,6 +193,9 @@ impl SharingWatch {
         }
     }
 }
+
+/// Compatibility name for existing sharing monitor interfaces.
+pub use TableWatch as SharingWatch;
 
 /// One applied view, by the table it reads (and whose floor it keeps).
 ///
@@ -481,6 +539,8 @@ impl TableFloors {
 /// trigger's `WHEN` requires of the firing statement (`None`: any write
 /// arms). A census over every trigger definition keeps this list true.
 pub(crate) const SETTINGS_TRIGGER_TABLES: &[(&str, Option<&str>)] = &[
+    // The compatibility state trigger mirrors legacy subtitle settings.
+    ("ai_subtitle_compat_state", None),
     // `subtitle_translation_settings_saved` (subtitle_translation.sql).
     ("subtitle_translation_commands", None),
     // `subtitle_managed_config_write` (subtitle_managed_schema.sql):
@@ -1084,26 +1144,21 @@ impl AppliedView {
     }
 
     /// Arm a [`SharingWatch`] over `tables` (each from
-    /// [`SHARING_WATCH_TABLES`] or [`APPLIED_VIEW_TABLES`]).
+    /// [`applied_mark_tables`]).
     #[must_use]
     pub fn sharing_watch(&self, tables: &[&str]) -> SharingWatch {
+        self.watch(tables)
+    }
+
+    /// General table-change wake source; a wake requests re-observation and
+    /// grants no serving or security authority.
+    #[must_use]
+    pub fn watch(&self, tables: &[&str]) -> TableWatch {
         match &self.mode {
-            Mode::Standalone | Mode::RemoteAuthority => SharingWatch::Interval,
+            Mode::Standalone | Mode::RemoteAuthority => TableWatch::Interval,
             #[cfg(feature = "hiqlite-store")]
             Mode::Replicated(replicated) => {
-                let Some(slots) = tables
-                    .iter()
-                    .map(|table| replicated.mark.slot(table))
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return SharingWatch::Interval;
-                };
-                let watch = replicated.mark.watch(&slots);
-                if watch.trusted() {
-                    SharingWatch::Applied(watch)
-                } else {
-                    SharingWatch::Interval
-                }
+                TableWatch::from_applied_mark(Some(&replicated.mark), tables)
             }
         }
     }
@@ -1665,6 +1720,49 @@ impl AppliedViewMetrics {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn work_watch_tables_are_registered_after_the_original_slots() {
+        let tables = super::applied_mark_tables().collect::<Vec<_>>();
+        assert_eq!(
+            tables
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            tables.len()
+        );
+        #[cfg(feature = "hiqlite-store")]
+        {
+            // 22 shared slots; on Linux the finite DVR trial's two capture
+            // census watches (34eecfab4) follow every one of them.
+            let linux_trial_slots = if cfg!(target_os = "linux") { 2 } else { 0 };
+            assert_eq!(tables.len(), 22 + linux_trial_slots);
+            assert_eq!(
+                &tables[17..19],
+                &["offline_source_probes", "offline_packages"]
+            );
+            assert_eq!(tables[19], "cluster_node_activity_keys");
+            assert_eq!(tables[20], "background_job_waiters");
+            assert_eq!(tables[21], "cluster_node_capabilities");
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            &tables[tables.len() - 2..],
+            &super::DVR_TRIAL_WATCH_TABLES,
+            "the DVR trial watches follow every shared slot"
+        );
+        #[cfg(not(feature = "hiqlite-store"))]
+        assert_eq!(
+            tables[tables.len() - if cfg!(target_os = "linux") { 3 } else { 1 }],
+            "background_job_waiters"
+        );
+        assert!(tables.len() <= 32, "fork applied mark slot capacity");
+        assert!(
+            !super::TableWatch::Interval.unchanged(),
+            "fallback cannot prove quiet"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -1844,7 +1942,11 @@ mod tests {
                         && (sql.contains("'publish_dv_title'") || sql.contains("'bind_dv_title'"))
                 })
                 .collect();
-        assert_eq!(commands.len(), 3, "bind, publish and analysis publish");
+        assert_eq!(
+            commands.len(),
+            4,
+            "bind, FEL requalification, title publish and analysis publish"
+        );
         for sql in commands {
             assert!(writes_files(sql), "{sql}");
         }

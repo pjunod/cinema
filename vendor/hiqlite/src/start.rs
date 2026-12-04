@@ -55,6 +55,7 @@ struct StartupTaskOwner {
     enabled: bool,
     tasks: Vec<tokio::task::AbortHandle>,
     listeners: crate::startup_cleanup::StartupListenerOwner,
+    keepalive: crate::startup_cleanup::Keepalive,
 }
 
 impl StartupTaskOwner {
@@ -69,7 +70,6 @@ impl StartupTaskOwner {
         task: tokio::task::JoinHandle<()>,
         handle: axum_server::Handle<std::net::SocketAddr>,
     ) {
-        self.track(&task);
         self.listeners.track(task, handle);
     }
 
@@ -82,34 +82,80 @@ impl StartupTaskOwner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(std::mem::take(&mut self.listeners));
         }
+        self.enabled = false;
     }
 }
 
 impl Drop for StartupTaskOwner {
     fn drop(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.listeners.stop_admitting();
         for task in &self.tasks {
             task.abort();
         }
+        let mut listeners = std::mem::take(&mut self.listeners);
+        let mut claim = crate::startup_cleanup::CompletionClaim::new(&self.keepalive);
+        tokio::spawn(async move {
+            if listeners.finish().await.is_ok() {
+                claim.confirmed();
+            }
+        });
+    }
+}
+
+/// Non-serialized resources whose ownership must survive cancelled startup.
+#[derive(Default)]
+pub struct StartupResources {
+    keepalive: crate::startup_cleanup::Keepalive,
+}
+
+impl StartupResources {
+    pub fn new(keepalive: Option<Arc<dyn Send + Sync>>) -> Self {
+        Self { keepalive }
     }
 }
 
 #[allow(clippy::extra_unused_type_parameters)]
 pub(crate) async fn start_node_inner<C>(
-    mut node_config: Box<NodeConfig>,
+    node_config: Box<NodeConfig>,
     membership_admission: Option<Arc<dyn crate::membership_admission::MembershipAdmission>>,
     phase: StartupPhase,
 ) -> Result<Client, Error>
 where
     C: Debug + CacheVariants,
 {
-    let mut startup_storage =
-        crate::startup_cleanup::StartupStorageOwner::new(phase == StartupPhase::ClockObservation);
+    start_node_inner_with_resources::<C>(
+        node_config,
+        membership_admission,
+        phase,
+        StartupResources::default(),
+    )
+    .await
+}
+
+#[allow(clippy::extra_unused_type_parameters)]
+pub(crate) async fn start_node_inner_with_resources<C>(
+    mut node_config: Box<NodeConfig>,
+    membership_admission: Option<Arc<dyn crate::membership_admission::MembershipAdmission>>,
+    phase: StartupPhase,
+    resources: StartupResources,
+) -> Result<Client, Error>
+where
+    C: Debug + CacheVariants,
+{
+    let StartupResources { keepalive } = resources;
+    let owned_startup = phase == StartupPhase::ClockObservation || keepalive.is_some();
+    let mut startup_storage = crate::startup_cleanup::StartupStorageOwner::new(owned_startup);
+    startup_storage.retain(keepalive.clone());
     // Locals drop in reverse declaration order: stop admitting network work
     // synchronously before spawning the asynchronous storage drainage owner.
     let mut startup_tasks = StartupTaskOwner {
-        enabled: phase == StartupPhase::ClockObservation,
+        enabled: owned_startup,
         tasks: Vec::new(),
         listeners: Default::default(),
+        keepalive: keepalive.clone(),
     };
     if phase == StartupPhase::ClockObservation {
         node_config.learner_only = true;
@@ -135,6 +181,33 @@ where
         .as_ref()
         .map(|c| c.danger_tls_no_verify())
         .unwrap_or(false);
+
+    let (api_addr, rpc_addr) = {
+        let node = node_config
+            .nodes
+            .iter()
+            .find(|node| node.id == node_config.node_id)
+            .expect("NodeConfig.node_id not found in NodeConfig.nodes");
+
+        let api_addr = build_listen_addr(
+            &node_config.listen_addr_api,
+            &node.addr_api,
+            tls_api_client_config.is_some(),
+        );
+        let addr_raft = build_listen_addr(&node_config.listen_addr_raft, &node.addr_raft, tls_raft);
+
+        (api_addr, addr_raft)
+    };
+
+    // Check caller-owned sockets before storage startup. The same descriptors
+    // remain reserved until the listener tasks take ownership.
+    let listeners = match node_config.listeners.take() {
+        Some(owned) => Some((
+            adopt_listener(owned.raft, &rpc_addr, "Raft")?,
+            adopt_listener(owned.api, &api_addr, "API")?,
+        )),
+        None => None,
+    };
 
     #[cfg(any(feature = "s3", feature = "dashboard"))]
     node_config.init_enc_keys();
@@ -162,7 +235,8 @@ where
         raft_config.clone(),
         _do_reset_metadata,
         snapshot_transport.clone(),
-        phase == StartupPhase::ClockObservation,
+        owned_startup,
+        keepalive.clone(),
     )
     .await?;
 
@@ -174,7 +248,8 @@ where
         &node_config,
         raft_config.clone(),
         snapshot_transport.clone(),
-        phase == StartupPhase::ClockObservation,
+        owned_startup,
+        keepalive.clone(),
     )
     .await?;
 
@@ -188,29 +263,17 @@ where
         ))?;
     }
 
-    let (api_addr, rpc_addr) = {
-        let node = node_config
-            .nodes
-            .iter()
-            .find(|node| node.id == node_config.node_id)
-            .expect("NodeConfig.node_id not found in NodeConfig.nodes");
-
-        let api_addr = build_listen_addr(
-            &node_config.listen_addr_api,
-            &node.addr_api,
-            tls_api_client_config.is_some(),
-        );
-        let addr_raft = build_listen_addr(&node_config.listen_addr_raft, &node.addr_raft, tls_raft);
-
-        (api_addr, addr_raft)
-    };
-
     // Bind both externally advertised sockets before starting either detached
     // server task. A successful `start_node` must mean this exact process owns
     // both listeners; otherwise a late bind failure can be hidden in a spawned
     // task while callers publish the node as ready.
-    let listener_raft = bind_listener(&rpc_addr, "Raft")?;
-    let listener_api = bind_listener(&api_addr, "API")?;
+    let (listener_raft, listener_api) = match listeners {
+        Some(listeners) => listeners,
+        None => (
+            bind_listener(&rpc_addr, "Raft")?,
+            bind_listener(&api_addr, "API")?,
+        ),
+    };
 
     #[cfg(feature = "sqlite")]
     let (tx_client_stream, rx_client_stream) = flume::bounded(1);
@@ -218,6 +281,8 @@ where
     let (tx_client_control, rx_client_control) = flume::bounded(1);
 
     let state = Arc::new(AppState {
+        #[cfg(feature = "sqlite")]
+        append_timing_epoch: crate::append_timing::new_source_epoch(),
         app_start: Utc::now(),
         is_shutting_down: AtomicBool::new(false),
         #[cfg(feature = "backup")]
@@ -532,6 +597,34 @@ fn bind_listener(addr: &str, role: &str) -> Result<StdTcpListener, Error> {
     Ok(listener)
 }
 
+/// Serve on a listener the caller bound, but only if it is bound to the very
+/// address this node would otherwise bind; a different socket would serve a
+/// port the roster does not advertise.
+fn adopt_listener(
+    listener: StdTcpListener,
+    addr: &str,
+    role: &str,
+) -> Result<StdTcpListener, Error> {
+    let owned = listener
+        .local_addr()
+        .map_err(|error| Error::Connect(format!("read owned {role} listener address: {error}")))?;
+    let expected = std::net::ToSocketAddrs::to_socket_addrs(addr)
+        .map_err(|error| Error::Connect(format!("resolve {role} listen address {addr}: {error}")))?
+        .any(|address| address == owned);
+    if !expected {
+        return Err(Error::Config(
+            format!(
+                "owned {role} listener {owned} is not bound to the {role} listen address {addr}"
+            )
+            .into(),
+        ));
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| Error::Connect(format!("configure {role} listener {addr}: {error}")))?;
+    Ok(listener)
+}
+
 /// The port will be split off from the `node_addr`
 fn build_listen_addr(listen_addr: &str, node_addr: &str, tls: bool) -> String {
     let port = if let Some((_, port)) = node_addr.split_once(':') {
@@ -605,5 +698,39 @@ mod nodelay_tests {
             accepted.get_ref().0.nodelay().expect("read TCP_NODELAY"),
             "the TLS acceptor the Raft and API listeners use must disable Nagle"
         );
+    }
+}
+
+#[cfg(test)]
+mod owned_listener_tests {
+    use super::*;
+
+    #[test]
+    fn an_owned_listener_is_served_without_binding_its_address_again() {
+        let owned = StdTcpListener::bind("127.0.0.1:0").expect("caller-owned listener");
+        let address = owned.local_addr().expect("owned address").to_string();
+        let adopted = adopt_listener(owned, &address, "Raft").expect("adopt the owned listener");
+        assert_eq!(
+            adopted.local_addr().expect("adopted address").to_string(),
+            address
+        );
+        assert_eq!(
+            adopted.accept().expect_err("no pending connection").kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the adopted listener is configured like a bound one"
+        );
+        assert!(
+            bind_listener(&address, "Raft").is_err(),
+            "the caller's socket still owns the port; nothing was rebound"
+        );
+    }
+
+    #[test]
+    fn an_owned_listener_on_another_address_is_refused() {
+        let owned = StdTcpListener::bind("127.0.0.1:0").expect("caller-owned listener");
+        let other = StdTcpListener::bind("127.0.0.1:0").expect("another listener");
+        let address = other.local_addr().expect("other address").to_string();
+        let error = adopt_listener(owned, &address, "API").expect_err("wrong address");
+        assert!(matches!(error, Error::Config(_)), "{error}");
     }
 }

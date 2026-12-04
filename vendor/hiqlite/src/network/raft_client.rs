@@ -13,7 +13,7 @@ use fastwebsockets::{FragmentCollectorRead, Frame, OpCode, Payload, WebSocketWri
 use openraft::error::RPCError;
 use openraft::error::RemoteError;
 use openraft::error::Unreachable;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -122,6 +122,8 @@ type IdleKey = (&'static str, NodeId, String);
 #[derive(Default)]
 pub(crate) struct IdleConnections {
     by_target: StdMutex<HashMap<IdleKey, Vec<IdleConnection>>>,
+    #[cfg(feature = "sqlite")]
+    timing_epoch: std::sync::OnceLock<u64>,
 }
 
 struct IdleConnection {
@@ -217,6 +219,25 @@ impl IdleConnections {
         drop(rejected);
     }
 
+    /// Parked connections that still hold their socket (alive, not reset or
+    /// shut down, inside their idle deadline), by group and target. An entry
+    /// whose socket already closed waits for the next pool access to be
+    /// removed and is not counted.
+    pub(crate) fn live_by_target(&self) -> BTreeMap<(&'static str, NodeId), u64> {
+        let mut live = BTreeMap::new();
+        let by_target = self
+            .by_target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for ((raft_group, target, _), parked) in by_target.iter() {
+            let count = parked.iter().filter(|idle| idle.is_live()).count() as u64;
+            if count > 0 {
+                *live.entry((*raft_group, *target)).or_insert(0) += count;
+            }
+        }
+        live
+    }
+
     #[cfg(test)]
     fn parked(&self, key: &IdleKey) -> usize {
         self.by_target
@@ -280,6 +301,14 @@ enum RaftRequest {
             VoteRequest<u64>,
         ),
     ),
+    /// Plurx patch 37: written only to a server that advertised pre-vote.
+    #[cfg(feature = "sqlite")]
+    PreVoteDB(
+        (
+            oneshot::Sender<Result<RaftStreamResponsePayload, Error>>,
+            VoteRequest<u64>,
+        ),
+    ),
     #[cfg(feature = "sqlite")]
     SnapshotDB(
         (
@@ -297,6 +326,14 @@ enum RaftRequest {
     ),
     #[cfg(feature = "cache")]
     VoteCache(
+        (
+            oneshot::Sender<Result<RaftStreamResponsePayload, Error>>,
+            VoteRequest<u64>,
+        ),
+    ),
+    /// Plurx patch 37: written only to a server that advertised pre-vote.
+    #[cfg(feature = "cache")]
+    PreVoteCache(
         (
             oneshot::Sender<Result<RaftStreamResponsePayload, Error>>,
             VoteRequest<u64>,
@@ -323,11 +360,15 @@ impl RaftRequest {
             #[cfg(feature = "sqlite")]
             Self::VoteDB(_) => "vote_db",
             #[cfg(feature = "sqlite")]
+            Self::PreVoteDB(_) => "pre_vote_db",
+            #[cfg(feature = "sqlite")]
             Self::SnapshotDB(_) => "snapshot_db",
             #[cfg(feature = "cache")]
             Self::AppendCache(_) => "append_cache",
             #[cfg(feature = "cache")]
             Self::VoteCache(_) => "vote_cache",
+            #[cfg(feature = "cache")]
+            Self::PreVoteCache(_) => "pre_vote_cache",
             #[cfg(feature = "cache")]
             Self::SnapshotCache(_) => "snapshot_cache",
             Self::StreamResponse(_) => "stream_response",
@@ -369,11 +410,15 @@ impl RaftRequest {
             #[cfg(feature = "sqlite")]
             Self::VoteDB((ack, _)) => ack.is_closed(),
             #[cfg(feature = "sqlite")]
+            Self::PreVoteDB((ack, _)) => ack.is_closed(),
+            #[cfg(feature = "sqlite")]
             Self::SnapshotDB((ack, _)) => ack.is_closed(),
             #[cfg(feature = "cache")]
             Self::AppendCache((ack, _)) => ack.is_closed(),
             #[cfg(feature = "cache")]
             Self::VoteCache((ack, _)) => ack.is_closed(),
+            #[cfg(feature = "cache")]
+            Self::PreVoteCache((ack, _)) => ack.is_closed(),
             #[cfg(feature = "cache")]
             Self::SnapshotCache((ack, _)) => ack.is_closed(),
             Self::StreamResponse(_) | Self::Shutdown => return None,
@@ -395,11 +440,15 @@ impl RaftRequest {
             #[cfg(feature = "sqlite")]
             Self::VoteDB((ack, _)) => Some(ack),
             #[cfg(feature = "sqlite")]
+            Self::PreVoteDB((ack, _)) => Some(ack),
+            #[cfg(feature = "sqlite")]
             Self::SnapshotDB((ack, _)) => Some(ack),
             #[cfg(feature = "cache")]
             Self::AppendCache((ack, _)) => Some(ack),
             #[cfg(feature = "cache")]
             Self::VoteCache((ack, _)) => Some(ack),
+            #[cfg(feature = "cache")]
+            Self::PreVoteCache((ack, _)) => Some(ack),
             #[cfg(feature = "cache")]
             Self::SnapshotCache((ack, _)) => Some(ack),
             Self::StreamResponse(_) | Self::Shutdown => None,
@@ -767,7 +816,7 @@ impl NetworkStreaming {
             transport_connection_id,
         );
         let task = tokio::task::spawn(Box::pin(async move {
-            let _task_guard = task_status.owned_async_task();
+            let _task_guard = task_status.owned_raft_connection_task();
             handler.await;
         }));
 
@@ -844,8 +893,8 @@ impl NetworkStreaming {
                 connection_attempt_sequence,
             );
             info!("Trying to open WebSocket stream");
-            let (socket, reset_epoch) = {
-                let connection = web_socket_connect::try_connect(
+            let (socket, peer_pre_vote, reset_epoch) = {
+                let connection = web_socket_connect::try_connect_negotiated(
                     this_node,
                     &node.addr_raft,
                     &raft_type,
@@ -859,8 +908,8 @@ impl NetworkStreaming {
                     result = &mut connection => result,
                 };
                 match connection {
-                    Ok(socket) => {
-                        info!("WebSocket connected successfully");
+                    Ok((socket, peer_pre_vote)) => {
+                        info!(peer_pre_vote, "WebSocket connected successfully");
                         let socket_epoch = reset.begin_socket();
                         reset.mark_connected();
                         snapshot_transport.connected_owned(
@@ -870,7 +919,7 @@ impl NetworkStreaming {
                             socket_epoch,
                             connection_attempt_sequence,
                         );
-                        (socket, reset.epoch())
+                        (socket, peer_pre_vote, reset.epoch())
                     }
                     Err(err) => {
                         error!("Socket connect error to node {}: {:?}", node.id, err);
@@ -892,11 +941,15 @@ impl NetworkStreaming {
                                         #[cfg(feature = "sqlite")]
                                         RaftRequest::VoteDB((ack, _)) => Some(ack),
                                         #[cfg(feature = "sqlite")]
+                                        RaftRequest::PreVoteDB((ack, _)) => Some(ack),
+                                        #[cfg(feature = "sqlite")]
                                         RaftRequest::SnapshotDB((ack, _)) => Some(ack),
                                         #[cfg(feature = "cache")]
                                         RaftRequest::AppendCache((ack, _)) => Some(ack),
                                         #[cfg(feature = "cache")]
                                         RaftRequest::VoteCache((ack, _)) => Some(ack),
+                                        #[cfg(feature = "cache")]
+                                        RaftRequest::PreVoteCache((ack, _)) => Some(ack),
                                         #[cfg(feature = "cache")]
                                         RaftRequest::SnapshotCache((ack, _)) => Some(ack),
                                         RaftRequest::StreamResponse(_) => None,
@@ -934,17 +987,27 @@ impl NetworkStreaming {
             // IMPORTANT: the reader is NOT CANCEL SAFE in v0.8!
             let read = FragmentCollectorRead::new(read);
 
+            // Counted until both socket halves are gone, i.e. until the socket closes.
+            let connection = snapshot_transport.raft_connection(
+                crate::transport_status::RaftConnectionDirection::Outbound,
+                raft_group,
+                node.id,
+            );
             let (tx_reader_finished, mut rx_reader_finished) = oneshot::channel();
             let reader_task_status = snapshot_transport.clone();
+            let reader_connection = Arc::clone(&connection);
             let handle_read = task::spawn(Box::pin(async move {
-                let _task_guard = reader_task_status.owned_async_task();
+                let _task_guard = reader_task_status.owned_raft_connection_task();
+                let _connection = reader_connection;
                 let outcome = Self::stream_reader(read, tx_read).await;
                 let _ = tx_reader_finished.send(outcome);
             }));
             let (tx_writer_finished, mut rx_writer_finished) = oneshot::channel();
             let writer_task_status = snapshot_transport.clone();
+            let writer_connection = connection;
             let handle_write = task::spawn(Box::pin(async move {
-                let _task_guard = writer_task_status.owned_async_task();
+                let _task_guard = writer_task_status.owned_raft_connection_task();
+                let _connection = writer_connection;
                 Self::stream_writer(write, rx_write, tx_writer_finished).await;
             }));
 
@@ -1032,6 +1095,15 @@ impl NetworkStreaming {
                         Some((ack, RaftStreamRequest::VoteDB((request_id, req))))
                     }
                     #[cfg(feature = "sqlite")]
+                    RaftRequest::PreVoteDB((ack, req)) => {
+                        if peer_pre_vote {
+                            Some((ack, RaftStreamRequest::PreVoteDB((request_id, req))))
+                        } else {
+                            let _ = ack.send(Ok(RaftStreamResponsePayload::PreVoteUnsupported));
+                            None
+                        }
+                    }
+                    #[cfg(feature = "sqlite")]
                     RaftRequest::SnapshotDB((ack, req)) => {
                         Some((ack, RaftStreamRequest::SnapshotDB((request_id, req))))
                     }
@@ -1045,6 +1117,15 @@ impl NetworkStreaming {
                         Some((ack, RaftStreamRequest::VoteCache((request_id, req))))
                     }
                     #[cfg(feature = "cache")]
+                    RaftRequest::PreVoteCache((ack, req)) => {
+                        if peer_pre_vote {
+                            Some((ack, RaftStreamRequest::PreVoteCache((request_id, req))))
+                        } else {
+                            let _ = ack.send(Ok(RaftStreamResponsePayload::PreVoteUnsupported));
+                            None
+                        }
+                    }
+                    #[cfg(feature = "cache")]
                     RaftRequest::SnapshotCache((ack, req)) => {
                         Some((ack, RaftStreamRequest::SnapshotCache((request_id, req))))
                     }
@@ -1055,7 +1136,19 @@ impl NetworkStreaming {
                                 error!("client ack for RaftStreamResponse missing");
                             }
                             Some(ack) => {
-                                if ack.send(Ok(resp.payload)).is_err() {
+                                // Plurx patch 37: `PreVoteUnsupported` is this task's own local
+                                // answer. Read from a socket it would count as a grant the peer
+                                // never gave, so it is refused.
+                                let payload = match resp.payload {
+                                    RaftStreamResponsePayload::PreVoteUnsupported => {
+                                        Err(Error::BadRequest(
+                                            "peer sent the local-only PreVoteUnsupported answer"
+                                                .into(),
+                                        ))
+                                    }
+                                    payload => Ok(payload),
+                                };
+                                if ack.send(payload).is_err() {
                                     error!("sending back stream response from raft server");
                                 }
                             }
@@ -1845,6 +1938,20 @@ impl RaftNetwork<TypeConfigSqlite> for NetworkConnectionStreaming {
         req: AppendEntriesRequest<TypeConfigSqlite>,
         option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, Node, RaftError<NodeId>>> {
+        if let Some(pool) = self.idle_connections.upgrade() {
+            let source = *pool
+                .timing_epoch
+                .get_or_init(crate::append_timing::new_source_epoch);
+            crate::append_timing::record_append(
+                self.local_node_id,
+                self.node.id,
+                source,
+                req.vote.leader_id.term,
+                &self.node.addr_raft,
+                crate::AppendTimingStage::RpcAttempt,
+                req.entries.is_empty(),
+            );
+        }
         let (ack, rx) = oneshot::channel();
         match self
             .send(
@@ -1974,6 +2081,26 @@ impl RaftNetwork<TypeConfigSqlite> for NetworkConnectionStreaming {
             RaftStreamResponsePayload::VoteDB(resp) => {
                 resp.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
             }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Plurx patch 37: `Ok(None)` when the connected server does not answer pre-vote.
+    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    async fn pre_vote(
+        &mut self,
+        req: VoteRequest<NodeId>,
+        option: RPCOption,
+    ) -> Result<Option<VoteResponse<NodeId>>, RPCError<NodeId, Node, RaftError<NodeId>>> {
+        let (ack, rx) = oneshot::channel();
+        match self
+            .send(RaftRequest::PreVoteDB((ack, req)), rx, option.soft_ttl())
+            .await?
+        {
+            RaftStreamResponsePayload::PreVoteDB(resp) => resp
+                .map(Some)
+                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err))),
+            RaftStreamResponsePayload::PreVoteUnsupported => Ok(None),
             _ => unreachable!(),
         }
     }
@@ -2116,6 +2243,26 @@ impl RaftNetwork<TypeConfigKV> for NetworkConnectionStreaming {
             RaftStreamResponsePayload::VoteCache(resp) => {
                 resp.map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))
             }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Plurx patch 37: `Ok(None)` when the connected server does not answer pre-vote.
+    #[tracing::instrument(level = "debug", skip_all, err(Debug))]
+    async fn pre_vote(
+        &mut self,
+        req: VoteRequest<NodeId>,
+        option: RPCOption,
+    ) -> Result<Option<VoteResponse<NodeId>>, RPCError<NodeId, Node, RaftError<NodeId>>> {
+        let (ack, rx) = oneshot::channel();
+        match self
+            .send(RaftRequest::PreVoteCache((ack, req)), rx, option.soft_ttl())
+            .await?
+        {
+            RaftStreamResponsePayload::PreVoteCache(resp) => resp
+                .map(Some)
+                .map_err(|err| RPCError::Unreachable(Unreachable::new(&err))),
+            RaftStreamResponsePayload::PreVoteUnsupported => Ok(None),
             _ => unreachable!(),
         }
     }
@@ -2629,6 +2776,9 @@ mod tests {
                 .await
                 .expect("serve authenticated idle-reuse route");
         });
+        // As in production, the factory parks in the pool its status reports.
+        let snapshot_transport =
+            crate::LocalSnapshotTransportStatus::new(1, std::collections::BTreeSet::from([2]));
         let factory = NetworkStreaming {
             node_id: 1,
             tls_config: None,
@@ -2638,11 +2788,8 @@ mod tests {
             is_raft_stopped: Arc::new(AtomicBool::new(false)),
             is_startup_finished: Arc::new(AtomicBool::new(true)),
             snapshot_budgets: test_snapshot_budgets(),
-            snapshot_transport: crate::LocalSnapshotTransportStatus::new(
-                1,
-                std::collections::BTreeSet::from([2]),
-            ),
-            idle_connections: Default::default(),
+            idle_connections: snapshot_transport.idle_raft_connections(),
+            snapshot_transport,
         };
         let node = Node {
             id: 2,
@@ -2765,6 +2912,362 @@ mod tests {
             addr_api: "127.0.0.1:1".to_owned(),
         };
         (factory, node, accepted_rx, server)
+    }
+
+    /// Plurx patch 37: what a test Raft server answers to `PreVoteDB`.
+    #[cfg(feature = "sqlite")]
+    fn refuse_pre_vote(request: VoteRequest<u64>) -> RaftStreamResponsePayload {
+        RaftStreamResponsePayload::PreVoteDB(Ok(VoteResponse::new(
+            Vote::new_committed(5, 2),
+            request.last_log_id,
+            false,
+        )))
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn send_local_only_answer(_: VoteRequest<u64>) -> RaftStreamResponsePayload {
+        RaftStreamResponsePayload::PreVoteUnsupported
+    }
+
+    /// Authenticates, counts the socket, then answers `AppendDB` with `Success` and `PreVoteDB`
+    /// with `pre_vote`. With `close_on_first_frame` it closes the socket instead of answering.
+    #[cfg(feature = "sqlite")]
+    async fn serve_test_raft_socket(
+        socket: fastwebsockets::upgrade::UpgradeFut,
+        state: ReconnectServerState,
+        close_on_first_frame: bool,
+        pre_vote: fn(VoteRequest<u64>) -> RaftStreamResponsePayload,
+    ) {
+        let mut socket = socket.await.expect("upgrade pre-vote test WebSocket");
+        socket.set_auto_close(true);
+        crate::network::handshake::HandshakeSecret::server(&mut socket, b"test-secret")
+            .await
+            .expect("authenticate pre-vote test WebSocket");
+        let sequence = state
+            .connection_sequence
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        let _ = state.accepted.send_async(sequence).await;
+        while let Ok(frame) = socket.read_frame().await {
+            match frame.opcode {
+                OpCode::Binary => {
+                    if close_on_first_frame {
+                        let _ = socket.write_frame(Frame::close(1000, b"restarting")).await;
+                        break;
+                    }
+                    let request: RaftStreamRequest =
+                        deserialize(&frame.payload).expect("decode test Raft request");
+                    let (request_id, payload) = match request {
+                        RaftStreamRequest::AppendDB((request_id, _)) => (
+                            request_id,
+                            RaftStreamResponsePayload::AppendDB(Ok(AppendEntriesResponse::Success)),
+                        ),
+                        RaftStreamRequest::PreVoteDB((request_id, request)) => {
+                            (request_id, pre_vote(request))
+                        }
+                        _ => continue,
+                    };
+                    let bytes = serialize(&RaftStreamResponse {
+                        request_id,
+                        payload,
+                    })
+                    .expect("encode test Raft response");
+                    if socket
+                        .write_frame(Frame::binary(Payload::Owned(bytes)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                OpCode::Close => break,
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn advertise<B>(response: &mut axum::http::Response<B>) {
+        response.headers_mut().insert(
+            crate::network::raft_server::RAFT_PRE_VOTE_HEADER,
+            axum::http::HeaderValue::from_static(crate::network::raft_server::RAFT_PRE_VOTE_V1),
+        );
+    }
+
+    /// Plurx patch 37: a current server that refuses every pre-vote.
+    #[cfg(feature = "sqlite")]
+    async fn pre_vote_answering_raft_server(
+        State(state): State<ReconnectServerState>,
+        ws: fastwebsockets::upgrade::IncomingUpgrade,
+    ) -> Result<impl IntoResponse, Error> {
+        let (mut response, socket) = ws.upgrade()?;
+        advertise(&mut response);
+        tokio::spawn(serve_test_raft_socket(
+            socket,
+            state,
+            false,
+            refuse_pre_vote,
+        ));
+        Ok(response)
+    }
+
+    /// Plurx patch 37: a peer that sends the client's local-only answer over the wire.
+    #[cfg(feature = "sqlite")]
+    async fn local_only_answer_raft_server(
+        State(state): State<ReconnectServerState>,
+        ws: fastwebsockets::upgrade::IncomingUpgrade,
+    ) -> Result<impl IntoResponse, Error> {
+        let (mut response, socket) = ws.upgrade()?;
+        advertise(&mut response);
+        tokio::spawn(serve_test_raft_socket(
+            socket,
+            state,
+            false,
+            send_local_only_answer,
+        ));
+        Ok(response)
+    }
+
+    /// Plurx patch 37, rolling upgrade: the first socket is an older server that restarts on the
+    /// first frame it reads; every later socket is a current server.
+    #[cfg(feature = "sqlite")]
+    async fn upgrading_raft_server(
+        State(state): State<ReconnectServerState>,
+        ws: fastwebsockets::upgrade::IncomingUpgrade,
+    ) -> Result<impl IntoResponse, Error> {
+        let older = state.connection_sequence.load(Ordering::Acquire) == 0;
+        let (mut response, socket) = ws.upgrade()?;
+        if !older {
+            advertise(&mut response);
+        }
+        tokio::spawn(serve_test_raft_socket(
+            socket,
+            state,
+            older,
+            refuse_pre_vote,
+        ));
+        Ok(response)
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn serve_raft_route<H, T>(
+        handler: H,
+    ) -> (
+        NetworkStreaming,
+        Node,
+        flume::Receiver<u64>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        H: axum::handler::Handler<T, ReconnectServerState>,
+        T: 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test Raft server");
+        let address = listener.local_addr().expect("read test Raft endpoint");
+        let (accepted, accepted_rx) = flume::unbounded();
+        let app = Router::new()
+            .route("/stream/sqlite", get(handler))
+            .with_state(ReconnectServerState {
+                accepted,
+                connection_sequence: Arc::new(AtomicU64::new(0)),
+                release_first: Arc::new(Notify::new()),
+                release_second: Arc::new(Notify::new()),
+            });
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("serve test Raft route");
+        });
+        let (mut factory, _, _, _, unused) = idle_reuse_fixture().await;
+        unused.abort();
+        let _ = unused.await;
+        factory.idle_connections = Default::default();
+        let node = Node {
+            id: 2,
+            addr_raft: address.to_string(),
+            addr_api: "127.0.0.1:1".to_owned(),
+        };
+        (factory, node, accepted_rx, server)
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn pre_vote_request() -> VoteRequest<u64> {
+        VoteRequest::new(Vote::new(6, 1), None)
+    }
+
+    /// Plurx patch 37, rolling upgrade: an older server does not advertise pre-vote, so the client
+    /// never writes the variant it cannot decode. The answer is local (`None`, which OpenRaft
+    /// counts as a grant) and the same socket still carries appends.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn an_older_server_never_receives_a_pre_vote_and_keeps_its_stream() {
+        let (mut factory, node, accepted_rx, server) = answering_fixture().await;
+        let mut client = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
+            &mut factory,
+            node.id,
+            &node,
+        )
+        .await;
+
+        let answer = pre_vote_of(&mut client)
+            .await
+            .expect("a pre-vote to an older server is answered locally");
+        assert!(answer.is_none());
+
+        let append = client
+            .append_entries(empty_append(), RPCOption::new(Duration::from_secs(2)))
+            .await
+            .expect("the append stream survives");
+        assert!(matches!(append, AppendEntriesResponse::Success));
+        assert_eq!(accepted_rx.try_recv().expect("one socket"), 1);
+        assert!(accepted_rx.try_recv().is_err(), "no reconnect");
+
+        drop(client);
+        drop(factory);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Plurx patch 37: a server that advertises pre-vote receives it and its own answer returns.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn an_advertising_server_answers_the_pre_vote_itself() {
+        let (mut factory, node, accepted_rx, server) =
+            serve_raft_route(pre_vote_answering_raft_server).await;
+        let mut client = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
+            &mut factory,
+            node.id,
+            &node,
+        )
+        .await;
+
+        let answer = pre_vote_of(&mut client)
+            .await
+            .expect("answered pre-vote")
+            .expect("the server answers pre-vote");
+        assert!(!answer.vote_granted);
+        assert_eq!(Vote::new_committed(5, 2), answer.vote);
+
+        let append = client
+            .append_entries(empty_append(), RPCOption::new(Duration::from_secs(2)))
+            .await
+            .expect("append on the same socket");
+        assert!(matches!(append, AppendEntriesResponse::Success));
+        assert_eq!(accepted_rx.try_recv().expect("one socket"), 1);
+        assert!(accepted_rx.try_recv().is_err(), "no reconnect");
+
+        drop(client);
+        drop(factory);
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn pre_vote_of(
+        client: &mut NetworkConnectionStreaming,
+    ) -> Result<Option<VoteResponse<NodeId>>, RPCError<NodeId, Node, RaftError<NodeId>>> {
+        <NetworkConnectionStreaming as RaftNetwork<TypeConfigSqlite>>::pre_vote(
+            client,
+            pre_vote_request(),
+            RPCOption::new(Duration::from_secs(2)),
+        )
+        .await
+    }
+
+    /// Plurx patch 37: the client's local answer is never accepted from a socket, where it would
+    /// count as a grant the peer did not give.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_local_only_answer_read_from_a_socket_is_refused() {
+        let (mut factory, node, _accepted_rx, server) =
+            serve_raft_route(local_only_answer_raft_server).await;
+        let mut client = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
+            &mut factory,
+            node.id,
+            &node,
+        )
+        .await;
+
+        assert!(pre_vote_of(&mut client).await.is_err());
+
+        drop(client);
+        drop(factory);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Plurx patch 37: a peer that cannot be reached gives no answer, which is no grant.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn an_unreachable_peer_gives_no_pre_vote_answer() {
+        let (mut factory, mut node, _accepted_rx, server) = answering_fixture().await;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a port to close");
+        node.addr_raft = closed.local_addr().expect("closed port").to_string();
+        drop(closed);
+        let mut client = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
+            &mut factory,
+            node.id,
+            &node,
+        )
+        .await;
+
+        assert!(pre_vote_of(&mut client).await.is_err());
+
+        drop(client);
+        drop(factory);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// Plurx patch 37, rolling upgrade: the capability belongs to a socket. While the peer is an
+    /// older server, pre-vote is answered locally; after it restarts as a current server, the
+    /// reconnected socket carries the pre-vote and the peer's own refusal returns.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_reconnect_renegotiates_pre_vote() {
+        let (mut factory, node, accepted_rx, server) =
+            serve_raft_route(upgrading_raft_server).await;
+        let mut client = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
+            &mut factory,
+            node.id,
+            &node,
+        )
+        .await;
+
+        assert!(
+            pre_vote_of(&mut client)
+                .await
+                .expect("older peer")
+                .is_none()
+        );
+        assert_eq!(accepted_rx.recv_async().await.expect("first socket"), 1);
+
+        // The older server restarts on this append; the client reconnects to the current one.
+        let _ = client
+            .append_entries(empty_append(), RPCOption::new(Duration::from_secs(2)))
+            .await;
+        let mut answer = None;
+        for _ in 0..50 {
+            match pre_vote_of(&mut client).await {
+                Ok(Some(resp)) => {
+                    answer = Some(resp);
+                    break;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(100)).await,
+            }
+        }
+        let answer = answer.expect("the current server answers pre-vote itself");
+        assert!(!answer.vote_granted);
+        assert!(accepted_rx.try_recv().expect("second socket") >= 2);
+
+        drop(client);
+        drop(factory);
+        server.abort();
+        let _ = server.await;
     }
 
     #[cfg(feature = "sqlite")]
@@ -2963,6 +3466,31 @@ mod tests {
         let _ = server.await;
     }
 
+    /// This node's ledger entry for its outbound SQLite streams to `node`, once
+    /// it reads `(open, parked)`; the socket halves close asynchronously.
+    #[cfg(feature = "sqlite")]
+    async fn outbound_ledger_reaches(factory: &NetworkStreaming, node: &Node, expected: (u64, u64)) {
+        let read = || {
+            factory
+                .snapshot_transport
+                .raft_connection_counts()
+                .into_iter()
+                .find(|count| {
+                    count.direction == crate::RaftConnectionDirection::Outbound
+                        && count.raft_group == "sqlite"
+                        && count.peer_node_id == node.id
+                })
+                .map_or((0, 0), |count| (count.open, count.parked))
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while read() != expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("outbound ledger stayed {:?}, expected {expected:?}", read()));
+    }
+
     #[cfg(feature = "sqlite")]
     fn idle_key(node: &Node) -> IdleKey {
         ("sqlite", node.id, node.addr_raft.clone())
@@ -2978,8 +3506,10 @@ mod tests {
         let first = connected_client(&mut factory, &node, &accepted_rx, 1).await;
         let first_reset = Arc::clone(&first.reset);
         let first_id = first.transport_connection_id;
+        outbound_ledger_reaches(&factory, &node, (1, 0)).await;
         drop(first);
         assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
+        outbound_ledger_reaches(&factory, &node, (1, 1)).await;
 
         for _ in 0..3 {
             let leased = <NetworkStreaming as RaftNetworkFactory<TypeConfigSqlite>>::new_client(
@@ -2992,6 +3522,7 @@ mod tests {
             assert_eq!(leased.transport_connection_id, first_id);
             assert!(leased.task.is_some(), "lease must own the supervisor");
             assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 0);
+            outbound_ledger_reaches(&factory, &node, (1, 0)).await;
             drop(leased);
         }
         assert!(
@@ -3002,7 +3533,17 @@ mod tests {
         );
         assert_eq!(factory.idle_connections.parked(&idle_key(&node)), 1);
 
+        // The status holds the pool weakly: when Raft drops its factories,
+        // the pool and the connections parked in it go with them.
+        let status = factory.snapshot_transport.clone();
         drop(factory);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !status.raft_connection_counts().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a dropped factory closes its parked connections");
         server.abort();
         let _ = server.await;
     }
@@ -3054,6 +3595,9 @@ mod tests {
         })
         .await
         .expect("server close must reach the parked supervisor");
+        // The pool still has the entry until its next access, but the socket
+        // is gone: the ledger counts neither an open stream nor a parked one.
+        outbound_ledger_reaches(&factory, &node, (0, 0)).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(500), accepted_rx.recv_async())
                 .await

@@ -1,1302 +1,15 @@
-//! The VOD generation runner: film-addressed segments a plan already promised.
-//!
-//! Sibling of [`crate::copyseg`], built from the same [`FragmentReader`] and
-//! [`Segmenter`] machinery, with the one difference that changes everything
-//! downstream: **the plan decides where the cuts fall, not the stream**
-//! (ledger D10). A copy session invents its boundaries as it reads and
-//! authors a playlist to announce them; a VOD generation is handed a
-//! [`SegmentPlan`] whose boundaries are already in a playlist a client holds,
-//! cuts exactly there via [`Segmenter::following`], and hands each segment to
-//! a [`Sink`] under the plan's own film index. No playlist is written here —
-//! the rendition rendered it once at attach — and no init either: the
-//! rendition owns `init.mp4`, wrote it at establish time, and this runner only
-//! proves that this generation's pipe still produces it
-//! ([`InitIdentity::served_init_for`]).
-//!
-//! The other difference is what failure means. `copyseg` keeps a fallback
-//! door open — until its playlist is out, a stream it cannot follow respawns
-//! on ffmpeg's own muxer and the viewer never learns anything happened. A VOD
-//! generation has no such door, because the client is already holding a plan
-//! playlist declared VOD and closed with ENDLIST: bytes that do not follow
-//! the plan are not an alternative presentation, they are the wrong film. So
-//! a generation that cannot follow its plan **fails typed** — [`Failure`],
-//! every variant a `producer_failed` the serving layer reports — and never
-//! falls back to legacy.
-//!
-//! A generation that did not start at entry 0 carries no film time in its
-//! own timestamps (plan §12.3, ruling A1), so before anything is cut it is
-//! *landed*: fragments are buffered until their video-sample byte sequence
-//! places them in the [`FragmentIndex`] ([`match_landing`]) at or before the
-//! row that begins the target entry ([`entry_row`]), the discard to that
-//! boundary is counted, and only then is
-//! the segmenter built and fed. `-noaccurate_seek -ss` lands at the RAP
-//! at-or-before the boundary by design, so the discard only ever runs
-//! forward. When the byte sequence repeats — every fragment of a static
-//! picture weighs the same — the generation asks its [`LandingClock`] where
-//! the demuxer landed and places the landing by that time instead
-//! ([`match_landing_at`]); the bytes must still agree with it.
+//! VOD generation engine is shared from plurx-core.
 
-use plurx_core::fmp4::{CutPolicy, Fragment, FragmentReader, Init, Published, Segmenter, Unit};
-use plurx_core::segplan::{
-    entry_row, match_landing, match_landing_at, FragmentIndex, LandingError, PlanEntryKind,
-    SegmentPlan, LANDING_WINDOW,
-};
-use tokio::io::{AsyncRead, AsyncReadExt};
+pub use plurx_core::vod_generation::*;
 
+#[cfg(test)]
 use crate::copyseg::sanitize_stale_dolby_brand;
-use crate::renditiondir::{InitIdentity, InitRefused};
-
-/// How much pipe is read at a time — [`crate::copyseg::READ_CHUNK`]'s
-/// reasoning, unchanged: big enough that a fast copy is not a syscall storm,
-/// small enough that a SIGSTOPped producer leaves the reader parked in one
-/// `read` rather than holding a large buffer.
-const READ_CHUNK: usize = 256 * 1024;
-// Demuxing after a seek can infer wrong DTS for its initial reordered
-// pictures. Stay within the existing three-fragment landing evidence window
-// and retain at least one fully proven row. This is a supported bound, not
-// a claim that every demuxer recovers within it; longer damage refuses.
-const FITTED_MAX_PREROLL_FRAGMENTS: usize = LANDING_WINDOW - 1;
-
-/// Mirror of [`crate::copyseg::MEMORY_WARN_BYTES`], with the landing buffer
-/// counted in: before the landing resolves nothing can be published, so the
-/// buffered fragments are held memory exactly as pending segments are. The
-/// landing itself is bounded — [`LANDING_WINDOW`] fragments decide it, and an
-/// ambiguous one reads further only while it holds less than the policy's
-/// segment byte ceiling — so a generation that trips this is one whose plan
-/// has stopped cutting, not one that is still finding its feet.
-const MEMORY_WARN_BYTES: usize = 160 * 1024 * 1024;
-
-/// Why a generation could not serve its plan. Every variant is a typed
-/// producer failure the serving layer reports; none of them is a fallback.
-#[derive(Debug)]
-pub enum Failure {
-    /// The muxer init drifted from the rendition's identity, or promotion
-    /// stopped being pure — the string says which. Muxer drift is real
-    /// pipeline change under a rendition a client already holds a playlist
-    /// for; promotion drift should be unreachable and is logged loudly
-    /// before this is returned (VOD-M3-HANDOFF §4).
-    InitDrift(String),
-    /// The stream could not be located against the fragment index.
-    Landing(String),
-    /// The landing at this generation's start position is undetermined:
-    /// its fragments' bytes repeat from more than one row, and the landing
-    /// time could not settle it. A statement about this one seek position,
-    /// not about the rendition — a generation positioned anywhere else lands
-    /// on its own evidence — so the serving layer scopes it to the start
-    /// entry rather than failing the rendition.
-    ///
-    /// `transient` when the landing time was never measured (the probe failed
-    /// or timed out): the bytes alone did not settle it, but a later attempt
-    /// at the same entry may get its time, so the refusal is not kept.
-    Unplaced { why: String, transient: bool },
-    /// The pipe broke or was unparseable mid-generation.
-    Stream(String),
-    /// The sink refused a write.
-    Sink(std::io::Error),
-    /// A publication fence refused because the fragment-index engine moved
-    /// under a rendition planned against it. Distinct from `Stream`, which is
-    /// the producer's output genuinely failing: filing this as a read fault
-    /// would name the wrong subsystem in the class a client acts on.
-    ///
-    /// The sibling source-moved fence has no variant here because it is
-    /// reached from the sink, which can only answer an `io::Error`; it records
-    /// its own class directly and `record_failure` is first-wins, so the
-    /// consequence vodgen reports afterwards cannot overwrite it.
-    EngineChanged(String),
-    /// The rendition was planned from a v3 copy index, and this generation's
-    /// promoted muxer init does not have the init contract that index was
-    /// sealed with: this node's engine emits another init than the one the
-    /// publisher observed. Nothing is published. The contract is remembered
-    /// as unserved by this process, so a reopened session plans from its
-    /// next index.
-    SealedInit(String),
-}
-
-/// How a generation ended.
-#[derive(Debug)]
-pub enum Outcome {
-    /// The generation ran (to EOF or a killed pipe). `produced_through` is
-    /// the highest film entry index the sink accepted, `None` if none were.
-    Ran {
-        produced_through: Option<u32>,
-    },
-    Failed(Failure),
-}
-
-/// Where a repositioned copy generation's demuxer landed, in index ticks.
-///
-/// Measured by the caller with the generation's own seek: the producer's
-/// output cannot say, because `-avoid_negative_ts make_zero` rebases every
-/// generation to zero. Asked at most once, and only when the fragments' byte
-/// sequence leaves more than one landing possible.
-pub type LandingClock = Box<
-    dyn FnOnce() -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<LandingTime, String>> + Send>,
-        > + Send,
->;
-
-/// A [`LandingClock`]'s answer: the landing keyframe's time counted from the
-/// film's first video keyframe — the index's own zero — and one frame's
-/// duration, the most the two clocks may disagree by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LandingTime {
-    pub ticks: u64,
-    pub frame_ticks: u64,
-}
-
-/// Why the landing time did not place an ambiguous landing.
-#[derive(Debug, Clone)]
-enum TimeRefusal {
-    /// The time was measured and named no row the bytes agree with.
-    Disagrees(String),
-    /// The time could not be measured.
-    Unmeasured(String),
-}
-
-impl std::fmt::Display for TimeRefusal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TimeRefusal::Disagrees(why) => write!(f, "the landing time disagrees: {why}"),
-            TimeRefusal::Unmeasured(why) => {
-                write!(f, "the landing time could not be measured: {why}")
-            }
-        }
-    }
-}
-
-/// An undetermined landing, scoped to its start entry. Transient only when
-/// the time that could have settled it was never measured.
-fn unplaced(ambiguous: &LandingError, refusal: Option<&TimeRefusal>) -> Outcome {
-    Outcome::Failed(Failure::Unplaced {
-        why: match refusal {
-            Some(refusal) => format!("{ambiguous}; {refusal}"),
-            None => ambiguous.to_string(),
-        },
-        transient: matches!(refusal, Some(TimeRefusal::Unmeasured(_))),
-    })
-}
-
-/// Everything a generation needs to know, owned so the task is `'static`.
-pub struct Generation {
-    pub plan: SegmentPlan,
-    /// Copy pipes locate their demuxer landing against the indexed source.
-    /// Encoded pipes start on the exact frame grid and have no copy index.
-    pub index: Option<FragmentIndex>,
-    /// The demuxer's landing time, for a byte sequence that repeats. `None`
-    /// leaves the byte sequence as the only evidence.
-    pub landing_clock: Option<LandingClock>,
-    /// Encoded AAC begins before video so its transform/overlap state is
-    /// warm at the cut. Its origin is a film-global 1024-sample boundary.
-    pub encoded_audio_anchor: Option<u64>,
-    /// Frozen output cadence; copy generations have no encoded grid.
-    pub encoded_frame_ticks: Option<u32>,
-    /// Explicit reconstructed video phase on the encoder's AAC-preroll
-    /// clock, validated before this publisher sees the private output.
-    pub encoded_video_origin: Option<u64>,
-    pub identity: InitIdentity,
-    /// Rewrite this generation's Dolby Vision RPUs to Profile 8.1 as its
-    /// fragments arrive.
-    ///
-    /// The conversion lives here, after the muxer, because the alternative —
-    /// converting a raw elementary stream between two ffmpegs — destroyed the
-    /// video timeline: ffmpeg's raw HEVC demuxer emits packets with no
-    /// timestamps and the muxer fabricates a decode-order grid, so
-    /// presentation order is erased. See `crate::dvpipe`.
-    ///
-    /// It is a property of the generation rather than of the run because the
-    /// index this generation is matched against was built with the same
-    /// answer: a converted stream's fragments are a different size, so an
-    /// index built the other way describes media this generation never
-    /// produces.
-    pub convert_dolby_vision: bool,
-    /// The exact fitted table named by this generation's rendition identity.
-    /// Its source clock is established only after the index landing is known.
-    pub dv_refit: Option<std::sync::Arc<plurx_core::transcode::dv_refit_serve::ServedCurveTable>>,
-    /// Keep the video samples' in-band HEVC parameter sets when merging.
-    ///
-    /// The recipe's own answer, for the same reason as
-    /// `convert_dolby_vision`: the index this generation is matched against
-    /// was built by a pipe that kept them, so a segmenter that deleted them
-    /// would serve bytes the index never described — and pictures decoded
-    /// against the stale definitions the source redefined.
-    pub retain_hevc_parameter_sets: bool,
-    /// Plan entry the spawner positioned this generation at (its `-ss` landed
-    /// at or before this entry's start).
-    pub start_entry: u32,
-    pub policy: CutPolicy,
-}
-
-/// Where film-indexed segments go. Implemented by the rendition layer
-/// (`RenditionDir::materialize` under its manifest lock); kept as a trait so
-/// this module tests against memory.
-pub trait Sink: Send + Sync {
-    /// Metadata-only notification after a verified trailer and every final
-    /// planned/tail materialization succeeded. A killed pipe never calls it.
-    fn completed_output(&self) -> impl std::future::Future<Output = ()> + Send {
-        std::future::ready(())
-    }
-    fn materialize(
-        &self,
-        entry: u32,
-        bytes: Vec<u8>,
-    ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
-}
-
-/// Did this write fail because the rendition was torn down under us?
-///
-/// Same rule as `copyseg`'s `session_gone`, for the same scar: teardown
-/// removes the directory while a generation can still be materializing, and
-/// that is a session ending normally, not a fault to shout about.
-fn session_gone(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::NotFound
-}
-
-/// Read one generation's pipe to exhaustion, materializing plan entries into
-/// `sink`.
-///
-/// Generic over the source so the tests can drive a whole generation from a
-/// byte slice, exactly as [`crate::copyseg::run`] is.
-pub async fn run<R, S>(
-    mut src: R,
-    mut generation: Generation,
-    sink: &S,
-    session_log: &str,
-) -> Outcome
-where
-    R: AsyncRead + Unpin,
-    S: Sink,
-{
-    let mut reader = FragmentReader::new();
-    let encoded_entry = generation.start_entry;
-    let landing_clock = generation.landing_clock.take();
-    let mut state = GenerationRun {
-        generation,
-        landing_clock,
-        fitted_landing_time: None,
-        fitted_init: None,
-        fitted_next_row: None,
-        fitted_translation: None,
-        time_refusal: None,
-        sink,
-        session_log,
-        served: None,
-        video_id: None,
-        converter: None,
-        landing: Vec::new(),
-        landing_bytes: 0,
-        observed: Vec::new(),
-        discard_remaining: 0,
-        verify_row: None,
-        segmenter: None,
-        produced_through: None,
-        warned_memory: false,
-        encoded_entry,
-        encoded_init: None,
-        audio_segmenter: None,
-    };
-    let mut buf = vec![0u8; READ_CHUNK];
-
-    loop {
-        let n = match src.read(&mut buf).await {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(error) => {
-                // A killed producer closes the pipe under us. That is a
-                // generation ending; finish with what was produced.
-                tracing::debug!(
-                    session = %crate::transcode::session_log_id(session_log),
-                    "vod generation pipe read: {error}"
-                );
-                break;
-            }
-        };
-        reader.push(&buf[..n]);
-
-        loop {
-            let unit = match reader.next_unit() {
-                Ok(Some(unit)) => unit,
-                Ok(None) => break,
-                Err(error) => {
-                    // No fallback door here — see the module header. A stream
-                    // this reader cannot follow is a typed producer failure.
-                    return Outcome::Failed(Failure::Stream(format!(
-                        "lost the fragment stream: {error}"
-                    )));
-                }
-            };
-            let step = match unit {
-                Unit::Init(muxer) => state.on_init(muxer),
-                Unit::Fragment(fragment) => state.on_fragment(fragment, reader.buffered()).await,
-                // ffmpeg's random-access index, written at EOF. Never
-                // published; a plan entry's bytes are already complete.
-                Unit::Trailer => Ok(()),
-            };
-            if let Err(outcome) = step {
-                return outcome;
-            }
-        }
-    }
-
-    // A generation's end is trustworthy only when ffmpeg said so: the `mfra`
-    // trailer. `copyseg` also accepts "buffer drained on a fragment
-    // boundary", and for a live session that is harmless — its playlist only
-    // ever names what it actually published. Here the plan already named
-    // every entry, and ffmpeg flushes the pipe per fragment, so a SIGKILL
-    // routinely leaves the pipe drained exactly on a boundary in the middle
-    // of an entry: publishing the pending rump would materialize a fraction
-    // of an entry's media under its real index — a permanent cache hit,
-    // which admission can then make durable — while dropping it merely
-    // leaves a segment unmaterialized for a later generation to redo. So:
-    // trailer or nothing.
-    let complete = reader.saw_trailer();
-    state.finish(complete).await
-}
-
-/// One generation's mutable state, so the phases — identity, landing,
-/// producing — read as methods rather than as one loop with six locals.
-struct GenerationRun<'a, S> {
-    generation: Generation,
-    sink: &'a S,
-    session_log: &'a str,
-    /// The served init — muxer init with the stored promotion applied — held
-    /// until the landing resolves and the segmenter is built from it.
-    served: Option<Init>,
-    video_id: Option<u32>,
-    /// Built from the served init the first time one arrives, and only when
-    /// this generation converts. Held so every fragment is rewritten with the
-    /// same NAL framing the init declared.
-    converter: Option<crate::dvpipe::Converter>,
-    /// Taken from the generation; consumed by the first ambiguous landing.
-    landing_clock: Option<LandingClock>,
-    /// Saved after the one-shot seek probe, so a short fitted landing can
-    /// collect more fragments without changing the candidate row or clock.
-    fitted_landing_time: Option<LandingTime>,
-    fitted_init: Option<Init>,
-    fitted_next_row: Option<usize>,
-    fitted_translation: Option<i128>,
-    /// What the landing time said when it could not place the landing, kept
-    /// for the refusal should the bytes not settle it either.
-    time_refusal: Option<TimeRefusal>,
-    /// Fragments buffered while the landing is undecided.
-    landing: Vec<Fragment>,
-    landing_bytes: usize,
-    /// Video-sample byte counts of the buffered fragments, in order — the
-    /// quantity [`match_landing`] compares (its tests say so: index
-    /// `video_bytes`, never the wire length).
-    observed: Vec<u32>,
-    /// Video-carrying fragments still to drop before the target entry
-    /// begins. The landing can sit further before the target than the
-    /// buffer that decided it reaches, so the discard outlives the buffer.
-    discard_remaining: usize,
-    /// The index row the next video-carrying fragment must weigh, from the
-    /// landing through the generation's last video fragment. A successful
-    /// first segment does not establish that a later fragment still matches
-    /// the candidate index; a disagreement must stop before its publication.
-    verify_row: Option<usize>,
-    segmenter: Option<Segmenter>,
-    produced_through: Option<u32>,
-    warned_memory: bool,
-    encoded_entry: u32,
-    encoded_init: Option<Init>,
-    audio_segmenter: Option<plurx_core::fmp4::PlannedAudioSegmenter>,
-}
-
-/// Select a fully proven suffix; the only omitted rows are identified preroll
-/// strictly before the requested target. There is no timestamp repair here.
-fn proved_fitted_preroll_start(
-    index: &FragmentIndex,
-    candidate: usize,
-    target: usize,
-    raw: &[(
-        usize,
-        plurx_core::segplan::refit_proof::FittedFragmentProof,
-        u64,
-    )],
-    allow_preroll: bool,
-) -> Option<(usize, usize, u64, i128)> {
-    let proofs = index
-        .dv_refit_proofs
-        .as_ref()
-        .filter(|proofs| proofs.len() == index.rows.len())?;
-    if candidate.checked_add(raw.len())? > index.rows.len()
-        || raw
-            .iter()
-            .enumerate()
-            .any(|(offset, (_, proof, _))| !proofs[candidate + offset].same_pictures(proof))
-    {
-        return None;
-    }
-    for skip in 0..raw.len().min(FITTED_MAX_PREROLL_FRAGMENTS + 1) {
-        let landed = candidate + skip;
-        if landed > target || (skip > 0 && !allow_preroll) {
-            break;
-        }
-        let translation = i128::from(index.rows[landed].dts) - i128::from(raw[skip].2);
-        // These proofs were observed once from the immutable raw fragments.
-        // Equality includes every coded payload, duration, CTO and first CTO.
-        if raw[skip..]
-            .iter()
-            .enumerate()
-            .all(|(offset, (_, proof, dts))| {
-                *proof == proofs[landed + offset]
-                    && i128::from(*dts) + translation == i128::from(index.rows[landed + offset].dts)
-            })
-        {
-            return Some((
-                landed,
-                if skip == 0 { 0 } else { raw[skip].0 },
-                raw[skip].2,
-                translation,
-            ));
-        }
-    }
-    None
-}
-
-impl<S: Sink> GenerationRun<'_, S> {
-    /// Prove this generation's pipe still produces the rendition's init, and
-    /// keep the *served* form for the segmenter.
-    ///
-    /// This runs before a single segment is written, and the init is never
-    /// written anywhere — the rendition owns `init.mp4` and wrote it at
-    /// establish time. Rejection is immediate: a generation whose muxer init
-    /// drifted would materialize bytes the stored init does not describe, and
-    /// an evicted-and-regenerated URI must fail loudly rather than serve
-    /// quietly incompatible media (plan §2.2).
-    fn on_init(&mut self, mut muxer: Init) -> Result<(), Outcome> {
-        sanitize_stale_dolby_brand(&mut muxer);
-        match self.generation.identity.served_init_for(&muxer) {
-            Ok(served) => {
-                self.video_id = served.video().map(|video| video.id);
-                if self.generation.dv_refit.is_some() {
-                    self.fitted_init = Some(served.clone());
-                }
-                if self.generation.index.is_none() {
-                    self.encoded_init = Some(served.clone());
-                }
-                if self.generation.index.is_none()
-                    && served.video().is_none()
-                    && !self.generation.plan.entries.is_empty()
-                    && self
-                        .generation
-                        .plan
-                        .entries
-                        .iter()
-                        .all(|entry| entry.kind == PlanEntryKind::AudioTail)
-                {
-                    if self.generation.encoded_audio_anchor.is_none() {
-                        return Err(landing_failed(
-                            "shared AAC generation has no film-clock anchor".into(),
-                        ));
-                    }
-                    self.audio_segmenter = Some(
-                        plurx_core::fmp4::PlannedAudioSegmenter::new(
-                            served.clone(),
-                            self.generation.plan.clone(),
-                            self.generation.start_entry,
-                        )
-                        .map_err(|error| landing_failed(error.to_string()))?,
-                    );
-                }
-                if self.generation.convert_dolby_vision && self.generation.dv_refit.is_none() {
-                    match crate::dvpipe::Converter::for_init(&served) {
-                        Ok(converter) => self.converter = Some(converter),
-                        Err(refused) => {
-                            // Refuse before a single fragment is published.
-                            // Serving unrewritten Profile 7 RPUs under a
-                            // Profile 8.1 label is the one outcome worse than
-                            // failing this generation.
-                            return Err(Outcome::Failed(Failure::Stream(format!(
-                                "this stream cannot be converted: {refused}"
-                            ))));
-                        }
-                    }
-                }
-                self.served = Some(served);
-                Ok(())
-            }
-            Err(refused) => {
-                if matches!(refused, InitRefused::PromotionDrift { .. }) {
-                    // The impossible one: promotion stopped being a pure
-                    // function of stored facts. Loud, per the handoff — a
-                    // quiet refusal here would look like ordinary drift.
-                    tracing::error!(
-                        session = %crate::transcode::session_log_id(self.session_log),
-                        "promotion is no longer a pure function of stored \
-                         inputs: {refused}"
-                    );
-                }
-                Err(Outcome::Failed(Failure::InitDrift(refused.to_string())))
-            }
-        }
-    }
-
-    async fn on_fragment(&mut self, fragment: Fragment, reader_held: usize) -> Result<(), Outcome> {
-        // Before anything measures it. The landing matcher compares video
-        // byte counts against the index, and the index for a converting
-        // identity was built from converted fragments — so the count taken
-        // here has to be the converted one or the match is against the wrong
-        // stream.
-        let mut fragment = fragment;
-        self.place_reconstructed_video(&mut fragment)?;
-        self.validate_encoded_fragment(&fragment)?;
-        self.place_encoded_audio(&mut fragment)?;
-        if let Some(segmenter) = self.audio_segmenter.as_mut() {
-            if fragment.tracks.is_empty() {
-                return Ok(());
-            }
-            // place_encoded_audio uses the same relative origin as muxed VOD;
-            // the independent soundtrack cutter requires absolute film ticks.
-            let origin = self
-                .generation
-                .plan
-                .entry(self.generation.start_entry)
-                .expect("audio plan validated at init")
-                .start_ticks;
-            for track in &mut fragment.tracks {
-                track.base_decode_time = track
-                    .base_decode_time
-                    .checked_add(origin)
-                    .ok_or_else(|| landing_failed("shared AAC film clock overflow".into()))?;
-            }
-            let published = segmenter
-                .push(fragment)
-                .map_err(|error| landing_failed(error.to_string()))?;
-            for segment in published {
-                self.deliver(segment).await?;
-            }
-            return Ok(());
-        }
-        if self.generation.dv_refit.is_some()
-            && self.segmenter.is_some()
-            && self.video_bytes_of(&fragment).is_some()
-        {
-            let row = self
-                .fitted_next_row
-                .ok_or_else(|| landing_failed("fitted producer lost its proof cursor".into()))?;
-            let translation = self
-                .fitted_translation
-                .ok_or_else(|| landing_failed("fitted producer lost its fixed clock".into()))?;
-            let index = self
-                .generation
-                .index
-                .as_ref()
-                .ok_or_else(|| landing_failed("fitted producer lost its index".into()))?;
-            let init = self
-                .fitted_init
-                .as_ref()
-                .ok_or_else(|| landing_failed("fitted producer lost its proof init".into()))?;
-            plurx_core::segplan::refit_proof::verify_fitted_fragment(
-                index,
-                row,
-                &fragment,
-                init,
-                translation,
-            )
-            .map_err(landing_failed)?;
-            self.fitted_next_row = Some(row + 1);
-        }
-        if let Some(converter) = self.converter.as_mut() {
-            let before = converter.report().source_profile;
-            if let Err(refused) = converter.convert(&mut fragment) {
-                return Err(Outcome::Failed(Failure::Stream(format!(
-                    "this stream cannot be converted: {refused}"
-                ))));
-            }
-            // Said once, on the fragment that first carried an RPU, because
-            // this is the only place the answer exists. What the conversion
-            // costs a viewer is not in the file's columns and not in the
-            // decision: MEL carries no picture detail of its own so dropping
-            // it is lossless, while FEL carries real residual detail and
-            // dropping it is not, and only the RPU says which. Until the badge
-            // carries it (M5a's client half), this line is what an operator
-            // reading a "why does this look softer" report has to go on.
-            let report = converter.report();
-            if before.is_none() && report.source_profile.is_some() {
-                tracing::info!(
-                    session = %crate::transcode::session_log_id(self.session_log),
-                    source_profile = report.source_profile,
-                    enhancement_layer = ?report.enhancement_layer,
-                    "converting Dolby Vision to Profile 8.1: {}",
-                    report.enhancement_layer.reason()
-                );
-            }
-        }
-        let fragment = fragment;
-        if self.segmenter.is_some() {
-            self.feed_landed(fragment).await?;
-        } else {
-            if self.served.is_none() {
-                return Err(Outcome::Failed(Failure::Stream(
-                    "a fragment arrived before the moov".into(),
-                )));
-            }
-            if let Some(bytes) = self.video_bytes_of(&fragment) {
-                self.observed.push(bytes);
-            }
-            self.landing_bytes += fragment.len();
-            self.landing.push(fragment);
-            // A full window is answered at once unless it is ambiguous, in
-            // which case `engage` keeps the buffer and every further fragment
-            // asks again with a longer probe. A shorter window is only
-            // consulted at end of stream, where "the pipe ran out" is itself
-            // evidence.
-            if self.observed.len() >= LANDING_WINDOW
-                || (self.generation.index.is_none() && !self.observed.is_empty())
-            {
-                self.engage(false).await?;
-            }
-        }
-        self.warn_memory(reader_held);
-        Ok(())
-    }
-
-    /// Encoder flags are an instruction, not proof. Refuse off-grid or
-    /// non-random-access output before publishing even the first URI.
-    fn validate_encoded_fragment(&mut self, fragment: &Fragment) -> Result<(), Outcome> {
-        let Some(init) = &self.encoded_init else {
-            return Ok(());
-        };
-        let Some(_) = init.video().and_then(|video| fragment.track(video.id)) else {
-            return Ok(());
-        };
-        let Some(entry) = self.generation.plan.entry(self.encoded_entry) else {
-            return Err(landing_failed(
-                "encoded video exceeded its immutable plan".into(),
-            ));
-        };
-        let origin = self
-            .generation
-            .plan
-            .entry(self.generation.start_entry)
-            .expect("start entry")
-            .start_ticks;
-        let frame_ticks = self
-            .generation
-            .encoded_frame_ticks
-            .ok_or_else(|| landing_failed("encoded recipe has no frozen frame cadence".into()))?;
-        let start = entry
-            .start_ticks
-            .checked_sub(origin)
-            .ok_or_else(|| landing_failed("encoded entry precedes generation origin".into()))?;
-        plurx_core::fmp4::validate_encoded_grid(
-            fragment,
-            init,
-            self.generation.plan.timescale,
-            start,
-            entry.duration_ticks,
-            frame_ticks,
-        )
-        .map_err(|reason| landing_failed(format!("encoded entry {}: {reason}", entry.index)))?;
-        self.encoded_entry += 1;
-        Ok(())
-    }
-
-    fn place_reconstructed_video(&self, fragment: &mut Fragment) -> Result<(), Outcome> {
-        let Some(origin) = self.generation.encoded_video_origin else {
-            return Ok(());
-        };
-        let init = self
-            .encoded_init
-            .as_ref()
-            .ok_or_else(|| landing_failed("reconstructed video has no encoded init".into()))?;
-        let video = init
-            .video()
-            .ok_or_else(|| landing_failed("reconstructed output has no video track".into()))?;
-        if video.timescale != self.generation.plan.timescale {
-            return Err(landing_failed(
-                "reconstructed video clock differs from the plan".into(),
-            ));
-        }
-        for track in &mut fragment.tracks {
-            if track.track_id == video.id {
-                track.base_decode_time =
-                    track.base_decode_time.checked_sub(origin).ok_or_else(|| {
-                        landing_failed("reconstructed video precedes its validated origin".into())
-                    })?;
-            }
-        }
-        Ok(())
-    }
-
-    fn place_encoded_audio(&self, fragment: &mut Fragment) -> Result<(), Outcome> {
-        use plurx_core::transcode::{VOD_AAC_FRAME_SAMPLES, VOD_AUDIO_RATE};
-        let Some(anchor) = self.generation.encoded_audio_anchor else {
-            return Ok(());
-        };
-        let Some(init) = &self.encoded_init else {
-            return Ok(());
-        };
-        let start = self
-            .generation
-            .plan
-            .entry(self.generation.start_entry)
-            .expect("start entry")
-            .start_ticks;
-        // This is also the common shift Segmenter::following applies from
-        // video's zero tfdt to the film clock. Match its outward rounding.
-        let shift = start
-            .saturating_mul(u64::from(VOD_AUDIO_RATE))
-            .div_ceil(u64::from(self.generation.plan.timescale));
-        let first = shift.div_ceil(VOD_AAC_FRAME_SAMPLES) * VOD_AAC_FRAME_SAMPLES;
-        for track in &mut fragment.tracks {
-            if !init.tracks.iter().any(|item| {
-                item.id == track.track_id && item.kind == plurx_core::fmp4::TrackKind::Audio
-            }) {
-                continue;
-            }
-            if init
-                .tracks
-                .iter()
-                .find(|item| item.id == track.track_id)
-                .is_none_or(|item| item.timescale != VOD_AUDIO_RATE)
-            {
-                return Err(landing_failed(
-                    "encoded AAC did not retain its declared 48kHz clock".into(),
-                ));
-            }
-            let mut absolute = i128::from(anchor) + i128::from(track.base_decode_time)
-                - i128::from(VOD_AAC_FRAME_SAMPLES);
-            for run in &mut track.runs {
-                let mut discard = 0;
-                for sample in &run.samples {
-                    if absolute >= i128::from(first) {
-                        break;
-                    }
-                    absolute += i128::from(sample.duration);
-                    run.data_offset += sample.size as usize;
-                    discard += 1;
-                }
-                run.samples.drain(..discard);
-                if !run.samples.is_empty() {
-                    break;
-                }
-            }
-            if track.sample_count() > 0 {
-                if absolute < i128::from(shift) || absolute % i128::from(VOD_AAC_FRAME_SAMPLES) != 0
-                {
-                    return Err(landing_failed(
-                        "encoded AAC lost its global sample phase".into(),
-                    ));
-                }
-                track.base_decode_time = (absolute - i128::from(shift)) as u64;
-            }
-        }
-        fragment.tracks.retain(|track| track.sample_count() > 0);
-        Ok(())
-    }
-
-    /// The landing: place the buffered fragments in the index, discard
-    /// forward to the target entry's boundary, and start cutting on the
-    /// plan's boundaries from there.
-    ///
-    /// An ambiguous landing is first put to the [`LandingClock`]: the time
-    /// the demuxer landed at names the row, and the bytes must agree with it.
-    /// Without a clock, or when it cannot answer, an ambiguous landing before
-    /// the end of the pipe is not an answer yet: the buffer is kept and the
-    /// next fragment asks again with one more fragment of evidence, while the
-    /// buffer holds less than one segment's byte ceiling — the memory the
-    /// segmenter is entitled to hold pending anyway. Past that, or at the end
-    /// of the pipe, it is the typed failure.
-    async fn match_fitted_landing(
-        &mut self,
-        index: &FragmentIndex,
-        target: usize,
-        readable: bool,
-    ) -> Result<Option<usize>, Outcome> {
-        // `match_landing_at` needs the full byte window except at real EOF.
-        // Keep the original fragments until then: each candidate is
-        // converted once, after enough evidence exists to decide it.
-        if readable && self.observed.len() < LANDING_WINDOW {
-            return Ok(None);
-        }
-        let time = match self.fitted_landing_time {
-            Some(time) => Some(time),
-            None => match self.landing_clock.take() {
-                Some(probe) => {
-                    let time = probe().await.map_err(|why| {
-                        landing_failed(format!(
-                            "fitted conversion could not measure its landing: {why}"
-                        ))
-                    })?;
-                    self.fitted_landing_time = Some(time);
-                    Some(time)
-                }
-                None if self.generation.start_entry == 0 => None,
-                None => {
-                    return Err(landing_failed(
-                        "fitted seek conversion needs an index landing clock".into(),
-                    ))
-                }
-            },
-        };
-        let init = self
-            .served
-            .as_ref()
-            .ok_or_else(|| landing_failed("fitted conversion has no served init".into()))?;
-        let video = init
-            .video()
-            .ok_or_else(|| landing_failed("fitted conversion has no video track".into()))?;
-        if video.timescale != index.timescale {
-            return Err(landing_failed(
-                "fitted output changed its video timescale".into(),
-            ));
-        }
-        let proofs = index
-            .dv_refit_proofs
-            .as_ref()
-            .filter(|proofs| proofs.len() == index.rows.len())
-            .ok_or_else(|| {
-                landing_failed("fitted index lacks complete pre-conversion proofs".into())
-            })?;
-        let mut raw = Vec::new();
-        for (slot, fragment) in self.landing.iter().enumerate() {
-            if let Some(track) = fragment.track(video.id) {
-                let proof =
-                    plurx_core::segplan::refit_proof::FittedFragmentProof::observe(fragment, init)
-                        .map_err(landing_failed)?;
-                raw.push((slot, proof, track.base_decode_time));
-            }
-        }
-        let first = raw.first().ok_or_else(|| {
-            landing_failed("fitted conversion has no first video fragment".into())
-        })?;
-        let first_presentation = index
-            .rows
-            .first()
-            .zip(proofs.first())
-            .map(|(row, proof)| i128::from(row.dts) + i128::from(proof.first_cto()))
-            .ok_or_else(|| landing_failed("fitted index has no presentation origin".into()))?;
-        // The probe measures source packet PTS. A seek can temporarily invent
-        // DTS, so compare it with the canonical RAP's PTS, not its DTS.
-        let candidates: Vec<_> = (0..=target.min(index.rows.len().saturating_sub(1)))
-            .filter(|&row| proofs[row].same_pictures(&first.1))
-            .filter(|&row| match time {
-                Some(time) => {
-                    let presentation = i128::from(index.rows[row].dts)
-                        + i128::from(proofs[row].first_cto())
-                        - first_presentation;
-                    let off = presentation.abs_diff(i128::from(time.ticks));
-                    off < u128::from(time.frame_ticks.max(1))
-                        && off * 2 < u128::from(index.rows[row].duration.max(1))
-                }
-                None => row == 0,
-            })
-            .collect();
-        let table = self
-            .generation
-            .dv_refit
-            .as_ref()
-            .ok_or_else(|| landing_failed("fitted conversion lost its pinned table".into()))?;
-        let mut match_found = None;
-        for candidate in candidates {
-            let Some((landed, first_slot, first_dts, translation)) = proved_fitted_preroll_start(
-                index,
-                candidate,
-                target,
-                &raw,
-                self.generation.start_entry > 0,
-            ) else {
-                continue;
-            };
-            let clock = plurx_core::transcode::dv_refit_serve::SourceClock::for_index_landing(
-                index, landed, first_dts,
-            )
-            .map_err(|error| landing_failed(format!("fitted landing clock: {error}")))?;
-            let mut converter = crate::dvpipe::Converter::for_init(init)
-                .and_then(|ready| ready.with_refit(std::sync::Arc::clone(table), clock))
-                .map_err(|error| landing_failed(format!("fitted conversion: {error}")))?;
-            let mut converted = Vec::with_capacity(self.landing.len() - first_slot);
-            let mut observed = Vec::with_capacity(raw.len());
-            for original in &self.landing[first_slot..] {
-                let mut fragment = original.clone();
-                converter
-                    .convert(&mut fragment)
-                    .map_err(|error| landing_failed(format!("fitted conversion: {error}")))?;
-                if let Some(bytes) = self.video_bytes_of(&fragment) {
-                    observed.push(bytes);
-                }
-                converted.push(fragment);
-            }
-            let matches = !observed.is_empty()
-                && landed + observed.len() <= index.rows.len()
-                && observed
-                    .iter()
-                    .enumerate()
-                    .all(|(offset, &bytes)| index.rows[landed + offset].video_bytes == bytes);
-            if matches {
-                if match_found.is_some() {
-                    return Err(landing_failed(
-                        "multiple fitted landing rows agree with the converted bytes".into(),
-                    ));
-                }
-                match_found = Some((landed, converted, observed, converter, translation));
-            }
-        }
-        let Some((landed, converted, observed, converter, translation)) = match_found else {
-            return Err(landing_failed(
-                "no fitted landing row agrees with coded samples, cadence and converted bytes"
-                    .into(),
-            ));
-        };
-        self.fitted_translation = Some(translation);
-        self.fitted_next_row = Some(landed + observed.len());
-        self.landing_bytes = converted.iter().map(|fragment| fragment.bytes.len()).sum();
-        self.landing = converted;
-        self.observed = observed;
-        self.converter = Some(converter);
-        Ok(Some(landed))
-    }
-
-    async fn engage(&mut self, at_end: bool) -> Result<(), Outcome> {
-        let start_entry = self.generation.start_entry;
-        let Some(entry) = self.generation.plan.entry(start_entry) else {
-            return Err(landing_failed(format!(
-                "start entry {start_entry} is not in the plan, which has {} \
-                 entries",
-                self.generation.plan.len()
-            )));
-        };
-        let entry_start_ticks = entry.start_ticks;
-        let mut landed = None;
-        let discards = if let Some(index) = &self.generation.index {
-            let Some(target) = entry_row(index, entry) else {
-                return Err(landing_failed(format!(
-                    "entry {start_entry} at {entry_start_ticks} ticks does not \
-                     begin at an index row"
-                )));
-            };
-            // Copy's demuxer may land before, but never after, the plan RAP,
-            // so the target row bounds every possible landing.
-            let readable = !at_end && self.landing_bytes < self.generation.policy.max_bytes;
-            let row = if self.generation.dv_refit.is_some() {
-                let index = index.clone();
-                let Some(row) = self.match_fitted_landing(&index, target, readable).await? else {
-                    return Ok(());
-                };
-                row
-            } else {
-                match match_landing(index, &self.observed, target) {
-                    Ok(row) => row,
-                    Err(ambiguous @ LandingError::Ambiguous { .. })
-                        if self.landing_clock.is_some() =>
-                    {
-                        let clock = self.landing_clock.take().expect("checked by the guard");
-                        let placed = match clock().await {
-                            Ok(time) => match_landing_at(
-                                index,
-                                &self.observed,
-                                target,
-                                time.ticks,
-                                time.frame_ticks,
-                            )
-                            .map_err(|error| TimeRefusal::Disagrees(error.to_string())),
-                            Err(why) => Err(TimeRefusal::Unmeasured(why)),
-                        };
-                        match placed {
-                            Ok(row) => row,
-                            // The time is one more piece of evidence, not a
-                            // verdict on the rendition: a repeat the next
-                            // fragments settle still lands by its bytes.
-                            Err(refusal) if readable => {
-                                tracing::warn!(
-                                    session = %crate::transcode::session_log_id(self.session_log),
-                                    "{refusal}; reading further"
-                                );
-                                self.time_refusal = Some(refusal);
-                                return Ok(());
-                            }
-                            Err(refusal) => return Err(unplaced(&ambiguous, Some(&refusal))),
-                        }
-                    }
-                    Err(LandingError::Ambiguous { .. }) if readable => return Ok(()),
-                    Err(ambiguous @ LandingError::Ambiguous { .. }) => {
-                        return Err(unplaced(&ambiguous, self.time_refusal.as_ref()))
-                    }
-                    Err(error) => return Err(landing_failed(error.to_string())),
-                }
-            };
-            landed = Some(row);
-            target - row
-        } else {
-            if self
-                .served
-                .as_ref()
-                .and_then(Init::video)
-                .is_none_or(|video| video.timescale != self.generation.plan.timescale)
-            {
-                return Err(landing_failed(
-                    "encoded video timescale differs from the plan".into(),
-                ));
-            }
-            0
-        };
-        // The boundaries this generation will cut on: the plan's VIDEO
-        // entries from the start entry onward. Audio-tail entries have no
-        // video boundary — `Segmenter::finish` splits the tail at the
-        // policy's ceiling exactly as the plan did, so the tail entries come
-        // out of `finish` under the right indexes.
-        let starts: Vec<u64> = self
-            .generation
-            .plan
-            .entries
-            .iter()
-            .filter(|entry| entry.index >= start_entry && entry.kind == PlanEntryKind::Video)
-            .map(|entry| entry.start_ticks)
-            .collect();
-        if starts.is_empty() {
-            return Err(landing_failed(format!(
-                "no video boundary at or after entry {start_entry}; a \
-                 generation cannot start inside the audio tail"
-            )));
-        }
-        let init = self
-            .served
-            .take()
-            .expect("the landing buffer fills only after the init");
-        let following = if self.generation.encoded_audio_anchor.is_some() {
-            Segmenter::following_encoded
-        } else {
-            Segmenter::following
-        };
-        let segmenter =
-            match following(init, self.generation.policy, u64::from(start_entry), starts) {
-                Ok(segmenter) => segmenter
-                    .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets),
-                Err(error) => {
-                    return Err(Outcome::Failed(Failure::Stream(format!(
-                        "placing the generation against its plan: {error}"
-                    ))))
-                }
-            };
-        self.segmenter = Some(segmenter);
-
-        // Drop the first `discards` video-carrying fragments — the index
-        // counts fragments of the video-only pipe, so a fragment without
-        // video (a leading audio-only flush) does not count against the
-        // discard — and feed everything after them onward. The count runs on
-        // past the buffer into the fragments still to come, and every one of
-        // them is checked against the index through the rest of the range.
-        self.discard_remaining = discards;
-        self.verify_row = landed;
-        let buffered = std::mem::take(&mut self.landing);
-        self.landing_bytes = 0;
-        for fragment in buffered {
-            self.feed_landed(fragment).await?;
-        }
-        Ok(())
-    }
-
-    /// One fragment after the landing: keep verifying the candidate index,
-    /// including after earlier segments were published, drop it while the
-    /// discard to the target entry is unfinished, and otherwise cut it.
-    async fn feed_landed(&mut self, fragment: Fragment) -> Result<(), Outcome> {
-        let video_bytes = self.video_bytes_of(&fragment);
-        if let (Some(bytes), Some(row)) = (video_bytes, self.verify_row) {
-            let expected = self
-                .generation
-                .index
-                .as_ref()
-                .and_then(|index| index.rows.get(row))
-                .map(|row| row.video_bytes);
-            if expected != Some(bytes) {
-                return Err(landing_failed(format!(
-                    "the landing did not hold: the fragment placed at index \
-                     row {row} weighs {bytes} video bytes and the index says \
-                     {expected:?}"
-                )));
-            }
-            self.verify_row = Some(row + 1);
-        }
-        if self.discard_remaining > 0 {
-            if video_bytes.is_some() {
-                self.discard_remaining -= 1;
-            }
-            return Ok(());
-        }
-        self.push_to_segmenter(fragment).await?;
-        Ok(())
-    }
-
-    async fn push_to_segmenter(&mut self, fragment: Fragment) -> Result<(), Outcome> {
-        let segmenter = self
-            .segmenter
-            .as_mut()
-            .expect("only called once the landing built the segmenter");
-        let published = match segmenter.push(fragment) {
-            Ok(published) => published,
-            Err(error) => {
-                return Err(Outcome::Failed(Failure::Stream(format!(
-                    "merging a segment: {error}"
-                ))))
-            }
-        };
-        if let Some(published) = published {
-            self.deliver(published).await?;
-        }
-        Ok(())
-    }
-
-    /// Hand one plan entry's bytes to the sink.
-    ///
-    /// `NotFound` is the rendition being torn down under a running
-    /// generation — a session ending, not a fault (`copyseg` learned this
-    /// within an hour of its first deploy); anything else is a typed sink
-    /// failure. `produced_through` counts only what the sink accepted, so
-    /// the caller can resume from the entry after it.
-    async fn deliver(&mut self, published: Published) -> Result<(), Outcome> {
-        let entry = u32::try_from(published.index).unwrap_or(u32::MAX);
-        // One generation's segments leave the segmenter in plan order; the
-        // sink is entitled to rely on that.
-        debug_assert!(
-            self.produced_through.is_none_or(|through| entry > through),
-            "entry {entry} would arrive out of order after {:?}",
-            self.produced_through
-        );
-        match self.sink.materialize(entry, published.segment.bytes).await {
-            Ok(()) => {
-                self.produced_through = Some(entry);
-                Ok(())
-            }
-            Err(error) if session_gone(&error) => {
-                tracing::debug!(
-                    session = %crate::transcode::session_log_id(self.session_log),
-                    "rendition went away mid-materialize; stopping"
-                );
-                Err(Outcome::Ran {
-                    produced_through: self.produced_through,
-                })
-            }
-            Err(error) => Err(Outcome::Failed(Failure::Sink(error))),
-        }
-    }
-
-    /// End of pipe: land whatever is still undecided, then publish the tail
-    /// if — and only if — ffmpeg's trailer says the film really ended.
-    async fn finish(&mut self, complete: bool) -> Outcome {
-        if let Some(segmenter) = self.audio_segmenter.take() {
-            if complete && !segmenter.complete() {
-                return landing_failed(
-                    "shared AAC ended before its promised sample interval".into(),
-                );
-            }
-            return Outcome::Ran {
-                produced_through: self.produced_through,
-            };
-        }
-        if self.served.is_none() && self.segmenter.is_none() {
-            return Outcome::Failed(Failure::Stream(
-                "the pipe ended before its moov arrived".into(),
-            ));
-        }
-        if self.segmenter.is_none() {
-            // Legacy byte matching accepts a short window only at the index
-            // tail. Fitted coded proofs can settle a unique short window;
-            // their complete EOF coverage check below remains mandatory.
-            if let Err(outcome) = self.engage(true).await {
-                return outcome;
-            }
-        }
-        if complete
-            && self.generation.dv_refit.is_some()
-            && self.fitted_next_row != self.generation.index.as_ref().map(|index| index.rows.len())
-        {
-            return landing_failed(
-                "fitted producer ended before every indexed row was verified".into(),
-            );
-        }
-        let Some(mut segmenter) = self.segmenter.take() else {
-            unreachable!("engage constructs the segmenter or fails typed");
-        };
-        if !complete {
-            // Killed without a trailer — whether mid-fragment or exactly on
-            // a fragment boundary. The pending media is real but its entry
-            // is not whole, and a plan entry is served complete or not at
-            // all — the wait pool blocks on it and a later generation
-            // produces it.
-            tracing::debug!(
-                session = %crate::transcode::session_log_id(self.session_log),
-                "pipe ended without its trailer; the tail entries stay \
-                 unmaterialized"
-            );
-            return Outcome::Ran {
-                produced_through: self.produced_through,
-            };
-        }
-        // One index past the plan is a shape `finish` can legitimately emit:
-        // the source's audio outruns the last planned entry by a tail the
-        // plan skipped (plan_copy plans nothing under its 50 ms threshold,
-        // and its probe can call the tracks equal), while the segmenter
-        // splits at the exact video boundary and hands the trailing audio
-        // back as its own chunk. The playlist never names that index, so
-        // nothing can ever fetch it — dropping it with a warning is the
-        // honest end of a complete film, where handing it to the sink would
-        // be refused as out-of-plan and poison the whole rendition at the
-        // end of every complete watch. Any other out-of-plan index stays the
-        // hard sink failure it is.
-        let planned = self.generation.plan.len() as u64;
-        match segmenter.finish() {
-            Ok(published) => {
-                for segment in published {
-                    if segment.index == planned {
-                        tracing::warn!(
-                            session = %crate::transcode::session_log_id(self.session_log),
-                            bytes = segment.segment.bytes.len(),
-                            "dropping an unplanned sub-threshold audio rump \
-                             one past the plan's last entry"
-                        );
-                        continue;
-                    }
-                    if let Err(outcome) = self.deliver(segment).await {
-                        return outcome;
-                    }
-                }
-            }
-            Err(error) => {
-                return Outcome::Failed(Failure::Stream(format!(
-                    "merging the final segment: {error}"
-                )))
-            }
-        }
-        self.sink.completed_output().await;
-        Outcome::Ran {
-            produced_through: self.produced_through,
-        }
-    }
-
-    /// The landing matcher's quantity for one fragment: summed video sample
-    /// bytes, no container overhead — `None` for a fragment carrying no
-    /// video, which says nothing about where in the film we are.
-    fn video_bytes_of(&self, fragment: &Fragment) -> Option<u32> {
-        let track = fragment.track(self.video_id?)?;
-        Some(u32::try_from(track.byte_len()).unwrap_or(u32::MAX))
-    }
-
-    fn warn_memory(&mut self, reader_held: usize) {
-        if self.warned_memory {
-            return;
-        }
-        let pending = self
-            .segmenter
-            .as_ref()
-            .map(Segmenter::pending_bytes)
-            .unwrap_or(0);
-        let held = pending + self.landing_bytes + reader_held;
-        if held > MEMORY_WARN_BYTES {
-            self.warned_memory = true;
-            tracing::warn!(
-                session = %crate::transcode::session_log_id(self.session_log),
-                held_bytes = held,
-                "vod generation is holding more than a segment's worth of \
-                 bytes; the plan's ceiling should have cut before here"
-            );
-        }
-    }
-}
-
-fn landing_failed(why: String) -> Outcome {
-    Outcome::Failed(Failure::Landing(why))
-}
+#[cfg(test)]
+use crate::renditiondir::InitIdentity;
+#[cfg(test)]
+use plurx_core::fmp4::{CutPolicy, FragmentReader, Init, Unit};
+#[cfg(test)]
+use plurx_core::segplan::{entry_row, FragmentIndex, PlanEntryKind, SegmentPlan, LANDING_WINDOW};
 
 #[cfg(test)]
 mod tests {
@@ -1381,17 +94,20 @@ mod tests {
             InitIdentity::establish(&init, Default::default()).expect("encoded init identity");
         let grid = plurx_core::transcode::VodFrameGrid::new(24, 1).expect("video clock");
         let generation = Generation {
+            hdr10plus: None,
             plan: grid.plan(4_000, 0),
             index: None,
             landing_clock: None,
             encoded_frame_ticks: Some(1),
             encoded_audio_anchor: Some(0),
+            source_audio: None,
             encoded_video_origin: Some(48),
             identity,
             start_entry: 1,
             policy: CutPolicy::new(2, 2, 48_000_000, 15, 24),
             convert_dolby_vision: false,
             dv_refit: None,
+            hdr10plus_copy: None,
             retain_hevc_parameter_sets: true,
         };
         let sink = MemSink::default();
@@ -1521,11 +237,13 @@ mod tests {
         let init = muxer_init(&feed);
         let grid = plurx_core::transcode::VodFrameGrid::new(24000, 1001).expect("grid");
         let generation = Generation {
+            hdr10plus: None,
             plan: grid.plan(125, 0),
             index: None,
             landing_clock: None,
             encoded_frame_ticks: Some(1001),
             encoded_audio_anchor: None,
+            source_audio: None,
             encoded_video_origin: Some(48048),
             identity: InitIdentity::establish(&init, Default::default())
                 .expect("authored identity"),
@@ -1533,6 +251,7 @@ mod tests {
             policy: CutPolicy::new(2, 2, 48_000_000, 15, 24000),
             convert_dolby_vision: false,
             dv_refit: None,
+            hdr10plus_copy: None,
             retain_hevc_parameter_sets: false,
         };
         let sink = MemSink::default();
@@ -1547,6 +266,217 @@ mod tests {
             "P81 publisher outcome: {outcome:?}"
         );
         assert_eq!(sink.taken().len(), 1);
+    }
+
+    /// A real encoded generation of a real HDR10+ title: the encoder drops
+    /// every HDR10+ message, and the carriage puts each picture's back.
+    ///
+    /// The source is 24 fps and the grid 24000/1001, so the `fps` filter
+    /// resamples: each published frame must carry the message of the source
+    /// picture FFmpeg's filter chose for it, worked out here from the
+    /// source's own packet times rather than from the carriage's code.
+    /// FFmpeg's decoder reads the published segments independently.
+    #[tokio::test]
+    async fn an_encoded_generation_carries_each_shown_pictures_hdr10plus_message() {
+        use plurx_core::transcode::vod_hdr10plus;
+        use plurx_core::transcode::{VodFrameGrid, VodSourceClock};
+        testfixtures::require_ffmpeg();
+        let source = testfixtures::hdr10plus_source();
+        let grid = VodFrameGrid::new(24_000, 1001).expect("grid");
+        let plan = grid.plan(10_000, 0);
+        let end = plan
+            .entries
+            .last()
+            .map(|entry| entry.start_ticks + entry.duration_ticks)
+            .expect("entries");
+        let frames = end / 1001;
+        let keyint = grid.frames_per_segment;
+        let mut encode = std::process::Command::new(testfixtures::ffmpeg());
+        encode
+            .args(["-hide_banner", "-loglevel", "error"])
+            .args([
+                "-copyts",
+                "-noaccurate_seek",
+                "-itsoffset",
+                "0.000000",
+                "-i",
+            ])
+            .arg(&source)
+            .args(["-map", "0:v:0", "-an", "-vf"])
+            .arg("trim=start=0,fps=24000/1001:start_time=0")
+            .args(["-c:v", "libx265", "-preset", "ultrafast", "-x265-params"])
+            .arg(format!(
+                "keyint={keyint}:min-keyint={keyint}:scenecut=0:bframes=0:open-gop=0:\
+                 repeat-headers=1:log-level=none"
+            ))
+            .args(["-frames:v", &frames.to_string(), "-tag:v", "hvc1"])
+            .args([
+                "-f",
+                "mp4",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+            ])
+            .args([
+                "-use_editlist",
+                "0",
+                "-video_track_timescale",
+                "24000",
+                "pipe:1",
+            ]);
+        let feed = testfixtures::run(&mut encode);
+        let init = muxer_init(&feed);
+        let identity = InitIdentity::establish(&init, Default::default()).expect("identity");
+        let served = identity.served_init_for(&init).expect("served init");
+
+        let input = source.to_string_lossy().into_owned();
+        let spans: Hdr10PlusSpans = std::sync::Arc::new(move |start, duration| {
+            let input = input.clone();
+            Box::pin(async move {
+                let reads = vod_hdr10plus::hdr10plus_span_reads(
+                    &input,
+                    vod_hdr10plus::Hdr10PlusCodec::Hevc,
+                    VodSourceClock::ReportedOrigin(0),
+                    0,
+                    start,
+                    duration,
+                );
+                let run = |args: Vec<String>| async move {
+                    let output = tokio::process::Command::new(testfixtures::ffmpeg())
+                        .args(args)
+                        .output()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    if output.status.success() {
+                        Ok(output.stdout)
+                    } else {
+                        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+                    }
+                };
+                let listing = vod_hdr10plus::parse_hdr10plus_listing(&String::from_utf8_lossy(
+                    &run(reads.listing).await?,
+                ))?;
+                vod_hdr10plus::assemble_hdr10plus_span(
+                    vod_hdr10plus::Hdr10PlusCodec::Hevc,
+                    &listing,
+                    &run(reads.payloads).await?,
+                )
+            })
+        });
+        let report = std::sync::Arc::new(Hdr10PlusReport::default());
+        let generation = Generation {
+            hdr10plus: Some(Hdr10PlusCarriage {
+                spans,
+                grid,
+                film_seconds: 12.0,
+                report: std::sync::Arc::clone(&report),
+            }),
+            plan: plan.clone(),
+            index: None,
+            landing_clock: None,
+            encoded_frame_ticks: Some(1001),
+            encoded_audio_anchor: None,
+            source_audio: None,
+            encoded_video_origin: None,
+            identity,
+            start_entry: 0,
+            policy: CutPolicy::new(2, 2, 48_000_000, 15, 24000),
+            convert_dolby_vision: false,
+            dv_refit: None,
+            hdr10plus_copy: None,
+            retain_hevc_parameter_sets: false,
+        };
+        let sink = MemSink::default();
+        let outcome = run(&feed[..], generation, &sink, "hdr10plus-carriage").await;
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Ran {
+                    produced_through: Some(_)
+                }
+            ),
+            "{outcome:?}"
+        );
+        use std::sync::atomic::Ordering::Relaxed;
+        assert_eq!(report.carried.load(Relaxed), frames);
+        assert_eq!(report.uncovered.load(Relaxed), 0);
+
+        // The source pictures' own times, and the published frames' payloads.
+        let probe = |path: &std::path::Path, entries: &str| -> serde_json::Value {
+            let output = testfixtures::run(
+                std::process::Command::new(testfixtures::ffprobe())
+                    .args(["-v", "error", "-select_streams", "v:0"])
+                    .args(["-show_entries", entries, "-of", "json"])
+                    .args(if entries.starts_with("frame") {
+                        vec!["-show_frames"]
+                    } else {
+                        vec!["-show_packets"]
+                    })
+                    .arg(path),
+            );
+            serde_json::from_slice(&output).expect("ffprobe json")
+        };
+        let source_probe = probe(&source, "stream=time_base:packet=pts");
+        let (num, den) = source_probe["streams"][0]["time_base"]
+            .as_str()
+            .and_then(|base| base.split_once('/'))
+            .map(|(num, den)| {
+                (
+                    num.parse::<i128>().expect("num"),
+                    den.parse::<i128>().expect("den"),
+                )
+            })
+            .expect("time base");
+        let mut pictures: Vec<i64> = source_probe["packets"]
+            .as_array()
+            .expect("packets")
+            .iter()
+            .map(|packet| packet["pts"].as_i64().expect("pts"))
+            .collect();
+        pictures.sort_unstable();
+        // fps: round(pts · tb · 24000/1001) to nearest, halves away from zero.
+        let rounded =
+            |pts: i64| (2 * i128::from(pts) * num * 24_000 + den * 1001) / (2 * den * 1001);
+        let expected = |frame: i64| {
+            let chosen = pictures
+                .iter()
+                .rev()
+                .find(|pts| rounded(**pts) <= i128::from(frame))
+                .unwrap_or(&pictures[0]);
+            format!("{}/100000", chosen % 100_000)
+        };
+
+        let mut published = served.bytes.clone();
+        for (_, bytes) in sink.taken() {
+            published.extend_from_slice(&bytes);
+        }
+        let path = testfixtures::fixture_dir()
+            .join(format!("hdr10plus-published-{}.mp4", std::process::id()));
+        std::fs::write(&path, &published).expect("published copy");
+        let frames_probe = probe(&path, "frame=pts:frame_side_data");
+        std::fs::remove_file(&path).ok();
+        let decoded = frames_probe["frames"].as_array().expect("frames");
+        assert_eq!(decoded.len() as u64, frames);
+        let mut resampled = 0;
+        for frame in decoded {
+            let index = frame["pts"].as_i64().expect("pts") / 1001;
+            let side = frame["side_data_list"]
+                .as_array()
+                .and_then(|list| {
+                    list.iter().find(|sd| {
+                        sd["side_data_type"]
+                            .as_str()
+                            .is_some_and(|kind| kind.contains("2094-40"))
+                    })
+                })
+                .unwrap_or_else(|| panic!("frame {index} carries no HDR10+: {frame}"));
+            assert_eq!(
+                side["average_maxrgb"].as_str(),
+                Some(expected(index).as_str()),
+                "frame {index}"
+            );
+            resampled += usize::from(expected(index) != expected(index - 1));
+        }
+        assert!(resampled > 0);
     }
 
     /// A sink that remembers what it was handed and can start refusing.
@@ -1832,6 +762,198 @@ mod tests {
         (film, table)
     }
 
+    /// A stripped copy carrying generated HDR10+, indexed as the index pass
+    /// indexes it: two shots split at the second index row, each row's size
+    /// measured after the rewrite on the origin's clock, with the raw proofs
+    /// and origin a generation lands with.
+    async fn generated_copy_film() -> (
+        Film,
+        std::sync::Arc<plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration>,
+    ) {
+        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+        use plurx_core::transcode::dv_refit_serve::SourceClock;
+        use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+        testfixtures::require_ffmpeg();
+        let mut film = film().await;
+        let indexed = index_pipe_bytes("clean-cra");
+        film.feed = indexed.clone();
+        let mut reader = FragmentReader::new();
+        reader.push(&indexed);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("index init") else {
+            panic!("index init missing");
+        };
+        let video = init.video().expect("index video");
+        film.video_id = video.id;
+        let mut muxer = init.clone();
+        sanitize_stale_dolby_brand(&mut muxer);
+        film.identity = InitIdentity::establish(&muxer, film.index.promotion.clone())
+            .expect("video-only identity");
+        film.plan = plurx_core::segplan::plan_copy(
+            &film.index,
+            &film.policy,
+            &TrackDurations {
+                video_ms: 12_000,
+                audio_ms: 0,
+                audio_bits_per_second: 0,
+            },
+        );
+        let split = i64::try_from(film.index.rows[1].dts - film.index.rows[0].dts).expect("split");
+        let last = film.index.rows.last().expect("rows");
+        let end = i64::try_from(last.dts + last.duration - film.index.rows[0].dts).expect("end")
+            + 1_000_000;
+        let generation = std::sync::Arc::new(Hdr10PlusGeneration::succeeded(
+            1,
+            1,
+            1,
+            "test",
+            (1, video.timescale),
+            vec![
+                GeneratedShot {
+                    first_pts: i64::MIN / 2,
+                    end_pts: split,
+                    payload: testfixtures::st2094_40(11),
+                },
+                GeneratedShot {
+                    first_pts: split,
+                    end_pts: end,
+                    payload: testfixtures::st2094_40(22),
+                },
+            ],
+        ));
+        let mut row = 0;
+        let mut first_cto = None;
+        let mut proofs = Vec::new();
+        let mut rewrite = None;
+        while let Some(unit) = reader.next_unit().expect("index fragment") {
+            if let Unit::Fragment(mut fragment) = unit {
+                proofs.push(
+                    plurx_core::segplan::refit_proof::FittedFragmentProof::observe(
+                        &fragment, &init,
+                    )
+                    .expect("raw proof"),
+                );
+                if rewrite.is_none() {
+                    let track = fragment.track(video.id).expect("video track");
+                    first_cto = track.samples().next().map(|sample| sample.cto);
+                    rewrite = Some(GeneratedCopyRewrite {
+                        generation: std::sync::Arc::clone(&generation),
+                        clock: SourceClock {
+                            track_timescale: video.timescale,
+                            track_ticks: i128::from(track.base_decode_time),
+                            source_pts: 0,
+                            source_time_base: (1, video.timescale),
+                        },
+                        init: init.clone(),
+                    });
+                }
+                rewrite
+                    .as_ref()
+                    .expect("rewrite")
+                    .apply(&mut fragment)
+                    .expect("rewrite");
+                film.index.rows[row].video_bytes =
+                    plurx_core::segplan::IndexRow::from_fragment(&fragment, &init)
+                        .expect("row")
+                        .video_bytes;
+                row += 1;
+            }
+        }
+        assert_eq!(row, film.index.rows.len());
+        film.index.dv_refit_proofs = Some(proofs);
+        film.index.dv_refit_origin = Some(plurx_core::segplan::DvRefitOrigin {
+            first_dts: 0,
+            first_pts: first_cto.expect("first composition offset"),
+            time_base_num: 1,
+            time_base_den: video.timescale,
+        });
+        (film, generation)
+    }
+
+    /// Every published sample of a stripped copy carries the generated
+    /// HDR10+ message of the shot its source time falls in, from the title's
+    /// start and from a later entry reached by a seek.
+    #[tokio::test]
+    async fn a_stripped_copy_carries_each_samples_generated_hdr10plus() {
+        let (film, generation) = generated_copy_film().await;
+        let step = film.index.rows[1].dts - film.index.rows[0].dts;
+        let later = film
+            .plan
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == PlanEntryKind::Video)
+            .find(|entry| entry_row(&film.index, entry).is_some_and(|row| row > 1))
+            .map(|entry| entry.index)
+            .expect("later video entry");
+        let served = film
+            .identity
+            .served_init_for(&muxer_init(&film.feed))
+            .expect("served init");
+        for start_entry in [0, later] {
+            let mut run_generation = generation_for(&film, start_entry);
+            run_generation.hdr10plus_copy = Some(std::sync::Arc::clone(&generation));
+            if start_entry > 0 {
+                // The demuxer landed at the title's first row, before the
+                // requested entry: the preroll rows are discarded.
+                run_generation.landing_clock = clock(Ok(LandingTime::from_ticks(0, step)));
+            }
+            let sink = MemSink::default();
+            let outcome = run(&film.feed[..], run_generation, &sink, "generated-copy").await;
+            assert!(
+                matches!(outcome, Outcome::Ran { .. }),
+                "entry {start_entry}: {outcome:?}"
+            );
+            let taken = sink.taken();
+            assert_eq!(taken.first().map(|(entry, _)| *entry), Some(start_entry));
+            let mut bytes = served.bytes.clone();
+            for (_, segment) in &taken {
+                bytes.extend_from_slice(segment);
+            }
+            let mut reader = FragmentReader::new();
+            reader.push(&bytes);
+            let mut init = None;
+            let mut seen = [0usize; 2];
+            while let Some(unit) = reader.next_unit().expect("published unit") {
+                match unit {
+                    Unit::Init(parsed) => init = Some(parsed),
+                    Unit::Fragment(fragment) => {
+                        let init = init.as_ref().expect("init first");
+                        let video = init.video().expect("video");
+                        let Some(track) = fragment.track(video.id) else {
+                            continue;
+                        };
+                        let mut decode = track.base_decode_time;
+                        for (sample, data) in fragment.samples_with_bytes(video.id) {
+                            let presentation = i128::from(decode) + i128::from(sample.cto);
+                            decode += u64::from(sample.duration);
+                            let payload = plurx_core::fmp4::sample_st2094_40(
+                                data.expect("sample bytes"),
+                                video.nal_length_size,
+                            )
+                            .expect("parses")
+                            .expect("every sample carries HDR10+");
+                            let shot = usize::from(
+                                presentation >= i128::from(generation.shots[1].first_pts),
+                            );
+                            assert_eq!(
+                                payload, generation.shots[shot].payload,
+                                "entry {start_entry} at {presentation}"
+                            );
+                            seen[shot] += 1;
+                        }
+                    }
+                    Unit::Trailer => {}
+                }
+            }
+            assert!(
+                seen[1] > 0,
+                "entry {start_entry}: the second shot was published"
+            );
+            if start_entry == 0 {
+                assert!(seen[0] > 0, "the first shot was published");
+            }
+        }
+    }
+
     /// The nearest measured row may use a different scene and therefore a
     /// different RPU length. Matching raw bytes (or converting only that
     /// nearest row) refuses the valid landing; every clock-permitted row must
@@ -1896,118 +1018,13 @@ mod tests {
         let mut generation = generation(&film, start_entry);
         generation.convert_dolby_vision = true;
         generation.dv_refit = Some(table);
-        generation.landing_clock = clock(Ok(LandingTime {
-            ticks: near_second,
-            frame_ticks: step * 2,
-        }));
+        generation.landing_clock = clock(Ok(LandingTime::from_ticks(near_second, step * 2)));
         let sink = MemSink::default();
         let outcome = run(&film.feed[..], generation, &sink, "fitted-candidates").await;
         assert!(matches!(outcome, Outcome::Ran { .. }), "{outcome:?}");
         assert_eq!(
             sink.taken().first().map(|(entry, _)| *entry),
             Some(start_entry)
-        );
-    }
-
-    fn preroll_proof(
-        coded: u8,
-        cadence: u8,
-    ) -> plurx_core::segplan::refit_proof::FittedFragmentProof {
-        let mut bytes = [0u8; 72];
-        bytes[..32].fill(coded);
-        bytes[32..64].fill(cadence);
-        serde_json::from_value(serde_json::json!(hex::encode(bytes))).expect("v4 proof")
-    }
-    fn preroll_index() -> FragmentIndex {
-        let mut index = FragmentIndex::new(
-            1000,
-            (0..4)
-                .map(|at| plurx_core::segplan::IndexRow {
-                    dts: at * 100,
-                    duration: 100,
-                    bytes: 1,
-                    video_bytes: 1,
-                    class: plurx_core::fmp4::CutClass::CleanIdr,
-                })
-                .collect(),
-            "a".repeat(64),
-            plurx_core::segplan::SourceIdentity::new(1, 1, "fitted-v4"),
-        );
-        index.dv_refit_proofs = Some((1..=4).map(|code| preroll_proof(code, 7)).collect());
-        index
-    }
-    #[test]
-    fn fitted_preroll_discards_only_identified_pre_target_clock_damage() {
-        let index = preroll_index();
-        let full = [(2, preroll_proof(1, 7), 10_000)];
-        assert_eq!(
-            proved_fitted_preroll_start(&index, 0, 0, &full, false),
-            Some((0, 0, 10_000, -10_000)),
-            "without a preroll discard, retain leading audio-only fragments"
-        );
-        let raw = [
-            (0, preroll_proof(1, 9), 10_000),
-            (1, preroll_proof(2, 7), 10_083),
-            (2, preroll_proof(3, 7), 10_183),
-        ];
-        assert_eq!(
-            proved_fitted_preroll_start(&index, 0, 1, &raw, true),
-            Some((1, 1, 10_083, -9_983))
-        );
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 0, &raw, true).is_none(),
-            "cannot discard target row"
-        );
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 1, &raw, false).is_none(),
-            "whole playback cannot discard"
-        );
-        let mut wrong_picture = raw;
-        wrong_picture[0].1 = preroll_proof(9, 9);
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 1, &wrong_picture, true).is_none(),
-            "skipped pictures also require identity"
-        );
-    }
-    #[test]
-    fn fitted_preroll_keeps_every_served_row_clock_and_prefix_bound() {
-        let index = preroll_index();
-        let raw = [
-            (0, preroll_proof(1, 9), 10_000),
-            (1, preroll_proof(2, 7), 10_083),
-            (2, preroll_proof(3, 9), 10_183),
-        ];
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 1, &raw, true).is_none(),
-            "later served cadence cannot differ"
-        );
-        let target_damage = [
-            (0, preroll_proof(1, 9), 10_000),
-            (1, preroll_proof(2, 9), 10_083),
-            (2, preroll_proof(3, 7), 10_183),
-        ];
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 1, &target_damage, true).is_none(),
-            "damage intersecting target cannot be discarded"
-        );
-        let drift = [
-            (0, preroll_proof(1, 9), 10_000),
-            (1, preroll_proof(2, 7), 10_083),
-            (2, preroll_proof(3, 7), 10_184),
-        ];
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 1, &drift, true).is_none(),
-            "fixed translation includes every served row"
-        );
-        let over_bound = [
-            (0, preroll_proof(1, 9), 10_000),
-            (1, preroll_proof(2, 9), 10_100),
-            (2, preroll_proof(3, 9), 10_200),
-            (3, preroll_proof(4, 7), 10_300),
-        ];
-        assert!(
-            proved_fitted_preroll_start(&index, 0, 3, &over_bound, true).is_none(),
-            "at most two preroll fragments"
         );
     }
 
@@ -2035,6 +1052,71 @@ mod tests {
         assert!(
             sink.taken().is_empty(),
             "warped cadence cannot publish even its first fitted segment"
+        );
+    }
+
+    /// M7 bounds its fitted copy and its sink refuses every entry after
+    /// `last`. A fragment that cannot match its proof (FFmpeg's `-t` cut)
+    /// is harmless after the fragment whose push closes entry `last + 1`,
+    /// and fatal when it is that fragment.
+    #[tokio::test]
+    async fn a_bounded_fitted_window_ends_before_its_cut_fragment() {
+        let (film, table) = fitted_film().await;
+        assert!(film.plan.len() >= 4, "{} plan entries", film.plan.len());
+        let last = 0u32;
+        let origin = film.index.rows[0].dts;
+        let first_row_of = |entry: u32| {
+            let start = film.plan.entry(entry).expect("plan entry").start_ticks;
+            film.index
+                .rows
+                .iter()
+                .position(|row| row.dts - origin == start)
+                .expect("entry starts on an indexed row")
+        };
+        let bounded = |closing_row: usize| {
+            // Every fragment through `closing_row`, then a contradicting
+            // fragment (an earlier one again) and the real trailer.
+            let cut = fragment_boundary_cut(&film.feed, closing_row + 1);
+            let first_end = fragment_boundary_cut(&film.feed, 1);
+            let init_end = muxer_init(&film.feed).bytes.len();
+            let mut feed = film.feed[..cut].to_vec();
+            feed.extend_from_slice(&film.feed[init_end..first_end]);
+            box_walk(&film.feed, |name, body| {
+                if name == b"mfra" {
+                    feed.extend_from_slice(
+                        &u32::try_from(body.len() + 8)
+                            .expect("small trailer")
+                            .to_be_bytes(),
+                    );
+                    feed.extend_from_slice(name);
+                    feed.extend_from_slice(body);
+                }
+            });
+            feed
+        };
+        let request = || {
+            let mut request = generation(&film, 0);
+            request.convert_dolby_vision = true;
+            request.dv_refit = Some(std::sync::Arc::clone(&table));
+            request
+        };
+        let window = (last + 1) as usize;
+
+        let ended = bounded(first_row_of(last + 2));
+        let sink = MemSink::refusing(window, std::io::ErrorKind::NotFound);
+        let outcome = run(&ended[..], request(), &sink, "bounded-fitted").await;
+        assert!(
+            matches!(outcome, Outcome::Ran { produced_through: Some(through) } if through == last),
+            "{outcome:?}"
+        );
+        assert_eq!(sink.taken().len(), window);
+
+        let closing_cut = bounded(first_row_of(last + 2) - 1);
+        let sink = MemSink::refusing(window, std::io::ErrorKind::NotFound);
+        let outcome = run(&closing_cut[..], request(), &sink, "bounded-fitted-cut").await;
+        assert!(
+            matches!(outcome, Outcome::Failed(Failure::Landing(_))),
+            "{outcome:?}"
         );
     }
 
@@ -2231,15 +1313,22 @@ mod tests {
         out
     }
 
+    fn generation_for(film: &Film, start_entry: u32) -> Generation {
+        generation(film, start_entry)
+    }
+
     fn generation(film: &Film, start_entry: u32) -> Generation {
         Generation {
+            hdr10plus: None,
             convert_dolby_vision: false,
             dv_refit: None,
+            hdr10plus_copy: None,
             retain_hevc_parameter_sets: false,
             plan: film.plan.clone(),
             index: Some(film.index.clone()),
             landing_clock: None,
             encoded_audio_anchor: None,
+            source_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity: film.identity.clone(),
@@ -2722,13 +1811,16 @@ mod tests {
         let identity = InitIdentity::establish(&init, film.index.promotion.clone())
             .expect("establishing identity");
         let generation = Generation {
+            hdr10plus: None,
             convert_dolby_vision: false,
             dv_refit: None,
+            hdr10plus_copy: None,
             retain_hevc_parameter_sets: false,
             plan: film.plan.clone(),
             index: Some(film.index.clone()),
             landing_clock: None,
             encoded_audio_anchor: None,
+            source_audio: None,
             encoded_frame_ticks: None,
             encoded_video_origin: None,
             identity,
@@ -2993,10 +2085,7 @@ mod tests {
     /// A time between two fragment starts: it names no row.
     fn off_index(film: &Film) -> LandingTime {
         let row = &film.index.rows[1];
-        LandingTime {
-            ticks: row.dts + row.duration / 2,
-            frame_ticks: 1,
-        }
+        LandingTime::from_ticks(row.dts + row.duration / 2, 1)
     }
 
     /// Review of F1: the first ambiguity went straight to the landing time,

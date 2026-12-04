@@ -1,6 +1,385 @@
 version = 1
 enforce_after = "e8a910f"
 
+[[fixes]]
+id = "android.optional-fel-retry-runway"
+commits = ["f5eb17be9a1e47a970da0513b1635f9d45d87681"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
+source_anchor = "!successorIsBuffered(bufferedThroughForRetryMs, retryTarget)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
+test_anchor = "fun optionalEnhancementKeepsItsParkUntilTheRetryHasLoadedRunway()"
+
+[[fixes]]
+id = "android.split-audio-prepared-attachment"
+commits = ["6f3e2c883f8c1cf0fff5b4218e50d8e59e94c37c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "confirmSplitAudio(successor.currentTracks)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedSwitchMeasurementTest.kt"
+test_anchor = "fun preparedPlayerSwapsRefreshConfirmedAudioFromTheNewAttachment()"
+
+[[fixes]]
+id = "apple.hdr10plus-prepared-rollback"
+commits = ["b3ab4ec01f18eea4c171a241fd3207d0182d1272"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "hdr10PlusRows = incumbentState.hdr10PlusRows"
+test = "clients/apple/Tests/PreparedCommitRendezvousTests.swift"
+test_anchor = "restore the incumbent HDR10+ row before observing the restored session"
+
+[[fixes]]
+id = "apple.split-audio-attempt-fences"
+commits = ["cef8ddf0de4da24901794c85b5dc9f6c75654c04"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "attemptStillCurrent(attempt, fence: .audioReopenAfterControl)"
+test = "clients/apple/Tests/AttemptScopesTests.swift"
+test_anchor = "func testEveryMigratedFenceRefusesAContinuationFromThePreviousTitle()"
+
+[[fixes]]
+id = "android.split-audio-startup-track-readiness"
+commits = ["c7587b5c578024a0c1ed35b98b63503ad817be6a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "val options = splitAudioOptions() ?: return"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SplitHlsAudioTest.kt"
+test_anchor = "fun sourceOrdinalsFollowStableIdsFromTheActualMedia3Manifest()"
+
+# The item window's Picture row read `picture` from /decision, which shared
+# libraries refused and which ran Play's probes on item open; it now asks its
+# own read-only route, and a null answer hides the row.
+[[fixes]]
+id = "android.picture-row-own-route"
+commits = ["f8396b1f94601a2d7840d582f13bc08573317d21"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
+source_anchor = "suspend fun picture(fileId: Long): Picture? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun aFileWithoutVideoAnswersANullPictureAndPrepareRefusalsKeepTheirSentence()"
+
+[[fixes]]
+id = "apple.picture-row-own-route"
+commits = ["78ce5f5be3fd33ea37e67167696401225af139b1"]
+source = "clients/apple/Sources/PlurxAPI.swift"
+source_anchor = "func picture(fileId: Int, caps: DeviceCaps) async throws -> PictureOutlook? {"
+test = "clients/apple/Tests/EnhancementVisibilityTests.swift"
+test_anchor = "func testPictureHidesWhenNullAndNeverFailsTheResponse() throws {"
+
+# The player screen held the View job sheet's job id as a nullable String,
+# the shape the playback surface fence reserves for screen-held fault text.
+[[fixes]]
+id = "android.enhancement-job-sheet-typed-ref"
+commits = ["bd9a9a81cf9880c64984c6c3ba8dba34a77e375e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }"
+test = "tests/operations/test_playback_surface_fence.py"
+test_anchor = "def test_the_android_player_carries_no_pre_contract_surface_write"
+
+# Queued enhancement jobs expose Prioritize only through the admin job view.
+# The landing description carries the Android and Apple regression tests.
+[[fixes]]
+id = "android.enhancement-work-prioritize"
+commits = ["d932fc9eda45e920eb6d8b39da7080dfb3cef932"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/EnhancementWorkSheet.kt"
+source_anchor = "if (shown.admin?.prioritizable == true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun enhancementWorkDecodesTheViewerSafeJobRead()"
+
+[[fixes]]
+id = "linux-player.cinema-companion-attachment-oidc"
+commits = ["64057ff0c6b9d2ca51620b555cd121c1ad5fd225"]
+source = "clients/linux-player/packaging/attach-apt-release.py"
+source_anchor = "def oidc_attachment_reader(opener, origin):"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_companion_oidc_reads_only_scoped_attachments(self):"
+
+[[fixes]]
+id = "linux-player.cinema-companion-attachment-uuid"
+commits = ["abc7cfc27ada93e63ebb348529a34477c70095b7"]
+source = "clients/linux-player/packaging/attach-apt-release.py"
+source_anchor = "def companion_assets(records, origin):"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_companion_assets_use_scoped_attachment_ids(self):"
+
+[[fixes]]
+id = "linux-player.cinema-default-jellyfin"
+commits = ["bf5fcac7"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "version = _probe_version(JELLYFIN_BINARY)"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):"
+
+[[fixes]]
+id = "linux-player.cinema-incompatible-wrapper-fallback"
+commits = ["c8be2dff"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "if version is not None:"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):"
+
+[[fixes]]
+id = "sharing.verified-poster-reuse"
+commits = ["35e6b394e3a8d9473ceb6ec6b6e195853bcfdf05"]
+source = "clients/apple/Sources/SharedArtwork.swift"
+source_anchor = "SharedPosterCache.shared.image(for: cacheKey)"
+test = "clients/apple/Tests/SharedArtworkTests.swift"
+test_anchor = "func testVerifiedPosterSurvivesLocatorRotationAndIsScopedToAccount()"
+
+[[fixes]]
+id = "sharing.poster-revision-same-second-replacement"
+commits = ["56371711552bbb9d6c9414c3b80a750ea3804f5c"]
+source = "crates/plurx-core/src/sharing_catalogue_details.rs"
+source_anchor = "pub fn poster_revision(&self, updated_at: i64, filename: &str) -> String"
+test = "crates/plurx-core/src/sharing_catalogue_details.rs"
+test_anchor = "fn sharing_poster_revision_changes_for_same_second_replacements()"
+
+# HDR10+ titles' Playback info never said whether the dynamic metadata
+# reached the stream or the display (E-3EDECE2CA6 AC-9).
+[[fixes]]
+id = "web.hdr10plus-metadata-row"
+commits = ["d43b9bc9bbe7cb77f4719d8766869d2624317db0"]
+source = "crates/plurxd/src/web/detail/dynamic-range.js"
+source_anchor = "function playerHdr10PlusRow(p){"
+test = "tests/web/hdr10plus-row.test.js"
+test_anchor = "test('an HDR10+ title shows its row with the contract sub-row labels'"
+
+[[fixes]]
+id = "native-hls.prepared-saved-subtitle-identity"
+commits = ["59ff057e96effc9b18f758b35b91df066ad9aa9b"]
+source = "crates/plurxd/src/http/hls/playlist.rs"
+source_anchor = "async fn prepared_master_playlist_response_local_before("
+test = "crates/plurxd/src/http/hls/tests/chunk_03.rs"
+test_anchor = "async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition()"
+
+[[fixes]]
+id = "apple.saved-subtitle-handoff-retry"
+commits = ["8ead04691882fe4d3b8d3956d287688d2aa72776"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func useStoredAISubtitle("
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testRejectedSavedMasterKeepsIncumbentAndTerminalViewerRestoresAirPlay()"
+
+[[fixes]]
+id = "android.saved-subtitle-handoff-track-identity"
+commits = ["1449495e97dc2bc898c467325395f2b7dd091cca"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/NativeSubtitleRetry.kt"
+source_anchor = "fun HlsMultivariantPlaylist.storedSubtitleFormatId("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AISubtitlePlaybackTest.kt"
+test_anchor = "fun media3ResolvesOnlyTheAdvertisedStoredRenditionInReorderedTextGroups()"
+
+[[fixes]]
+id = "apple.saved-subtitle-refresh-admitted-display"
+commits = ["90d521100d1abbdfba11ae3573443434373faca1"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display)"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "Refreshing the stored subtitle must retain the display peak of the playing title"
+
+[[fixes]]
+id = "android.pending-item-captions-preserve-viewer-selection"
+commits = ["486f51079e2caa96e57e0f4b1e59cdbafbb041df"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AISubtitleItemSection.kt"
+source_anchor = "fun AISubtitleItemSection("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/TrackSelectionTest.kt"
+test_anchor = "fun onlyAnExplicitUnchangedItemRequestCanSelectCompletedCaptions()"
+
+[[fixes]]
+id = "apple.saved-subtitle-fresh-session-proof"
+commits = ["83966810e24a711413a1455a4e526b28c01c0aae"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func itemProvesStoredRendition("
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSavedHandoffRetainsLiveViewerWhenFreshMasterReusesNameForDifferentStoredID()"
+
+[[fixes]]
+id = "web.ai-subtitles-stored-track-identity"
+commits = ["7e17fbf565c392c7777378cec800fed393880268"]
+source = "crates/plurxd/src/web/player/ai-subtitles.js"
+source_anchor = "async function aiCaptionUseStored"
+test = "tests/web/ai-subtitles.test.js"
+test_anchor = "AI completion selects the stable track after subtitle indices move"
+
+[[fixes]]
+id = "web.ai-subtitles-item-language"
+commits = ["b2759a0f38a7c49ba4bf52f37efeb2647bbdbfea"]
+source = "crates/plurxd/src/web/player/ai-subtitles.js"
+source_anchor = "function aiCaptionItemMarkup"
+test = "tests/web/ai-subtitles.test.js"
+test_anchor = "item subtitle actions follow the account's chosen language"
+
+[[fixes]]
+id = "android.ai-subtitle-start-wire-target"
+commits = ["3699a9481aa28b144c94ee08cb447155a912240f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/AISubtitleModels.kt"
+source_anchor = "val target: String,"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun aiSubtitleStartEncodesTheRequiredEnglishTarget()"
+
+# Playback decisions use the peak from the AppModel's injected settings store.
+[[fixes]]
+id = "apple.hdr-display-peak"
+commits = ["65253f480cab077da7fbcb100a82b49852d02f03"]
+source = "clients/apple/Sources/AppModel.swift"
+source_anchor = "let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPlaybackDecisionSendsThePeakOfTheInjectedSettings()"
+
+# The EL pill waited for the server's whole-title scan to say FEL or MEL;
+# it now follows the renderer's per-frame NLQ level from mpv +rogdv5.8.
+[[fixes]]
+id = "linux-player.cinema-el-pill-renderer-kind"
+commits = ["074f2e03da2634eed011cbb0a28ae1ddf5527c5e"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local function renderer_el_kind(view)"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "an unscanned title with an active NLQ says FEL"
+
+# Review follow-up: the server's own FEL claim is its side of the
+# cross-check, never a second pill next to the renderer's name.
+[[fixes]]
+id = "linux-player.cinema-el-pill-server-fel-claim"
+commits = ["30285cea20723e56180e1c2d7cb260ce2836d322"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local function server_el_kind(view)"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "a server FEL claim against a renderer MEL is marked"
+
+[[fixes]]
+id = "linux-player.cinema-route-policy-retry"
+commits = ["d863e2524510dd1fd6ad2be5fae5aeadae99094f"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def apply_audio_route(self, route):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_audio_policy_retries_after_ipc_failure(self):"
+
+[[fixes]]
+id = "linux-player.cinema-route-keeps-decoder-claims"
+commits = ["0d8aa95239060bed65e40d77530ec7fbf3089fca"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def follow_audio_route(self):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_mpv_follows_the_receiver_without_claiming_passthrough(self):"
+
+[[fixes]]
+id = "linux-player.cinema-route-keeps-playing-track"
+commits = ["71384ba962f685649e4c908a832c2044a3f721ec"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def follow_audio_route(self):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):"
+
+# The iOS version picker was a menu, which renders only a row's first line,
+# so each version's Dolby Vision line never appeared on iPhone and iPad.
+[[fixes]]
+id = "apple.ios-version-rows"
+commits = ["ada9f5596fc83f91ef56bbbb83cbab4fb34de3c9", "15b87edcf858fc7ef5cec44fcbacdecfff84d6f1"]
+source = "clients/apple/Sources/DetailView.swift"
+source_anchor = "struct VersionChoiceList: View {"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testIOSVersionRowsShowEachVersionsDolbyVisionLine()"
+
+# The Debian build errored on the playback-info field contract, which the
+# source package does not carry; the check now skips there by name.
+[[fixes]]
+id = "linux-player.deb-build-skips-playback-info-contract"
+commits = ["cf58e5584459465904c7453e44d80deb67e49b32"]
+source = "clients/linux-player/debian/rules"
+source_anchor = "--allow-skip test_badges.Provenance.test_labels_equal_the_contract"
+test = "clients/linux-player/tests/test_badges.py"
+test_anchor = "def test_labels_equal_the_contract"
+
+# PR #1950: a Profile 7 MEL title's processed-route layer row said "FEL: no
+# enhancement-layer detail" instead of the server's MEL classification.
+[[fixes]]
+id = "linux-player.mel-layer-row-from-el-kind"
+commits = ["73af8adf7f29d22503089913876a8d679d6ea162"]
+source = "clients/linux-player/plurx_player/badges.py"
+source_anchor = 'mel = enhancement.get("el_kind") == "mel"'
+test = "clients/linux-player/tests/test_badges.py"
+test_anchor = "def test_mel_title_keeps_the_servers_mel_row_on_a_processed_route"
+
+# PR #1950: Cinema's EL pill names the composed layer FEL or MEL from the
+# server's el_kind instead of saying the kind is not reported.
+[[fixes]]
+id = "linux-player.cinema-el-pill-names-mel"
+commits = ["781b9e845805fa843cb9c65cbd4983ff34444b78"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local EL_KIND = {fel="
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "a MEL title's EL pill says"
+
+# Cinema's EL pill itself read "EL" while the panel named the layer MEL; the
+# pill now reads FEL or MEL from the server's el_kind.
+[[fixes]]
+id = "linux-player.cinema-el-pill-label-names-kind"
+commits = ["ecd213d3894509296fad77be86d9d328c0c047a9"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local EL_LABEL = {fel='FEL', mel='MEL'}"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "a MEL title names its EL pill MEL"
+
+# The Android and Apple version pickers listed filenames only; Android also
+# decoded a nested dolby_vision object the server never sends.
+[[fixes]]
+id = "android.dv-version-picker-rows"
+commits = ["45a0f65e503bb006c0dd66dae74c109ed5449512"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/Models.kt"
+source_anchor = "val dv_facts: String? = null"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun itemDetailCarriesEachVersionsDolbyVisionAndHowItPlays()"
+
+[[fixes]]
+id = "apple.dv-version-picker-rows"
+commits = ["405fec31b91f22ed9633614873e04833237098e0", "8f6cec9995083fbcb43a1df9244daab08e35adad"]
+source = "clients/apple/Sources/Models.swift"
+source_anchor = "var dvFacts: String? = nil"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testSharedNativeAPIFixtureDecodesWithoutConsumerDrift()"
+
+# Cinema drew on every property notification; a render costing about a frame
+# kept mpv's Lua event queue from draining, so the hide timer never ran.
+[[fixes]]
+id = "linux-player.cinema-coalesced-renders"
+commits = ["5f4b662b04b890521ee799054d9537cfc18f321d", "3e80babc51bd9db2054b880f5f7e1ccbebfb703b"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "    if dirty then dirty=false; render() end"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "test('renders_coalesce_so_a_slow_render_cannot_starve_the_hide_timer',function()"
+
+# Cinema read native-dovi-target-state on every render; mpv answers it on the
+# video-output thread a frame later, which starved the hide timer.
+[[fixes]]
+id = "linux-player.cinema-el-level-without-blocking-read"
+commits = ["d531b8af8ac5c515e6874dde43c57b29183a4937"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "mp.observe_property('native-dovi-target-state','native',function(_,value) S.native=table_of(value); invalidate() end)"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "read_overrides['native-dovi-target-state']=function() error('native-dovi-target-state read on render') end"
+
+# PR #1918: Cinema's EL pill follows mpv's enhancement-layer composition level.
+[[fixes]]
+id = "linux-player.cinema-el-composition-level"
+commits = ["1abb8e3a6fc78319fecb0ef4fcc7ca292ccd7592"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local composed=view.native['enhancement-layer-composed']"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "el_pill_follows_the_native_composition_level"
+
+# A deep TMPDIR without XDG_RUNTIME_DIR put mpv's control socket past the
+# AF_UNIX limit, so mpv exited before it was ready.
+[[fixes]]
+id = "linux-player.runtime-socket-fits"
+commits = ["50d30f3c3", "528f823f0"]
+source = "clients/linux-player/plurx_player/launcher.py"
+source_anchor = "def socket_fits(base):"
+test = "clients/linux-player/tests/test_launcher.py"
+test_anchor = "def test_a_runtime_dir_too_deep_for_the_socket_is_passed_over"
+
+# The release-signed ProfileCapture variant derived its build number without
+# --release: no floor check, and 1 on a checkout without history.
+[[fixes]]
+id = "android.profile-capture-derives-strictly"
+commits = ["461b3446a"]
+source = "clients/android/app/build.gradle.kts"
+source_anchor = "val release = releaseTaskRequested ||"
+test = "tests/validation/test_build_number.py"
+test_anchor = "def test_every_release_signed_android_variant_derives_strictly"
+
 # Await every submitted debounce task before counting tuner starts.
 [[fixes]]
 id = "apple.settings-details-rows-support-tvos"
@@ -289,9 +668,9 @@ test_anchor = "testPanelOwnsNativeFocusAndBackPreservesLibraryRoute"
 id = "subtitles.apple-stopped-operation-recovery"
 commits = ["9996d26f4b57643f097c4b10864ca929353d81a1"]
 source = "clients/apple/Sources/ProgressiveCaptionSession.swift"
-source_anchor = "private func recoverStopped("
+source_anchor = "private func pollAI("
 test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
-test_anchor = "testStoppedCreateDiscoversUnpreparedOperationAndRequiresExplicitResume"
+test_anchor = "testStoppedOperationEndsPresentationAndReleasesViewer"
 
 [[fixes]]
 id = "subtitles.apple-current-core-failure"
@@ -986,9 +1365,9 @@ test_anchor = "testPhysicalDeviceAcceptanceLaunchReadsOnlyExplicitDebugDefaults"
 id = "apple.a04-release-counter-after-proxy-fix"
 commits = ["ac51adb13"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "test_apple_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "Set :CFBundleVersion ${number}"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 id = "apple.home-hero-foreground-clipping"
@@ -1189,7 +1568,7 @@ test_anchor = "seekAfterUnpublishedAudioOffsetOrBurnCarriesTheWholeMediaRecipe"
 id = "web.composed-playback-and-attachment-intent"
 commits = ["ca0913c1"]
 source = "crates/plurxd/src/web/player/decode-margin.js"
-source_anchor = "function beginPlaybackMediaAttachment(p)"
+source_anchor = "function beginPlaybackMediaAttachment(p,"
 test = "tests/playback/web-control.test.js"
 test_anchor = "a seek during manifest loading cannot suppress playback startup"
 
@@ -1514,7 +1893,7 @@ test_anchor = "testBlackFrameWatchdogFiresOnlyWhenNothingIsEverDecoded"
 id = "apple.build-64-release-claims"
 commits = ["e2e59a0c"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
+source_anchor = "Set :CFBundleVersion ${number}"
 test = "tests/operations/test_mobile_build_claims.py"
 test_anchor = "test_repository_build_claims_match_release_inputs"
 
@@ -1530,7 +1909,7 @@ test_anchor = "testDeliveryStarvationNeverFiresOnAHealthyBufferedPlayer"
 id = "apple.build-65-release-claims"
 commits = ["9989092"]
 source = "docs/clients/APPLE-CLIENT-PARITY.md"
-source_anchor = ", Apple build"
+source_anchor = "the Apple build number is derived at"
 test = "tests/operations/test_mobile_build_claims.py"
 test_anchor = "test_repository_build_claims_match_release_inputs"
 
@@ -1538,7 +1917,7 @@ test_anchor = "test_repository_build_claims_match_release_inputs"
 id = "apple.build-67-release-claims"
 commits = ["08752be"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
+source_anchor = "Set :CFBundleVersion ${number}"
 test = "tests/operations/test_mobile_build_claims.py"
 test_anchor = "test_repository_build_claims_match_release_inputs"
 
@@ -1650,7 +2029,7 @@ test_anchor = "resetForUserActionResetsBudgetAndAdvancesSequence"
 id = "android.merge-resolution-fix"
 commits = ["4c9d964"]
 source = "clients/android/README.md"
-source_anchor = "**, build `"
+source_anchor = "> Status: **v"
 test = "tests/validation/test_history.py"
 test_anchor = "test_client_anchor_survives_a_non_corrective_squash_title"
 
@@ -1759,7 +2138,7 @@ test_anchor = "testNoFailureIsBothAMediaVerdictAndANodeFault"
 [[fixes]]
 id = "android.ci-tv-focus-profile"
 commits = ["970511da"]
-source = ".github/workflows/ci.yml"
+source = ".forgejo/workflows/ci.yml"
 source_anchor = "target: android-tv"
 test = "tests/operations/test_contracts.py"
 test_anchor = "test_ci_caches_are_keyed_to_what_they_cache"
@@ -1824,7 +2203,7 @@ test_anchor = "testManualQualityTranscodePreservesDirectOrRemuxHDR10Decision"
 id = "apple.build-98-m5b-release-claim"
 commits = ["203cf7cf"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
+source_anchor = "Set :CFBundleVersion ${number}"
 test = "tests/operations/test_mobile_build_claims.py"
 test_anchor = "test_repository_build_claims_match_release_inputs"
 
@@ -1832,7 +2211,7 @@ test_anchor = "test_repository_build_claims_match_release_inputs"
 id = "apple.build-102-m5b-release-claim"
 commits = ["d651deed"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
+source_anchor = "Set :CFBundleVersion ${number}"
 test = "tests/operations/test_mobile_build_claims.py"
 test_anchor = "test_repository_build_claims_match_release_inputs"
 
@@ -1840,7 +2219,7 @@ test_anchor = "test_repository_build_claims_match_release_inputs"
 id = "apple.build-103-m5b-release-claim"
 commits = ["fae1edbc"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
+source_anchor = "Set :CFBundleVersion ${number}"
 test = "tests/operations/test_mobile_build_claims.py"
 test_anchor = "test_repository_build_claims_match_release_inputs"
 
@@ -2179,9 +2558,9 @@ test_anchor = "testTheHintStoreRoundTripsAndTreatsAMissingFileAsNoHint"
 id = "android.streaming-promotion-build-counter"
 commits = ["fdbed69e"]
 source = "clients/android/app/build.gradle.kts"
-source_anchor = "versionCode ="
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "test_android_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "versionCode = plurxVersionCode"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 # The Live TV client changes require fresh store build counters for both mobile
@@ -2189,9 +2568,9 @@ test_anchor = "test_android_counter_the_target_already_ships_fails_against_the_t
 id = "live-tv.mobile-release-build-counters"
 commits = ["b2834adb"]
 source = "clients/android/app/build.gradle.kts"
-source_anchor = "versionCode ="
+source_anchor = "versionCode = plurxVersionCode"
 test = "tests/validation/test_mobile_versions.py"
-test_anchor = "test_each_changed_app_requires_only_its_own_build_counter"
+test_anchor = "test_the_repository_derives_both_build_numbers"
 
 [[fixes]]
 # tvOS 26 rendered default tinted actions as empty red capsules, stretched
@@ -2265,9 +2644,9 @@ test_anchor = "live_tv_session_never_revives_an_expired_lineup_observation"
 id = "apple.live-tv-promotion-build-counter"
 commits = ["bc4a6208"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "test_apple_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "Set :CFBundleVersion ${number}"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 # The first navigation correction routes every directional press through one
@@ -2945,9 +3324,9 @@ test_anchor = "aSeekWindowIsTheClientPreparingRow"
 id = "clients.build-counters-claimed-by-their-generators"
 commits = ["0f68b0a1"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
-test = "tests/operations/test_apple_build_claims.py"
-test_anchor = "def test_a_generated_next_build_satisfies_the_document_claim_sweep"
+source_anchor = "Set :CFBundleVersion ${number}"
+test = "tests/operations/test_mobile_build_claims.py"
+test_anchor = "def test_a_status_line_that_quotes_a_build_number_is_rejected"
 
 [[fixes]]
 # The first Android compile this branch has ever had found exactly one error,
@@ -3059,9 +3438,9 @@ test_anchor = "a failed Saved refresh keeps the last successful page and marks i
 id = "clients.dvr-promotion-clears-current-mobile-builds"
 commits = ["b914464b"]
 source = "clients/android/app/build.gradle.kts"
-source_anchor = "versionCode ="
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "def test_android_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "versionCode = plurxVersionCode"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 # The review correction spans web and Apple. This retained regression covers
@@ -6869,7 +7248,7 @@ test_anchor = "testMissingMalformedAndOutOfIntervalCadenceCannotAuthorizeHandoff
 id = "apple.acceptance-launch-bearer"
 commits = ["6490e456ed692845c3ea68d33ddff70247466c3b"]
 source = "clients/apple/Sources/SettingsStore.swift"
-source_anchor = "func acceptanceBootstrapToken(active: Bool, argumentDomain: [String: Any]? = nil) -> String? {"
+source_anchor = "func acceptanceBootstrapCredentials("
 test = "clients/apple/Tests/AcceptanceBootstrapTests.swift"
 test_anchor = "testAcceptanceBootstrapUsesArgumentBearerWithoutChangingVault"
 
@@ -7755,9 +8134,9 @@ test_anchor = "attached cached output reports its frozen frame and Metal rendere
 id = "clients.hdr-promotion-clears-current-mobile-builds"
 commits = ["e9d9e510dcfd7bc3c45188c77803dd5872767976"]
 source = "clients/android/app/build.gradle.kts"
-source_anchor = "versionCode ="
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "def test_android_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "versionCode = plurxVersionCode"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 id = "android.transport-options-keep-shared-focus-order"
@@ -7963,18 +8342,18 @@ test_anchor = "fun transportOptionsFollowTheSharedContractOrder()"
 id = "mobile.hdr-qualification-release-counters"
 commits = ["740d6ac4bed63b0e5c0d5986a4e4eb87463ec983"]
 source = "clients/apple/project.yml"
-source_anchor = "CURRENT_PROJECT_VERSION:"
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "test_apple_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "Set :CFBundleVersion ${number}"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 id = "android.hdr-qualification-release-counter"
 commits = []
 supplements = "mobile.hdr-qualification-release-counters"
 source = "clients/android/app/build.gradle.kts"
-source_anchor = "versionCode ="
-test = "tests/validation/test_mobile_versions.py"
-test_anchor = "test_android_counter_the_target_already_ships_fails_against_the_target"
+source_anchor = "versionCode = plurxVersionCode"
+test = "tests/validation/test_build_number.py"
+test_anchor = "test_a_branch_build_takes_its_main_base_and_never_passes_later_main"
 
 [[fixes]]
 id = "apple.tv-guide-lazy-row-focus-destination"
@@ -8300,7 +8679,7 @@ supplements = "android.subtitle-pending-producer-handoff"
 source = "clients/apple/Sources/ProgressiveCaptionSession.swift"
 source_anchor = "func mediaChanged(seek: Bool = false, positionMs: Int? = nil) {"
 test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
-test_anchor = "func testAdvancingPlaybackKeepsContinuityAcrossCoreBoundaryPauseRateAndAttachment("
+test_anchor = "func testAdvancingPlaybackKeepsViewerAcrossCoreBoundaryPauseRateAndAttachment("
 
 [[fixes]]
 id = "android.subtitle-pending-producer-handoff"
@@ -8629,7 +9008,7 @@ test_anchor = "def test_exact_terminal_shader_against_rational_reference(self):"
 id = "linux-player.shared-native-physical-target"
 commits = ["3cb2b008d0c2ca48680d63c1cd8aa9121533574a"]
 source = "clients/linux-player/plurx_player/playback.py"
-source_anchor = "NATIVE_MAPPER = \"shared native Dolby renderer\""
+source_anchor = "self.mapper, self.physical_target_nits = NATIVE_MAPPER, peak"
 test = "clients/linux-player/tests/test_launcher.py"
 test_anchor = "def test_authoritative_success_reports_physical_peak_in_existing_fact_fields(self):"
 
@@ -8664,7 +9043,7 @@ test_anchor = "fun onlyTheFinitePlayerTunnelsSoASuccessorNeverTakesTheIncumbents
 id = "android.rendezvous-floor-at-successor-origin"
 commits = ["e4cc25697a13d35b9d3d161262c75859b78155a0"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
+source_anchor = "return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
 test_anchor = "fun aSuccessorStagedAheadIsMetAtItsOwnStart()"
 
@@ -8907,3 +9286,162 @@ source = "clients/linux-player/plurx_player/playback.py"
 source_anchor = '"transport": "mpv"'
 test = "clients/linux-player/tests/test_launcher.py"
 test_anchor = "def test_a_film_seek_outside_the_stream_recreates_the_session_there(self):"
+
+# PR #1821: the presented rule-options panel takes native focus before Delete.
+[[fixes]]
+id = "apple.tvos-dvr-rule-options-native-focus"
+commits = ["ae9c167bd8ee00cbc8e122d9818d941d8795d9d2"]
+source = "clients/apple/Sources/DvrRecordings.swift"
+source_anchor = ".focusScope(ruleOptionsFocus)"
+test = "clients/apple/UITests/TVDvrNavigationTests.swift"
+test_anchor = "func testRecordingDetailsRuleConfirmationAndManualChannelReturn() throws"
+
+[[fixes]]
+id = "android.prepared-seek-presented-quality"
+commits = ["b6f3fe3f86b346fb28e140a33c535cc3465ff746"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "planReplacement.presented(change.quality)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedSwitchMeasurementTest.kt"
+test_anchor = "fun preparedQualityOwnsSeeksOnlyAfterTheSuccessorsProvenFrame()"
+
+[[fixes]]
+id = "android.prepared-seek-build-counter-applicability"
+commits = ["d48ec8996565093cd97c64583ecdcda0c98a568e"]
+source = "clients/android/app/build.gradle.kts"
+source_anchor = "versionCode ="
+test = "tests/validation/test_selected_pr_android_capture.py"
+test_anchor = "def test_counter_projection_preserves_actual_209_provenance_only_for_the_two_210_literals("
+
+[[fixes]]
+id = "apple.tvos-startup-decision-file-route"
+commits = ["39c3e9bb09649acd08f9f3bc59b9a6e47c34e9ec"]
+source = "clients/apple/Sources/PlaybackFileContext.swift"
+source_anchor = 'resource == "hls/startup-decision"'
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testStartupPreparationIsAClosedLocalFileResource() throws"
+
+[[fixes]]
+id = "apple.tvos-initial-seek-requires-preparation-receipt"
+commits = ["ec5cd852dd40f79ae9a8ded27f922c5dd5224f3a"]
+source = "clients/apple/Sources/Models.swift"
+source_anchor = "func isStartupSeekReady(at positionMs: Int) -> Bool"
+test = "clients/apple/Tests/AppleItemReadinessTests.swift"
+test_anchor = "func testStartupSeekRequiresExactPositivePreparationReceipt() throws"
+
+[[fixes]]
+id = "apple.tvos-local-startup-preparation-file-route"
+commits = ["69719053e97bcafe2800adab8a3b2bc0b8e60a8e"]
+source = "clients/apple/Sources/PlaybackFileContext.swift"
+source_anchor = 'resource == "hls/prepare-startup" && query.isEmpty'
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testStartupPreparationIsAClosedLocalFileResource() throws"
+
+[[fixes]]
+id = "apple.tvos-unnamed-auto-copy-preparation"
+commits = ["526ce70730ffd1c114e9e0b002c207c39ebdac74"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "intentQuality = autoControlQualitySelection(desired: candidate,"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testUnnamedNativeAutoCanPrepareTheAuthoritativeCopyRecipe() throws"
+
+# The request-builder test covers the preparation path through the shared planner.
+[[fixes]]
+id = "apple.tvos-shared-native-startup-selection"
+commits = ["8d103febcca3bf013f9d14f0fa73609a872d9880"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private static func nativeSessionRequest("
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testUnnamedNativeAutoCanPrepareTheAuthoritativeCopyRecipe() throws"
+
+[[fixes]]
+id = "apple.tvos-initial-vod-position"
+commits = ["1133a70e2538c08b1ba635326dbbd3add80f5427"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "nonisolated static func initialItemSeekLanded("
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testNativeStartupSeekRequiresTheRequestedItemClock()"
+
+# The request-builder test checks the copy request and the selected resume time.
+[[fixes]]
+id = "apple.tvos-selected-detail-startup-preparation"
+commits = ["edfd331effcc55e176a30cfb00a27850570338f7"]
+source = "clients/apple/Sources/DetailView.swift"
+source_anchor = "private func tvStartupPreparation("
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testUnnamedNativeAutoCanPrepareTheAuthoritativeCopyRecipe() throws"
+
+# The Theater feature resumes Continue Watching without title detail.
+[[fixes]]
+id = "apple.tvos-home-feature-startup-preparation"
+commits = ["19adc2cf3e2ad790197d47c0ad47aa5a919701dc"]
+source = "clients/apple/Sources/HomeView.swift"
+source_anchor = "private func prepareFeature(_ feature: TvTheaterFeature) async"
+test = "clients/apple/Tests/TvHomeLayoutTests.swift"
+test_anchor = "func testTheaterContinueWatchingOffersPreparationForItsResumeWindow() throws"
+
+[[fixes]]
+id = "apple.tvos-home-feature-preparation-cancelled-on-play"
+commits = ["f8a0f137586f1fc5baf53978a8f826942671f990"]
+source = "clients/apple/Sources/TvHomeLayout.swift"
+source_anchor = "var startsPlayback: Bool"
+test = "clients/apple/Tests/TvHomeLayoutTests.swift"
+test_anchor = "func testTheaterPlayStartCancelsTheFeaturePreparation() throws"
+
+[[fixes]]
+id = "apple.cinema-refused-subtitle-keeps-generated-captions"
+commits = ["5ce3268f688f74a586013c3252ea13a89694e094"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "func selectSubtitle(_ index: Int?)"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testRefusedHDRSubtitlePreservesGeneratedCaptionsUntilOff()"
+
+[[fixes]]
+id = "linux-player.cinema-quality-commit-clock"
+commits = ["3c59c1e184e2a673e39286e2d30a1ef72bcdf713"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def change_quality(self, choice):"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_quality_uses_clock_and_pause_at_commit_after_delayed_admission(self):"
+
+[[fixes]]
+id = "linux-player.cinema-quality-readmits-outrun-candidate"
+commits = ["7dce5a573a132ed33caca0de3fa091aade6a9582"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "replacement = self.create_session(position)"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_quality_readmits_rolling_candidate_at_commit_position_beyond_its_end(self):"
+
+[[fixes]]
+id = "linux-player.cinema-queued-seek-preserves-pause"
+commits = ["cba42fd40de71ffcc46940db1c186d08558342a7"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "self.seek_film(target, preserve_pause=True)"
+test = "clients/linux-player/tests/test_cinema_controls.py"
+test_anchor = "def test_quality_admission_preserves_paused_film_seek_on_rolling_success(self):"
+
+# Cinema's quality pills claim only what mpv and the server prove.
+[[fixes]]
+id = "linux-player.quality-pills-claim-only-what-is-true"
+commits = ["2356e657232716201add448ded8d0c4288eaf83c"]
+source = "clients/linux-player/plurx_player/badges.py"
+source_anchor = "def current_report(session):"
+test = "clients/linux-player/tests/test_badges.py"
+test_anchor = "def test_failed_control_exchange_keeps_the_current_report(self):"
+
+# A dotless changelog mail host stopped every package verification at lintian.
+[[fixes]]
+id = "linux-player.changelog-mail-host-lintian"
+commits = ["ea87b71612be8b23abe5d44d194e5995e3755083"]
+source = "clients/linux-player/debian/changelog"
+source_anchor = "<codex-agent@plurx.invalid>"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_every_changelog_trailer_names_a_mail_host_lintian_accepts(self):"
+
+# A future-dated changelog entry made every package build differ.
+[[fixes]]
+id = "linux-player.changelog-date-reproducible-build"
+commits = ["8a49785fd268c80af8b40375fe67813015a10392"]
+source = "clients/linux-player/debian/changelog"
+source_anchor = "Sat, 21 Nov 2026 22:41:14 -0500"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_no_changelog_entry_is_dated_in_the_future(self):"

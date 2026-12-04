@@ -17,6 +17,8 @@
 #[cfg(test)]
 #[path = "refit_work_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::seed_preparation_refit;
 
 use super::{
     dv_refit::{HelperRun, RunError, Spool, RESERVED_THREADS},
@@ -24,15 +26,15 @@ use super::{
 };
 use crate::{
     background_jobs::{ActiveBackgroundJob, RefitPublication},
+    dv_tools::ToolSet,
     state::AppState,
-    vodencode::dv_runtime::ToolSet,
 };
 use plurx_core::{
     error::StoreError,
     store::{
         background_jobs::{
             CancelJob, CandidateCursor, ClaimJob, EnqueueJob, EnqueueOutcome, JobKind, JobPayload,
-            JobRequest, JobSettlement,
+            JobRequest, JobSettlement, JobState, PrioritizedEnhancementJob,
         },
         dv_refit_jobs::{RebindRefit, RefitDemand, RefitSceneRow, RefitTitle},
     },
@@ -60,7 +62,7 @@ static LAST_PRUNE_MS: AtomicI64 = AtomicI64::new(0);
 pub(super) struct RefitTask {
     pub(super) work: Pin<Box<dyn Future<Output = bool> + Send>>,
     cancel: CancellationToken,
-    job_id: String,
+    pub(super) job_id: String,
     file_id: i64,
     probe_pipeline: String,
     probe_after: Option<CandidateCursor>,
@@ -195,6 +197,15 @@ impl RefitTask {
         boot: &str,
         after: &mut i64,
     ) -> Result<Option<Self>, StoreError> {
+        Self::start_turn(state, boot, after, None).await
+    }
+
+    pub(super) async fn start_turn(
+        state: &AppState,
+        boot: &str,
+        after: &mut i64,
+        prioritized: Option<&[PrioritizedEnhancementJob]>,
+    ) -> Result<Option<Self>, StoreError> {
         let authority = state.jobs.execution_authority();
         if !authority.may_execute_job(JobKind::DvRefit).await {
             return Ok(None);
@@ -210,7 +221,7 @@ impl RefitTask {
         let Some(probe_pipeline) = plurx_core::scan::probe::pipeline_digest().await else {
             return Ok(None);
         };
-        Self::start_with(state, boot, after, tools, probe_pipeline).await
+        Self::start_with(state, boot, after, tools, probe_pipeline, prioritized).await
     }
 
     pub(super) async fn start_with(
@@ -219,27 +230,60 @@ impl RefitTask {
         after: &mut i64,
         tools: Arc<ToolSet>,
         probe_pipeline: String,
+        prioritized: Option<&[PrioritizedEnhancementJob]>,
     ) -> Result<Option<Self>, StoreError> {
         let authority = state.jobs.execution_authority();
         let helper = tools.refit_helper_identity();
         let include_all = enabled(state).await?;
-        let demands = state
-            .store
-            .dv_refit_demands(&helper, FIT_VERSION, include_all, *after, 16)
-            .await?;
-        if demands.is_empty() {
+        let demands = if let Some(jobs) = prioritized {
+            let mut demands = Vec::new();
+            for job in jobs.iter().filter(|job| job.kind == JobKind::DvRefit) {
+                let demand = state
+                    .store
+                    .dv_refit_demands(
+                        &helper,
+                        FIT_VERSION,
+                        include_all,
+                        job.file_id.saturating_sub(1),
+                        1,
+                    )
+                    .await?
+                    .into_iter()
+                    .next();
+                if let Some(demand) = demand.filter(|demand| {
+                    demand.file_id == job.file_id
+                        && demand
+                            .queued
+                            .as_ref()
+                            .is_some_and(|queued| queued.job_id == job.id)
+                }) {
+                    demands.push(demand);
+                }
+            }
+            demands
+        } else {
+            state
+                .store
+                .dv_refit_demands(&helper, FIT_VERSION, include_all, *after, 16)
+                .await?
+        };
+        if prioritized.is_none() && demands.is_empty() {
             *after = 0;
             prune(state).await;
             return Ok(None);
         }
         let mut admission = None;
         for demand in demands {
-            *after = demand.file_id;
+            if prioritized.is_none() {
+                *after = demand.file_id;
+            }
             let Some(source) = source_of(&demand, &helper) else {
                 continue;
             };
             if let Some(rebind) = rebind_of(&demand, &source) {
-                state.store.rebind_dv_refit(rebind).await?;
+                if prioritized.is_none() {
+                    state.store.rebind_dv_refit(rebind).await?;
+                }
                 continue;
             }
             let Some(file) = state.store.get_file(demand.file_id).await? else {
@@ -254,6 +298,7 @@ impl RefitTask {
             }
             // The local index pass and the title scan read this title next:
             // do not read it under them.
+            #[cfg(target_os = "linux")]
             if state.jobs.title_scan_awaits_index_pass(file.id) {
                 continue;
             }
@@ -267,6 +312,7 @@ impl RefitTask {
             let key = identity(&source);
             let id = match &demand.queued {
                 Some(queued) if queued.identity == key => queued.job_id.clone(),
+                _ if prioritized.is_some() => continue,
                 stale => {
                     // A queued job for an identity that is no longer current
                     // (an older helper or source) can never publish.
@@ -297,6 +343,9 @@ impl RefitTask {
             let Some(candidate) = state.store.background_job(&id).await? else {
                 continue;
             };
+            if prioritized.is_some() && candidate.state != JobState::Queued {
+                continue;
+            }
             let Some((job, deadline)) = crate::background_jobs::claim_with_resolution(
                 state.store.as_ref(),
                 &candidate,
@@ -356,7 +405,7 @@ impl RefitTask {
         Ok(None)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn owned_lane_fixture(
         work: Pin<Box<dyn Future<Output = bool> + Send>>,
         cancel: CancellationToken,
@@ -393,7 +442,7 @@ impl RefitTask {
         }
         super::title_work::probe_preempts(
             state,
-            &self.job_id,
+            Some(&self.job_id),
             &self.probe_pipeline,
             &mut self.probe_after,
         )
@@ -536,6 +585,7 @@ pub(super) async fn execute(
     active: ActiveBackgroundJob,
     shutdown: CancellationToken,
 ) -> bool {
+    let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
     let spool = Spool::new(

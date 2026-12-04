@@ -49,10 +49,14 @@ are gone. One rule covers every case.
 ## Main-lane live identity
 
 Main fast-lane jobs test the PR head, not a merge preview. The
-[workflow's reviewed head-only gate](../../.github/workflows/main-fast-lane.yml)
+[workflow's reviewed head-only gate](../../.forgejo/workflows/main-fast-lane.yml)
 records Paul's 2026-10-11 decision: a base-tip advance alone does not invalidate
 that execution. The live PR must still be open, ready, from the same head/base
 repositories, targeting `main`, and at the exact checkout/event/API-run head.
+The event is a `pull_request` run of `main-fast-lane.yml` for that PR; a
+requested lane ([REQUESTED-LANE.md](REQUESTED-LANE.md)) is a label event of
+that kind (payload action `label_updated`, or `labeled`), so it binds and
+adopts like a push (`main_preflight_adoption.PR_EVENT_ACTIONS`).
 Source cleanliness, first-attempt, API-origin and receipt input/provenance guards
 remain unchanged. This does not waive `AGENTS.md` integration requirements:
 assess and integrate required current-main changes before landing, retaining
@@ -133,9 +137,19 @@ Adopted records then pass the source-applicability check
 - **Comparison:** the recorded commit's immutable blob against the current
   commit's, read from the full-history checkout. The current worktree must
   equal the dispatched source.
-- **Main lane only:** each ID also binds the declared production inputs in
-  [`main-preflight-inputs.json`](../../validation/main-preflight-inputs.json).
-  An ID with no reviewed witness row, or whose inputs changed, runs.
+- **Main lane only:** IDs with a reviewed row also bind the production inputs
+  in [`main-preflight-inputs.json`](../../validation/main-preflight-inputs.json).
+  Original and current witness identity, patterns, expanded paths and contents
+  must match. Fresh successes record a digest beside their immutable PASS
+  provenance; inheritance cannot add or change that binding. Restore and the
+  immediate pre-execution recheck use the same comparison. A missing current
+  row cannot turn an earlier reviewed pass into an unreviewed one. IDs with
+  neither original nor current row retain ordinary source applicability.
+- **Legacy main journals:** only the exact known pre-schema producer blob may
+  reconstruct an absent digest from authenticated original and current source.
+  Identical inputs retain the original record without inventing metadata.
+  Unknown markerless producers, new producers missing a digest, removed or
+  ambiguous witnesses and changed inputs make that ID due.
 - **Undecidable cases:** unavailable historical source, unsupported dynamic
   constructs, and a current source that cannot be fingerprinted all mean the
   same thing. No candidate proves the ID, it is listed as not adopted, and
@@ -150,8 +164,9 @@ Adopted records then pass the source-applicability check
 - fingerprints ≤40,000;
 - five-second timeout per local Git read.
 
-These protect the runner; they are not a semantic cache of imported product
-code, scanned files or environment.
+These protect the runner. The AST fingerprint alone is not a semantic cache
+of imported product code, scanned files or environment; reviewed rows supply
+the explicit production-data binding separately.
 
 ## Local receipts (effort lane)
 

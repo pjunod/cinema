@@ -291,10 +291,7 @@ impl SourceViewerActor {
                 || proof
                     .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
                     .is_err()
-                || guard
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| !source.unchanged())
+                || guard.source.as_ref().missing_or_changed().await
                 || actor
                     .0
                     .state
@@ -321,10 +318,7 @@ impl SourceViewerActor {
                     .lock()
                     .expect("Source worker state")
                     .retirement_requested
-                || guard
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| !source.unchanged())
+                || guard.source.as_ref().missing_or_changed().await
                 || !if let Some(publication) = &publication {
                     manager
                         .vod
@@ -363,10 +357,7 @@ impl SourceViewerActor {
                 || proof
                     .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
                     .is_err()
-                || guard
-                    .source
-                    .as_ref()
-                    .is_none_or(|source| !source.unchanged())
+                || guard.source.as_ref().missing_or_changed().await
                 || actor
                     .0
                     .state
@@ -437,6 +428,8 @@ impl SourceGrowingBacking {
         });
         let complete = files.complete();
         Ok(crate::vodserve::VodSessionInfo {
+            resource_service: None,
+            audio_resource_service: None,
             dolby_vision_refit: None,
             dv_refit_digest: None,
             dv_refit_identity_reason: None,

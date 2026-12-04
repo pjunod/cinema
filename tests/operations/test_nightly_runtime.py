@@ -1,4 +1,5 @@
 """Nightly tests keep shipping media and advisory mutation outcomes distinct."""
+from validation import mirror_guard
 import os
 import re
 from pathlib import Path
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class NightlyRuntimeCase(unittest.TestCase):
     def test_both_nightly_jobs_use_shipping_media_on_the_non_voter_pool(self):
-        source = (ROOT / '.github/workflows/validation-nightly.yml').read_text()
+        source = mirror_guard.read_file(ROOT / '.forgejo/workflows/validation-nightly.yml')
         for name, command in (
             ('deep-validation', 'python3 scripts/release-readiness --memory-gb 8 --host-network make validate-nightly'),
             ('mutation', 'python3 scripts/release-readiness --memory-gb 8 bash scripts/nightly-mutation'),
@@ -23,7 +24,7 @@ class NightlyRuntimeCase(unittest.TestCase):
                 self.assertNotIn('uses: ./.github/actions/ffmpeg', block)
                 self.assertIn("if: ${{ !inputs.fuzz_only }}", block)
                 self.assertIn('uses: ./.github/actions/cargo-cache-finalize', block)
-        for path in (ROOT / '.github/workflows').glob('*.yml'):
+        for path in (ROOT / '.forgejo/workflows').glob('*.yml'):
             self.assertNotIn('ffmpeg-6', path.read_text(), str(path))
         self.assertNotIn('ffmpeg-6', (ROOT / 'validation/runner-fleet.toml').read_text())
         self.assertNotIn('ffmpeg-6', (ROOT / 'deploy/runner-recovery/runner-vms.example.json').read_text())

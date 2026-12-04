@@ -1,6 +1,8 @@
 //! Exact-auth worker endpoints for cluster-owned HLS sessions.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -8,6 +10,7 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use super::hls::processed_upgrade::{self, RemoteUpgradeStart};
 use super::peer_transport::exact_auth_from_headers;
 use crate::media_sessions::{
     unix_ms, DurableRouteResolution, RelayRequest, RelayResource, RemoteAbortRequest,
@@ -17,6 +20,42 @@ use crate::media_sessions::{
     REMOTE_START_OWNERSHIP_V1, START_DEADLINE, START_PATH,
 };
 use crate::state::AppState;
+
+#[cfg(target_os = "linux")]
+pub(super) fn adaptive_attempt_router() -> axum::Router<AppState> {
+    use axum::extract::DefaultBodyLimit;
+    use axum::routing::post;
+    axum::Router::new()
+        .route(
+            crate::media_sessions::ADAPTIVE_ATTEMPT_PREPARE_PATH,
+            post(adaptive_attempt_prepare).layer(DefaultBodyLimit::max(
+                crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            crate::media_sessions::ADAPTIVE_ATTEMPT_STATUS_PATH,
+            post(adaptive_attempt_status).layer(DefaultBodyLimit::max(
+                crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            crate::media_sessions::ADAPTIVE_ATTEMPT_ADOPT_PATH,
+            post(adaptive_attempt_adopt).layer(DefaultBodyLimit::max(
+                crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            crate::media_sessions::ADAPTIVE_ATTEMPT_CANCEL_PATH,
+            post(adaptive_attempt_cancel).layer(DefaultBodyLimit::max(
+                crate::media_sessions::MAX_ADAPTIVE_ATTEMPT_REQUEST_BYTES,
+            )),
+        )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn adaptive_attempt_router() -> axum::Router<AppState> {
+    axum::Router::new()
+}
 
 pub(crate) enum RemoteStartError {
     Status(StatusCode),
@@ -174,6 +213,478 @@ async fn authorize_read(
     }
 }
 
+/// Independent output custody admitted BEFORE an adaptive RPC can mutate its
+/// original owner. Consuming serialization leaves the original allocation in
+/// core until the final transport alias is actually destroyed.
+#[cfg(target_os = "linux")]
+struct AdaptiveRpcReply {
+    funding: plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit,
+}
+#[cfg(target_os = "linux")]
+impl AdaptiveRpcReply {
+    fn reserve(state: &AppState) -> Result<Self, StatusCode> {
+        Self::admit(|| state.transcode.reserve_adaptive_origin_reply())
+    }
+    fn admit(
+        reserve: impl FnOnce() -> Result<
+            plurx_core::adaptive_resources::runtime::attempt_root::ReplyPermit,
+            String,
+        >,
+    ) -> Result<Self, StatusCode> {
+        reserve()
+            .map(|funding| Self { funding })
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+    fn json<T: serde::Serialize>(self, status: StatusCode, value: T) -> Response {
+        let bytes = serde_json::to_vec(&value);
+        drop(value); // Actual DTO and temporary JSON graph precede its alias.
+        let Ok(bytes) = bytes else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        match self.funding.publish_serialized(bytes) {
+            Ok(body) => (
+                status,
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                axum::body::Body::from(body),
+            )
+                .into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    fn error(self, error: super::error::ApiError) -> Response {
+        error.fund_origin(self.funding).into_response()
+    }
+}
+
+/// A status read reports the durable Store row and the local registered
+/// original owner separately. The Store row cannot manufacture native proof.
+#[cfg(target_os = "linux")]
+pub(crate) async fn adaptive_attempt_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use crate::media_sessions::{AdaptiveAttemptStatusV1, ADAPTIVE_ATTEMPT_STATUS_PATH};
+    if let Err(status) = authorize_read(&state, &headers, ADAPTIVE_ATTEMPT_STATUS_PATH, &body).await
+    {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<AdaptiveAttemptStatusV1>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.version != crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION
+        || request.key.validate(&request.binding).is_err()
+        || request.binding.principal.local_user_id().is_none()
+        || request.key.worker_node_id != state.node_id
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let funding = match AdaptiveRpcReply::reserve(&state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
+    let status = match state
+        .store
+        .adaptive_request_status(&request.binding.key, &request.binding.principal)
+        .await
+    {
+        Ok(Some(status)) if status.binding == request.binding && status.validate().is_ok() => {
+            status
+        }
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(_)) => return StatusCode::CONFLICT.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let local = state
+        .transcode
+        .adaptive_attempt_local_status(request.key.attempt_id)
+        .await;
+    funding.json(
+        StatusCode::OK,
+        serde_json::json!({
+            "version": crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+            "request": status,
+            "local": local,
+        }),
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn adaptive_attempt_prepare(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use crate::media_sessions::{AdaptiveAttemptPrepareV1, ADAPTIVE_ATTEMPT_PREPARE_PATH};
+    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_PREPARE_PATH, &body).await {
+        return status.into_response();
+    }
+    if let Ok(control) =
+        serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptPrepareControlV2>(&body)
+    {
+        return adaptive_attempt_causal_prepare(&state, control).await;
+    }
+    let Some(request) = serde_json::from_slice::<AdaptiveAttemptPrepareV1>(&body)
+        .ok()
+        .filter(AdaptiveAttemptPrepareV1::is_valid)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.claim.key.worker_node_id != state.node_id
+        || request.claim.binding.principal.local_user_id().is_none()
+        || state
+            .resource_runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.owner().owner_id != request.claim.worker_instance_id)
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let funding = match AdaptiveRpcReply::reserve(&state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
+    // A foreign wall-clock expiry and even a received relative allowance
+    // cannot prove the origin's remaining monotonic B under unknown delivery
+    // or skew. Never mint a fresh native window here. Existing registered
+    // work may replay its original verdict without new restart admission.
+    match state
+        .transcode
+        .replay_registered_adaptive_prepare(&request)
+        .await
+    {
+        Ok(Some(crate::transcode::adaptive_attempts::AdaptivePrepareReplay::Prepared(reply))) => {
+            reply.into_http_response()
+        }
+        Ok(Some(crate::transcode::adaptive_attempts::AdaptivePrepareReplay::Pending)) => {
+            StatusCode::ACCEPTED.into_response()
+        }
+        Ok(None) => funding.json(
+            StatusCode::PRECONDITION_REQUIRED,
+            serde_json::json!({
+                "code": "insufficient_evidence",
+                "error": "new remote preparation requires proof of the original create deadline"
+            }),
+        ),
+        Err(error) => match error.trial_refusal {
+            Some(reason) => funding
+                .error(crate::media_sessions::AdaptiveTrialRefusalV1::new(reason).into_api_error()),
+            None => StatusCode::CONFLICT.into_response(),
+        },
+    }
+}
+
+/// Authentication and bounded body decoding are performed once by the SAME
+/// existing Prepare route before this private versioned dispatch.
+#[cfg(target_os = "linux")]
+async fn adaptive_attempt_causal_prepare(
+    state: &AppState,
+    control: crate::media_sessions::AdaptiveAttemptPrepareControlV2,
+) -> Response {
+    use crate::media_sessions::{AdaptiveAttemptPrepareControlV2, ADAPTIVE_CAUSAL_PREPARE_VERSION};
+    use crate::transcode::adaptive_attempts::{
+        AdaptivePrepareReplay, AdaptiveRemoteRegistrationStart,
+    };
+    match control {
+        AdaptiveAttemptPrepareControlV2::Register { version, prepare } => {
+            if version != ADAPTIVE_CAUSAL_PREPARE_VERSION || !prepare.is_valid() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if prepare.claim.key.worker_node_id != state.node_id
+                || prepare.claim.binding.principal.local_user_id().is_none()
+                || state.resource_runtime.as_ref().is_none_or(|runtime| {
+                    runtime.owner().owner_id != prepare.claim.worker_instance_id
+                })
+            {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let funding = match AdaptiveRpcReply::reserve(state) {
+                Ok(funding) => funding,
+                Err(status) => return status.into_response(),
+            };
+            // Original registered replay does not acquire fresh restart or
+            // serving authority, including while a drain waits for its owner.
+            let started = match state
+                .transcode
+                .replay_remote_adaptive_registration(&prepare)
+                .await
+            {
+                Ok(Some(original)) => Ok(original),
+                Err(error) => Err(error),
+                Ok(None) => {
+                    if state.cluster.authority().admit() != Some(prepare.claim.serving_generation) {
+                        return StatusCode::CONFLICT.into_response();
+                    }
+                    let Some(admission) = state.cluster.try_restart_admission().await else {
+                        return RemoteStartError::RestartDrain.into_response();
+                    };
+                    state
+                        .transcode
+                        .begin_remote_adaptive_registration(state.clone(), prepare, admission)
+                        .await
+                }
+            };
+            match started {
+                Ok(AdaptiveRemoteRegistrationStart::Registered(reply)) => {
+                    funding.json(StatusCode::OK, reply)
+                }
+                Ok(AdaptiveRemoteRegistrationStart::Pending) => {
+                    StatusCode::ACCEPTED.into_response()
+                }
+                Ok(AdaptiveRemoteRegistrationStart::Started { reply, deadline }) => {
+                    match tokio::time::timeout_at(deadline.into(), reply).await {
+                        Ok(Ok(Ok(reply))) => funding.json(StatusCode::OK, reply),
+                        Err(_) => StatusCode::ACCEPTED.into_response(),
+                        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    }
+                }
+                Err(_) => StatusCode::PRECONDITION_REQUIRED.into_response(),
+            }
+        }
+        AdaptiveAttemptPrepareControlV2::Grant {
+            version,
+            claim,
+            nonce,
+            allowance_ms,
+        } => {
+            if version != ADAPTIVE_CAUSAL_PREPARE_VERSION || claim.validate().is_err() {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if claim.key.worker_node_id != state.node_id
+                || claim.binding.principal.local_user_id().is_none()
+                || state
+                    .resource_runtime
+                    .as_ref()
+                    .is_none_or(|runtime| runtime.owner().owner_id != claim.worker_instance_id)
+            {
+                return StatusCode::CONFLICT.into_response();
+            }
+            let funding = match AdaptiveRpcReply::reserve(state) {
+                Ok(funding) => funding,
+                Err(status) => return status.into_response(),
+            };
+            match state
+                .transcode
+                .grant_remote_adaptive_registration(&claim, nonce, allowance_ms)
+                .await
+            {
+                Ok(AdaptivePrepareReplay::Prepared(reply)) => reply.into_http_response(),
+                Ok(AdaptivePrepareReplay::Pending) => {
+                    match state
+                        .transcode
+                        .wait_remote_adaptive_prepared(claim.key.attempt_id)
+                        .await
+                    {
+                        Ok(reply) => reply.into_http_response(),
+                        Err(error) if error.processed_refusal.is_some() => funding.error(
+                            error
+                                .processed_refusal
+                                .expect("processed refusal checked")
+                                .into_api_error(),
+                        ),
+                        Err(error) => match error.trial_refusal {
+                            Some(reason) => funding.error(
+                                crate::media_sessions::AdaptiveTrialRefusalV1::new(reason)
+                                    .into_api_error(),
+                            ),
+                            None => StatusCode::ACCEPTED.into_response(),
+                        },
+                    }
+                }
+                Err(crate::transcode::adaptive_attempts::RemoteGrantError::Processed(reason)) => {
+                    funding.error(reason.into_api_error())
+                }
+                Err(crate::transcode::adaptive_attempts::RemoteGrantError::TrialRefused(
+                    reason,
+                )) => funding.error(
+                    crate::media_sessions::AdaptiveTrialRefusalV1::new(reason).into_api_error(),
+                ),
+                // Cluster-clock evidence is capacity-like, not a protocol
+                // fault: the registration stays ungranted and fenceable, and
+                // the coordinator retries its next candidate.
+                Err(
+                    error @ crate::transcode::adaptive_attempts::RemoteGrantError::ClusterClock(_),
+                ) => funding.error(super::error::ApiError::typed(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    crate::media_sessions::ADAPTIVE_GRANT_CLOCK_REFUSED,
+                    error.to_string(),
+                )),
+                Err(_) => StatusCode::PRECONDITION_REQUIRED.into_response(),
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn adaptive_attempt_causal_prepare_for_test(
+    state: &AppState,
+    control: crate::media_sessions::AdaptiveAttemptPrepareControlV2,
+) -> Response {
+    adaptive_attempt_causal_prepare(state, control).await
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn adaptive_attempt_adopt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use crate::media_sessions::{AdaptiveAttemptAdoptV1, ADAPTIVE_ATTEMPT_ADOPT_PATH};
+    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_ADOPT_PATH, &body).await {
+        return status.into_response();
+    }
+    if let Ok(request) =
+        serde_json::from_slice::<crate::media_sessions::AdaptiveAttemptStagedAdoptV1>(&body)
+    {
+        return adaptive_attempt_staged_adopt(&state, request).await;
+    }
+    let Ok(request) = serde_json::from_slice::<AdaptiveAttemptAdoptV1>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let adoption = request.adoption;
+    let preview_json = request.preview_json;
+    if request.version != crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION
+        || adoption.key.validate(&adoption.binding).is_err()
+        || adoption.binding.principal.local_user_id().is_none()
+        || adoption
+            .worker
+            .validate(&adoption.binding, &adoption.key)
+            .is_err()
+        || adoption.key.worker_node_id != state.node_id
+        || state
+            .resource_runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.owner().owner_id != adoption.worker.worker_instance_id)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let authority = state.cluster.authority();
+    if authority.admit() != Some(adoption.worker.serving_generation) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let remaining = adoption
+        .binding
+        .original_deadline_ms
+        .saturating_sub(unix_ms());
+    let Ok(remaining) = u64::try_from(remaining) else {
+        return StatusCode::CONFLICT.into_response();
+    };
+    if remaining == 0 {
+        return StatusCode::CONFLICT.into_response();
+    }
+    let deadline = Instant::now() + Duration::from_millis(remaining);
+    let funding = match AdaptiveRpcReply::reserve(&state) {
+        Ok(funding) => funding,
+        Err(status) => return status.into_response(),
+    };
+    let receiver =
+        match state
+            .transcode
+            .begin_adaptive_adopt(adoption, preview_json, authority, deadline)
+        {
+            Ok(receiver) => receiver,
+            Err(_) => return StatusCode::CONFLICT.into_response(),
+        };
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receiver).await {
+        Ok(Ok(Ok(start))) => funding.json(
+            StatusCode::OK,
+            serde_json::json!({
+                "version": crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+                "session_id": start.session_id,
+                "duration_ms": start.duration_ms,
+            }),
+        ),
+        Ok(Ok(Err(_))) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(Err(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn adaptive_attempt_staged_adopt(
+    state: &AppState,
+    request: crate::media_sessions::AdaptiveAttemptStagedAdoptV1,
+) -> Response {
+    let adoption = request.adoption;
+    if request.version != crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION
+        || adoption.key.validate(&adoption.binding).is_err()
+        || adoption
+            .worker
+            .validate(&adoption.binding, &adoption.key)
+            .is_err()
+        || adoption.binding.principal.local_user_id().is_none()
+        || adoption.key.worker_node_id != state.node_id
+        || state
+            .resource_runtime
+            .as_ref()
+            .is_none_or(|runtime| runtime.owner().owner_id != adoption.worker.worker_instance_id)
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let authority = state.cluster.authority();
+    if authority.admit() != Some(adoption.worker.serving_generation) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let remaining = adoption
+        .binding
+        .original_deadline_ms
+        .saturating_sub(unix_ms());
+    if remaining <= 0 {
+        return StatusCode::CONFLICT.into_response();
+    }
+    // The original worker checks its retained continuous cutoff too.
+    let deadline = Instant::now() + Duration::from_millis(remaining as u64);
+    let Ok(funding) = AdaptiveRpcReply::reserve(state) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let receiver = match state.transcode.begin_adaptive_staged_adopt(
+        adoption,
+        request.preview_json,
+        authority,
+        deadline,
+    ) {
+        Ok(receiver) => receiver,
+        Err(_) => return StatusCode::CONFLICT.into_response(),
+    };
+    match tokio::time::timeout_at(deadline.into(), receiver).await {
+        Ok(Ok(Ok(start))) => funding.json(StatusCode::OK, start),
+        Ok(Ok(Err(_)) | Err(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn adaptive_attempt_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    use crate::media_sessions::{AdaptiveAttemptCancelV1, ADAPTIVE_ATTEMPT_CANCEL_PATH};
+    if let Err(status) = authorize(&state, &headers, ADAPTIVE_ATTEMPT_CANCEL_PATH, &body).await {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<AdaptiveAttemptCancelV1>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let fence = request.fence;
+    if request.version != crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION
+        || fence.key.validate(&fence.binding).is_err()
+        || fence.binding.principal.local_user_id().is_none()
+        || fence.context.validate().is_err()
+        || fence.key.worker_node_id != state.node_id
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let receiver = match state.transcode.begin_adaptive_cancel(fence) {
+        Ok(receiver) => receiver,
+        Err(_) => return StatusCode::CONFLICT.into_response(),
+    };
+    match tokio::time::timeout(Duration::from_secs(5), receiver).await {
+        Ok(Ok(Ok(()))) => StatusCode::ACCEPTED.into_response(),
+        Ok(Ok(Err(_))) | Ok(Err(_)) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
 pub(crate) async fn start(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -188,10 +699,54 @@ pub(crate) async fn start(
         .ok_or(RemoteStartError::RestartDrain)?;
     let (serving_authority, admitted_serving_generation) =
         admit_remote_start_serving_authority(&state)?;
-    let mut request = serde_json::from_slice::<RemoteStartRequest>(&body)
-        .ok()
-        .filter(RemoteStartRequest::is_valid)
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let (mut request, hardware_cutoff, remote_upgrade) =
+        if let Ok(envelope) = serde_json::from_slice::<RemoteUpgradeStart>(&body) {
+            (envelope.start, None, Some(envelope.upgrade))
+        } else if let Ok(envelope) = serde_json::from_slice::<
+            crate::media_sessions::InitialHardwareRemoteStart<RemoteStartRequest>,
+        >(&body)
+        {
+            (envelope.start, Some(envelope.cutoff_unix_ms), None)
+        } else {
+            (
+                serde_json::from_slice::<RemoteStartRequest>(&body)
+                    .map_err(|_| StatusCode::BAD_REQUEST)?,
+                None,
+                None,
+            )
+        };
+    if !request.is_valid()
+        || hardware_cutoff
+            .is_some_and(|cutoff| cutoff <= 0 || !request.initial_hardware_start_shape())
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let initial_hardware = hardware_cutoff
+        .map(|cutoff| {
+            // The inherited wall ceiling is usable only under the existing
+            // strict cluster offset bound. Remove the full possible skew.
+            let capture = state
+                .cluster
+                .clock()
+                .capture_continuous()
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let remaining = cutoff
+                .checked_sub(crate::media_sessions::unix_ms())
+                .and_then(|ms| ms.checked_sub(plurx_core::cluster::clock::CLOCK_OFFSET_REFUSAL_MS))
+                .and_then(|ms| u64::try_from(ms).ok())
+                .filter(|ms| *ms > 0)
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            let proof = capture
+                .grant_deadline_after(Duration::from_millis(remaining).min(START_DEADLINE))
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            crate::vodserve::InitialHardwareStart::peer(start_deadline, proof)
+                .ok_or(StatusCode::SERVICE_UNAVAILABLE)
+        })
+        .transpose()?;
+    let start_deadline = initial_hardware.as_ref().map_or(
+        start_deadline,
+        crate::vodserve::InitialHardwareStart::deadline,
+    );
     // Until the shared ownership store and grant admission are installed,
     // reject a forwarded sharing principal before resource allocation.
     let user_id = request
@@ -281,42 +836,49 @@ pub(crate) async fn start(
     let start_task = plurx_core::store::spawn_in_http_store_scope(|owner_counts| {
         async move {
             let _restart_admission = restart_admission;
+            if initial_hardware
+                .as_ref()
+                .is_some_and(|start| !start.entry_is_live())
+            {
+                return Err(crate::transcode::replacement_deadline_error());
+            }
             let owner_before = owner_counts.snapshot();
             let owner_methods_before = owner_counts.method_snapshot();
-            let started = start_state
-                .transcode
-                .create_cluster_session_for_receiver(
-                    (
-                        &request.request,
-                        request.retained_output_receiver,
-                        request.retained_output.as_ref(),
-                    ),
-                    // A relayed worker start carries no epoch: `RemoteStartRequest`
-                    // is the recipe the owning node sends, and the epoch is not on
-                    // it. Adding one is a change to a relayed type and therefore a
-                    // fleet rollout, so it is deliberately not taken here — an
-                    // empty epoch is refused by the ledger, which makes this "no
-                    // budget" rather than a second one.
-                    //
-                    // **This gap is inverted, and it is worse than it reads.** The
-                    // owning node runs the same activation for a relayed start as
-                    // for a local one, so the durable row *does* get a real epoch;
-                    // it is only the node holding the producer that does not. And
-                    // ranked placement steers work away from a busy local node, so
-                    // the relayed path is the loaded one — which is where decode
-                    // faults cluster. The durable bound is therefore available on
-                    // the least-loaded path and absent on the most-loaded one.
-                    // Owed until the epoch reaches this recipe.
-                    &crate::transcode::SessionRecoveryIdentity {
-                        principal: request.principal.clone(),
-                        incarnation_id: request.incarnation_id.clone(),
-                        recovery_epoch: String::new(),
-                    },
-                    &user.username,
-                    start_deadline,
-                    admitted_serving_generation,
-                    plan.as_ref(),
-                )
+            let recovery_identity = crate::transcode::SessionRecoveryIdentity {
+                principal: request.principal.clone(),
+                incarnation_id: request.incarnation_id.clone(),
+                recovery_epoch: String::new(),
+            };
+            let worker_start = start_state.transcode.create_cluster_session_for_receiver(
+                (
+                    &request.request,
+                    request.retained_output_receiver,
+                    request.retained_output.as_ref(),
+                ),
+                // A relayed worker start carries no epoch: `RemoteStartRequest`
+                // is the recipe the owning node sends, and the epoch is not on
+                // it. Adding one is a change to a relayed type and therefore a
+                // fleet rollout, so it is deliberately not taken here — an
+                // empty epoch is refused by the ledger, which makes this "no
+                // budget" rather than a second one.
+                //
+                // **This gap is inverted, and it is worse than it reads.** The
+                // owning node runs the same activation for a relayed start as
+                // for a local one, so the durable row *does* get a real epoch;
+                // it is only the node holding the producer that does not. And
+                // ranked placement steers work away from a busy local node, so
+                // the relayed path is the loaded one — which is where decode
+                // faults cluster. The durable bound is therefore available on
+                // the least-loaded path and absent on the most-loaded one.
+                // Owed until the epoch reaches this recipe.
+                &recovery_identity,
+                &user.username,
+                start_deadline,
+                admitted_serving_generation,
+                plan.as_ref(),
+            );
+            let started = crate::vodserve::INITIAL_HARDWARE_START
+                .scope(initial_hardware, worker_start)
                 .await;
             // The owner's own window, by Store method, keyed by the incarnation:
             // the reads and writes a remote start makes that the ingress never
@@ -397,6 +959,28 @@ pub(crate) async fn start(
             let confirmation_state = start_state.clone();
             let confirmation_incarnation = request.incarnation_id.clone();
             let confirmation_session = response.session_id.clone();
+            // A recovered START joins the original worker and watcher. It
+            // must never re-arm an upgrade that has already been consumed.
+            let mut pending_upgrade = if created {
+                remote_upgrade
+                    .zip(plan.as_ref())
+                    .and_then(|(upgrade, plan)| {
+                        upgrade
+                            .for_owner(&request, plan, &user, &confirmation_session)
+                            .filter(|intent| {
+                                matches!(
+                                    crate::transcode::TranscodeManager::processed_upgrade_gates(
+                                        &intent.request,
+                                        &plan.snapshot,
+                                        intent.hdr10_intent,
+                                    ),
+                                    Ok(Some(_))
+                                )
+                            })
+                    })
+            } else {
+                None
+            };
             tokio::spawn(async move {
                 // Ownership crosses into this cancellation-independent watcher
                 // before the start task returns its response.
@@ -424,6 +1008,11 @@ pub(crate) async fn start(
                             if !serving_authority.is_current(admitted_serving_generation) {
                                 break;
                             }
+                            processed_upgrade::register_confirmed_remote(
+                                &mut pending_upgrade,
+                                &route,
+                                &confirmation_state.node_id,
+                            );
                             if confirmed_lease.is_some_and(|lease_expires_at_ms| {
                                 route.lease_expires_at_ms > lease_expires_at_ms
                             }) {
@@ -517,6 +1106,10 @@ pub(crate) async fn activate(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    // Exact-auth validation and the owner check precede translation. The
+    // target uses the same local expiry basis as its route predicate, and
+    // captures this once before admission/ownership awaits can consume it.
+    let activation_deadline = super::hls::activation_lease_deadline(&request.activation);
     let Some(restart_admission) = state.cluster.try_restart_admission().await else {
         return RemoteStartError::RestartDrain.into_response();
     };
@@ -535,10 +1128,6 @@ pub(crate) async fn activate(
     {
         return StatusCode::CONFLICT.into_response();
     }
-    let predecessor_incarnation = request
-        .activation
-        .expected_predecessor_incarnation_id
-        .clone();
     let activation = request.activation.clone();
     let activation_state = state.clone();
     let mut activation_task = tokio::spawn(async move {
@@ -547,23 +1136,25 @@ pub(crate) async fn activate(
             activation_state,
             request.activation,
             None,
-            predecessor_incarnation,
             authority,
             request.target_generation,
             None,
+            activation_deadline,
         )
         .await
     });
-    match tokio::time::timeout(
-        crate::media_sessions::ACTIVATION_STORE_DEADLINE,
+    match tokio::time::timeout_at(
+        activation_deadline
+            .min(tokio::time::Instant::now() + crate::media_sessions::ACTIVATION_STORE_DEADLINE),
         &mut activation_task,
     )
     .await
     {
         Ok(Ok(Ok(_))) => StatusCode::NO_CONTENT.into_response(),
         Ok(Ok(Err(error))) => {
-            let confirmation_deadline =
-                tokio::time::Instant::now() + crate::media_sessions::ACTIVATION_STORE_DEADLINE;
+            let confirmation_deadline = activation_deadline.min(
+                tokio::time::Instant::now() + crate::media_sessions::ACTIVATION_STORE_DEADLINE,
+            );
             if super::hls::wait_for_confirmed_activation(&state, &activation, confirmation_deadline)
                 .await
                 .is_some()
@@ -795,6 +1386,7 @@ pub(super) async fn settle_remote_abort(state: AppState, request: RemoteAbortReq
         else {
             return false;
         };
+        processed_upgrade::cancel_for_session(&request.session_id);
         state
             .transcode
             .begin_session_terminal(&request.session_id, terminal, reason)
@@ -870,37 +1462,45 @@ pub(crate) async fn relay(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(mut request) = serde_json::from_slice::<RelayRequest>(&body)
+    let Some(request) = serde_json::from_slice::<RelayRequest>(&body)
         .ok()
         .filter(RelayRequest::is_valid)
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let authorization = if matches!(
-        &request.resource,
-        RelayResource::Delete | RelayResource::PassivePresence { .. }
-    ) {
-        authorize(&state, &headers, RELAY_PATH, &body).await
-    } else {
+    let authorization = if request.resource.is_read() {
         authorize_read(&state, &headers, RELAY_PATH, &body).await
+    } else {
+        authorize(&state, &headers, RELAY_PATH, &body).await
     };
     if let Err(status) = authorization {
         return status.into_response();
     }
+    relay_authorized(&state, request).await
+}
+
+async fn relay_authorized(state: &AppState, mut request: RelayRequest) -> Response {
     // There is no relay capability/version negotiation yet. A legacy sender
     // can supply Range without the newer If-Range proof, so the receiver must
     // independently downgrade every unversioned relay to a full response.
     // Exact authentication was checked against the original wire body above.
     request = sanitize_unversioned_relay(request);
-    let now = Instant::now();
+    let now = tokio::time::Instant::now().into_std();
     let Some(budget) = request.owner_budget_at(unix_ms()) else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let request_deadline = now + budget;
-    let media_resource = !matches!(
-        &request.resource,
-        RelayResource::Status | RelayResource::Delete | RelayResource::PassivePresence { .. }
-    );
+    if request.resource.is_read() {
+        super::hls::fence::hold_for_outage_resolution(state, Some(request_deadline)).await;
+        if !state.cluster.authority().state().ready {
+            return super::hls::serving_fenced_error().into_response();
+        }
+        if tokio::time::Instant::now().into_std() >= request_deadline {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    }
+    let media_resource =
+        request.resource.is_read() && !matches!(request.resource, RelayResource::Status);
     let resolution = if media_resource {
         state
             .media_sessions
@@ -946,7 +1546,7 @@ pub(crate) async fn relay(
     {
         return status.into_response();
     }
-    super::hls::relay_local(&state, request).await
+    super::hls::relay_local(state, request, request_deadline).await
 }
 
 fn sanitize_unversioned_relay(mut request: RelayRequest) -> RelayRequest {
@@ -1276,6 +1876,132 @@ pub(crate) fn output_capture_test_state() -> AppState {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn adaptive_rpc_original_wire_aliases_hold_paid_root_and_full_pool_refuses_before_dispatch(
+    ) {
+        use http_body_util::BodyExt;
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+        let session_id = uuid::Uuid::new_v4();
+        let cases = [
+            serde_json::json!({ "version": crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
+                "nonce": uuid::Uuid::new_v4(), "attempt_id": uuid::Uuid::new_v4(),
+                "worker_instance_id": uuid::Uuid::new_v4(), "serving_generation": 7 }),
+            serde_json::json!({ "version": crate::media_sessions::ADAPTIVE_ATTEMPT_VERSION,
+                "session_id": session_id, "duration_ms": 1234 }),
+        ];
+        for expected in cases {
+            let (_dir, runtime, mut root, client) = attempt_root::bookkeeping_fixture().await;
+            let before = runtime.accounting().expect("actual paid root").used;
+            let reply = AdaptiveRpcReply::admit(|| {
+                client.reserve_reply().map_err(|error| format!("{error:?}"))
+            })
+            .unwrap_or_else(|_| panic!("independent custody before protocol dispatch"));
+            let response = reply.json(StatusCode::OK, expected.clone());
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .expect("actual axum body")
+                .to_bytes();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).expect("same protocol wire"),
+                expected
+            );
+            let alias = body.slice(1..4);
+            drop(body);
+            let others: Vec<_> = (1..64)
+                .map(|_| {
+                    client
+                        .reserve_reply()
+                        .expect("other independent response records")
+                })
+                .collect();
+            let dispatched = std::cell::Cell::new(false);
+            let refusal = AdaptiveRpcReply::admit(|| {
+                client.reserve_reply().map_err(|error| format!("{error:?}"))
+            })
+            .map(|funding| {
+                dispatched.set(true);
+                funding.json(
+                    StatusCode::OK,
+                    serde_json::json!({"unexpected": "dispatch"}),
+                )
+            });
+            assert!(refusal.is_err());
+            assert!(
+                !dispatched.get(),
+                "full original response pool refuses before the side-effect dispatcher can execute"
+            );
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                client.reserve_reply().is_err(),
+                "transport slice still owns the actual original backing"
+            );
+            assert_eq!(
+                runtime.accounting().expect("same original charge").used,
+                before
+            );
+            drop((others, client));
+            assert!(
+                root.shutdown(Instant::now() + Duration::from_millis(120))
+                    .await
+                    .is_err(),
+                "root cannot release while actual dynamic RPC wire backing survives"
+            );
+            drop(alias);
+            root.shutdown(Instant::now() + Duration::from_secs(1))
+                .await
+                .expect("same original root resumes and closes after final backing destruction");
+            assert!(runtime
+                .accounting()
+                .expect("actual support released")
+                .attempt_support
+                .is_none());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn adaptive_rpc_refusal_body_preserves_code_and_original_transport_custody() {
+        use http_body_util::BodyExt;
+        use plurx_core::adaptive_resources::runtime::attempt_root;
+        let (_dir, _runtime, mut root, client) = attempt_root::bookkeeping_fixture().await;
+        let reply = AdaptiveRpcReply::admit(|| {
+            client.reserve_reply().map_err(|error| format!("{error:?}"))
+        })
+        .unwrap_or_else(|_| panic!("original RPC error custody"));
+        let response = reply.error(super::super::error::ApiError::typed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "original-trial-refusal",
+            "same original diagnostic",
+        ));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("actual funded error body")
+            .to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)
+                .expect("same existing wire contract"),
+            serde_json::json!({"code": "original-trial-refusal", "message": "same original diagnostic"})
+        );
+        drop(client);
+        assert!(
+            root.shutdown(Instant::now() + Duration::from_millis(120))
+                .await
+                .is_err(),
+            "error transport output retains actual original storage"
+        );
+        drop(body);
+        root.shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("original error backing actually destroyed");
+    }
+
     /// A durable route this node does not own, already outside its lease.
     async fn activate_expired_relay_route(
         state: &AppState,
@@ -1350,6 +2076,7 @@ mod tests {
 
     fn relay_start_response(session_id: &str, incarnation_id: &str) -> String {
         serde_json::to_string(&crate::http::hls::StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -1367,6 +2094,7 @@ mod tests {
             height: 720,
             encoder: "software".to_owned(),
             vod: false,
+            startup_seek_ready_ms: None,
             ladder: vec![],
             prior_kbps: None,
             delivered_dynamic_range: Some("sdr".to_owned()),
@@ -1640,6 +2368,7 @@ mod tests {
                 owner_epoch: 1,
             },
             effective_selection: crate::playback_control::EffectiveSelection {
+                audio_alternates: false,
                 candidate_id: None,
                 quality_auto: true,
                 height: 720,
@@ -1729,6 +2458,54 @@ mod tests {
         assert_ne!(recovered_generation, first_generation);
         assert!(authority.is_current(recovered_generation));
         assert!(!authority.is_current(first_generation));
+    }
+
+    #[tokio::test]
+    async fn relayed_hls_read_waits_for_owner_recovery_before_resolving_the_route() {
+        let (_app, state) = super::super::tests::test_app_with_state();
+        let _owner = tokio::spawn(
+            std::sync::Arc::clone(&state.transcode)
+                .serving_fence_loop(state.cluster.test_fence().subscribe()),
+        );
+        state.transcode.outage_owner_started().await;
+        state.cluster.test_fence().validation_set_ready(false).await;
+
+        let request = || RelayRequest {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resource: RelayResource::Status,
+            deadline_unix_ms: unix_ms().saturating_add(4_000),
+            headers: Default::default(),
+        };
+        {
+            let read = relay_authorized(&state, request());
+            tokio::pin!(read);
+            assert!(
+                futures_util::poll!(read.as_mut()).is_pending(),
+                "the relay must wait while its owner is fenced"
+            );
+            state.cluster.test_fence().validation_set_ready(true).await;
+            // The recovered owner must consult the real Store before reporting
+            // absence. The route deadline uses both standard and Tokio clocks.
+            assert_eq!(read.await.status(), StatusCode::NOT_FOUND);
+        }
+
+        state.cluster.test_fence().validation_set_ready(false).await;
+        tokio::time::pause();
+        let mut short_request = request();
+        let allowance = plurx_core::cluster::timing::media::RELAY_DEADLINE_CLOCK_SKEW_ALLOWANCE;
+        let held_budget = Duration::from_millis(250);
+        let wire_budget = allowance + held_budget;
+        short_request.deadline_unix_ms = unix_ms().saturating_add(wire_budget.as_millis() as i64);
+        let held_read = relay_authorized(&state, short_request);
+        tokio::pin!(held_read);
+        assert!(futures_util::poll!(held_read.as_mut()).is_pending());
+        // Allow for Tokio's millisecond timer rounding without allowing the
+        // held read to wait for the five-second outage grace.
+        let response = tokio::time::timeout(held_budget + Duration::from_millis(2), held_read)
+            .await
+            .expect("held read must finish within its wire budget");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(relay_error_body(response).await["code"], "serving_fenced");
     }
 
     #[tokio::test]

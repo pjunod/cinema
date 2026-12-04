@@ -298,7 +298,7 @@ segments). This works with every encoder. The other options are ruled out:
 |---|---|---|
 | Android / Android TV | `Display.getHdrCapabilities().desiredMaxLuminance` | This is the EDID "desired content max": often 0, sometimes a marketing number. Treat ≤ 0 or ≥ 5000 as unknown. The viewer can override it in settings. Re-send on display change (HDMI hot-plug on TV boxes). |
 | Web | Settings → Playback → "HDR display peak": Auto (unknown) / 400 / 600 / 1000 / 1600 / 2000 / 4000 | Browsers expose `(dynamic-range: high)` but no nits. The setting includes a PQ step-wedge pattern ("pick the highest step you can still tell apart"), because nobody knows their display's nits, and picking too high quietly brings clipping back. Stored per browser (localStorage is fine for this per-viewer convenience) and sent as `peak_source: viewer`. For a Pro/Studio Display XDR the suggested value is **1000** (sustained full-field), not the 1600 peak. |
-| Apple | not in phase 1 | EDR headroom × reference white has no fixed answer: reference white moves with the brightness slider. Apple clients take the native DV route anyway. |
+| Apple (iOS, tvOS) | Settings → Playback → "HDR display peak": Auto (unknown) / 400 / 600 / 1000 / 1600 / 2000 / 4000, added 2026-11-23 | Viewer-chosen only, sent as `peak_source: "viewer"`; Auto sends no peak. No automatic value is sent: EDR headroom × reference white has no fixed answer, because reference white moves with the brightness slider. The peak is unused on the native Dolby Vision route, but a Dolby Vision-capable device that is served an HDR10 transcode of a Dolby Vision title can still be display-targeted, and an HDR10-only display (Apple TV on an HDR10-only TV, Mac or iPad on an HDR10 monitor) is served HDR10 and gets the master grade unless the viewer picks a peak. A playback keeps the peak admitted at its first decision; a changed setting applies to the next playback. |
 
 ### Phase 2: closed-form Dolby display management (L1, L3, L2, L8)
 
@@ -343,9 +343,11 @@ evidence stay on the private `rog_hdr_dv` branch (its `CM4_CLOSED_FORM.md` and
   vertical Gaussian / derivative-of-Gaussian detail; finish and gamut clip).
   `display_target.h` calls it and prints one `display_target_frame` row per
   frame (`curve`, `trim_targets`, `detail_weight`). Method identity:
-  `dolby-closed-form-cm4-cm29-v5` (CM4 closed-form family v1; measured CM29 family v5). Earlier
+  `dolby-closed-form-cm4-cm29-v6` (CM4 closed-form family v2; measured CM29 family v5). Earlier
   versions served no trims (v1), added a fitted CM29 near-black gain (v3),
-  and applied it at absolute output intensity (v4). The helper graph remains
+  applied it at absolute output intensity (v4), and evaluated the CM4 transfer
+  functions with correctly rounded split-float helpers (v5; v6 uses table-driven
+  helpers within 1 ULP of them, checked on every float32 input). The helper graph remains
   `dv-native-master-or-closed-form-dm-v1`.
 - **CM4 creative-trim correction (2026-11-13, qualification open).**
   [Source-gamut hue labels and L8 spatial weights](CM4-TRIM-FIDELITY.md)

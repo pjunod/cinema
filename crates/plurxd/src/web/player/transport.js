@@ -88,6 +88,7 @@ function playbackChangeRecipeKey(p,targetSec,change){
     c.copyHls===undefined?!!p.copyHls:!!c.copyHls,
     c.height==null?null:c.height,
     c.candidateId||null,
+    c.splitAudio??null,
     !!c.forceReopen,
     c.previousSessionId||null,
     c.recoveryCause||null,
@@ -856,7 +857,7 @@ function closeVodForPageHide(){
     ||hasPendingPlaybackOpen(p)||preparation.active)) return;
   // Close tears down every decoder synchronously, before its keepalive
   // DELETEs. Its progress/detail refresh must not delay unload cleanup.
-  closePlayer({routeLeave:true}).catch(()=>{});
+  closePlayer({routeLeave:true,pageHide:true}).catch(()=>{});
 }
 // Attach the persistent listeners once; they read live PLAYER state each fire.
 function wirePlayer(){
@@ -1433,7 +1434,7 @@ async function seekTo(targetSec, forceReopen=false, autoHeightOverride=null, vie
     dispatchPlaybackSeekTelemetry(me,seekIntent);
     resetMediaSource(v);
     if(!live()) return;
-    const attachment=beginPlaybackMediaAttachment(me);
+    const attachment=beginPlaybackMediaAttachment(me,{sourceVideo:true});
     v.onloadedmetadata=()=>{
       if(!attachment.current()) return;
       v.onloadedmetadata=null;

@@ -846,10 +846,40 @@ pub fn validation_sqlite_bridge_rollback(conn: &Connection) -> Result<bool, Stor
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
+pub(super) fn validation_completed_union_fingerprint(
+    backend: Backend,
+    objects: &[SchemaObject],
+) -> Result<String, StoreError> {
+    // The bridge checks its historical boundary before the ordinary migrations
+    // run. Verify the later column here, then check the remaining union shape.
+    let invalid_package = || {
+        StoreError::Migration("completed lineage has an unexpected offline package layout".into())
+    };
+    let mut historical = objects.to_vec();
+    let package = historical
+        .iter_mut()
+        .find(|object| object.kind == "table" && object.name == "offline_packages")
+        .ok_or_else(invalid_package)?;
+    let mut columns = table_parts(&package.sql).ok_or_else(invalid_package)?;
+    let subtitle_index = columns
+        .iter()
+        .position(|part| part.split_whitespace().next() == Some("subtitle_cache_identity"))
+        .ok_or_else(invalid_package)?;
+    let subtitle_column = columns.remove(subtitle_index);
+    if normalized(subtitle_column) != normalized("subtitle_cache_identity TEXT") {
+        return Err(invalid_package());
+    }
+    let (prefix, _) = package.sql.split_once('(').ok_or_else(invalid_package)?;
+    let (_, suffix) = package.sql.rsplit_once(')').ok_or_else(invalid_package)?;
+    package.sql = format!("{prefix}({}){suffix}", columns.join(","));
+    verify_union(backend, &historical)?;
+    fingerprint(objects)
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
 pub fn validation_sqlite_union_fingerprint(conn: &Connection) -> Result<String, StoreError> {
     let objects = collect_sqlite(conn)?;
-    verify_union(Backend::Sqlite, &objects)?;
-    fingerprint(&objects)
+    validation_completed_union_fingerprint(Backend::Sqlite, &objects)
 }
 
 #[cfg(test)]

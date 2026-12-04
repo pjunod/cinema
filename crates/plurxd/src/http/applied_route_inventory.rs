@@ -53,6 +53,7 @@ const STORE_READS: &[(&str, &str, &str, usize)] = &[
         1,
     ),
     // Ownership and terminal proofs, reads before a mutation (stay).
+    ("http/hls/create.rs", "adopt_adaptive_origin", "Verdict", 1),
     (
         "http/hls/create.rs",
         "create_with_purpose_attempt",
@@ -134,6 +135,12 @@ const VIEW_READS: &[(&str, &str, &str, usize)] = &[
 /// Every caller of the cached lookups, which read through the view:
 /// `(file, function, method, count)`.
 const CACHED_LOOKUP_CALLERS: &[(&str, &str, &str, usize)] = &[
+    (
+        "http/hls/playlist.rs",
+        "prepared_playlist_route",
+        "media_route_resolution_before",
+        1,
+    ),
     (
         "http/hls/relay.rs",
         "relay_if_remote",

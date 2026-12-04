@@ -38,9 +38,12 @@ use crate::transport_recovery_diagnostics::{
 /// Version 2 replaced the per-cycle resource ceiling and its three zero
 /// margins with the campaign envelope comparison and its allowances. No version 1
 /// artifact was ever produced: the per-cycle contract never completed a
-/// campaign.
-pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 2;
-pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 1;
+/// campaign. Version 3 adds hiqlite's Raft stream ledger to every sample
+/// (stream sockets, stream tasks, streams in use) and each node's leader role
+/// at its baseline and sample, which the exact per-cycle checks read (role
+/// report version 2 carries the same campaign).
+pub const TRANSPORT_RECOVERY_ARTIFACT_SCHEMA_VERSION: u32 = 3;
+pub const TRANSPORT_RECOVERY_ROLE_REPORT_SCHEMA_VERSION: u32 = 2;
 pub const TRANSPORT_RECOVERY_CYCLES_PER_ROLE: u32 = 20;
 pub const TRANSPORT_RECOVERY_SMALL_IMAGE_BYTES: u64 = 88_559_616;
 pub const TRANSPORT_RECOVERY_LARGE_IMAGE_BYTES: u64 = 177_119_232;
@@ -70,30 +73,29 @@ const RESOURCE_STABLE_SAMPLES: usize = 2;
 // them. Preserve causal ordering while allowing only that quantization edge.
 const CROSS_PROCESS_TIMESTAMP_TOLERANCE_MILLIS: i64 = 2;
 const RESOURCE_BASELINE_WARMUP_CYCLES: u32 = 1;
-/// How far a node's resource *envelope* may rise between the opening and the
-/// closing half of a campaign before it is a leak.
+/// How far a resource may rise before it is a leak.
 ///
-/// The campaign does not assert that any single cycle stays under a ceiling:
-/// sockets and owned async tasks alternate between two states one recovery
-/// apart (one connection and one owned task per peer, still open when
-/// `operation_owns_work` clears), and thread counts jitter on their own with
-/// no recovery in flight. What it asserts is that the band a resource moved
-/// in over the closing half of the campaign — its lowest and its highest
-/// sample — does not sit above the band it moved in over the opening half by
-/// more than this, at either edge. A leak that starts early adds every cycle
-/// and lifts the closing floor by ten or more; a leak that starts late lifts
-/// the closing ceiling past anything the opening half showed. The drain
-/// cannot do either: it visits both of its states within a few cycles, so a
-/// window of ten or eleven samples holds both. Sockets and owned tasks get no
-/// allowance — one per-peer transport that stops being released is exactly
-/// the leak this exists to catch. Threads get two, the widest swing measured
-/// with nothing in flight (`docs/cluster/TRANSPORT-RECOVERY-RESOURCE-BASELINE.md`
-/// §3); a thread that leaks every recovery still shows as +10 at the floor,
-/// and one that leaks every third recovery as +3. One every fourth or slower
-/// hides inside the allowance.
+/// Sockets and owned async tasks outside Raft streams, and the Raft streams
+/// a live client holds, are asserted at every cycle against the warmup
+/// baseline. hiqlite's connection ledger takes the Raft client's idle pool
+/// out of the sample — it parks a socket and three tasks for up to 30 s and
+/// churns on an idle cluster (fleet measurement run 10582) — and what is left
+/// does not move between recoveries, so these get no allowance: one socket,
+/// one task or one stream left behind is the leak, at any cycle.
+///
+/// Threads jitter with no recovery in flight, so they keep the campaign
+/// envelope: the band they moved in over the closing half does not sit above
+/// the opening half's by more than two, the widest swing measured with
+/// nothing in flight (`docs/cluster/TRANSPORT-RECOVERY-RESOURCE-BASELINE.md`
+/// §3), and a rise is a leak only with the significance below. A thread
+/// leaked every recovery shows as +10 at the floor and one every third as +3;
+/// one every fourth or slower hides inside the allowance.
 const THREAD_ENVELOPE_ALLOWANCE: u64 = 2;
 const SOCKET_ENVELOPE_ALLOWANCE: u64 = 0;
 const OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE: u64 = 0;
+/// Raft streams a live client holds may not rise between samples taken in
+/// the same role.
+const RAFT_STREAMS_IN_USE_ALLOWANCE: u64 = 0;
 /// The envelope is asserted only when the closing window holds at least this
 /// many samples. The statistics above are for the twenty-cycle campaign's
 /// ten-sample closing window; a shorter smoke records and prints its envelope
@@ -101,16 +103,56 @@ const OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE: u64 = 0;
 /// same coin flip the per-cycle ceiling lost.
 const RESOURCE_ENVELOPE_WINDOW_SAMPLES: usize = 10;
 /// The closing ceiling is the fourth-highest sample of the closing window,
-/// not its highest. The floor is a resting state and one sample of it is
-/// evidence; the ceiling is whatever was still in flight when the sampler
-/// looked, and the measurement shows it is not one value (node 1's owned
-/// tasks sat at 35 on one high-side cycle and 34 on the next). A count that
-/// three samples reached and seven did not is a spike — a replacement
+/// not its highest. The ceiling is whatever was still in flight when the
+/// sampler looked, and the measurement shows it is not one value (node 1's
+/// owned tasks sat at 35 on one high-side cycle and 34 on the next). A count
+/// that three samples reached and seven did not is a spike — a replacement
 /// connection during one recovery, a slower drain on one cycle, a blocking
-/// thread that had not idled out — and a leak is not a spike: one that
-/// starts at cycle 13 puts eight samples above the opening ceiling, and one
-/// connection leaked at cycle 15 puts six.
+/// thread that had not idled out. The floor is an extreme too, and one
+/// opening sample sets it; that is why a rise of either edge is a leak only
+/// with the significance [`RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR`] asks for.
 const RESOURCE_CEILING_SUSTAINED_SAMPLES: usize = 4;
+/// An envelope that rose past its allowance is a leak only when the same
+/// node's series of that resource is also, in cycle order, significantly
+/// unlike a series with nothing changing in it: the family of the two exact
+/// tests below rejects "the cycles are exchangeable" at a significance below
+/// one in this many, each test spending half.
+///
+/// It now applies to threads only. It was built for sockets and tasks
+/// sampled raw, whose envelope edges moved with the Raft client pool: run
+/// 9084's voter campaign sampled node 1 between 23 and 44 sockets, and
+/// shuffling that run's own cycles failed the envelope alone in 78% of
+/// orderings. The connection ledger removed that noise at its source, and
+/// with it the blind spots described below for sockets and tasks; they
+/// remain the reach of this test on threads.
+///
+/// Both tests take their null from the recorded values themselves — every
+/// ordering of them equally likely — so their false-positive rate is the
+/// bound whatever the runner's noise looks like; on the shuffled 9084 series
+/// the verdict fails about one role campaign in five thousand. The envelope
+/// stays the effect size, and the allowances keep their meaning. The two
+/// tests cover the two shapes a leak takes:
+///
+/// - growth: [`upward_trend_is_significant`], a rank trend. It catches a
+///   per-cycle leak from any onset up to cycle 13 on the alternating drain, a
+///   socket every k-th recovery for k up to six, and, on 9084's own noise, a
+///   per-cycle leak on any node (node 1, the leader with the widest noise, in
+///   about seven campaigns in ten).
+/// - a step: [`step_separation_is_significant`], every sample from some cycle
+///   on above every earlier one. Ranks ignore size, so a large one-time leak
+///   on a noisy node is the trend test's blind spot; the separation test
+///   catches a +50 step at any cycle from 7 to 15 on every node of 9084, and a
+///   one-socket step held over the same cycles on a quiet node.
+///
+/// What neither catches is a step smaller than the noise — one connection
+/// leaked once on a drain that already moves by one, or a slow leak on the
+/// leader — or a step with fewer than six cycles on either side of it: one
+/// that starts in cycles 2–6 (indistinguishable from warmup settling) or in
+/// the last five. That is the reach of twenty samples of this measurement at
+/// this bound; a looser bound would widen it a cycle at a time and spend
+/// false positives to do so. Option C (§5), sampling once the transports are
+/// released, is what moves it without that trade.
+const RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR: u128 = 10_000;
 const RECOVERY_WRITE_SQL: &str =
     "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3)";
 
@@ -246,6 +288,40 @@ pub struct ProcessResourceCount {
     pub threads: u64,
     pub sockets: u64,
     pub owned_async_tasks: u64,
+    /// Of `sockets`, those held by Raft WebSocket streams, inbound and
+    /// outbound, as hiqlite's connection ledger counts them.
+    pub raft_stream_sockets: u64,
+    /// Of `owned_async_tasks`, those belonging to Raft streams.
+    pub raft_stream_async_tasks: u64,
+    /// Outbound Raft streams held by a live Raft client rather than parked in
+    /// the idle pool: the connections Raft is actually using.
+    pub raft_streams_in_use: u64,
+}
+
+impl ProcessResourceCount {
+    /// Sockets that are not Raft streams: listeners, API connections and
+    /// anything else. Nothing a recovery does should leave one behind.
+    #[must_use]
+    pub fn sockets_outside_raft_streams(&self) -> u64 {
+        self.sockets.saturating_sub(self.raft_stream_sockets)
+    }
+
+    /// Owned async tasks that do not belong to a Raft stream.
+    #[must_use]
+    pub fn async_tasks_outside_raft_streams(&self) -> u64 {
+        self.owned_async_tasks
+            .saturating_sub(self.raft_stream_async_tasks)
+    }
+
+    /// Raft-stream tasks beyond the three every open stream owns (a client's
+    /// supervisor, reader and writer; a server's handler, reader and writer).
+    /// At rest each stream task has its socket, so this is a supervisor
+    /// still reconnecting or a handler that never completed its handshake.
+    #[must_use]
+    pub fn raft_stream_tasks_beyond_three_per_stream(&self) -> u64 {
+        self.raft_stream_async_tasks
+            .saturating_sub(self.raft_stream_sockets.saturating_mul(3))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -261,7 +337,13 @@ pub struct RecoveryNodeResourceEvidence {
     pub node_id: u64,
     pub kind: RecoveryResourceNodeKind,
     pub baseline: ProcessResourceCount,
+    /// Whether this node led the database Raft when its baseline was taken.
+    pub baseline_leader: bool,
     pub post_quiescence: ProcessResourceCount,
+    /// Whether this node led the database Raft at this sample. A leader holds
+    /// every peer's replication streams and a follower none, so counts are
+    /// only comparable between samples taken in the same role.
+    pub post_quiescence_leader: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1783,7 +1865,7 @@ async fn exercise_role_campaign(
         Ok(())
     })
     .await?;
-    let mut baseline_resources: Option<Vec<(u64, ProcessResourceCount)>> = None;
+    let mut baseline_resources: Option<(Vec<(u64, ProcessResourceCount)>, u64)> = None;
     let mut cycles = Vec::with_capacity(cycles_required as usize);
 
     for cycle in 0..cycles_required.saturating_add(RESOURCE_BASELINE_WARMUP_CYCLES) {
@@ -2061,7 +2143,7 @@ async fn exercise_role_campaign(
         } else {
             Instant::now() + RECOVERY_DEADLINE
         };
-        let post_resources = observed_phase(
+        let (post_resources, post_leader) = observed_phase(
             diagnostics,
             "resource_settle",
             cycle,
@@ -2075,7 +2157,10 @@ async fn exercise_role_campaign(
             ),
         )
         .await?;
-        match baseline_resources.as_deref() {
+        match baseline_resources
+            .as_ref()
+            .map(|(baseline, _)| baseline.as_slice())
+        {
             None => println!(
                 "cluster-check: {} baseline resources {}",
                 role.label(),
@@ -2089,13 +2174,18 @@ async fn exercise_role_campaign(
             ),
         }
         if cycle == 0 {
-            baseline_resources = Some(post_resources);
+            baseline_resources = Some((post_resources, post_leader));
             continue;
         }
-        let baseline_resources = baseline_resources
-            .as_deref()
+        let (baseline_resources, baseline_leader) = baseline_resources
+            .as_ref()
             .context("resource baseline warmup did not complete")?;
-        let node_resources = collect_node_resource_evidence(baseline_resources, &post_resources)?;
+        let node_resources = collect_node_resource_evidence(
+            baseline_resources,
+            *baseline_leader,
+            &post_resources,
+            post_leader,
+        )?;
         let evidence = RecoveryCycleEvidence {
             role,
             cycle,
@@ -2131,23 +2221,47 @@ async fn exercise_role_campaign(
         role.label(),
         describe_resource_envelopes(&resource_envelopes)
     );
-    let rose = resource_envelopes_over_allowance(
+    let verdict = resource_envelope_verdict(
         &resource_envelopes,
+        &cycles,
         ResourceEnvelopeAllowances {
             threads: THREAD_ENVELOPE_ALLOWANCE,
             sockets: SOCKET_ENVELOPE_ALLOWANCE,
             owned_async_tasks: OWNED_ASYNC_TASK_ENVELOPE_ALLOWANCE,
         },
     );
-    if !rose.is_empty() {
+    if !verdict.exact_leaks.is_empty()
+        || !verdict.leaks.is_empty()
+        || !verdict.rises_within_noise.is_empty()
+    {
         for line in describe_resource_series(&cycles) {
             println!("cluster-check: {} {line}", role.label());
         }
+    }
+    for line in &verdict.role_references {
+        println!("cluster-check: {} {line}", role.label());
+    }
+    if !verdict.exact_leaks.is_empty() {
+        bail!(
+            "{} campaign leaked resources: {}",
+            role.label(),
+            verdict.exact_leaks.join("; ")
+        );
+    }
+    if !verdict.rises_within_noise.is_empty() {
+        println!(
+            "cluster-check: {} campaign resource envelope rose on a series with no \
+             significant trend or step, not a leak: {}",
+            role.label(),
+            verdict.rises_within_noise.join("; ")
+        );
+    }
+    if !verdict.leaks.is_empty() {
         if envelope_is_asserted(&resource_envelopes) {
             bail!(
                 "{} campaign leaked resources: {}",
                 role.label(),
-                rose.join("; ")
+                verdict.leaks.join("; ")
             );
         }
         println!(
@@ -2155,7 +2269,7 @@ async fn exercise_role_campaign(
              window of {} samples (the campaign asserts at {RESOURCE_ENVELOPE_WINDOW_SAMPLES}): {}",
             role.label(),
             resource_envelopes.closing_window_samples,
-            rose.join("; ")
+            verdict.leaks.join("; ")
         );
     }
 
@@ -2542,12 +2656,28 @@ async fn request_status(
     }
 }
 
+/// One node's answer to [`Request::ProcessResources`].
+#[derive(Debug)]
+struct NodeResourceSample {
+    counts: ProcessResourceCount,
+    raft_connections: Vec<hiqlite::RaftConnectionCount>,
+    raft_leader: Option<u64>,
+}
+
 async fn request_resources(
     cluster: &mut ClusterProcesses,
     node_id: u64,
-) -> Result<ProcessResourceCount> {
+) -> Result<NodeResourceSample> {
     match cluster.request(node_id, Request::ProcessResources).await? {
-        Response::ProcessResources { resources } => Ok(resources),
+        Response::ProcessResources {
+            resources,
+            raft_connections,
+            raft_leader,
+        } => Ok(NodeResourceSample {
+            counts: resources,
+            raft_connections,
+            raft_leader,
+        }),
         response => bail!("unexpected process-resource response: {response:?}"),
     }
 }
@@ -2555,12 +2685,22 @@ async fn request_resources(
 async fn request_resources_for_nodes(
     cluster: &mut ClusterProcesses,
     node_ids: &[u64],
-) -> Result<Vec<(u64, ProcessResourceCount)>> {
+) -> Result<Vec<(u64, NodeResourceSample)>> {
     let mut samples = Vec::with_capacity(node_ids.len());
     for &node_id in node_ids {
         samples.push((node_id, request_resources(cluster, node_id).await?));
     }
     Ok(samples)
+}
+
+/// The leader every sampled node agrees on, if they all name the same one
+/// and it is one of them.
+fn agreed_leader(samples: &[(u64, NodeResourceSample)]) -> Option<u64> {
+    let mut leaders = samples.iter().map(|(_, sample)| sample.raft_leader);
+    let first = leaders.next().flatten()?;
+    (leaders.all(|leader| leader == Some(first))
+        && samples.iter().any(|(node_id, _)| *node_id == first))
+    .then_some(first)
 }
 
 async fn wait_for_applied_index(
@@ -2584,26 +2724,32 @@ async fn wait_for_applied_index(
     }
 }
 
-/// Sample every node once it reports no transport work and its counts have
-/// held still for [`RESOURCE_STABLE_SAMPLES`] consecutive samples.
+/// Sample every node once the recovery's transports are released and the
+/// counts have held still for [`RESOURCE_STABLE_SAMPLES`] consecutive samples.
 ///
-/// This is a *sample*, not a verdict. It deliberately does not wait for the
-/// counts to come under any ceiling: the per-peer transports a recovery used
-/// are still open when `operation_owns_work` clears and drain tens of seconds
-/// later, so a sample lands on one side or the other of that drain, and
-/// holding the horizon open for the low side turned every high-side cycle
-/// into a sixty-second expiry. The leak question is asked once per campaign,
-/// by [`resource_envelopes_over_allowance`], where a drain cannot be mistaken
-/// for growth.
+/// Released means two facts hiqlite reports: no snapshot transport
+/// observation owns work, and every Raft stream is accounted for on both
+/// ends — each node's outbound streams to a peer, per group, equal that
+/// peer's inbound streams from it. A stream half-closed on one side never
+/// pairs up, runs the horizon out, and fails the cycle.
+///
+/// Released does not mean the Raft client's idle pool is empty: it never is.
+/// A dropped client parks its socket for up to 30 s for the next client to
+/// reuse (`vendor/hiqlite` patch 28), so an idle cluster's stream count moves
+/// by a connection or three every minute or so with no recovery in flight.
+/// That was the noise the campaign used to sample. The sample now carries
+/// the ledger's own count of those streams, and [`resource_envelope_verdict`]
+/// asserts exactly on what is left once they are taken out.
 async fn wait_for_stable_idle_resources(
     cluster: &mut ClusterProcesses,
     node_ids: &[u64],
     deadline: Instant,
     diagnostics: &RecoveryDiagnostics,
     cycle: u32,
-) -> Result<Vec<(u64, ProcessResourceCount)>> {
+) -> Result<(Vec<(u64, ProcessResourceCount)>, u64)> {
     const PHASE: &str = "stable idle resource sampling";
     let mut previous = None;
+    let mut previous_leader = None;
     let mut stable_samples = 0_usize;
     let mut waiting_on: Option<String> = None;
     loop {
@@ -2611,7 +2757,7 @@ async fn wait_for_stable_idle_resources(
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
         };
-        let (busy_nodes, current) = tokio::time::timeout(remaining, async {
+        let (busy_nodes, samples) = tokio::time::timeout(remaining, async {
             let mut busy_nodes = Vec::new();
             for &node_id in node_ids {
                 let status = request_status(cluster, node_id).await?;
@@ -2636,8 +2782,20 @@ async fn wait_for_stable_idle_resources(
                 waiting_on.as_deref().unwrap_or("its first complete sample")
             )
         })??;
-        let idle = busy_nodes.is_empty();
-        if idle && previous.as_ref() == Some(&current) {
+        // Pairing and the leader come from the same reads as the counts.
+        let unpaired_streams = unpaired_raft_streams(
+            &samples
+                .iter()
+                .map(|(node_id, sample)| (*node_id, sample.raft_connections.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let leader = agreed_leader(&samples);
+        let current = samples
+            .into_iter()
+            .map(|(node_id, sample)| (node_id, sample.counts))
+            .collect::<Vec<_>>();
+        let idle = busy_nodes.is_empty() && unpaired_streams.is_empty() && leader.is_some();
+        if idle && previous.as_ref() == Some(&current) && previous_leader == leader {
             stable_samples = stable_samples.saturating_add(1);
         } else if idle {
             stable_samples = 1;
@@ -2651,16 +2809,19 @@ async fn wait_for_stable_idle_resources(
             stable_samples,
             RESOURCE_STABLE_SAMPLES,
         )?;
-        if stable_samples >= RESOURCE_STABLE_SAMPLES {
-            return Ok(current);
+        if let (true, Some(leader)) = (stable_samples >= RESOURCE_STABLE_SAMPLES, leader) {
+            return Ok((current, leader));
         }
         waiting_on = Some(describe_resource_wait(
             &busy_nodes,
+            &unpaired_streams,
+            leader.is_none(),
             &current,
             previous.as_deref(),
             stable_samples,
         ));
         previous = Some(current);
+        previous_leader = leader;
         let remaining = match remaining_before(deadline, PHASE) {
             Ok(remaining) => remaining,
             Err(error) => return Err(annotate_resource_wait(error, waiting_on.as_deref())),
@@ -2686,8 +2847,51 @@ fn annotate_resource_wait(error: anyhow::Error, waiting_on: Option<&str>) -> any
     }
 }
 
+/// Every Raft stream that one end counts and the other does not, as
+/// `node A -> node B <group>: A outbound n, B inbound m`. Only pairs of
+/// sampled nodes are compared; a stream to a node outside `streams` has no
+/// counterpart to check.
+fn unpaired_raft_streams(streams: &[(u64, Vec<hiqlite::RaftConnectionCount>)]) -> Vec<String> {
+    use hiqlite::RaftConnectionDirection::{Inbound, Outbound, Unknown};
+    let sampled = streams
+        .iter()
+        .map(|(node_id, _)| *node_id)
+        .collect::<BTreeSet<_>>();
+    let mut ends: BTreeMap<(u64, u64, String), (u64, u64)> = BTreeMap::new();
+    for (node_id, counts) in streams {
+        for count in counts {
+            if !sampled.contains(&count.peer_node_id) {
+                continue;
+            }
+            match count.direction {
+                Outbound => {
+                    ends.entry((*node_id, count.peer_node_id, count.raft_group.clone()))
+                        .or_default()
+                        .0 += count.open;
+                }
+                Inbound => {
+                    ends.entry((count.peer_node_id, *node_id, count.raft_group.clone()))
+                        .or_default()
+                        .1 += count.open;
+                }
+                Unknown => {}
+            }
+        }
+    }
+    ends.into_iter()
+        .filter(|(_, (outbound, inbound))| outbound != inbound)
+        .map(|((from, to, group), (outbound, inbound))| {
+            format!(
+                "node {from} -> node {to} {group}: {from} outbound {outbound}, {to} inbound {inbound}"
+            )
+        })
+        .collect()
+}
+
 fn describe_resource_wait(
     busy_nodes: &[u64],
+    unpaired_streams: &[String],
+    no_agreed_leader: bool,
     current: &[(u64, ProcessResourceCount)],
     previous: Option<&[(u64, ProcessResourceCount)]>,
     stable_samples: usize,
@@ -2701,6 +2905,20 @@ fn describe_resource_wait(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+    }
+    if !unpaired_streams.is_empty() {
+        // Streams open and close every minute or so, so a mismatch between
+        // two reads is ordinary; one that outlives the horizon is a stream
+        // held open on one end only.
+        return format!(
+            "Raft streams open on one end only ({})",
+            unpaired_streams.join("; ")
+        );
+    }
+    if no_agreed_leader {
+        // A sample is read against a baseline taken in the same role, so the
+        // cluster has to agree on who leads before it is sampled.
+        return "the nodes to agree on one database Raft leader".to_owned();
     }
     let moved = previous.map(|previous| sample_movement(previous, current));
     let movement = match moved.as_deref() {
@@ -2772,8 +2990,13 @@ fn describe_resource_sample(sample: &[(u64, ProcessResourceCount)]) -> String {
         .iter()
         .map(|(node_id, counts)| {
             format!(
-                "node {node_id} {}/{}/{}",
-                counts.threads, counts.sockets, counts.owned_async_tasks
+                "node {node_id} {}/{}/{} (Raft streams {} sockets, {} tasks, {} in use)",
+                counts.threads,
+                counts.sockets,
+                counts.owned_async_tasks,
+                counts.raft_stream_sockets,
+                counts.raft_stream_async_tasks,
+                counts.raft_streams_in_use
             )
         })
         .collect::<Vec<_>>()
@@ -2836,6 +3059,11 @@ impl ResourceBand {
             floor.threads = floor.threads.min(sample.threads);
             floor.sockets = floor.sockets.min(sample.sockets);
             floor.owned_async_tasks = floor.owned_async_tasks.min(sample.owned_async_tasks);
+            floor.raft_stream_sockets = floor.raft_stream_sockets.min(sample.raft_stream_sockets);
+            floor.raft_stream_async_tasks = floor
+                .raft_stream_async_tasks
+                .min(sample.raft_stream_async_tasks);
+            floor.raft_streams_in_use = floor.raft_streams_in_use.min(sample.raft_streams_in_use);
         }
         let kth_highest = |pick: fn(&ProcessResourceCount) -> u64| {
             let mut values = samples.iter().map(pick).collect::<Vec<_>>();
@@ -2848,9 +3076,158 @@ impl ResourceBand {
                 threads: kth_highest(|sample| sample.threads),
                 sockets: kth_highest(|sample| sample.sockets),
                 owned_async_tasks: kth_highest(|sample| sample.owned_async_tasks),
+                raft_stream_sockets: kth_highest(|sample| sample.raft_stream_sockets),
+                raft_stream_async_tasks: kth_highest(|sample| sample.raft_stream_async_tasks),
+                raft_streams_in_use: kth_highest(|sample| sample.raft_streams_in_use),
             },
         })
     }
+}
+
+/// Whether `series`, in cycle order, rises across the campaign at a
+/// significance below half of `1 / RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR`.
+///
+/// The statistic is the inversion count — pairs of cycles where the earlier
+/// sample is strictly above the later one — and a rising series has few. The
+/// null hypothesis is that the cycles are exchangeable: no trend, so every
+/// distinct ordering of the recorded multiset of values is equally likely,
+/// whatever the values are. The number of orderings with exactly `k`
+/// inversions is the `q^k` coefficient of the q-multinomial coefficient of
+/// the value multiplicities (MacMahon), which is a product of Gaussian
+/// binomials. The p-value is the share of orderings with at most the observed
+/// inversions, computed exactly in integers: ties are part of the count,
+/// not approximated, and a constant series has p = 1. Campaigns are at most
+/// [`TRANSPORT_RECOVERY_CYCLES_PER_ROLE`] cycles, so the ordering count is at
+/// most 20! and the scaled comparison stays far inside `u128`.
+fn upward_trend_is_significant(series: &[u64]) -> bool {
+    let observed = series
+        .iter()
+        .enumerate()
+        .map(|(position, earlier)| {
+            series[position + 1..]
+                .iter()
+                .filter(|later| earlier > *later)
+                .count()
+        })
+        .sum::<usize>();
+    let distribution = inversion_distribution(series);
+    let orderings = distribution.iter().sum::<u128>();
+    let at_most_observed = distribution.iter().take(observed + 1).sum::<u128>();
+    at_most_observed * 2 * RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR < orderings
+}
+
+/// Whether `series`, in cycle order, steps up: from some cycle on, every
+/// sample sits above every earlier one by a margin that is improbable for an
+/// exchangeable series, at a significance below half of
+/// `1 / RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR`.
+///
+/// The statistic is the widest separation `g` = max over split points `s` of
+/// (lowest of the samples from `s` on) − (highest before `s`). A separation
+/// of `g > 0` at `s` means the last `n - s` positions hold exactly the
+/// `n - s` largest values, and that they sit `g` above the rest, so the gap
+/// between the `s`-th and `(s+1)`-th smallest recorded values is at least
+/// `g`. Under exchangeability the largest `n - s` values land in the last
+/// `n - s` positions with probability `1 / C(n, s)`, so the p-value is at
+/// most the sum of `1 / C(n, s)` over the split points whose sorted gap is at
+/// least `g` (a union bound: exact for one such gap, conservative for more).
+/// The sum is compared in integers over `lcm(1..=n+1) / (n+1)`, which every
+/// `C(n, s)` divides.
+fn step_separation_is_significant(series: &[u64]) -> bool {
+    let n = series.len();
+    let Some(separation) = (1..n)
+        .map(|split| {
+            let after = series[split..].iter().min().copied().unwrap_or(0);
+            let before = series[..split].iter().max().copied().unwrap_or(0);
+            i128::from(after) - i128::from(before)
+        })
+        .max()
+    else {
+        return false;
+    };
+    if separation <= 0 {
+        return false;
+    }
+    let mut sorted = series.to_vec();
+    sorted.sort_unstable();
+    let common = binomial_row_common_multiple(n);
+    let bound = (1..n)
+        .filter(|split| i128::from(sorted[*split]) - i128::from(sorted[split - 1]) >= separation)
+        .map(|split| common / binomial(n, split))
+        .sum::<u128>();
+    bound * 2 * RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR < common
+}
+
+fn binomial(n: usize, k: usize) -> u128 {
+    (0..k).fold(1_u128, |product, i| {
+        product * (n - i) as u128 / (i as u128 + 1)
+    })
+}
+
+/// A common multiple of every `C(n, k)`: `lcm(1..=n+1) / (n+1)`.
+fn binomial_row_common_multiple(n: usize) -> u128 {
+    fn gcd(a: u128, b: u128) -> u128 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    let lcm = (1..=n as u128 + 1).fold(1_u128, |lcm, value| lcm / gcd(lcm, value) * value);
+    lcm / (n as u128 + 1)
+}
+
+/// How many distinct orderings of `values` have each inversion count: the
+/// coefficients of the q-multinomial coefficient of the value multiplicities.
+fn inversion_distribution(values: &[u64]) -> Vec<u128> {
+    let mut multiplicities = BTreeMap::<u64, usize>::new();
+    for value in values {
+        *multiplicities.entry(*value).or_default() += 1;
+    }
+    let mut distribution = vec![1_u128];
+    let mut placed = 0_usize;
+    for count in multiplicities.into_values() {
+        placed += count;
+        distribution = multiply_polynomials(&distribution, &gaussian_binomial(placed, count));
+    }
+    distribution
+}
+
+/// The Gaussian binomial `[n choose k]_q` as coefficients, by the recurrence
+/// `[m, j] = [m-1, j-1] + q^j [m-1, j]`.
+fn gaussian_binomial(n: usize, k: usize) -> Vec<u128> {
+    // row[j] is [m choose j]_q for the current m, for j in 0..=min(m, k).
+    let mut row: Vec<Vec<u128>> = vec![vec![1]];
+    for m in 1..=n {
+        let mut next = Vec::with_capacity(m.min(k) + 1);
+        for j in 0..=m.min(k) {
+            if j == 0 || j == m {
+                next.push(vec![1]);
+                continue;
+            }
+            let left = &row[j - 1];
+            let right = &row[j];
+            let mut sum = vec![0_u128; left.len().max(right.len() + j)];
+            for (power, coefficient) in left.iter().enumerate() {
+                sum[power] += coefficient;
+            }
+            for (power, coefficient) in right.iter().enumerate() {
+                sum[power + j] += coefficient;
+            }
+            next.push(sum);
+        }
+        row = next;
+    }
+    row.swap_remove(k)
+}
+
+fn multiply_polynomials(left: &[u128], right: &[u128]) -> Vec<u128> {
+    let mut product = vec![0_u128; left.len() + right.len() - 1];
+    for (i, a) in left.iter().enumerate() {
+        for (j, b) in right.iter().enumerate() {
+            product[i + j] += a * b;
+        }
+    }
+    product
 }
 
 /// Where the opening window ends for a series of `samples` observations.
@@ -2978,69 +3355,193 @@ fn resource_envelopes(cycles: &[RecoveryCycleEvidence]) -> Result<RecoveryResour
     })
 }
 
+/// Reads one resource out of a sample.
+type ResourcePick = fn(&ProcessResourceCount) -> u64;
+
+/// The campaign's leak verdict: what rose, and which of those rises are
+/// leaks.
+#[derive(Debug, Default, Eq, PartialEq)]
+struct ResourceEnvelopeVerdict {
+    /// Rises outside Raft streams, in the Raft streams in use, or in stream
+    /// tasks beyond three per stream, at any cycle. Any entry fails the
+    /// campaign, however short: nothing here needs a window.
+    exact_leaks: Vec<String>,
+    /// Thread envelope rises whose series also rises across the campaign or
+    /// steps up. Any entry fails an asserted campaign.
+    leaks: Vec<String>,
+    /// Thread envelope rises with no significant trend or step: jitter.
+    /// Printed, never failed.
+    rises_within_noise: Vec<String>,
+    /// A node sampled in a role it did not have at the baseline: its first
+    /// sample in that role is the reference for the rest. Printed.
+    role_references: Vec<String>,
+}
+
 /// Every node and resource whose closing band sits above its opening band by
-/// more than the allowance, at either edge, named one at a time.
+/// more than the allowance, at either edge, named one at a time — and, for
+/// each, whether that node's series of the resource also rises across the
+/// campaign or steps up ([`RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR`]). A leak
+/// needs both: the envelope says by how much, the order of the cycles says it
+/// is growth or a step rather than one sample at an extreme.
 ///
 /// The single source of truth for the campaign's leak question: the run-time
 /// check and the offline validator both ask it here, so the verdict and the
 /// message it produces can never disagree about what counts as a leak.
-fn resource_envelopes_over_allowance(
+/// `envelopes` must be [`resource_envelopes`] of `cycles`, whose node order it
+/// shares.
+fn resource_envelope_verdict(
     envelopes: &RecoveryResourceEnvelopes,
+    cycles: &[RecoveryCycleEvidence],
     allowances: ResourceEnvelopeAllowances,
-) -> Vec<String> {
-    let mut over = Vec::new();
-    for node in &envelopes.nodes {
-        for (resource, opening, closing, allowance) in [
+) -> ResourceEnvelopeVerdict {
+    let mut ordered = cycles.iter().collect::<Vec<_>>();
+    ordered.sort_by_key(|cycle| cycle.cycle);
+    let mut verdict = ResourceEnvelopeVerdict::default();
+    for (position, node) in envelopes.nodes.iter().enumerate() {
+        // Exact, every cycle against the warmup baseline. With Raft streams
+        // taken out by hiqlite's ledger, nothing here moves between
+        // recoveries, so any rise is something a recovery left behind,
+        // whenever it happened, including a single connection in the last
+        // cycle.
+        let exact: [(&str, ResourcePick, u64); 4] = [
             (
-                "threads",
-                (node.opening.floor.threads, node.opening.ceiling.threads),
-                (node.closing.floor.threads, node.closing.ceiling.threads),
-                allowances.threads,
-            ),
-            (
-                "sockets",
-                (node.opening.floor.sockets, node.opening.ceiling.sockets),
-                (node.closing.floor.sockets, node.closing.ceiling.sockets),
+                "sockets outside Raft streams",
+                ProcessResourceCount::sockets_outside_raft_streams,
                 allowances.sockets,
             ),
             (
-                "owned async tasks",
-                (
-                    node.opening.floor.owned_async_tasks,
-                    node.opening.ceiling.owned_async_tasks,
-                ),
-                (
-                    node.closing.floor.owned_async_tasks,
-                    node.closing.ceiling.owned_async_tasks,
-                ),
+                "owned async tasks outside Raft streams",
+                ProcessResourceCount::async_tasks_outside_raft_streams,
                 allowances.owned_async_tasks,
             ),
-        ] {
-            for (edge, before, after) in [
-                ("floor", opening.0, closing.0),
-                ("ceiling", opening.1, closing.1),
-            ] {
+            (
+                "Raft stream tasks beyond three per stream",
+                ProcessResourceCount::raft_stream_tasks_beyond_three_per_stream,
+                allowances.owned_async_tasks,
+            ),
+            (
+                "Raft streams in use",
+                |count| count.raft_streams_in_use,
+                RAFT_STREAMS_IN_USE_ALLOWANCE,
+            ),
+        ];
+        // A leader holds every peer's replication streams and a follower none,
+        // so a sample is read against the baseline only in the role the
+        // baseline was taken in. A node first sampled in the other role makes
+        // that sample its reference in that role.
+        let first = ordered
+            .first()
+            .and_then(|cycle| cycle.node_resources.get(position));
+        let mut role_noted = false;
+        for (resource, pick, allowance) in exact {
+            let mut reference: [Option<u64>; 2] = [None, None];
+            if let Some(first) = first {
+                reference[usize::from(first.baseline_leader)] = Some(pick(&first.baseline));
+            }
+            for cycle in &ordered {
+                let Some(record) = cycle.node_resources.get(position) else {
+                    continue;
+                };
+                let role = usize::from(record.post_quiescence_leader);
+                let after = pick(&record.post_quiescence);
+                let Some(before) = reference[role] else {
+                    reference[role] = Some(after);
+                    if !role_noted {
+                        role_noted = true;
+                        verdict.role_references.push(format!(
+                            "node {} was sampled as {} at cycle {} and as {} at the baseline; \
+                             that cycle is its reference in that role",
+                            node.node_id,
+                            if record.post_quiescence_leader {
+                                "leader"
+                            } else {
+                                "follower"
+                            },
+                            cycle.cycle,
+                            if record.baseline_leader {
+                                "leader"
+                            } else {
+                                "follower"
+                            },
+                        ));
+                    }
+                    continue;
+                };
                 if after > before.saturating_add(allowance) {
-                    over.push(format!(
-                        "node {} {resource} {edge} rose {before} -> {after} (allowance {allowance})",
-                        node.node_id
+                    verdict.exact_leaks.push(format!(
+                        "node {} {resource} rose {before} -> {after} at cycle {} (allowance {allowance})",
+                        node.node_id, cycle.cycle
                     ));
                 }
             }
         }
+        // Threads jitter with no recovery in flight (pool behaviour, §2.3 of
+        // the decision record), so they keep the envelope and the exact trend
+        // and step tests.
+        let resources: [(&str, ResourcePick, u64); 1] =
+            [("threads", |count| count.threads, allowances.threads)];
+        for (resource, pick, allowance) in resources {
+            let rises = [
+                (
+                    "floor",
+                    pick(&node.opening.floor),
+                    pick(&node.closing.floor),
+                ),
+                (
+                    "ceiling",
+                    pick(&node.opening.ceiling),
+                    pick(&node.closing.ceiling),
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, before, after)| *after > before.saturating_add(allowance))
+            .map(|(edge, before, after)| {
+                format!(
+                    "node {} {resource} {edge} rose {before} -> {after} (allowance {allowance})",
+                    node.node_id
+                )
+            })
+            .collect::<Vec<_>>();
+            if rises.is_empty() {
+                continue;
+            }
+            let series = ordered
+                .iter()
+                .filter_map(|cycle| cycle.node_resources.get(position))
+                .map(|record| pick(&record.post_quiescence))
+                .collect::<Vec<_>>();
+            let shape = if upward_trend_is_significant(&series) {
+                Some("rose across the campaign")
+            } else if step_separation_is_significant(&series) {
+                Some("stepped above every earlier cycle")
+            } else {
+                None
+            };
+            if let Some(shape) = shape {
+                verdict.leaks.extend(rises.into_iter().map(|rise| {
+                    format!("{rise} and {shape} (p < 1/{RESOURCE_LEAK_SIGNIFICANCE_DENOMINATOR})")
+                }));
+            } else {
+                verdict.rises_within_noise.extend(rises);
+            }
+        }
     }
-    over
+    verdict
 }
 
 fn describe_band(band: &ResourceBand) -> String {
     format!(
-        "{}-{}/{}-{}/{}-{}",
+        "{}-{}/{}-{}/{}-{} (Raft streams {}-{} sockets, {}-{} in use)",
         band.floor.threads,
         band.ceiling.threads,
         band.floor.sockets,
         band.ceiling.sockets,
         band.floor.owned_async_tasks,
-        band.ceiling.owned_async_tasks
+        band.ceiling.owned_async_tasks,
+        band.floor.raft_stream_sockets,
+        band.ceiling.raft_stream_sockets,
+        band.floor.raft_streams_in_use,
+        band.ceiling.raft_streams_in_use
     )
 }
 
@@ -3119,12 +3620,13 @@ fn describe_resource_series(cycles: &[RecoveryCycleEvidence]) -> Vec<String> {
 }
 
 /// Record every node's sample beside the warmup baseline it will be read
-/// against. Nothing here fails a cycle: a sample above the baseline is one
-/// side of the per-peer transport drain as often as it is anything else, and
-/// the campaign's leak question is asked over all the cycles at once.
+/// against. Nothing here fails a cycle: the campaign's leak question is
+/// asked over all the cycles at once, by [`resource_envelope_verdict`].
 fn collect_node_resource_evidence(
     baselines: &[(u64, ProcessResourceCount)],
+    baseline_leader: u64,
     post_resources: &[(u64, ProcessResourceCount)],
+    post_leader: u64,
 ) -> Result<Vec<RecoveryNodeResourceEvidence>> {
     if baselines.len() != post_resources.len() {
         bail!("resource baseline and post-quiescence node counts differ");
@@ -3144,7 +3646,9 @@ fn collect_node_resource_evidence(
                 RecoveryResourceNodeKind::PersistentSourceVoter
             },
             baseline: baseline.clone(),
+            baseline_leader: *node_id == baseline_leader,
             post_quiescence: post_quiescence.clone(),
+            post_quiescence_leader: *node_id == post_leader,
         });
     }
     Ok(evidence)
@@ -3642,28 +4146,80 @@ pub(super) async fn recovery_runtime_status(client: &Client) -> Result<RecoveryR
     })
 }
 
-pub(super) fn process_resources(_client: &Client) -> Result<ProcessResourceCount> {
+/// One node's resource sample: the counts, the Raft stream ledger they were
+/// read with, and the leader the node saw.
+///
+/// The ledger and the owned-task counts are read before and after the
+/// `/proc` scan, and the scan is repeated until both reads agree, so the
+/// sockets and tasks taken out as Raft streams are the ones the scan saw: a
+/// stream opening or closing mid-scan would otherwise read as a socket
+/// outside the streams, or hide one.
+pub(super) async fn process_resources(
+    _client: &Client,
+) -> Result<(
+    ProcessResourceCount,
+    Vec<hiqlite::RaftConnectionCount>,
+    Option<u64>,
+)> {
     #[cfg(target_os = "linux")]
     {
-        let threads = u64::try_from(std::fs::read_dir("/proc/self/task")?.count())?;
-        let mut sockets = 0_u64;
-        for entry in std::fs::read_dir("/proc/self/fd")? {
-            let link = std::fs::read_link(entry?.path());
-            if link
-                .as_ref()
-                .is_ok_and(|path| path.to_string_lossy().starts_with("socket:["))
-            {
-                sockets = sockets.saturating_add(1);
+        const ATTEMPTS: usize = 8;
+        let raft_leader = _client.metrics_db().await?.current_leader;
+        let status = _client.local_snapshot_transport_status()?;
+        let ledger = |snapshot: &hiqlite::SnapshotTransportStatus| {
+            (
+                snapshot.raft_connections.clone(),
+                snapshot.owned_async_tasks,
+                snapshot.raft_connection_async_tasks,
+            )
+        };
+        for _ in 0..ATTEMPTS {
+            let before = ledger(&status.snapshot());
+            let threads = u64::try_from(std::fs::read_dir("/proc/self/task")?.count())?;
+            let mut sockets = 0_u64;
+            for entry in std::fs::read_dir("/proc/self/fd")? {
+                let link = std::fs::read_link(entry?.path());
+                if link
+                    .as_ref()
+                    .is_ok_and(|path| path.to_string_lossy().starts_with("socket:["))
+                {
+                    sockets = sockets.saturating_add(1);
+                }
             }
+            let after = ledger(&status.snapshot());
+            if before != after {
+                continue;
+            }
+            // A socket closes before its ledger entry drops; until it does,
+            // the ledger can count more than the scan saw. Read again.
+            let stream_sockets: u64 = after.0.iter().map(|stream| stream.open).sum();
+            if stream_sockets > sockets || after.2 > after.1 {
+                continue;
+            }
+            let (raft_connections, owned_async_tasks, raft_stream_async_tasks) = after;
+            let mut raft_stream_sockets = 0_u64;
+            let mut raft_streams_in_use = 0_u64;
+            for stream in &raft_connections {
+                raft_stream_sockets = raft_stream_sockets.saturating_add(stream.open);
+                if stream.direction == hiqlite::RaftConnectionDirection::Outbound {
+                    raft_streams_in_use = raft_streams_in_use
+                        .saturating_add(stream.open.saturating_sub(stream.parked));
+                }
+            }
+            return Ok((
+                ProcessResourceCount {
+                    threads,
+                    sockets,
+                    owned_async_tasks,
+                    raft_stream_sockets,
+                    raft_stream_async_tasks,
+                    raft_streams_in_use,
+                },
+                raft_connections,
+                raft_leader,
+            ));
         }
-        let owned_async_tasks = _client
-            .local_snapshot_transport_status()?
-            .owned_async_task_count();
-        Ok(ProcessResourceCount {
-            threads,
-            sockets,
-            owned_async_tasks,
-        })
+        bail!("Raft stream ledger changed during each of {ATTEMPTS} process resource scans")
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -4195,7 +4751,13 @@ fn validate_role_campaign(
         let cycle_baselines = cycle
             .node_resources
             .iter()
-            .map(|sample| (sample.node_id, sample.baseline.clone()))
+            .map(|sample| {
+                (
+                    sample.node_id,
+                    sample.baseline.clone(),
+                    sample.baseline_leader,
+                )
+            })
             .collect::<Vec<_>>();
         if established_resource_baselines
             .as_ref()
@@ -4351,15 +4913,17 @@ fn validate_campaign_resource_envelopes(
             role.label()
         );
     }
+    let verdict = resource_envelope_verdict(&recomputed, &campaign.cycles, context.allowances);
+    let mut leaks = verdict.exact_leaks;
     if context.resource_envelope_asserted {
-        let rose = resource_envelopes_over_allowance(&recomputed, context.allowances);
-        if !rose.is_empty() {
-            bail!(
-                "{} recovery campaign leaked resources: {}",
-                role.label(),
-                rose.join("; ")
-            );
-        }
+        leaks.extend(verdict.leaks);
+    }
+    if !leaks.is_empty() {
+        bail!(
+            "{} recovery campaign leaked resources: {}",
+            role.label(),
+            leaks.join("; ")
+        );
     }
     Ok(())
 }
@@ -4380,6 +4944,45 @@ fn validate_cycle_resources(cycle: &RecoveryCycleEvidence) -> Result<()> {
         };
         if sample.node_id != expected_node || sample.kind != expected_kind {
             bail!("node {expected_node} resource evidence is out of order or mislabelled");
+        }
+        for (label, counts) in [
+            ("baseline", &sample.baseline),
+            ("post-quiescence", &sample.post_quiescence),
+        ] {
+            if counts.raft_stream_sockets > counts.sockets
+                || counts.raft_stream_async_tasks > counts.owned_async_tasks
+                || counts.raft_streams_in_use > counts.raft_stream_sockets
+            {
+                bail!(
+                    "node {expected_node} {label} resources count more in Raft streams than in \
+                     the process: {counts:?}"
+                );
+            }
+        }
+    }
+    for (label, leaders) in [
+        (
+            "baseline",
+            cycle
+                .node_resources
+                .iter()
+                .filter(|sample| sample.baseline_leader)
+                .count(),
+        ),
+        (
+            "post-quiescence",
+            cycle
+                .node_resources
+                .iter()
+                .filter(|sample| sample.post_quiescence_leader)
+                .count(),
+        ),
+    ] {
+        if leaders != 1 {
+            bail!(
+                "recovery cycle {} {label} resources name {leaders} leaders",
+                cycle.cycle
+            );
         }
     }
     Ok(())

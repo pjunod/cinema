@@ -65,9 +65,18 @@ impl TranscodeManager {
         item_title: &str,
         automatic: bool,
     ) -> Option<StartInfo> {
-        let artifact = self.vod.acquire_rolling_output(production)?;
-        let manifest = artifact.manifest()?;
         let mut context = frozen.context;
+        // Retention qualifies output from the beginning. A fresh resume keeps
+        // its requested cursor, with media time still anchored at zero.
+        let start_seconds = context.start_seconds;
+        let artifact = self.vod.acquire_rolling_output(production)?;
+        // The producer completion check allows some catalog duration drift.
+        // A resume must still lie inside the complete media we actually serve.
+        if start_seconds > 0.0 && !artifact.covers_resume(start_seconds) {
+            return None;
+        }
+        let manifest = artifact.manifest()?;
+        context.media_origin_seconds = 0.0;
         context.bandwidth = Some(artifact.bandwidth()?);
         let frozen = FrozenHlsPresentation::from_rolling_artifact(
             frozen.file,
@@ -94,6 +103,8 @@ impl TranscodeManager {
             crate::delivery::Method::Transcode
         };
         let session = Arc::new(Session {
+            #[cfg(target_os = "linux")]
+            playback_lane: std::sync::Mutex::new(None),
             dir: artifact.directory.clone(),
             response_incarnation: uuid::Uuid::new_v4(),
             frozen_presentation: Some(frozen),
@@ -103,6 +114,16 @@ impl TranscodeManager {
             rolling_collection: None,
             rolling_artifact: Some(Arc::clone(&artifact)),
             copy_output_measurement: std::sync::Mutex::new(None),
+            copy_reader_task: Mutex::new(CopyReaderTask::default()),
+            #[cfg(target_os = "linux")]
+            core_copy: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_close: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_quota: std::sync::Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            core_copy_refresh_gate: Mutex::new(()),
+            selected_core_copy: false,
             actor_managed_response_publication: true,
             actor_managed_prepublication_process: false,
             actor_prepublication_producer: Arc::new(AtomicBool::new(false)),
@@ -147,7 +168,7 @@ impl TranscodeManager {
             kind,
             audio_delivery: audio.clone(),
             method,
-            start_seconds: 0.0,
+            start_seconds,
             media_origin_seconds: 0.0,
             grade,
             target_height: height,
@@ -196,16 +217,19 @@ impl TranscodeManager {
             return None;
         }
         Some(StartInfo {
+            hdr10plus_carried: false,
+            hdr10plus_generated: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             processed_dv_profile: None,
             processed_fel: None,
             degraded_processing: None,
-            processing_note: None,
             retained_output: None,
             audio_delivery: audio,
             playlist_url: format!("/api/v1/hls/{session_id}/index.m3u8"),
             session_id,
             duration_ms: file.duration_ms,
-            start_seconds: 0.0,
+            start_seconds,
             media_origin_seconds: 0.0,
             target_height: height,
             kind,

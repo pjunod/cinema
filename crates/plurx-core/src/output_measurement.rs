@@ -14,6 +14,10 @@ const MICROS: u128 = 1_000_000;
 pub struct WireDuration(u64);
 
 impl WireDuration {
+    pub fn as_micros(self) -> u64 {
+        self.0
+    }
+
     pub fn parse(text: &str) -> Option<Self> {
         let (seconds, fraction) = text.split_once('.')?;
         if seconds.is_empty()
@@ -62,6 +66,16 @@ pub struct FullOutputMeasurement {
     target_micros: u64,
     entries: Vec<(WireDuration, Option<u64>)>,
     unknown: Option<UnknownReason>,
+}
+
+impl FullOutputMeasurement {
+    /// Requested capacity retained by the reducer's per-entry facts, excluding
+    /// its inline value and allocator/process overhead.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        self.entries
+            .capacity()
+            .checked_mul(std::mem::size_of::<(WireDuration, Option<u64>)>())
+    }
 }
 
 impl FullOutputMeasurement {

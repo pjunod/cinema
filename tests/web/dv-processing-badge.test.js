@@ -57,7 +57,8 @@ test('accepted current controls adopt late processing and omission clears the sa
   Object.assign(context,{window:{},CONTROL_CLIENT_ID:'client',
     stopPlaybackControl:()=>{},playbackOwnsAttachedMedia:()=>true,
     continueStoppingPlaybackControl:()=>false,settlePlaybackControlWaiters:()=>{},
-    settlePlaybackControlAcknowledgement:()=>{}});
+    settlePlaybackControlAcknowledgement:()=>{},raisePlaybackSurface:()=>{},
+    playbackSurfaceGeneration:()=>null,clientLog:()=>{},PlaybackPolicy:{isPauseGraceExpiry:()=>false}});
   class Reporter {
     constructor(options){this.bootstrap=options.bootstrap;this.exchange=options.onExchange;}
     start(){}
@@ -72,9 +73,18 @@ test('accepted current controls adopt late processing and omission clears the sa
   p.effectiveProcessing=null;
   const reporter=context.startPlaybackControl(null,p,{generation});
   assert.ok(reporter);
-  const exchange=response=>reporter.exchange({request:{},response,capture:{owner:p.controlOwner,intentGeneration:0}});
+  const exchange=(response,error=null,intent=0)=>reporter.exchange({request:{},response,error,
+    capture:{owner:p.controlOwner,intentGeneration:intent}});
+  p.enhancement={el_kind:'fel',active:[]};
+  const pending={generation,stage:'preparing'};
+  exchange({generation,enhancement_status:pending});
+  exchange({generation});
+  assert.equal(p.enhancementStatus.stage,'preparing');
+  exchange({generation,effective_processing:{...report(),fel_contributed:false}});
+  assert.equal(p.enhancementStatus.stage,'preparing');
   exchange({generation,effective_processing:report()});
   assert.equal(badge(context).arrow,'HDR10-E');
+  assert.equal(p.enhancementStatus,null);
   exchange({generation});
   assert.equal(p.effectiveProcessing,null);
   exchange({generation,effective_processing:report()});
@@ -84,6 +94,13 @@ test('accepted current controls adopt late processing and omission clears the sa
   p.controlIntentGeneration=0;
   exchange({generation,effective_processing:{...report(),generation:'22222222-2222-4222-8222-222222222222'}});
   assert.equal(p.effectiveProcessing,null);
+  exchange({generation,enhancement_status:pending});
+  p.controlIntentGeneration=1;
+  exchange({generation},null,1);
+  assert.equal(p.enhancementStatus,null,'a fresh intent cannot inherit the old stage');
+  exchange({generation,enhancement_status:pending},null,1);
+  exchange(null,Object.assign(new Error('gone'),{status:410}),1);
+  assert.equal(p.enhancementStatus,null,'the prepared stage retires with its control session');
 });
 
 // ---- Dolby Vision enhancement pills (StartResponse.enhancement) ----------
@@ -165,7 +182,7 @@ test('every session attach replaces the enhancement; prepared swaps adopt the su
   const attach=directed.slice(start,directed.indexOf('\nfunction ',start+1));
   assert.match(attach,/t\.enhancement=playbackEnhancementFromWire\(info\.enhancement\);/);
   assert.match(fs.readFileSync(path.join(root,'player/prepared-replacement.js'),'utf8'),
-    /clearEffectiveProcessing\(p\);\n[^]*?p\.enhancement=state\.enhancement\|\|null;\n {2}p\.hls=state\.hls;/);
+    /clearEffectiveProcessing\(p,enhancesPicture\);\n[^]*?p\.enhancement=state\.enhancement\|\|null;\n {2}p\.hls=state\.hls;/);
   assert.match(fs.readFileSync(path.join(root,'player/prepared-switch-measurement.js'),'utf8'),
     /p\.enhancement=predecessor\.enhancement\|\|null;/);
 });
@@ -407,4 +424,54 @@ test('the rolling Dolby Vision report upgrades the current Profile 8.1 row and c
   assert.equal(playerEnhancementRow(p).value,'DYN');
   p.effectiveProcessing=null;
   assert.equal(playerEnhancementRow(p).value,'DYN');
+});
+
+test('a prepared Profile 8.1 successor keeps FEL, RPU and DYN once its report arrives, with no tone mapping',()=>{
+  // Production 2026-11-23: the committed successor showed FEL · RPU · DYN, then its
+  // first report collapsed the pills to FEL and added a false Tone mapping pill.
+  const context=enhancementSetup({active:['FEL','RPU','DYN'],details:[
+    {badge:'FEL',active:true,text:'FEL: full enhancement layer reconstructed into the Profile 8.1 picture'},
+    {badge:'RPU',active:true,text:'RPU: reshaping applied by the server'},
+    {badge:'DYN',active:true,text:'DYN: Dolby Vision dynamic metadata reaches the display'}]});
+  const p=context.PLAYER;
+  Object.assign(p,{deliveredRange:'dolby_vision',deliveredDvProfile:8,effectiveProcessing:null});
+  assert.deepEqual(pills(context),['FEL','RPU','DYN'],'before the first report');
+  p.effectiveProcessing={generation,hdr10_enhanced:false,profile81_reconstructed:true,fel_contributed:true,
+    applied_operations:['RepresentationNormalization','PolynomialReshape','LinearNlqResidual','RpuColorConversion',
+      'TargetMapping','MetadataAdaptation','Bt2020NclConversion','Main10Encoding','P81ContainerSignaling']};
+  assert.deepEqual(pills(context),['FEL','RPU','DYN'],'the report confirms, it does not drop');
+  assert.equal(context.playerToneMapping(p),false,'a Dolby Vision carrier is never display targeted');
+  assert.doesNotMatch(context.playerFactBadges(),/>Tone mapping<\/span>/);
+  assert.equal(context.playerEnhancementRow(p).value,'Profile 8.1 FEL');
+  p.effectiveProcessing.applied_operations=p.effectiveProcessing.applied_operations.filter(op=>op!=='PolynomialReshape');
+  assert.deepEqual(pills(context),['FEL','DYN'],'RPU follows the reshaping the report names');
+});
+
+test('a Profile 7 MEL title keeps the server MEL row when the report proves no full layer',()=>{
+  const melRow={badge:'FEL',active:false,
+    text:'MEL: minimal enhancement layer — it adds no picture detail; the Dolby grade is in the RPU'};
+  const wire={...processedEnhancement,active:['RPU','DYN'],el_kind:'mel',
+    details:[melRow,...processedEnhancement.details.slice(1)]};
+  const context=enhancementSetup(wire);
+  const p=context.PLAYER;
+  assert.equal(p.enhancement.el_kind,'mel');
+  p.effectiveProcessing={...report(),fel_contributed:false,
+    applied_operations:['PolynomialReshape','RpuColorConversion','TargetMapping',{DisplayTargetMapping:{nits:1600}}]};
+  const shown=context.playerEnhancement(p);
+  assert.deepEqual([...shown.active],['RPU','DYN']);
+  assert.equal(shown.details[0].text,melRow.text);
+  assert.doesNotMatch(context.playerFactBadges(),/>FEL</);
+  // A receipt that a full layer was composed still wins.
+  p.effectiveProcessing=report();
+  assert.match(context.playerEnhancement(p).details[0].text,/^FEL: full enhancement layer/);
+  // A prepared successor's neutral snapshot has no rows; the MEL row still
+  // comes from el_kind, never from a stale FEL sentence.
+  p.effectiveProcessing={...report(),fel_contributed:false,
+    applied_operations:['PolynomialReshape','RpuColorConversion','TargetMapping',{DisplayTargetMapping:{nits:1600}}]};
+  for(const details of [[],[{badge:'FEL',active:true,text:'FEL: full enhancement layer reconstructed into the picture'}]]){
+    p.enhancement=context.playbackEnhancementFromWire({...wire,active:[],details});
+    assert.equal(context.playerEnhancement(p).details[0].text,melRow.text);
+  }
+  // An unknown kind is not carried.
+  assert.equal(context.playbackEnhancementFromWire({...wire,el_kind:'xel'}).el_kind,null);
 });

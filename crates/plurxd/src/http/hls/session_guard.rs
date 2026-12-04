@@ -44,6 +44,11 @@ pub struct StartResponse {
     /// carries, with a detail row for each (including why one is unused).
     #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub enhancement: Option<plurx_core::playback::enhancement::PlaybackEnhancement>,
+    /// The Playback info `HDR10+ metadata` row of an HDR10+ title: whether
+    /// its dynamic metadata reached this stream, and whether the display says
+    /// it uses it. Relayed under the same gate as `enhancement`.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub hdr10plus: Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows>,
     #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
     pub effective_processing:
         Option<plurx_core::transcode::dv_processing::DvEffectiveProcessingReport>,
@@ -67,6 +72,10 @@ pub struct StartResponse {
     /// The player treats it like direct play: seek by `currentTime`, and don't
     /// arm the stall watchdog's restart — see `StartInfo::vod`.
     pub vod: bool,
+    /// Local copy attachment with an initialized, contiguous decode window at
+    /// the requested resume point. A durable replay cannot reuse this observation.
+    #[serde(default, skip_serializing_if = "Option::is_none", skip_deserializing)]
+    pub startup_seek_ready_ms: Option<i64>,
     /// The quality ladder for this source, top rung first — the rungs the
     /// menu and the Auto controller move between, so the client never
     /// hardcodes them (ADAPTIVE-QUALITY.md Phase 1).

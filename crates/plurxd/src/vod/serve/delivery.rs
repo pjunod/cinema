@@ -183,6 +183,12 @@ impl VodServe {
                 .filter_map(|(id, session)| {
                     let rendition = Arc::clone(session.live_rendition()?);
                     let snapshot = session.last_control_snapshot.as_ref();
+                    let policy_identity = session
+                        .control
+                        .lock()
+                        .ok()
+                        .and_then(|fence| fence.accepted_policy_identity())
+                        .map(|(generation, epoch, _, _)| (generation, epoch));
                     let observation = VodActivityObservation {
                         display_target: display_target_activity(&rendition),
                         processing: processing_activity(&rendition),
@@ -255,11 +261,12 @@ impl VodServe {
                             delivered_idle_ms: session.delivery.idle_for_ms(),
                         },
                         rendition,
+                        policy_identity,
                     ))
                 })
                 .collect::<Vec<_>>()
         };
-        selected.sort_by(|(left, _), (right, _)| {
+        selected.sort_by(|(left, _, _), (right, _, _)| {
             right
                 .started_unix
                 .cmp(&left.started_unix)
@@ -267,8 +274,26 @@ impl VodServe {
         });
         selected.truncate(limit);
         let mut infos = Vec::with_capacity(selected.len());
-        for (mut info, rendition) in selected {
-            // Diagnostics never queue for a producer or acquire its manifest.
+        for (mut info, rendition, policy_identity) in selected {
+            // The policy field reads bounded status publication for this
+            // selected viewer; no producer is started or lease renewed.
+            if let Some((generation, epoch)) = policy_identity {
+                if let Some(policy) = self
+                    .accepted_policy_runway(&info.id, generation, epoch)
+                    .await
+                {
+                    debug_assert_eq!(policy.generation, generation);
+                    debug_assert_eq!(policy.owner_epoch, epoch);
+                    debug_assert!(policy.accepted_sequence > 0);
+                    debug_assert!(policy.produced_frontier_ms >= 0);
+                    debug_assert!(policy.observed_at <= Instant::now());
+                    if let Some(observation) = info.observation.as_mut() {
+                        observation.policy_runway_ms =
+                            u64::try_from(policy.runway.as_millis()).ok();
+                    }
+                }
+            }
+            // Producer state remains a read of the retained local owner.
             let belief = rendition.slot.try_belief();
             let (state, hold) = if rendition.failure().is_some() {
                 ("failed", None)
@@ -879,6 +904,21 @@ impl VodServe {
         self.playlist_with_acquisition_start(session_id, None).await
     }
 
+    /// The Source subtitle slicer reads the exact owner's original picture
+    /// timeline even when the scalar playlist is private.
+    pub(crate) async fn source_subtitle_timeline(
+        &self,
+        session_id: &str,
+    ) -> Option<VodPublication<Vec<u8>>> {
+        let publication = self.session_rendition(session_id).await?;
+        Some(VodPublication {
+            result: publication
+                .result
+                .map(|(rendition, _, _)| rendition.playlist.clone()),
+            owner: publication.owner,
+        })
+    }
+
     /// This response's measured acquisition position never changes the stored
     /// attachment hint or the shared rendition. Invalid hints retain baseline.
     pub async fn playlist_with_acquisition_start(
@@ -888,6 +928,12 @@ impl VodServe {
     ) -> Option<VodPublication<Vec<u8>>> {
         let publication = self.session_rendition(session_id).await?;
         let (result, owner) = match publication.result {
+            Ok(_) if publication.owner.encoded_split_only => (
+                Err(VodError::ProducerFailed(
+                    "this VOD requires its split master playlist".into(),
+                )),
+                publication.owner,
+            ),
             Ok((rendition, _, _)) => (
                 Ok(playlist_with_acquisition_start(
                     &rendition.playlist,
@@ -923,7 +969,16 @@ impl VodServe {
         &self,
         session_id: &str,
         deadline: Instant,
-    ) -> Option<VodPublication<Option<Vec<u8>>>> {
+    ) -> Option<VodPublication<Option<plurx_core::transcode::split_master::SplitPresentation>>>
+    {
+        if let Some(split) = self.encoded_split_master(session_id).await {
+            return Some(split);
+        }
+        // A split copy is the other role-split family: one shared copy video
+        // and every soundtrack, served through the same master and children.
+        if let Some(split) = self.split_copy_master_before(session_id, deadline).await {
+            return Some(split);
+        }
         let publication = self
             .verified_continuous_family_before(session_id, deadline)
             .await?;
@@ -935,8 +990,11 @@ impl VodServe {
                 .await?;
             family
                 .family
-                .master_playlist(&family.video_budgets, family.audio_budget.as_ref())
-                .map(String::into_bytes)
+                .presentation(
+                    &family.video_budgets,
+                    family.audio_budget.as_ref(),
+                    family.audio_source.as_ref(),
+                )
                 .map(Some)
                 .map_err(|error| VodError::ProducerFailed(error.to_string()))
         }
@@ -1140,9 +1198,13 @@ impl VodServe {
                     .as_ref()
                     .map(|identity| identity.served_init.clone());
                 let Some(expected) = expected else {
+                    // An optional companion not yet observed joins later.
+                    if optional {
+                        continue;
+                    }
                     return Ok(None);
                 };
-                let Some(bytes) = read_child_init(&mut ready, &expected).await? else {
+                let Some(bytes) = read_child_init(&mut ready, &expected, deadline).await? else {
                     if optional {
                         continue;
                     }
@@ -1171,7 +1233,13 @@ impl VodServe {
             }
             let mut guards = Vec::new();
             for key in keys {
-                guards.push(self.shared.rendition_build_gate(key).lock_owned().await);
+                guards.push(
+                    self.shared
+                        .rendition_build_gate(key)
+                        .map_err(VodError::ProducerFailed)?
+                        .lock_owned()
+                        .await,
+                );
             }
             for (rendition, expected, _) in &verified {
                 if rendition.closed.load(Relaxed)
@@ -1192,6 +1260,7 @@ impl VodServe {
             }
             let mut audio = None;
             let mut audio_budget = None;
+            let mut audio_source = None;
             let mut rungs = Vec::new();
             let mut video_budgets = Vec::new();
             let fail =
@@ -1225,6 +1294,21 @@ impl VodServe {
                             || VodError::ProducerFailed("audio delivery budget missing".into()),
                         )?,
                         sustained_bps: encoding.continuous_sustained_bps(),
+                    });
+                    // The soundtrack encodes the recipe's stream, or the
+                    // source's first when the recipe names none.
+                    let streams = &rendition.recipe.file.audio_streams;
+                    let stream = match rendition.recipe.audio_index {
+                        Some(index) => streams.iter().find(|stream| stream.index == index),
+                        None => streams.first(),
+                    };
+                    audio_source = Some(plurx_core::transcode::split_master::SplitAudioSource {
+                        source_index: stream
+                            .map_or(rendition.recipe.audio_index.unwrap_or(0), |stream| {
+                                stream.index
+                            }),
+                        title: stream.and_then(|stream| stream.title.clone()),
+                        language: stream.and_then(|stream| stream.language.clone()),
                     });
                 }
             }
@@ -1308,6 +1392,7 @@ impl VodServe {
                 family,
                 video_budgets,
                 audio_budget,
+                audio_source,
                 candidates,
             }))
         }
@@ -1325,6 +1410,12 @@ impl VodServe {
         if !ChildMediaRequest::valid_identity(role, rendition_id) {
             return None;
         }
+        if let Some(split) = self
+            .encoded_split_playlist(session_id, role, rendition_id)
+            .await
+        {
+            return Some(split);
+        }
         let publication = self
             .session_media_rendition(session_id, Some(rendition_id))
             .await?;
@@ -1333,12 +1424,27 @@ impl VodServe {
             let Some(found) = publication.result? else {
                 return Ok(None);
             };
+            if role == "video"
+                && found.rendition.recipe.audio_excluded
+                && found.rendition.recipe.encoding.is_none()
+            {
+                return self.split_copy_child_playlist(&found).await;
+            }
             let Some(encoding) = found.rendition.recipe.encoding.as_ref() else {
                 return Ok(None);
             };
             if (role == "audio") != encoding.shared_audio.is_some() {
                 return Ok(None);
             }
+            // Wait for the init first: a finite init is ready only once its
+            // identity is recorded, so a not-yet-observed child waits here
+            // (or answers Pending) and is never dropped.
+            let budget = found
+                .block_budget
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let mut ready = self
+                .serve_init(&found.rendition, budget, found.delivery)
+                .await?;
             let expected = found
                 .rendition
                 .identity
@@ -1348,15 +1454,11 @@ impl VodServe {
                 .as_ref()
                 .map(|identity| identity.served_init.clone());
             let Some(expected) = expected else {
-                return Ok(None);
+                return Err(VodError::Pending {
+                    retry_after: PENDING_RETRY_AFTER,
+                });
             };
-            let budget = found
-                .block_budget
-                .min(deadline.saturating_duration_since(Instant::now()));
-            let mut ready = self
-                .serve_init(&found.rendition, budget, found.delivery)
-                .await?;
-            let Some(bytes) = read_child_init(&mut ready, &expected).await? else {
+            let Some(bytes) = read_child_init(&mut ready, &expected, deadline).await? else {
                 return Ok(None);
             };
             let mut reader = FragmentReader::new();
@@ -1399,15 +1501,10 @@ impl VodServe {
             } else {
                 None
             };
-            let playlist = if let Some(audio) = encoding.shared_audio.as_ref() {
-                plurx_core::transcode::VodSharedAudioRendition::from_verified_init(
-                    &encoding.plan,
-                    audio,
-                    &init,
-                    &found.rendition.key,
-                    &encoding.source_object_version,
-                )
-                .and_then(|audio| audio.media_playlist(&found.rendition.plan))
+            let playlist = if encoding.shared_audio.is_some() {
+                encoding
+                    .verified_soundtrack(&init, &found.rendition.key)
+                    .and_then(|audio| audio.media_playlist(&found.rendition.plan))
             } else {
                 plurx_core::transcode::VodVideoRung::from_verified_init(
                     &found.rendition.recipe.file,
@@ -1497,7 +1594,7 @@ impl VodServe {
                     object: format!("{}.m4s", entry.index),
                 };
                 let mut ready = self
-                    .child_segment_with_wait_before(session_id, &request, deadline, true)
+                    .child_segment_with_wait_before(session_id, &request, deadline, true, None)
                     .await
                     .ok_or("preparation parent disappeared")?
                     .result
@@ -1506,12 +1603,18 @@ impl VodServe {
                 if ready.len == 0 || ready.len > 16 * 1024 * 1024 {
                     return Err("preparation fragment exceeds its bounded inspection".into());
                 }
-                let mut media = Vec::new();
-                (&mut ready.file)
-                    .take(ready.len + 1)
-                    .read_to_end(&mut media)
+                let read_limit = ready.len + 1;
+                let media = ready
+                    .file
+                    .read_all_bounded(read_limit, deadline)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            "preparation fragment length changed".to_owned()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
                 if media.len() as u64 != ready.len {
                     return Err("preparation fragment length changed".into());
                 }
@@ -1532,12 +1635,14 @@ impl VodServe {
                 // waits: publication itself needs these same gates.
                 let _gate = self
                     .shared
-                    .rendition_build_gate(rendition_id)
+                    .rendition_build_gate(rendition_id)?
                     .lock_owned()
                     .await;
-                let init = super::vod_serve_serve::read_quality_artifact(
-                    &found.rendition.dir.path().join(INIT_NAME),
+                let init = super::vod_serve_serve::read_rendition_artifact(
+                    &found.rendition,
+                    None,
                     256 * 1024,
+                    deadline,
                 )
                 .await?;
                 let (verified_rung, verified_interval) = (rung.clone(), interval.clone());
@@ -1576,7 +1681,9 @@ impl VodServe {
                             object: format!("{index}.m4s"),
                         };
                         let mut ready = self
-                            .child_segment_with_wait_before(session_id, &request, deadline, true)
+                            .child_segment_with_wait_before(
+                                session_id, &request, deadline, true, None,
+                            )
                             .await
                             .ok_or("soundtrack parent disappeared")?
                             .result
@@ -1585,23 +1692,31 @@ impl VodServe {
                         if ready.len == 0 || ready.len > 16 * 1024 * 1024 {
                             return Err("soundtrack inspection is oversized".into());
                         }
-                        let mut bytes = Vec::new();
-                        (&mut ready.file)
-                            .take(ready.len + 1)
-                            .read_to_end(&mut bytes)
+                        let read_limit = ready.len + 1;
+                        let bytes = ready
+                            .file
+                            .read_all_bounded(read_limit, deadline)
                             .await
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| {
+                                if error.kind() == io::ErrorKind::InvalidData {
+                                    "soundtrack length changed".to_owned()
+                                } else {
+                                    error.to_string()
+                                }
+                            })?;
                         if bytes.len() as u64 != ready.len {
                             return Err("soundtrack length changed".into());
                         }
                         let _gate = self
                             .shared
-                            .rendition_build_gate(audio.rendition_id())
+                            .rendition_build_gate(audio.rendition_id())?
                             .lock_owned()
                             .await;
-                        let init = super::vod_serve_serve::read_quality_artifact(
-                            &soundtrack.rendition.dir.path().join(INIT_NAME),
+                        let init = super::vod_serve_serve::read_rendition_artifact(
+                            &soundtrack.rendition,
+                            None,
                             256 * 1024,
+                            deadline,
                         )
                         .await?;
                         let entry = soundtrack
@@ -1663,7 +1778,18 @@ impl VodServe {
         request: &ChildMediaRequest,
         deadline: Instant,
     ) -> Option<VodPublication<Option<SegmentReady>>> {
-        self.child_segment_with_wait_before(session_id, request, deadline, false)
+        self.child_segment_with_wait_before(session_id, request, deadline, false, None)
+            .await
+    }
+
+    pub(crate) async fn source_child_segment_before(
+        &self,
+        session_id: &str,
+        request: &ChildMediaRequest,
+        deadline: Instant,
+        custody: &crate::transcode::source_actor::resource::SourceResourceReadCustody,
+    ) -> Option<VodPublication<Option<SegmentReady>>> {
+        self.child_segment_with_wait_before(session_id, request, deadline, false, Some(custody))
             .await
     }
 
@@ -1673,8 +1799,14 @@ impl VodServe {
         request: &ChildMediaRequest,
         deadline: Instant,
         preparing: bool,
+        custody: Option<&crate::transcode::source_actor::resource::SourceResourceReadCustody>,
     ) -> Option<VodPublication<Option<SegmentReady>>> {
         let name = request.media_name()?;
+        if let Some(split) =
+            Box::pin(self.encoded_split_segment(session_id, request, deadline, custody)).await
+        {
+            return Some(split);
+        }
         let publication = self
             .session_media_rendition(session_id, Some(&request.rendition))
             .await?;
@@ -1694,21 +1826,25 @@ impl VodServe {
                 })
             }
         };
-        let compatible_role = found
-            .rendition
-            .recipe
-            .encoding
-            .as_ref()
-            .is_some_and(|encoding| {
-                if request.role == "audio" {
-                    encoding.shared_audio.is_some()
-                } else {
-                    encoding.shared_audio.is_none()
-                        && !encoding.plan.options().input_has_audio
-                        && encoding.plan.options().video_sample_envelope
-                            == plurx_core::transcode::VideoSampleEnvelope::ContinuousAvcHigh50
-                }
-            });
+        let split_video = request.role == "video"
+            && found.rendition.recipe.audio_excluded
+            && found.rendition.recipe.encoding.is_none();
+        let compatible_role = split_video
+            || found
+                .rendition
+                .recipe
+                .encoding
+                .as_ref()
+                .is_some_and(|encoding| {
+                    if request.role == "audio" {
+                        encoding.shared_audio.is_some()
+                    } else {
+                        encoding.shared_audio.is_none()
+                            && !encoding.plan.options().input_has_audio
+                            && encoding.plan.options().video_sample_envelope
+                                == plurx_core::transcode::VideoSampleEnvelope::ContinuousAvcHigh50
+                    }
+                });
         if !compatible_role {
             return Some(VodPublication {
                 result: Ok(None),
@@ -1740,7 +1876,7 @@ impl VodServe {
                 });
             }
             let result = self
-                .serve_init(&found.rendition, budget, found.delivery)
+                .serve_init_with_read_custody(&found.rendition, budget, found.delivery, custody)
                 .await;
             // Materialization can restart a producer. Recheck the actual served
             // init after opening instead of labelling regenerated bytes by URI.
@@ -1755,7 +1891,7 @@ impl VodServe {
                         .as_ref()
                         .is_some_and(|identity| identity.served_init == expected)
                     {
-                        match read_child_init(&mut ready, expected).await {
+                        match read_child_init(&mut ready, expected, deadline).await {
                             Ok(Some(_)) => {}
                             Ok(None) => {
                                 return Some(VodPublication {
@@ -1789,12 +1925,13 @@ impl VodServe {
         }
         let reader_id = &owner.media_child.as_ref()?.reader_id;
         let result = self
-            .serve_segment_for(
+            .serve_segment_for_with_read_custody(
                 &found.rendition,
                 (reader_id, session_id),
                 index,
                 budget,
                 found.delivery,
+                custody,
             )
             .await
             .and_then(|ready| {
@@ -1862,6 +1999,12 @@ impl VodServe {
             budget = budget.min(deadline.saturating_duration_since(Instant::now()));
         }
         let owner = publication.owner;
+        if owner.encoded_split_only {
+            return Some(VodPublication {
+                result: Ok(None),
+                owner,
+            });
+        }
         if let Some(artifact) = owner.retained_output.as_ref() {
             let index = if name == INIT_NAME {
                 None
@@ -1951,27 +2094,22 @@ async fn quality_inspection<T: Send + 'static>(
 }
 
 /// Validate the opened init, retaining the same descriptor for HTTP streaming.
-async fn read_child_init(
+pub(super) async fn read_child_init(
     ready: &mut SegmentReady,
     expected: &str,
-) -> Result<Option<Vec<u8>>, VodError> {
+    deadline: Instant,
+) -> Result<Option<ready_file::ReadyBytes>, VodError> {
     if ready.len > 256 * 1024 {
         return Ok(None);
     }
-    let mut bytes = Vec::new();
-    (&mut ready.file)
-        .take(256 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(VodError::Io)?;
+    let bytes = match ready.file.read_all_bounded(256 * 1024 + 1, deadline).await {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(VodError::Io(error)),
+    };
     if bytes.len() as u64 != ready.len || format!("{:x}", Sha256::digest(&bytes)) != expected {
         return Ok(None);
     }
-    ready
-        .file
-        .seek(std::io::SeekFrom::Start(0))
-        .await
-        .map_err(VodError::Io)?;
     Ok(Some(bytes))
 }
 

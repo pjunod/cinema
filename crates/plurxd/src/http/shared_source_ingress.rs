@@ -266,6 +266,15 @@ pub(super) async fn receiver_effective_body(
         );
         if !unassigned {
             let selected = entry.identity.recipe.clone();
+            if receiver_presentation::recipe_uses_split(&selected)
+                && !path.ends_with("/end")
+                && !path.ends_with("/status")
+            {
+                current_reference(state, headers, &input.reference).await?;
+                if !receiver_presentation::authenticated_receiver_split(headers) {
+                    return Err(receiver_presentation::unavailable());
+                }
+            }
             return receiver_presentation::operation_body(path, bytes, &selected);
         }
     }
@@ -276,6 +285,7 @@ pub(super) async fn receiver_effective_body(
         current.is_ok() && receiver_presentation::authenticated_receiver_dolby_vision(headers);
     let processed_upgrade =
         current.is_ok() && receiver_presentation::authenticated_receiver_processed_upgrade(headers);
+    let split = current.is_ok() && receiver_presentation::authenticated_receiver_split(headers);
     let route = state
         .store
         .lookup_source_ingress_route(
@@ -311,14 +321,18 @@ pub(super) async fn receiver_effective_body(
         if !cleanup {
             current?;
         }
-        receiver_presentation::normalize_wire_with_upgrade(
+        receiver_presentation::normalize_wire_for_receiver(
             &input.canonical_recipe,
             ready,
             dolby_vision,
             processed_upgrade,
+            split,
         )?
     };
-    if !cleanup && receiver_presentation::internal_range(&selected)? && !ready {
+    if !cleanup
+        && (receiver_presentation::internal_range(&selected)? && !ready
+            || receiver_presentation::recipe_uses_split(&selected) && !split)
+    {
         return Err(receiver_presentation::unavailable());
     }
     receiver_presentation::operation_body(path, bytes, &selected)
@@ -581,7 +595,24 @@ pub(super) async fn validate_retained_forward(
     bytes: &[u8],
     deadline: Instant,
 ) -> Result<(), ApiError> {
-    let (entry, value) = retained(state, wire)?;
+    let cleanup = path.ends_with("/end") || (path.ends_with("/status") && wire.cleanup_only);
+    let (entry, value) = match retained(state, wire) {
+        Ok(retained) => retained,
+        // Absent after a restart. End and cleanup-only Status alone may
+        // reach the owner's handler, and only when the signed authority
+        // names this node under the exact boot the durable ledger routes to
+        // and that boot is superseded; the handler settles from those rows.
+        Err(refused) => {
+            if cleanup && super::superseded::forwarded(state, wire).await.is_some() {
+                let input = input(path, bytes)?;
+                if input.reference != wire.reference || input.request_id != wire.request_id {
+                    return Err(invalid());
+                }
+                return Ok(());
+            }
+            return Err(refused);
+        }
+    };
     let input = input(path, bytes)?;
     if input.reference != entry.identity.reference || input.request_id != entry.identity.request_id
     {
@@ -629,6 +660,35 @@ pub(super) async fn apply_forward_custody(
     #[cfg(test)]
     if retained_result.is_err() {
         eprintln!("Source custody diagnostic stage=retained_authority");
+    }
+    if retained_result.is_err() {
+        // An ingress whose upstream to a dead owner process closed still
+        // holds an actual closure receipt. Its ACK settles the durable slot;
+        // Register for a superseded boot stays refused.
+        if let CustodyAction::Ack { receipt } = &custody.action {
+            if let Some(found) = super::superseded::forwarded(state, wire).await {
+                if !receipt.matches(&custody.ingress.driver) {
+                    return Err(unavailable());
+                }
+                let reg = registration(&custody.ingress)?;
+                return Ok(
+                    match super::superseded::acknowledge(
+                        state,
+                        &found,
+                        &reg,
+                        receipt.confirmation(),
+                    )
+                    .await?
+                    {
+                        SourceCustodyWrite::Applied | SourceCustodyWrite::ExactReplay => {
+                            CustodyReply::Acknowledged
+                        }
+                        SourceCustodyWrite::ReconciledClosed => CustodyReply::ReconciledClosed,
+                        SourceCustodyWrite::Refused => CustodyReply::Unresolved,
+                    },
+                );
+            }
+        }
     }
     let (entry, value) = retained_result?;
     let reg = registration(&custody.ingress)?;
@@ -706,7 +766,7 @@ pub(super) async fn execute_forward_unassigned_cleanup(
         .map_err(SourceStartFailure::response)?;
     if path.ends_with("/end") {
         let owner = entry.end(Arc::new(state.clone()));
-        if end_uses_registered_driver(state, &entry, &ingress.driver).await? {
+        if end_uses_registered_driver(state, &entry, std::slice::from_ref(&ingress.driver)).await? {
             return Err(unavailable());
         }
         return owner
@@ -952,12 +1012,9 @@ pub(super) async fn retire_custody_with_mode(
                         .media_sessions
                         .close_sharing_ingress(&slot.node_id, &request)
                         .await
-                        .map_err(|_| {
+                        .map_err(|_error| {
                             #[cfg(test)]
-                            eprintln!(
-                                "Source retirement actual close refused local={}",
-                                slot.node_id == state.node_id
-                            );
+                            eprintln!("Source retirement remote driver close refused: {_error:?}");
                             unavailable()
                         })
                 }
@@ -1048,42 +1105,97 @@ pub(super) async fn retire_custody(
     .await
 }
 
+pub(super) fn end_request_drivers(
+    state: &crate::state::AppState,
+    headers: &SourceHeaders,
+    connection: Option<&crate::SharingConnectionCancellation>,
+) -> Vec<crate::sharing_connection_custody::AcceptedDriverId> {
+    let mut drivers = Vec::with_capacity(2);
+    if let Some(ingress) = headers.forwarded_ingress() {
+        drivers.push(ingress.driver.clone());
+    }
+    if let Some(captured) = connection.and_then(|connection| {
+        state
+            .sharing
+            .accepted_drivers
+            .capture(connection, &state.node_id)
+            .ok()
+    }) {
+        drivers.push(captured.id().clone());
+    }
+    drivers
+}
+
 pub(super) async fn end_uses_registered_driver(
     state: &crate::state::AppState,
     entry: &SourceStartEntry,
-    driver: &crate::sharing_connection_custody::AcceptedDriverId,
+    drivers: &[crate::sharing_connection_custody::AcceptedDriverId],
 ) -> Result<bool, ApiError> {
     let Some(value) = actual_assignment(entry) else {
         return Ok(false);
     };
+    assignment_end_uses_registered_driver(state, &value, drivers).await
+}
+
+pub(super) async fn assignment_end_uses_registered_driver(
+    state: &crate::state::AppState,
+    value: &SourceDispatchAssignment,
+    drivers: &[crate::sharing_connection_custody::AcceptedDriverId],
+) -> Result<bool, ApiError> {
+    if drivers.is_empty() {
+        return Ok(false);
+    }
     let ledger = state
         .store
-        .source_ingress_custody(&value)
+        .source_ingress_custody(value)
         .await
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
     let same_driver = ledger.state.open().any(|slot| {
-        slot.boot_id == driver.boot_id
-            && slot.connection_id == driver.connection_id
-            && slot.driver_sequence == driver.driver_sequence
+        drivers.iter().any(|driver| {
+            slot.boot_id == driver.boot_id
+                && slot.connection_id == driver.connection_id
+                && slot.driver_sequence == driver.driver_sequence
+        })
     });
     Ok(same_driver)
+}
+
+/// Why the current ingress admission did not allow a publication. A store
+/// that could not answer, or a membership not yet observed, passes and is
+/// answered as a retry; an admission that is not there is a refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PublicationRefusal(pub(super) crate::transcode::source_actor::RefusalPersistence);
+impl PublicationRefusal {
+    pub(super) fn is_transient(self) -> bool {
+        self.0 == crate::transcode::source_actor::RefusalPersistence::Transient
+    }
+}
+impl From<PublicationRefusal> for ApiError {
+    fn from(refusal: PublicationRefusal) -> Self {
+        if refusal.is_transient() {
+            super::live_refusal_retry()
+        } else {
+            unavailable()
+        }
+    }
 }
 
 pub(super) async fn publication_allowed(
     state: &crate::state::AppState,
     value: &SourceDispatchAssignment,
-) -> Result<(), ApiError> {
+) -> Result<(), PublicationRefusal> {
+    use crate::transcode::source_actor::RefusalPersistence::{Terminal, Transient};
     let members = state.cluster.source_members().observe()
         .await
-        .map_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.members_store", error_class = "store", "Source admission refused"); unavailable() })?
-        .ok_or_else(|| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.snapshot_0", error_class = "absent", "Source admission refused"); unavailable() })?;
+        .map_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.members_store", error_class = "store", "Source admission refused"); PublicationRefusal(Transient) })?
+        .ok_or_else(|| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.snapshot_0", error_class = "absent", "Source admission refused"); PublicationRefusal(Transient) })?;
     state
         .store
         .prepare_source_ingress_admission(value, state.sharing.accepted_drivers.boot_id(), &members)
         .await
-        .map_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.admission_store", error_class = "store", "Source admission refused"); unavailable() })?
-        .ok_or_else(|| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.snapshot_1", error_class = "absent", "Source admission refused"); unavailable() })?;
+        .map_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.admission_store", error_class = "store", "Source admission refused"); PublicationRefusal(Transient) })?
+        .ok_or_else(|| { tracing::warn!(target: "plurx::sharing", stage = "source_ingress.publish.snapshot_1", error_class = "absent", "Source admission refused"); PublicationRefusal(Terminal) })?;
     Ok(())
 }
 

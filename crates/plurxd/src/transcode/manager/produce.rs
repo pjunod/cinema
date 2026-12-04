@@ -1,5 +1,37 @@
 use super::*;
 
+/// Failed fixture preparation still retains the original Core cleanup selector
+/// and application lifetime. Its caller preserves the owned fixture namespace
+/// on error; neither this diagnostic nor Drop proves native/journal closure.
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+pub(crate) struct SelectedStaticResolverTestError {
+    reason: String,
+    _cleanup:
+        Option<plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeCleanup>,
+    _application:
+        Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteApplicationLease>,
+}
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+impl std::fmt::Debug for SelectedStaticResolverTestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedStaticResolverTestError")
+            .field("reason", &self.reason)
+            .field("original_custody_retained", &self._cleanup.is_some())
+            .finish()
+    }
+}
+#[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+impl SelectedStaticResolverTestError {
+    fn before_owner(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            _cleanup: None,
+            _application: None,
+        }
+    }
+}
+
 impl TranscodeManager {
     /// The claimed worker distinguishes a proved missing/changed row from a
     /// Store failure. The latter must remain retryable, not terminal authority.
@@ -162,7 +194,124 @@ impl TranscodeManager {
             .await?
             .ok_or("encoded plan unavailable".to_owned())
     }
-    fn encoded_output_intent(
+    /// Fixture counterpart of the selected static worker's actual P factory.
+    /// The generic test resolver above intentionally retains legacy admission.
+    /// Return the SAME cleanup and application lease alongside the Encoding:
+    /// the caller drops rich aliases before retiring M, after this frame leaves.
+    #[cfg(all(test, target_os = "linux", feature = "cluster-integration-tests"))]
+    pub(crate) async fn resolve_selected_static_output_test(
+        &self,
+        request: &SessionRequest,
+        file: &plurx_core::domain::MediaFile,
+        planning: Arc<plurx_core::store::PlaybackPlanningSnapshot>,
+        source_object_version: String,
+        coordinator_frame_bytes: usize,
+        deadline: Instant,
+    ) -> Result<
+        (
+            Arc<crate::vodencode::Encoding>,
+            plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningProbeCleanup,
+            plurx_core::adaptive_resources::runtime::finite_vod::FiniteApplicationLease,
+        ),
+        SelectedStaticResolverTestError,
+    > {
+        if coordinator_frame_bytes == 0 {
+            return Err(SelectedStaticResolverTestError::before_owner(
+                "unmeasured selected fixture coordinator",
+            ));
+        }
+        let runtime = self.resource_runtime.as_ref().ok_or_else(|| {
+            SelectedStaticResolverTestError::before_owner("selected fixture needs original runtime")
+        })?;
+        // Count actual retained request/snapshot capacities, original native
+        // coordinator frame and the EXISTING checked P-to-recipe allowance.
+        let application_bytes = (|| -> Option<usize> {
+            coordinator_frame_bytes
+                .checked_add(std::mem::size_of::<SessionRequest>())?
+                .checked_add(request.selected_finite_requested_heap_bytes()?)?
+                .checked_add(super::adaptive_attempts::retained_planning_snapshot_bytes(
+                    request, &planning,
+                )?)?
+                .checked_add(source_object_version.capacity())?
+                .checked_add(super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES)
+        })()
+        .ok_or_else(|| {
+            SelectedStaticResolverTestError::before_owner(
+                "selected fixture application capacity overflow",
+            )
+        })?;
+        runtime
+            .refresh_admission_capacity(deadline)
+            .await
+            .map_err(|error| {
+                SelectedStaticResolverTestError::before_owner(format!(
+                    "actual selected fixture P capacity: {error:?}"
+                ))
+            })?;
+        let probe = super::adaptive_attempts::fixed_planning_request(
+            self,
+            &planning,
+            &source_object_version,
+            application_bytes,
+        )
+        .map_err(SelectedStaticResolverTestError::before_owner)?;
+        // Synchronous registration in the original Core book precedes every
+        // source/parser/engine await. No test DTO or legacy permit stands in.
+        let mut owner = runtime
+            .prepare_fixed_planning_probe(probe, deadline)
+            .map_err(|error| SelectedStaticResolverTestError::before_owner(error.to_string()))?;
+        let application = match owner.take_application_lease(application_bytes) {
+            Ok(application) => application,
+            Err(error) => {
+                return Err(SelectedStaticResolverTestError {
+                    reason: error.to_string(),
+                    _cleanup: Some(owner.into_cleanup()),
+                    _application: None,
+                })
+            }
+        };
+        let result = async {
+            owner
+                .prepare_inputs(deadline)
+                .await
+                .map_err(|error| error.to_string())?;
+            let report = owner
+                .collect_and_refine(deadline)
+                .await
+                .map_err(|error| error.to_string())?;
+            if report.source_object_version() != source_object_version {
+                return Err("selected fixture original source changed".to_owned());
+            }
+            let encoding = self
+                .resolve_adaptive_encoding_from_probe(request, file, &planning, report, None)
+                .await?;
+            let requested = encoding
+                .requested_heap_bytes()
+                .ok_or("selected fixture recipe capacity overflow")?;
+            if requested > super::adaptive_attempts::PLANNING_TO_R_HANDOFF_BYTES {
+                return Err(
+                    "selected fixture recipe exceeds original P-to-recipe allowance".to_owned(),
+                );
+            }
+            owner
+                .finish_native(deadline)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(encoding)
+        }
+        .await;
+        let cleanup = owner.into_cleanup();
+        match result {
+            Ok(encoding) => Ok((encoding, cleanup, application)),
+            Err(reason) => Err(SelectedStaticResolverTestError {
+                reason,
+                _cleanup: Some(cleanup),
+                _application: Some(application),
+            }),
+        }
+    }
+
+    pub(crate) fn encoded_output_intent(
         &self,
         request: &SessionRequest,
         encoding: &crate::vodencode::Encoding,
@@ -246,7 +395,7 @@ impl TranscodeManager {
             return Err("encoded intent unavailable".to_owned());
         }
         let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
-        if !source.unchanged() || source.object_version() != encoding.source_object_version {
+        if !source.unchanged().await || source.object_version() != encoding.source_object_version {
             return Err("encoded source changed before queue publication".to_owned());
         }
         // Allocation budget, never measured wire cost. Actual writes remain
@@ -381,6 +530,9 @@ impl TranscodeManager {
         };
         let file = &resolved_file;
         let mut request = SessionRequest {
+            split_audio: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             source_telemetry: None,
             dv_processing_destination: None,
             retain_output: None,
@@ -391,6 +543,7 @@ impl TranscodeManager {
             finite_bitrate_limit_bps: None,
             quality_catalog: None,
             candidate_context: None,
+            accepted_processed_ask: None,
             file_id,
             playback_id: String::new(),
             request_id: None,
@@ -429,6 +582,43 @@ impl TranscodeManager {
             != Some(intent.target_node_id.as_str())
         {
             return Err(PreparationError::Fail("claimed_target_mismatch"));
+        }
+        #[cfg(target_os = "linux")]
+        if self.uses_selected_static_intent(file, &intent) {
+            // The compiler measures this exact async continuation before it
+            // is polled. Its original frame is charged with P rather than
+            // guessed from a Store wire size.
+            let frame_bytes = {
+                let future = self.produce_selected_static_job(
+                    &mut request,
+                    candidate_catalog.as_ref(),
+                    file,
+                    job,
+                    &fence,
+                    &intent,
+                    &policy_generation,
+                    &source_object_version,
+                    scratch_bytes,
+                    deadline,
+                    0,
+                );
+                std::mem::size_of_val(&future)
+            };
+            return self
+                .produce_selected_static_job(
+                    &mut request,
+                    candidate_catalog.as_ref(),
+                    file,
+                    job,
+                    &fence,
+                    &intent,
+                    &policy_generation,
+                    &source_object_version,
+                    scratch_bytes,
+                    deadline,
+                    frame_bytes,
+                )
+                .await;
         }
         if expected.is_some() {
             if !self
@@ -477,6 +667,7 @@ impl TranscodeManager {
             .vod
             .prepare_encoded_output(
                 crate::vodserve::VodRecipeRequest {
+                    split_soundtracks: Vec::new(),
                     admission_priority: crate::admission::Priority::Background,
                     root_admission: None,
                     soundtrack: None,
@@ -573,7 +764,7 @@ impl TranscodeManager {
                 != plurx_core::playback::audio::resolve_audio(
                     selected_audio,
                     &claim.profile(),
-                    plurx_core::playback::audio::AudioRoute::Progressive,
+                    claim.muxed_copy_route(),
                     file.audio_offset_ms,
                 )
         {
@@ -613,6 +804,7 @@ impl TranscodeManager {
             Some(&executable.digest),
             Some(&engine.digest),
             (width, height),
+            Some(&audio_delivery),
         );
         if context.is_some_and(|context| {
             actual != context.recipe_digest
@@ -622,7 +814,7 @@ impl TranscodeManager {
         }) {
             return Ok(None);
         }
-        if !source.unchanged() {
+        if !source.unchanged().await {
             return Ok(None);
         }
         let cap = u64::try_from(file.size)
@@ -792,8 +984,15 @@ impl TranscodeManager {
         if !self.fragment_worker_idle(admission) {
             return Err(PreparationError::Yield("owner_busy"));
         }
+        let original_claim = job
+            .token
+            .as_ref()
+            .ok_or(PreparationError::Fail("copy_claim_token_missing"))?;
+        if fence.snapshot_for_claim(original_claim).await.is_none() {
+            return Err(PreparationError::Yield("lease_lost"));
+        }
         let source = crate::fragment_index_cluster::open_source_fence(file, None).await?;
-        if !source.unchanged() || source.object_version() != source_object_version {
+        if !source.unchanged().await || source.object_version() != source_object_version {
             if !manual {
                 return Ok(Self::stop_unverifiable_candidate(&fence).await?);
             }
@@ -814,7 +1013,7 @@ impl TranscodeManager {
         let audio = plurx_core::playback::audio::resolve_audio(
             selected_audio,
             &claim.profile(),
-            plurx_core::playback::audio::AudioRoute::Progressive,
+            claim.muxed_copy_route(),
             intent.audio_offset_ms,
         );
         if audio != intent.audio_delivery {
@@ -862,8 +1061,12 @@ impl TranscodeManager {
             Some(&executable.digest),
             Some(&engine.digest),
             (intent.width, intent.height),
+            Some(&audio),
         );
         let mut request = SessionRequest {
+            split_audio: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             source_telemetry: None,
             dv_processing_destination: None,
             retain_output: None,
@@ -874,6 +1077,7 @@ impl TranscodeManager {
             finite_bitrate_limit_bps: None,
             quality_catalog: None,
             candidate_context: None,
+            accepted_processed_ask: None,
             file_id: file.id,
             playback_id: String::new(),
             request_id: None,
@@ -944,6 +1148,7 @@ impl TranscodeManager {
             .await?
             .ok_or(PreparationError::Fail("vod_policy_unavailable"))?;
         let prepared_request = crate::vodserve::VodRecipeRequest {
+            split_soundtracks: Vec::new(),
             admission_priority: crate::admission::Priority::Background,
             root_admission: None,
             soundtrack: None,
@@ -983,7 +1188,7 @@ impl TranscodeManager {
                 || self.fragment_worker_idle(admission),
             )
             .await?;
-        if !source.unchanged() {
+        if !source.unchanged().await {
             return Err(PreparationError::Stop("source_changed"));
         }
         if !self.fragment_worker_idle(admission) {
@@ -1083,18 +1288,6 @@ impl TranscodeManager {
         publication_fence: Option<PublicationFence>,
         pretranscode_fence: Option<PretranscodeFence>,
     ) -> Result<PretranscodeProduceOutcome, String> {
-        // This scope retains the operation registration until the future is
-        // destroyed. File Arc clones in detached collectors remain separately
-        // owned capabilities; the completion actor closes its last original.
-        let _source_operation = match (
-            crate::background_jobs::source_budget(),
-            bound_source.as_ref(),
-        ) {
-            (Some(budget), Some(source)) => {
-                budget.enroll_preparation(Arc::clone(&source.handle))?
-            }
-            _ => None,
-        };
         if cancelled.is_cancelled() {
             return Ok(PretranscodeProduceOutcome::Yielded("ownership_lost"));
         }
@@ -1455,10 +1648,10 @@ impl TranscodeManager {
                     .iter()
                     .find(|stream| stream.index == index)
                     .ok_or_else(|| "offline subtitle track disappeared".to_owned())?;
-                Some(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
+                Some(
+                    plurx_core::transcode::SubtitleBurn::for_codec(index, &stream.codec)
+                        .map_err(|refusal| refusal.to_string())?,
+                )
             }
             OfflineSubtitle::None | OfflineSubtitle::Native(_) => None,
         };
@@ -3248,15 +3441,6 @@ impl TranscodeManager {
                 .map_err(|error| error.to_string())?;
             match registered {
                 BackgroundSourceRegistration::Registered(token) => {
-                    if crate::source_custody::activate_background_with_journal(
-                        &self.store,
-                        token.clone(),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        return Err("offline source custody activation was not acknowledged".into());
-                    }
                     let budget = crate::background_jobs::SourceReadBudget::from_existing_custody(
                         Arc::clone(&self.store),
                         &token,

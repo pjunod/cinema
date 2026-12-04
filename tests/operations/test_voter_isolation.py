@@ -22,6 +22,8 @@ from pathlib import Path
 import sys
 import unittest
 
+from validation import runner_fleet
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -216,21 +218,23 @@ class VoterBuildTests(unittest.TestCase):
 
 
 class NonvoterHeavyBoundsTests(unittest.TestCase):
-    WORKFLOWS = (".github/workflows/ci.yml", ".github/workflows/effort-ci.yml",
-                 ".github/workflows/main-fast-lane.yml")
+    WORKFLOWS = (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
+                 ".forgejo/workflows/main-fast-lane.yml")
     ROUTE = "[ci-nonvoter-heavy-amd64]"
     # Jobs whose container the workflow bounds run on the two-carrier
     # compile pool; host-mode and publishing jobs stay on the heavy host.
     COMPILE_ROUTE = "[ci-nonvoter-compile-amd64]"
-    COMPILE_JOBS = frozenset({"rust_compile", "cluster_daemon", "probe", "rust_units_archive",
+    COMPILE_JOBS = frozenset({"check", "rust_compile", "cluster_daemon", "probe", "rust_units_archive",
                               "rust_units_baseline"})
+    PARTITION_ROUTES = [("ci-nonvoter-heavy-amd64",),
+                        ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64")]
     # Jobs that size Cargo from their verified container instead of pinning
     # CARGO_BUILD_JOBS=1 (docs/ci/RUST-GATE-IMAGE.md).
-    SIZED_JOBS = frozenset({(".github/workflows/main-fast-lane.yml", "rust_compile"),
-                            (".github/workflows/effort-ci.yml", "rust_compile"),
-                            (".github/workflows/rust-gate-image.yml", "probe"),
-                            (".github/workflows/rust-units.yml", "rust_units_archive"),
-                            (".github/workflows/rust-units.yml", "rust_units_baseline")})
+    SIZED_JOBS = frozenset({(".forgejo/workflows/main-fast-lane.yml", "rust_compile"),
+                            (".forgejo/workflows/effort-ci.yml", "rust_compile"),
+                            (".forgejo/workflows/rust-gate-image.yml", "probe"),
+                            (".forgejo/workflows/rust-units.yml", "rust_units_archive"),
+                            (".forgejo/workflows/rust-units.yml", "rust_units_baseline")})
     CAPS = {"--memory": "20g", "--memory-swap": "20g", "--cpus": "4",
             "--cpuset-cpus": "0-3", "--pids-limit": "4096"}
     EFFECTIVE = {"memory.max": "21474836480", "memory.swap.max": "0",
@@ -247,22 +251,22 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         jobs = [(path, "rust_compile", self.job(path, "rust_compile")) for path in self.WORKFLOWS]
         jobs.extend((self.WORKFLOWS[0], name, self.job(self.WORKFLOWS[0], name))
                     for name in ("check", "package_smoke", "cluster_wal", "cluster_daemon", "web_layout", "vod_web"))
-        jobs.extend((".github/workflows/validation-nightly.yml", name,
-                     self.job(".github/workflows/validation-nightly.yml", name))
+        jobs.extend((".forgejo/workflows/validation-nightly.yml", name,
+                     self.job(".forgejo/workflows/validation-nightly.yml", name))
                     for name in ("deep-validation", "mutation"))
-        jobs.append((".github/workflows/publish-release.yml", "image",
-                     self.job(".github/workflows/publish-release.yml", "image")))
+        jobs.append((".forgejo/workflows/publish-release.yml", "image",
+                     self.job(".forgejo/workflows/publish-release.yml", "image")))
         jobs.append((self.WORKFLOWS[0], "publish_main", self.job(self.WORKFLOWS[0], "publish_main")))
-        jobs.append((".github/workflows/media-runtime.yml", "platform",
-                     self.job(".github/workflows/media-runtime.yml", "platform")))
+        jobs.append((".forgejo/workflows/media-runtime.yml", "platform",
+                     self.job(".forgejo/workflows/media-runtime.yml", "platform")))
         jobs.append((self.WORKFLOWS[2], "worker_control_proof",
                      self.job(self.WORKFLOWS[2], "worker_control_proof")))
-        jobs.append((".github/workflows/rust-gate-image.yml", "probe",
-                     self.job(".github/workflows/rust-gate-image.yml", "probe")))
+        jobs.append((".forgejo/workflows/rust-gate-image.yml", "probe",
+                     self.job(".forgejo/workflows/rust-gate-image.yml", "probe")))
         # The PR-time Rust unit stage compiles its archive and its merge-base
         # check on the same bounded compile pool.
-        jobs.extend((".github/workflows/rust-units.yml", name,
-                     self.job(".github/workflows/rust-units.yml", name))
+        jobs.extend((".forgejo/workflows/rust-units.yml", name,
+                     self.job(".forgejo/workflows/rust-units.yml", name))
                     for name in ("rust_units_archive", "rust_units_baseline"))
         return jobs
 
@@ -319,7 +323,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         # The pool spans two hosts, so its only resource bound is the job's own
         # container; a host-mode job on this label would escape it.
         found = set()
-        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for path in sorted((ROOT / ".forgejo/workflows").glob("*.yml")):
             text = path.read_text()
             for match in re.finditer(r"(?ms)^  ([A-Za-z0-9_-]+):\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)", text):
                 name, block = match.groups()
@@ -328,7 +332,10 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                     continue
                 found.add((path.name, name))
                 with self.subTest(workflow=path.name, job=name):
-                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
+                    if (path.name, name) == ("ci.yml", "check"):
+                        self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
+                    else:
+                        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [self.COMPILE_ROUTE])
                     self.assertIn("    container:\n", header)
                     self.assert_bounded_container_options(
                         header, daemon_identity_mounts=(path.name, name) == ("ci.yml", "cluster_daemon")
@@ -344,15 +351,20 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 if name in {"package_smoke", "image", "platform"}:
                     self.assertIn("runs_on: '[\"ci-nonvoter-heavy-amd64\"]'", header)
                 else:
-                    expected_route = ("[incus, ci-nonvoter-heavy-amd64]" if name in {"deep-validation", "mutation"}
-                                      else self.COMPILE_ROUTE if name in self.COMPILE_JOBS else self.ROUTE)
-                    self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
+                    if (path, name) == (self.WORKFLOWS[0], "check"):
+                        self.assertEqual(runner_fleet.self_hosted_label_sets(header), self.PARTITION_ROUTES)
+                    else:
+                        expected_route = ("[incus, ci-nonvoter-heavy-amd64]"
+                                          if name in {"deep-validation", "mutation"}
+                                          else self.COMPILE_ROUTE if name in self.COMPILE_JOBS else self.ROUTE)
+                        self.assertEqual(re.findall(r"(?m)^    runs-on: (.+)$", header), [expected_route])
                     if "    container:\n" in header:
                         self.assert_bounded_container_options(
                             header, daemon_identity_mounts=(path, name) == (self.WORKFLOWS[0], "cluster_daemon")
                         )
                     else:
-                        self.assertIn(name, {"cluster_wal", "deep-validation", "mutation", "publish_main", "worker_control_proof"})
+                        self.assertIn(name, {"cluster_wal", "deep-validation", "mutation",
+                                             "publish_main"})
                     if (path, name) in self.SIZED_JOBS:
                         self.assertNotIn("CARGO_BUILD_JOBS:", header)
                         self.assertIn("      - name: Size Cargo parallelism from the container's limits\n"
@@ -414,14 +426,14 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
 
     def test_store_routes_exclude_legacy_voter_labels_and_preserve_two_shards(self):
         from validation.runner_fleet import eligible, self_hosted_label_sets
-        jobs = ((".github/workflows/ci.yml", "cluster_store_legacy"),
-                (".github/workflows/store-shards.yml", "shard"),
-                (".github/workflows/cluster-store-backstop.yml", "cluster-store-backstop"),
-                (".github/workflows/ci.yml", "cluster_topology"),
-                (".github/workflows/ci.yml", "cluster_transport_recovery_contracts"),
-                (".github/workflows/ci.yml", "cluster_transport_recovery_voter"),
-                (".github/workflows/ci.yml", "cluster_transport_recovery_learner"),
-                (".github/workflows/ci.yml", "cluster_transport_recovery"))
+        jobs = ((".forgejo/workflows/ci.yml", "cluster_store_legacy"),
+                (".forgejo/workflows/store-shards.yml", "shard"),
+                (".forgejo/workflows/cluster-store-backstop.yml", "cluster-store-backstop"),
+                (".forgejo/workflows/ci.yml", "cluster_topology"),
+                (".forgejo/workflows/ci.yml", "cluster_transport_recovery_contracts"),
+                (".forgejo/workflows/ci.yml", "cluster_transport_recovery_voter"),
+                (".forgejo/workflows/ci.yml", "cluster_transport_recovery_learner"),
+                (".forgejo/workflows/ci.yml", "cluster_transport_recovery"))
         legacy = {"self-hosted", "Linux", "X64", "lab", "incus", "baremetal", "ci-store"}
         for path, name in jobs:
             with self.subTest(workflow=path, job=name):
@@ -431,7 +443,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
                 self.assertNotIn("ci-store", selectors[0])
                 self.assertFalse(eligible(legacy, selectors[0]))
                 self.assertEqual(selectors[0], ("ci-nonvoter-store",))
-        shards = self.job(".github/workflows/store-shards.yml", "shard")
+        shards = self.job(".forgejo/workflows/store-shards.yml", "shard")
         self.assertEqual(re.findall(r'(?m)^      SHARD_COUNT: "(\d+)"$', shards), ["2"])
         self.assertEqual(re.findall(r"(?m)^        shard_index: \[(.+)\]$", shards), ["0, 1"])
 
@@ -471,7 +483,7 @@ class NonvoterHeavyBoundsTests(unittest.TestCase):
         self.assertIn("runtime", dependent)
         self.assertIn("default-runtime", dependent)
         checked = 0
-        for workflow in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for workflow in sorted((ROOT / ".forgejo" / "workflows").glob("*.yml")):
             steps = re.split(r"(?m)^\s+- (?:name|uses):", workflow.read_text())
             for step in steps:
                 named = re.search(r"(?m)^\s+file: ['\"]?(?:\./)?(?:release-source/)?Dockerfile['\"]?\s*$", step)
@@ -540,7 +552,7 @@ class AmdPackageBuilderGuardTests(unittest.TestCase):
                   "Last Activity: 2026-11-09\n\nNodes:\nName: plurx-fixture-runner0\n"
                   "Endpoint: unix:///var/run/docker.sock\nDriver: node-detail\n")
 
-    WORKFLOW = ".github/workflows/ci.yml"
+    WORKFLOW = ".forgejo/workflows/ci.yml"
     GUARD_NAME = "Bound the AMD package builder before compilation"
 
     def guard(self, *, inspection=None, builder=None, name=None, caps=None, buildx_status=0):
@@ -646,17 +658,17 @@ class AmdPackageBuilderGuardTests(unittest.TestCase):
                 self.assertEqual(calls[-1], ["inspect", "--format", self.CAP_FORMAT, self.CONTAINER])
 
 class AmdPublisherBuilderGuardTests(AmdPackageBuilderGuardTests):
-    WORKFLOW = ".github/workflows/publish-release.yml"
+    WORKFLOW = ".forgejo/workflows/publish-release.yml"
     GUARD_NAME = "Bound the AMD publisher builder before compilation"
 
 
 class AmdMediaRuntimeBuilderGuardTests(AmdPackageBuilderGuardTests):
-    WORKFLOW = ".github/workflows/media-runtime.yml"
+    WORKFLOW = ".forgejo/workflows/media-runtime.yml"
     GUARD_NAME = "Bound the AMD media builder before compilation"
 
 
 class MainPublisherBuilderGuardTests(AmdPackageBuilderGuardTests):
-    WORKFLOW = ".github/workflows/ci.yml"
+    WORKFLOW = ".forgejo/workflows/ci.yml"
     GUARD_NAME = "Bound the main publisher builder before compilation"
 
 

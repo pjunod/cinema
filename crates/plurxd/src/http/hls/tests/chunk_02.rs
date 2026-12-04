@@ -1,4 +1,3 @@
-
 #[test]
 fn public_playback_ids_and_segment_ranges_are_bounded() {
     assert!(valid_playback_id("player-a"));
@@ -1938,26 +1937,40 @@ mod seek_coalescing {
         let (fixture, file) = cold_windowed_fixture(dir.path(), memo_session).await;
         let source = Arc::new(WindowFixtureSubtitleSource::counting());
         crate::subtitles::remember_whole_track_failure_for_test(
-            &fixture.state.subs_dir, &file, 0, "the source could not be read",
+            &fixture.state.subs_dir,
+            &file,
+            0,
+            "the source could not be read",
             Duration::from_secs(90),
-        ).await;
-        fixture.store.put_setting("playback.subtitle_not_ready_503", "1")
-            .await.expect("retained historical choice");
+        )
+        .await;
+        fixture
+            .store
+            .put_setting("playback.subtitle_not_ready_503", "1")
+            .await
+            .expect("retained historical choice");
         let response = subtitle_segment(&fixture.state, memo_session, 1, source.as_ref()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().get(header::RETRY_AFTER).is_none());
         assert_eq!(
-            response.into_body().collect().await.expect("empty body")
-                .to_bytes().as_ref(),
+            response
+                .into_body()
+                .collect()
+                .await
+                .expect("empty body")
+                .to_bytes()
+                .as_ref(),
             b"WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:5400000,LOCAL:00:00:00.000\n\n"
         );
-        assert_eq!(crate::subtitles::sidecar_state(&fixture.state.subs_dir, &file, 0).await,
+        assert_eq!(
+            crate::subtitles::sidecar_state(&fixture.state.subs_dir, &file, 0).await,
             crate::subtitles::SidecarState::Failed,
-            "transport success must not erase the failure observed by control");
+            "transport success must not erase the failure observed by control"
+        );
         crate::subtitles::release_session_window(memo_session).await;
-        crate::subtitles::forget_whole_track_failure_for_test(&fixture.state.subs_dir, &file, 0).await;
+        crate::subtitles::forget_whole_track_failure_for_test(&fixture.state.subs_dir, &file, 0)
+            .await;
     }
-
 }
 
 #[tokio::test]
@@ -2472,7 +2485,17 @@ async fn staging_route_with_incumbent_on(
     playback_id: &str,
     incumbent: Option<plurx_core::playback::candidate::QualityCandidate>,
 ) -> (HlsDeliveryFixture, String, MediaSessionRoute) {
-    let (source_size, source_mtime, recovery_epoch) = if incumbent.is_some() {
+    staging_route_with_recovery_on(fixture, session_id, playback_id, incumbent, false).await
+}
+
+async fn staging_route_with_recovery_on(
+    fixture: HlsDeliveryFixture,
+    session_id: String,
+    playback_id: &str,
+    incumbent: Option<plurx_core::playback::candidate::QualityCandidate>,
+    original: bool,
+) -> (HlsDeliveryFixture, String, MediaSessionRoute) {
+    let (source_size, source_mtime, recovery_epoch) = if incumbent.is_some() || original {
         let file = fixture
             .store
             .get_file(fixture.file_id())
@@ -2490,6 +2513,9 @@ async fn staging_route_with_incumbent_on(
         .expect("staging user");
     let incarnation_id = uuid::Uuid::new_v4().to_string();
     let predecessor_request = crate::transcode::SessionRequest {
+        split_audio: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         source_telemetry: None,
         dv_processing_destination: None,
         retain_output: None,
@@ -2497,6 +2523,7 @@ async fn staging_route_with_incumbent_on(
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2504,7 +2531,7 @@ async fn staging_route_with_incumbent_on(
         file_id: fixture.file_id(),
         playback_id: playback_id.to_owned(),
         request_id: Some(incarnation_id.clone()),
-        automatic: true,
+        automatic: !original,
         previous_session_id: None,
         reopen_reason: None,
         kind: crate::transcode::SessionKind::Copy {
@@ -2543,9 +2570,10 @@ async fn staging_route_with_incumbent_on(
         request: predecessor_request.clone(),
     };
     let predecessor_start = StartResponse {
-            processed_upgrade: None,
-            enhancement: None,
-            effective_processing: None,
+        hdr10plus: None,
+        processed_upgrade: None,
+        enhancement: None,
+        effective_processing: None,
         delivered_audio: None,
         quality_catalog_status: None,
         display_aware_auto_protocol: Some("route-v1".to_owned()),
@@ -2560,6 +2588,7 @@ async fn staging_route_with_incumbent_on(
         height: 2160,
         encoder: "test".to_owned(),
         vod: false,
+        startup_seek_ready_ms: None,
         ladder: Vec::new(),
         prior_kbps: None,
         delivered_dynamic_range: Some("sdr".to_owned()),

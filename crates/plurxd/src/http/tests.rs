@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -14,8 +15,10 @@ use super::*;
 
 mod activity_routes;
 mod delegation;
+mod playback_devices;
 mod playback_handoffs;
 mod public_copy_wire;
+mod resource_capacity;
 mod storage_domains;
 mod subtitle_generation;
 
@@ -1328,8 +1331,10 @@ async fn production_logout_fence_outlives_the_short_deadline() {
     );
 }
 
-#[test]
-fn route_deadline_inventory_is_total() {
+// AppState owns the DVR capture driver it spawns, so it is built inside
+// a runtime, as the daemon builds it.
+#[tokio::test]
+async fn route_deadline_inventory_is_total() {
     // axum does not expose a stable route-list API. Keep registrations
     // total by construction instead: every `.route` and `.nest` in
     // `router()` must be inside exactly one named group. The two aggregate
@@ -1489,6 +1494,58 @@ fn every_registered_literal_route_has_an_explicit_group() {
             );
         }
     }
+}
+
+/// Every registered session, Live TV and offline HLS object route lands in a
+/// `plurx_hls_requests_total` class, so a new playlist or media route cannot
+/// be served uncounted while the split baseline is being compared.
+#[test]
+fn every_registered_hls_object_route_has_a_request_class() {
+    let source = include_str!("mod.rs");
+    let router = source
+        .split_once("pub fn router(state: AppState) -> Router {")
+        .expect("router start")
+        .1
+        .split_once("const LEARNER_ROUTE_INELIGIBLE_JSON")
+        .expect("router end")
+        .0;
+    let mut checked = 0;
+    for route in literal_route_patterns(router) {
+        let covered = [
+            "/hls/{session}/",
+            "/live-tv/sessions/{capability}/",
+            "/offline/media/{token}/",
+        ]
+        .iter()
+        .any(|prefix| route.starts_with(prefix));
+        let object = route.ends_with(".m3u8")
+            || route.ends_with("/{segment}")
+            || route.ends_with("/{object}");
+        if !covered || !object {
+            continue;
+        }
+        let path = route
+            .replace("{session}", "s")
+            .replace("{capability}", "c")
+            .replace("{token}", "t")
+            .replace("{index}", "0")
+            .replace("{role}", "video")
+            .replace("{rendition}", "r")
+            .replace("{kind}", "segment")
+            .replace("{segment}", "seg00001.m4s")
+            .replace("{object}", "00001.m4s");
+        let matched = format!("/api/v1{route}");
+        assert!(
+            hls_request_metrics::classify(&Method::GET, &matched, &format!("/api/v1{path}"))
+                .is_some(),
+            "registered HLS object route has no request class: {matched}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 15,
+        "the router scan found only {checked} HLS object routes"
+    );
 }
 
 #[test]
@@ -2392,6 +2449,8 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
     );
     assert_exact_store_inventory(
         include_str!("dvr.rs"),
+        // 43f648b3d: rule and recording commits run under the capture-intent
+        // protection through `run_dvr_write`, on a moved Store handle.
         &[
             "collect_overview:store.settings_snapshot",
             "collect_overview:store.dvr_overview_rows",
@@ -2402,6 +2461,8 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "configs:store.settings_snapshot",
             "status:store.list_dvr_recordings_in",
             "list_recordings:store.list_dvr_recordings",
+            "capture_commit_protection:store.has_local_dvr_commit_authority",
+            "create_recording:store.clone",
             "create_recording:store.insert_dvr_airing_with_event",
             "create_recording:store.get_dvr_recording_for_airing",
             "get_recording:store.get_dvr_recording",
@@ -2419,14 +2480,16 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
             "delete_recording:store.transition_dvr_recording_with_event",
             "delete_recording:store.get_dvr_recording",
             "restore_recording:store.get_dvr_recording",
-            "restore_recording:store.transition_dvr_recording_with_event",
+            "restore_recording:store.clone",
+            "restore_recording:store.as_ref",
             "restore_recording:store.get_dvr_recording",
             "schedule:store.list_dvr_schedule_window",
             "list_rules:store.list_dvr_rules",
             "create_rule:store.list_dvr_rules",
-            "create_rule:store.put_dvr_rule",
             "update_rule:store.get_dvr_rule",
-            "update_rule:store.put_dvr_rule",
+            "save_rule:store.has_local_dvr_commit_authority",
+            "save_rule:store.clone",
+            "save_rule:store.put_dvr_rule",
             "delete_rule:store.get_dvr_rule",
             "delete_rule:store.delete_dvr_rule",
             "reorder_rules:store.reorder_dvr_rules",
@@ -2486,7 +2549,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
         &compact_handler(
             system,
             "pub async fn library_shape",
-            "pub async fn probe_storage",
+            "async fn probe_storage",
         ),
         &["media_shape"],
     );
@@ -7751,12 +7814,35 @@ async fn a_logout_that_waits_out_the_admission_window_is_refused_and_changes_not
 /// A file-backed app plus a second handle on the same database, for the
 /// one thing a request cannot do: make a token look 91 days idle.
 fn test_app_with_fixture_store() -> (Router, AppState, SqliteStore) {
+    let (app, state, fixture, _) = test_app_with_fixture_store_and_runtime(None);
+    (app, state, fixture)
+}
+
+/// [`test_app_with_fixture_store`] holding a real node resource runtime, for
+/// a test whose route serves a direct play; keep the fixture alive with it.
+async fn test_app_with_fixture_store_with_runtime() -> (
+    Router,
+    AppState,
+    SqliteStore,
+    Option<crate::test_runtime::RealRuntime>,
+) {
+    test_app_with_fixture_store_and_runtime(crate::test_runtime::for_finite_serving().await)
+}
+
+fn test_app_with_fixture_store_and_runtime(
+    runtime: Option<crate::test_runtime::RealRuntime>,
+) -> (
+    Router,
+    AppState,
+    SqliteStore,
+    Option<crate::test_runtime::RealRuntime>,
+) {
     let base = crate::test_temp_path(format!("plurx-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&base).expect("test directory");
     let db = base.join("plurx.db");
     let store = SqliteStore::open(&db).expect("store");
     let fixture = SqliteStore::open(&db).expect("fixture handle");
-    let state = AppState::new(
+    let state = AppState::new_with_runtime(
         "test".into(),
         Arc::new(store),
         test_dirs(&base),
@@ -7764,8 +7850,11 @@ fn test_app_with_fixture_store() -> (Router, AppState, SqliteStore) {
         Default::default(),
         Default::default(),
         Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
     );
-    (router(state.clone()), state, fixture)
+    (router(state.clone()), state, fixture, runtime)
 }
 
 #[tokio::test]
@@ -8757,6 +8846,214 @@ async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     );
 }
 
+/// Any signed-in viewer may Prepare a Dolby Vision title; a repeat joins the
+/// standing request, which the Picture row's state then reads. Files the
+/// title scan does not read are refused with a typed reason.
+#[tokio::test]
+async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
+    use plurx_core::domain::{DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let movie = state
+        .store
+        .insert_item(&NewItem {
+            library_id: seed.lib,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Profile 7 Prepare".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            el_present: Some(true),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("DV file");
+    state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("fresh probe");
+    let uri = format!("/api/v1/files/{file}/enhancements/prepare");
+    assert_eq!(
+        call(&app, post(&uri, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    let viewer = login["token"].as_str().expect("viewer token");
+    let (status, requested) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    assert_eq!(requested["state"], "requested");
+    assert_eq!(requested["file_id"], file.to_string());
+    let expires = requested["expires_at_ms"].as_i64().expect("expiry");
+    let (status, joined) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["state"], "joined");
+    assert_eq!(joined["expires_at_ms"], expires);
+    assert!(
+        state
+            .store
+            .active_file_job(
+                plurx_core::store::background_jobs::JobKind::DvTitleScan,
+                file,
+                8_000,
+                100
+            )
+            .await
+            .expect("jobs")
+            .is_none(),
+        "the request is a dispatch hint; the worker enqueues and claims"
+    );
+
+    let plain = format!("/api/v1/files/{}/enhancements/prepare", seed.file);
+    let (status, refused) = call(&app, post(&plain, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "enhancement_not_applicable");
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/files/999999/enhancements/prepare",
+                Some(viewer),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // View job: the title scan's own stages, for any viewer who can open the
+    // file; the admin-only facts only for an admin.
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    // A title job is enqueued only against its demand row bound to a scanner,
+    // as the dispatcher does.
+    let scanner = "a".repeat(64);
+    let unbound = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("a DV title has a demand row");
+    state
+        .store
+        .bind_dv_title_demand(unbound.probe_revision, &scanner, 1, 1_000)
+        .await
+        .expect("bind scanner");
+    let demand = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("bound demand");
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: job_id.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: file,
+                source_size: demand.source_size,
+                source_mtime: demand.source_mtime,
+                probe_revision: demand.probe_revision,
+                scanner_digest: scanner.clone(),
+            },
+            dedupe_key: format!("dv-title-generation:{file}:1:test"),
+            priority: 0,
+            not_before_ms: 0,
+            now_ms: 1,
+            request: JobRequest {
+                scope: "dv-title".into(),
+                request_id: "a".repeat(64),
+                request_digest: "a".repeat(64),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: file.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("title job");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let work = format!("/api/v1/enhancement-work/{job_id}");
+    let (status, view) = call(&app, get(&work, Some(viewer))).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["title"], "Dolby Vision title scan");
+    assert_eq!(view["file_id"], file);
+    assert_eq!(view["stages"][0]["id"], "requested");
+    assert_eq!(view["stages"][1]["state"], "current", "{view}");
+    assert!(view["admin"].is_null(), "{view}");
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    assert_eq!(admin_view["admin"]["prioritizable"], true, "{admin_view}");
+
+    let prioritize = format!("/api/v1/cluster/jobs/{job_id}/prioritize");
+    let (status, _) = call(&app, post(&prioritize, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, promoted) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(promoted, json!({"id": job_id, "prioritized": true}));
+    let (status, repeated) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(promoted, repeated);
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    for missing in [
+        format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
+        "/api/v1/enhancement-work/not-a-job".to_owned(),
+    ] {
+        assert_eq!(
+            call(&app, get(&missing, Some(viewer))).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
 #[tokio::test]
 async fn user_management_lifecycle_and_lockout_guards() {
     let app = test_app();
@@ -8945,6 +9242,9 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             // member to observe, so coverage and the consequence row are
             // `met` and the offset and NTP rows `unobservable`.
             "cluster_clock",
+            // Facts only, no switch: whether a cross-node adaptive grant is
+            // currently provable, and where peer encode time went.
+            "adaptive_remote_placement",
             "durable_cluster_work",
             // C1: what this node's indexer may do while it serves. All four
             // rows describe an idle standalone node here.
@@ -9231,6 +9531,10 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
             // Empty FEL catalogue and statistics spool, asserted above.
             "refit_coverage",
             "refit_spool",
+            // Cross-node adaptive placement: a standalone clock admits a
+            // grant, and the placement counts are read from this process.
+            "remote_grant_policy",
+            "remote_placements",
             "rolling_contract_built",
             "runtime",
             "server_preparation_is_real",
@@ -10466,10 +10770,14 @@ async fn storage_is_reported_and_remeasurable() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // With a library, the probe runs and the mount appears — here with no
-    // file big enough to sample, which is the honest answer for the path
-    // and still tells the operator the path resolved.
+    // With a library, the probe runs and the mount appears with a number.
+    // A sparse file big enough to sample keeps the probe from writing its own
+    // 512 MB temporary file into the test's directory.
     let dir = crate::test_tempdir().expect("tempdir");
+    std::fs::File::create(dir.path().join("big.mkv"))
+        .expect("create")
+        .set_len(512 * 1024 * 1024)
+        .expect("size");
     let (status, _) = call(
         &app,
         post(
@@ -10489,7 +10797,8 @@ async fn storage_is_reported_and_remeasurable() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(st["ran"], true);
     assert_eq!(st["mounts"].as_array().expect("mounts").len(), 1);
-    assert!(st["mounts"][0]["note"].is_string());
+    assert!(st["mounts"][0]["read_bps"].is_number(), "{st}");
+    assert_eq!(st["mounts"][0]["temporary_file"], false);
 
     // And it is the same report GET /system serves, not a second one.
     let (_, body) = call(&app, get("/api/v1/system", Some(&admin))).await;
@@ -11094,7 +11403,7 @@ async fn a_ttff_beacon_is_labelled_by_the_requesters_client_class() {
 #[tokio::test]
 async fn a_first_frame_beacon_settles_the_start_its_direct_play_opened() {
     use crate::playstart::StartPhase;
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let user = state
         .store
@@ -11340,7 +11649,7 @@ async fn a_replayed_create_and_a_direct_start_are_settled_by_their_first_frame()
     use plurx_core::domain::PlaybackEventQuery;
 
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     prepare_vod_copy_fixture(&state, s.file, 16).await;
@@ -13092,6 +13401,97 @@ async fn sharing_http_claim_approval_rotation_and_pending_catalogue_denial() {
     assert_eq!(active.1["state"], "active");
     assert_eq!(active.1["credential_generation"], 2);
     assert_eq!(active.1["scope_generation"], 1);
+    // The identity advertises the end route a receiver may use.
+    let identity = call(&peer, get("/sharing/v1/identity", None)).await;
+    assert!(identity.1["features"]
+        .as_array()
+        .expect("features")
+        .iter()
+        .any(|f| f == "grant_end_v1"));
+    // The used invitation is no longer pending.
+    let open = call(&app, get("/api/v1/sharing/invitations", Some(&admin))).await;
+    assert_eq!(open.0, StatusCode::OK);
+    assert_eq!(open.1["invitations"], json!([]));
+    // Rename the recipient's local label with the expected current name.
+    let name_path = format!("/api/v1/sharing/exports/{grant_id}/name");
+    let renamed = call(
+        &app,
+        put(
+            &name_path,
+            Some(&admin),
+            json!({"expected_name":"Unverified fixture","name":"  Riley  "}),
+        ),
+    )
+    .await;
+    assert_eq!(renamed.0, StatusCode::OK);
+    let stale = call(
+        &app,
+        put(
+            &name_path,
+            Some(&admin),
+            json!({"expected_name":"Unverified fixture","name":"Other"}),
+        ),
+    )
+    .await;
+    assert_eq!(stale.0, StatusCode::CONFLICT);
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"][0]["recipient_name"], "Riley");
+    assert_eq!(listed.1["ended"], json!([]));
+    // The recipient ends its own grant: no longer a row, shown once as a
+    // notice, and the credential stops authorizing anything.
+    let end = |credential: &Secret| {
+        Request::builder()
+            .method("POST")
+            .uri("/sharing/v1/grant/end")
+            .header(
+                "authorization",
+                format!("CinemaShare {}", credential.expose()),
+            )
+            .body(Body::empty())
+            .expect("end request")
+    };
+    assert_eq!(
+        call(&peer, end(&replacement)).await.1,
+        json!({"ended":true})
+    );
+    assert_eq!(
+        call(&peer, end(&replacement)).await.0,
+        StatusCode::OK,
+        "idempotent"
+    );
+    assert_eq!(
+        call(
+            &peer,
+            end(&plurx_core::sharing::new_secret().expect("stranger"))
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&peer, peer_get("/sharing/v1/endpoints", &replacement))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"], json!([]));
+    assert_eq!(listed.1["ended"][0]["recipient_name"], "Riley");
+    // Dismissing the notice (DELETE) removes it from every list.
+    let path = format!("/api/v1/sharing/exports/{grant_id}");
+    assert_eq!(
+        call(&app, delete(&path, Some(&admin))).await.0,
+        StatusCode::OK
+    );
+    let listed = call(&app, get("/api/v1/sharing/exports", Some(&admin))).await;
+    assert_eq!(listed.1["exports"], json!([]));
+    assert_eq!(listed.1["ended"], json!([]));
+    assert_eq!(
+        call(&peer, peer_get("/sharing/v1/grant", &replacement))
+            .await
+            .1["state"],
+        "revoked"
+    );
 }
 
 // ---- seeded integration surface -----------------------------------------
@@ -13114,6 +13514,29 @@ fn test_state_with_system(system: crate::state::SystemInfo) -> (Router, AppState
 
 fn test_state() -> (Router, AppState) {
     test_state_with_system(Default::default())
+}
+
+/// [`test_state`] holding a real node resource runtime, for a test whose
+/// route serves finite VOD or a direct play (on Linux both open through the
+/// runtime, as the daemon's state always holds one); keep the returned
+/// fixture alive with the state.
+async fn test_state_with_runtime() -> (Router, AppState, Option<crate::test_runtime::RealRuntime>) {
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let store = SqliteStore::open_in_memory().expect("store");
+    let base = crate::test_temp_path(format!("plurx-it-{}", uuid::Uuid::new_v4()));
+    let state = AppState::new_with_runtime(
+        "test".into(),
+        Arc::new(store),
+        test_dirs(&base),
+        "test-node".into(),
+        Default::default(),
+        Default::default(),
+        Arc::new(crate::logbuf::LogBuffer::new(64)),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
+    );
+    (router(state.clone()), state, runtime)
 }
 
 fn test_state_with_dv_disk_tools() -> (Router, AppState) {
@@ -15114,7 +15537,7 @@ async fn seed_home(state: &AppState) -> HomeSeed {
 
 #[tokio::test]
 async fn photos_serve_as_bytes_with_ranges() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let token = setup_admin(&app).await;
     let h = seed_home(&state).await;
 
@@ -15547,6 +15970,201 @@ async fn a_high_bitrate_remux_is_hinted_toward_segments() {
     assert_eq!(body["method"], "remux", "{body}");
     let why = body["prefer_segmented"].as_str().unwrap_or_default();
     assert!(why.contains("69 Mb/s"), "{body}");
+}
+
+/// Exercise the progressive response, including its actual FFmpeg process and
+/// fragmented MP4 body. The old lowercase-v map selects the JPEG in cover-first
+/// inputs even though the scanner has selected the moving film.
+#[tokio::test]
+async fn progressive_remux_delivers_first_playable_video_and_selected_audio() {
+    use plurx_core::testfixtures::{ffmpeg, require_ffmpeg, run};
+    use std::process::Command;
+
+    fn atoms(mut bytes: &[u8]) -> Vec<&[u8]> {
+        let mut atoms = Vec::new();
+        while !bytes.is_empty() {
+            let size =
+                u32::from_be_bytes(bytes[..4].try_into().expect("four-byte box size")) as usize;
+            assert!(size >= 8);
+            let (atom, rest) = bytes.split_at(size);
+            atoms.push(atom);
+            bytes = rest;
+        }
+        atoms
+    }
+
+    fn decoded_video(path: &Path) -> Vec<u8> {
+        run(Command::new(ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:V:0", "-threads", "1", "-f", "rawvideo", "pipe:1"]))
+    }
+
+    require_ffmpeg();
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("progressive remux fixtures");
+    let cover = dir.path().join("cover.jpg");
+    run(Command::new(ffmpeg())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x32",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "mjpeg",
+            "-threads",
+            "1",
+        ])
+        .arg(&cover));
+
+    for (name, has_cover, playable_streams) in [
+        ("ordinary", false, 1),
+        ("cover-first", true, 2),
+        ("audio-with-cover", true, 0),
+    ] {
+        let source = dir.path().join(format!("{name}.mp4"));
+        let mut fixture = Command::new(ffmpeg());
+        fixture.args(["-v", "error", "-i"]).arg(&cover).args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=96x64:r=8:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=blue:s=64x48:r=8:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=44100:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=880:r=48000:d=1",
+        ]);
+        for input in 1..=playable_streams {
+            fixture.args(["-map", &format!("{input}:v")]);
+        }
+        fixture.args([
+            "-map", "3:a", "-map", "4:a", "-c:a", "aac", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-threads", "1",
+        ]);
+        if has_cover {
+            fixture.args([
+                "-map",
+                "0:v",
+                &format!("-c:v:{playable_streams}"),
+                "copy",
+                &format!("-disposition:v:{playable_streams}"),
+                "attached_pic",
+            ]);
+        }
+        fixture.arg(&source);
+        run(&mut fixture);
+        if has_cover {
+            // The MOV muxer writes cover art into udta at the end of moov.
+            // Move udta before the track atoms so the demuxer sees the cover
+            // first. The atoms' sizes and all media chunk offsets stay fixed.
+            let original = std::fs::read(&source).expect("read");
+            let mut reordered = Vec::new();
+            for atom in atoms(&original) {
+                if &atom[4..8] == b"moov" {
+                    let mut children = atoms(&atom[8..]);
+                    children.sort_by_key(|child| &child[4..8] != b"udta");
+                    reordered.extend_from_slice(&atom[..8]);
+                    reordered.extend(children.into_iter().flatten());
+                } else {
+                    reordered.extend_from_slice(atom);
+                }
+            }
+            std::fs::write(&source, reordered).expect("write");
+        }
+
+        let scan = plurx_core::scan::probe::probe(&source)
+            .await
+            .expect("scan source");
+        if has_cover {
+            let raw: Value =
+                serde_json::from_str(scan.raw_json.as_deref().expect("raw probe JSON"))
+                    .expect("probe JSON");
+            assert_eq!(
+                raw["streams"][0]["disposition"]["attached_pic"], 1,
+                "{name}"
+            );
+        }
+        let dimensions = (playable_streams != 0).then_some((96, 64));
+        assert_eq!(scan.width.zip(scan.height), dimensions, "{name}");
+        let metadata = std::fs::metadata(&source).expect("metadata");
+        let mtime = metadata
+            .modified()
+            .expect("modified")
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("duration since");
+        let file_id = state
+            .store
+            .upsert_file(
+                seed.movie,
+                source.to_str().expect("UTF-8 fixture path"),
+                metadata.len() as i64,
+                mtime.as_secs() as i64,
+                &scan,
+            )
+            .await
+            .expect("catalogue fixture");
+
+        let response = app.clone().oneshot(get(
+            &format!("/api/v1/files/{file_id}/stream.mp4?vcodec=h264&acodec=aac&container=mp4&audio=1"),
+            Some(&admin),
+        )).await.expect("progressive response");
+        assert_eq!(response.status(), StatusCode::OK, "{name}");
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body")
+            .to_bytes();
+        let output = dir.path().join(format!("{name}-progressive.mp4"));
+        std::fs::write(&output, body).expect("write");
+        let delivered = plurx_core::scan::probe::probe(&output)
+            .await
+            .expect("scan remux output");
+        assert_eq!(delivered.width.zip(delivered.height), dimensions, "{name}");
+        let raw: Value =
+            serde_json::from_str(delivered.raw_json.as_deref().expect("raw probe JSON"))
+                .expect("probe JSON");
+        assert_eq!(
+            raw["streams"].as_array().expect("JSON array").len(),
+            1 + usize::from(dimensions.is_some()),
+            "{name}"
+        );
+        assert_eq!(delivered.audio_streams.len(), 1, "{name}");
+        assert_eq!(
+            delivered.audio_streams[0].sample_rate,
+            Some(48_000),
+            "{name}"
+        );
+        if dimensions.is_some() {
+            let film = decoded_video(&source);
+            let frame_bytes = 96 * 64 * 3 / 2;
+            assert_eq!(film.len(), 8 * frame_bytes, "{name}");
+            assert!(
+                film.chunks_exact(frame_bytes)
+                    .any(|frame| frame != &film[..frame_bytes]),
+                "{name} has motion"
+            );
+            assert_eq!(
+                decoded_video(&output),
+                film,
+                "{name} must carry the scanned film"
+            );
+        }
+    }
 }
 
 /// A caller-selected audio track must replace the policy default before
@@ -16338,7 +16956,7 @@ async fn android_dv_delivery_http_boundaries_bind_conversion_to_hls_and_narrow_p
 #[tokio::test]
 async fn the_ladder_is_advertised_and_stray_heights_snap() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Encoded VOD must satisfy both requests without the retained engine.
@@ -16421,6 +17039,18 @@ async fn the_ladder_is_advertised_and_stray_heights_snap() {
     assert_eq!(body["ladder"][0]["total_kbps"], 4_160, "{body}");
     assert_eq!(body["ladder"][0]["peak_kbps"], 6_160, "{body}");
 
+    let runtime = runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle);
+    let cpu_in_use = || {
+        runtime.as_ref().map(|runtime| {
+            runtime
+                .accounting()
+                .map(|accounting| accounting.used.cpu_ns_per_second)
+                .ok()
+        })
+    };
+    let idle_cpu = cpu_in_use();
     for (playback_id, height, expected_height) in [("pb-snap", 850, 720), ("pb-promise", 900, 900)]
     {
         let (status, body) = call(
@@ -16435,10 +17065,26 @@ async fn the_ladder_is_advertised_and_stray_heights_snap() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["vod"], true, "{body}");
         assert_eq!(body["height"], expected_height, "{body}");
-        state
-            .transcode
-            .stop_session(body["session_id"].as_str().expect("session id"), "test")
-            .await;
+        // An encoded rendition outlives an ordinary session end as a dormant
+        // owner of its admitted work. The operator stop retires it, as the
+        // Activity page does, so the next start is not refused for it.
+        let session = body["session_id"].as_str().expect("session id");
+        let (status, body) = call(
+            &app,
+            delete(
+                &format!("/api/v1/activity/sessions/{session}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while cpu_in_use() != idle_cpu {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the stopped encode returns its CPU claim");
     }
 }
 
@@ -16791,7 +17437,7 @@ async fn library_resolution_sort_is_ordered_by_the_resolution_each_row_carries()
 
 #[tokio::test]
 async fn seeded_read_surface() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -17581,72 +18227,333 @@ async fn shared_native_api_fixture_uses_the_servers_live_wire_keys() {
     );
 }
 
-#[tokio::test]
-async fn decision_rereads_a_manual_override_that_commits_during_fallback_publication() {
-    let (app, state) = test_state();
-    let admin = setup_admin(&app).await;
-    let seeded = seed_content(&state).await;
-    let file = state
-        .store
-        .get_file(seeded.file)
-        .await
-        .expect("read seeded file")
-        .expect("seeded file");
-    let pause = stream::pause_next_marker_fallback_for_test(&file.path);
+fn write_chapter_fixture(path: &Path, with_intro: bool) {
+    use plurx_core::testfixtures::{ffmpeg, require_ffmpeg, run};
+    require_ffmpeg();
+    let mut command = std::process::Command::new(ffmpeg());
+    command.args([
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=96x64:r=8:d=1",
+    ]);
+    if with_intro {
+        let chapters = path.with_extension("ffmetadata");
+        std::fs::write(
+            &chapters,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=60000\ntitle=Intro\n",
+        )
+        .expect("write chapter metadata fixture");
+        command
+            .args(["-f", "ffmetadata", "-i"])
+            .arg(chapters)
+            .args(["-map_chapters", "1"]);
+    }
+    run(command
+        .args(["-map", "0:v", "-c:v", "libx264", "-threads", "1"])
+        .arg(path));
+}
 
-    let decision_app = app.clone();
-    let decision_admin = admin.clone();
-    let decision = tokio::spawn(async move {
-        call(
-            &decision_app,
-            get(
-                &format!(
-                    "/api/v1/files/{}/decision?vcodec=h264,hevc&acodec=aac&container=mp4&hdr=0",
-                    seeded.file
-                ),
-                Some(&decision_admin),
-            ),
+async fn catalogue_legacy_chapter_fixture(
+    state: &AppState,
+    item_id: i64,
+    path: &Path,
+) -> plurx_core::domain::MediaFile {
+    let metadata = std::fs::metadata(path).expect("metadata");
+    let mtime = metadata
+        .modified()
+        .expect("modified")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("duration since");
+    let file_id = state
+        .store
+        .upsert_file(
+            item_id,
+            path.to_str().expect("UTF-8 fixture path"),
+            metadata.len() as i64,
+            mtime.as_secs() as i64,
+            &plurx_core::domain::ProbeResult {
+                duration_ms: Some(9_000_000),
+                container: Some("mp4".into()),
+                video_codec: Some("h264".into()),
+                width: Some(96),
+                height: Some(64),
+                raw_json: Some(r#"{"format":{"duration":"9000"},"streams":[]}"#.into()),
+                ..Default::default()
+            },
         )
         .await
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), pause.wait())
+        .expect("upsert fixture file");
+    state
+        .store
+        .get_file(file_id)
         .await
-        .expect("decision reached its authoritative annotation miss");
+        .expect("get file")
+        .expect("fixture file exists")
+}
 
-    let manual_url = format!("/api/v1/files/{}/timeline-annotations/credits", file.id);
+fn chapter_decision(file_id: i64, token: &str) -> Request<Body> {
+    get(
+        &format!("/api/v1/files/{file_id}/decision?vcodec=h264&acodec=aac&container=mp4"),
+        Some(token),
+    )
+}
+
+async fn wait_for_chapter_probe(
+    state: &AppState,
+    pause: &tokio::sync::Barrier,
+    worker: &mut tokio::task::JoinHandle<()>,
+) {
+    tokio::select! {
+        _ = pause.wait() => return,
+        _ = worker => {},
+        _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+    }
+    panic!(
+        "background chapter probe was never reached: {:?}",
+        state
+            .store
+            .analysis_requests(10)
+            .await
+            .expect("analysis requests")
+    );
+}
+
+async fn configure_chapter_worker(state: &AppState) {
+    use plurx_core::store::keys;
+    state
+        .store
+        .put_setting(keys::VOD_INDEX_CLUSTER_CACHE, "0")
+        .await
+        .expect("put setting");
+    state
+        .store
+        .put_setting(keys::ANALYSIS_LEASE_SECS, "15")
+        .await
+        .expect("put setting");
+}
+
+async fn wait_out_chapter_attempt(state: &AppState, request_id: &str, retry_at_ms: i64) {
+    // A failed or superseded claim can keep its source reservation for its lease.
+    let expires = state
+        .store
+        .analysis_attempts(request_id, 1)
+        .await
+        .expect("analysis attempts")[0]
+        .claim_expires_at_ms;
+    let wait = expires
+        .max(retry_at_ms)
+        .saturating_sub(crate::state::clock_ms())
+        .max(0);
+    tokio::time::sleep(Duration::from_millis(wait as u64 + 1)).await;
+}
+
+#[tokio::test]
+async fn playback_chapter_timeout_is_unknown_and_retry_preserves_manual_edits() {
+    let (app, state) = test_state();
+    configure_chapter_worker(&state).await;
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("test tempdir");
+    let path = dir.path().join("legacy.mp4");
+    write_chapter_fixture(&path, true);
+    let file = catalogue_legacy_chapter_fixture(&state, seed.movie, &path).await;
+
+    let pause = stream::pause_next_chapter_probe_for_test(&file.path, Some(Duration::from_secs(1)));
+    let ((status, first), (other_status, second)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(
+                call(&app, chapter_decision(file.id, &admin)),
+                call(&app, chapter_decision(file.id, &admin)),
+            )
+        })
+        .await
+        .expect("Play must never await the chapter probe");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(other_status, StatusCode::OK);
+    assert_eq!(first["markers"], json!([]));
+    assert_eq!(second["markers"], json!([]));
+    assert!(
+        state
+            .store
+            .analysis_requests(10)
+            .await
+            .expect("analysis requests")
+            .is_empty(),
+        "Play returned while the background owner was unavailable to admit work"
+    );
+    let mut worker = tokio::spawn(
+        state
+            .jobs
+            .clone()
+            .work_cluster_fragment_index_queue(state.transcode.clone()),
+    );
+    wait_for_chapter_probe(&state, &pause, &mut worker).await;
+    let queue = state
+        .store
+        .analysis_requests(10)
+        .await
+        .expect("analysis requests");
+    assert_eq!(queue.len(), 1, "one durable request for both decisions");
+    assert_eq!(queue[0].trigger, "background");
+    let request_id = &queue[0].request_id;
+    worker.await.expect("chapter worker task");
+
+    let retry = state
+        .store
+        .analysis_request(request_id)
+        .await
+        .expect("analysis request")
+        .expect("retry request exists");
+    assert_eq!(retry.state, "queued");
+    assert_eq!(retry.last_error_code, "source_probe_timeout");
+    let identity = stream::annotation_source_identity(&file);
+    assert!(state
+        .store
+        .timeline_annotation_set(file.id, &identity)
+        .await
+        .expect("timeline annotation set")
+        .is_none());
+
+    wait_out_chapter_attempt(&state, request_id, retry.not_before_ms).await;
+    let pause = stream::pause_next_chapter_probe_for_test(&file.path, None);
+    let mut worker = tokio::spawn(
+        state
+            .jobs
+            .clone()
+            .work_cluster_fragment_index_queue(state.transcode.clone()),
+    );
+    wait_for_chapter_probe(&state, &pause, &mut worker).await;
+
     let (status, manual) = call(
         &app,
         put(
-            &manual_url,
+            &format!("/api/v1/files/{}/timeline-annotations/credits", file.id),
             Some(&admin),
             json!({
-                "start_ticks": 8_500_000,
-                "end_ticks": 9_000_000,
-                "timescale": 1000,
-                "start_ms": 8_500_000,
-                "end_ms": 9_000_000,
+                "start_ticks": 8_500_000, "end_ticks": 9_000_000, "timescale": 1000,
+                "start_ms": 8_500_000, "end_ms": 9_000_000,
             }),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{manual}");
-    assert_eq!(manual["provenance"], "manual");
+    let (_, pending) = call(&app, chapter_decision(file.id, &admin)).await;
+    assert_eq!(pending["markers"].as_array().expect("JSON array").len(), 1);
+    assert_eq!(pending["markers"][0]["provenance"], "manual");
 
     pause.wait().await;
-    let (status, decision) = tokio::time::timeout(std::time::Duration::from_secs(5), decision)
-        .await
-        .expect("decision completed after fallback release")
-        .expect("decision task");
+    worker.await.expect("chapter worker task");
+    let (status, decision) = call(&app, chapter_decision(file.id, &admin)).await;
     assert_eq!(status, StatusCode::OK, "{decision}");
-    let credits = decision["markers"]
-        .as_array()
-        .expect("decision markers")
+    let markers = decision["markers"].as_array().expect("JSON array");
+    assert!(
+        markers
+            .iter()
+            .any(|marker| marker["kind"] == "intro" && marker["provenance"] == "authored"),
+        "{markers:?}"
+    );
+    let credits = markers
         .iter()
         .find(|marker| marker["kind"] == "credits")
         .expect("credits marker");
     assert_eq!(credits["start_ms"], 8_500_000);
     assert_eq!(credits["provenance"], "manual");
     assert_eq!(credits["confidence"], 1_000);
+}
+
+#[tokio::test]
+async fn playback_chapter_probe_fences_replacements_and_confirms_chapterless_sources() {
+    let (app, state) = test_state();
+    configure_chapter_worker(&state).await;
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let dir = crate::test_tempdir().expect("test tempdir");
+    let path = dir.path().join("replacement.mp4");
+    write_chapter_fixture(&path, true);
+    let original = catalogue_legacy_chapter_fixture(&state, seed.movie, &path).await;
+    let old_identity = stream::annotation_source_identity(&original);
+    let legacy = stream::annotation_set_from_markers(old_identity.clone(), &[]);
+    state
+        .store
+        .put_timeline_annotation_set(original.id, 9_000_000, &legacy)
+        .await
+        .expect("put timeline annotation set");
+    let (_, decision) = call(&app, chapter_decision(original.id, &admin)).await;
+    assert_eq!(decision["markers"], json!([]));
+
+    let pause = stream::pause_next_chapter_probe_for_test(&path, None);
+    let mut worker = tokio::spawn(
+        state
+            .jobs
+            .clone()
+            .work_cluster_fragment_index_queue(state.transcode.clone()),
+    );
+    wait_for_chapter_probe(&state, &pause, &mut worker).await;
+    let old_request = state
+        .store
+        .analysis_requests(10)
+        .await
+        .expect("analysis requests")
+        .remove(0);
+    let replacement_path = dir.path().join("new.mp4");
+    write_chapter_fixture(&replacement_path, false);
+    std::fs::rename(replacement_path, &path).expect("rename");
+    let replacement = catalogue_legacy_chapter_fixture(&state, seed.movie, &path).await;
+    assert_eq!(replacement.id, original.id);
+    let identity = stream::annotation_source_identity(&replacement);
+    assert_ne!(identity, old_identity);
+    pause.wait().await;
+    worker.await.expect("chapter worker task");
+    assert!(state
+        .store
+        .timeline_annotation_set(replacement.id, &identity)
+        .await
+        .expect("timeline annotation set")
+        .is_none());
+
+    wait_out_chapter_attempt(&state, &old_request.request_id, 0).await;
+    let (_, unknown) = call(&app, chapter_decision(replacement.id, &admin)).await;
+    assert_eq!(unknown["markers"], json!([]));
+    state
+        .jobs
+        .clone()
+        .work_cluster_fragment_index_queue(state.transcode.clone())
+        .await;
+    let confirmed = state
+        .store
+        .timeline_annotation_set(replacement.id, &identity)
+        .await
+        .expect("timeline annotation set")
+        .expect("chapterless probe published");
+    assert_eq!(
+        state
+            .store
+            .get_file_probe_chapters_json(replacement.id, replacement.size, replacement.mtime)
+            .await
+            .expect("get file probe chapters json")
+            .as_deref(),
+        Some("[]"),
+        "the confirmed chapterless probe also backfills raw chapter consumers"
+    );
+    assert_eq!(confirmed.version, stream::CHAPTER_EVIDENCE_VERSION);
+    assert!(confirmed
+        .annotations
+        .iter()
+        .all(|marker| marker.provenance == plurx_core::segplan::AnnotationProvenance::Estimated));
+    let (_, decision) = call(&app, chapter_decision(replacement.id, &admin)).await;
+    assert!(decision["markers"]
+        .as_array()
+        .expect("JSON array")
+        .iter()
+        .all(|marker| marker["provenance"] == "estimated"));
+    assert_eq!(
+        decision["markers"].as_array().expect("JSON array").len(),
+        confirmed.annotations.len()
+    );
 }
 
 #[tokio::test]
@@ -18763,7 +19670,7 @@ fn ranged(uri: &str, from: u64, to: u64) -> Request<Body> {
 /// guard" and no test would have objected.
 #[tokio::test]
 async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/direct?token={admin}", seeded.file);
@@ -18793,7 +19700,7 @@ async fn serving_refuses_a_file_whose_length_left_its_recorded_size_behind() {
 
 #[tokio::test]
 async fn original_download_supports_ranges_without_registering_playback() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let seeded = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/download?token={admin}", seeded.file);
@@ -18830,7 +19737,7 @@ async fn original_download_supports_ranges_without_registering_playback() {
 #[tokio::test]
 async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
     use crate::telemetry::delivered_bytes_on_this_thread;
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     let uri = format!("/api/v1/files/{}/direct?token={admin}", s.file);
@@ -18916,7 +19823,7 @@ async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
 /// the player rather than the request.
 #[tokio::test]
 async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -19223,7 +20130,7 @@ async fn vod_switched_off_is_served_by_the_retained_engine_unless_recovery_is_of
 #[tokio::test]
 async fn every_delivery_method_is_listed_under_its_own_name() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Every HLS row must come from immutable VOD, never live recovery.
@@ -19274,6 +20181,45 @@ async fn every_delivery_method_is_listed_under_its_own_name() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{copy}");
+    // This fixture runtime has no delegated native root, so each finite
+    // producer's peak is unknown and producers run one at a time (the
+    // intended policy). Read the copy through to its end, as a player that
+    // buffered it would, so its producer completes before the encoded start;
+    // the copy session itself stays live.
+    let copy_session = copy["session_id"].as_str().expect("copy session");
+    let (status, playlist) = body_of(
+        &app,
+        get_q(&format!("/api/v1/hls/{copy_session}/index.m3u8")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let playlist = String::from_utf8(playlist).expect("copy playlist utf8");
+    for segment in playlist
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let (status, _) = body_of(
+            &app,
+            get_q(&format!("/api/v1/hls/{copy_session}/{segment}")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{segment}");
+    }
+    if let Some(runtime) = runtime
+        .as_ref()
+        .map(crate::test_runtime::RealRuntime::handle)
+    {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while runtime
+                .accounting()
+                .is_ok_and(|accounting| accounting.unknown_peak_producers != 0)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the completed copy producer leaves the node");
+    }
 
     // 4. Immutable encoded VOD.
     let (st, tx) = call(
@@ -19875,7 +20821,7 @@ async fn stream_delivery_paths() {
 #[tokio::test]
 async fn hls_http_endpoints() {
     crate::transcode::require_ffmpeg();
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
     // Every compatibility shape in this test must stay on immutable VOD.
@@ -20797,6 +21743,128 @@ async fn an_hdr_burn_of_a_track_stored_as_empty_is_the_copy_it_asked_for() {
     );
 }
 
+/// A DVB subtitle is an image, on every native route that reads the
+/// classification. Before the shared `SubtitleKind` it was reported as text
+/// (`text: true`, `subtitle_route: "sidecar"`), its `.vtt` request reached
+/// ffmpeg and came back 500, and it was offered for translation. Beside it, a
+/// teletext track no decoder here can read is not offered, and an explicit
+/// ask for it is refused plainly.
+#[tokio::test]
+async fn a_dvb_subtitle_is_an_image_track_on_every_native_route() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+
+    let dir = crate::test_temp_path(format!("plurx-dvb-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("Rundschau.2026.DVB.ts");
+    std::fs::write(&path, b"placeholder").expect("write");
+    let probe = plurx_core::domain::ProbeResult {
+        duration_ms: Some(600_000),
+        container: Some("mpegts".into()),
+        video_codec: Some("h264".into()),
+        width: Some(1280),
+        height: Some(720),
+        bit_depth: Some(8),
+        audio_streams: vec![plurx_core::domain::AudioStream {
+            index: 0,
+            codec: "aac".into(),
+            channels: Some(2),
+            language: Some("deu".into()),
+            default: true,
+            ..Default::default()
+        }],
+        subtitle_streams: vec![
+            plurx_core::domain::SubtitleStream {
+                index: 0,
+                codec: "dvb_subtitle".into(),
+                language: Some("deu".into()),
+                ..Default::default()
+            },
+            plurx_core::domain::SubtitleStream {
+                index: 1,
+                codec: "dvb_teletext".into(),
+                language: Some("deu".into()),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(s.movie, &path.to_string_lossy(), 99, 1, &probe)
+        .await
+        .expect("file");
+    let decision = |subtitle: i64| {
+        get(
+            &format!(
+                "/api/v1/files/{file}/decision?vcodec=h264&acodec=aac&container=mpegts&hdr=0&subtitle={subtitle}"
+            ),
+            Some(&admin),
+        )
+    };
+
+    // The track list and the selected route.
+    let (status, dvb) = call(&app, decision(0)).await;
+    assert_eq!(status, StatusCode::OK, "{dvb}");
+    assert_eq!(dvb["subtitles"][0]["text"], false, "{dvb}");
+    assert_eq!(dvb["subtitles"][0]["native"], false, "{dvb}");
+    assert_eq!(dvb["selection"]["subtitle_route"], "burn", "{dvb}");
+    assert_eq!(dvb["selection"]["subtitle_requires_burn_in"], true, "{dvb}");
+
+    let (status, teletext) = call(&app, decision(1)).await;
+    assert_eq!(status, StatusCode::OK, "{teletext}");
+    let listed = teletext["subtitles"]
+        .as_array()
+        .expect("subtitles")
+        .iter()
+        .map(|track| track["index"].as_i64().expect("index"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed,
+        vec![0],
+        "a track no client can be given is never offered: {teletext}"
+    );
+    assert_eq!(
+        teletext["selection"]["subtitle_route"], "unavailable",
+        "{teletext}"
+    );
+    assert_eq!(
+        teletext["selection"]["subtitle_requires_burn_in"], false,
+        "nothing can draw it, so no burn is planned: {teletext}"
+    );
+
+    // The WebVTT route refuses both by name, before any ffmpeg runs.
+    for index in [0, 1] {
+        let (status, body) = call_text(
+            &app,
+            get(
+                &format!("/api/v1/files/{file}/subs/{index}.vtt"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "track {index}: {body}");
+    }
+
+    // Neither is an input for the unified text-translation route.
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/files/{file}/ai-subtitles"),
+            Some(&admin),
+            serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "target": "en",
+                "route": "text",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "subtitle_not_text", "{body}");
+}
+
 /// The reported defect, end to end: a Blu-ray remux whose English PGS
 /// track carries the container's `default` flag, with an English SRT
 /// beside it, on an HDR delivery.
@@ -21140,7 +22208,7 @@ async fn decision_marks_which_subtitles_can_be_native_hls_renditions() {
 
 #[tokio::test]
 async fn plex_write_image_and_part_paths() {
-    let (app, state) = test_state();
+    let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
@@ -22495,6 +23563,98 @@ async fn the_creating_scan_key_reads_its_own_request_and_another_scan_key_gets_4
     );
 }
 
+#[tokio::test]
+async fn an_admin_can_add_one_library_file_and_read_its_durable_result() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let scan_token = scan_key(&app, &admin, json!(["scan:trigger", "status:read"])).await;
+    let dir = crate::test_tempdir().expect("library fixture");
+    let base = dir.path().canonicalize().expect("canonical");
+    let root = base.join("movies");
+    let other_root = base.join("other");
+    let movie = media(&root, "Heat (1995)", "Heat (1995).mkv");
+    let sibling = media(&root, "Dune (2021)", "Dune (2021).mkv");
+    let other = media(&other_root, "Brazil (1985)", "Brazil (1985).mkv");
+    let mut library_ids = Vec::new();
+    // No full scan is admitted. Only the manual file request can add media.
+    for (name, root) in [("Movies", &root), ("Other", &other_root)] {
+        let library = state
+            .store
+            .create_library(&NewLibrary {
+                name: name.into(),
+                kind: LibraryKind::Movies,
+                paths: vec![root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("create library");
+        library_ids.push(library.id);
+    }
+    let library_id = library_ids[0];
+    let other_library = library_ids[1];
+    let url = format!("/api/v1/libraries/{library_id}/files");
+    let request = |token, path: &Path| post(&url, token, json!({ "path": path }));
+
+    let (status, _) = call(&app, request(Some(&scan_token), &movie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, request(Some(&admin), &root)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a folder must not start a scan"
+    );
+    let (status, body) = call(&app, request(Some(&admin), &other)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "path_outside_library");
+
+    #[cfg(unix)]
+    {
+        let symlink = root.join("shortcut.mkv");
+        std::os::unix::fs::symlink(&movie, &symlink).expect("symlink");
+        let (status, _) = call(&app, request(Some(&admin), &symlink)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let (status, queued) = call(&app, request(Some(&admin), &movie)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["status"], "queued");
+    let request_id = queued["request_id"].as_str().expect("request id");
+    let receipt = format!("{url}/requests/{request_id}");
+    let wrong_receipt = format!("/api/v1/libraries/{other_library}/files/requests/{request_id}");
+    let (status, _) = call(&app, get(&wrong_receipt, Some(&admin))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, get(&receipt, Some(&scan_token))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        get(
+            &format!("/api/v1/scan/requests/{request_id}"),
+            Some(&scan_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let _worker = scan_worker(&state);
+    let (status, result) = call(&app, get(&format!("{receipt}?wait_ms=15000"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "scanned");
+    let files = result["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{result}");
+    assert_eq!(files[0]["state"], "placed", "{result}");
+    assert_eq!(files[0]["path"], movie.display().to_string());
+    let item_id = files[0]["item_id"].as_i64().expect("item id");
+    assert_eq!(result["item_id_text"], item_id.to_string());
+    assert!(state
+        .store
+        .get_file_by_path(&sibling.to_string_lossy())
+        .await
+        .expect("look up sibling file")
+        .is_none());
+}
+
 /// A replacement credential never inherits a deleted key's scan ownership or
 /// idempotency namespace, even when SQLite reuses its numeric API-key id.
 #[tokio::test]
@@ -23177,6 +24337,13 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
         .expect("request")
         .remove(0)
         .job_id;
+    let wait_uri = format!("/api/v1/scan/requests/{id}?wait_ms=15000");
+    let read = app.clone().oneshot(get(&wait_uri, Some(&key)));
+    tokio::pin!(read);
+    tokio::select! {
+        _ = &mut read => panic!("queued receipt returned before its wait expired"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+    }
     let (status, cancelled) = call(
         &app,
         post(
@@ -23188,6 +24355,18 @@ async fn a_cancelled_request_reads_failed_cancelled_and_its_replay_answers_it() 
     .await;
     assert_eq!(status, StatusCode::OK, "{cancelled}");
 
+    let live = tokio::time::timeout(std::time::Duration::from_secs(3), read)
+        .await
+        .expect("the live receipt should settle before the wait expires")
+        .expect("live receipt response");
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(live.headers()["x-cinema-scan-wait"], "1");
+    let bytes = axum::body::to_bytes(live.into_body(), 64 * 1024)
+        .await
+        .expect("read live receipt body");
+    let live: Value = serde_json::from_slice(&bytes).expect("decode live receipt");
+    assert_eq!(live["status"], "failed");
+    assert_eq!(live["code"], "cancelled");
     let (status, record) = call(
         &app,
         get(&format!("/api/v1/scan/requests/{id}"), Some(&key)),
@@ -23733,6 +24912,231 @@ async fn get_it_back_asks_curator_and_says_what_it_answered() {
     assert_eq!(status, StatusCode::FORBIDDEN, "Get it back is for admins");
 }
 
+/// Per-root source readers are the normal settings surface. Each root has a
+/// default of two maintenance readers plus a live-demand slot; root overrides
+/// and explicit aggregate domain caps can be changed without stopping leases.
+#[tokio::test]
+async fn source_readers_per_root_setting_round_trips_and_rejects_only_bad_input() {
+    use plurx_core::domain::{ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult};
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+    };
+
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let library = state
+        .store
+        .create_library(&NewLibrary {
+            name: "Source Capacity".into(),
+            kind: LibraryKind::Movies,
+            paths: vec![std::path::PathBuf::from("/source-capacity")],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = state
+        .store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Capacity".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let file_id = state
+        .store
+        .upsert_file(
+            item,
+            "/source-capacity/capacity.mkv",
+            100,
+            1,
+            &ProbeResult::default(),
+        )
+        .await
+        .expect("file");
+    let roots = crate::source_custody::capacity::root_inventory(
+        &state.store.list_libraries().await.expect("libraries"),
+    );
+    let root_id = roots.first().expect("library root").id.clone();
+
+    let (_, before) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(before["source_readers_per_root"], 2);
+    assert_eq!(before["source_readers_root_overrides"], json!({}));
+
+    let (status, raised) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "source_readers_per_root": 3 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raised}");
+    let now = crate::state::clock_ms();
+    for index in 0..3 {
+        let id = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .enqueue_job(EnqueueJob {
+                id: id.clone(),
+                payload: JobPayload::FragmentIndexBuild {
+                    file_id,
+                    source_generation: "source:1".into(),
+                    source_size: 100,
+                    source_mtime: 1,
+                    source_sha256: "d".repeat(64),
+                    cache_key: format!("{index:064}"),
+                    pipeline_digest: "a".repeat(64),
+                },
+                dedupe_key: format!("fragment:{index}"),
+                priority: 1,
+                not_before_ms: now,
+                now_ms: now,
+                request: JobRequest {
+                    scope: "user:1".into(),
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    request_digest: "b".repeat(64),
+                    consumer_kind: "analysis".into(),
+                    consumer_ref: format!("analysis:{index}"),
+                    target_node_id: None,
+                    deadline_ms: None,
+                    retain_identity: false,
+                },
+            })
+            .await
+            .expect("enqueue");
+        let outcome = state
+            .store
+            .claim_job(ClaimJob {
+                job_id: id,
+                expected_revision: 0,
+                node_id: state.node_id.clone(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexBuild,
+                payload_version: 1,
+                now_ms: now,
+                dispatched_at_ms: now,
+            })
+            .await
+            .expect("claim");
+        assert!(
+            matches!(outcome, ClaimOutcome::Claimed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    let (status, lowered) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "source_readers_per_root": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "lowering never refuses: {lowered}");
+    assert_eq!(lowered["source_readers_per_root"], 1);
+    let (status, summary) = call(&app, get("/api/v1/analysis/summary", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let root = summary["source_capacity"]["roots"]
+        .as_array()
+        .and_then(|roots| {
+            roots
+                .iter()
+                .find(|root| root["root_id"] == root_id.as_str())
+        })
+        .cloned()
+        .expect("root capacity");
+    assert_eq!(root["maintenance"], 3, "{summary}");
+    assert_eq!(root["readers"], 1);
+    assert_eq!(root["waiting_to_apply"], true, "applies as readers finish");
+    let node = summary["source_capacity"]["nodes"]
+        .as_array()
+        .and_then(|nodes| {
+            nodes
+                .iter()
+                .find(|node| node["node_id"] == state.node_id.as_str())
+        })
+        .expect("informational node occupancy");
+    assert!(
+        node.get("readers").is_none(),
+        "node rows do not impose a cap"
+    );
+
+    let (status, overridden) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({ "source_readers_root_overrides": { (root_id.clone()): 4 },
+                    "storage_domain_source_readers": { "nas": 2 } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{overridden}");
+    assert_eq!(
+        overridden["source_readers_root_overrides"],
+        json!({(root_id.clone()): 4})
+    );
+    assert_eq!(
+        overridden["storage_domain_source_readers"],
+        json!({"nas": 2})
+    );
+
+    let (status, cleared) = call(
+        &app,
+        put(
+            "/api/v1/settings",
+            Some(&admin),
+            json!({
+                "source_readers_root_overrides": { (root_id.clone()): null },
+                "storage_domain_source_readers": { "nas": null }
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(
+        cleared["source_readers_root_overrides"],
+        json!({}),
+        "use default"
+    );
+    assert_eq!(
+        cleared["storage_domain_source_readers"],
+        json!({}),
+        "unlimited"
+    );
+
+    for body in [
+        json!({ "source_readers_per_root": 0 }),
+        json!({ "source_readers_per_root": 17 }),
+        json!({ "source_readers_root_overrides": { "node-x": 2 } }),
+        json!({ "source_readers_root_overrides": { "99/2F72656D6F766564": 2 } }),
+        json!({ "source_readers_root_overrides": { (root_id.clone()): 17 } }),
+        json!({ "storage_domain_source_readers": { "nas": 0 } }),
+    ] {
+        let (status, refused) =
+            call(&app, put("/api/v1/settings", Some(&admin), body.clone())).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{body} was accepted: {refused}"
+        );
+    }
+    let (_, after) = call(&app, get("/api/v1/settings", Some(&admin))).await;
+    assert_eq!(
+        after["source_readers_per_root"], 1,
+        "a refused write changes nothing"
+    );
+    assert_eq!(after["source_readers_root_overrides"], json!({}));
+}
+
 // ---------------------------------------------------------------------------
 // Custom tags, rows and Home layout (docs/features/CUSTOM-TAGS-PLAN.md §3, §7)
 // ---------------------------------------------------------------------------
@@ -24041,6 +25445,66 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
         "{home}"
     );
 
+    // Customize Home says which listed rows are empty and why; Home leaves
+    // them out. A row on a tag nobody has applied names that tag.
+    let (status, empty_tag) = call(
+        &app,
+        post("/api/v1/tags", Some(&admin), json!({"name": "gay-themed"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{empty_tag}");
+    let empty_tag = empty_tag["id"].as_i64().expect("id");
+    let (status, empty_row) = call(
+        &app,
+        post(
+            "/api/v1/rows",
+            Some(&admin),
+            json!({"title": "Gay-Themed", "spec": {"all_of": [{"tag": empty_tag}]}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{empty_row}");
+    // The save answers with the same count, so the panel needs no re-read.
+    assert_eq!(empty_row["matching"], 0, "{empty_row}");
+    assert_eq!(empty_row["empty_tags"][0]["id"], empty_tag, "{empty_row}");
+    let empty_row = empty_row["id"].as_i64().expect("id");
+    let (_, layout) = call(&app, get("/api/v1/home/layout", Some(&admin))).await;
+    let listed = |id: i64| {
+        layout["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+            .expect("row listed")
+    };
+    let full = listed(row_id);
+    assert_eq!(full["matching"], 1, "{layout}");
+    assert_eq!(full["empty_tags"], json!([]), "{layout}");
+    assert_eq!(
+        full["title"], "Date night",
+        "row fields stay flat: {layout}"
+    );
+    let empty = listed(empty_row);
+    assert_eq!(empty["matching"], 0, "{layout}");
+    assert_eq!(
+        empty["empty_tags"],
+        json!([{"id": empty_tag, "name": "gay-themed", "editable": true}]),
+        "{layout}"
+    );
+    let (_, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert!(
+        home["rows"].get(empty_row.to_string()).is_none(),
+        "an empty row stays off Home: {home}"
+    );
+    for uri in [
+        format!("/api/v1/rows/{empty_row}"),
+        format!("/api/v1/tags/{empty_tag}"),
+    ] {
+        let (status, _) = call(&app, delete(&uri, Some(&admin))).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{uri}");
+    }
+
     // Move the row first and hide Next up.
     let (status, _) = call(
         &app,
@@ -24090,6 +25554,84 @@ async fn tags_filter_the_grid_drive_search_and_fill_home_rows() {
     assert!(home["rows"].get(row_id.to_string()).is_none(), "{home}");
 }
 
+#[tokio::test]
+async fn tagged_video_inside_a_folder_appears_in_its_reordered_home_row() {
+    let state = test_state_without_router();
+    let app = router(state.clone());
+    let seed = seed_home(&state).await;
+    let admin = setup_admin(&app).await;
+    let (status, tag) = call(
+        &app,
+        post("/api/v1/tags", Some(&admin), json!({"name": "Trips"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{tag}");
+    let tag = tag["id"].as_i64().expect("tag id");
+
+    let path = format!("/api/v1/items/{}/tags", seed.video);
+    let (status, tags) = call(&app, put(&path, Some(&admin), json!({"tag_ids": [tag]}))).await;
+    assert_eq!(status, StatusCode::OK, "{tags}");
+    assert_eq!(tags["tags"][0]["id"], tag, "{tags}");
+
+    let (status, grid) = call(
+        &app,
+        get(
+            &format!("/api/v1/libraries/{}/items?tags={tag}", seed.lib),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{grid}");
+    assert_eq!(grid["total"], 0, "{grid}");
+
+    let spec = json!({
+        "all_of": [{"tag": tag}],
+        "sort": "recently_tagged",
+        "unwatched": "first",
+    });
+    let (status, preview) = call(
+        &app,
+        post("/api/v1/rows/preview", Some(&admin), json!({"spec": spec})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["total"], 1, "{preview}");
+
+    let (status, row) = call(
+        &app,
+        post(
+            "/api/v1/rows",
+            Some(&admin),
+            json!({"title": "Trips", "spec": spec}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{row}");
+    let id = row["id"].as_i64().expect("row id");
+    let key = format!("row:{id}");
+    let (status, _) = call(
+        &app,
+        put(
+            "/api/v1/home/layout",
+            Some(&admin),
+            json!({"entries": [{"key": key}, {"key": "next_up", "hidden": true}]}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, home) = call(&app, get("/api/v1/home/rows", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{home}");
+    assert_eq!(home["layout"][0]["key"], key, "{home}");
+    let layout = home["layout"].as_array().expect("layout");
+    assert_eq!(layout.iter().filter(|entry| entry["key"] == key).count(), 1);
+    assert!(layout.iter().all(|entry| entry["key"] != "next_up"));
+    assert_eq!(
+        home["rows"][id.to_string()]["items"][0]["id"],
+        seed.video,
+        "{home}"
+    );
+}
+
 /// §2.3: nothing outside the native API reads curation, so a tag cannot
 /// reach Jellyfin, Plex or a shared-library receiver.
 #[test]
@@ -24102,5 +25644,53 @@ fn compatibility_and_federation_dtos_never_read_curation() {
         for needle in ["curation", "item_tag_ids", "visible_tags", "rule_items"] {
             assert!(!source.contains(needle), "{name} must not read {needle}");
         }
+    }
+}
+
+/// Re-evaluate M7: reanalyze's sibling for a title's recorded M7 outcome.
+/// Admin-only, 404 for an item that is not there, a count of the outcomes it
+/// forgot, and a plain 409 on a server with no M7 experiment directory rather
+/// than an action that silently does nothing.
+#[tokio::test]
+async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
+    let (_, state) = test_state();
+    let app = router(state.clone());
+    let admin = setup_admin(&app).await;
+    let s = seed_content(&state).await;
+    let path = format!("/api/v1/items/{}/m7/reevaluate", s.ep);
+    assert_eq!(
+        call(&app, post(&path, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/items/999999/m7/reevaluate",
+                Some(&admin),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, body) = call(&app, post(&path, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "M7 is not configured on this server");
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Give the otherwise unconfigured fixture the directory a daemon derives.
+        assert!(state.m7_experiment_dir.is_none());
+        let mut state = state;
+        state.m7_experiment_dir = Some(crate::test_temp_path(format!(
+            "plurx-m7-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let app = router(state);
+        let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "body: {report:?}");
+        assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
     }
 }

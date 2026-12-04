@@ -57,6 +57,45 @@ private final class PDFReaderURLProtocol: URLProtocol {
 }
 #endif
 
+private final class PeakTestTokenStore: TokenStoring {
+    func read() -> String? { nil }
+    func write(_ token: String) -> Bool { true }
+    func clear() {}
+}
+
+/// Records each POSTed `/decision` body and answers with the smallest valid decision.
+private final class DecisionCaptureHTTP: URLProtocol {
+    static var bodies: [Data] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var body = request.httpBody ?? Data()
+        if let stream = request.httpBodyStream {
+            stream.open()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+            stream.close()
+        }
+        Self.bodies.append(body)
+        let reject = request.url?.host == "retry.peak.test" && Self.bodies.count == 1
+        let response = HTTPURLResponse(url: request.url!, statusCode: reject ? 422 : 200, httpVersion: "HTTP/1.1",
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        let answer = reject ? #"{"error":"decision refused for test"}"#
+            : #"{"file_id":1,"method":"direct_play","play_url":"/stream"}"#
+        client?.urlProtocol(self, didLoad: Data(answer.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private struct LayoutWidthPreferenceKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
 
@@ -89,6 +128,8 @@ private struct NativeAPIContractFixture: Decodable {
     let audiobookDetail: ItemDetail
     let page: Page
     let decision: Decision
+    /// The control response's `enhancement_status` while an upgrade is pending.
+    let controlEnhancementStatus: EnhancementStatus
 }
 
 private struct PlayerInputContractFixture: Decodable {
@@ -976,6 +1017,32 @@ final class AppleClientTests: XCTestCase {
         XCTAssertEqual(fixture.page.items?.first?.rollup?.leaves, 20)
         XCTAssertEqual(fixture.decision.delivery?.mode, "remux")
         XCTAssertEqual(fixture.decision.deliveredDynamicRange, "dolby_vision")
+
+        // A version's Dolby Vision facts as labelled values, and the version
+        // picker's one line as the server worded it. "Plays on" is gone: how a
+        // version plays on this device is `decision.picture`.
+        let file = try XCTUnwrap(fixture.itemDetail.files?.first)
+        XCTAssertEqual(file.dvFacts, "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base")
+        XCTAssertEqual(
+            DetailView.episodeMediaInfoRows(file).first { $0.label == "Dolby Vision" }?.facts.map(\.value),
+            ["Profile 7", "Dual layer", "FEL", "HDR10", "6"]
+        )
+        XCTAssertNil(DetailView.episodeMediaInfoRows(MediaFile(id: 1)).first { $0.label == "Dolby Vision" })
+    }
+
+    func testIOSVersionRowsShowEachVersionsDolbyVisionLine() {
+        // An iOS menu shows only a row's first line, so the versions are rows
+        // on the page and each carries the server's Dolby Vision line.
+        let rows = VersionChoiceList.rows([
+            MediaFile(id: 1, filename: "Film.2160p.REMUX.DV.mkv", dvFacts: "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"),
+            MediaFile(id: 2, filename: "Film.1080p.mkv"),
+            MediaFile(id: 3),
+        ], selectedID: 2)
+        XCTAssertEqual(rows, [
+            .init(id: 1, title: "Film.2160p.REMUX.DV.mkv", detail: "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base", selected: false),
+            .init(id: 2, title: "Film.1080p.mkv", detail: nil, selected: true),
+            .init(id: 3, title: "Version 3", detail: nil, selected: false),
+        ])
     }
 
     func testReadingStateDecodesItsRevisionAndRendererNeutralLocator() throws {
@@ -4143,7 +4210,7 @@ final class AppleClientTests: XCTestCase {
             "the owner's stop must record that the picture stopped presenting"
         )
         let start = try XCTUnwrap(
-            source.range(of: "private func sampleSurfacePresentation(at observedPosition: Int, evidence: LocalVideoEvidence) {")
+            source.range(of: "private func sampleSurfacePresentation(")
         )
         let end = try XCTUnwrap(
             source.range(of: "\n    }\n", range: start.upperBound..<source.endIndex)
@@ -4258,6 +4325,45 @@ final class AppleClientTests: XCTestCase {
             XCTAssertEqual(model.kind, .blocking, name)
             XCTAssertEqual(model.currentFault?.cls, .stopped, name)
         }
+    }
+
+    func testSavedStartupFrameRetiresBlockingAtStationaryClock() {
+        let destination = 1_424_363
+        let atDestination = PlayerController.startupVideoFrameMatches(
+            positionMs: destination - 29, clockMs: destination, destinationMs: destination
+        )
+        XCTAssertTrue(atDestination)
+        XCTAssertFalse(PlayerController.startupVideoFrameMatches(
+            positionMs: destination - 500, clockMs: destination, destinationMs: destination
+        ))
+        XCTAssertFalse(PlayerController.startupVideoFrameMatches(
+            positionMs: destination + 700, clockMs: destination + 700, destinationMs: destination
+        ))
+
+        var surface = PlaybackSurfaceModel()
+        let now = ContinuousClock.now
+        surface.apply(.attach(1), now: now)
+        surface.apply(
+            PlaybackSurfaceModel.raise(source: "client_preparing", context: .start, attached: 1),
+            now: now
+        )
+        XCTAssertEqual(surface.kind, .blocking)
+        let presenting = PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 1, picture: true, firstVideoFrame: atDestination
+        )
+        surface.apply(.presenting(presenting, attached: 1), now: now.advanced(by: .milliseconds(1)))
+        XCTAssertTrue(surface.presenting)
+        XCTAssertEqual(surface.kind, .none)
+
+        XCTAssertFalse(PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 1, picture: true
+        ))
+        XCTAssertFalse(PlayerController.surfaceIsPresenting(
+            observedPosition: destination, lastSampleMs: destination,
+            isChangingStream: false, rate: 0, picture: true, firstVideoFrame: atDestination
+        ))
     }
 
     func testAPresentingSampleAfterAStopDemotesToABannerAndLogsTheDisagreement() {
@@ -6561,6 +6667,45 @@ final class AppleClientTests: XCTestCase {
         XCTAssertNil(PlaybackWaitPresentation.detail(for: stagedOpen, live: live))
     }
 
+    #if os(tvOS)
+    @MainActor
+    func testUnnamedNativeAutoCanPrepareTheAuthoritativeCopyRecipe() throws {
+        var negotiation = Decision(fileId: 42, method: "remux", playUrl: "/files/42/hls/sessions")
+        negotiation.displayAwareAutoProtocol = "route-v1"
+        var caps = Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: true)
+        caps.display.presentationTarget = PresentationTarget(widthPx: 3840, heightPx: 2160, revision: 1)
+        let request = try XCTUnwrap(PlayerController.startupPreparationRequest(
+            decision: negotiation, caps: caps, selection: .none, quality: .auto,
+            startMs: 1_424_363, deviceSubtitlesOff: false, subtitleReadiness: .onDemand,
+            routeV1: true, playbackId: UUID().uuidString
+        ))
+
+        XCTAssertEqual(request.intent?.selection.quality, .auto)
+        XCTAssertEqual(request.copy, true)
+        XCTAssertEqual(request.start, 1_424.363)
+    }
+    #endif
+
+    func testStartupPreparationIsAClosedLocalFileResource() throws {
+        let local = try PlaybackFileContext.local(42)
+        XCTAssertEqual(try local.apiPath("hls/prepare-startup"), "files/42/hls/prepare-startup")
+        XCTAssertThrowsError(try local.path("hls/prepare-startup", query: [URLQueryItem(name: "file", value: "7")]))
+        XCTAssertThrowsError(try local.path("hls/prepare-startup/extra"))
+        XCTAssertEqual(try local.apiPath("hls/startup-decision"), "files/42/hls/startup-decision")
+        XCTAssertThrowsError(try local.path("hls/startup-decision/extra"))
+        let session = try local.withSession("00000000-0000-4000-8000-000000000001")
+        XCTAssertThrowsError(try session.path("hls/prepare-startup"))
+        XCTAssertThrowsError(try session.path("hls/startup-decision"))
+    }
+
+    func testNativeStartupSeekRequiresTheRequestedItemClock() {
+        XCTAssertTrue(PlayerController.initialItemSeekLanded(.finished(true), positionMs: 6_174, targetMs: 6_200))
+        XCTAssertFalse(PlayerController.initialItemSeekLanded(.finished(true), positionMs: 5_172, targetMs: 6_200))
+        XCTAssertFalse(PlayerController.initialItemSeekLanded(.finished(false), positionMs: 6_200, targetMs: 6_200))
+        XCTAssertFalse(PlayerController.initialItemSeekLanded(.timedOut, positionMs: 6_200, targetMs: 6_200))
+        XCTAssertFalse(PlayerController.initialItemSeekLanded(.cancelled, positionMs: 6_200, targetMs: 6_200))
+    }
+
     func testLiveCopyRecoverySeeksPastThePrecedingKeyframe() {
         XCTAssertEqual(
             PlayerController.sessionAttachSeekMs(
@@ -8278,7 +8423,10 @@ final class AppleClientTests: XCTestCase {
                     XCTAssertTrue(document.video.allSatisfy { $0.present == expectedPresent })
                     XCTAssertEqual(document.display.hdr, displayHDR)
                     XCTAssertEqual(document.dvTransport, "hls")
-                    XCTAssertEqual(document.transports, ["progressive", "hls", SharedPlaybackTimeline.capability])
+                    XCTAssertEqual(
+                        document.transports,
+                        ["progressive", "hls", SharedPlaybackTimeline.capability, SplitHLSAudio.capability]
+                    )
                     XCTAssertFalse(document.transports.contains { $0.hasPrefix("plurx-internal-relay-") })
                     XCTAssertEqual(document.progressiveHevcSampleEntries, hevc ? ["hvc1"] : nil)
                     XCTAssertEqual(document.learnedLimits, [])
@@ -8317,6 +8465,229 @@ final class AppleClientTests: XCTestCase {
             JSONSerialization.jsonObject(with: encoder.encode(noHEVC)) as? [String: Any]
         )
         XCTAssertNil(noHEVCJSON["progressive_hevc_sample_entries"])
+    }
+
+    private func encodedDisplay(_ document: DeviceCaps) throws -> [String: Any] {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoder.encode(document)) as? [String: Any]
+        )
+        return try XCTUnwrap(json["display"] as? [String: Any])
+    }
+
+    /// A chosen peak rides `display.max_nits` with `peak_source: "viewer"`;
+    /// Auto sends neither key. Apple never sends a platform source.
+    func testAppleCapsSendAViewerChosenPeakAndOmitBothKeysForAuto() throws {
+        for peak in HDRDisplayPeak.allCases where peak != .auto {
+            let nits = try XCTUnwrap(peak.nits)
+            let display = try encodedDisplay(Caps.capsDocument(
+                hevc: true, av1: false, displayHDR: true, dolbyVision: false, displayPeak: peak
+            ))
+            XCTAssertEqual(display["max_nits"] as? Int, nits)
+            XCTAssertEqual(display["peak_source"] as? String, "viewer")
+        }
+
+        for document in [
+            Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: false, displayPeak: .auto),
+            Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: false),
+        ] {
+            let display = try encodedDisplay(document)
+            XCTAssertNil(display["max_nits"])
+            XCTAssertNil(display["peak_source"])
+            XCTAssertNil(document.display.maxNits)
+            XCTAssertNil(document.display.peakSource)
+        }
+    }
+
+    func testHDRDisplayPeakStorageUsesAndroidsValuesAndFallsBackToAuto() throws {
+        XCTAssertEqual(HDRDisplayPeak.allCases.map(\.storageValue),
+                       ["auto", "400", "600", "1000", "1600", "2000", "4000"])
+        XCTAssertEqual(HDRDisplayPeak.allCases.map(\.label),
+                       ["Auto (unknown)", "400 nits", "600 nits", "1000 nits", "1600 nits", "2000 nits", "4000 nits"])
+        XCTAssertNil(HDRDisplayPeak.auto.nits)
+        for peak in HDRDisplayPeak.allCases {
+            XCTAssertEqual(HDRDisplayPeak.fromStorage(peak.storageValue), peak)
+        }
+        XCTAssertEqual(HDRDisplayPeak.fromStorage(nil), .auto)
+        XCTAssertEqual(HDRDisplayPeak.fromStorage("800"), .auto)
+
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(SettingsStore(defaults: defaults).hdrDisplayPeak, .auto)
+        defaults.set("bright", forKey: "plurx.hdrDisplayPeak")
+        XCTAssertEqual(SettingsStore(defaults: defaults).hdrDisplayPeak, .auto)
+        SettingsStore(defaults: defaults).hdrDisplayPeak = .nits1000
+        XCTAssertEqual(defaults.string(forKey: "plurx.hdrDisplayPeak"), "1000")
+        XCTAssertEqual(SettingsStore(defaults: defaults).hdrDisplayPeak, .nits1000)
+    }
+
+    /// A playback keeps the peak admitted at its first decision, including
+    /// "unknown", across later decisions; a changed setting is the next
+    /// playback's.
+    func testAdmittedDisplayPeakSurvivesASettingChangeDuringThePlayback() {
+        func display(_ peak: HDRDisplayPeak) -> DisplayCaps {
+            Caps.capsDocument(hevc: true, av1: false, displayHDR: true, dolbyVision: false, displayPeak: peak).display
+        }
+
+        // Admitted at 1000, then the viewer picks 4000 or Auto: still 1000.
+        let admitted1000 = display(.nits1000)
+        for changed in [HDRDisplayPeak.nits4000, .auto] {
+            let redecided = display(changed).withPeak(from: admitted1000)
+            XCTAssertEqual(redecided.maxNits, 1000)
+            XCTAssertEqual(redecided.peakSource, .viewer)
+        }
+
+        // Admitted as unknown, then the viewer picks 600: still unknown.
+        let admittedUnknown = display(.auto)
+        let stillUnknown = display(.nits600).withPeak(from: admittedUnknown)
+        XCTAssertNil(stillUnknown.maxNits)
+        XCTAssertNil(stillUnknown.peakSource)
+
+        // Nothing admitted yet (first decision, next playback): the setting applies.
+        XCTAssertEqual(display(.nits600).withPeak(from: nil), display(.nits600))
+
+        // Other display facts keep refreshing; only the peak is carried.
+        let refreshed = DisplayCaps(hdr: false, dolbyVision: false, presentationTarget: PresentationTarget(widthPx: 3840, heightPx: 2160, revision: 2))
+            .withPeak(from: admitted1000)
+        XCTAssertFalse(refreshed.hdr)
+        XCTAssertEqual(refreshed.presentationTarget?.revision, 2)
+        XCTAssertEqual(refreshed.maxNits, 1000)
+    }
+
+    /// `playbackDecision` reads the peak from the settings the model was built
+    /// with, not from standard defaults, and sends exactly that on the wire.
+    @MainActor
+    func testPlaybackDecisionSendsThePeakOfTheInjectedSettings() async throws {
+        let one = try await peakDecision(setting: .nits1000)
+        XCTAssertEqual(one.caps.display.maxNits, 1000)
+        XCTAssertEqual(one.caps.display.peakSource, .viewer)
+        XCTAssertEqual(one.sent["max_nits"] as? Int, 1000)
+        XCTAssertEqual(one.sent["peak_source"] as? String, "viewer")
+
+        let auto = try await peakDecision(setting: .auto)
+        XCTAssertNil(auto.caps.display.maxNits)
+        XCTAssertNil(auto.sent["max_nits"])
+        XCTAssertNil(auto.sent["peak_source"])
+    }
+
+    /// A playback keeps the peak its first decision admitted: a setting of 1000
+    /// does not replace an admitted 600, and an admitted unknown stays unknown.
+    @MainActor
+    func testPlaybackDecisionKeepsTheAdmittedPeakOverTheSetting() async throws {
+        let admitted600 = DisplayCaps(hdr: true, dolbyVision: false, maxNits: 600, peakSource: .viewer)
+        let kept = try await peakDecision(setting: .nits1000, admitted: admitted600)
+        XCTAssertEqual(kept.caps.display.maxNits, 600)
+        XCTAssertEqual(kept.sent["max_nits"] as? Int, 600)
+        XCTAssertEqual(kept.sent["peak_source"] as? String, "viewer")
+
+        let admittedUnknown = DisplayCaps(hdr: true, dolbyVision: false)
+        let unknown = try await peakDecision(setting: .nits1000, admitted: admittedUnknown)
+        XCTAssertNil(unknown.caps.display.maxNits)
+        XCTAssertNil(unknown.caps.display.peakSource)
+        XCTAssertNil(unknown.sent["max_nits"])
+        XCTAssertNil(unknown.sent["peak_source"])
+    }
+
+    @MainActor
+    func testPlaybackDecisionUsesThePeakCapturedAtPlay() async throws {
+        let captured = Caps.snapshot(displayPeak: .nits600)
+        let result = try await peakDecision(setting: .nits1000, initialCapabilities: captured)
+        XCTAssertEqual(result.caps.display.maxNits, 600)
+        XCTAssertEqual(result.sent["max_nits"] as? Int, 600)
+    }
+
+    #if os(tvOS)
+    func testDisplaySwitchFailureRecognizesTheExternalDisplayErrorInTheChain() {
+        let code = AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue
+        let underlying = NSError(domain: AVFoundationErrorDomain, code: code)
+        let wrapped = NSError(domain: NSURLErrorDomain, code: -1008, userInfo: [NSUnderlyingErrorKey: underlying])
+        XCTAssertTrue(PlayerController.isExternalDisplayFailure(wrapped))
+        XCTAssertFalse(PlayerController.isExternalDisplayFailure(NSError(domain: NSURLErrorDomain, code: code)))
+        XCTAssertFalse(PlayerController.isExternalDisplayFailure(
+            NSError(domain: AVFoundationErrorDomain, code: AVError.Code.decodeFailed.rawValue)
+        ))
+    }
+    #endif
+
+    @MainActor
+    func testRetryBeforeFirstDecisionKeepsTheCapabilitiesCapturedAtPlay() async throws {
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
+        settings.hdrDisplayPeak = .nits1000
+        let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
+            var api = PlurxAPI(origin: "https://retry.peak.test"); api.testTransport = transport; return api
+        })
+        let controller = PlayerController()
+        DecisionCaptureHTTP.bodies = []
+        defer {
+            controller.stop()
+            model.discovery.stop()
+            defaults.removePersistentDomain(forName: suite)
+            transport.invalidateAndCancel()
+            DecisionCaptureHTTP.bodies = []
+        }
+        controller.start(
+            model: model, itemId: 1, fileId: 1, startMs: 60_000, durationMs: 600_000, title: "Title",
+            initialCapabilities: Caps.snapshot(displayPeak: .nits600)
+        )
+        let firstDeadline = ContinuousClock.now + .seconds(3)
+        while !controller.isPlaybackBlocked, ContinuousClock.now < firstDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(controller.isPlaybackBlocked)
+        XCTAssertNil(controller.decision)
+        controller.retryAfterPlaybackFailure()
+        let retryDeadline = ContinuousClock.now + .seconds(3)
+        while controller.decision == nil, ContinuousClock.now < retryDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(controller.decision)
+        let peaks = try DecisionCaptureHTTP.bodies.map { body in
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let caps = try XCTUnwrap(json["caps"] as? [String: Any])
+            let display = try XCTUnwrap(caps["display"] as? [String: Any])
+            return try XCTUnwrap(display["max_nits"] as? Int)
+        }
+        XCTAssertEqual(peaks, [600, 600])
+    }
+
+    /// One `playbackDecision` through a stubbed transport; returns the caps it
+    /// reports and the `display` object it actually POSTed.
+    @MainActor
+    private func peakDecision(
+        setting: HDRDisplayPeak, admitted: DisplayCaps? = nil,
+        initialCapabilities: CapabilitySnapshot? = nil
+    ) async throws -> (caps: DeviceCaps, sent: [String: Any]) {
+        let suite = "tv.plurx.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DecisionCaptureHTTP.self]
+        let transport = URLSession(configuration: configuration)
+        DecisionCaptureHTTP.bodies = []
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            transport.invalidateAndCancel()
+            DecisionCaptureHTTP.bodies = []
+        }
+        let settings = SettingsStore(defaults: defaults, tokenVault: PeakTestTokenStore(), persistentDomainName: suite)
+        settings.hdrDisplayPeak = setting
+        let model = AppModel(startServices: false, settings: settings, makeAPI: { _ in
+            var api = PlurxAPI(origin: "https://peak.test"); api.testTransport = transport; return api
+        })
+        defer { model.discovery.stop() }
+        let result = try await Caps.PresentationContext.$admittedDisplay.withValue(admitted) {
+            try await model.playbackDecision(fileId: 1, initialCapabilities: initialCapabilities)
+        }
+        let body = try XCTUnwrap(DecisionCaptureHTTP.bodies.first, "the decision request was not sent")
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let caps = try XCTUnwrap(json["caps"] as? [String: Any])
+        return (result.caps, try XCTUnwrap(caps["display"] as? [String: Any]))
     }
 
     func testAudioSinkClaimFollowsTheRouteAndPassesThroughOnlyToAMultichannelReceiver() throws {
@@ -9341,18 +9712,23 @@ final class AppleClientTests: XCTestCase {
 
         let rows = DetailView.episodeMediaInfoRows(file)
         XCTAssertEqual(rows, [
-            EpisodeMediaInfoRow(
-                label: "Video",
-                value: "HEVC · Main 10 · 3840×2160 · Dolby Vision · Profile 7 (HDR10-compatible) · 10-bit · 48 Mb/s"
-            ),
-            EpisodeMediaInfoRow(
-                label: "Audio",
-                value: "Dolby Atmos 7.1 · ENG / AAC 2.0 · JPN"
-            ),
-            EpisodeMediaInfoRow(
-                label: "File",
-                value: "The.Target.S01E01.mkv · MKV · 74.5 GB"
-            ),
+            EpisodeMediaInfoRow(label: "Video", facts: [
+                .init(value: "HEVC", label: "codec"),
+                .init(value: "3840×2160", label: "4K"),
+                .init(value: "Dolby Vision", label: "dynamic range"),
+                .init(value: "10-bit", label: "depth"),
+                .init(value: "48 Mb/s", label: "bitrate"),
+            ]),
+            EpisodeMediaInfoRow(label: "Audio", facts: [
+                .init(value: "Dolby Atmos 7.1", label: "English"),
+                .init(value: "AAC 2.0", label: "Japanese"),
+            ]),
+            EpisodeMediaInfoRow(label: "File", facts: [
+                .init(value: "MKV", label: "container"),
+                .init(value: "74.5 GB", label: "size"),
+                .init(value: "59m", label: "duration"),
+                .init(value: "The.Target.S01E01.mkv", label: "filename", emphasis: .wide),
+            ]),
         ])
         XCTAssertLessThanOrEqual(
             EpisodeMediaInfoMetrics.maximumWidth,
@@ -9385,35 +9761,16 @@ final class AppleClientTests: XCTestCase {
 
     #if os(iOS)
     @MainActor
-    func testEpisodeMediaInfoLabelsGrowAtAccessibilityTextSizes() {
-        func measuredLabelWidth(_ sizeCategory: ContentSizeCategory) -> CGFloat {
-            let controller = UIHostingController(rootView:
-                EpisodeMediaInfoLabel(text: "Audio")
-                    .environment(\.sizeCategory, sizeCategory)
-            )
-            return controller.sizeThatFits(
-                in: CGSize(width: 320, height: 1_000)
-            ).width
-        }
-
-        let standardWidth = measuredLabelWidth(.large)
-        let accessibilityWidth = measuredLabelWidth(.accessibilityExtraExtraExtraLarge)
-        XCTAssertEqual(
-            standardWidth,
-            EpisodeMediaInfoMetrics.minimumLabelWidth,
-            accuracy: 0.5
-        )
-        XCTAssertGreaterThan(
-            accessibilityWidth,
-            EpisodeMediaInfoMetrics.minimumLabelWidth,
-            "large Dynamic Type labels must grow instead of truncating inside a fixed column"
-        )
-
+    func testEpisodeMediaInfoFactsWrapAtAccessibilityTextSizes() {
         let controller = UIHostingController(rootView:
             EpisodeMediaInfoSection(rows: [
-                EpisodeMediaInfoRow(label: "Video", value: "3840×2160 · Dolby Vision"),
-                EpisodeMediaInfoRow(label: "Audio", value: "Dolby Atmos 7.1 · ENG"),
-                EpisodeMediaInfoRow(label: "File", value: "Episode.mkv · 74.5 GB"),
+                EpisodeMediaInfoRow(label: "Video", facts: [
+                    .init(value: "HEVC", label: "codec"), .init(value: "3840×2160", label: "4K"),
+                    .init(value: "HDR10", label: "dynamic range"), .init(value: "10-bit", label: "depth"),
+                ]),
+                EpisodeMediaInfoRow(label: "File", facts: [
+                    .init(value: "Episode.With.A.Very.Long.File.Name.2160p.REMUX.mkv", label: "filename", emphasis: .wide),
+                ]),
             ])
             .environment(\.sizeCategory, .accessibilityExtraExtraExtraLarge)
         )
@@ -12236,6 +12593,33 @@ final class AppleClientTests: XCTestCase {
     /// Criterion 3: the choice reaches `/decision` as `audio=` and `subtitle=`,
     /// with `-1` for Off — and an unmade choice adds nothing at all, so an
     /// ordinary play still sends the request it always sent.
+    func testDeletingAnEarlierAISubtitleRebindsDetailPlayToTheSavedProviderIdentity() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func row(_ index: Int, _ language: String, id: String?, ai: Bool = false) throws -> SubtitleStream {
+            var wire: [String: Any] = ["index": index, "codec": "webvtt", "language": language,
+                                       "default": false, "forced": false]
+            if let id { wire["track_id"] = id }
+            if ai { wire["ai"] = true }
+            return try decoder.decode(SubtitleStream.self, from: JSONSerialization.data(withJSONObject: wire))
+        }
+        let ai = String(repeating: "a", count: 64)
+        let source = try row(1, "en", id: nil)
+        let before = try [source, row(3, "en", id: ai, ai: true), row(4, "es", id: "provider:73")]
+        let after = try [source, row(3, "es", id: "provider:73"), row(4, "es", id: "provider:99")]
+        let deletion = ItemSubtitleChange.removed(trackId: ai, index: 3)
+        XCTAssertEqual(deletion.selectedIndex(4, before: before, after: nil), PrePlaySelection.subtitleOff)
+        let selected = PrePlaySelection(audioIndex: 2, subtitleIndex: deletion.selectedIndex(4, before: before, after: after))
+        XCTAssertEqual(selected.subtitleIndex, 3)
+        XCTAssertTrue(selected.queryItems.contains(URLQueryItem(name: "subtitle", value: "3")))
+        XCTAssertEqual(deletion.selectedIndex(3, before: before, after: after), PrePlaySelection.subtitleOff)
+        XCTAssertEqual(deletion.selectedIndex(1, before: before, after: after), 1)
+        XCTAssertNil(deletion.selectedIndex(nil, before: before, after: after))
+        XCTAssertEqual(deletion.selectedIndex(PrePlaySelection.subtitleOff, before: before, after: after), PrePlaySelection.subtitleOff)
+        let legacy = try [source, row(3, "en", id: ai, ai: true), row(4, "es", id: nil)]
+        XCTAssertEqual(deletion.selectedIndex(4, before: legacy, after: after), PrePlaySelection.subtitleOff)
+    }
+
     func testPrePlaySelectionTravelsAsDecisionQueryParameters() {
         XCTAssertTrue(PrePlaySelection.none.queryItems.isEmpty)
         XCTAssertTrue(PrePlaySelection.none.isEmpty)

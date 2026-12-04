@@ -88,12 +88,17 @@ version = 1
 "retainManualQualityFailure::manualQualityRetention.retained?.viewerEpoch == viewerActionEpoch" = 1
 "retainManualQualityFailure::seekState.generation == retained.seekGeneration" = 1
 "retryNativeSubtitleAfterReadiness::self.viewerActionEpoch == actionEpoch" = 2
-"seekWhenReady::self.seekState.generation == owner.seekGeneration" = 1
-"seekWhenReady::self.viewerActionEpoch == owner.actionEpoch" = 1
-"selectAudio::actionEpoch == viewerActionEpoch" = 1
-"selectAudio::destination.generation == seekState.generation" = 1
 "selectOriginalQuality::actionEpoch == viewerActionEpoch" = 1
 "selectQuality::actionEpoch == viewerActionEpoch" = 1
+# Saved-caption handoff compares the action that began with the live viewer
+# and the new action returned by its successful native-selection commit.
+# They are separate from the attachment epoch because the handoff reopens the
+# presentation. The same checks bind the viewer, principal and player item.
+"ownsSelection::viewerActionEpoch == action" = 1
+"ownsSelection::viewerActionEpoch == committed" = 1
+# The manual action owns both the async handoff and any failure notice. It
+# is captured alongside the operation viewer and the manual request UUID.
+"selectSubtitle::viewerActionEpoch == action" = 2
 "selectSubtitle::actionEpoch == viewerActionEpoch" = 1
 "selectSubtitle::destination.generation == seekState.generation" = 1
 "setPlaybackRequested::attempt.viewerActionEpoch == actionEpoch" = 1
@@ -120,9 +125,14 @@ version = 1
 [fences]
 seekPresentationDeadline = { function = "beginSeekPresentationMonitor", scopes = ["open", "viewerAction", "seek"] }
 seekTelemetrySupersession = { function = "beginSeekPresentationMonitor", scopes = ["seek"] }
+seekPreparationDestination = { function = "ownsSeekPreparation", scopes = ["viewerAction", "seek"] }
 blackFrameDecodeFailure = { function = "queueBlackFrameRecovery", scopes = ["lifecycle", "viewerAction"] }
 stallRecovery = { function = "retrySameDeliveryAfterStall", scopes = ["open", "viewerAction"] }
 itemFailureLadder = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
+startupSurfaceFrame = { function = "sampleStartupSurfaceFrame", scopes = ["open", "viewerAction"] }
+displaySwitchObservation = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
+displaySwitchRetry = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
+displaySwitchFallback = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
 # Exact original pre/post-ACK continuations; each case remains single-use.
 # No epoch scope changes, handwritten allowance growth or renewed capture.
 blackFrameDecoderAcknowledgement = { function = "handleBlackFrameDecodeFailure", scopes = ["lifecycle", "viewerAction"] }
@@ -154,12 +164,17 @@ preparedPipelineRollback = { function = "commitPreparedSuccessor", scopes = ["li
 preparedCommit = { function = "preparedCommitStillOwned", scopes = ["viewerAction"] }
 retainedQualityRestart = { function = "applyRetainedQualityWithRestart", scopes = ["viewerAction"] }
 
+# Soundtrack continuations retain confirmed item, session and credential ownership.
+splitAudioSelectionOwner = { function = "selectAudio", scopes = ["viewerAction"] }
+splitAudioSelectionCompletion = { function = "selectAudio", scopes = ["viewerAction"] }
+audioReopenAfterControl = { function = "reopenWithAudio", scopes = ["viewerAction", "seek"] }
+
 # Caption continuations retain their original viewer-action-only comparisons;
 # lifecycle, item and presentation predicates remain at each call site.
 subtitleReopenCompletion = { function = "applySubtitleSelection", scopes = ["viewerAction"] }
-progressiveCaptionCleanup = { function = "selectProgressiveCaptions", scopes = ["viewerAction"] }
-progressiveCaptionAfterControl = { function = "selectProgressiveCaptions", scopes = ["viewerAction"] }
-progressiveCaptionAfterSubtitleRemoval = { function = "selectProgressiveCaptions", scopes = ["viewerAction"] }
+progressiveCaptionCleanup = { function = "prepareProgressiveCaptionSelection", scopes = ["viewerAction"] }
+progressiveCaptionAfterControl = { function = "prepareProgressiveCaptionSelection", scopes = ["viewerAction"] }
+progressiveCaptionAfterSubtitleRemoval = { function = "prepareProgressiveCaptionSelection", scopes = ["viewerAction"] }
 progressiveAssetCleanup = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }
 progressiveAssetAfterControl = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }
 progressiveAssetAfterSubtitleRemoval = { function = "selectProgressiveAsset", scopes = ["viewerAction"] }

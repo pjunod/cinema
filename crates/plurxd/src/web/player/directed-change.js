@@ -613,8 +613,17 @@ function subtitleReadinessUnavailableNotice(player,delivery){
   return true;
 }
 function nativeHlsSubtitleOrdinal(player,index){
-  const native=(player&&player.subs||[]).filter(s=>s.native===true);
-  return native.findIndex(s=>s.index===index);
+  const track=player?.subs?.find(track=>track.index===index);
+  if(!track?.native)return -1;
+  // A local decision and its later HLS create can see different catalogs.
+  // Select a remembered saved track through the ID-bound sidecar on this file.
+  if((player.fileContext==null||player.fileContext.source_ref?.kind==="local")&&track.downloaded_subtitle_id
+    &&player.preplay?.subtitleTrackId===track.downloaded_subtitle_id)return -1;
+  // Refreshing the file's catalog does not add renditions to the attached HLS master.
+  const native=player.mediaAttachment?.nativeSubtitles||player.subs.filter(track=>track.native===true);
+  return native.findIndex(rendition=>track.downloaded_subtitle_id
+    ? rendition.downloaded_subtitle_id===track.downloaded_subtitle_id
+    : rendition.index===index&&!rendition.downloaded_subtitle_id);
 }
 // Re-selecting a subtitle rendition asks the HLS engine for the current
 // segment again. Video stays attached throughout; this is subtitle I/O only.
@@ -746,8 +755,8 @@ async function applyReadySubtitleRevision(player,index,revision){
   track.mode="showing";
   player._subOff=off;
 }
-function startPlaybackControl(v,p,bootstrap){
-  stopPlaybackControl(p);
+function startPlaybackControl(v,p,bootstrap,keepEnhancementStatus=false){
+  stopPlaybackControl(p,keepEnhancementStatus);
   p.controlLastRequest=null;
   p.controlLastResponse=null;
   p.controlLastExchangeAt=null;
@@ -775,6 +784,10 @@ function startPlaybackControl(v,p,bootstrap){
       capture,
       send:(url,body,signal)=>sendPlaybackControl(url,body,signal,
         p.controlReporter===reporter&&p.mediaAttachment===attachment?candidateLinkReceipt(p,p.fileId):null),
+      onAuthorityLost:()=>{
+        if(p.controlReporter===reporter&&p.mediaAttachment===attachment)
+          clearEffectiveProcessing(p);
+      },
       onExchange:({request,response,error,capture:captured})=>{
         if(continueStoppingPlaybackControl(p,reporter,v,request,response,captured)) return;
         if(!playbackOwnsAttachedMedia(p,true)||p.controlReporter!==reporter
@@ -812,7 +825,20 @@ function startPlaybackControl(v,p,bootstrap){
           const skip=processingSkipFromWire(response?.processing_skip,reporter.bootstrap.generation);
           const skipChanged=JSON.stringify(p.processingSkip)!==JSON.stringify(skip);
           p.processingSkip=skip;
-          if((processingChanged||skipChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
+          // A reply can omit a stage while the verified successor is being
+          // handed over. The current reporter still owns the pending chip.
+          const received=typeof enhancementStatusFromWire==="function"
+            ?enhancementStatusFromWire(response?.enhancement_status,reporter.bootstrap.generation):null;
+          const expectsFel=p.enhancement?.el_kind==="fel"||!!p.enhancement?.active?.includes("FEL");
+          const previous=p.enhancementStatusIntent===captured.intentGeneration?p.enhancementStatus:null;
+          const status=response?.action?.type==="terminal"||request.demand==="end"
+            ||Number(error?.status)===410
+            ||typeof nextEnhancementStatus!=="function"?null
+            :nextEnhancementStatus(previous,received,processing,expectsFel,!!response);
+          const statusChanged=JSON.stringify(p.enhancementStatus||null)!==JSON.stringify(status);
+          p.enhancementStatus=status;
+          p.enhancementStatusIntent=status?captured.intentGeneration:null;
+          if((processingChanged||skipChanged||statusChanged)&&p===PLAYER&&typeof renderPlayerInfo==="function") renderPlayerInfo();
         }
         p.controlLastRequest=request;
         settlePlaybackControlWaiters(p,request,response,error);
@@ -930,8 +956,17 @@ async function openSession(fileId, opts, signal=null, requestId=null, restartSes
   // `plan_derivation.legacy_trusted` off zero.
   const caps=(typeof PLAYER!=="undefined"&&PLAYER&&PLAYER.capsSnapshot)
     ||currentCapsDocument();
+  // A split request is a claim about this start's engine (hls.js plays the
+  // alternate audio group; Safari's native parser ignores it), so the caps
+  // token rides only this create. `split_audio:false` stays on the wire as
+  // the explicit muxed request.
+  // Without a usable caps document the legacy flag carries the request.
+  const splitAv=body.split_audio===true&&capsDocumentIsUsable(caps);
+  if(splitAv) delete body.split_audio;
   if(capsDocumentIsUsable(caps)){
-    body.caps=caps;
+    body.caps=splitAv
+      ?Object.assign({},caps,{transports:[...(caps.transports||[]).filter(t=>t!=="hls-split-av-v1"),"hls-split-av-v1"]})
+      :caps;
     // The other half of the same question. `/decision` is asked with the
     // quality menu's force on the query string; a create that hands the server
     // the document but not the force is re-derived under `Force::Auto`, which
@@ -1263,6 +1298,8 @@ function attachSession(v, t, info, wantSec){
   // The enhancement belongs to this session, so a replacement never inherits
   // its predecessor's: absent is "no Dolby Vision enhancement here".
   t.enhancement=playbackEnhancementFromWire(info.enhancement);
+  // The HDR10+ row is this session's too; absent means not an HDR10+ title.
+  t.hdr10plus=info.hdr10plus&&typeof info.hdr10plus==='object'?info.hdr10plus:null;
   // …and repaint, or the chip keeps its pre-session HTML forever while the
   // one-second stats panel follows the new truth. That is how "DV P7 → HDR10"
   // sat beside "Dynamic range: SDR" on a tone-mapped reference episode I: both
@@ -1275,12 +1312,16 @@ function attachSession(v, t, info, wantSec){
   const into = Math.max(0,(Number(wantSec)||0)-(t.offset||0));
   t.controlPositionHintSec=(t.offset||0)+into;
   attachHls(v, info.playlist_url, into);
+  // The legacy range hint can survive a response that omits its grade.
+  // The quality control uses only this attachment's reported range.
+  if(t.mediaAttachment) t.mediaAttachment.qualityRange=info.delivered_dynamic_range||null;
   startPlaybackControl(v,t,info.control||null);
   t.effectiveProcessing=effectiveHdrProcessing(info.effective_processing,
     t.controlReporter?.bootstrap?.generation,info.delivered_dynamic_range);
   // A new session has no skipped upgrade yet. Without this, the first control
   // exchange saw undefined -> null as a change and repainted the panel.
   t.processingSkip=null;
+  t.enhancementStatus=null;
   if(t===PLAYER) renderPlayerInfo();
   markPlaybackControlSeekExecuted(t,wantSec||0);
   return into + (t.offset||0);
@@ -1339,11 +1380,11 @@ function attachSharedDirect(v,t,info,wantSec){
   t.fileContext=bound;
   t.meta={...(t.meta||{}),fileContext:bound};
   t.sessionId=null; t.streamId=null; t.vod=false; t.offset=0;
-  t.method='direct_play'; t.copyHls=false; t.started=false; t.enhancement=null;
+  t.method='direct_play'; t.copyHls=false; t.started=false; t.enhancement=null; t.hdr10plus=null;
   t.directUrl=info.url; t.probeUrl=info.url;
   if(t===PLAYER) renderPlayerInfo();
   resetMediaSource(v);
-  const attachment=beginPlaybackMediaAttachment(t);
+  const attachment=beginPlaybackMediaAttachment(t,{sourceVideo:true});
   const direct={session_id:info.session_id,attachment,timeline:false};
   t.sharedDirect=direct;
   setPlaybackMediaSource(v,info.url);

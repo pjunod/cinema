@@ -2,7 +2,7 @@ use super::*;
 
 /// A segment, open and ready to stream.
 pub struct SegmentFile {
-    pub file: tokio::fs::File,
+    pub(crate) file: crate::vodserve::ReadyFile,
     pub len: u64,
     pub(crate) delivery: SegmentDelivery,
 }
@@ -32,6 +32,39 @@ pub(crate) struct VodResponsePublication<T> {
 }
 
 impl MediaResponseOwner {
+    pub(crate) fn has_original_subtitle_catalog(&self) -> bool {
+        match &self.0 {
+            MediaResponseOwnerKind::Vod(owner) => owner.original_subtitle_catalog,
+            MediaResponseOwnerKind::Rolling { session, .. } => session.takeover.is_none(),
+        }
+    }
+
+    /// Structural identity of the exact attached presentation, not a request hint.
+    pub(crate) fn is_scalar_vod(&self) -> bool {
+        match &self.0 {
+            MediaResponseOwnerKind::Vod(owner) => owner.is_scalar_playlist(),
+            MediaResponseOwnerKind::Rolling { .. } => false,
+        }
+    }
+
+    pub(crate) fn allows_rolling_scalar(&self) -> bool {
+        match &self.0 {
+            MediaResponseOwnerKind::Rolling { session, .. } => session
+                .native_split
+                .as_ref()
+                .is_none_or(|split| split.allows_scalar()),
+            MediaResponseOwnerKind::Vod(_) => true,
+        }
+    }
+
+    /// Conservative timing from this attachment's immutable media evidence.
+    pub(crate) fn prepared_frame_rate(&self) -> Option<f64> {
+        match &self.0 {
+            MediaResponseOwnerKind::Vod(owner) => owner.prepared_frame_rate(),
+            MediaResponseOwnerKind::Rolling { .. } => None,
+        }
+    }
+
     /// Which kind of owner this is, and the exact producer attempt a rolling
     /// owner is bound to, for correlating a failed response in the log.
     pub(crate) fn log_identity(&self) -> (&'static str, Option<u64>) {
@@ -805,6 +838,30 @@ pub struct HlsContext {
     pub frame_rate: Option<f64>,
 }
 
+impl HlsContext {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        self.codecs
+            .capacity()
+            .checked_add(
+                self.supplemental_codecs
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?
+            .checked_add(
+                self.codec_facts
+                    .as_ref()
+                    .map_or(Some(0), FrozenHlsCodecFacts::requested_heap_bytes)?,
+            )
+    }
+}
+
 /// The frozen component facts of a session's output, separate from the
 /// legacy diagnostic string. They are part of the producer identity and carry
 /// the retained-output bandwidth. Missing audio is not evidence of a
@@ -815,6 +872,31 @@ pub(crate) struct FrozenHlsCodecFacts {
     audio: CodecAudioFact,
     #[serde(skip_serializing_if = "Option::is_none")]
     retained_output: Option<RetainedOutputFacts>,
+}
+
+impl FrozenHlsCodecFacts {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    fn requested_heap_bytes(&self) -> Option<usize> {
+        self.video
+            .as_ref()
+            .map_or(0, |(codec, _)| codec.capacity())
+            .checked_add(match &self.audio {
+                CodecAudioFact::ResolvedOutput(codec) => codec.capacity(),
+                _ => 0,
+            })?
+            .checked_add(self.retained_output.as_ref().map_or(Some(0), |output| {
+                output
+                    .artifact_id
+                    .capacity()
+                    .checked_add(output.output_identity.capacity())
+            })?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1022,4 +1104,83 @@ pub(super) fn first_media_settlement_slots() -> &'static Arc<tokio::sync::Semaph
             MAX_FIRST_MEDIA_SETTLEMENT_OWNERS,
         ))
     })
+}
+
+/// HLS FRAME-RATE is an upper bound. Round toward a shorter interval, including
+/// the Android parser's Float conversion; never widen a decoded-frame proof.
+pub(crate) fn prepared_frame_rate_bound(timescale: u32, interval_ticks: u64) -> Option<f64> {
+    if timescale == 0 || interval_ticks == 0 || interval_ticks > u64::from(timescale) {
+        return None;
+    }
+    let required = f64::from(timescale) / interval_ticks as f64;
+    let mut milli = (u64::from(timescale) * 1_000).div_ceil(interval_ticks);
+    let parsed = (milli as f64 / 1_000.0) as f32;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return None;
+    }
+    if f64::from(parsed) < required {
+        // A three-decimal value can round down at a Float boundary. Move to
+        // the next representable Float before formatting the decimal again.
+        milli =
+            (f64::from(f32::from_bits(parsed.to_bits().checked_add(1)?)) * 1_000.0).ceil() as u64;
+    }
+    let rate = milli as f64 / 1_000.0;
+    let reparsed: f32 = format!("{rate:.3}").parse().ok()?;
+    (reparsed.is_finite() && f64::from(reparsed) >= required).then_some(rate)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn prepared_encoded_frame_rate_bound(
+    encoding_grid: plurx_core::transcode::VodFrameGrid,
+    verified_grid: Option<plurx_core::transcode::VodFrameGrid>,
+    timescale: u32,
+) -> Option<f64> {
+    let grid =
+        verified_grid.filter(|grid| *grid == encoding_grid && grid.numerator == timescale)?;
+    prepared_frame_rate_bound(grid.numerator, u64::from(grid.denominator))
+}
+
+#[cfg(test)]
+mod prepared_timing_tests {
+    use super::{prepared_encoded_frame_rate_bound, prepared_frame_rate_bound};
+    use plurx_core::transcode::VodFrameGrid;
+
+    #[test]
+    fn only_the_verified_encoded_grid_supplies_a_prepared_frame_rate() {
+        let grid = VodFrameGrid::new(24_000, 1_001).expect("valid output grid");
+        let other = VodFrameGrid::new(24, 1).expect("valid alternate grid");
+        assert_eq!(prepared_encoded_frame_rate_bound(grid, None, 24_000), None);
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(other), 24_000),
+            None
+        );
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(grid), 1_000),
+            None
+        );
+        assert_eq!(
+            prepared_encoded_frame_rate_bound(grid, Some(grid), 24_000),
+            prepared_frame_rate_bound(24_000, 1001)
+        );
+    }
+
+    #[test]
+    fn playlist_float_roundtrip_never_widens_the_verified_interval() {
+        for (scale, ticks) in [
+            (1_000, 41),
+            (24_000, 1_001),
+            (90_000, 3_003),
+            (u32::MAX, 1),
+            (u32::MAX, 16_777_217),
+            (1, 1),
+        ] {
+            let rate = prepared_frame_rate_bound(scale, ticks).expect("bounded rate");
+            let parsed: f32 = format!("{rate:.3}").parse().expect("Media3 Float");
+            assert!(1.0 / f64::from(parsed) <= ticks as f64 / f64::from(scale));
+        }
+        assert_eq!(prepared_frame_rate_bound(1_000, 41), Some(24.391));
+        assert!(prepared_frame_rate_bound(0, 1).is_none());
+        assert!(prepared_frame_rate_bound(1_000, 0).is_none());
+        assert!(prepared_frame_rate_bound(1_000, 1_001).is_none());
+    }
 }

@@ -11,6 +11,14 @@ pub(in crate::http) async fn prepare_catalog_test_encoder() {
         .expect("catalog fixture requires an attested FFmpeg runtime");
 }
 
+async fn relay_from_wire_for_test(state: &AppState, request: RelayRequest) -> Response {
+    let now = tokio::time::Instant::now().into_std();
+    let budget = request
+        .owner_budget_at(unix_ms())
+        .expect("test relay requires a live owner budget");
+    relay_local(state, request, now + budget).await
+}
+
 include!("tests/chunk_01.rs");
 include!("tests/chunk_02.rs");
 include!("tests/chunk_03.rs");

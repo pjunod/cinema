@@ -57,25 +57,39 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // Custody retention (main) checks its trigger shape and marker: two more.
     // Offload: committed column shape before its additive schema migration.
     // Storage-domain pending apply checks its trigger shape and marker: two more.
+    // Source leases check their object shape and marker (source_leases_schema_version,
+    // install_source_leases_schema): two more.
     // Scoped application login (delegation) checks its shape and marker: two more.
     // Curation (tags, rows, Home layouts) checks its shape and marker: two more.
     // F+ curve fits check their extension shape and marker: two more.
-    ("hiqlite.rs", 80),
+    // Adaptive attempt/source/settings installation and the typed planning read;
+    // fragment publication (#1827) checks its trigger shape before startup.
+    // The encoded-output publication record settles its catalogue: one more.
+    // Device capabilities (Curator ADR 0031 §5) check their shape and marker: two more.
+    // Analysis source scope checks its view shape and marker: two more.
+    // Source leases check the lease shape and the contract readiness: two more.
+    // M7 startup verifies committed attempt, supersession, and outcome schema shapes.
+    // Offline subtitle receipt and rolling AI policy upgrades each check committed shape.
+    // Generated HDR10+ (E-3EDECE2CA6) checks its table shape and marker: two more.
+    // Enhancement admin priority settles its additive table in the committed catalogue.
+    ("hiqlite.rs", 102),
     // Dispatch installation and lost-ack reconciliation share one catalog probe.
     ("hiqlite/dispatch_turns.rs", 1),
     // Two rating-cache reads and three person-owned list membership/page reads.
     ("hiqlite_annotations.rs", 5),
     // Curation reads are local replica reads: a person's own tags and rows.
     ("hiqlite_curation.rs", 0),
-    // Managed bootstrap validates committed shape and marker. Legacy trigger
-    // installation also checks the committed custody-retention marker.
-    ("hiqlite_background_jobs.rs", 5),
+    // Managed bootstrap validates committed shape and marker. Retention
+    // bootstrap validates the committed custody-retention shape and its
+    // singleton marker before it may keep an existing owner.
+    ("hiqlite_background_jobs.rs", 6),
     ("hiqlite_catalog.rs", 2),
     ("hiqlite_classification.rs", 1),
     ("hiqlite_coordination.rs", 2),
     ("hiqlite_durable.rs", 29),
     ("hiqlite_dv_conversion.rs", 13),
-    ("hiqlite_dvr.rs", 19),
+    // One capture census for local finite trial admission.
+    ("hiqlite_dvr.rs", 20),
     ("hiqlite_fragment_index_cluster.rs", 35),
     ("hiqlite_import.rs", 4),
     ("hiqlite_remote.rs", 4),
@@ -88,7 +102,9 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_live_tv_resource.rs", 1),
     // #1546: the probe-only scan's removal sweep reads the files under one folder.
     // Offload: two identity lookups and one authoritative leaf-count read.
-    ("hiqlite_media.rs", 76),
+    // HDR10+ (E-3EDECE2CA6): the first-frame walk's and the generation walk's
+    // cursors, and the scan a session pins: three more.
+    ("hiqlite_media.rs", 79),
     // Handoff status, the redemption verdict, handoff-audience authentication
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
@@ -96,7 +112,11 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     ("hiqlite_pretranscode.rs", 2),
     ("hiqlite_publication.rs", 7),
     ("hiqlite_reading.rs", 2),
-    ("hiqlite_sessions.rs", 37),
+    // Exact adaptive attempt reads and the maintenance layout guard. The
+    // claim's entry read answers its request row and whether the playback
+    // already exists in one read, so a reopen skips a write and a re-read;
+    // `request_row` keeps its other callers.
+    ("hiqlite_sessions.rs", 40),
     ("hiqlite_sharing.rs", 1),
     ("hiqlite_shared_cache.rs", 4),
     ("hiqlite_timeline_annotations.rs", 2),
@@ -435,7 +455,8 @@ const RAW_CLIENT_SITES: &[(&str, usize)] = &[
     // Watch-column migration, sharing object shape, the cluster compatibility
     // probe and its two committed-marker readers, two Source/custody shape
     // guards, and the one `TimedClient` wrapper that makes the labelled call.
-    ("hiqlite.rs", 8),
+    // The planning wrapper also preserves the vendor's typed schema error.
+    ("hiqlite.rs", 9),
     // The producer payload column shape before a bootstrap ALTER.
     ("hiqlite_background_jobs.rs", 1),
     // The analysis-component and subtitle-source schema currency probes.
@@ -501,6 +522,7 @@ fn the_label_rule_refuses_an_unlabelled_read_and_admits_labelled_ones() {
 /// vocabulary of `plurx_http_store_operations_by_method_total{method}`.
 const STORE_TRAIT_SOURCES: &[&str] = &[
     include_str!("mod.rs"),
+    include_str!("adaptive_resource_attempts.rs"),
     include_str!("background_jobs.rs"),
     include_str!("classification.rs"),
     include_str!("classification_schedule.rs"),
@@ -555,14 +577,20 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     // on a membership change, outside a request's accounting.
     ("analysis_component_schema_is_current", STARTUP),
     ("analysis_coordination_shape", STARTUP),
+    ("analysis_source_scope_schema_version", STARTUP),
     ("bootstrap_with_clock", STARTUP),
     ("bridge_private_lineage_inner", STARTUP),
     ("custody_retention_schema_version", STARTUP),
+    ("fragment_publication_installed", STARTUP),
+    ("hdr10plus_generated_shape", STARTUP),
     ("dispatch_turns_installed", STARTUP),
     ("committed_schema_version_unchecked", STARTUP),
     ("custody_migration_settled", STARTUP),
     ("delegation_schema_version", STARTUP),
     ("drain_deadline_column_present", STARTUP),
+    ("dv_m7_attempt_schema", STARTUP),
+    ("dv_m7_outcome_schema", STARTUP),
+    ("dv_m7_supersession_schema", STARTUP),
     ("dv_refit_schema_version", STARTUP),
     ("dv_title_jobs_schema_version", STARTUP),
     ("invitation_schema_version", STARTUP),
@@ -572,6 +600,7 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("migrate_playback_inputs", STARTUP),
     ("migrate_schema", STARTUP),
     ("offloaded_column_present", STARTUP),
+    ("playback_device_caps_shape", STARTUP),
     ("playback_handoffs_schema_version", STARTUP),
     ("playback_input_keys_shape", STARTUP),
     ("pointer_desired_revision_column_present", STARTUP),
@@ -584,11 +613,30 @@ const NOT_A_STORE_METHOD: &[(&str, &str)] = &[
     ("settle_migration_attempt", STARTUP),
     ("shared_caption_schema_version", STARTUP),
     ("source_arbitration_shape", STARTUP),
+    ("ai_subtitle_compat_installed", STARTUP),
+    ("has_offline_stored_subtitle_column", STARTUP),
+    ("source_leases_schema_version", STARTUP),
     ("storage_domain_pending_schema_version", STARTUP),
+    ("install_adaptive_attempt_schema", STARTUP),
+    ("install_adaptive_source_scope", STARTUP),
+    ("install_encoded_output_publications", STARTUP),
+    ("install_resource_settings_schema", STARTUP),
+    (
+        "adaptive_attempt_read",
+        "the adaptive backend's original authority read with an exact schema and attempt binding",
+    ),
+    (
+        "adaptive_attempt_transaction",
+        "the adaptive backend's committed transaction with one acknowledgement per guarded statement",
+    ),
     ("subtitle_managed_schema_version", STARTUP),
     ("subtitle_text_translation_schema_version", STARTUP),
     ("subtitle_translation_schema_version", STARTUP),
     ("verify_compatibility", STARTUP),
+    (
+        "enhancement_admin_priority_schema",
+        "checks the committed catalogue during schema installation and local readiness until the additive table is visible",
+    ),
     // SQLite import and its verification: an operator command, never a request.
     ("import_instance_setting", IMPORT),
     ("import_sqlite_backup_inner", IMPORT),

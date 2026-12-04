@@ -38,11 +38,11 @@ pub(crate) fn verify_windows_source_path(
     source: &std::fs::File,
     path: &std::path::Path,
 ) -> Result<(), String> {
-    let held = plurx_core::fs_secure::std_file_identity(source)
+    let held = plurx_core::media_io::identity_in_place(source)
         .map_err(|error| format!("stating held Windows source: {error}"))?;
     let reopened = plurx_core::fs_secure::open_read_nofollow_blocking(path)
         .map_err(|error| format!("reopening Windows source without reparse traversal: {error}"))?;
-    let current = plurx_core::fs_secure::std_file_identity(&reopened)
+    let current = plurx_core::media_io::identity_in_place(&reopened)
         .map_err(|error| format!("stating reopened Windows source: {error}"))?;
     if held != current {
         return Err("Windows source changed before ffmpeg spawn".to_owned());
@@ -70,7 +70,20 @@ pub fn ffprobe_bin() -> String {
 /// Dedicated self-contained parser for descriptor-bound local source facts.
 /// General scanning keeps its configured FFprobe and codec/network behavior.
 pub fn bound_ffprobe_bin() -> String {
-    resolve_bin(std::env::var("PLURX_BOUND_FFPROBE").ok(), &ffprobe_bin())
+    let bound_override = std::env::var("PLURX_BOUND_FFPROBE").ok();
+    #[cfg(target_os = "linux")]
+    let fallback = {
+        let sealed = "/usr/lib/plurx/cinema-jellyfin/sealed-ffprobe";
+        let default = if std::path::Path::new(sealed).is_file() {
+            sealed
+        } else {
+            "ffprobe"
+        };
+        resolve_bin(std::env::var("PLURX_FFPROBE").ok(), default)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let fallback = ffprobe_bin();
+    resolve_bin(bound_override, &fallback)
 }
 
 /// Pass held source/sidecar capabilities into reserved child FDs. Duplicate
@@ -105,8 +118,6 @@ pub(crate) fn inherit_file_descriptors_with_cwd(
     let _ = (command, files, cwd_target);
 }
 
-/// Raw-descriptor form used by the producer spawn builder after callers have
-/// reduced held capabilities to the only values safe to capture in `pre_exec`.
 #[cfg(unix)]
 pub(crate) fn inherit_raw_file_descriptors_with_cwd(
     command: &mut tokio::process::Command,
@@ -514,6 +525,112 @@ static EXECUTABLE_CAPTURE_CACHE: std::sync::OnceLock<tokio::sync::Mutex<Executab
     std::sync::OnceLock::new();
 
 impl EncodedExecutable {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .path
+            .capacity()
+            .checked_add(self.digest.capacity())?
+            .checked_add(self.object_version.capacity())?;
+        if let Some(binding) = &self.linux_binding {
+            bytes = bytes.checked_add(binding.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
+    /// Convert cached executable metadata into a finite-VOD planning value.
+    /// This does not open or attest the path; the prearmed source cell later
+    /// verifies the exact held file against this identity and digest.
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The native finite software preparation consumer is Linux-only; preserve cached identity validation as a portable Unix planning projection and its fixtures."
+        )
+    )]
+    pub(crate) fn finite_software_plan(
+        &self,
+    ) -> Result<plurx_core::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable, String>
+    {
+        use plurx_core::source_identity::SourceIdentity;
+
+        // Seven bounded decimal fields fit in at most 146 bytes, including
+        // separators and the sign on the two signed timestamps.
+        if self.object_version.len() > 146 {
+            return Err("invalid cached executable object version".to_owned());
+        }
+        let mut fields = self.object_version.split(':');
+        let dev = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<u64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        let ino = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<u64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        let size = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<u64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        let mtime = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<i64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        let mtime_nsec = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<i64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        let ctime = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<i64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        let ctime_nsec = fields
+            .next()
+            .ok_or("invalid cached executable object version")?
+            .parse::<i64>()
+            .map_err(|_| "invalid cached executable object version")?;
+        if fields.next().is_some() {
+            return Err("invalid cached executable object version".to_owned());
+        }
+
+        let identity =
+            SourceIdentity::from_fields(dev, ino, size, mtime, mtime_nsec, ctime, ctime_nsec);
+        plurx_core::adaptive_resources::runtime::finite_vod::SoftwareAvcExecutable::new(
+            self.path.clone(),
+            identity,
+            &self.digest,
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    /// Capture only the loader path needed by the selected software binary.
+    /// The finite child starts from an empty environment, so callers must add
+    /// this bounded planning value explicitly instead of inheriting process
+    /// state at spawn time.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn finite_software_loader_env(&self) -> std::io::Result<Vec<(String, String)>> {
+        if !self.path.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "selected FFmpeg path is not absolute",
+            ));
+        }
+        finite_loader_environment(std::env::var_os("LD_LIBRARY_PATH"))
+    }
+
     /// A selected Mac graph belongs to the implementation frozen in its plan.
     /// Ordinary plans retain their existing executable-selection behavior.
     pub(crate) fn matches_macos_plan(
@@ -691,6 +808,28 @@ impl EncodedExecutable {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn finite_loader_environment(
+    value: Option<std::ffi::OsString>,
+) -> std::io::Result<Vec<(String, String)>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let value = value.into_string().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "LD_LIBRARY_PATH is not valid UTF-8",
+        )
+    })?;
+    if value.len() > 4096 || value.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "LD_LIBRARY_PATH exceeds its bound",
+        ));
+    }
+    Ok(vec![("LD_LIBRARY_PATH".to_owned(), value)])
+}
+
 /// The executable and first line it reports from `-version`.
 pub async fn ffmpeg_build() -> String {
     let bin = ffmpeg_bin();
@@ -848,7 +987,7 @@ pub(crate) async fn held_source_index_probe_json(
     source: &std::fs::File,
     budget: Duration,
     cancel: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<String, String> {
+) -> Result<String, HeldProbeError> {
     let document = held_source_probe_json_with_limits(
         source,
         Duration::from_secs(30).min(budget),
@@ -884,12 +1023,36 @@ pub(crate) struct HeldPacketProbeRequest {
     pub packet_limit: Option<u32>,
 }
 
+/// Whether a probe child that exited with `status` was killed by a SIGKILL
+/// its runner did not send — the kernel's OOM killer, or an operator's stop
+/// from Activity (`http::system::stop_process`).
+///
+/// Every held-source probe runner here settles its own deadline and
+/// cancellation as an error before it has an exit status, so a SIGKILL
+/// status is never the runner's own. Either way it says nothing about the
+/// media: the same read may succeed later, and its retries stay bounded by
+/// the index retry window and attempt limit, as the index pipe's do.
+pub(crate) fn killed_externally(status: std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        false
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum HeldPacketProbeError {
     Timeout,
     OutputLimit,
     Source(String),
     Process(String),
+    /// [`killed_externally`]: the probe was killed, not refused.
+    Interrupted(String),
 }
 
 impl HeldPacketProbeError {
@@ -897,7 +1060,53 @@ impl HeldPacketProbeError {
         match self {
             Self::Timeout => "packet probe timed out".to_owned(),
             Self::OutputLimit => "packet probe exceeded its output bound".to_owned(),
-            Self::Source(reason) | Self::Process(reason) => reason.clone(),
+            Self::Source(reason) | Self::Process(reason) | Self::Interrupted(reason) => {
+                reason.clone()
+            }
+        }
+    }
+
+    fn exited(status: std::process::ExitStatus, stderr: &[u8]) -> Self {
+        let reason = format!(
+            "packet probe exited {status}: {}",
+            String::from_utf8_lossy(stderr).trim()
+        );
+        if killed_externally(status) {
+            Self::Interrupted(reason)
+        } else {
+            Self::Process(reason)
+        }
+    }
+}
+
+/// Why a bounded held-source probe child (the metadata probe, the F+
+/// first-packet identity) returned no output.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeldProbeError {
+    /// Its own deadline stopped it.
+    Timeout(String),
+    /// [`killed_externally`]: the probe was killed, not refused.
+    Interrupted(String),
+    Failed(String),
+}
+
+impl HeldProbeError {
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Self::Timeout(reason) | Self::Interrupted(reason) | Self::Failed(reason) => reason,
+        }
+    }
+}
+
+impl From<String> for HeldProbeError {
+    /// The bounded runner reports its own deadline in words
+    /// (`bounded_command_capture_cancellable`); every other text error is a
+    /// failure. An external kill never arrives as text: it is an exit status.
+    fn from(reason: String) -> Self {
+        if reason.contains("timed out after") {
+            Self::Timeout(reason)
+        } else {
+            Self::Failed(reason)
         }
     }
 }
@@ -913,9 +1122,40 @@ pub(crate) async fn held_source_packet_probe_json(
     timeout: Duration,
     max_stdout_bytes: u64,
 ) -> Result<Vec<u8>, HeldPacketProbeError> {
+    held_source_packet_probe(source, request, timeout, max_stdout_bytes, false).await
+}
+
+/// Read packet clocks and payload identity from an independently opened held input.
+pub(crate) async fn held_source_audio_packets(
+    source: &std::fs::File,
+    stream_index: u32,
+    timeout: Duration,
+    max_stdout_bytes: u64,
+) -> Result<Vec<u8>, HeldPacketProbeError> {
+    held_source_packet_probe(
+        source,
+        HeldPacketProbeRequest {
+            stream_index,
+            start_seconds: None,
+            packet_limit: None,
+        },
+        timeout,
+        max_stdout_bytes,
+        true,
+    )
+    .await
+}
+
+async fn held_source_packet_probe(
+    source: &std::fs::File,
+    request: HeldPacketProbeRequest,
+    timeout: Duration,
+    max_stdout_bytes: u64,
+    payload_hash: bool,
+) -> Result<Vec<u8>, HeldPacketProbeError> {
     #[cfg(windows)]
     let (source_path, held_identity) = {
-        let held_identity = plurx_core::fs_secure::std_file_identity(source).map_err(|error| {
+        let held_identity = plurx_core::media_io::identity_in_place(source).map_err(|error| {
             HeldPacketProbeError::Source(format!("reading held source identity: {error}"))
         })?;
         let source_path = plurx_core::fs_secure::std_file_path(source).map_err(|error| {
@@ -925,7 +1165,7 @@ pub(crate) async fn held_source_packet_probe_json(
             plurx_core::fs_secure::open_read_nofollow_blocking(&source_path).map_err(|error| {
                 HeldPacketProbeError::Source(format!("reopening held source path: {error}"))
             })?;
-        if plurx_core::fs_secure::std_file_identity(&reopened).map_err(|error| {
+        if plurx_core::media_io::identity_in_place(&reopened).map_err(|error| {
             HeldPacketProbeError::Source(format!("reading reopened source identity: {error}"))
         })? != held_identity
         {
@@ -936,18 +1176,13 @@ pub(crate) async fn held_source_packet_probe_json(
         (source_path, held_identity)
     };
 
-    let input = match crate::background_jobs::source_budget() {
-        Some(budget) => Some(
-            crate::source_input::SourceInput::open_background_held(
-                crate::fragment_index_cluster::SourceFence::clone_current_held(source)
-                    .map_err(HeldPacketProbeError::Source)?,
-                "application/octet-stream",
-                budget,
-            )
+    // Audio copy evidence reads the full source during foreground preparation.
+    let input = if payload_hash || crate::background_jobs::source_budget().is_some() {
+        crate::source_input::SourceInput::open_current_held(source, "held-packet-probe")
             .await
-            .map_err(HeldPacketProbeError::Source)?,
-        ),
-        None => None,
+            .map_err(HeldPacketProbeError::Source)?
+    } else {
+        None
     };
     let mut command = tokio::process::Command::new(ffprobe_bin());
     #[cfg(unix)]
@@ -963,8 +1198,15 @@ pub(crate) async fn held_source_packet_probe_json(
         &request.stream_index.to_string(),
         "-show_packets",
         "-show_entries",
-        "packet=stream_index,pts,dts,duration",
+        if payload_hash {
+            "packet=stream_index,pts,dts,duration,size,flags,data_hash:packet_side_data=side_data_type"
+        } else {
+            "packet=stream_index,pts,dts,duration"
+        },
     ]);
+    if payload_hash {
+        command.args(["-show_data_hash", "sha256"]);
+    }
     let interval = match (request.start_seconds, request.packet_limit) {
         (None, Some(limit)) => Some(format!("%+#{limit}")),
         (Some(start), None) => Some(format!("{}%+{EOF_PROBE_SPAN_SECONDS}", start.max(0))),
@@ -995,15 +1237,7 @@ pub(crate) async fn held_source_packet_probe_json(
     if let Some(input) = input {
         let cap = usize::try_from(max_stdout_bytes.saturating_add(1))
             .map_err(|error| HeldPacketProbeError::Process(error.to_string()))?;
-        let output = plurx_core::process::source_lifetime::mediated(
-            plurx_core::process::bounded::output_command(
-                &mut command,
-                timeout,
-                cap,
-                crate::process_control::ChildWork::background("fragment index packet probe"),
-            ),
-        )
-        .await;
+        let output = brokered_packet_probe_output(&mut command, timeout, cap).await;
         input.close_and_wait().await.map_err(|error| {
             HeldPacketProbeError::Source(format!("joining packet source input: {error}"))
         })?;
@@ -1018,11 +1252,7 @@ pub(crate) async fn held_source_packet_probe_json(
             return Err(HeldPacketProbeError::OutputLimit);
         }
         if !output.status.success() {
-            return Err(HeldPacketProbeError::Process(format!(
-                "packet probe exited {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
+            return Err(HeldPacketProbeError::exited(output.status, &output.stderr));
         }
         return Ok(output.stdout);
     }
@@ -1051,10 +1281,7 @@ pub(crate) async fn held_source_packet_probe_json(
     let collected = tokio::time::timeout(timeout, collect).await;
     let result = match collected {
         Ok(Ok((stdout, _stderr, status))) if status.success() => Ok(stdout),
-        Ok(Ok((_stdout, stderr, status))) => Err(HeldPacketProbeError::Process(format!(
-            "packet probe exited {status}: {}",
-            String::from_utf8_lossy(&stderr).trim()
-        ))),
+        Ok(Ok((_stdout, stderr, status))) => Err(HeldPacketProbeError::exited(status, &stderr)),
         Ok(Err(error)) => Err(error),
         Err(_) => Err(HeldPacketProbeError::Timeout),
     };
@@ -1064,7 +1291,7 @@ pub(crate) async fn held_source_packet_probe_json(
     }
     #[cfg(windows)]
     {
-        if plurx_core::fs_secure::std_file_identity(source).map_err(|error| {
+        if plurx_core::media_io::identity_in_place(source).map_err(|error| {
             HeldPacketProbeError::Source(format!("re-reading held source identity: {error}"))
         })? != held_identity
         {
@@ -1078,7 +1305,7 @@ pub(crate) async fn held_source_packet_probe_json(
                     "reopening packet-probed source path: {error}"
                 ))
             })?;
-        if plurx_core::fs_secure::std_file_identity(&current).map_err(|error| {
+        if plurx_core::media_io::identity_in_place(&current).map_err(|error| {
             HeldPacketProbeError::Source(format!("reading packet-probed source identity: {error}"))
         })? != held_identity
         {
@@ -1088,6 +1315,30 @@ pub(crate) async fn held_source_packet_probe_json(
         }
     }
     result
+}
+
+async fn brokered_packet_probe_output(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+    cap: usize,
+) -> std::io::Result<plurx_core::process::bounded::Output> {
+    use plurx_core::process::{bounded, source_lifetime, ChildWork};
+
+    // Only the broker URL is an input. Avoid the daemon's ambient cwd for
+    // an absolute probe while preserving relative tool resolution.
+    if std::path::Path::new(command.as_std().get_program()).is_absolute() {
+        source_lifetime::configure_brokered_cwd(command.as_std_mut());
+    }
+    let manifest = crate::producer_spawn::Descriptors::default()
+        .prepare(command, crate::producer_spawn::ChildStdios::CAPTURED)?;
+    source_lifetime::brokered(bounded::output_command_with_descriptors(
+        command,
+        timeout,
+        cap,
+        ChildWork::background("fragment index packet probe"),
+        manifest,
+    ))
+    .await
 }
 
 async fn read_packet_probe_pipe(
@@ -1199,7 +1450,7 @@ async fn held_source_probe_json_with_limits(
     label: &'static str,
     work: crate::process_control::ChildWork,
     cancel: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<String, String> {
+) -> Result<String, HeldProbeError> {
     if let Some(budget) = crate::background_jobs::source_budget() {
         let input = crate::source_input::SourceInput::open_background_held(
             crate::fragment_index_cluster::SourceFence::clone_current_held(source)?,
@@ -1211,6 +1462,8 @@ async fn held_source_probe_json_with_limits(
         command.args([
             "-v",
             "error",
+            "-threads",
+            "1",
             "-print_format",
             "json",
             "-show_format",
@@ -1218,30 +1471,30 @@ async fn held_source_probe_json_with_limits(
             "-show_chapters",
             input.url(),
         ]);
-        let output =
-            bounded_command_output_cancellable(command, timeout, max_bytes, label, cancel, work)
-                .await;
+        let output = metadata_probe_output(command, timeout, max_bytes, label, cancel, work).await;
         input
             .close_and_wait()
             .await
             .map_err(|error| format!("joining held probe source input: {error}"))?;
         return String::from_utf8(output?.stdout)
-            .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}"));
+            .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}").into());
     }
 
     #[cfg(windows)]
     {
-        let held_identity = plurx_core::fs_secure::std_file_identity(source)
+        let held_identity = plurx_core::media_io::identity_in_place(source)
             .map_err(|error| format!("reading held source identity: {error}"))?;
         let source_path = plurx_core::fs_secure::std_file_path(source)
             .map_err(|error| format!("resolving held source path: {error}"))?;
         let reopened = plurx_core::fs_secure::open_read_nofollow_blocking(&source_path)
             .map_err(|error| format!("reopening held source path: {error}"))?;
-        if plurx_core::fs_secure::std_file_identity(&reopened)
+        if plurx_core::media_io::identity_in_place(&reopened)
             .map_err(|error| format!("reading reopened source identity: {error}"))?
             != held_identity
         {
-            return Err("held source path changed before FFprobe launch".to_owned());
+            return Err("held source path changed before FFprobe launch"
+                .to_owned()
+                .into());
         }
         let mut command = tokio::process::Command::new(ffprobe_bin());
         command.args([
@@ -1255,24 +1508,23 @@ async fn held_source_probe_json_with_limits(
         ]);
         command.arg(&source_path);
         let output =
-            bounded_command_output_cancellable(command, timeout, max_bytes, label, cancel, work)
-                .await?;
-        if plurx_core::fs_secure::std_file_identity(source)
+            metadata_probe_output(command, timeout, max_bytes, label, cancel, work).await?;
+        if plurx_core::media_io::identity_in_place(source)
             .map_err(|error| format!("re-reading held source identity: {error}"))?
             != held_identity
         {
-            return Err("held source changed during FFprobe".to_owned());
+            return Err("held source changed during FFprobe".to_owned().into());
         }
         let current = plurx_core::fs_secure::open_read_nofollow_blocking(&source_path)
             .map_err(|error| format!("reopening probed source path: {error}"))?;
-        if plurx_core::fs_secure::std_file_identity(&current)
+        if plurx_core::media_io::identity_in_place(&current)
             .map_err(|error| format!("reading probed source identity: {error}"))?
             != held_identity
         {
-            return Err("held source path changed during FFprobe".to_owned());
+            return Err("held source path changed during FFprobe".to_owned().into());
         }
         return String::from_utf8(output.stdout)
-            .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}"));
+            .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}").into());
     }
     #[cfg(unix)]
     {
@@ -1289,11 +1541,69 @@ async fn held_source_probe_json_with_limits(
             "/dev/fd/3",
         ]);
         let output =
-            bounded_command_output_cancellable(command, timeout, max_bytes, label, cancel, work)
-                .await?;
+            metadata_probe_output(command, timeout, max_bytes, label, cancel, work).await?;
         String::from_utf8(output.stdout)
-            .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}"))
+            .map_err(|error| format!("ffprobe returned non-UTF-8 JSON: {error}").into())
     }
+}
+
+/// [`bounded_command_output_cancellable`] for the metadata probe, keeping
+/// the exit status long enough to tell a refusal from an external kill.
+async fn metadata_probe_output(
+    command: tokio::process::Command,
+    timeout: Duration,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+) -> Result<BoundedOutput, HeldProbeError> {
+    let outcome =
+        bounded_command_capture_cancellable(command, timeout, max_bytes, label, cancel, work)
+            .await?;
+    held_probe_outcome(label, outcome)
+}
+
+/// [`metadata_probe_output`] for an FFmpeg child that reads its source through
+/// inherited descriptors, as [`bounded_ffmpeg_output_descriptors_cancellable`]
+/// runs it.
+pub(crate) async fn held_ffmpeg_probe_output(
+    command: tokio::process::Command,
+    timeout: Duration,
+    max_bytes: u64,
+    label: &'static str,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    work: crate::process_control::ChildWork,
+    descriptors: crate::producer_spawn::Descriptors,
+) -> Result<BoundedOutput, HeldProbeError> {
+    let outcome = bounded_command_capture_descriptors_cancellable(
+        command,
+        timeout,
+        max_bytes,
+        label,
+        cancel,
+        work,
+        Some((
+            descriptors,
+            crate::producer_spawn::ArgumentProfile::Ffmpeg { drm_device: None },
+        )),
+    )
+    .await?;
+    held_probe_outcome(label, outcome)
+}
+
+fn held_probe_outcome(
+    label: &'static str,
+    outcome: BoundedCommandOutcome,
+) -> Result<BoundedOutput, HeldProbeError> {
+    if !outcome.status.success() {
+        let reason = format!("{label} exited {}", outcome.status);
+        return Err(if killed_externally(outcome.status) {
+            HeldProbeError::Interrupted(reason)
+        } else {
+            HeldProbeError::Failed(reason)
+        });
+    }
+    Ok(outcome.output?)
 }
 
 fn normalized_probe_document(raw: &str) -> Result<serde_json::Value, String> {
@@ -2477,6 +2787,9 @@ async fn clock_package_document(
 pub(crate) struct EncodedEngine {
     pub digest: String,
     process_identity: String,
+    /// Same-boot, attested software identity. Legacy encoded keys retain the
+    /// process-scoped `digest`; only the fixed finite software profile uses it.
+    stable_software_digest: Option<String>,
     /// The encoder dependency closure. Statted under `kind="media"`.
     objects: Arc<[(std::path::PathBuf, String)]>,
     /// The frozen Fontconfig environment a text burn renders under, kept
@@ -2489,6 +2802,145 @@ pub(crate) struct EncodedEngine {
 }
 
 impl EncodedEngine {
+    /// Translate the admitted planning collector's immutable observations into
+    /// the existing finite recipe identity. This performs no native I/O: core
+    /// retains the original collection/closure authority, and the finite
+    /// producer revalidates these exact objects under its own admission.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_fixed_planning_attestation(
+        attestation: &plurx_core::adaptive_resources::runtime::planning_probe::FixedPlanningEngineAttestation,
+    ) -> Result<(EncodedExecutable, Self, String), String> {
+        let producer = attestation.producer();
+        let reporter = attestation.reporter();
+        let executable = EncodedExecutable {
+            path: producer.path().to_owned(),
+            digest: producer.sha256().to_owned(),
+            object_version: engine_object_version_from_identity(producer.source_identity()),
+            linux_binding: None,
+        };
+        // Validate the pure planning representation too. These constructors
+        // cannot open a pathname or turn metadata into a custody receipt.
+        executable.finite_software_plan()?;
+        let reporter = EncodedExecutable {
+            path: reporter.path().to_owned(),
+            digest: reporter.sha256().to_owned(),
+            object_version: engine_object_version_from_identity(reporter.source_identity()),
+            linux_binding: None,
+        };
+        reporter.finite_software_plan()?;
+        let process = encoded_process_identity();
+        let mut digest = Sha256::new();
+        digest.update(b"plurx/encoded-vod/engine-v1\0");
+        digest.update(attestation.media_digest().as_bytes());
+        digest.update(process.as_bytes());
+        let stable_software_digest = attestation.boot_id().map(|boot| {
+            let mut hash = Sha256::new();
+            hash.update(b"plurx/finite-software/engine/same-boot-v1\0");
+            hash.update(boot.as_bytes());
+            hash.update(attestation.media_digest().as_bytes());
+            hex::encode(hash.finalize())
+        });
+        let mut engine = Self {
+            digest: hex::encode(digest.finalize()),
+            process_identity: process.to_owned(),
+            stable_software_digest,
+            objects: attestation.dependencies().to_vec().into(),
+            font_objects: Arc::from([]),
+            font_env: None,
+        };
+        // Match bind_clock_reporter's identity domains without repeating its
+        // native stat. The admitted collector already checked this reporter;
+        // the same reporter observation joins the finite engine's own fence.
+        let mut digest = Sha256::new();
+        digest.update(b"plurx/held-source-clock-reporter/v1\0");
+        digest.update(engine.digest.as_bytes());
+        digest.update(reporter.digest.as_bytes());
+        engine.digest = hex::encode(digest.finalize());
+        engine.extend_stable_software_digest(
+            b"plurx/finite-software/clock-reporter/v1\0",
+            &[&reporter.digest],
+        );
+        let mut objects = engine.objects.to_vec();
+        objects.push(reporter.attestation_object());
+        engine.objects = objects.into();
+        Ok((executable, engine, attestation.build_line().to_owned()))
+    }
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let mut bytes = self
+            .digest
+            .capacity()
+            .checked_add(self.process_identity.capacity())?
+            .checked_add(
+                self.stable_software_digest
+                    .as_ref()
+                    .map_or(0, String::capacity),
+            )?
+            .checked_add(
+                self.objects
+                    .len()
+                    .checked_mul(std::mem::size_of::<(std::path::PathBuf, String)>())?,
+            )?
+            .checked_add(
+                self.font_objects
+                    .len()
+                    .checked_mul(std::mem::size_of::<(std::path::PathBuf, String)>())?,
+            )?;
+        for (path, version) in self.objects.iter().chain(self.font_objects.iter()) {
+            bytes = bytes
+                .checked_add(path.capacity())?
+                .checked_add(version.capacity())?;
+        }
+        if let Some(environment) = &self.font_env {
+            bytes = bytes
+                .checked_add(std::mem::size_of::<crate::fontenv::FontEnvironment>())?
+                .checked_add(environment.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
+    /// Own a bounded copy of the attested dependency/reporter versions for
+    /// core's fixed finite command. This carries drift facts, not proof of
+    /// native custody or child closure.
+    #[cfg(unix)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite software preparation enters only on Linux; preserve the original attested dependency snapshot projection without opening or replacing native objects."
+        )
+    )]
+    pub(crate) fn finite_software_snapshot(
+        &self,
+        executable: &EncodedExecutable,
+    ) -> Result<plurx_core::adaptive_resources::runtime::finite_vod::FiniteEngineSnapshot, String>
+    {
+        // The engine fence pins `version|sha256:digest` so an unsettled object
+        // is rehashed before reuse. Core's finite snapshot remains the
+        // metadata-only drift fence and accepts only the bare object version.
+        let mut objects = Vec::new();
+        objects
+            .try_reserve_exact(self.objects.len())
+            .map_err(|_| "reserving finite engine snapshot failed".to_owned())?;
+        objects.extend(self.objects.iter().map(|(path, version)| {
+            (
+                path.clone(),
+                engine_object_metadata_version(version).to_owned(),
+            )
+        }));
+        plurx_core::adaptive_resources::runtime::finite_vod::FiniteEngineSnapshot::from_captured(
+            &objects,
+            executable.linux_binding.clone(),
+        )
+        .map_err(|error| error.to_string())
+    }
+
     /// A deployed Mac parser and producer share the validated package's demux
     /// source/quilt. Legacy pairs retain their exact reporter identity without
     /// claiming a matched-source package. This adds objects to the existing
@@ -2608,6 +3060,14 @@ impl EncodedEngine {
             hash.update(association.source_digest().as_bytes());
             hash.update(reporter.digest.as_bytes());
             self.digest = hex::encode(hash.finalize());
+            self.extend_stable_software_digest(
+                b"plurx/finite-software/linux-clock-package/v1\0",
+                &[
+                    association.capsule_digest(),
+                    association.source_digest(),
+                    &reporter.digest,
+                ],
+            );
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let _ = producer; // exact reporter; no matched-source package claim
@@ -2628,6 +3088,10 @@ impl EncodedEngine {
         hash.update(self.digest.as_bytes());
         hash.update(reporter.digest.as_bytes());
         self.digest = hex::encode(hash.finalize());
+        self.extend_stable_software_digest(
+            b"plurx/finite-software/clock-reporter/v1\0",
+            &[&reporter.digest],
+        );
         let mut objects = self.objects.to_vec();
         objects.push(reporter.attestation_object());
         self.objects = objects.into();
@@ -2697,6 +3161,16 @@ impl EncodedEngine {
         digest.update(b"plurx/encoded-vod/engine-v1\0");
         digest.update(media.digest.as_bytes());
         digest.update(process.as_bytes());
+        #[cfg(target_os = "linux")]
+        let mut stable_software = finite_software_boot_id().map(|boot_id| {
+            let mut hash = Sha256::new();
+            hash.update(b"plurx/finite-software/engine/same-boot-v1\0");
+            hash.update(boot_id.as_bytes());
+            hash.update(media.digest.as_bytes());
+            hash
+        });
+        #[cfg(not(target_os = "linux"))]
+        let mut stable_software: Option<Sha256> = None;
         let mut objects = media.objects.to_vec();
         let mut font_objects: Vec<(std::path::PathBuf, String)> = Vec::new();
         let mut font_env = None;
@@ -2775,6 +3249,9 @@ impl EncodedEngine {
                 }
             };
             digest.update(frozen.digest().as_bytes());
+            if let Some(stable) = stable_software.as_mut() {
+                stable.update(frozen.digest().as_bytes());
+            }
             font_objects = frozen.objects().to_vec();
             font_env = Some(frozen);
         }
@@ -2786,6 +3263,7 @@ impl EncodedEngine {
         Ok(Self {
             digest: hex::encode(digest.finalize()),
             process_identity: process.to_owned(),
+            stable_software_digest: stable_software.map(|hash| hex::encode(hash.finalize())),
             objects: objects.into(),
             font_objects: font_objects.into(),
             font_env,
@@ -2907,6 +3385,24 @@ impl EncodedEngine {
         &self.process_identity
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn stable_software_digest(&self) -> Option<&str> {
+        self.stable_software_digest.as_deref()
+    }
+
+    fn extend_stable_software_digest(&mut self, domain: &[u8], values: &[&str]) {
+        if let Some(previous) = self.stable_software_digest.as_mut() {
+            let mut hash = Sha256::new();
+            hash.update(domain);
+            hash.update(previous.as_bytes());
+            for value in values {
+                hash.update((value.len() as u64).to_le_bytes());
+                hash.update(value.as_bytes());
+            }
+            *previous = hex::encode(hash.finalize());
+        }
+    }
+
     #[cfg(test)]
     pub(crate) async fn capture_test_objects(
         paths: &[std::path::PathBuf],
@@ -2915,18 +3411,31 @@ impl EncodedEngine {
         let mut digest = Sha256::new();
         digest.update(b"plurx/encoded-vod/test-engine\0");
         digest.update(process.as_bytes());
+        #[cfg(target_os = "linux")]
+        let mut stable_software = finite_software_boot_id().map(|boot_id| {
+            let mut hash = Sha256::new();
+            hash.update(b"plurx/finite-software/test-engine/same-boot-v1\0");
+            hash.update(boot_id.as_bytes());
+            hash
+        });
+        #[cfg(not(target_os = "linux"))]
+        let mut stable_software: Option<Sha256> = None;
         let mut objects = Vec::new();
         for path in paths {
             let (object_digest, version) = hash_engine_object(path).await?;
+            digest.update(&object_digest);
+            if let Some(stable) = stable_software.as_mut() {
+                stable.update(&object_digest);
+            }
             objects.push((
                 path.clone(),
                 pinned_engine_object_version(&version, &hex::encode(&object_digest)),
             ));
-            digest.update(object_digest);
         }
         Ok(Self {
             digest: hex::encode(digest.finalize()),
             process_identity: process.to_owned(),
+            stable_software_digest: stable_software.map(|hash| hex::encode(hash.finalize())),
             objects: objects.into(),
             font_objects: Vec::new().into(),
             font_env: None,
@@ -2942,6 +3451,17 @@ pub(crate) fn encoded_process_identity() -> &'static str {
     ENCODED_PROCESS_IDENTITY
         .get_or_init(|| uuid::Uuid::new_v4().to_string())
         .as_str()
+}
+
+/// The finite software profile may reuse an attested engine only within this
+/// kernel boot. Missing or malformed boot identity leaves its stable identity
+/// unavailable; legacy process-scoped encoded work is unaffected.
+#[cfg(target_os = "linux")]
+fn finite_software_boot_id() -> Option<uuid::Uuid> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    (text.len() <= 64)
+        .then(|| uuid::Uuid::parse_str(text.trim()).ok())
+        .flatten()
 }
 
 /// Digest the executable bytes and its complete self/dependency reports once
@@ -2983,6 +3503,13 @@ async fn fragment_index_engine_snapshot_is_current(engine: &FragmentIndexEngine)
 
 fn pinned_engine_object_version(version: &str, digest: &str) -> String {
     format!("{version}|sha256:{digest}")
+}
+
+/// The metadata identity of an engine object, with any pinned digest removed.
+fn engine_object_metadata_version(expected: &str) -> &str {
+    expected
+        .split_once("|sha256:")
+        .map_or(expected, |(version, _)| version)
 }
 
 #[cfg(unix)]
@@ -3115,43 +3642,7 @@ async fn engine_objects_are_current_batch_with_linux(
 }
 
 fn linux_execution_object_is_current(object: &plurx_core::transcode::LinuxExecutionObject) -> bool {
-    use plurx_core::transcode::LinuxExecutionObjectKind;
-    match object.kind {
-        LinuxExecutionObjectKind::AbsentLookup => std::fs::symlink_metadata(&object.path)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
-        LinuxExecutionObjectKind::ProducerExecutable
-        | LinuxExecutionObjectKind::NativeReporterExecutable
-        | LinuxExecutionObjectKind::SealedParserExecutable
-        | LinuxExecutionObjectKind::FollowedFile => {
-            engine_path_version(&object.path).ok().as_ref() == object.version.as_ref()
-        }
-        LinuxExecutionObjectKind::ContentDigest => {
-            use std::io::Read;
-            std::fs::File::open(&object.path).ok().is_some_and(|file| {
-                let mut bytes = Vec::new();
-                file.take(256 * 1024 + 1).read_to_end(&mut bytes).is_ok()
-                    && bytes.len() <= 256 * 1024
-                    && object
-                        .version
-                        .as_ref()
-                        .is_some_and(|expected| hex::encode(Sha256::digest(&bytes)) == *expected)
-            })
-        }
-        LinuxExecutionObjectKind::LookupObject => {
-            #[cfg(unix)]
-            {
-                std::fs::symlink_metadata(&object.path)
-                    .ok()
-                    .and_then(|metadata| engine_object_version(&metadata).ok())
-                    .as_ref()
-                    == object.version.as_ref()
-            }
-            #[cfg(not(unix))]
-            {
-                false
-            }
-        }
-    }
+    object.is_current()
 }
 
 async fn fragment_index_engine_inner() -> FragmentIndexEngine {
@@ -3569,6 +4060,11 @@ pub(crate) async fn bounded_command_output_cancellable(
 /// FFmpeg probe with explicit source descriptors and audited argument roles.
 /// Legacy inheritance hooks cannot be combined with this API; the profile
 /// preserves input checks and never qualifies source confinement.
+///
+/// An error is a child that never ran to an exit (it could not start, it
+/// overran `timeout`, or it was cancelled); a child that exited, however it
+/// exited, is the outcome, so the caller can tell what the input said apart
+/// from what stopped the read.
 pub(crate) async fn bounded_ffmpeg_output_descriptors_cancellable(
     command: tokio::process::Command,
     timeout: Duration,
@@ -3577,8 +4073,8 @@ pub(crate) async fn bounded_ffmpeg_output_descriptors_cancellable(
     cancel: Option<&tokio_util::sync::CancellationToken>,
     work: crate::process_control::ChildWork,
     descriptors: crate::producer_spawn::Descriptors,
-) -> Result<BoundedOutput, String> {
-    let outcome = bounded_command_capture_descriptors_cancellable(
+) -> Result<BoundedCommandOutcome, String> {
+    bounded_command_capture_descriptors_cancellable(
         command,
         timeout,
         max_bytes,
@@ -3590,11 +4086,7 @@ pub(crate) async fn bounded_ffmpeg_output_descriptors_cancellable(
             crate::producer_spawn::ArgumentProfile::Ffmpeg { drm_device: None },
         )),
     )
-    .await?;
-    if !outcome.status.success() {
-        return Err(format!("{label} exited {}", outcome.status));
-    }
-    outcome.output
+    .await
 }
 
 pub(crate) async fn bounded_command_capture_cancellable(
@@ -3854,24 +4346,35 @@ pub(crate) fn engine_path_version(path: &std::path::Path) -> Result<String, Stri
 }
 
 #[cfg(unix)]
-fn engine_object_version(metadata: &std::fs::Metadata) -> Result<String, String> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(format!(
+fn engine_object_version_from_identity(
+    identity: plurx_core::source_identity::SourceIdentity,
+) -> String {
+    // The finite engine cache predates the source namespace's `s1:` prefix.
+    // Project the SAME observed stat identity into its existing seven-field
+    // namespace; this performs no reopen, attestation or native settlement.
+    format!(
         "{}:{}:{}:{}:{}:{}:{}",
-        metadata.dev(),
-        metadata.ino(),
-        metadata.size(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec()
+        identity.dev,
+        identity.ino,
+        identity.size,
+        identity.mtime,
+        identity.mtime_nsec,
+        identity.ctime,
+        identity.ctime_nsec
+    )
+}
+
+#[cfg(unix)]
+fn engine_object_version(metadata: &std::fs::Metadata) -> Result<String, String> {
+    Ok(engine_object_version_from_identity(
+        plurx_core::source_identity::SourceIdentity::from_metadata(metadata),
     ))
 }
 
 #[cfg(windows)]
 fn windows_engine_object_version(file: &std::fs::File) -> Result<String, String> {
     let identity =
-        plurx_core::fs_secure::std_file_identity(file).map_err(|error| error.to_string())?;
+        plurx_core::fs_secure::local_file_identity(file).map_err(|error| error.to_string())?;
     Ok(format!(
         "{}:{}:{}:{}:{}:{}",
         identity.device,
@@ -3964,16 +4467,72 @@ pub(crate) fn encoder_executable_path() -> Option<std::path::PathBuf> {
 }
 
 fn resolve_executable_path(bin: &str) -> Option<std::path::PathBuf> {
-    let path = std::path::Path::new(bin);
-    if path.components().count() > 1 {
-        return std::fs::canonicalize(path).ok();
+    resolve_executable_in_path(bin, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_executable_in_path(
+    bin: &str,
+    search: Option<&std::ffi::OsStr>,
+) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(bin);
+    let bare = name.file_name() == Some(name.as_os_str());
+    #[cfg(windows)]
+    if !bare && name.is_dir() {
+        return None;
     }
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-        .map(|directory| directory.join(bin))
-        .find(|candidate| candidate.is_file())
-        .and_then(|candidate| std::fs::canonicalize(candidate).ok())
+    #[cfg(windows)]
+    let with_exe = name.with_extension("exe");
+    #[cfg(windows)]
+    let name = if name.extension().is_none() && name.file_name().is_some() {
+        &with_exe
+    } else {
+        name
+    };
+    if !bare {
+        return executable_file(name);
+    }
+    std::env::split_paths(search?).find_map(|dir| executable_file(&dir.join(name)))
+}
+
+fn executable_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let path = std::fs::canonicalize(path).ok()?;
+    if !path.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let filename = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: filename remains a NUL-terminated path for this call.
+        if unsafe {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                filename.as_ptr(),
+                libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        } != 0
+        {
+            return None;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_EXECUTE;
+        let ext = path.extension()?;
+        if !["exe", "com", "bat", "cmd"]
+            .iter()
+            .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        {
+            return None;
+        }
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_EXECUTE)
+            .open(&path)
+            .ok()?;
+    }
+    Some(path)
 }
 
 /// Does this build carry a given bitstream filter? Matched on a whole line of
@@ -4554,9 +5113,12 @@ pub async fn has_hdr10_passthrough_vaapi(
 /// decides the CPU it is debited (`dv_segment::RendererDecode`). The startup
 /// decoder inventory cannot answer it: it decodes an 8-bit clip and reads a
 /// `Reinit context` line FFmpeg's HEVC decoder never prints. Here a shipped
-/// Main10 clip is decoded with `-hwaccel_output_format vaapi` into
-/// `hwdownload`, which accepts only hardware frames, so success means the GPU
-/// decoded it.
+/// Main10 clip is decoded with `-hwaccel_output_format vaapi` into a
+/// `scale_vaapi` render, which accepts only VA-API surfaces: a decoder that
+/// fell back to software hands it system-memory frames and the graph fails,
+/// so success means the GPU decoded it. The pictures stay on the GPU, as they do in the
+/// renderer, which maps its VA-API surfaces into Vulkan and never copies them
+/// to system memory (see [`hevc_main10_decode_probe_args`]).
 ///
 /// A success is kept for the process. A failure is not: it may be a device
 /// still settling at boot, so the probe runs again on the next need after a
@@ -4610,6 +5172,55 @@ fn main10_probe_backoff(failures: u32) -> Duration {
         .min(Duration::from_secs(3600))
 }
 
+/// The Main10 decode probe's FFmpeg arguments.
+///
+/// The decoded picture goes to `scale_vaapi`, never to `hwdownload`. The
+/// half-size scale makes it a real VA-API video-processing render (at the
+/// same size and format the filter passes the surface through untouched),
+/// so the GPU must finish decoding the picture and read it, and the picture
+/// stays on the GPU as it does in the renderer, which maps its surfaces into
+/// Vulkan. The probe used to download the picture to system memory, which
+/// the renderer never does, and on an Intel iHD node the shipped FFmpeg
+/// crashed in that download (SIGSEGV, sometimes abort) in 28 of 260 runs,
+/// about one in nine, with or without frame threads. Each crash left Main10
+/// decode unproved, and until a later probe passed every Dolby Vision window
+/// was admitted for a software decode: 2.0-3.3 s of work for each 2.002 s 4K
+/// window, against 1.3-1.6 s on the GPU, so the player's runway drained. The
+/// same node passed this graph 240 times in 240, alone and beside other GPU
+/// work, and it still fails on software frames and without a decode device.
+fn hevc_main10_decode_probe_args(device: &str, clip: &std::path::Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        device,
+        "-hwaccel_output_format",
+        "vaapi",
+        "-i",
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    args.push(clip.as_os_str().to_owned());
+    args.extend(
+        [
+            "-vf",
+            "scale_vaapi=w=iw/2:h=ih/2:format=p010",
+            "-frames:v",
+            "1",
+            "-f",
+            "null",
+            "-",
+        ]
+        .into_iter()
+        .map(Into::into),
+    );
+    args
+}
+
 async fn probe_hevc_main10_vaapi_decode() -> bool {
     let device = plurx_core::transcode::vaapi_device();
     if !std::path::Path::new(&device).exists() {
@@ -4627,24 +5238,7 @@ async fn probe_hevc_main10_vaapi_decode() -> bool {
     }
     let mut decode = tokio::process::Command::new(ffmpeg_bin());
     decode
-        .args(["-hide_banner", "-loglevel", "error", "-hwaccel", "vaapi"])
-        .args([
-            "-hwaccel_device",
-            &device,
-            "-hwaccel_output_format",
-            "vaapi",
-            "-i",
-        ])
-        .arg(&clip)
-        .args([
-            "-vf",
-            "hwdownload,format=p010le",
-            "-frames:v",
-            "1",
-            "-f",
-            "null",
-            "-",
-        ])
+        .args(hevc_main10_decode_probe_args(&device, &clip))
         .kill_on_drop(true);
     tokio::time::timeout(
         HEVC_MAIN10_PROBE_DEADLINE,

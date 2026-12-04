@@ -75,6 +75,7 @@ fn rows(count: u64, bytes: u32) -> Vec<IndexRow> {
     (0..count)
         .map(|n| IndexRow {
             dts: n * 3_003,
+            first_cto: None,
             duration: 3_003,
             bytes,
             video_bytes: bytes - 100,
@@ -152,6 +153,7 @@ fn sealed(init: &Init, rows: Vec<IndexRow>, slices: u64, indexed_hdr10: bool) ->
         stream_index: 0,
         slices,
         refusal: None,
+        parser: 0,
     });
     index.parameter_sets_constant = true;
     index
@@ -214,6 +216,7 @@ async fn store_fixture() -> Fixture {
         renew_every: std::time::Duration::from_secs(60),
         retry_ms: 1_000,
         metrics: Default::default(),
+        copy_memory: crate::admission::CopyMemoryPool::new(1 << 30),
     };
     Fixture {
         _dir: dir,
@@ -1110,6 +1113,7 @@ impl Fixture {
             renew_every: self.context.renew_every,
             retry_ms: self.context.retry_ms,
             metrics: Default::default(),
+            copy_memory: crate::admission::CopyMemoryPool::new(1 << 30),
         })
     }
 
@@ -1317,7 +1321,7 @@ async fn a_demand_makes_its_request_before_its_source_is_idle() {
     fixture
         .sql()
         .execute(
-            "INSERT INTO foreground_source_owners(owner_id,identity_json,resource_keys_json,fence,phase,projection_json,started_at_ms,updated_at_ms,lease_expires_at_ms) VALUES('viewer','{}','[\"source_io\"]',1,'startup','{}',?1,?1,?2)",
+            "INSERT INTO source_leases(lease_id,owner_kind,work_id,fence,node_id,owner_json,resource_keys_json,phase,projection_json,started_at_ms,renewed_at_ms,expires_at_ms) VALUES('viewer','playback','viewer',1,'node-a','{}','[\"source_io\"]','startup','{}',?1,?1,?2)",
             rusqlite::params![NOW, i64::MAX],
         )
         .expect("a playing viewer");

@@ -17,6 +17,80 @@ use crate::domain::{
 };
 use crate::error::StoreError;
 
+use crate::store::adaptive_resource_attempts::{
+    schema as attempt_schema, transactions as attempts,
+};
+
+attempts::impl_attempt_store!(HiqliteAuthStore);
+
+struct AttemptPayload(String);
+impl From<&mut Row<'_>> for AttemptPayload {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self(row.get("payload"))
+    }
+}
+
+#[async_trait]
+impl attempts::Backend for HiqliteAuthStore {
+    fn attempt_outage_fence(&self) -> attempt_schema::OutageFence {
+        attempt_schema::OutageFence::Replicated
+    }
+    async fn attempt_layout(&self) -> Result<attempt_schema::Layout, StoreError> {
+        Ok(match session_layout(self, true).await? {
+            SessionLayout::Legacy => attempt_schema::Layout::Legacy,
+            SessionLayout::Principal => attempt_schema::Layout::Principal,
+        })
+    }
+
+    async fn attempt_read(&self, sql: String) -> Result<Vec<String>, StoreError> {
+        // SessionClient proves the recognized layout and performs a leader
+        // barrier; the SQL itself includes exact adjunct shape/data admission.
+        Ok(self
+            .session_client()
+            // authority: read the exact durable attempt through the recognized session layout.
+            .query_consistent_map::<AttemptPayload, _>("adaptive_attempt_read", sql, params!())
+            .await?
+            .into_iter()
+            .map(|row| row.0)
+            .collect())
+    }
+
+    async fn attempt_transaction(&self, statements: Vec<String>) -> Result<(), StoreError> {
+        let expected = statements.len();
+        let result = self
+            .session_client()
+            .txn(
+                "adaptive_attempt_transaction",
+                statements.into_iter().map(|sql| (sql, params!())),
+            )
+            .await?;
+        if result.len() != expected {
+            return Err(StoreError::Database(
+                "incomplete adaptive transaction acknowledgement".into(),
+            ));
+        }
+        for count in result {
+            count.map_err(database_error)?;
+        }
+        Ok(())
+    }
+
+    async fn attempt_activate(
+        &self,
+        plan: &attempts::AdoptionPlan,
+    ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+        activate_with_authority(
+            "adopt_adaptive_winner",
+            self,
+            &plan.input.activation,
+            None,
+            None,
+            Some(plan),
+        )
+        .await
+    }
+}
+
 struct QualityIntervalRow {
     json: String,
 }
@@ -165,15 +239,71 @@ impl HiqliteAuthStore {
     }
 }
 
+#[cfg(feature = "fixtures")]
+struct SourceRenewalPause {
+    reached: tokio::sync::oneshot::Sender<i64>,
+    propose: tokio::sync::oneshot::Receiver<()>,
+    refused: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(feature = "fixtures")]
+static SOURCE_RENEWAL_PAUSES: std::sync::Mutex<
+    std::collections::BTreeMap<uuid::Uuid, SourceRenewalPause>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(feature = "fixtures")]
+tokio::task_local! {
+    static SOURCE_RESOURCE_RENEWAL: ();
+}
+
+#[cfg(feature = "fixtures")]
+impl HiqliteAuthStore {
+    /// Allow a resource request to consume its own one-shot renewal pause.
+    #[doc(hidden)]
+    pub async fn validation_scope_resource_renewal<T>(
+        renewal: impl std::future::Future<Output = T>,
+    ) -> T {
+        SOURCE_RESOURCE_RENEWAL.scope((), renewal).await
+    }
+
+    /// Order a real competing write after this incarnation's SQL guard was
+    /// bound, then observe whether the guarded renewal refused.
+    #[doc(hidden)]
+    pub fn validation_pause_source_renewal(
+        incarnation: uuid::Uuid,
+    ) -> (
+        tokio::sync::oneshot::Receiver<i64>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (reached, bound) = tokio::sync::oneshot::channel();
+        let (release, propose) = tokio::sync::oneshot::channel();
+        let (refused, refusal) = tokio::sync::oneshot::channel();
+        assert!(SOURCE_RENEWAL_PAUSES
+            .lock()
+            .expect("Source renewal fixtures")
+            .insert(
+                incarnation,
+                SourceRenewalPause {
+                    reached,
+                    propose,
+                    refused,
+                },
+            )
+            .is_none());
+        (bound, release, refusal)
+    }
+}
+
 const MAX_IN_FLIGHT_PER_USER: i64 = 32;
-const MAX_CURRENT_PER_USER: i64 = 64;
+const MAX_CURRENT_PER_USER: i64 = crate::store::MEDIA_SESSION_MAX_CURRENT_PER_USER;
 const MAX_REQUEST_ROWS_PER_USER: i64 = 4_096;
-const MAX_SESSION_ROWS_PER_USER: i64 = 4_096;
+const MAX_SESSION_ROWS_PER_USER: i64 = crate::store::MEDIA_SESSION_MAX_SESSION_ROWS_PER_USER;
 const MAX_RENEWALS: usize = 256;
 const MAX_TAKEOVER_CANDIDATES: usize = 64;
-const MAX_OWNED: i64 = 4_096;
+const MAX_OWNED: i64 = crate::store::MEDIA_SESSION_MAX_OWNED;
 const MAINTENANCE_BATCH: i64 = 256;
-const MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
+const MAX_MEDIA_MILLIS: i64 = crate::store::MEDIA_SESSION_MAX_MEDIA_MILLIS;
 const MAX_TERMINAL_ACK_BYTES: usize = 64 * 1024;
 const TAKEOVER_RECOVERY_MS: i64 = 60 * 1_000;
 const FAILED_RETENTION_MS: i64 = 60 * 60 * 1_000;
@@ -422,7 +552,9 @@ async fn session_layout(
     let (layout, guard) = match version {
         81 => (
             SessionLayout::Legacy,
-            super::sharing_source_schema::predecessor_layout_guard(),
+            super::sharing_source_schema::predecessor_layout_guard_for(
+                attempt_schema::OutageFence::Replicated,
+            ),
         ),
         82 => (
             SessionLayout::Principal,
@@ -1561,11 +1693,15 @@ fn abort_statements(
     ]
 }
 
-struct PendingMaintenanceRow(i64);
+struct PendingMaintenanceRow {
+    retire_sessions: bool,
+}
 
 impl From<&mut Row<'_>> for PendingMaintenanceRow {
     fn from(row: &mut Row<'_>) -> Self {
-        Self(row.get("pending"))
+        Self {
+            retire_sessions: row.get::<i64>("retire_sessions") != 0,
+        }
     }
 }
 
@@ -2202,13 +2338,102 @@ async fn request_row(
         .next()
         .map(|row| row.0)
         .transpose()?;
+    local_request_principal(user_id, result)
+}
+
+fn local_request_principal(
+    user_id: i64,
+    row: Option<RequestState>,
+) -> Result<Option<RequestState>, StoreError> {
     let expected = crate::playback_principal::PlaybackPrincipal::LocalUser { user_id };
-    if result.as_ref().is_some_and(|row| row.principal != expected) {
+    if row.as_ref().is_some_and(|row| row.principal != expected) {
         return Err(StoreError::Task(
             "mismatched media-session request principal".into(),
         ));
     }
-    Ok(result)
+    Ok(row)
+}
+
+/// What a claim reads before it picks a path: the request row, if any, and
+/// whether the playback already has a pointer or a preparation, from one
+/// consistent read. A playback that has either (a reopen) can never take the
+/// first-session guarded insert, whose `require_new_playback` predicate
+/// refuses it, so the claim goes straight to maintenance and the ordinary
+/// insert instead of paying a replicated write that matches no row. The flag
+/// only chooses a path: both inserts keep their own predicates, so a pointer
+/// that appears or vanishes after this read changes the cost, not the answer.
+struct ClaimEntry {
+    row: Option<RequestState>,
+    playback_known: bool,
+}
+
+struct ClaimEntryRow(Result<ClaimEntry, StoreError>);
+
+impl From<&mut Row<'_>> for ClaimEntryRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        let decode = |row: &mut Row<'_>| {
+            let playback_known = row
+                .try_get::<i64>("playback_known")
+                .map_err(database_error)?
+                != 0;
+            // A flag of its own: an owned row gives each column up once, so
+            // probing a request column would leave `decode_request` without it.
+            let recorded = row
+                .try_get::<i64>("request_recorded")
+                .map_err(database_error)?
+                != 0;
+            Ok(ClaimEntry {
+                row: if recorded {
+                    Some(decode_request(row)?)
+                } else {
+                    None
+                },
+                playback_known,
+            })
+        };
+        Self(decode(row))
+    }
+}
+
+async fn claim_entry(
+    method: &'static str,
+    store: &HiqliteAuthStore,
+    user_id: i64,
+    playback_id: &str,
+    request_id: &str,
+) -> Result<ClaimEntry, StoreError> {
+    let ownership = LocalSessionSql::load(store).await?;
+    let owner = ownership.equals(1);
+    let projection = ownership.projection();
+    // The one-row probe keeps the answer a row when no request is recorded;
+    // its only column is named so no table's column resolves to it.
+    let entry = store
+        .session_client()
+        // authority: the claim's path and its replay answer rest on the committed request row.
+        .query_consistent_map::<ClaimEntryRow, _>(
+            method,
+            format!(
+                "SELECT (EXISTS (SELECT 1 FROM media_playback_pointers
+                                  WHERE {owner} AND playback_id = $2)
+                      OR EXISTS (SELECT 1 FROM media_session_preparations
+                                  WHERE {owner} AND playback_id = $2)) AS playback_known,
+                    (media_session_requests.request_id IS NOT NULL) AS request_recorded,
+                    request_fingerprint, playback_id, state, incarnation_id, owner_node_id,
+                    claim_expires_at_ms, {projection}
+               FROM (SELECT 1 AS claim_entry_probe) AS probe
+               LEFT JOIN media_session_requests ON {owner} AND request_id = $3"
+            ),
+            params!(user_id, playback_id, request_id),
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| StoreError::Database("claim entry read returned no row".to_owned()))?
+        .0?;
+    Ok(ClaimEntry {
+        row: local_request_principal(user_id, entry.row)?,
+        playback_known: entry.playback_known,
+    })
 }
 
 /// The ask a claim records in its own transaction (D3c): the selection upsert
@@ -2279,7 +2504,7 @@ impl FoldedSelection<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn claim_new_request(
+async fn try_insert_request_claim(
     store: &HiqliteAuthStore,
     user_id: i64,
     request_id: &str,
@@ -2289,7 +2514,8 @@ async fn claim_new_request(
     now_ms: i64,
     claim_expires_at_ms: i64,
     selection: Option<&FoldedSelection<'_>>,
-) -> Result<MediaSessionRequestClaim, StoreError> {
+    require_new_playback: bool,
+) -> Result<bool, StoreError> {
     let ownership = LocalSessionSql::load(store).await?;
     let owner = ownership.equals(1);
     let owner_column = ownership.column();
@@ -2315,6 +2541,11 @@ async fn claim_new_request(
                       WHERE {owner}) < $10
                 AND (SELECT COUNT(*) FROM media_sessions
                       WHERE {owner}) < $11
+                AND ($12 = 0 OR (
+                    NOT EXISTS (SELECT 1 FROM media_playback_pointers
+                                WHERE {owner} AND playback_id = $4)
+                    AND NOT EXISTS (SELECT 1 FROM media_session_preparations
+                                    WHERE {owner} AND playback_id = $4)))
              {existing_user}
              ON CONFLICT({owner_column}, request_id) DO NOTHING"
     );
@@ -2329,7 +2560,8 @@ async fn claim_new_request(
         MAX_IN_FLIGHT_PER_USER,
         MAX_CURRENT_PER_USER,
         MAX_REQUEST_ROWS_PER_USER,
-        MAX_SESSION_ROWS_PER_USER
+        MAX_SESSION_ROWS_PER_USER,
+        i64::from(require_new_playback)
     );
     let inserted = if let Some(selection) = selection {
         // One replicated transaction: the claim, then the ask under a
@@ -2357,7 +2589,35 @@ async fn claim_new_request(
             .execute("claim_media_session_request", insert_sql, insert_params)
             .await?
     };
-    if inserted == 1 {
+    Ok(inserted == 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn claim_new_request(
+    store: &HiqliteAuthStore,
+    user_id: i64,
+    request_id: &str,
+    fingerprint: &str,
+    playback_id: &str,
+    incarnation_id: &str,
+    now_ms: i64,
+    claim_expires_at_ms: i64,
+    selection: Option<&FoldedSelection<'_>>,
+) -> Result<MediaSessionRequestClaim, StoreError> {
+    if try_insert_request_claim(
+        store,
+        user_id,
+        request_id,
+        fingerprint,
+        playback_id,
+        incarnation_id,
+        now_ms,
+        claim_expires_at_ms,
+        selection,
+        false,
+    )
+    .await?
+    {
         return Ok(MediaSessionRequestClaim::Acquired {
             incarnation_id: incarnation_id.to_owned(),
         });
@@ -2427,6 +2687,15 @@ async fn claim_existing_or_reacquire(
 ) -> Result<MediaSessionRequestClaim, StoreError> {
     if row.request_fingerprint != fingerprint || row.playback_id != playback_id {
         return Ok(MediaSessionRequestClaim::Conflict);
+    }
+    if row.state != "resolved"
+        && attempts::root_held(store, &format!("local:{user_id}"), request_id).await?
+    {
+        return Ok(MediaSessionRequestClaim::InFlight {
+            incarnation_id: row.incarnation_id,
+            owner_node_id: row.owner_node_id,
+            claim_expires_at_ms: row.claim_expires_at_ms,
+        });
     }
     if row.state == "failed" || (row.state == "starting" && row.claim_expires_at_ms <= now_ms) {
         let ownership = LocalSessionSql::load(store).await?;
@@ -2518,7 +2787,20 @@ async fn activate_with_authority(
     activation: &MediaSessionActivation,
     authority: Option<&crate::sharing_source_sessions::SourceSessionWriteAuthority>,
     receiver: Option<&crate::sharing_receiver_sessions::ReceiverSessionWriteAuthority>,
+    adaptive: Option<&crate::store::adaptive_resource_attempts::transactions::AdoptionPlan>,
 ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+    if let Some(plan) = adaptive {
+        if authority.is_some() || receiver.is_some() || activation != &plan.input.activation {
+            return Err(StoreError::Task(
+                "conflicting adaptive activation authority".into(),
+            ));
+        }
+        validate_activation(activation)?;
+        return crate::store::adaptive_resource_attempts::transactions::commit_adoption(
+            store, plan,
+        )
+        .await;
+    }
     if authority.is_some() && session_layout(store, true).await? != SessionLayout::Principal {
         return Ok(None);
     }
@@ -2803,7 +3085,12 @@ async fn activate_with_authority(
                     predecessor_incarnation
                 ),
             ),
-            (
+        ];
+    // Without a predecessor the supersede predicate cannot match. Keep the
+    // guarded sharing statement sequence intact and leave loser cleanup to
+    // the update after the pointer write.
+    if !predecessor_incarnation.is_empty() || authority.is_some() || receiver.is_some() {
+        statements.push((
                 format!("UPDATE media_sessions SET state = 'ended', terminal_reason = 'superseded', lease_expires_at_ms = $1,
                         publication_ready_at_ms = $2, updated_at_ms = $1
                   WHERE incarnation_id = (SELECT current_incarnation_id
@@ -2836,24 +3123,29 @@ async fn activate_with_authority(
                     predecessor_incarnation,
                     activation.expected_desired_revision.unwrap_or(0)
                 ),
-            ),
-            (
-                format!("DELETE FROM cache_consumer_pins
+            ));
+    }
+    statements.extend([
+        (
+            format!(
+                "DELETE FROM cache_consumer_pins
                   WHERE consumer_kind = 'media_session'
                     AND consumer_id IN (
                       SELECT incarnation_id FROM media_sessions
                        WHERE {owner_1} AND playback_id = $2
                          AND incarnation_id != $3 AND state = 'ended'
-                         AND updated_at_ms = $4)"),
-                params!(
-                    principal_value.clone(),
-                    activation.playback_id.as_str(),
-                    activation.incarnation_id.as_str(),
-                    activation.now_ms
-                ),
+                         AND updated_at_ms = $4)"
             ),
-            (
-                format!("UPDATE job_leases
+            params!(
+                principal_value.clone(),
+                activation.playback_id.as_str(),
+                activation.incarnation_id.as_str(),
+                activation.now_ms
+            ),
+        ),
+        (
+            format!(
+                "UPDATE job_leases
                     SET expires_at_ms = CASE
                           WHEN expires_at_ms < $1 THEN expires_at_ms ELSE $1 END,
                         revision = revision + 1, updated_at_ms = $1
@@ -2865,15 +3157,19 @@ async fn activate_with_authority(
                         AND session.incarnation_id = $5
                         AND session.updated_at_ms = $1
                         AND session.owner_node_id = job_leases.owner_node_id
-                        AND session.owner_epoch = job_leases.fence)"),
-                params!(
-                    activation.now_ms,
-                    principal_value.clone(),
-                    activation.playback_id.as_str(),
-                    activation.incarnation_id.as_str(),
-                    predecessor_incarnation
-                ),
+                        AND session.owner_epoch = job_leases.fence)"
             ),
+            params!(
+                activation.now_ms,
+                principal_value.clone(),
+                activation.playback_id.as_str(),
+                activation.incarnation_id.as_str(),
+                predecessor_incarnation
+            ),
+        ),
+    ]);
+    let pointer_result = statements.len();
+    statements.extend([
             (
                 format!("INSERT INTO media_playback_pointers
                     (user_id, playback_id, current_incarnation_id, updated_at_ms,
@@ -2964,7 +3260,7 @@ async fn activate_with_authority(
                     activation.incarnation_id.as_str()
                 ),
             ),
-        ];
+        ]);
     if let Some(authority) = authority {
         let Some(guard) =
             super::sharing_source_sessions::source_activation_guard(authority, activation)?
@@ -3061,8 +3357,8 @@ async fn activate_with_authority(
         statement_count - usize::from(authority.is_some()) - if receiver.is_some() { 3 } else { 0 };
     let fresh_activation = changed.first().copied() == Some(1)
         && changed.get(1).copied() == Some(1)
-        && changed.get(5).copied() == Some(1)
-        && changed.get(6).copied() == Some(0);
+        && changed.get(pointer_result).copied() == Some(1)
+        && changed.get(pointer_result + 1).copied() == Some(0);
     // The optimistic pointer read above may lose a race to this exact
     // activation and a later renewal. Every write in that replay path is
     // guarded inside the transaction, so the only valid alternative to a
@@ -3248,25 +3544,17 @@ impl MediaSessionStore for HiqliteAuthStore {
             now_ms,
         });
         let fingerprint = request_fingerprint.to_ascii_lowercase();
-        self.maintain_media_sessions(now_ms).await?;
-        let claim = if let Some(row) =
-            request_row("claim_media_session_request", self, user_id, request_id).await?
-        {
-            claim_existing_or_reacquire(
-                "claim_media_session_request",
-                self,
-                row,
-                user_id,
-                request_id,
-                &fingerprint,
-                playback_id,
-                incarnation_id,
-                now_ms,
-                claim_expires_at_ms,
-                selection.as_ref(),
-            )
-            .await?
-        } else {
+        let method = "claim_media_session_request";
+        let entry = claim_entry(method, self, user_id, playback_id, request_id).await?;
+        let already_recorded = entry.row.is_some();
+        // The guarded insert enforces both live and retained quotas and
+        // commits the selection under the new claim. Unrelated retention
+        // and repair can wait for the existing maintenance loop. A reopen
+        // (the playback has a pointer or preparation) cannot pass its
+        // new-playback predicate, so it skips straight to maintenance and the
+        // ordinary insert, which re-reads the row itself if it is refused.
+        let claim = if !already_recorded && entry.playback_known {
+            self.maintain_media_sessions(now_ms).await?;
             claim_new_request(
                 self,
                 user_id,
@@ -3279,6 +3567,58 @@ impl MediaSessionStore for HiqliteAuthStore {
                 selection.as_ref(),
             )
             .await?
+        } else if !already_recorded
+            && try_insert_request_claim(
+                self,
+                user_id,
+                request_id,
+                &fingerprint,
+                playback_id,
+                incarnation_id,
+                now_ms,
+                claim_expires_at_ms,
+                selection.as_ref(),
+                true,
+            )
+            .await?
+        {
+            MediaSessionRequestClaim::Acquired {
+                incarnation_id: incarnation_id.to_owned(),
+            }
+        } else {
+            // A retained row or a refused insert may need the old cleanup
+            // before replay, reacquisition, or a capacity retry. Re-read
+            // after cleanup because a concurrent claim can also win.
+            self.maintain_media_sessions(now_ms).await?;
+            if let Some(row) = request_row(method, self, user_id, request_id).await? {
+                claim_existing_or_reacquire(
+                    method,
+                    self,
+                    row,
+                    user_id,
+                    request_id,
+                    &fingerprint,
+                    playback_id,
+                    incarnation_id,
+                    now_ms,
+                    claim_expires_at_ms,
+                    selection.as_ref(),
+                )
+                .await?
+            } else {
+                claim_new_request(
+                    self,
+                    user_id,
+                    request_id,
+                    &fingerprint,
+                    playback_id,
+                    incarnation_id,
+                    now_ms,
+                    claim_expires_at_ms,
+                    selection.as_ref(),
+                )
+                .await?
+            }
         };
         // The ask is read back only for a claim this call acquired; the
         // statement wrote it under the claim's own predicate.
@@ -3384,7 +3724,7 @@ impl MediaSessionStore for HiqliteAuthStore {
         activation: &MediaSessionActivation,
     ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
         validate_activation(activation)?;
-        activate_with_authority("activate_media_session", self, activation, None, None).await
+        activate_with_authority("activate_media_session", self, activation, None, None, None).await
     }
 
     async fn activate_receiver_media_session(
@@ -3406,6 +3746,7 @@ impl MediaSessionStore for HiqliteAuthStore {
             activation,
             None,
             Some(authority),
+            None,
         )
         .await
     }
@@ -3427,6 +3768,7 @@ impl MediaSessionStore for HiqliteAuthStore {
             self,
             activation,
             Some(authority),
+            None,
             None,
         )
         .await
@@ -3577,14 +3919,13 @@ impl MediaSessionStore for HiqliteAuthStore {
         &self,
         seal: &crate::store::PreparedOutputSeal,
     ) -> Result<bool, StoreError> {
-        let proof = seal.proof_json()?;
+        let (sealed_recipe, sealed_response) = seal.sealed_json()?;
         let applied = timeout_store(self.session_client().execute(
             "seal_prepared_output",
             crate::store::prepared_output::SEAL,
             params!(
                 seal.already_complete,
                 seal.expected_recipe_json.as_str(),
-                proof,
                 seal.expected_response_json.as_str(),
                 seal.incarnation_id.as_str(),
                 seal.session_id.as_str(),
@@ -3597,6 +3938,8 @@ impl MediaSessionStore for HiqliteAuthStore {
                 seal.predecessor_incarnation_id.as_str(),
                 seal.predecessor_owner_node_id.as_str(),
                 seal.predecessor_owner_epoch,
+                sealed_recipe,
+                sealed_response,
             ),
         ))
         .await?;
@@ -3612,7 +3955,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                 "only a complete seal can be confirmed by a read".into(),
             ));
         }
-        let proof = seal.proof_json()?;
+        let (sealed_recipe, sealed_response) = seal.sealed_json()?;
         let rows = timeout_store(
             self.session_client()
                 // authority: a seal's ownership predicate is confirmed on committed state.
@@ -3622,7 +3965,6 @@ impl MediaSessionStore for HiqliteAuthStore {
                     params!(
                         seal.already_complete,
                         seal.expected_recipe_json.as_str(),
-                        proof,
                         seal.expected_response_json.as_str(),
                         seal.incarnation_id.as_str(),
                         seal.session_id.as_str(),
@@ -3635,6 +3977,8 @@ impl MediaSessionStore for HiqliteAuthStore {
                         seal.predecessor_incarnation_id.as_str(),
                         seal.predecessor_owner_node_id.as_str(),
                         seal.predecessor_owner_epoch,
+                        sealed_recipe,
+                        sealed_response,
                     ),
                 ),
         )
@@ -4154,6 +4498,27 @@ impl MediaSessionStore for HiqliteAuthStore {
                 let _ = release.await;
             }
         }
+        let adaptive_claim =
+            (attempts::Backend::attempt_read(self, attempts::VIEWER_COMMIT_SCHEMA.into())
+                .await?
+                .as_slice()
+                == ["1"])
+            .then(|| {
+                let layout = if layout.rebuilt {
+                    attempt_schema::Layout::Principal
+                } else {
+                    attempt_schema::Layout::Legacy
+                };
+                attempts::viewer_commit_claim(
+                    layout,
+                    attempt_schema::OutageFence::Replicated,
+                    &staged,
+                    request,
+                )
+            });
+        let adaptive_pointer_guard = adaptive_claim
+            .as_ref()
+            .map_or("", |claim| claim.pointer_guard.as_str());
         let predecessor_incarnation = staged.expected_predecessor_incarnation_id.clone();
         let staged_lease_resource = format!("session:{}", staged.staged_incarnation_id);
         let receipt_session_id = request
@@ -4227,7 +4592,10 @@ impl MediaSessionStore for HiqliteAuthStore {
                         AND preparation.deadline_ms > $2)
                     AND EXISTS (SELECT 1 FROM media_sessions
                       WHERE incarnation_id = $1 AND {owner_3} AND playback_id = $4
-                        AND state = 'active')
+                        AND state = 'active'
+                        AND CASE WHEN json_valid(recipe_json) THEN
+                          COALESCE(json_extract(recipe_json, '$.request.vod_copy_layout.kind'), '') NOT IN ('pending_v1', 'pending_encoded_v1')
+                          ELSE TRUE END)
                     AND ($8 = ''
                       OR NOT EXISTS (SELECT 1 FROM media_session_terminal_acks
                         WHERE session_id = $8)
@@ -4249,6 +4617,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                         AND receipt_predecessor.owner_epoch = $11
                         AND receipt_predecessor.{owner_3}))
                     {user_exists_3}
+                    {adaptive_pointer_guard}
                   RETURNING current_incarnation_id"
                 ),
                 params!(
@@ -4330,8 +4699,12 @@ impl MediaSessionStore for HiqliteAuthStore {
                 format!(
                     "UPDATE job_leases
                     SET expires_at_ms = $1, revision = revision + 1, updated_at_ms = $2
-                  WHERE resource = $3 AND fence = 1
-                    AND revision < 9223372036854775807
+                  WHERE resource = $3 AND revision < 9223372036854775807
+                    AND EXISTS (SELECT 1 FROM media_sessions successor
+                      WHERE successor.{owner_4} AND successor.playback_id = $5
+                        AND successor.incarnation_id = $6 AND successor.state = 'active'
+                        AND successor.owner_node_id = job_leases.owner_node_id
+                        AND successor.owner_epoch = job_leases.fence)
                     AND EXISTS (SELECT 1 FROM media_playback_pointers
                       WHERE {owner_4} AND playback_id = $5
                         AND current_incarnation_id = $6)"
@@ -4396,6 +4769,22 @@ impl MediaSessionStore for HiqliteAuthStore {
                 ),
             ));
         }
+        let pointer_index = if let Some(claim) = adaptive_claim {
+            // Keep the claim in this Raft proposal, surrounding only the
+            // existing pointer CAS. The following write still consumes that
+            // exact statement's observable output.
+            statements[1].1[5] = Param::StmtOutputNamed(1, "current_incarnation_id".into());
+            statements.insert(0, (claim.open, params!()));
+            statements.insert(2, (claim.close, params!()));
+            1
+        } else {
+            0
+        };
+        let cas_loss = if pointer_index == 0 {
+            "StmtIndex(1) does not have observable row output"
+        } else {
+            "StmtIndex(2) does not have observable row output"
+        };
         for (sql, _) in &statements {
             validate_sql(sql)?;
         }
@@ -4407,10 +4796,7 @@ impl MediaSessionStore for HiqliteAuthStore {
         {
             Ok(results) => results,
             Err(error) => {
-                if error
-                    .to_string()
-                    .contains("StmtIndex(1) does not have observable row output")
-                {
+                if error.to_string().contains(cas_loss) {
                     return classify_preparation_commit_cas_loss(
                         "commit_media_session_preparation",
                         self,
@@ -4426,10 +4812,7 @@ impl MediaSessionStore for HiqliteAuthStore {
         let changed = match results.into_iter().collect::<Result<Vec<_>, _>>() {
             Ok(changed) => changed,
             Err(error) => {
-                if error
-                    .to_string()
-                    .contains("StmtIndex(1) does not have observable row output")
-                {
+                if error.to_string().contains(cas_loss) {
                     return classify_preparation_commit_cas_loss(
                         "commit_media_session_preparation",
                         self,
@@ -4448,7 +4831,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                     .to_owned(),
             ));
         }
-        let fresh_commit = changed.first().copied() == Some(1);
+        let fresh_commit = changed.get(pointer_index).copied() == Some(1);
         if !fresh_commit {
             // Defensive fallback for clients which report a zero affected-row
             // result instead of surfacing the missing statement output. The
@@ -6395,6 +6778,39 @@ impl MediaSessionStore for HiqliteAuthStore {
 
     async fn maintain_media_sessions(&self, now_ms: i64) -> Result<(), StoreError> {
         let owner_column = LocalSessionSql::load(self).await?.column();
+        let adaptive = !self
+            .client()
+            // authority: choose maintenance predicates from the committed attempt schema.
+            .query_consistent_map::<OwnedHintRow, _>(
+                "maintain_media_sessions",
+                "SELECT 1 FROM sqlite_master
+                  WHERE type='table' AND name='media_resource_requests'",
+                params!(),
+            )
+            .await?
+            .is_empty();
+        let adaptive_layout = match session_layout(self, true).await? {
+            SessionLayout::Legacy => attempt_schema::Layout::Legacy,
+            SessionLayout::Principal => attempt_schema::Layout::Principal,
+        };
+        let ordinary_request = attempt_schema::ordinary_request_filter(
+            adaptive_layout,
+            "media_session_requests",
+            adaptive,
+        );
+        let ordinary_request_alias =
+            attempt_schema::ordinary_request_filter(adaptive_layout, "request", adaptive);
+        let ordinary_route = attempt_schema::ordinary_route_filter("media_sessions", adaptive);
+        let ordinary_route_alias = attempt_schema::ordinary_route_filter("session", adaptive);
+        let ordinary_lease = attempt_schema::ordinary_lease_filter("lease", adaptive);
+        let authority_guard = if adaptive {
+            attempt_schema::ready_guard_for(
+                adaptive_layout,
+                attempt_schema::OutageFence::Replicated,
+            )
+        } else {
+            attempt_schema::absent_guard().to_owned()
+        };
         let failed_cutoff = now_ms.saturating_sub(FAILED_RETENTION_MS);
         let retained_cutoff = now_ms.saturating_sub(RESOLVED_RETENTION_MS);
         let retire_before = now_ms.saturating_sub(TAKEOVER_RECOVERY_MS);
@@ -6405,18 +6821,23 @@ impl MediaSessionStore for HiqliteAuthStore {
             .session_client()
             .query_consistent_map::<PendingMaintenanceRow, _>("maintain_media_sessions",
                 format!(
-                    "SELECT 1 AS pending WHERE
-                    EXISTS (SELECT 1 FROM media_sessions
-                      WHERE state = 'active' AND lease_expires_at_ms <= $1)
-                    -- A lapsed drain is work even when the row's lease is
-                    -- still in the future, which it usually is: a dead owner
-                    -- renewed it up to twelve seconds before it died, and the
-                    -- retirement cutoff above is a minute behind that. Without
-                    -- this the backstop proposes nothing and the row waits for
-                    -- a condition that has nothing to do with draining.
-                    OR EXISTS (SELECT 1 FROM media_sessions
-                      WHERE state = 'active' AND drain_deadline_ms IS NOT NULL
-                        AND drain_deadline_ms <= $2)
+                    "WITH due AS (
+                        SELECT EXISTS (
+                            SELECT 1 FROM media_sessions
+                            WHERE state = 'active' AND lease_expires_at_ms <= $1
+                        ) OR EXISTS (
+                            SELECT 1 FROM media_sessions
+                            WHERE state = 'active' AND drain_deadline_ms <= $2
+                        ) OR EXISTS (
+                            SELECT 1 FROM media_session_preparations staged
+                            JOIN media_sessions session
+                              ON session.incarnation_id = staged.staged_incarnation_id
+                              AND session.{owner_column} = staged.{owner_column}
+                              AND session.playback_id = staged.playback_id
+                            WHERE staged.deadline_ms <= $2
+                        ) AS retire_sessions
+                    )
+                    SELECT retire_sessions FROM due WHERE retire_sessions
                     OR EXISTS (SELECT 1 FROM job_leases lease
                       JOIN media_sessions session
                         ON lease.resource = 'session:' || session.incarnation_id
@@ -6436,14 +6857,12 @@ impl MediaSessionStore for HiqliteAuthStore {
                         AND session.{owner_column} = preparation.{owner_column}
                         AND session.playback_id = preparation.playback_id
                       WHERE session.incarnation_id IS NULL OR session.state != 'active')
-                    OR EXISTS (SELECT 1 FROM media_session_preparations
-                      WHERE deadline_ms <= $2)
                     OR EXISTS (SELECT 1 FROM media_session_requests
-                      WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $2)
+                      WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $2)
                     OR EXISTS (SELECT 1 FROM media_session_requests
-                      WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $3)
+                      WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $3)
                     OR EXISTS (SELECT 1 FROM media_session_requests request
-                      WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $4
+                      WHERE {ordinary_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $4
                         AND NOT EXISTS (SELECT 1 FROM media_sessions session
                           WHERE session.incarnation_id = request.incarnation_id
                             AND session.{owner_column} = request.{owner_column}
@@ -6451,7 +6870,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                             AND session.state = 'active'
                             AND session.lease_expires_at_ms > $2))
                     OR EXISTS (SELECT 1 FROM media_sessions
-                      WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $4)
+                      WHERE {ordinary_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $4)
                     OR EXISTS (SELECT 1 FROM quality_cancellation_receipts receipt
                       WHERE receipt.updated_at_ms < $5 AND NOT EXISTS (SELECT 1 FROM media_sessions parent
                         WHERE parent.incarnation_id = receipt.generation AND parent.state = 'active'))
@@ -6467,7 +6886,7 @@ impl MediaSessionStore for HiqliteAuthStore {
                               WHERE session.session_id = acknowledgement.session_id
                                 AND session.incarnation_id = acknowledgement.incarnation_id))
                     OR EXISTS (SELECT 1 FROM job_leases lease
-                      WHERE lease.resource LIKE 'session:%' AND lease.updated_at_ms < $4
+                      WHERE {ordinary_lease} AND lease.resource LIKE 'session:%' AND lease.updated_at_ms < $4
                         AND NOT EXISTS (SELECT 1 FROM media_sessions session
                           WHERE lease.resource = 'session:' || session.incarnation_id))"
                 ),
@@ -6476,61 +6895,60 @@ impl MediaSessionStore for HiqliteAuthStore {
             )
             .await?
             .into_iter()
-            .next()
-            .is_some_and(|row| row.0 == 1);
-        if !pending {
+            .next();
+        let Some(pending) = pending else {
             return Ok(());
-        }
-        let statements = vec![
-            // A preparation expires on its own deadline; see the SQLite
-            // backend's maintenance for why this is the durable enforcement.
-            // (It said "nothing else enforces it" until 2026-09-08; an
-            // in-process timer also fires, for the actor's in-memory slot.)
-            (
-                format!("UPDATE media_sessions SET state = 'ended', terminal_reason = 'replaced', lease_expires_at_ms = $1,
-                        publication_ready_at_ms = $2, updated_at_ms = $1
-                  WHERE incarnation_id IN (
-                    SELECT staged.staged_incarnation_id FROM media_session_preparations staged
-                     JOIN media_sessions staged_session
-                       ON staged_session.incarnation_id = staged.staged_incarnation_id
-                      AND staged_session.{owner_column} = staged.{owner_column}
-                      AND staged_session.playback_id = staged.playback_id
-                     WHERE staged.deadline_ms <= $1
-                     ORDER BY staged.deadline_ms, staged.staged_incarnation_id LIMIT $3)"),
-                params!(now_ms, MEDIA_SESSION_PUBLICATION_BLOCKED, MAINTENANCE_BATCH),
+        };
+        let mut statements = vec![(
+            format!(
+                "INSERT INTO sharing_source_dispatch_guard SELECT 1,0 WHERE NOT({authority_guard})"
             ),
-            (
-                // The cross-node backstop for a drain; see the SQLite twin.
-                // Only reached when the owner stopped running, because the
-                // owner ends its own draining rows on its three-second tick.
-                "UPDATE media_sessions SET state = 'ended', terminal_reason = 'superseded',
-                        lease_expires_at_ms = $1, publication_ready_at_ms = $2,
-                        updated_at_ms = $1
-                  WHERE incarnation_id IN (
+            params!(),
+        )];
+        if pending.retire_sessions {
+            // Compile the retirement trigger graph once per transaction. Each
+            // pass keeps its own limit and excludes rows an earlier pass ends.
+            // The consistent read only avoids preparing an idle update. All
+            // ownership and deadline predicates run again at apply time.
+            statements.push((
+                format!("WITH staged AS MATERIALIZED (
+                    SELECT staged.staged_incarnation_id AS incarnation_id
+                    FROM media_session_preparations staged
+                    JOIN media_sessions session
+                      ON session.incarnation_id = staged.staged_incarnation_id
+                      AND session.{owner_column} = staged.{owner_column}
+                      AND session.playback_id = staged.playback_id
+                    WHERE staged.deadline_ms <= $1
+                    ORDER BY staged.deadline_ms, staged.staged_incarnation_id LIMIT $2
+                  ), draining AS MATERIALIZED (
                     SELECT incarnation_id FROM media_sessions
-                     WHERE state = 'active' AND drain_deadline_ms IS NOT NULL
-                       AND drain_deadline_ms <= $1
-                     ORDER BY drain_deadline_ms, incarnation_id LIMIT $3)".to_owned(),
+                    WHERE state = 'active' AND drain_deadline_ms <= $1
+                      AND incarnation_id NOT IN (SELECT incarnation_id FROM staged)
+                    ORDER BY drain_deadline_ms, incarnation_id LIMIT $2
+                  ), expired AS MATERIALIZED (
+                    SELECT incarnation_id FROM media_sessions
+                    WHERE state = 'active' AND lease_expires_at_ms <= $3
+                      AND incarnation_id NOT IN (SELECT incarnation_id FROM staged)
+                      AND incarnation_id NOT IN (SELECT incarnation_id FROM draining)
+                    ORDER BY lease_expires_at_ms, incarnation_id LIMIT $2
+                  )
+                  UPDATE media_sessions SET state = 'ended',
+                    terminal_reason = CASE WHEN incarnation_id IN (SELECT incarnation_id FROM draining)
+                        THEN 'superseded' ELSE 'replaced' END,
+                    lease_expires_at_ms = $1, publication_ready_at_ms = $4, updated_at_ms = $1
+                  WHERE incarnation_id IN (
+                    SELECT incarnation_id FROM staged UNION ALL
+                    SELECT incarnation_id FROM draining UNION ALL
+                    SELECT incarnation_id FROM expired)"),
                 params!(
                     now_ms,
-                    MEDIA_SESSION_PUBLICATION_BLOCKED,
-                    MAINTENANCE_BATCH
-                ),
-            ),
-            (
-                "UPDATE media_sessions SET state = 'ended', terminal_reason = 'replaced', lease_expires_at_ms = $1,
-                        publication_ready_at_ms = $2, updated_at_ms = $1
-                  WHERE incarnation_id IN (
-                    SELECT incarnation_id FROM media_sessions
-                     WHERE state = 'active' AND lease_expires_at_ms <= $3
-                     ORDER BY lease_expires_at_ms, incarnation_id LIMIT $4)".to_owned(),
-                params!(
-                    now_ms,
-                    MEDIA_SESSION_PUBLICATION_BLOCKED,
+                    MAINTENANCE_BATCH,
                     retire_before,
-                    MAINTENANCE_BATCH
+                    MEDIA_SESSION_PUBLICATION_BLOCKED
                 ),
-            ),
+            ));
+        }
+        statements.extend([
             (
                 "DELETE FROM cache_consumer_pins
                   WHERE consumer_kind = 'media_session'
@@ -6592,23 +7010,23 @@ impl MediaSessionStore for HiqliteAuthStore {
                 params!(MAINTENANCE_BATCH),
             ),
             (
-                "DELETE FROM media_session_requests WHERE rowid IN (
+                format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT rowid FROM media_session_requests
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $1
-                    ORDER BY claim_expires_at_ms, rowid LIMIT $2)".to_owned(),
+                    WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'starting' AND claim_expires_at_ms <= $1
+                    ORDER BY claim_expires_at_ms, rowid LIMIT $2)"),
                 params!(now_ms, MAINTENANCE_BATCH),
             ),
             (
-                "DELETE FROM media_session_requests WHERE rowid IN (
+                format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT rowid FROM media_session_requests
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $1
-                    ORDER BY updated_at_ms, rowid LIMIT $2)".to_owned(),
+                    WHERE {ordinary_request} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_session_requests.incarnation_id) AND state = 'failed' AND updated_at_ms < $1
+                    ORDER BY updated_at_ms, rowid LIMIT $2)"),
                 params!(failed_cutoff, MAINTENANCE_BATCH),
             ),
             (
                 format!("DELETE FROM media_session_requests WHERE rowid IN (
                    SELECT request.rowid FROM media_session_requests request
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $1
+                    WHERE {ordinary_request_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=request.incarnation_id) AND request.state = 'resolved' AND request.updated_at_ms < $1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
                         WHERE session.incarnation_id = request.incarnation_id
                             AND session.{owner_column} = request.{owner_column}
@@ -6618,12 +7036,12 @@ impl MediaSessionStore for HiqliteAuthStore {
                 params!(retained_cutoff, now_ms, MAINTENANCE_BATCH),
             ),
             (
-                "DELETE FROM job_leases WHERE rowid IN (
+                format!("DELETE FROM job_leases WHERE rowid IN (
                    SELECT lease.rowid FROM job_leases lease
                    JOIN media_sessions session
                      ON lease.resource = 'session:' || session.incarnation_id
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=session.incarnation_id) AND session.state = 'ended' AND session.updated_at_ms < $1
-                    ORDER BY session.updated_at_ms, lease.rowid LIMIT $2)".to_owned(),
+                    WHERE {ordinary_route_alias} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=session.incarnation_id) AND session.state = 'ended' AND session.updated_at_ms < $1
+                    ORDER BY session.updated_at_ms, lease.rowid LIMIT $2)"),
                 params!(retained_cutoff, MAINTENANCE_BATCH),
             ),
             (
@@ -6659,22 +7077,22 @@ impl MediaSessionStore for HiqliteAuthStore {
                 params!(now_ms.saturating_sub(60_000), MAINTENANCE_BATCH),
             ),
             (
-                "DELETE FROM media_sessions WHERE rowid IN (
+                format!("DELETE FROM media_sessions WHERE rowid IN (
                    SELECT rowid FROM media_sessions
-                    WHERE NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $1
-                    ORDER BY updated_at_ms, rowid LIMIT $2)".to_owned(),
+                    WHERE {ordinary_route} AND NOT EXISTS(SELECT 1 FROM sharing_relay_upstream b WHERE b.incarnation_id=media_sessions.incarnation_id) AND state = 'ended' AND updated_at_ms < $1
+                    ORDER BY updated_at_ms, rowid LIMIT $2)"),
                 params!(retained_cutoff, MAINTENANCE_BATCH),
             ),
             (
-                "DELETE FROM job_leases WHERE rowid IN (
+                format!("DELETE FROM job_leases WHERE rowid IN (
                    SELECT lease.rowid FROM job_leases lease
-                    WHERE lease.resource LIKE 'session:%' AND lease.updated_at_ms < $1
+                    WHERE {ordinary_lease} AND lease.resource LIKE 'session:%' AND lease.updated_at_ms < $1
                       AND NOT EXISTS (SELECT 1 FROM media_sessions session
                         WHERE lease.resource = 'session:' || session.incarnation_id)
-                    ORDER BY lease.updated_at_ms, lease.rowid LIMIT $2)".to_owned(),
+                    ORDER BY lease.updated_at_ms, lease.rowid LIMIT $2)"),
                 params!(retained_cutoff, MAINTENANCE_BATCH),
             ),
-        ];
+        ]);
         self.session_client()
             .txn("maintain_media_sessions", statements)
             .await?
@@ -7124,6 +7542,8 @@ async fn renew_with_authority(
     };
     let owner_fence_key = removed_job_owner_key(owner_node_id);
     let mut statements = Vec::with_capacity(renewals.len().saturating_mul(3));
+    #[cfg(feature = "fixtures")]
+    let mut validation_refused = None;
     if let Some(authority) = authority {
         if renewals.len() != 1 {
             return Ok(Vec::new());
@@ -7137,6 +7557,28 @@ async fn renew_with_authority(
         else {
             return Ok(Vec::new());
         };
+        #[cfg(feature = "fixtures")]
+        {
+            let pause = SOURCE_RESOURCE_RENEWAL
+                .try_with(|()| {
+                    SOURCE_RENEWAL_PAUSES
+                        .lock()
+                        .expect("Source renewal fixtures")
+                        .remove(&authority.assignment.binding.incarnation_id())
+                })
+                .ok()
+                .flatten();
+            if let Some(pause) = pause {
+                // The third bound value is both the guard's heartbeat upper
+                // timestamp and its exact route observation time.
+                let super::sharing::Value::Integer(observed_at_ms) = &guard.1[2] else {
+                    unreachable!("Source renewal clock binding");
+                };
+                let _ = pause.reached.send(*observed_at_ms);
+                let _ = pause.propose.await;
+                validation_refused = Some(pause.refused);
+            }
+        }
         statements.push(source_statement(guard)?);
     }
     for renewal in renewals {
@@ -7275,6 +7717,10 @@ async fn renew_with_authority(
         Err(error) => {
             let error = database_error(error);
             if authority.is_some() && super::sharing_source_sessions::source_write_refused(&error) {
+                #[cfg(feature = "fixtures")]
+                if let Some(refused) = validation_refused {
+                    let _ = refused.send(());
+                }
                 return Ok(Vec::new());
             }
             return Err(error);
@@ -7289,6 +7735,10 @@ async fn renew_with_authority(
                 if authority.is_some()
                     && super::sharing_source_sessions::source_write_refused(&error) =>
             {
+                #[cfg(feature = "fixtures")]
+                if let Some(refused) = validation_refused {
+                    let _ = refused.send(());
+                }
                 return Ok(Vec::new());
             }
             Err(error) => return Err(error),

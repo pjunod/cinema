@@ -125,8 +125,6 @@ impl CodecQualificationMetrics {
 pub(crate) struct MediaNodeRuntime {
     pub(crate) scratch_bytes_free: u64,
     pub(crate) scratch_target_bytes: u64,
-    pub(crate) active_sessions: usize,
-    pub(crate) session_pressure_limit: usize,
     pub(crate) encoder_families: Vec<String>,
     pub(crate) max_target_height: i64,
     pub(crate) decoders: Vec<String>,
@@ -135,6 +133,9 @@ pub(crate) struct MediaNodeRuntime {
     pub(crate) hardware_slots_max: usize,
     pub(crate) software_threads_used: usize,
     pub(crate) software_threads_max: usize,
+    /// Bytes verified copies hold now, and the node's copy memory budget.
+    pub(crate) copy_memory_used: u64,
+    pub(crate) copy_memory_max: u64,
     pub(crate) live_waiting: bool,
     pub(crate) background_active: bool,
 }
@@ -142,8 +143,6 @@ pub(crate) struct MediaNodeRuntime {
 /// Node-local answer to a diagnostics-only offer request. Calculating it does
 /// not reserve capacity or open the media source.
 pub(crate) struct MediaOfferProbe {
-    pub(crate) active_sessions: usize,
-    pub(crate) session_pressure_limit: usize,
     pub(crate) scratch_bytes_free: u64,
     pub(crate) decoder_supported: bool,
     pub(crate) target_supported: bool,

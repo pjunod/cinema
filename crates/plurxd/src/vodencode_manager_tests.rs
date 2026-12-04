@@ -276,7 +276,10 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
             crate::transcode::errors::pending_fel_qualification(&reason).is_some(),
             "missing measurement must leave an exact pending continuation: {reason}"
         );
-        let reason = crate::transcode::errors::ordinary_processing_decline(reason);
+        let reason = crate::transcode::errors::pending_fel_qualification(&reason)
+            .expect("pending continuation")
+            .reason()
+            .to_owned();
         assert!(
             reason.contains("quality measurement"),
             "missing measurement must be named: {reason}"
@@ -891,8 +894,7 @@ async fn profile_actual_processed_publication(
     grid: plurx_core::transcode::VodFrameGrid,
     raster: (u32, u32),
 ) {
-    use futures_util::FutureExt;
-    use tokio::io::AsyncReadExt;
+    use futures_util::{FutureExt, StreamExt};
     let count = publication_control_count();
     let audio_channels = request
         .audio_delivery
@@ -952,32 +954,45 @@ async fn profile_actual_processed_publication(
             .expect("bounded segment wait")
             .expect("normal segment route");
             let owner = response.owner;
-            let mut ready = response
+            let ready = response
                 .result
                 .expect("published segment")
                 .expect("planned resource");
             let wait_ms = started.elapsed().as_millis();
             let body_started = Instant::now();
-            let mut bytes = Vec::new();
+            let length = ready.len;
             const LIMIT: u64 = 64 * 1024 * 1024;
-            assert!(ready.len <= LIMIT, "bounded served object");
-            tokio::time::timeout(
-                Duration::from_secs(10),
-                (&mut ready.file).take(LIMIT + 1).read_to_end(&mut bytes),
-            )
+            assert!(length <= LIMIT, "bounded served object");
+            let deadline = body_started + Duration::from_secs(10);
+            let bytes = tokio::time::timeout_at(deadline.into(), async {
+                assert_eq!(ready.file.length().await?, length);
+                let mut stream = ready
+                    .file
+                    .into_range_stream(
+                        0,
+                        length,
+                        crate::media_sessions::MEDIA_BODY_READ_BUFFER,
+                        deadline,
+                    )
+                    .await?;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk?);
+                }
+                Ok::<_, std::io::Error>(bytes)
+            })
             .await
             .expect("bounded body read")
             .expect("served bytes");
-            assert_eq!(bytes.len() as u64, ready.len);
+            assert_eq!(bytes.len() as u64, length);
             assert!(!bytes.is_empty());
             println!(
                 "{}",
                 serde_json::json!({"publication_entry":entry,"wait_ms":wait_ms,
                     "body_ms":body_started.elapsed().as_millis(),"bytes":bytes.len()})
             );
-            // Keep Ready's publication ownership until its read is complete.
-            drop(ready);
-            drop(owner);
+            // Keep the original publication ownership through stream EOF.
+            drop((ready.retained_lease, ready.cache_pin, owner));
             if entry.is_some() {
                 segments.push(bytes);
             } else {
@@ -1529,7 +1544,6 @@ fn processed_window_luma(
 #[tokio::test]
 async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
     use plurx_core::store::SqliteStore;
-    use tokio::io::AsyncReadExt;
     let base = crate::test_tempdir().expect("manager fixture");
     let source = plurx_core::testfixtures::source("h264");
     let probe = plurx_core::scan::probe::probe(&source)
@@ -1559,12 +1573,26 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         )
         .await
         .expect("attested source metadata");
+    let runtime = crate::test_runtime::for_finite_serving().await;
     let manager = TranscodeManager::new(
-        store,
+        Arc::clone(&store),
         base.path().join("manager"),
         EncoderCaps::default(),
         Pipeline::Cpu,
-    );
+    )
+    .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
+        base.path().join("manager").join("renditions"),
+        Arc::clone(&store),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
+    ));
+    // The daemon's global playback budget over the renditions it serves.
+    if let Some(runtime) = &runtime {
+        manager.vod.register_playback_cache(
+            &runtime.playback_budget(store, vec![base.path().join("manager").join("renditions")]),
+        );
+    }
     let req = SessionRequest {
         dv_processing_destination: None,
         retain_output: None,
@@ -1572,6 +1600,7 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -1591,6 +1620,7 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -1642,11 +1672,15 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
             .result
             .expect("materialized")
             .expect("planned resource");
-        ready
+        let object_bytes = ready
             .file
-            .read_to_end(&mut bytes)
+            .read_all_bounded(
+                ready.len,
+                Instant::now() + std::time::Duration::from_secs(30),
+            )
             .await
             .expect("actual GET file");
+        bytes.extend_from_slice(&object_bytes);
         if init_len.is_none() {
             init_len = Some(bytes.len());
         }
@@ -1704,6 +1738,108 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
     assert_eq!(file.height, Some(240));
     assert_eq!(file.hdr, None);
     assert_eq!(context.frame_rate, Some(24.0));
+    manager.stop_session(&start.session_id, "test").await;
+
+    let mut split = SessionRequest {
+        playback_id: "encoded-manager-split".to_owned(),
+        request_id: Some("qualification-vod-split".into()),
+        split_audio: true,
+        start_seconds: 3.0,
+        ..req
+    };
+    split.prepare_vod_copy_layout();
+    let timed = SessionRequest {
+        request_id: Some("qualification-vod-split-deadline".into()),
+        block_budget_secs: Some(0.000_001),
+        ..split.clone()
+    };
+    let fallback = create_local_vod(&manager, &timed, "test")
+        .await
+        .expect("the split deadline still allows a muxed start");
+    assert_eq!(
+        fallback.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::EncodedMuxed)
+    );
+    assert!(fallback.playlist_url.ends_with("/index.m3u8"));
+    manager.stop_session(&fallback.session_id, "test").await;
+
+    let start = create_local_vod(&manager, &split, "test")
+        .await
+        .expect("encoded split create");
+    let Some(crate::transcode::VodCopyLayout::EncodedSplitV1 {
+        video_rendition_id,
+        video_init_id,
+        soundtrack,
+        ..
+    }) = start.vod_copy_layout
+    else {
+        panic!("expected verified split, got {:?}", start.vod_copy_layout);
+    };
+    assert!(start.playlist_url.ends_with("/master.m3u8"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let master = manager
+        .vod_continuous_master_before(&start.session_id, deadline)
+        .await
+        .expect("VOD projection")
+        .result
+        .expect("verified manifest")
+        .expect("split presentation")
+        .master_text()
+        .expect("rendered manifest");
+    assert!(master.contains(&format!("video/{video_rendition_id}/index.m3u8")));
+    assert!(master.contains(&format!("audio/{}/index.m3u8", soundtrack.rendition_id)));
+    for (role, rendition, init_id) in [
+        ("video", video_rendition_id, video_init_id),
+        ("audio", soundtrack.rendition_id, soundtrack.init_id),
+    ] {
+        let playlist = manager
+            .vod_child_playlist_before(&start.session_id, role, &rendition, deadline)
+            .await
+            .expect("VOD child")
+            .result
+            .expect("child playlist")
+            .expect("owned child");
+        let playlist = String::from_utf8(playlist).expect("UTF-8 playlist");
+        assert!(playlist.contains(&format!("init/{init_id}.mp4")));
+        let mut reader = plurx_core::fmp4::FragmentReader::new();
+        for (kind, object) in [
+            ("init", format!("{init_id}.mp4")),
+            ("segment", "0.m4s".into()),
+        ] {
+            let request = crate::vodserve::ChildMediaRequest {
+                role: role.into(),
+                rendition: rendition.clone(),
+                kind: kind.into(),
+                object,
+            };
+            let mut ready = manager
+                .vod_child_segment_before(&start.session_id, &request, deadline)
+                .await
+                .expect("VOD child")
+                .result
+                .expect("projected object")
+                .expect("authorized child");
+            let body = ready
+                .file
+                .read_all_bounded(ready.len, deadline)
+                .await
+                .expect("served projection");
+            reader.push(&body);
+        }
+        let Some(plurx_core::fmp4::Unit::Init(init)) = reader.next_unit().expect("child init")
+        else {
+            panic!("missing child init");
+        };
+        assert_eq!(init.tracks.len(), 1);
+        assert_eq!(init.video().is_some(), role == "video");
+        let Some(plurx_core::fmp4::Unit::Fragment(fragment)) =
+            reader.next_unit().expect("child fragment")
+        else {
+            panic!("missing child segment");
+        };
+        assert_eq!(fragment.tracks.len(), 1);
+        assert_eq!(fragment.tracks[0].track_id, init.tracks[0].id);
+    }
     manager.stop_session(&start.session_id, "test").await;
 }
 
@@ -1786,12 +1922,27 @@ async fn encoded_vod_manager_admits_a_reported_eac3_atmos_profile_the_node_omits
             )
             .await
             .expect("stored catalog probe");
+        let runtime = crate::test_runtime::for_finite_serving().await;
+        let work = base.path().join(if admitted { "admit" } else { "refuse" });
         let manager = TranscodeManager::new(
-            store,
-            base.path().join(if admitted { "admit" } else { "refuse" }),
+            Arc::clone(&store),
+            work.clone(),
             EncoderCaps::default(),
             Pipeline::Cpu,
-        );
+        )
+        .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
+            work.join("renditions"),
+            Arc::clone(&store),
+            runtime
+                .as_ref()
+                .map(crate::test_runtime::RealRuntime::handle),
+        ));
+        // The daemon's global playback budget over the renditions it serves.
+        if let Some(runtime) = &runtime {
+            manager.vod.register_playback_cache(
+                &runtime.playback_budget(store, vec![work.join("renditions")]),
+            );
+        }
         let request = SessionRequest {
             dv_processing_destination: None,
             retain_output: None,
@@ -1799,6 +1950,7 @@ async fn encoded_vod_manager_admits_a_reported_eac3_atmos_profile_the_node_omits
             continuous_media: None,
             quality_catalog: None,
             candidate_context: None,
+            accepted_processed_ask: None,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -1943,6 +2095,7 @@ async fn encoded_vod_manager_refuses_replaced_source_with_stale_probe() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2043,6 +2196,7 @@ async fn an_empty_stored_track_starts_an_encoded_session_without_the_overlay() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2093,6 +2247,7 @@ async fn an_empty_stored_track_starts_an_encoded_session_without_the_overlay() {
                 continuous_media: None,
                 quality_catalog: None,
                 candidate_context: None,
+                accepted_processed_ask: None,
                 vod_only: false,
                 passive_vod: false,
                 finite_bitrate_limit_bps: None,
@@ -2135,6 +2290,7 @@ async fn an_empty_stored_track_starts_an_encoded_session_without_the_overlay() {
                 continuous_media: None,
                 quality_catalog: None,
                 candidate_context: None,
+                accepted_processed_ask: None,
                 vod_only: false,
                 passive_vod: false,
                 finite_bitrate_limit_bps: None,
@@ -2246,6 +2402,7 @@ async fn a_source_encoder_selection_refuses_is_refused_before_any_burn_extractio
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2342,6 +2499,7 @@ async fn the_profile5_pixel_proof_takes_the_class_of_the_caller_waiting_on_it() 
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2413,6 +2571,7 @@ async fn the_profile5_pixel_proof_takes_the_class_of_the_caller_waiting_on_it() 
         audio_offset_ms: 0,
         subtitle_index: None,
         subtitle_language: None,
+        subtitle_cache_identity: None,
         subtitle_mode: "none".into(),
         estimated_bytes: 1_000_000,
         reserved_bytes: 1_100_000,
@@ -2516,6 +2675,7 @@ async fn encoding_shipped_shape() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2604,6 +2764,7 @@ async fn an_encode_the_software_budget_can_never_admit_is_refused_at_create() {
         continuous_media: None,
         quality_catalog: None,
         candidate_context: None,
+        accepted_processed_ask: None,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2723,18 +2884,40 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
     )
     .await
     .expect("bound FFprobe identity");
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    // `with_cache`'s layout, holding the runtime the daemon's manager holds.
     let manager = TranscodeManager::new(
-        store,
+        Arc::clone(&store),
         base.path().join("manager"),
         EncoderCaps::default(),
         Pipeline::Cpu,
     )
-    .with_cache(
+    .with_cache_layout(
         base.path().join("cache"),
+        base.path().join("runtime"),
+        base.path().join("subs"),
+        base.path().join("renditions"),
         "test-ffmpeg".into(),
         "test-node".into(),
+        None,
+        None,
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
     )
     .with_decode_probe(Some(decode_probe));
+    // The global playback budget `AppState` registers over these namespaces.
+    if let Some(runtime) = &runtime {
+        manager.vod.register_playback_cache(
+            &runtime.playback_budget(
+                store,
+                ["cache", "runtime", "subs", "renditions", "manager"]
+                    .into_iter()
+                    .map(|namespace| base.path().join(namespace))
+                    .collect(),
+            ),
+        );
+    }
     let mut request = SessionRequest {
         dv_processing_destination: None,
         retain_output: None,
@@ -2750,6 +2933,7 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
             role: ContinuousMediaRole::Video,
         })),
         candidate_context: None,
+        accepted_processed_ask: None,
         request_id: Some(uuid::Uuid::new_v4().to_string()),
         previous_session_id: None,
         reopen_reason: None,
@@ -2934,7 +3118,7 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
         .await
         .err()
         .expect("the whole video/audio group does not fit");
-    assert!(refused.contains("vod_family_capacity"));
+    assert!(refused.contains("vod_family_capacity"), "{refused}");
     assert!(
         manager
             .vod
@@ -3298,6 +3482,7 @@ async fn a_candidate_rolling_fallback_refuses_a_source_replaced_after_the_vod_at
         Some(&executable.digest),
         Some(&engine.digest),
         raster,
+        None,
     );
     context.candidate_id =
         plurx_core::playback::candidate::CandidateId::for_recipe_digest(context.recipe_digest);
@@ -3467,6 +3652,7 @@ async fn a_processed_auto_candidate_that_cannot_be_consumed_degrades_to_its_ordi
         Some(&executable.digest),
         Some(&engine.digest),
         raster,
+        None,
     );
     ordinary_context.candidate_id = CandidateId::for_recipe_digest(ordinary_context.recipe_digest);
     ordinary_context.canonical_caps = Some(caps.clone());
@@ -3713,4 +3899,687 @@ async fn create_local_vod(
     ))
     .await
     .map(|creation| creation.info)
+}
+
+/// A split copy admits only what its family can serve: an AVC copy with two
+/// or three soundtracks prepares one shared AAC soundtrack per stream, in
+/// source order. Every other request keeps the muxed copy (no soundtracks).
+#[tokio::test]
+async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_copy() {
+    use plurx_core::store::SqliteStore;
+    let base = crate::test_tempdir().expect("split admission fixture");
+    let source = base.path().join("four-soundtracks.mkv");
+    let made = std::process::Command::new(crate::ffmpeg::ffmpeg_bin())
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=24:duration=6",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6",
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=6",
+        ])
+        .args([
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "1:a", "-map", "2:a", "-c:v",
+            "libx264", "-g", "48",
+        ])
+        .args([
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-shortest",
+        ])
+        .args([
+            "-metadata:s:a:0",
+            "language=eng",
+            "-metadata:s:a:1",
+            "language=fre",
+        ])
+        .arg(&source)
+        .output()
+        .expect("soundtrack fixture");
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("real source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let file_id =
+        seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
+    let seeded = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("seeded");
+    store
+        .upsert_file(
+            seeded.item_id,
+            source.to_str().expect("path"),
+            metadata.len() as i64,
+            crate::fragment_index_cluster::source_stamp(&metadata).mtime,
+            &probe,
+        )
+        .await
+        .expect("attested source metadata");
+    // Each shared AAC soundtrack reserves VOD_SHARED_AUDIO_CPU_THREADS; pin a
+    // budget that admits it rather than inheriting this machine's core count.
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "8")
+        .await
+        .expect("software pool budget");
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("attested");
+    assert_eq!(file.audio_streams.len(), 4, "{:?}", file.audio_streams);
+    let actual_file = file.clone();
+    let identity = crate::source_custody::SourceIdentity {
+        node_id: "split-packet-probe".into(),
+        boot_id: uuid::Uuid::new_v4(),
+    };
+    let held = std::fs::File::open(&source).expect("held soundtrack source");
+    let probe_packets = |file: &plurx_core::domain::MediaFile| {
+        let request = identity.request(
+            Arc::clone(&store),
+            file,
+            "split-packet-probe",
+            uuid::Uuid::new_v4(),
+            plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
+        );
+        crate::source_custody::with_request(
+            Some(request),
+            crate::ffmpeg::held_source_audio_packets(
+                &held,
+                1,
+                Duration::from_secs(10),
+                1024 * 1024,
+            ),
+        )
+    };
+    let mut stale = actual_file.clone();
+    stale.mtime += 1;
+    assert!(
+        matches!(
+            probe_packets(&stale).await,
+            Err(crate::ffmpeg::HeldPacketProbeError::Source(reason))
+                if reason.contains("registration lost authority")
+        ),
+        "audio packet evidence requires live source registration"
+    );
+    let packets = probe_packets(&actual_file)
+        .await
+        .expect("authorized audio packets");
+    let packets: serde_json::Value = serde_json::from_slice(&packets).expect("packet JSON");
+    assert!(packets["packets"][0]["data_hash"].is_string());
+    let mut file = file;
+    file.audio_streams.truncate(2);
+    let manager = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let copy = SessionKind::Copy {
+        aac: false,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    let req = SessionRequest {
+        dv_processing_destination: None,
+        retain_output: None,
+        dv_refit_digest: None,
+        continuous_media: None,
+        quality_catalog: None,
+        candidate_context: None,
+        accepted_processed_ask: None,
+        vod_only: false,
+        passive_vod: false,
+        finite_bitrate_limit_bps: None,
+        request_id: Some("split-admission".into()),
+        previous_session_id: None,
+        reopen_reason: None,
+        presentation: Presentation::Vod,
+        automatic: false,
+        start_seconds: 0.0,
+        kind: copy,
+        split_audio: true,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
+        audio_index: Some(0),
+        ..reopen_request(file_id, "split-admission", "unused", "unused")
+    };
+
+    let soundtracks = manager
+        .prepare_vod_split_soundtracks(&req, &file, None)
+        .await
+        .expect("an eligible split copy prepares its soundtracks");
+    assert_eq!(soundtracks.len(), 2, "one soundtrack per source stream");
+    for (index, (request, soundtrack)) in soundtracks.iter().enumerate() {
+        assert_eq!(request.audio_index, Some(index as i64), "source order");
+        assert!(
+            !request.split_audio,
+            "a soundtrack is not itself a split request"
+        );
+        assert!(soundtrack.shared_audio.is_some(), "a shared AAC soundtrack");
+        assert_eq!(soundtrack.options.audio_index, Some(index as i64));
+    }
+
+    let refused = |label: &str, req: &SessionRequest, file: &plurx_core::domain::MediaFile| {
+        let label = label.to_owned();
+        let req = req.clone();
+        let file = file.clone();
+        let manager = &manager;
+        async move {
+            assert!(
+                manager
+                    .prepare_vod_split_soundtracks(&req, &file, None)
+                    .await
+                    .expect("an ineligible request is not a refusal")
+                    .is_empty(),
+                "{label} keeps the muxed copy"
+            );
+        }
+    };
+    refused(
+        "an unnegotiated copy",
+        &SessionRequest {
+            split_audio: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
+            ..req.clone()
+        },
+        &file,
+    )
+    .await;
+    refused(
+        "a transcode",
+        &SessionRequest {
+            kind: SessionKind::Transcode { height: 240 },
+            ..req.clone()
+        },
+        &file,
+    )
+    .await;
+    refused(
+        "a subtitle burn",
+        &SessionRequest {
+            subtitle_burn: Some(0),
+            ..req.clone()
+        },
+        &file,
+    )
+    .await;
+    refused(
+        "a Dolby Vision copy",
+        &SessionRequest {
+            kind: SessionKind::Copy {
+                aac: false,
+                preserve_dolby_vision: true,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+            },
+            ..req.clone()
+        },
+        &file,
+    )
+    .await;
+    let mut hevc = file.clone();
+    hevc.video_codec = Some("hevc".into());
+    refused("an HEVC copy", &req, &hevc).await;
+    let mut single = file.clone();
+    single.audio_streams.truncate(1);
+    refused("one soundtrack", &req, &single).await;
+    let mut many = file.clone();
+    for index in 2..4 {
+        let mut stream = many.audio_streams[0].clone();
+        stream.index = index;
+        many.audio_streams.push(stream);
+    }
+    refused("four soundtracks", &req, &many).await;
+    refused(
+        "a continuous family role",
+        &SessionRequest {
+            continuous_media: Some(Box::new(crate::transcode::ContinuousMediaRequest {
+                version: 1,
+                controlled: false,
+                family_generation: uuid::Uuid::new_v4().to_string(),
+                role: crate::transcode::ContinuousMediaRole::Video,
+                autonomous_companion: None,
+                companion_catalog: None,
+                family_descriptor: None,
+                companion_context: None,
+            })),
+            ..req.clone()
+        },
+        &file,
+    )
+    .await;
+    refused(
+        "a rolling presentation",
+        &SessionRequest {
+            presentation: Presentation::Live,
+            ..req.clone()
+        },
+        &file,
+    )
+    .await;
+    // The upper bound is admitted: three soundtracks is the family's limit.
+    let mut three = file.clone();
+    let mut stream = three.audio_streams[0].clone();
+    stream.index = 2;
+    three.audio_streams.push(stream);
+    let soundtracks = manager
+        .prepare_vod_split_soundtracks(&req, &three, None)
+        .await
+        .expect("three soundtracks prepare");
+    assert_eq!(soundtracks.len(), 3, "three soundtracks still split");
+
+    let crate::fragindex::IndexOutcome::Built(index) = crate::fragindex::build(
+        &actual_file,
+        plurx_core::transcode::CopyVideoOptions::new(crate::ffmpeg::has_dovi_rpu().await, false),
+        base.path(),
+        Duration::from_secs(20),
+    )
+    .await
+    else {
+        panic!("four-soundtrack fixture must have a usable copy index");
+    };
+    store
+        .put_fragment_index(file_id, &index)
+        .await
+        .expect("copy index");
+    let mut current = SessionRequest {
+        vod_copy_layout: Some(crate::transcode::VodCopyLayout::PendingV1),
+        rolling_hls_layout: None,
+        ..req.clone()
+    };
+    let four = manager
+        .prepare_vod_split_soundtracks(&current, &actual_file, None)
+        .await
+        .expect("four soundtracks prepare");
+    assert_eq!(four.len(), 4);
+
+    // The group needs twelve AAC threads. No split child is published when
+    // only eight are available, and the same create starts muxed instead.
+    let fallback = create_local_vod(&manager, &current, "test")
+        .await
+        .expect("muxed fallback");
+    assert!(fallback.playlist_url.ends_with("/index.m3u8"));
+    assert_eq!(
+        fallback.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+    assert_eq!(
+        manager
+            .vod
+            .hls_facts(&fallback.session_id)
+            .await
+            .expect("attached fallback")
+            .vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed),
+    );
+
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "16")
+        .await
+        .expect("larger budget");
+    let timed = SessionRequest {
+        block_budget_secs: Some(0.000_001),
+        request_id: Some("split-deadline".into()),
+        ..current.clone()
+    };
+    let timed_fallback = create_local_vod(&manager, &timed, "test")
+        .await
+        .expect("the private split deadline leaves a muxed start");
+    assert!(timed_fallback.playlist_url.ends_with("/index.m3u8"));
+    assert_eq!(
+        timed_fallback.vod_copy_layout,
+        Some(crate::transcode::VodCopyLayout::Muxed)
+    );
+
+    current.request_id = Some("split-large-group".into());
+    let split = create_local_vod(&manager, &current, "test")
+        .await
+        .expect("split start");
+    assert!(split.playlist_url.ends_with("/master.m3u8"));
+    let Some(crate::transcode::VodCopyLayout::SplitV1 { soundtracks, .. }) =
+        split.vod_copy_layout.clone()
+    else {
+        panic!("expected issued split layout: {:?}", split.vod_copy_layout);
+    };
+    assert_eq!(soundtracks.len(), 4);
+    current.request_id = Some("split-rebuild".into());
+    current.vod_copy_layout = split.vod_copy_layout;
+    let rebuilt = create_local_vod(&manager, &current, "test")
+        .await
+        .expect("rebuild frozen group");
+    assert_eq!(rebuilt.vod_copy_layout, current.vod_copy_layout);
+
+    let mut conflicting = SessionRequest {
+        playback_id: "split-rebuild-conflict".into(),
+        request_id: Some("split-rebuild-conflict".into()),
+        ..current
+    };
+    let Some(crate::transcode::VodCopyLayout::SplitV1 { video, .. }) =
+        conflicting.vod_copy_layout.as_mut()
+    else {
+        panic!("issued split video");
+    };
+    video.index_key = Some("a".repeat(64));
+    assert!(create_local_vod(&manager, &conflicting, "test")
+        .await
+        .is_err());
+}
+
+/// A staged, ordinary (uncaptured) VOD successor on a node whose encoded
+/// rendition is a finite producer: a real file, a confirmed predecessor and
+/// the reserved successor route `vod_prepare_first_before` recovers.
+#[cfg(target_os = "linux")]
+struct PreparedEncodedSuccessor {
+    _base: tempfile::TempDir,
+    _runtime: Option<crate::test_runtime::RealRuntime>,
+    manager: Arc<TranscodeManager>,
+    session_id: String,
+    user_id: i64,
+    recipe_json: String,
+    request: SessionRequest,
+}
+
+#[cfg(target_os = "linux")]
+async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
+    use plurx_core::store::{MediaSessionStore, SqliteStore, UserStore};
+    let base = crate::test_tempdir().expect("prepared successor fixture");
+    let source = plurx_core::testfixtures::source("h264");
+    let probe = plurx_core::scan::probe::probe(&source)
+        .await
+        .expect("real source probe");
+    let metadata = std::fs::metadata(&source).expect("source metadata");
+    let source_size = metadata.len() as i64;
+    let source_mtime = metadata
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix mtime")
+        .as_secs() as i64;
+    let sqlite = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let store: Arc<dyn Store> = sqlite.clone();
+    let file_id =
+        seed_file_with_probe_at(&store, source.to_str().expect("path"), probe.clone()).await;
+    let file = store
+        .get_file(file_id)
+        .await
+        .expect("file")
+        .expect("seeded");
+    store
+        .upsert_file(
+            file.item_id,
+            source.to_str().expect("path"),
+            source_size,
+            source_mtime,
+            &probe,
+        )
+        .await
+        .expect("attested source metadata");
+    store
+        .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "64")
+        .await
+        .expect("software budget");
+    let runtime = crate::test_runtime::for_finite_serving().await;
+    let renditions = base.path().join("manager").join("renditions");
+    let manager = TranscodeManager::new(
+        Arc::clone(&store),
+        base.path().join("manager"),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    )
+    .with_copy_test_vod(crate::vodserve::VodServe::new_with_runtime(
+        renditions.clone(),
+        Arc::clone(&store),
+        runtime
+            .as_ref()
+            .map(crate::test_runtime::RealRuntime::handle),
+    ));
+    if let Some(runtime) = &runtime {
+        manager.vod.register_playback_cache(
+            &runtime.playback_budget(Arc::clone(&store), vec![renditions]),
+        );
+    }
+    let user = sqlite
+        .create_user("prepared", "hash", false)
+        .await
+        .expect("user");
+    let principal =
+        plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id: user.id };
+    let now = crate::media_sessions::unix_ms();
+    let predecessor = uuid::Uuid::new_v4().to_string();
+    let activation = plurx_core::domain::MediaSessionActivation {
+        incarnation_id: predecessor.clone(),
+        session_id: uuid::Uuid::new_v4().to_string(),
+        principal: principal.clone(),
+        playback_id: "prepared-fallback".into(),
+        recovery_epoch: "prepared-epoch".into(),
+        expected_predecessor_incarnation_id: None,
+        fence_predecessor: true,
+        request_id: None,
+        request_fingerprint: "a".repeat(64),
+        owner_node_id: "node".into(),
+        recipe_json: "{}".into(),
+        response_json: "{}".into(),
+        publication_ready_at_ms: plurx_core::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
+        media_origin_ms: 0,
+        now_ms: now,
+        lease_expires_at_ms: now + 60_000,
+        expected_desired_revision: None,
+    };
+    assert!(sqlite
+        .activate_media_session(&activation)
+        .await
+        .expect("predecessor")
+        .is_some());
+    sqlite
+        .settle_media_session_activation(
+            &activation,
+            plurx_core::domain::MediaSessionActivationSettlement::Confirm {
+                publication_ready_at_ms: 0,
+            },
+            now,
+        )
+        .await
+        .expect("confirm predecessor")
+        .expect("predecessor confirmed");
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let incarnation = uuid::Uuid::new_v4().to_string();
+    let request = SessionRequest {
+        dv_processing_destination: None,
+        retain_output: None,
+        dv_refit_digest: None,
+        continuous_media: None,
+        quality_catalog: None,
+        candidate_context: None,
+        accepted_processed_ask: None,
+        vod_only: false,
+        passive_vod: false,
+        finite_bitrate_limit_bps: None,
+        request_id: Some(incarnation.clone()),
+        previous_session_id: None,
+        reopen_reason: None,
+        presentation: Presentation::Vod,
+        automatic: false,
+        start_seconds: 0.0,
+        kind: SessionKind::Transcode { height: 240 },
+        ..reopen_request(file_id, "prepared-fallback", "unused", "unused")
+    };
+    let fixture = crate::media_sessions::takeover_eligible_route(&session_id, &incarnation);
+    let mut recipe: crate::media_sessions::RemoteStartRequest =
+        serde_json::from_str(&fixture.recipe_json).expect("typed recipe");
+    recipe.principal = principal.clone();
+    recipe.source_size = source_size;
+    recipe.source_mtime = source_mtime;
+    recipe.retained_output_receiver = None;
+    recipe.retained_output = None;
+    recipe.request = request.clone();
+    let recipe_json = serde_json::to_string(&recipe).expect("recipe");
+    // An ordinary staged successor: no output capture is pending or
+    // complete, so the first prime is the Speculative prepared recovery.
+    let preparation = plurx_core::domain::MediaSessionPreparation {
+        quality_cancellation_key: None,
+        incarnation_id: incarnation.clone(),
+        session_id: session_id.clone(),
+        principal,
+        playback_id: "prepared-fallback".into(),
+        expected_predecessor_incarnation_id: predecessor,
+        expected_predecessor_owner_node_id: "node".into(),
+        expected_predecessor_owner_epoch: 1,
+        request_fingerprint: "b".repeat(64),
+        owner_node_id: "node".into(),
+        recipe_json: recipe_json.clone(),
+        response_json: "{}".into(),
+        media_origin_ms: 0,
+        now_ms: now,
+        expected_desired_revision: None,
+        deadline_ms: now + 30_000,
+    };
+    assert!(sqlite
+        .prepare_media_session(&preparation)
+        .await
+        .expect("reserve")
+        .is_some());
+    PreparedEncodedSuccessor {
+        _base: base,
+        _runtime: runtime,
+        manager: Arc::new(manager),
+        session_id,
+        user_id: user.id,
+        recipe_json,
+        request,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn prime_prepared_successor(f: &PreparedEncodedSuccessor) -> bool {
+    f.manager
+        .vod_prepare_first_before(
+            &f.recipe_json,
+            &f.session_id,
+            f.user_id,
+            crate::transcode::PreparedVodOwner {
+                node_id: "node".into(),
+                source_authority: None,
+            },
+            f.manager
+                .session_adoption_token(&f.session_id)
+                .expect("adoption"),
+            Some(1),
+            std::time::Instant::now() + Duration::from_secs(20),
+        )
+        .await
+}
+
+/// A finite encoded rendition admits at attachment, and Speculative
+/// admission uses only spare capacity. So a prepared encoded successor is not
+/// created while background work holds the pool; the viewer's commit falls
+/// back to an ordinary Live create, which waits for background to yield.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_prepared_encoded_successor_under_background_falls_back_to_a_live_create() {
+    use crate::admission::TranscodeResourceEstimate;
+    let background_estimate = TranscodeResourceEstimate {
+        hardware_slot: false,
+        cpu_threads: 1,
+        decoder_threads: None,
+    };
+    // Control: the same staged successor primes when nothing contends, so a
+    // refusal below is the capacity outcome, not a fixture gap.
+    let control = prepared_encoded_successor().await;
+    assert!(
+        prime_prepared_successor(&control).await,
+        "an uncontended prepared encoded successor primes"
+    );
+    let (prepared_incarnation, priority, _) = control
+        .manager
+        .vod
+        .test_prepared_reader_state(&control.session_id)
+        .await;
+    assert!(prepared_incarnation.is_some());
+    assert_eq!(priority, Priority::Speculative);
+    drop(control);
+
+    let f = prepared_encoded_successor().await;
+    let background = f
+        .manager
+        .admissions
+        .try_admit_bundle(2, 64, &background_estimate, Priority::Background)
+        .expect("background owns the pool");
+    assert!(
+        !prime_prepared_successor(&f).await,
+        "a Speculative prepared attach never takes background capacity"
+    );
+    assert!(
+        f.manager.vod.hls_facts(&f.session_id).await.is_none(),
+        "no prepared session or reader is left behind"
+    );
+    assert!(
+        !f.manager.admissions.live_is_waiting(),
+        "preparation never preempts background"
+    );
+    assert_eq!(
+        f.manager.admissions.software_in_use(),
+        1,
+        "only background's own reservation remains"
+    );
+    assert_eq!(
+        f.manager
+            .codec_qualification_encoder_count(Encoder::Software, OutputGrade::Sdr),
+        0,
+        "no encoder child was attached"
+    );
+
+    // The commit's fresh Live create outranks background as a promotion
+    // would: it registers a live wait and is admitted once background yields.
+    let mut commit = f.request.clone();
+    commit.request_id = Some(uuid::Uuid::new_v4().to_string());
+    let create = tokio::spawn({
+        let manager = Arc::clone(&f.manager);
+        async move { create_local_vod(&manager, &commit, "test").await }
+    });
+    let waited = tokio::time::timeout(Duration::from_secs(10), async {
+        while !f.manager.admissions.live_is_waiting() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "the Live create waits over background");
+    assert!(!create.is_finished(), "background still holds the pool");
+    drop(background);
+    let start = tokio::time::timeout(Duration::from_secs(30), create)
+        .await
+        .expect("admitted after background yields")
+        .expect("create task")
+        .expect("the commit's Live create");
+    let (prepared_incarnation, priority, _) = f
+        .manager
+        .vod
+        .test_prepared_reader_state(&start.session_id)
+        .await;
+    assert_eq!(prepared_incarnation, None, "an ordinary foreground session");
+    assert_eq!(priority, Priority::Live);
 }

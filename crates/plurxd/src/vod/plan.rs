@@ -14,35 +14,79 @@ pub(super) fn shipped_policy(timescale: u32) -> CutPolicy {
 /// The rendition key: the copy recipe EXCLUDING `start_seconds` (the cache's
 /// key discipline, plan §2.4), hashed into a directory-safe hex name.
 pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(recipe.file.id.to_le_bytes());
-    hasher.update(identity.size.to_le_bytes());
-    hasher.update(identity.mtime_ms.to_le_bytes());
-    hasher.update(identity.argv_fingerprint.as_bytes());
-    if matches!(recipe.file.video_codec.as_deref(), Some("hevc" | "h265"))
-        && recipe.encoding.is_none()
-    {
-        hasher.update(b"hevc-source-object\0");
-        hasher.update(
-            recipe
-                .source_object_version
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes(),
+    if recipe.audio_excluded && recipe.encoding.is_none() {
+        return split_copy_rendition_key(
+            &recipe.file,
+            recipe.video,
+            identity,
+            recipe.source_object_version.as_deref(),
+            recipe.cluster_cache_key.as_deref(),
         );
     }
+    let mut hasher = rendition_source_hash(
+        &recipe.file,
+        identity,
+        recipe.encoding.is_none(),
+        recipe.source_object_version.as_deref(),
+    );
     hasher.update(recipe.audio_index.unwrap_or(-1).to_le_bytes());
     hasher.update([
         u8::from(recipe.aac),
         u8::from(recipe.video.preserves_dolby_vision()),
         u8::from(recipe.video.promotes_parameter_sets()),
     ]);
+    if recipe.encoding.is_none() && !copy_has_audio(recipe) {
+        // Persisted silent copy plans could promise audio beyond video EOF.
+        hasher.update(b"silent-copy-plan-v1\0");
+    }
     hasher.update(recipe.file.audio_offset_ms.to_le_bytes());
     if let Some(audio) = &recipe.audio_delivery {
         hasher.update(b"audio-delivery-v1\0");
         hasher.update(audio.byte_identity().as_bytes());
     }
-    match recipe.cluster_cache_key.as_deref() {
+    finish_rendition_key(hasher, recipe.cluster_cache_key.as_deref())
+}
+
+pub(super) fn split_copy_rendition_key(
+    file: &MediaFile,
+    video: CopyVideoOptions,
+    identity: &SourceIdentity,
+    source_object_version: Option<&str>,
+    cluster_cache_key: Option<&str>,
+) -> String {
+    let mut hasher = rendition_source_hash(file, identity, true, source_object_version);
+    // Audio settings select no bytes of a video-only copy. The exact source
+    // object does, including a same-size, same-mtime replacement.
+    hasher.update(b"video-only-v1\0");
+    hasher.update([
+        u8::from(video.preserves_dolby_vision()),
+        u8::from(video.promotes_parameter_sets()),
+    ]);
+    hasher.update(b"split-source-object-v1\0");
+    hasher.update(source_object_version.unwrap_or_default().as_bytes());
+    finish_rendition_key(hasher, cluster_cache_key)
+}
+
+fn rendition_source_hash(
+    file: &MediaFile,
+    identity: &SourceIdentity,
+    copy: bool,
+    source_object_version: Option<&str>,
+) -> Sha256 {
+    let mut hasher = Sha256::new();
+    hasher.update(file.id.to_le_bytes());
+    hasher.update(identity.size.to_le_bytes());
+    hasher.update(identity.mtime_ms.to_le_bytes());
+    hasher.update(identity.argv_fingerprint.as_bytes());
+    if copy && matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
+        hasher.update(b"hevc-source-object\0");
+        hasher.update(source_object_version.unwrap_or_default().as_bytes());
+    }
+    hasher
+}
+
+fn finish_rendition_key(mut hasher: Sha256, cluster_cache_key: Option<&str>) -> String {
+    match cluster_cache_key {
         // A v2 artifact key, or `copy-index-v3:` and a v3 contract key.
         Some(cache_key) => {
             hasher.update(b"cluster-v2\0");
@@ -87,19 +131,49 @@ pub(super) fn source_rendition_key(
 ///   title whose audio outruns its video would emit trailing audio the plan
 ///   never named — an out-of-plan chunk that poisons the rendition at the end
 ///   of every complete watch.
-/// - `audio_ms` is the container's probed duration: audio is the track that
-///   outruns, and the probe's number is what the c58a4307 rule was written
-///   against.
+/// - When the copy recipe maps audio, `audio_ms` uses the container's probed
+///   duration to account for audio that may outlast video. A silent recipe
+///   ends with indexed video, including when the source timestamps start
+///   after zero.
 pub(super) fn track_durations(
     index: &FragmentIndex,
     recipe: &Recipe,
     container_ms: i64,
 ) -> TrackDurations {
-    TrackDurations {
-        video_ms: index_video_ms(index),
-        audio_ms: container_ms,
-        audio_bits_per_second: audio_rate(recipe),
+    let video_ms = index_video_ms(index);
+    if recipe.audio_excluded {
+        // No audio track: the plan has no audio tail and no audio bytes.
+        return TrackDurations {
+            video_ms,
+            audio_ms: video_ms,
+            audio_bits_per_second: 0,
+        };
     }
+    let (audio_ms, audio_bits_per_second) = if copy_has_audio(recipe) {
+        (container_ms, audio_rate(recipe))
+    } else {
+        (video_ms, 0)
+    };
+    TrackDurations {
+        video_ms,
+        audio_ms,
+        audio_bits_per_second,
+    }
+}
+
+/// Mirrors the copy pipe's optional selected (or first) audio map and `-an`.
+fn copy_has_audio(recipe: &Recipe) -> bool {
+    let index = recipe.audio_index.unwrap_or(0);
+    recipe.audio_delivery.as_ref().is_none_or(|delivery| {
+        !matches!(
+            delivery.action,
+            plurx_core::playback::audio::AudioAction::None
+        )
+    }) && recipe
+        .file
+        .audio_streams
+        .iter()
+        .any(|stream| stream.index == index)
 }
 
 /// The index's total video duration in ms — the sum of its fragment ticks on
@@ -366,12 +440,13 @@ pub(super) async fn open_ready(
     let len = file.metadata().await?.len();
     Ok(SegmentReady {
         observed_media_duration_ms: None,
-        file,
+        file: file.into(),
         len,
         etag: format!("{etag_stem}-{len}"),
         delivery: Arc::clone(delivery),
         retained_lease: None,
         cache_pin,
+        projection_scratch: None,
     })
 }
 

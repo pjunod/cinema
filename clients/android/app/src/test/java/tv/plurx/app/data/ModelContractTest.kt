@@ -2,6 +2,7 @@ package tv.plurx.app.data
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -21,6 +22,7 @@ private data class NativeApiContractFixture(
     val audiobook_detail: ItemDetail,
     val page: Page,
     val decision: Decision,
+    val picture_response: PictureResponse,
 )
 
 class ModelContractTest {
@@ -107,6 +109,91 @@ class ModelContractTest {
         assertEquals("selected", defaults.audio.preferred_language_status)
         assertEquals(2L, defaults.subtitle.selected_index)
         assertEquals("eng", defaults.subtitle.preferred_language)
+
+        // A version's Dolby Vision line and how it plays, as the version
+        // picker and detail card show them.
+        val file = fixture.item_detail.files.single()
+        assertEquals(7, file.dv_profile)
+        assertEquals("Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base", file.dv_facts)
+
+        // The Picture row for the asking device, and the player's pending stage.
+        assertEquals(9L, fixture.picture_response.file_id)
+        val picture = checkNotNull(fixture.picture_response.picture)
+        assertEquals("Dolby Vision 8.1", picture.now)
+        assertEquals("Full FEL after a title scan", picture.next)
+        assertEquals("can_prepare", picture.state)
+        assertEquals("prepare", picture.action)
+        assertEquals(listOf("title_scan", "qualify_fel", "ready"), picture.stages.map { it.id })
+        assertEquals("Not queued", picture.stages.first().detail)
+        assertEquals(listOf("todo", "todo", "todo"), picture.stages.map { it.state })
+
+        val status = json.parseToJsonElement(wire).jsonObject.getValue("control_enhancement_status")
+        val generation = "00000000-0000-0000-0000-000000000004"
+        val parsed = checkNotNull(EnhancementStatus.fromJson(status, generation))
+        assertEquals("qualifying", parsed.stage)
+        assertEquals("qualifying", parsed.chipWord)
+        assertEquals("qualification_pending", parsed.reasonCode)
+        assertEquals("job", parsed.blocking!!.type)
+        assertEquals("dv_title_scan", parsed.blocking!!.kind)
+        assertEquals("0b7b2c5e-1f1a-4c3e-9a8f-6f1d2e3c4b5a", parsed.blocking!!.jobId)
+        // Only the current generation counts.
+        assertNull(EnhancementStatus.fromJson(status, "00000000-0000-0000-0000-000000000005"))
+        assertNull(EnhancementStatus.fromJson(status, null))
+        // The item route no longer lists the account's devices.
+        assertFalse(wire.contains("plays_on"))
+    }
+
+    @Test
+    fun enhancementStatusDropsWhatItCannotRender() {
+        val generation = "g-1"
+        fun parse(text: String) = EnhancementStatus.fromJson(json.parseToJsonElement(text), generation)
+        assertEquals("starting", parse("""{"generation":"g-1","stage":"first_frame"}""")!!.chipWord)
+        assertEquals("preparing", parse("""{"generation":"g-1","stage":"preparing",
+            "blocking":{"type":"slot_trial"}}""")!!.chipWord)
+        // Declined is a stage but not a pending one: no chip word.
+        assertNull(parse("""{"generation":"g-1","stage":"declined","reason":"no"}""")!!.chipWord)
+        assertNull(parse("""{"generation":"g-1","stage":"active"}"""))
+        assertNull(parse("""{"generation":"g-1","stage":"qualifying","reason":"  "}"""))
+        assertNull(parse("""{"stage":"qualifying"}"""))
+        // An unknown blocking type is dropped, not guessed.
+        assertNull(parse("""{"generation":"g-1","stage":"qualifying","blocking":{"type":"x"}}""")!!.blocking)
+    }
+
+    @Test
+    fun enhancementWorkDecodesTheViewerSafeJobRead() {
+        val work = json.decodeFromString<EnhancementWork>("""{
+          "job_id": "0b7b2c5e", "title": "Title scan", "state": "running",
+          "item": {"id": 7, "title": "The Movie"}, "file_id": 9,
+          "stages": [
+            {"id": "requested", "label": "Requested", "state": "done", "at_ms": 1000},
+            {"id": "running", "label": "Running", "state": "current", "detail": "On a node"},
+            {"id": "recorded", "label": "Recorded", "state": "todo"}],
+          "unlocks": "Full FEL", "fallback": "Plays as 8.1",
+          "admin": {"node_id": "lab3", "last_error_code": null, "cancellable": true}
+        }""")
+        assertEquals("running", work.state)
+        assertEquals("The Movie", work.item.title)
+        assertEquals(listOf("done", "current", "todo"), work.stages.map { it.state })
+        assertEquals("On a node", work.stages[1].detail)
+        assertEquals(1000L, work.stages[0].at_ms)
+        assertTrue(work.admin!!.cancellable)
+        assertEquals(false, work.admin?.prioritizable)
+        val queued = json.decodeFromString<EnhancementWork>("""{"job_id":"j","state":"queued","admin":{"prioritizable":true}}""")
+        assertTrue(queued.admin!!.prioritizable)
+        val viewer = json.decodeFromString<EnhancementWork>("""{"job_id":"j","admin":null}""")
+        assertNull(viewer.admin)
+    }
+
+    @Test
+    fun aFileWithoutVideoAnswersANullPictureAndPrepareRefusalsKeepTheirSentence() {
+        assertNull(json.decodeFromString<PictureResponse>("""{"file_id":1,"picture":null}""").picture)
+        assertEquals(
+            "You have prepared several titles recently; try again later",
+            tv.plurx.app.ui.components.prepareRefusalMessage(
+                """{"code":"prepare_rate_limited","message":"You have prepared several titles recently; try again later"}"""),
+        )
+        assertEquals("x", tv.plurx.app.ui.components.prepareRefusalMessage("""{"error":{"message":"x"}}"""))
+        assertNull(tv.plurx.app.ui.components.prepareRefusalMessage("not json"))
     }
 
     @Test
@@ -190,6 +277,34 @@ class ModelContractTest {
         )
         assertNull(old.files.single().playback_defaults)
         assertEquals(emptyList<SubtitleStream>(), old.files.single().subtitle_streams)
+    }
+
+    /**
+     * A version's Dolby Vision arrives as the flat `dv_*` fields `FileDto`
+     * sends, with the server's one-line wording and how it plays on each
+     * device; a file without Dolby Vision omits all of them.
+     */
+    @Test
+    fun itemDetailCarriesEachVersionsDolbyVisionAndHowItPlays() {
+        val detail = json.decodeFromString<ItemDetail>(
+            """{
+              "item": {"id": 9, "kind": "movie", "title": "Two versions"},
+              "files": [{
+                "id": 90, "filename": "uhd-fel.mkv",
+                "dv_profile": 7, "dv_level": 6, "dv_bl_compat_id": 6,
+                "dv_el_present": true, "dv_el_kind": "fel",
+                "dv_facts": "Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base"
+              }, {"id": 91, "filename": "1080p.mkv"}]
+            }""".trimIndent(),
+        )
+        val fel = detail.files.first()
+        assertEquals(7, fel.dv_profile)
+        assertEquals(6, fel.dv_bl_compat_id)
+        assertEquals("fel", fel.dv_el_kind)
+        assertEquals("Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base", fel.dv_facts)
+        val sdr = detail.files.last()
+        assertNull(sdr.dv_profile)
+        assertNull(sdr.dv_facts)
     }
 
     /**
@@ -366,12 +481,13 @@ class ModelContractTest {
 
         // The source profile comes off the FILE row, not the decision's
         // summary — the two carry it under different names, and the badge
-        // reads the file.
+        // reads the file. `FileDto` sends the facts flat, as `dv_*`.
         val row = json.decodeFromString<MediaFileDto>(
             """{"id": 6041, "filename": "dv.mkv", "hdr": "dolby_vision",
-                "dolby_vision": {"profile": 7, "bl_compat_id": 1}}""".trimIndent(),
+                "dv_profile": 7, "dv_bl_compat_id": 1}""".trimIndent(),
         )
-        assertEquals(7, row.dolby_vision?.profile)
+        assertEquals(7, row.dv_profile)
+        assertEquals(1, row.dv_bl_compat_id)
 
         // A session reporting a range and NO profile. This is the one that
         // matters most and the one that fails silently: the legacy copy path
@@ -388,20 +504,21 @@ class ModelContractTest {
         assertEquals("hdr10", fellBack.delivered_dynamic_range)
         assertNull(fellBack.delivered_dolby_vision_profile)
 
-        // A row scanned before the Dolby Vision columns existed sends no
-        // object at all, and a row scanned after but with nothing to say sends
-        // one full of nulls. Neither may fail to parse: a client that cannot
+        // A row scanned before the Dolby Vision columns existed sends none of
+        // the `dv_*` fields, and a proxy or older server may send them as
+        // explicit nulls. Neither may fail to parse: a client that cannot
         // decode a response over a missing optional field cannot play anything
         // at all on that server.
         val bareRow = json.decodeFromString<MediaFileDto>(
             """{"id": 1, "filename": "old.mkv", "hdr": "dolby_vision",
                 "hdr_format": "Dolby Vision"}""".trimIndent(),
         )
-        assertNull(bareRow.dolby_vision)
-        val emptyFacts = json.decodeFromString<MediaFileDto>(
-            """{"id": 2, "filename": "new.mkv", "dolby_vision": {}}""",
+        assertNull(bareRow.dv_profile)
+        assertNull(bareRow.dv_facts)
+        val nullFacts = json.decodeFromString<MediaFileDto>(
+            """{"id": 2, "filename": "new.mkv", "dv_profile": null, "dv_facts": null}""",
         )
-        assertNull(emptyFacts.dolby_vision?.profile)
+        assertNull(nullFacts.dv_profile)
         assertNull(
             json.decodeFromString<HlsStart>(
                 """{"session_id": "s3", "playlist_url": "/hls/s3/index.m3u8"}""",
@@ -533,8 +650,15 @@ class ModelContractTest {
         val wire = json.encodeToString(CreateSessionReq(playback_id = "player", caps = caps))
 
         assertTrue(wire.contains("\"caps\":{\"v\":2"))
-        assertTrue(wire.contains("\"transports\":[\"progressive\",\"hls\",\"hls-bounded-range-v1\"]"))
+        assertTrue(wire.contains("\"transports\":[\"progressive\",\"hls\",\"hls-bounded-range-v1\",\"hls-split-av-v1\"]"))
         assertTrue(wire.contains("\"present\":[\"sdr\"]"))
+    }
+
+    @Test
+    fun aiSubtitleStartEncodesTheRequiredEnglishTarget() {
+        val wire = json.encodeToString(AISubtitleStart(request_id = "owned-request", target = "en"))
+        val request = Json.parseToJsonElement(wire)
+        assertEquals(Json.parseToJsonElement("""{"request_id":"owned-request","target":"en"}"""), request)
     }
 
     @Test

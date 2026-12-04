@@ -46,13 +46,14 @@ def successful_terminal(lines):
 
 def device_summary(raw):
     text = clean(raw)
-    execution = '[command]/usr/bin/sh -c ' + DEVICE_COMMAND
+    executions = {'[command]' + shell + ' -c ' + DEVICE_COMMAND
+                  for shell in ('/bin/sh', '/usr/bin/sh')}
     lines = text.splitlines()
+    anchors = [line for line in lines if line in executions]
     successful_terminal(lines)
     summaries = list(re.finditer(r'^OK \(([1-9]\d*) tests\)$', text, re.M))
-    receipts.require(lines.count(execution) == 1 and len(summaries) == 1
-                     and lines.count('🏁  Job succeeded') == 1
-                     and text.index(execution) < summaries[0].start() < text.index('🏁  Job succeeded')
+    receipts.require(len(anchors) == 1 and len(summaries) == 1
+                     and text.index(anchors[0]) < summaries[0].start() < text.index('🏁  Job succeeded')
                      and not re.search(r'^FAILURES!!!|^INSTRUMENTATION_FAILED:', text, re.M),
                      'Incomplete or contradictory native instrumentation command')
     return int(summaries[0][1])
@@ -244,6 +245,34 @@ JVM_PLAYBACK_TAGS_OWNERSHIP_FILES = {
 }
 
 
+# The merged HEVC census updates only the server ownership ledger. The
+# Android fixtures loaded from this tree retain their exact bytes.
+JVM_PLAYBACK_HEVC_OWNERSHIP_TREES = ('7d7626a5b66de6508839fe46d918491b7e956bea',
+                                    '490a5dd1bb33c2e057314db4e2f4805b888656fc')
+JVM_PLAYBACK_HEVC_OWNERSHIP_FILES = {
+    'rolling-producer-owners.toml': (
+        '72d0defc690e5a597b8bd8f85f5be17f48bed4199aef095b50ff0518db8b29d6',
+        'c03acb2107de34e11cdefd2a936724dd3d26a8b6d47325ca54bf0c6abff3e836'),
+}
+
+
+# The adaptive-playback merge changes two server ledgers and a Web test.
+# The JSON fixtures read by Android JVM tests are unchanged.
+JVM_PLAYBACK_ADAPTIVE_TREES = ('7d7626a5b66de6508839fe46d918491b7e956bea',
+                               '1d6d738e5721a2e215436de9e8d05b4b2dd5add0')
+JVM_PLAYBACK_ADAPTIVE_FILES = {
+    'decoder-selection-m0-inventory.toml': (
+        'c575cbc6d71ac16a5b0ad7af60cd9a43040fc21eb304d81e2b0a27e3e21293bb',
+        'bd24e2d90134470eb850e6ed2790b0dc941b889aea54593253148834a45ef872'),
+    'rolling-producer-owners.toml': (
+        '72d0defc690e5a597b8bd8f85f5be17f48bed4199aef095b50ff0518db8b29d6',
+        '6af704971a68028e42df5d914578e33cc102c3fe051096f609f4760dd49369c9'),
+    'web-policy.test.js': (
+        '2a2c6a5c12e5d524dccbfcebaf068da458747cb47a12668a7e230d237772baac',
+        '0379f1031ae4ac46970b608bfdbd8e8b9e0f3e58049fc60d79097d033dee68b4'),
+}
+
+
 def same_jvm_fixture_tree(prior, candidate, path, read_source):
     trees = tree_id(prior, path), tree_id(candidate, path)
     if trees[0] == trees[1]:
@@ -253,6 +282,8 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
     reviewed_files = {
         JVM_PLAYBACK_SOURCE_ONLY_TREES: JVM_PLAYBACK_SOURCE_ONLY_FILES,
         JVM_PLAYBACK_TAGS_OWNERSHIP_TREES: JVM_PLAYBACK_TAGS_OWNERSHIP_FILES,
+        JVM_PLAYBACK_HEVC_OWNERSHIP_TREES: JVM_PLAYBACK_HEVC_OWNERSHIP_FILES,
+        JVM_PLAYBACK_ADAPTIVE_TREES: JVM_PLAYBACK_ADAPTIVE_FILES,
     }.get(trees)
     if reviewed_files is not None:
         return all(tuple(hashlib.sha256(raw).hexdigest() if raw is not None else None
@@ -266,8 +297,42 @@ def same_jvm_fixture_tree(prior, candidate, path, read_source):
     return before is not None and after is not None and tomllib.loads(before.decode()) == tomllib.loads(after.decode())
 
 
-def record_contract(lane, suite, record, candidate, raw, read_source):
+# The transport recovery ledger adds WAL regressions and changes the transport
+# contract test count. Android recipes, variables and includes are identical.
+ANDROID_MAKEFILE_EQUIVALENTS = {
+    'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # E-3EDECE2CA6 adds the HDR10+ metadata row's Node test to web-unit-check
+    # only; Android recipes, variables and includes are identical.
+    'f95b11e94a85a647feabb26cbb6a95fa4d7f185290c59b27e70225c01834ee9f':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The pending-enhancement chip test joins web-unit-check; Android recipes,
+    # variables and includes are identical.
+    'cd5e2ecdd8aef4385143a76adf3dabfcbb9e056053c0d6e9078538c8868cb978':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The merged Node inventory carries both additions.
+    '8c5cf62e8045316a67659a96a270245564ca7c1df82c383f0c68724a6cf644bf':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    # The slow-apply diagnostics extend cluster-wal-check on main and in
+    # the merged HDR10+ tree. Neither change reaches an Android recipe.
+    'f1e4647e887e5aa7dc69c4a6035eab8d7588700d1ae0366e3c5ba7b89f2b024a':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+    '39f814e56977b4a11edd2ec7ca0a8bdf3a4b24f1be5658a37ca0456a9448fa20':
+    '1187c1c880a4d4c97a3396e9bafc6a3741617d8795e3fa3a2fa583735135df6e',
+}
+
+
+def android_command_inputs(read_source, commit):
     from validation import promotion_unit_retention as retention
+
+    values = retention.android_device_inputs(android_source(read_source), commit)
+    makefile = values.get('make-complete')
+    if makefile in ANDROID_MAKEFILE_EQUIVALENTS:
+        values['make-complete'] = ANDROID_MAKEFILE_EQUIVALENTS[makefile]
+    return values
+
+
+def record_contract(lane, suite, record, candidate, raw, read_source):
     device = record['format'] == DEVICE_FORMAT
     jvm = record['format'] == JVM_FORMAT
     spec = SPECS[record['format']]
@@ -282,8 +347,8 @@ def record_contract(lane, suite, record, candidate, raw, read_source):
                      'Native whole-command scope, source or chronology differs')
     prior = record['source_commit']
     if device or jvm:
-        receipts.require(retention.android_device_inputs(android_source(read_source), prior)
-                         == retention.android_device_inputs(android_source(read_source), candidate),
+        receipts.require(android_command_inputs(read_source, prior)
+                         == android_command_inputs(read_source, candidate),
                          'Native instrumentation command consumed inputs changed')
         if jvm:
             for path in ('tests/contracts', 'tests/playback', 'tests/sharing',

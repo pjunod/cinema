@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.prepared-fel-auto-binding"
+commits = ["6f188c1eefdef430800b59357c3fcf4e83cd8079"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "transition.predecessorCandidateId == expected && installedCandidateId == expected"
+test = "clients/apple/Tests/AutoPreparedCandidateBindingTests.swift"
+test_anchor = "func testVerifiedProcessedSuccessorBindsToInstalledNamedAutoCandidate() throws"

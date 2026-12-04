@@ -3,6 +3,18 @@
 //! Intent, source sampling and per-emitted-frame observations are separate.
 //! Saved intent and claimed helper scope never grant a processing route.
 
+mod source_mastering;
+#[cfg(any(target_os = "linux", test))]
+pub use source_mastering::source_master_metadata;
+#[cfg(target_os = "linux")]
+pub use source_mastering::{held_source_mastering, held_source_minimum};
+pub use source_mastering::{
+    source_mastering_from_frames, source_mastering_metadata, source_mastering_minimum,
+    source_mastering_minimum_from_frames,
+};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub use source_mastering::{source_st2086, source_st2086_from_frames};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -13,9 +25,9 @@ use crate::domain::DolbyVisionFacts;
 
 mod display_target;
 pub use display_target::{
-    display_target_max_cll, DvDisplayManagement, DvDisplayTarget, DvDisplayTargetChoice,
-    DvDisplayTargetDecline, DvMasterMetadata, DvSourceMastering, DISPLAY_TARGET_BUCKETS,
-    DISPLAY_TARGET_METHOD,
+    display_target_max_cll, title_fits_display, title_peak_nits, DvDisplayManagement,
+    DvDisplayTarget, DvDisplayTargetChoice, DvDisplayTargetDecline, DvMasterMetadata,
+    DvSourceMastering, DISPLAY_TARGET_BUCKETS, DISPLAY_TARGET_METHOD,
 };
 
 fn encoder_token(encoder: Encoder) -> &'static str {
@@ -105,8 +117,52 @@ pub struct DvEffectiveProcessingReport {
     /// they were decoded in software.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     gpu_decoded: bool,
+    /// Public projection only: the Playback info rows that describe this
+    /// report, attached by the node answering the client. Never part of the
+    /// owner wire ([`Self::owner_wire_json`]), which older ingress nodes parse
+    /// with `deny_unknown_fields`.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    rows: Option<crate::playback::dv_provenance::DvProcessingRows>,
 }
 impl DvEffectiveProcessingReport {
+    /// The bounded owner-to-ingress relay: the report without public rows.
+    pub fn owner_wire_json(&self) -> String {
+        let mut wire = self.clone();
+        wire.rows = None;
+        serde_json::to_string(&wire).expect("bounded processing report")
+    }
+    /// Attach the rows for the client response.
+    pub fn with_rows(
+        mut self,
+        rows: Option<crate::playback::dv_provenance::DvProcessingRows>,
+    ) -> Self {
+        self.rows = rows;
+        self
+    }
+    pub fn rows(&self) -> Option<&crate::playback::dv_provenance::DvProcessingRows> {
+        self.rows.as_ref()
+    }
+    /// The delivery route these facts describe, for the rows.
+    pub fn enhancement_route(&self) -> crate::playback::enhancement::EnhancementRoute {
+        use crate::playback::enhancement::EnhancementRoute;
+        if self.sdr_processed {
+            EnhancementRoute::ProcessedSdr {
+                fel_contributed: self.fel_contributed,
+                display_target: self.display_target_nits(),
+                creative_trims: self.creative_trims(),
+            }
+        } else if self.profile81_reconstructed {
+            EnhancementRoute::ReconstructedProfile81 {
+                fel_contributed: self.fel_contributed,
+            }
+        } else {
+            EnhancementRoute::ProcessedHdr10 {
+                fel_contributed: self.fel_contributed,
+                display_target: self.display_target_nits(),
+                creative_trims: self.creative_trims(),
+            }
+        }
+    }
     /// Whether the full enhancement layer's residual is in the served picture.
     pub fn sdr_processed(&self) -> bool {
         self.sdr_processed
@@ -209,6 +265,7 @@ impl DvEffectiveProcessingReport {
             fel_contributed: wire.fel_contributed,
             applied_operations: wire.applied_operations,
             gpu_decoded: wire.gpu_decoded,
+            rows: None,
         })
     }
 }
@@ -1108,6 +1165,20 @@ impl DvProcessingPlan {
 pub enum DvSelection {
     KeepExisting(DvFallbackReason),
     Selected(Box<DvProcessingPlan>),
+}
+
+impl DvSelection {
+    /// The fixed finite AVC recipe accepts the no-processing selection. A
+    /// selected DV graph owns a BTreeSet-backed sampled-coverage proof whose
+    /// node allocation is not represented by a requested Vec/String capacity;
+    /// refuse to report a falsely complete byte total for that specialized
+    /// recipe until it has its own bounded accounting contract.
+    pub fn requested_heap_bytes(&self) -> Option<usize> {
+        match self {
+            Self::KeepExisting(_) => Some(0),
+            Self::Selected(_) => None,
+        }
+    }
 }
 
 /// The selected-worker identity is captured by the caller, never controller tools.
@@ -2071,6 +2142,91 @@ pub fn dv_processing_preflight(
     Ok(None)
 }
 
+/// What the ordinary delivery and the saved choices make of a processed
+/// upgrade for one device: the inputs of [`processed_destination`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessedDestinationInputs<'a> {
+    pub preferences: DvPreferences,
+    /// Settings → Playback: "Dolby Vision display target".
+    pub display_target_enabled: bool,
+    /// The device reports a display that is neither HDR nor Dolby Vision.
+    pub sdr_display: bool,
+    /// The ordinary delivery is a copy that keeps Dolby Vision.
+    pub copy_preserves_dv: bool,
+    /// The ordinary delivery is a copy that rewrites Profile 7 to 8.1.
+    pub copy_converts_dv: bool,
+    pub catalog: &'a DolbyVisionFacts,
+}
+
+/// The processed upgrade the server would attempt after the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessedDestination {
+    None,
+    Admitted(DvDestination),
+    /// Everything but its Playback setting admits it; `setting` is that key.
+    Disabled {
+        destination: DvDestination,
+        setting: &'static str,
+    },
+}
+
+/// The one rule for which processed destination a delivery would upgrade
+/// to: the quality catalogue offers it, the create path's trial runs it, and
+/// the item window's Picture row reports it (or the setting that keeps it
+/// off). A copy that keeps native Dolby Vision is already the full picture.
+pub fn processed_destination(inputs: &ProcessedDestinationInputs<'_>) -> ProcessedDestination {
+    use crate::store::keys;
+    let dv = inputs.catalog;
+    let processable = matches!(dv.profile, Some(5 | 7 | 8));
+    let candidate = if inputs.copy_converts_dv {
+        (dv.profile == Some(7) && dv.el_present != Some(false)).then_some(DvDestination::Profile81)
+    } else if inputs.copy_preserves_dv || !processable {
+        None
+    } else if inputs.sdr_display && inputs.display_target_enabled {
+        Some(DvDestination::Sdr)
+    } else {
+        Some(DvDestination::Hdr10)
+    };
+    let Some(destination) = candidate else {
+        return ProcessedDestination::None;
+    };
+    match dv_processing_preflight(
+        DvExistingRoute::Other,
+        true,
+        destination,
+        inputs.preferences,
+        dv,
+    ) {
+        Ok(None) => ProcessedDestination::Admitted(destination),
+        // The setting is named only when switching it on would admit the
+        // destination: preflight checks the preference before the source, so
+        // an unsupported profile or base would otherwise read as fixable.
+        Ok(Some(DvFallbackReason::PreferenceDisabled))
+            if dv_processing_preflight(
+                DvExistingRoute::Other,
+                true,
+                destination,
+                DvPreferences {
+                    hdr_processing: true,
+                    fel_reencode: true,
+                    ..inputs.preferences
+                },
+                dv,
+            ) == Ok(None) =>
+        {
+            ProcessedDestination::Disabled {
+                destination,
+                setting: if destination == DvDestination::Profile81 {
+                    keys::DV_FEL_REENCODE
+                } else {
+                    keys::DV_HDR_PROCESSING
+                },
+            }
+        }
+        Ok(Some(_)) | Err(_) => ProcessedDestination::None,
+    }
+}
+
 pub fn resolve_dv_processing(input: &DvResolutionInput) -> Result<DvSelection, DvContractError> {
     resolve_inner(input, false)
 }
@@ -2907,6 +3063,7 @@ impl DvProcessingReceipt {
             fel_contributed,
             applied_operations: common.into_iter().collect(),
             gpu_decoded: self.decoder != DecodeBackend::Software,
+            rows: None,
         }))
     }
 

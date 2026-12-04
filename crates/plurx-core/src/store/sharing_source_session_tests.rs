@@ -472,6 +472,294 @@ async fn sharing_source_ingress_seal_retries_accounting_races_without_losing_clo
 }
 
 #[tokio::test]
+async fn sharing_source_ingress_supersession_requires_a_current_replacement_heartbeat() {
+    use crate::cluster::timing::membership::NODE_REACHABLE_WINDOW_MS;
+    use crate::sharing_ingress_custody::IngressRegistration;
+    use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
+
+    let store = SqliteStore::open_in_memory().expect("actual Store");
+    let (grant, credential) = setup(&store).await;
+    install_fixture_ingress_context(&store).await;
+    let planned = intent(&store, grant, &credential, "supersession-heartbeat").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&planned, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("fresh claim");
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &credential, &proof())
+        .await
+        .expect("assignment")
+        .expect("exact owner");
+    let first = IngressRegistration {
+        node_id: "voter".into(),
+        boot_id: planned.request.ingress_registry_boot_id,
+        connection_id: Uuid::new_v4(),
+        driver_sequence: 1,
+        registration_sequence: 1,
+        closed_confirmation: None,
+    };
+    let second = IngressRegistration {
+        connection_id: Uuid::new_v4(),
+        driver_sequence: 2,
+        registration_sequence: 2,
+        ..first.clone()
+    };
+    let third = IngressRegistration {
+        connection_id: Uuid::new_v4(),
+        driver_sequence: 3,
+        registration_sequence: 3,
+        ..first.clone()
+    };
+    for slot in [&first, &second, &third] {
+        assert_eq!(
+            store
+                .register_source_ingress_custody(&assignment, slot, &proof())
+                .await
+                .expect("register"),
+            SourceCustodyWrite::Applied
+        );
+    }
+    assert_eq!(
+        store
+            .supersede_source_ingress_custody(&assignment, &first)
+            .await
+            .expect("unsealed ledger refuses"),
+        SourceCustodyWrite::Refused
+    );
+    assert_eq!(
+        store
+            .seal_source_ingress_custody(&assignment)
+            .await
+            .expect("seal"),
+        SourceCustodyWrite::Applied
+    );
+    let original = store
+        .source_ingress_custody(&assignment)
+        .await
+        .expect("read")
+        .expect("held ledger");
+    let observed = now_ms().expect("heartbeat clock");
+    let old_boot = format!("sharing_ingress_boot_v1:{}", first.boot_id);
+    let replacement = format!("sharing_ingress_boot_v1:{}", Uuid::new_v4());
+    for (case, age, marker_delta, marker, retain_old, should_apply) in [
+        ("no marker", 0, 0, None, false, false),
+        ("same boot", 0, 0, Some(&old_boot), false, false),
+        ("old marker retained", 0, 0, Some(&replacement), true, false),
+        (
+            "timestamp mismatch",
+            0,
+            -1,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        (
+            "heartbeat expired",
+            NODE_REACHABLE_WINDOW_MS + 1,
+            0,
+            Some(&replacement),
+            false,
+            false,
+        ),
+        ("fresh replacement", 0, 0, Some(&replacement), false, true),
+    ] {
+        let node_time = observed - age;
+        let marker_time = node_time + marker_delta;
+        let mut heartbeat = vec![
+            ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![node_time.into()]),
+            ("DELETE FROM cluster_node_capabilities WHERE node_id='voter' AND capability GLOB 'sharing_ingress_boot_v1:*'".into(), vec![]),
+        ];
+        for capability in marker.into_iter().chain(retain_old.then_some(&old_boot)) {
+            heartbeat.push((
+                "INSERT INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+                vec![capability.clone().into(), marker_time.into()],
+            ));
+        }
+        store
+            .sharing_txn(heartbeat)
+            .await
+            .expect("publish fixture heartbeat");
+        let result = store
+            .supersede_source_ingress_custody(&assignment, &first)
+            .await;
+        let current = store
+            .source_ingress_custody(&assignment)
+            .await
+            .expect("read")
+            .expect("held ledger");
+        if should_apply {
+            assert_eq!(
+                result.expect("exact replacement closes slot"),
+                SourceCustodyWrite::Applied
+            );
+            assert_eq!(current.state.open().count(), 2);
+        } else {
+            assert_eq!(
+                result.expect("the guarded update can refuse without a Store fault"),
+                SourceCustodyWrite::Refused,
+                "{case}"
+            );
+            assert_eq!(current.revision, original.revision, "{case}");
+            assert_eq!(current.state.open().count(), 3, "{case}");
+        }
+    }
+    assert_eq!(
+        store
+            .supersede_source_ingress_custody(&assignment, &first)
+            .await
+            .expect("exact supersession replay"),
+        SourceCustodyWrite::ExactReplay
+    );
+    let fault = AdmissionInterleavedStore {
+        store: &store,
+        assignment: &assignment,
+        action: std::sync::Mutex::new(Some(AdmissionInterleave::SqlFault)),
+        writes: None,
+        second: second.clone(),
+    };
+    assert!(fault
+        .supersede_source_ingress_custody(&assignment, &second)
+        .await
+        .is_err());
+    let interleaved = AdmissionInterleavedStore {
+        store: &store,
+        assignment: &assignment,
+        action: std::sync::Mutex::new(Some(AdmissionInterleave::Ack)),
+        writes: None,
+        second: second.clone(),
+    };
+    assert_eq!(
+        interleaved
+            .supersede_source_ingress_custody(&assignment, &second)
+            .await
+            .expect("ACK wins the ledger revision"),
+        SourceCustodyWrite::Refused
+    );
+    assert_eq!(
+        store
+            .acknowledge_source_ingress_custody(&assignment, &second, &"e".repeat(64))
+            .await
+            .expect("exact ACK survives the race"),
+        SourceCustodyWrite::ExactReplay
+    );
+    store
+        .sharing_txn(vec![(
+            "UPDATE cluster_nodes SET removed_at=last_seen_at WHERE node_id='voter'".into(),
+            vec![],
+        )])
+        .await
+        .expect("remove the fixture member");
+    assert_eq!(
+        store
+            .supersede_source_ingress_custody(&assignment, &third)
+            .await
+            .expect("removed ingress is a refusal"),
+        SourceCustodyWrite::Refused,
+        "removal forbids supersession even with a matching fresh replacement marker"
+    );
+    let remaining = store
+        .source_ingress_custody(&assignment)
+        .await
+        .expect("read")
+        .expect("held ledger");
+    assert_eq!(remaining.state.open().count(), 1);
+}
+
+#[tokio::test]
+async fn sharing_source_superseded_lookup_requires_exact_durable_owner_and_replacement_boot() {
+    let store = SqliteStore::open_in_memory().expect("actual Store");
+    let (grant, credential) = setup(&store).await;
+    install_fixture_ingress_context(&store).await;
+    let planned = intent(&store, grant, &credential, "superseded-owner").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&planned, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("fresh claim");
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &credential, &proof())
+        .await
+        .expect("assignment")
+        .expect("exact owner");
+    let incarnation = binding.incarnation_id();
+    let old = planned.request.ingress_registry_boot_id;
+    let current = Uuid::new_v4();
+    let now = now_ms().expect("current heartbeat");
+    store
+        .sharing_txn(vec![
+            (
+                "UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                vec![now.into()],
+            ),
+            (
+                "UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                vec![now.into()],
+            ),
+            (
+                "DELETE FROM cluster_node_capabilities WHERE node_id='voter' AND capability GLOB 'sharing_ingress_boot_v1:*'".into(),
+                vec![],
+            ),
+            (
+                "INSERT INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+                vec![
+                    format!("sharing_ingress_boot_v1:{current}").into(),
+                    now.into(),
+                ],
+            ),
+        ])
+        .await
+        .expect("certified replacement heartbeat");
+    for (owner, boot, exact) in [
+        ("another", current, incarnation),
+        ("voter", old, incarnation),
+        ("voter", Uuid::new_v4(), incarnation),
+        ("voter", current, Uuid::new_v4()),
+    ] {
+        assert!(store
+            .superseded_source_incarnations(owner, boot, Some(exact), None, &proof(), 1)
+            .await
+            .expect("read exact lookup")
+            .is_empty());
+    }
+    let rows = store
+        .superseded_source_incarnations("voter", current, Some(incarnation), None, &proof(), 1)
+        .await
+        .expect("read certified replacement");
+    let [found] = rows.as_slice() else {
+        panic!("one exact record")
+    };
+    assert_eq!(found.dead_boot(), old);
+    assert_eq!(
+        found.assignment().custody_identity(),
+        assignment.custody_identity()
+    );
+    assert!(found.credential_matches(&"b".repeat(64)));
+    assert!(!found.released());
+    let rows = store
+        .superseded_source_incarnations("voter", current, None, Some(incarnation), &proof(), 1)
+        .await
+        .expect("page after incarnation");
+    assert!(rows.is_empty());
+    store
+        .sharing_txn(vec![(
+            "INSERT OR REPLACE INTO cluster_node_capabilities VALUES('voter',$1,$2)".into(),
+            vec![format!("sharing_ingress_boot_v1:{old}").into(), now.into()],
+        )])
+        .await
+        .expect("ambiguous boot markers");
+    assert!(store
+        .superseded_source_incarnations("voter", current, Some(incarnation), None, &proof(), 1)
+        .await
+        .expect("refuse the ambiguous marker")
+        .is_empty());
+}
+
+#[tokio::test]
 async fn sharing_source_ingress_ack_retries_seal_race_without_losing_actual_receipt() {
     use crate::sharing_ingress_custody::IngressRegistration;
     use crate::store::sharing_source_ingress_custody::SourceCustodyWrite;
@@ -1896,6 +2184,226 @@ async fn sharing_source_replay_conflict_does_not_bypass_revoked_current_authorit
     assert_eq!(count(&store, "sharing_source_session_bindings").await, 1);
 }
 
+// Reuse the candidate Store/member fixture. This is a published SQL route,
+// not evidence of physical producer admission or native playback readiness.
+async fn renewal_snapshot_published_fixture(
+    store: &SqliteStore,
+    name: &str,
+) -> (SourceDispatchAssignment, CredentialKey) {
+    let (grant, key) = setup(store).await;
+    let request = intent(store, grant, &key, name).await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&request, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("Source reservation")
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &key, &proof())
+        .await
+        .expect("assignment")
+        .expect("actual local worker");
+    let SourceWriteAuthorityRead::Ready(authority) = store
+        .prepare_source_activation_authority(&assignment, &key, &proof())
+        .await
+        .expect("authority")
+    else {
+        panic!("current private witness")
+    };
+    let now = now_ms().expect("clock");
+    let activation = crate::domain::MediaSessionActivation {
+        incarnation_id: binding.incarnation_id.to_string(),
+        session_id: Uuid::new_v4().to_string(),
+        principal: binding.principal.clone(),
+        playback_id: binding.playback_id.clone(),
+        recovery_epoch: String::new(),
+        expected_predecessor_incarnation_id: None,
+        fence_predecessor: true,
+        request_id: Some(binding.request_id.clone()),
+        request_fingerprint: binding.request_fingerprint.clone(),
+        owner_node_id: "voter".into(),
+        recipe_json: "{}".into(),
+        response_json: "{}".into(),
+        publication_ready_at_ms: crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
+        media_origin_ms: 0,
+        now_ms: now,
+        lease_expires_at_ms: now + 60000,
+        expected_desired_revision: None,
+    };
+    store
+        .activate_source_media_session(&authority, &activation)
+        .await
+        .expect("guarded activation")
+        .expect("Source route");
+    store.sharing_txn(vec![("UPDATE media_sessions SET publication_ready_at_ms=0,produced_playable_through_ms=1600,fetched_through_ms=600,media_sequence=3 WHERE incarnation_id=$1".into(),vec![binding.incarnation_id.into()]),("UPDATE media_session_requests SET state='resolved',response_json='{}' WHERE incarnation_id=$1".into(),vec![binding.incarnation_id.into()]),("UPDATE sharing_source_session_bindings SET start_resolved_at_ms=$2 WHERE incarnation_id=$1".into(),vec![binding.incarnation_id.into(),now.into()])]).await.expect("fixture-only published route with actual stored frontiers");
+    (assignment, key)
+}
+
+async fn renewal_snapshot_state(
+    store: &SqliteStore,
+    assignment: &SourceDispatchAssignment,
+) -> String {
+    let rows=store.sharing_read("SELECT json_object('incarnation',s.incarnation_id,'epoch',s.owner_epoch,'lease',s.lease_expires_at_ms,'revision',j.revision,'produced',s.produced_playable_through_ms,'fetched',s.fetched_through_ms,'sequence',s.media_sequence) AS payload FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch WHERE s.incarnation_id=$1",vec![assignment.binding().incarnation_id().to_string().into()]).await.expect("exact route/lease state");
+    assert_eq!(rows.len(), 1);
+    rows[0].clone()
+}
+
+#[tokio::test]
+async fn sharing_source_owned_renewal_snapshot_preserves_progress_revision_and_cross_binding() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory"),
+        SqliteStore::open(&dir.path().join("renewal-snapshot.db")).expect("pool"),
+    ] {
+        let other = SqliteStore::open_in_memory().expect("other actual Store");
+        let (assignment, key) = renewal_snapshot_published_fixture(&store, "snapshot-a").await;
+        let (other_assignment, _) = renewal_snapshot_published_fixture(&other, "snapshot-b").await;
+        let SourceOwnedRouteAuthorityRead::Ready(owned) = store
+            .prepare_source_owned_route_authority(&assignment, &key, &proof())
+            .await
+            .expect("owned observation")
+        else {
+            panic!("current owned route")
+        };
+        let state_a = renewal_snapshot_state(&store, &assignment).await;
+        let state_b = renewal_snapshot_state(&other, &other_assignment).await;
+        assert!(owned.renewal_snapshot_for(&other_assignment).is_none());
+        assert!(!owned.same_lease_after_heartbeat(&owned));
+        let captured_now = now_ms().expect("clock");
+        let observed_members = |at| {
+            source_admission_members_with_purpose_for_unit_test(1, &BTreeSet::from([1]), at, &key)
+                .expect("matching member floor")
+        };
+        let mut before_heartbeat = (*owned).clone();
+        before_heartbeat.assignment.members = observed_members(captured_now - 1);
+        let mut after_heartbeat = (*owned).clone();
+        after_heartbeat.assignment.members = observed_members(captured_now);
+        assert!(before_heartbeat.same_lease_after_heartbeat(&after_heartbeat));
+        let mut changed_owner = after_heartbeat.clone();
+        changed_owner.assignment.owner_node_id = "different-owner".into();
+        assert!(!before_heartbeat.same_lease_after_heartbeat(&changed_owner));
+
+        // A consistent read can see a heartbeat newer than the timestamp
+        // bound before the query, but it still cannot mint future authority.
+        let set_heartbeat = |at: i64| {
+            vec![
+                (
+                    "UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(),
+                    vec![at.into()],
+                ),
+                (
+                    "UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id='voter'"
+                        .into(),
+                    vec![at.into()],
+                ),
+            ]
+        };
+        store
+            .sharing_txn(set_heartbeat(captured_now + 60_000))
+            .await
+            .expect("install matching but future heartbeat");
+        assert!(matches!(
+            store
+                .prepare_source_owned_route_authority(&assignment, &key, &proof())
+                .await
+                .expect("future read refusal"),
+            SourceOwnedRouteAuthorityRead::Unavailable(SourceRouteUnavailable::MembershipStale)
+        ));
+        store
+            .sharing_txn(set_heartbeat(now_ms().expect("clock")))
+            .await
+            .expect("restore real heartbeat time");
+
+        let mut mismatched = owned
+            .renewal_snapshot_for(&assignment)
+            .expect("matching dispatch");
+        mismatched.incarnation_id = other_assignment.binding().incarnation_id().to_string();
+        assert!(store
+            .renew_source_media_session(
+                &owned,
+                &mismatched,
+                now_ms().expect("clock"),
+                owned.lease_expires_at_ms + 60000,
+            )
+            .await
+            .expect("Core cross-binding refusal")
+            .is_none());
+        assert_eq!(renewal_snapshot_state(&store, &assignment).await, state_a);
+        assert_eq!(
+            renewal_snapshot_state(&other, &other_assignment).await,
+            state_b
+        );
+
+        let SourceOwnedRouteAuthorityRead::Ready(observed) = store
+            .prepare_source_owned_route_authority(&assignment, &key, &proof())
+            .await
+            .expect("fresh snapshot")
+        else {
+            panic!("owned snapshot")
+        };
+        let snapshot = observed
+            .renewal_snapshot_for(&assignment)
+            .expect("same dispatch");
+        assert_eq!(snapshot.owner_epoch, 1);
+        assert_eq!(snapshot.produced_playable_through_ms, 1600);
+        assert_eq!(snapshot.fetched_through_ms, 600);
+        assert_eq!(snapshot.media_sequence, 3);
+        // A producer observation advances progress after this snapshot, without
+        // replacing its exact lease. Renewal must retain every larger frontier.
+        store.sharing_txn(vec![("UPDATE media_sessions SET produced_playable_through_ms=2400,fetched_through_ms=900,media_sequence=5 WHERE incarnation_id=$1".into(),vec![assignment.binding().incarnation_id().into()])]).await.expect("concurrent stored progress");
+        let expiry = observed.lease_expires_at_ms + 60000;
+        let renewed = store
+            .renew_source_media_session(&observed, &snapshot, now_ms().expect("clock"), expiry)
+            .await
+            .expect("snapshot renewal")
+            .expect("live same owner");
+        assert_eq!(renewed.produced_playable_through_ms, 2400);
+        assert_eq!(renewed.fetched_through_ms, 900);
+        assert_eq!(renewed.media_sequence, 5);
+        let SourceOwnedRouteAuthorityRead::Ready(fresh) = store
+            .prepare_source_owned_route_authority(&assignment, &key, &proof())
+            .await
+            .expect("advanced lease observation")
+        else {
+            panic!("renewed owned route")
+        };
+        assert!(observed.renewed_by_same_owner(&fresh));
+        assert_eq!(fresh.lease_revision, observed.lease_revision + 1);
+        let state_after_competing_renewal = renewal_snapshot_state(&store, &assignment).await;
+        assert!(store
+            .renew_source_media_session(
+                &observed,
+                &snapshot,
+                now_ms().expect("clock"),
+                expiry + 60000
+            )
+            .await
+            .expect("old revision refuses")
+            .is_none());
+        assert_eq!(
+            renewal_snapshot_state(&store, &assignment).await,
+            state_after_competing_renewal
+        );
+        let fresh_snapshot = fresh
+            .renewal_snapshot_for(&assignment)
+            .expect("same owner, newer lease");
+        let retried = store
+            .renew_source_media_session(
+                &fresh,
+                &fresh_snapshot,
+                now_ms().expect("clock"),
+                expiry + 60000,
+            )
+            .await
+            .expect("legitimate same-owner revision retry")
+            .expect("new revision renews");
+        assert_eq!(retried.produced_playable_through_ms, 2400);
+        assert_eq!(retried.fetched_through_ms, 900);
+        assert_eq!(retried.media_sequence, 5);
+    }
+}
+
 #[tokio::test]
 async fn sharing_source_owned_renewal_current_authority_and_exact_lease() {
     let dir = tempfile::tempdir().expect("fixture directory");
@@ -1954,7 +2462,7 @@ async fn sharing_source_owned_renewal_current_authority_and_exact_lease() {
                 .prepare_source_owned_route_authority(&assignment, &key, &proof())
                 .await
                 .expect("unresolved mint"),
-            SourceOwnedRouteAuthorityRead::Unavailable
+            SourceOwnedRouteAuthorityRead::Unavailable(SourceRouteUnavailable::NotPublished)
         ));
         // Fixture-only published state: this test qualifies current-owner
         // renewal, not a producer or a production readiness transition.
@@ -2044,7 +2552,7 @@ async fn sharing_source_owned_renewal_current_authority_and_exact_lease() {
                 .prepare_source_owned_route_authority(&assignment, &key, &proof())
                 .await
                 .expect("foreign lease mint refusal"),
-            SourceOwnedRouteAuthorityRead::Unavailable
+            SourceOwnedRouteAuthorityRead::Unavailable(SourceRouteUnavailable::Refused)
         ));
         let rows=store.sharing_read("SELECT json_object('node',owner_node_id,'expiry',expires_at_ms) AS payload FROM job_leases WHERE resource=$1",vec![format!("session:{}",binding.incarnation_id).into()]).await.expect("foreign unchanged");
         let row: serde_json::Value = serde_json::from_str(&rows[0]).expect("row");
@@ -2136,6 +2644,197 @@ async fn sharing_source_owned_renewal_current_authority_and_exact_lease() {
             SourceReleaseOutcome::Refused
         );
     }
+}
+
+/// Commits a real same-owner lease renewal, by revision only, before each of
+/// the first `renewals` guard reads: the interleaving a Status, a resource
+/// and the heartbeat produce when they renew one session concurrently.
+struct RenewingBetweenReads<'a> {
+    store: &'a SqliteStore,
+    incarnation: Uuid,
+    renewals: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl super::super::sharing::Backend for RenewingBetweenReads<'_> {
+    fn sharing_is_replicated(&self) -> bool {
+        self.store.sharing_is_replicated()
+    }
+    async fn sharing_read(
+        &self,
+        sql: &str,
+        values: Vec<super::super::sharing::Value>,
+    ) -> Result<Vec<String>, StoreError> {
+        if sql.starts_with("SELECT json_object('ready',CASE WHEN")
+            && self
+                .renewals
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok()
+        {
+            self.store
+                .sharing_txn(vec![(
+                    "UPDATE job_leases SET revision=revision+1 WHERE resource=$1".into(),
+                    vec![format!("session:{}", self.incarnation).into()],
+                )])
+                .await?;
+        }
+        self.store.sharing_read(sql, values).await
+    }
+    async fn sharing_txn(
+        &self,
+        statements: Vec<super::super::sharing::Statement>,
+    ) -> Result<Vec<usize>, StoreError> {
+        self.store.sharing_txn(statements).await
+    }
+    async fn sharing_revision_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_revision_key_rows().await
+    }
+    async fn sharing_file_locator_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_file_locator_key_rows().await
+    }
+    async fn sharing_purpose_archive_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_purpose_archive_rows().await
+    }
+}
+
+/// Each reason an owned route is unavailable, produced by the Store state
+/// that causes it, says whether it passes on its own. A stale membership
+/// observation and a guard lost to this owner's own renewals pass; a route
+/// another owner holds does not.
+#[tokio::test]
+async fn sharing_source_owned_route_refusals_say_whether_they_pass() {
+    let store = SqliteStore::open_in_memory().expect("memory");
+    let (grant, key) = setup(&store).await;
+    let request = intent(&store, grant, &key, "first-activation").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&request, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("Source reservation")
+    };
+    let assignment = store
+        .assign_source_dispatch(&binding, &key, &proof())
+        .await
+        .expect("assignment")
+        .expect("actual local worker");
+    let SourceWriteAuthorityRead::Ready(authority) = store
+        .prepare_source_activation_authority(&assignment, &key, &proof())
+        .await
+        .expect("authority")
+    else {
+        panic!("current private witness")
+    };
+    let now = now_ms().expect("clock");
+    store
+        .activate_source_media_session(
+            &authority,
+            &crate::domain::MediaSessionActivation {
+                incarnation_id: binding.incarnation_id.to_string(),
+                session_id: Uuid::new_v4().to_string(),
+                principal: binding.principal.clone(),
+                playback_id: binding.playback_id.clone(),
+                recovery_epoch: String::new(),
+                expected_predecessor_incarnation_id: None,
+                fence_predecessor: true,
+                request_id: Some(binding.request_id.clone()),
+                request_fingerprint: binding.request_fingerprint.clone(),
+                owner_node_id: "voter".into(),
+                recipe_json: "{}".into(),
+                response_json: "{}".into(),
+                publication_ready_at_ms: crate::domain::MEDIA_SESSION_PUBLICATION_BLOCKED,
+                media_origin_ms: 0,
+                now_ms: now,
+                lease_expires_at_ms: now + 60000,
+                expected_desired_revision: None,
+            },
+        )
+        .await
+        .expect("guarded activation")
+        .expect("Source route");
+    let unavailable = |read: SourceOwnedRouteAuthorityRead| match read {
+        SourceOwnedRouteAuthorityRead::Unavailable(reason) => Some(reason),
+        _ => None,
+    };
+    let pending = unavailable(
+        store
+            .prepare_source_owned_route_authority(&assignment, &key, &proof())
+            .await
+            .expect("pending read"),
+    )
+    .expect("unpublished route");
+    assert_eq!(pending, SourceRouteUnavailable::NotPublished);
+    assert!(pending.passes());
+    // Fixture-only published state, as in the renewal test above.
+    store.sharing_txn(vec![("UPDATE media_sessions SET publication_ready_at_ms=0 WHERE incarnation_id=$1".into(),vec![binding.incarnation_id.into()]),("UPDATE media_session_requests SET state='resolved',response_json='{}' WHERE incarnation_id=$1".into(),vec![binding.incarnation_id.into()]),("UPDATE sharing_source_session_bindings SET start_resolved_at_ms=$2 WHERE incarnation_id=$1".into(),vec![binding.incarnation_id.into(),now.into()])]).await.expect("fixture-only resolved route");
+
+    // A membership observed too long ago forms no write guard; a fresher
+    // observation does.
+    let stale = source_admission_members_with_purpose_for_unit_test(
+        1,
+        &BTreeSet::from([1]),
+        now - 3_600_000,
+        &CredentialKey::from_bytes([17; 32]),
+    )
+    .expect("stale observation");
+    let reason = unavailable(
+        store
+            .prepare_source_owned_route_authority(&assignment, &key, &stale)
+            .await
+            .expect("stale read"),
+    )
+    .expect("stale membership refused");
+    assert_eq!(reason, SourceRouteUnavailable::MembershipStale);
+    assert!(reason.passes());
+
+    // One renewal between the observation and its guard is re-observed.
+    let once = RenewingBetweenReads {
+        store: &store,
+        incarnation: binding.incarnation_id,
+        renewals: 1.into(),
+    };
+    assert!(matches!(
+        prepare_owned_route(&once, &assignment, &key, &proof())
+            .await
+            .expect("re-observed read"),
+        SourceOwnedRouteAuthorityRead::Ready(_)
+    ));
+    // Renewals on every attempt exhaust the re-observation, and that passes.
+    let always = RenewingBetweenReads {
+        store: &store,
+        incarnation: binding.incarnation_id,
+        renewals: usize::MAX.into(),
+    };
+    let reason = unavailable(
+        prepare_owned_route(&always, &assignment, &key, &proof())
+            .await
+            .expect("racing read"),
+    )
+    .expect("every guard lost");
+    assert_eq!(reason, SourceRouteUnavailable::RaceExhausted);
+    assert!(reason.passes());
+
+    // A route another owner holds is refused, and that does not pass.
+    store
+        .sharing_txn(vec![(
+            "UPDATE job_leases SET owner_node_id='foreign' WHERE resource=$1".into(),
+            vec![format!("session:{}", binding.incarnation_id).into()],
+        )])
+        .await
+        .expect("foreign lease fixture");
+    let reason = unavailable(
+        store
+            .prepare_source_owned_route_authority(&assignment, &key, &proof())
+            .await
+            .expect("foreign read"),
+    )
+    .expect("foreign route refused");
+    assert_eq!(reason, SourceRouteUnavailable::Refused);
+    assert!(!reason.passes());
 }
 
 #[tokio::test]
@@ -3043,4 +3742,457 @@ async fn sharing_source_designation_settled_anchor_re_elects_only_after_all_file
         );
         assert_eq!(count(&store, "copy_source_designation_bindings").await, 2);
     }
+}
+
+#[derive(Clone, Copy)]
+enum PreparationInterleave {
+    HeartbeatAfterWriteWindow,
+    FileChangedWithoutHeartbeat,
+    StoreError,
+    ObservationExpiredAfterAssertion,
+}
+/// Executes unchanged production assertions through the actual Store, placing
+/// one metadata operation after SQL clock binding and before its transaction.
+struct PreparationInterleavedStore<'a> {
+    store: &'a SqliteStore,
+    at: usize,
+    repeat: bool,
+    action: PreparationInterleave,
+    assertions: std::sync::atomic::AtomicUsize,
+}
+#[async_trait::async_trait]
+impl super::super::sharing::Backend for PreparationInterleavedStore<'_> {
+    fn sharing_is_replicated(&self) -> bool {
+        self.store.sharing_is_replicated()
+    }
+    async fn sharing_read(&self, sql: &str, values: Vec<Value>) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_read(sql, values).await
+    }
+    async fn sharing_txn(&self, statements: Vec<Statement>) -> Result<Vec<usize>, StoreError> {
+        // Already-assigned authority acquisition and preparation are both
+        // assertion-only. No generation-0 ownership UPDATE may enter here.
+        assert_eq!(statements.len(), 1);
+        assert!(statements[0]
+            .0
+            .starts_with("INSERT INTO sharing_source_session_bindings("));
+        assert!(statements[0].0.contains("SELECT NULL"));
+        let call = self
+            .assertions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if self.repeat || call == self.at {
+            match self.action {
+                PreparationInterleave::HeartbeatAfterWriteWindow => {
+                    let Value::Integer(upper) = &statements[0].1[2] else {
+                        panic!("bound production upper timestamp")
+                    };
+                    // The SQL fence admits heartbeats within the write window.
+                    // Model a paused assertion that resumes after it expires.
+                    let window =
+                        crate::cluster::timing::membership::SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS;
+                    super::super::sharing::LogicalClock::advance(window);
+                    let heartbeat = now_ms()?;
+                    assert!(heartbeat > *upper + window);
+                    self.store.sharing_txn(vec![
+                        ("UPDATE cluster_nodes SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![heartbeat.into()]),
+                        ("UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id='voter'".into(), vec![heartbeat.into()]),
+                    ]).await?;
+                }
+                PreparationInterleave::FileChangedWithoutHeartbeat => {
+                    self.store
+                        .sharing_txn(vec![(
+                            "UPDATE files SET size=size+1 WHERE id=1".into(),
+                            vec![],
+                        )])
+                        .await?;
+                }
+                PreparationInterleave::StoreError => return Err(invalid()),
+                PreparationInterleave::ObservationExpiredAfterAssertion => {}
+            }
+        }
+        let result = self.store.sharing_txn(statements).await;
+        if result.is_ok()
+            && (self.repeat || call == self.at)
+            && matches!(
+                self.action,
+                PreparationInterleave::ObservationExpiredAfterAssertion
+            )
+        {
+            super::super::sharing::LogicalClock::advance(6000);
+        }
+        result
+    }
+    async fn sharing_revision_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_revision_key_rows().await
+    }
+    async fn sharing_file_locator_key_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_file_locator_key_rows().await
+    }
+    async fn sharing_purpose_archive_rows(&self) -> Result<Vec<String>, StoreError> {
+        self.store.sharing_purpose_archive_rows().await
+    }
+}
+async fn preparation_members(store: &SqliteStore) -> SourceAdmissionMembers {
+    let rows = store.sharing_read("SELECT json_quote(MAX(last_seen_at)) AS payload FROM cluster_nodes WHERE removed_at IS NULL", vec![]).await.expect("actual heartbeat");
+    let heartbeat: i64 = serde_json::from_str(&rows[0]).expect("heartbeat timestamp");
+    crate::cluster::membership::source_preparation_members_for_unit_test(
+        now_ms().expect("completed observation"),
+        heartbeat,
+        &CredentialKey::from_bytes([17; 32]),
+    )
+    .expect("timestamp-accurate fixture observation")
+}
+async fn preparation_reservation(
+    store: &SqliteStore,
+) -> (SourceBindingHandle, SourceSessionIntent, CredentialKey) {
+    let (grant, credential) = setup(store).await;
+    let request = intent(store, grant, &credential, "preparation-heartbeat").await;
+    let SourceClaimOutcome::Acquired(binding) = store
+        .claim_source_media_session(&request, &proof())
+        .await
+        .expect("claim")
+    else {
+        panic!("Source reservation")
+    };
+    (binding, request, credential)
+}
+async fn preparation_seed(store: &SqliteStore) -> (SourceSessionWriteAuthority, CredentialKey) {
+    let (binding, _, credential) = preparation_reservation(store).await;
+    let assignment = store
+        .assign_source_dispatch(&binding, &credential, &proof())
+        .await
+        .expect("assignment")
+        .expect("exact owner");
+    let SourceWriteAuthorityRead::Ready(authority) = store
+        .prepare_source_activation_authority(&assignment, &credential, &proof())
+        .await
+        .expect("seed")
+    else {
+        panic!("current exact activation witness")
+    };
+    (*authority, credential)
+}
+async fn assert_preparation_unadmitted(store: &SqliteStore) {
+    for table in [
+        "media_sessions",
+        "job_leases",
+        "cache_consumer_pins",
+        "media_session_preparations",
+    ] {
+        assert_eq!(
+            count(store, table).await,
+            0,
+            "assertion admits nothing in {table}"
+        );
+    }
+    assert_eq!(count(store, "sharing_source_session_bindings").await, 1);
+}
+
+#[tokio::test]
+async fn sharing_source_preparation_refresh_recovers_only_same_floor_heartbeat() {
+    let _clock = super::super::sharing::LogicalClock::install();
+    let dir = tempfile::tempdir().expect("directory");
+    for at in [1, 2] {
+        for store in [
+            SqliteStore::open_in_memory().expect("memory"),
+            SqliteStore::open(&dir.path().join(format!("preparation-{at}.db"))).expect("pool"),
+        ] {
+            let (authority, credential) = preparation_seed(&store).await;
+            let mut refresh = authority.preparation_scope().refresh();
+            let interleaved = PreparationInterleavedStore {
+                store: &store,
+                at,
+                repeat: false,
+                action: PreparationInterleave::HeartbeatAfterWriteWindow,
+                assertions: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let before = preparation_members(&store).await;
+            assert!(matches!(
+                prepare_media_authority(&interleaved, &mut refresh, &credential, &before)
+                    .await
+                    .expect("guarded attempt"),
+                SourcePreparationAuthorityRead::NoAdmission(_)
+            ));
+            assert_preparation_unadmitted(&store).await;
+            let fresh = preparation_members(&store).await;
+            assert!(before.refreshed_after_heartbeat(&fresh));
+            let SourcePreparationAuthorityRead::Ready(recovered) =
+                prepare_media_authority(&interleaved, &mut refresh, &credential, &fresh)
+                    .await
+                    .expect("bounded same-floor reauthorization")
+            else {
+                panic!("same startup recovers after benign heartbeat")
+            };
+            assert!(authority.assignment.same_identity(&recovered.assignment));
+            assert_eq!(
+                authority.intent.request.claim_expires_at_ms,
+                recovered.intent.request.claim_expires_at_ms
+            );
+            assert_eq!(
+                authority.intent.request.credential_hash,
+                recovered.intent.request.credential_hash
+            );
+            assert_eq!(
+                authority.intent.request.ingress_registry_boot_id,
+                recovered.intent.request.ingress_registry_boot_id
+            );
+            assert_preparation_unadmitted(&store).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn sharing_source_preparation_refresh_refuses_changed_scope_and_generation_zero() {
+    let _clock = super::super::sharing::LogicalClock::install();
+    for changed in 0..6 {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let (mut seed, credential) = if changed == 5 {
+            let (binding, intent, credential) = preparation_reservation(&store).await;
+            // Negative input only: the real reservation has never been assigned.
+            // It cannot furnish valid preparation authority; the helper must
+            // reject its generation-zero scope before any ownership operation.
+            (
+                SourceSessionWriteAuthority {
+                    assignment: SourceDispatchAssignment {
+                        binding,
+                        owner_node_id: "voter".into(),
+                        dispatch_generation: 0,
+                        members: proof(),
+                    },
+                    intent: Box::new(intent),
+                },
+                credential,
+            )
+        } else {
+            preparation_seed(&store).await
+        };
+        match changed {
+            0 => seed.assignment.owner_node_id = "other-owner".into(),
+            1 => seed.intent.request.claim_expires_at_ms += 1,
+            2 => seed.intent.request.ingress_registry_boot_id = Uuid::new_v4(),
+            3 => seed.intent.request.credential_hash = "e".repeat(64),
+            4 => {
+                seed.assignment.members = source_admission_members_with_purpose_for_unit_test(
+                    1,
+                    &BTreeSet::from([1, 2]),
+                    now_ms().expect("clock"),
+                    &credential,
+                )
+                .expect("changed roster")
+            }
+            5 => {}
+            _ => unreachable!(),
+        }
+        let mut refresh = seed.preparation_scope().refresh();
+        let observed = PreparationInterleavedStore {
+            store: &store,
+            at: usize::MAX,
+            repeat: false,
+            action: PreparationInterleave::StoreError,
+            assertions: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(matches!(
+            prepare_media_authority(
+                &observed,
+                &mut refresh,
+                &credential,
+                &preparation_members(&store).await
+            )
+            .await
+            .expect("scope refusal"),
+            SourcePreparationAuthorityRead::Unavailable
+        ));
+        if changed == 5 {
+            assert_eq!(
+                observed
+                    .assertions
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "an unassigned reservation executes no refresh transaction"
+            );
+            let rows = store.sharing_read("SELECT json_array(b.dispatch_generation,r.owner_node_id) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id", vec![]).await.expect("unchanged unassigned reservation");
+            assert_eq!(rows, ["[0,null]"]);
+        }
+        assert_preparation_unadmitted(&store).await;
+    }
+}
+
+#[tokio::test]
+async fn sharing_source_preparation_refresh_never_retries_errors_unchanged_refusal_or_exhaustion() {
+    let _clock = super::super::sharing::LogicalClock::install();
+    for action in [
+        PreparationInterleave::FileChangedWithoutHeartbeat,
+        PreparationInterleave::StoreError,
+        PreparationInterleave::HeartbeatAfterWriteWindow,
+    ] {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let (authority, credential) = preparation_seed(&store).await;
+        let mut refresh = authority.preparation_scope().refresh();
+        let interleaved = PreparationInterleavedStore {
+            store: &store,
+            at: 1,
+            repeat: true,
+            action,
+            assertions: std::sync::atomic::AtomicUsize::new(0),
+        };
+        if matches!(action, PreparationInterleave::HeartbeatAfterWriteWindow) {
+            for _ in 0..4 {
+                assert!(matches!(
+                    prepare_media_authority(
+                        &interleaved,
+                        &mut refresh,
+                        &credential,
+                        &preparation_members(&store).await
+                    )
+                    .await
+                    .expect("typed no admission"),
+                    SourcePreparationAuthorityRead::NoAdmission(_)
+                ));
+            }
+        } else {
+            let result = prepare_media_authority(
+                &interleaved,
+                &mut refresh,
+                &credential,
+                &preparation_members(&store).await,
+            )
+            .await;
+            match action {
+                PreparationInterleave::StoreError => assert!(result.is_err()),
+                _ => assert!(matches!(
+                    result.expect("typed rejection"),
+                    SourcePreparationAuthorityRead::NoAdmission(_)
+                )),
+            }
+        }
+        let calls = interleaved
+            .assertions
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            prepare_media_authority(
+                &interleaved,
+                &mut refresh,
+                &credential,
+                &preparation_members(&store).await
+            )
+            .await
+            .expect("terminal refusal"),
+            SourcePreparationAuthorityRead::Unavailable
+        ));
+        assert_eq!(
+            interleaved
+                .assertions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            calls,
+            "no additional guarded operation"
+        );
+        assert_preparation_unadmitted(&store).await;
+    }
+}
+
+#[tokio::test]
+async fn sharing_source_preparation_expired_preflight_is_terminal_without_assertion_retry() {
+    let _clock = super::super::sharing::LogicalClock::install();
+    let dir = tempfile::tempdir().expect("directory");
+    for store in [
+        SqliteStore::open_in_memory().expect("memory"),
+        SqliteStore::open(&dir.path().join("preparation-expired.db")).expect("pool"),
+    ] {
+        let (authority, credential) = preparation_seed(&store).await;
+        let mut refresh = authority.preparation_scope().refresh();
+        let interleaved = PreparationInterleavedStore {
+            store: &store,
+            at: 1,
+            repeat: false,
+            action: PreparationInterleave::ObservationExpiredAfterAssertion,
+            assertions: std::sync::atomic::AtomicUsize::new(0),
+        };
+        // The assigned-authority assertion succeeds, then the observation
+        // expires before final preparation builds any SQL. This is terminal;
+        // it is not an assertion rejection and cannot enable another attempt.
+        assert!(matches!(
+            prepare_media_authority(
+                &interleaved,
+                &mut refresh,
+                &credential,
+                &preparation_members(&store).await
+            )
+            .await
+            .expect("expired preparation preflight"),
+            SourcePreparationAuthorityRead::Unavailable
+        ));
+        assert_eq!(
+            interleaved
+                .assertions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(matches!(
+            prepare_media_authority(
+                &interleaved,
+                &mut refresh,
+                &credential,
+                &preparation_members(&store).await
+            )
+            .await
+            .expect("terminal refresh state"),
+            SourcePreparationAuthorityRead::Unavailable
+        ));
+        assert_eq!(
+            interleaved
+                .assertions
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no final assertion or retry executed"
+        );
+        assert_preparation_unadmitted(&store).await;
+    }
+}
+
+/// Move every member's heartbeat, and the proofs published with it, to `at`.
+async fn heartbeat_at(store: &SqliteStore, at: i64) {
+    store
+        .sharing_txn(vec![
+            (
+                "UPDATE cluster_node_capabilities SET last_seen_at=$1 WHERE node_id IN (SELECT node_id FROM cluster_nodes WHERE removed_at IS NULL)".into(),
+                vec![at.into()],
+            ),
+            (
+                "UPDATE cluster_nodes SET last_seen_at=$1 WHERE removed_at IS NULL".into(),
+                vec![at.into()],
+            ),
+        ])
+        .await
+        .expect("member heartbeat");
+}
+
+/// Production, 2026-11-21T17:01:11Z: file 3122's claim refused `Unavailable` while
+/// every persistent row it reads admitted it. A claim samples its clock, reads,
+/// and only then commits; a member heartbeat stamped after that sample can
+/// commit first. That heartbeat is current, not future-dated, and must admit.
+#[tokio::test]
+async fn sharing_source_claim_admits_a_heartbeat_committed_after_its_clock_sample() {
+    let store = SqliteStore::open_in_memory().expect("Store");
+    let (grant, credential) = setup(&store).await;
+    let members = proof();
+    let claim = intent(&store, grant, &credential, "heartbeat-in-flight").await;
+    heartbeat_at(&store, now_ms().expect("clock") + 2_000).await;
+    assert!(matches!(
+        store
+            .claim_source_media_session(&claim, &members)
+            .await
+            .expect("claim"),
+        SourceClaimOutcome::Acquired(_)
+    ));
+    // A heartbeat further ahead than any admitted write can be in flight is
+    // still a future-dated clock, and still refuses.
+    let future = intent(&store, grant, &credential, "heartbeat-future").await;
+    heartbeat_at(&store, now_ms().expect("clock") + 600_000).await;
+    assert!(matches!(
+        store
+            .claim_source_media_session(&future, &proof())
+            .await
+            .expect("claim"),
+        SourceClaimOutcome::Unavailable
+    ));
 }

@@ -19,14 +19,162 @@ async fn singleton() -> (tempfile::TempDir, SelectedStore) {
     (directory, selected)
 }
 
+#[test]
+fn admitted_singleton_installs_adaptive_source_scope_before_serving() {
+    startup_observer::run_plural_fixture("singleton-adaptive-source", singleton_adaptive_source);
+}
+
+async fn singleton_adaptive_source() {
+    use crate::domain::{ItemKind, LibraryKind, NewItem, NewLibrary};
+
+    let (_directory, selected) = singleton().await;
+    assert_eq!(selected.backend, SelectedBackend::Replicated);
+    let store = &selected.store;
+    let library = store
+        .create_library(&NewLibrary {
+            name: "Adaptive source".into(),
+            paths: vec!["/media/adaptive".into()],
+            kind: LibraryKind::Movies,
+            anime: false,
+        })
+        .await
+        .expect("library");
+    let item = store
+        .insert_item(&NewItem {
+            library_id: library.id,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Adaptive source".into(),
+            year: None,
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("item");
+    let file = store
+        .upsert_file(
+            item,
+            "/media/adaptive/source.mkv",
+            10,
+            100,
+            &Default::default(),
+        )
+        .await
+        .expect("scanned file");
+    let snapshot = store
+        .playback_planning_snapshot(file, &[])
+        .await
+        .expect("planning snapshot")
+        .expect("same file");
+    let scope = store
+        .adaptive_source_scope(
+            file,
+            snapshot.file.size,
+            snapshot.file.mtime,
+            snapshot.generation,
+        )
+        .await
+        .expect("authoritative source scope")
+        .expect("original activation installed the source catalogue");
+    assert_eq!(scope.library_id, library.id);
+    assert_eq!(
+        scope.resource_keys,
+        [format!(
+            "source_io:root/{}/{}",
+            library.id,
+            hex::encode_upper("/media/adaptive")
+        )],
+    );
+    selected.shutdown().await.expect("stop real singleton");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn normal_replicated_singleton_trial_observes_durable_capture_without_blocking_saves() {
+    startup_observer::run_plural_fixture("singleton-dvr-trial", singleton_dvr_trial);
+}
+
+#[cfg(target_os = "linux")]
+async fn singleton_dvr_trial() {
+    use crate::dvr::{DvrKeepMode, DvrMatchMode, DvrRule};
+    use crate::store::keys;
+
+    let (_directory, selected) = singleton().await;
+    assert_eq!(selected.backend, SelectedBackend::Replicated);
+    let store = &selected.store;
+    let user = store
+        .create_user("dvr-rule-owner", "test-only", true)
+        .await
+        .expect("rule owner");
+    let cutoff = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let original = store
+        .local_dvr_trial_exclusion(cutoff())
+        .await
+        .expect("replicated capture census")
+        .expect("actual clean singleton authority");
+    let invalidation = original.invalidation();
+
+    store
+        .put_settings(&[(keys::DVR_ENABLED, "true")])
+        .await
+        .expect("ordinary Save commits during the trial");
+    assert_eq!(
+        store
+            .get_setting(keys::DVR_ENABLED)
+            .await
+            .expect("saved setting"),
+        Some("true".to_owned())
+    );
+    assert!(original.is_current());
+    assert!(!invalidation.moved());
+
+    let mut rule = DvrRule {
+        id: "future-rule".into(),
+        owner_user_id: user.id,
+        priority: 1,
+        name: "Future programme".into(),
+        match_mode: DvrMatchMode::Title,
+        match_value: "Future programme".into(),
+        channel_id: None,
+        new_only: false,
+        keep_mode: DvrKeepMode::All,
+        keep_value: 0,
+        pad_start_s: 0,
+        pad_end_s: 0,
+        enabled: true,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    assert!(store.put_dvr_rule(&rule).await.expect("rule Save commits"));
+    tokio::time::timeout_at(cutoff(), invalidation.changed())
+        .await
+        .expect("applied rule invalidates the original trial");
+    assert!(!original.is_current());
+    drop(original);
+
+    assert!(store
+        .local_dvr_trial_exclusion(cutoff())
+        .await
+        .expect("new census sees durable rule")
+        .is_none());
+    rule.enabled = false;
+    assert!(store.put_dvr_rule(&rule).await.expect("disable exact rule"));
+    assert!(store
+        .local_dvr_trial_exclusion(cutoff())
+        .await
+        .expect("census after disabling")
+        .is_some());
+    selected.shutdown().await.expect("stop real singleton");
+}
+
 fn redemption(token: &crate::cluster::membership::IssuedJoinToken) -> RedeemJoinRequest {
     RedeemJoinRequest {
         token_digest: join_token_digest(&token.token),
         raft_id: token.raft_id,
         node_id: uuid::Uuid::new_v4().to_string(),
         hostname: "prospective-peer".into(),
-        raft_address: format!("127.0.0.1:{}", free_test_port()),
-        api_address: format!("127.0.0.1:{}", free_test_port()),
+        raft_address: unserved_test_address().to_string(),
+        api_address: unserved_test_address().to_string(),
         http_base: String::new(),
         schema_version: AUTH_SCHEMA_VERSION,
         protocol_version: AUTH_PROTOCOL_MIN,

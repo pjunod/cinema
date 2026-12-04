@@ -5,6 +5,7 @@
 
 # Carry Plurx changes; each must be named by a PLURX-PATCH.md row bullet.
 patched = [
+    "src/append_timing.rs",
     "src/app_state.rs",
     "src/applied_mark.rs",
     "src/backup.rs",
@@ -54,6 +55,7 @@ patched = [
     "src/store/mod.rs",
     "src/store/state_machine/sqlite/snapshot_builder.rs",
     "src/store/state_machine/sqlite/state_machine.rs",
+    "src/store/state_machine/sqlite/state_machine/apply_diagnostics.rs",
     "src/store/state_machine/sqlite/writer.rs",
     "src/tls.rs",
     "src/transport_status.rs",

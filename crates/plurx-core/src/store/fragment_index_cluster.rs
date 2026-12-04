@@ -93,43 +93,36 @@ END;
 
 /// The terms of [`analysis_source_capacity_clause`], each with the reason it
 /// names. Each term is evaluated for one required resource (`required`) of
-/// one `analysis_requests` row; any true term refuses the source read.
+/// one `analysis_requests` row read on `node`; any true term refuses the read.
+/// They are the claim's own source terms (`source_leases`).
 ///
-/// `exclude_self` leaves the row's own holdings out of every count, so the
-/// same rule can be asked again after the claim, while the request holds its
-/// reservation and custody (`BackgroundJobStore::analysis_source_admission`).
-/// Claim selection passes `false`: an unclaimed row holds nothing.
+/// `exclude_self` leaves the row's own lease out of every count, so the same
+/// rule can be asked again after the claim, while the request holds its lease
+/// (`BackgroundJobStore::analysis_source_admission`). Claim selection passes
+/// `false`: an unclaimed row holds nothing.
 pub(crate) fn analysis_source_capacity_terms(
     now: &str,
+    node: &str,
     exclude_self: bool,
 ) -> [(&'static str, String); 3] {
-    let (own_occupancy, own_reservation) = if exclude_self {
-        (
-            " AND NOT (held.owner_kind='analysis' AND held.work_id=analysis_requests.request_id)",
-            " AND held.request_id<>analysis_requests.request_id",
-        )
+    let own = if exclude_self {
+        " AND NOT (held.owner_kind='analysis' AND held.work_id=analysis_requests.request_id)"
     } else {
-        ("", "")
+        ""
     };
+    let key = "required.resource_key";
     [
         // A foreground stream needs this domain now.
         (
             "foreground_source",
-            format!(
-                r#"EXISTS(SELECT 1 FROM foreground_source_permissions fg WHERE (fg.resource_key=required.resource_key OR fg.resource_key='source_io' OR required.resource_key='source_io')
-          AND (fg.lease_expires_at_ms>{now} OR fg.custody_held=1)
-          AND (fg.lease_expires_at_ms<={now} OR COALESCE(fg.permits_through_ms,0)<={now}))"#
-            ),
+            super::source_leases::foreground_window(key, now),
         ),
-        // Two readers already occupy the domain.
+        // Every reader slot of the node, or of the mapped domain, is taken.
         (
             "domain_readers_full",
-            format!(
-                r#"(SELECT COUNT(DISTINCT json_array(held.owner_kind,held.work_id,held.fence)) FROM source_io_occupancy held WHERE (held.resource_key=required.resource_key OR (held.resource_key LIKE 'source_io%' AND required.resource_key LIKE 'source_io%' AND (held.resource_key='source_io' OR required.resource_key='source_io')))
-          AND held.active_occupancy=1 AND (held.expires_at_ms>{now} OR held.custody_id IS NOT NULL){own_occupancy})>=2"#
-            ),
+            super::source_leases::source_holders_except(key, node, now, own),
         ),
-        // Without a live viewer, a background read takes only an idle domain.
+        // Without a live viewer, a background read takes only a maintenance slot.
         (
             "background_reader_busy",
             format!(
@@ -137,47 +130,19 @@ pub(crate) fn analysis_source_capacity_terms(
               WHERE viewer.request_scope = 'playback-analysis'
                 AND viewer.job_id = analysis_requests.request_id
                 AND viewer.state = 'pending' AND viewer.deadline_ms > {now})
-          AND (SELECT COUNT(*) FROM background_job_reservations held
-              WHERE (held.resource_key=required.resource_key OR (held.resource_key LIKE 'source_io%' AND required.resource_key LIKE 'source_io%' AND (held.resource_key='source_io' OR required.resource_key='source_io'))) AND held.expires_at_ms > {now}
-                AND NOT EXISTS (SELECT 1 FROM background_job_waiters viewer
-                    WHERE viewer.job_id = held.job_id
-                      AND viewer.state IN ('pending','awaiting_hydration')
-                      AND (viewer.deadline_ms IS NULL OR viewer.deadline_ms > {now})
-                      AND (viewer.consumer_kind = 'playback_fragment'
-                        OR (viewer.consumer_kind = 'background_delivery' AND EXISTS (
-                            SELECT 1 FROM background_job_waiters parent
-                            WHERE parent.job_id = viewer.consumer_ref
-                              AND parent.target_node_id = viewer.target_node_id
-                              AND parent.consumer_kind = 'playback_fragment'
-                              AND parent.state IN ('pending','awaiting_hydration')
-                              AND parent.deadline_ms > {now}))
-                        OR (viewer.consumer_kind = 'subtitle_source' AND EXISTS (
-                            SELECT 1 FROM analysis_requests source
-                            WHERE source.request_id = viewer.consumer_ref
-                              AND source.component = 'subtitle_source'
-                              AND source.trigger = 'playback'
-                              AND source.state IN ('queued','running'))))))
-            + (SELECT COUNT(*) FROM analysis_source_reservations held
-                WHERE (held.resource_key=required.resource_key OR (held.resource_key LIKE 'source_io%' AND required.resource_key LIKE 'source_io%' AND (held.resource_key='source_io' OR required.resource_key='source_io'))) AND held.expires_at_ms > {now}{own_reservation}
-                  AND NOT EXISTS (SELECT 1 FROM background_job_waiters viewer
-                      WHERE viewer.request_scope = 'playback-analysis'
-                        AND viewer.job_id = held.request_id
-                        AND viewer.state = 'pending' AND viewer.deadline_ms > {now}))
-            + (SELECT COUNT(DISTINCT json_array(held.owner_kind,held.work_id,held.fence)) FROM source_io_occupancy held
-              WHERE (held.owner_kind IN ('lease','offline') OR (held.custody_id IS NOT NULL
-                AND held.expires_at_ms<={now})) AND held.active_occupancy=1{own_occupancy}
-                AND (held.resource_key=required.resource_key OR held.resource_key='source_io' OR required.resource_key='source_io')
-                AND (held.expires_at_ms>{now} OR held.custody_id IS NOT NULL)) >= 1)"#
+          AND {})"#,
+                super::source_leases::maintenance_reader_except(key, node, now, own)
             ),
         ),
     ]
 }
 
-/// Shared capacity predicate for the pre-artifact source read. Both Store
-/// backends place it in candidate selection and the fenced claim mutation.
-pub(crate) fn analysis_source_capacity_clause(now: &str) -> String {
+/// Shared capacity predicate for the pre-artifact source read, for a reader
+/// on `node`. Both Store backends place it in candidate selection and the
+/// fenced claim mutation.
+pub(crate) fn analysis_source_capacity_clause(now: &str, node: &str) -> String {
     let [foreground, readers, background] =
-        analysis_source_capacity_terms(now, false).map(|(_, term)| term);
+        analysis_source_capacity_terms(now, node, false).map(|(_, term)| term);
     format!(
         "NOT EXISTS (SELECT 1 FROM analysis_required_resources required
       WHERE required.request_id = analysis_requests.request_id AND (
@@ -285,7 +250,9 @@ pub(crate) fn analysis_claim_exclusions_json(excluded: &[String]) -> Result<Stri
 pub(crate) fn analysis_source_admission_sql() -> String {
     let now = "json_extract($1,'$.now_ms')";
     let mut cases = String::new();
-    for (reason, term) in analysis_source_capacity_terms(now, true) {
+    for (reason, term) in
+        analysis_source_capacity_terms(now, "json_extract($1,'$.owner_node_id')", true)
+    {
         cases.push_str(&format!(
             "\n  WHEN EXISTS (SELECT 1 FROM analysis_requests JOIN analysis_required_resources required
         ON required.request_id = analysis_requests.request_id
@@ -2250,6 +2217,22 @@ pub struct ClusterFragmentIndexLocation {
     pub last_seen_at_ms: i64,
 }
 
+/// Components that the current analysis worker can execute.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AnalysisClaimMode {
+    All,
+    SkipMarkersOnly,
+}
+
+impl AnalysisClaimMode {
+    pub(crate) fn component_clause(self) -> &'static str {
+        match self {
+            Self::All => "component <> 'subtitle_source'",
+            Self::SkipMarkersOnly => "component = 'skip_markers'",
+        }
+    }
+}
+
 #[async_trait]
 pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
     /// The Developer diagnostic reads coverage independently of queue state.
@@ -2428,6 +2411,34 @@ pub trait ClusterFragmentIndexStore: Send + Sync + 'static {
         targeted_only: bool,
         cross_node: bool,
         excluded_video_identities: &[String],
+    ) -> Result<Option<AnalysisRequest>, StoreError> {
+        self.claim_analysis_request_for_capacity_in_mode(
+            node_id,
+            pipeline_version,
+            now_ms,
+            lease_expires_ms,
+            viewer_only,
+            targeted_only,
+            cross_node,
+            excluded_video_identities,
+            AnalysisClaimMode::All,
+        )
+        .await
+    }
+
+    /// Apply the component restriction to claim selection, fencing and expiry.
+    #[allow(clippy::too_many_arguments)]
+    async fn claim_analysis_request_for_capacity_in_mode(
+        &self,
+        node_id: &str,
+        pipeline_version: Option<&str>,
+        now_ms: i64,
+        lease_expires_ms: i64,
+        viewer_only: bool,
+        targeted_only: bool,
+        cross_node: bool,
+        excluded_video_identities: &[String],
+        mode: AnalysisClaimMode,
     ) -> Result<Option<AnalysisRequest>, StoreError>;
 
     /// Retire the active (queued, running or submitted) requests targeted at
@@ -2835,6 +2846,10 @@ struct BlobHeader {
     dv_refit_origin: Option<crate::segplan::DvRefitOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dv_refit_proofs: Option<Vec<crate::segplan::refit_proof::FittedFragmentProof>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dv_refit_cadence: Option<crate::segplan::DvRefitCadence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landing_composition_offsets: Option<Vec<i64>>,
     source_sha256: String,
     pipeline_sha256: String,
     rows: usize,
@@ -2852,6 +2867,7 @@ pub fn encode_cluster_fragment_index_blob(
             .dv_refit_proofs
             .as_ref()
             .is_some_and(|proofs| proofs.len() != index.rows.len())
+        || (index.dv_refit_cadence.is_some() && index.verified_refit_cadence().is_none())
         || !is_sha256(source_sha256)
         || !is_sha256(pipeline_sha256)
     {
@@ -2870,6 +2886,9 @@ pub fn encode_cluster_fragment_index_blob(
         }
         proof.source_object_version.clear();
         proof.source_node_id.clear();
+        // Reader generation applies to the issuing node's refusal. Portable
+        // blobs keep their existing identity and canonical encoding.
+        proof.parser = 0;
     }
     let header = serde_json::to_vec(&BlobHeader {
         segplan_version: index.version,
@@ -2879,6 +2898,10 @@ pub fn encode_cluster_fragment_index_blob(
         parameter_sets_constant: index.parameter_sets_constant,
         dv_refit_origin: index.dv_refit_origin,
         dv_refit_proofs: index.dv_refit_proofs.clone(),
+        dv_refit_cadence: index.dv_refit_cadence,
+        landing_composition_offsets: index
+            .landing_composition_offsets()
+            .map_err(|error| StoreError::Task(error.into()))?,
         source_sha256: source_sha256.to_ascii_lowercase(),
         pipeline_sha256: pipeline_sha256.to_ascii_lowercase(),
         rows: index.rows.len(),
@@ -2978,6 +3001,7 @@ pub fn decode_cluster_fragment_index_blob(
         })?;
         rows.push(IndexRow {
             dts: u64::from_le_bytes(chunk[0..8].try_into().expect("eight bytes")),
+            first_cto: None,
             duration: u64::from(u32::from_le_bytes(
                 chunk[8..12].try_into().expect("four bytes"),
             )),
@@ -3006,6 +3030,13 @@ pub fn decode_cluster_fragment_index_blob(
         return Err(StoreError::Task("fitted proof row count mismatch".into()));
     }
     index.dv_refit_proofs = header.dv_refit_proofs;
+    index.dv_refit_cadence = header.dv_refit_cadence;
+    index
+        .restore_landing_composition_offsets(header.landing_composition_offsets)
+        .map_err(|error| StoreError::Task(error.into()))?;
+    if index.dv_refit_cadence.is_some() && index.verified_refit_cadence().is_none() {
+        return Err(StoreError::Task("invalid fitted cadence summary".into()));
+    }
     Ok(index)
 }
 
@@ -3074,6 +3105,10 @@ struct V3BlobHeader {
     dv_refit_origin: Option<crate::segplan::DvRefitOrigin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dv_refit_proofs: Option<Vec<crate::segplan::refit_proof::FittedFragmentProof>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dv_refit_cadence: Option<crate::segplan::DvRefitCadence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    landing_composition_offsets: Option<Vec<i64>>,
     source_sha256: String,
     output_identity: FragmentIndexOutputIdentity,
     engine: FragmentIndexEngineProvenance,
@@ -3097,6 +3132,9 @@ fn v3_portable_promotion(
         }
         proof.source_object_version.clear();
         proof.source_node_id.clear();
+        // Reader generation applies to the issuing node's refusal. Portable
+        // blobs keep their existing identity and canonical encoding.
+        proof.parser = 0;
         proof.source_sha256 = Some(source_sha256.to_ascii_lowercase());
     }
     Ok(promotion)
@@ -3198,6 +3236,21 @@ pub fn cluster_fragment_index_output_identity(
             digest.update(proof.as_bytes());
         }
     }
+    if index.dv_refit_cadence.is_some() {
+        let cadence = index
+            .verified_refit_cadence()
+            .ok_or_else(|| v3_error("has invalid fitted cadence summary"))?;
+        digest.update(b"plurx/fitted-copy/presentation-interval/v1\0");
+        digest.update(cadence.minimum_interval_ticks.to_be_bytes());
+        digest.update(cadence.sample_count.to_be_bytes());
+    }
+    if let Some(offsets) = index.landing_composition_offsets().map_err(v3_error)? {
+        digest.update(b"plurx/copy-landing/first-composition-offset/v1\0");
+        digest.update((offsets.len() as u64).to_be_bytes());
+        for offset in offsets {
+            digest.update(offset.to_be_bytes());
+        }
+    }
     let value = serde_json::to_value(&promotion)
         .map_err(|error| StoreError::Task(format!("encoding v3 promotion: {error}")))?;
     hash_v3_promotion_value(&mut digest, &value)?;
@@ -3268,6 +3321,10 @@ pub fn encode_cluster_fragment_index_blob_v3(
         parameter_sets_constant: index.parameter_sets_constant,
         dv_refit_origin: index.dv_refit_origin,
         dv_refit_proofs: index.dv_refit_proofs.clone(),
+        dv_refit_cadence: index.dv_refit_cadence,
+        landing_composition_offsets: index
+            .landing_composition_offsets()
+            .map_err(|error| StoreError::Task(error.into()))?,
         source_sha256: source_sha256.to_ascii_lowercase(),
         output_identity,
         engine: FragmentIndexEngineProvenance {
@@ -3379,6 +3436,7 @@ pub fn decode_cluster_fragment_index_blob_v3(
         }
         rows.push(IndexRow {
             dts: u64::from_le_bytes(chunk[0..8].try_into().expect("eight bytes")),
+            first_cto: None,
             duration: u64::from_le_bytes(chunk[8..16].try_into().expect("eight bytes")),
             bytes: u32::from_le_bytes(chunk[16..20].try_into().expect("four bytes")),
             video_bytes: u32::from_le_bytes(chunk[20..24].try_into().expect("four bytes")),
@@ -3402,6 +3460,10 @@ pub fn decode_cluster_fragment_index_blob_v3(
         return Err(StoreError::Task("fitted proof row count mismatch".into()));
     }
     index.dv_refit_proofs = header.dv_refit_proofs;
+    index.dv_refit_cadence = header.dv_refit_cadence;
+    index
+        .restore_landing_composition_offsets(header.landing_composition_offsets)
+        .map_err(|error| StoreError::Task(error.into()))?;
     let observed = cluster_fragment_index_output_identity(
         &index,
         &header.source_sha256,
@@ -3644,6 +3706,7 @@ mod tests {
             90_000,
             vec![IndexRow {
                 dts: 12,
+                first_cto: None,
                 duration: 3_003,
                 bytes: 45,
                 video_bytes: 31,
@@ -3687,6 +3750,7 @@ mod tests {
             90_000,
             vec![IndexRow {
                 dts: 0,
+                first_cto: None,
                 duration: 90000,
                 bytes: 100,
                 video_bytes: 90,
@@ -3703,6 +3767,7 @@ mod tests {
             stream_index: 0,
             slices: 24,
             refusal: None,
+            parser: crate::hevc_configuration::PARSER,
         });
         let first = encode_cluster_fragment_index_blob(&index, &source, &pipeline)
             .expect("HEVC regression fixture");
@@ -3713,6 +3778,7 @@ mod tests {
             .expect("HEVC regression fixture");
         proof.source_node_id = "two".into();
         proof.source_object_version = "object-two".into();
+        proof.parser = 0;
         assert_eq!(
             first,
             encode_cluster_fragment_index_blob(&index, &source, &pipeline)
@@ -3725,14 +3791,31 @@ mod tests {
             .hevc_configuration
             .as_mut()
             .expect("HEVC regression fixture");
+        assert_eq!(proof.parser, 0);
         assert!(!proof.permits_on_node("object-two", "two"));
         assert!(proof.bind_equivalent_source(&source, "two", "object-two"));
         assert!(proof.permits_on_node("object-two", "two"));
+
+        let proof = index.promotion.hevc_configuration.as_mut().expect("proof");
+        proof.refusal = Some("previous reader refused copy".into());
+        let legacy_refusal =
+            encode_cluster_fragment_index_blob(&index, &source, &pipeline).expect("legacy refusal");
         index
             .promotion
             .hevc_configuration
             .as_mut()
-            .expect("HEVC regression fixture")
+            .expect("proof")
+            .parser = crate::hevc_configuration::PARSER;
+        assert_eq!(
+            encode_cluster_fragment_index_blob(&index, &source, &pipeline).expect("local refusal"),
+            legacy_refusal,
+            "local reader generation leaves the immutable portable blob unchanged"
+        );
+        index
+            .promotion
+            .hevc_configuration
+            .as_mut()
+            .expect("proof")
             .source_sha256 = None;
         assert!(encode_cluster_fragment_index_blob(&index, &source, &pipeline).is_err());
     }
@@ -3741,6 +3824,7 @@ mod tests {
     fn blob_bytes_ignore_file_specific_legacy_identity() {
         let row = IndexRow {
             dts: 12,
+            first_cto: None,
             duration: 3_003,
             bytes: 45,
             video_bytes: 31,
@@ -3771,6 +3855,7 @@ mod tests {
             90_000,
             vec![IndexRow {
                 dts: 12,
+                first_cto: None,
                 duration: 3_003,
                 bytes: 45,
                 video_bytes: 31,
@@ -3818,7 +3903,7 @@ mod tests {
 
     #[test]
     fn fitted_clock_and_proofs_roundtrip_both_blob_formats_and_bind_output_identity() {
-        use crate::segplan::{refit_proof::FittedFragmentProof, DvRefitOrigin};
+        use crate::segplan::{refit_proof::FittedFragmentProof, DvRefitCadence, DvRefitOrigin};
         let source = digest('a');
         let semantic = digest('9');
         let engine = codec_engine();
@@ -3840,6 +3925,10 @@ mod tests {
             .expect("typed v4 coded/cadence proof")
         };
         index.dv_refit_proofs = Some(vec![proof('e'), proof('f')]);
+        index.dv_refit_cadence = Some(DvRefitCadence {
+            minimum_interval_ticks: 41,
+            sample_count: 24,
+        });
         let output = cluster_fragment_index_output_identity(&index, &source, &semantic)
             .expect("fitted output identity");
 
@@ -3854,16 +3943,55 @@ mod tests {
                 .expect("v3 fitted roundtrip")
                 .index,
         ];
+        let mut without_cadence = index.clone();
+        without_cadence.dv_refit_cadence = None;
+        let legacy_output =
+            cluster_fragment_index_output_identity(&without_cadence, &source, &semantic)
+                .expect("v3 output identity without cadence");
+        assert_ne!(legacy_output, output);
+        let legacy_v3 =
+            encode_cluster_fragment_index_blob_v3(&without_cadence, &source, &semantic, &engine)
+                .expect("v3 encoding without cadence");
+        assert!(
+            decode_cluster_fragment_index_blob_v3(&legacy_v3, &source, &legacy_output)
+                .expect("legacy v3 roundtrip")
+                .index
+                .dv_refit_cadence
+                .is_none()
+        );
+        assert!(decode_cluster_fragment_index_blob_v3(&current, &source, &legacy_output).is_err());
         for restored in decoded {
             assert_eq!(restored.rows, index.rows);
             assert_eq!(restored.dv_refit_origin, index.dv_refit_origin);
             assert_eq!(restored.dv_refit_proofs, index.dv_refit_proofs);
+            assert_eq!(restored.verified_refit_cadence(), index.dv_refit_cadence);
             assert_eq!(
                 cluster_fragment_index_output_identity(&restored, &source, &semantic)
                     .expect("restored fitted identity"),
                 output
             );
         }
+
+        let mut invalid_cadence = index.clone();
+        invalid_cadence
+            .dv_refit_cadence
+            .as_mut()
+            .expect("portable cadence fixture")
+            .minimum_interval_ticks = 0;
+        assert!(encode_cluster_fragment_index_blob(
+            &invalid_cadence,
+            &source,
+            &engine.pipeline_sha256
+        )
+        .is_err());
+
+        assert!(encode_cluster_fragment_index_blob_v3(
+            &invalid_cadence,
+            &source,
+            &semantic,
+            &engine
+        )
+        .is_err());
 
         let mut changed = index.clone();
         changed.dv_refit_proofs.as_mut().expect("fitted proofs")[0] = proof('8');
@@ -3879,6 +4007,32 @@ mod tests {
             decode_cluster_fragment_index_blob_v3(&changed_blob, &source, &output).is_err(),
             "the prior output identity cannot authorize different fitted proofs"
         );
+    }
+
+    #[test]
+    fn cluster_copy_composition_offsets_round_trip_and_bind_v3_identity() {
+        let source = digest('a');
+        let semantic = digest('9');
+        let engine = codec_engine();
+        let mut index = codec_index();
+        let without_clock = cluster_fragment_index_output_identity(&index, &source, &semantic)
+            .expect("proofless identity");
+        index.rows[0].first_cto = Some(-3_328);
+        let v2 = encode_cluster_fragment_index_blob(&index, &source, &engine.pipeline_sha256)
+            .expect("v2 clock encode");
+        let copy = decode_cluster_fragment_index_blob(&v2, &source, &engine.pipeline_sha256)
+            .expect("v2 clock decode");
+        assert_eq!(copy.rows, index.rows);
+
+        let output = cluster_fragment_index_output_identity(&index, &source, &semantic)
+            .expect("clock identity");
+        assert_ne!(output, without_clock);
+        let v3 = encode_cluster_fragment_index_blob_v3(&index, &source, &semantic, &engine)
+            .expect("v3 clock encode");
+        let copy =
+            decode_cluster_fragment_index_blob_v3(&v3, &source, &output).expect("v3 clock decode");
+        assert_eq!(copy.index.rows, index.rows);
+        assert!(decode_cluster_fragment_index_blob_v3(&v3, &source, &without_clock).is_err());
     }
 
     #[test]
@@ -4145,6 +4299,7 @@ mod tests {
             stream_index: 0,
             slices: 24,
             refusal: None,
+            parser: crate::hevc_configuration::PARSER,
         });
         let output = cluster_fragment_index_output_identity(&index, &source, &digest('9'))
             .expect("identity");
@@ -4154,6 +4309,12 @@ mod tests {
         let proof = index.promotion.hevc_configuration.as_mut().expect("proof");
         proof.source_node_id = "two".into();
         proof.source_object_version = "held-two".into();
+        proof.parser = 0;
+        assert_eq!(
+            cluster_fragment_index_output_identity(&index, &source, &digest('9'))
+                .expect("legacy identity"),
+            output
+        );
         assert_eq!(
             first,
             encode_cluster_fragment_index_blob_v3(&index, &source, &digest('9'), &codec_engine())
@@ -4161,12 +4322,9 @@ mod tests {
         );
         let decoded =
             decode_cluster_fragment_index_blob_v3(&first, &source, &output).expect("decoded");
-        assert!(!decoded
-            .index
-            .promotion
-            .hevc_configuration
-            .expect("proof")
-            .permits_on_node("held-two", "two"));
+        let proof = decoded.index.promotion.hevc_configuration.expect("proof");
+        assert_eq!(proof.parser, 0);
+        assert!(!proof.permits_on_node("held-two", "two"));
         index
             .promotion
             .hevc_configuration

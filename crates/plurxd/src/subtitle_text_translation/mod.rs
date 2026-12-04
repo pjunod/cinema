@@ -12,7 +12,7 @@ mod weights;
 use crate::{http::error::ApiError, state::AppState};
 use plurx_core::{
     domain::MediaFile,
-    fs_secure::{std_file_identity, FileIdentity},
+    fs_secure::{local_file_identity, FileIdentity},
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,7 +40,7 @@ fn engine_file_identity(held: &std::fs::File) -> Result<FileIdentity, String> {
     {
         return Err("engine_unavailable".to_owned());
     }
-    let identity = std_file_identity(held).map_err(|_| "engine_unavailable".to_owned())?;
+    let identity = local_file_identity(held).map_err(|_| "engine_unavailable".to_owned())?;
     if identity.size == 0 || identity.size > MAX_ENGINE_IDENTITY_BYTES {
         return Err("engine_unavailable".to_owned());
     }
@@ -78,7 +78,7 @@ fn hash_engine_file(mut held: std::fs::File, identity: FileIdentity) -> Result<S
         return Err("engine_changed".to_owned());
     }
     let digest = read_engine_digest(&mut held, identity.size)?;
-    if std_file_identity(&held).ok() != Some(identity) {
+    if local_file_identity(&held).ok() != Some(identity) {
         return Err("engine_changed".to_owned());
     }
     Ok(digest)
@@ -143,7 +143,7 @@ pub(crate) async fn input_bytes(
         || file
             .subtitle_streams
             .get(index as usize)
-            .is_none_or(|track| plurx_core::tracks::is_bitmap_subtitle(&track.codec))
+            .is_none_or(|track| !plurx_core::tracks::is_text_subtitle(&track.codec))
     {
         return Err("subtitle_not_text".into());
     }
@@ -190,7 +190,16 @@ fn validate_artifact_input(bytes: Vec<u8>, expected_sha256: &str) -> Result<Vec<
     Ok(bytes)
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_WORKER_OBSERVATIONS: Vec<Value>;
+}
+
 pub(crate) async fn workers(state: &AppState) -> Result<Vec<Value>, ApiError> {
+    #[cfg(test)]
+    if let Ok(observations) = TEST_WORKER_OBSERVATIONS.try_with(Clone::clone) {
+        return Ok(observations);
+    }
     let cancel = CancellationToken::new();
     let bundle = artifacts::inspect(&state.subtitle_models.root, &cancel).await;
     let engine = engine_identity().await;
@@ -238,7 +247,7 @@ mod tests {
     async fn text_artifact_input_holds_verified_bounded_bytes_without_media() {
         let directory = tempfile::tempdir().expect("artifact fixture");
         let path = directory.path().join("absent-media.mkv");
-        let file = MediaFile {
+        let mut file = MediaFile {
             downloaded_subtitles: Vec::new(),
             id: 1,
             item_id: 1,
@@ -316,6 +325,39 @@ mod tests {
                 .err()
                 .as_deref(),
             Some("subtitle_invalid")
+        );
+        let current = "WEBVTT\n\n00:00.000 --> 00:01.000\nGuten Tag\n";
+        std::fs::write(&sidecar, bytes).expect("warm sidecar for the old ordinal");
+        file.downloaded_subtitles
+            .push(plurx_core::domain::DownloadedSubtitle {
+                source_size: file.size,
+                source_mtime: file.mtime,
+                provider_file_id: 22,
+                transcription: None,
+                text_translation: None,
+                language: "de".into(),
+                title: "German".into(),
+                hearing_impaired: false,
+                forced: false,
+                vtt: current.into(),
+            });
+        let selected = crate::subtitles::ensure_vtt_bytes_with_store(
+            &cache,
+            &file,
+            0,
+            &stored,
+            crate::process_control::ChildWork::background("verify downloaded caption"),
+        )
+        .await
+        .expect("selected catalog caption");
+        assert_eq!(selected, current.as_bytes());
+        let current_digest = hex::encode(Sha256::digest(&selected));
+        assert_eq!(
+            artifact_input_bytes(&cache, &file, 0, &stored, &current_digest)
+                .await
+                .expect("worker reads the same caption")
+                .0,
+            selected,
         );
     }
 

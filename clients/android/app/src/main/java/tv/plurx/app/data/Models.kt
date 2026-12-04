@@ -222,6 +222,8 @@ data class SubtitleStream(
      * is why the detail screen only ever *adds* the marker.
      */
     val hearing_impaired: Boolean = false,
+    val ai: Boolean = false,
+    val track_id: String? = null,
 )
 
 /**
@@ -277,14 +279,26 @@ data class MediaFileDto(
     val hdr: String? = null,
     val hdr_format: String? = null,
     /**
-     * The Dolby Vision facts as columns, when the row has them. Absent on a
-     * row scanned before those columns existed, whose only DV evidence is the
-     * prose in [hdr_format].
+     * The Dolby Vision facts as the server's version list sends them (flat
+     * `dv_*` fields on `FileDto`). Absent on a row scanned before those
+     * columns existed, whose only DV evidence is the prose in [hdr_format].
      */
-    val dolby_vision: DolbyVisionFactsDto? = null,
+    val dv_profile: Int? = null,
+    val dv_level: Int? = null,
+    val dv_bl_compat_id: Int? = null,
+    val dv_el_present: Boolean? = null,
+    /** `fel` or `mel`, once the complete-title scan found it consistent. */
+    val dv_el_kind: String? = null,
+    /**
+     * The facts above as the one line the server words for every client
+     * ("Profile 7 · FEL · full enhancement layer · level 6 · HDR10 base").
+     * Shown as sent; never rebuilt here.
+     */
+    val dv_facts: String? = null,
     val bitrate: Long? = null,
     val audio_streams: List<AudioStream> = emptyList(),
     val subtitle_streams: List<SubtitleStream> = emptyList(),
+    val subtitle_search_enabled: Boolean = false,
     /**
      * The server's own track outcome for this file. Null on a server that
      * predates the shared contract — the detail screen then lists the tracks
@@ -480,6 +494,8 @@ data class SubTrack(
     val overlay: String? = null,
     /** Additive origin: downloaded captions are absent from the source container. */
     val source: String = "embedded",
+    val downloaded_subtitle_id: String? = null,
+    val ai: Boolean = false,
 ) {
     /**
      * Route on this, not on [text]. The two questions differ for exactly one
@@ -754,23 +770,79 @@ data class Decision(
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
 )
 
+/** `POST /files/{id}/picture`: [picture] is null for a file without video. */
+@Serializable
+data class PictureResponse(val file_id: Long? = null, val picture: Picture? = null)
+
 /**
- * The Dolby Vision facts the server derives its label from, so a client can
- * read the profile as a number instead of out of prose.
- *
- * Every field optional and defaulted: a row scanned before these columns
- * existed sends the object with nulls, or omits it entirely, and neither may
- * fail to parse — a client that cannot decode a response over a missing
- * optional field cannot play anything at all on that server.
+ * `picture` in `POST /files/{id}/picture`'s answer (docs/API.md §7.2): what plays on
+ * this device now and what an enhancement would add. [state] stays a string so
+ * a state a newer server sends renders as a row without a dot, never a failure.
  */
 @Serializable
-data class DolbyVisionFactsDto(
-    val profile: Int? = null,
-    val level: Int? = null,
-    val bl_compat_id: Int? = null,
-    val el_present: Boolean? = null,
-    val rpu_present: Boolean? = null,
+data class Picture(
+    val now: String = "",
+    val next: String? = null,
+    /** `enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`. */
+    val state: String = "none",
+    /** `prepare` when the title scan the enhancement needs is not queued. */
+    val action: String? = null,
+    val setting: String? = null,
+    val stages: List<PictureStage> = emptyList(),
 )
+
+/** One step of the Picture row's (or the player's) stage timeline. */
+@Serializable
+data class PictureStage(
+    val id: String = "",
+    val label: String = "",
+    /** `done` · `current` · `todo`. */
+    val state: String = "todo",
+    val detail: String? = null,
+    val job_id: String? = null,
+)
+
+/**
+ * `GET /enhancement-work/{job_id}` (docs/API.md): the viewer-safe job view
+ * behind View job. [admin] is null for a non-admin.
+ */
+@Serializable
+data class EnhancementWork(
+    val job_id: String,
+    val title: String = "",
+    /** `queued` · `running` · `cancelling` · and the terminal states. */
+    val state: String = "",
+    val item: EnhancementWorkItem = EnhancementWorkItem(),
+    val file_id: Long? = null,
+    val stages: List<EnhancementWorkStage> = emptyList(),
+    val unlocks: String = "",
+    val fallback: String = "",
+    val admin: EnhancementWorkAdmin? = null,
+)
+
+@Serializable
+data class EnhancementWorkItem(val id: Long = 0, val title: String = "")
+
+@Serializable
+data class EnhancementWorkStage(
+    val id: String = "",
+    val label: String = "",
+    val state: String = "todo",
+    val detail: String? = null,
+    val at_ms: Long? = null,
+)
+
+@Serializable
+data class EnhancementWorkAdmin(
+    val node_id: String? = null,
+    val last_error_code: String? = null,
+    val cancellable: Boolean = false,
+    val prioritizable: Boolean = false,
+)
+
+/** Body of `POST /files/{id}/enhancements/prepare`, which takes `{}`. */
+@Serializable
+class PrepareEnhancementsBody
 
 data class EffectiveProcessingReport(
     val generation: String,
@@ -780,6 +852,10 @@ data class EffectiveProcessingReport(
     val sdrProcessed: Boolean = false,
     /** Some, but not every, served frame applied creative trims. */
     val creativeTrimsPartial: Boolean = false,
+    /** Server-written Dolby Vision metadata sub-row texts for this processed delivery. */
+    val dvMetadata: DvMetadataTexts? = null,
+    /** Server-written display-target sub-row texts for this processed delivery. */
+    val displayTarget: DisplayTargetTexts? = null,
 ) {
     val mark: String get() = if (sdrProcessed) "SDR-E" else "HDR10-E"
     fun matches(active: String?, delivered: String?): Boolean = ((hdr10Enhanced && !sdrProcessed && delivered == "hdr10") || (!hdr10Enhanced && sdrProcessed && delivered == "sdr" && appliedOperations.contains("Bt709Gamma24Conversion") && appliedOperations.contains("DisplayTargetMapping:100"))) &&
@@ -816,7 +892,49 @@ data class EffectiveProcessingReport(
                 }
             }
             return EffectiveProcessingReport(string("generation") ?: return null, boolean("hdr10_enhanced") ?: return null,
-                boolean("fel_contributed") ?: return null, names, sdr, boolean("creative_trims_partial") ?: false)
+                boolean("fel_contributed") ?: return null, names, sdr, boolean("creative_trims_partial") ?: false,
+                DvMetadataTexts.fromJson(objectValue["dv_metadata"]), DisplayTargetTexts.fromJson(objectValue["display_target"]))
+        }
+    }
+}
+
+private fun jsonText(obj: kotlinx.serialization.json.JsonObject, key: String): String? =
+    (obj[key] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+
+private fun jsonTextAt(element: kotlinx.serialization.json.JsonElement?, key: String): String? =
+    (element as? kotlinx.serialization.json.JsonObject)?.let { jsonText(it, key) }
+
+/** The `text` of each `dv_metadata` sub-row; the server wrote them, the client only shows them. */
+data class DvMetadataTexts(val inFile: String?, val applied: String?, val leftForDisplay: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): DvMetadataTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return DvMetadataTexts(jsonTextAt(obj["in_file"], "text"), jsonTextAt(obj["applied"], "text"),
+                jsonTextAt(obj["left_for_display"], "text"))
+        }
+    }
+}
+
+/** The server-written `display_target` texts of a processed delivery's report. */
+data class DisplayTargetTexts(val reportedPeak: String?, val mappedFor: String?, val titlePeak: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): DisplayTargetTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return DisplayTargetTexts(jsonText(obj, "reported_peak_text"), jsonText(obj, "mapped_for_text"),
+                jsonText(obj, "title_peak_text"))
+        }
+    }
+}
+
+/**
+ * The `text` of each `hdr10plus` sub-row: what the delivered stream carries and
+ * what the display does with it. The server wrote them; the client only shows them.
+ */
+data class Hdr10PlusTexts(val delivered: String?, val forDisplay: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): Hdr10PlusTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return Hdr10PlusTexts(jsonTextAt(obj["delivered"], "text"), jsonTextAt(obj["for_display"], "text"))
         }
     }
 }
@@ -847,6 +965,57 @@ data class ProcessingSkip(val generation: String, val reason: String) {
 }
 
 /**
+ * The control response's `enhancement_status` (docs/API.md §10): the stage of
+ * a pending optional upgrade, for the player's one chip and its timeline.
+ * Current generation only; a stage this client cannot render is dropped.
+ */
+data class EnhancementStatus(
+    val generation: String,
+    /** `first_frame` · `qualifying` · `preparing` · `declined`. */
+    val stage: String,
+    val reason: String?,
+    val reasonCode: String?,
+    val blocking: EnhancementBlocking?,
+) {
+    /** The word the chip carries, or null once the stage is not pending. */
+    val chipWord: String?
+        get() = when (stage) {
+            "first_frame" -> "starting"
+            "qualifying" -> "qualifying"
+            "preparing" -> "preparing"
+            else -> null
+        }
+
+    companion object {
+        val STAGES = listOf("first_frame", "qualifying", "preparing", "declined")
+
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?, generation: String?): EnhancementStatus? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            fun text(o: kotlinx.serialization.json.JsonObject, key: String) =
+                (o[key] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            val own = text(obj, "generation")?.takeIf { it.isNotEmpty() } ?: return null
+            if (generation.isNullOrEmpty() || own != generation) return null
+            val stage = text(obj, "stage")?.takeIf { it in STAGES } ?: return null
+            val reasonRaw = obj["reason"]
+            val reason = if (reasonRaw == null || reasonRaw is kotlinx.serialization.json.JsonNull) null else {
+                text(obj, "reason")?.takeIf { r ->
+                    r.isNotBlank() && r.codePointCount(0, r.length) <= 512
+                } ?: return null
+            }
+            val blockingObj = obj["blocking"] as? kotlinx.serialization.json.JsonObject
+            val type = blockingObj?.let { text(it, "type") }
+            val blocking = if (blockingObj != null && type in setOf("job", "slot_trial", "awaiting_first_frame")) {
+                EnhancementBlocking(type!!, text(blockingObj, "kind"), text(blockingObj, "job_id"))
+            } else null
+            return EnhancementStatus(own, stage, reason, text(obj, "reason_code"), blocking)
+        }
+    }
+}
+
+/** What a pending upgrade waits on: a `job` (the title scan), a `slot_trial` or the first frame. */
+data class EnhancementBlocking(val type: String, val kind: String?, val jobId: String?)
+
+/**
  * The HLS create response's `enhancement`: what Dolby Vision enhancement the
  * delivered picture carries, computed once by the server
  * (`plurx_core::playback::enhancement`) so every client shows the same thing.
@@ -864,6 +1033,8 @@ data class PlaybackEnhancement(
      * holds a current, generation-matching `effective_processing` report.
      */
     val requiresEffectiveProcessing: Boolean = false,
+    /** Dolby Vision metadata texts of an unprocessed delivery; a processed one's ride its report. */
+    val dvMetadata: DvMetadataTexts? = null,
 ) {
     fun explainingSkip(skip: ProcessingSkip?, generation: String?): PlaybackEnhancement {
         if (skip?.matches(generation) != true) return this
@@ -932,7 +1103,7 @@ data class PlaybackEnhancement(
             if (active.isEmpty() && details.isEmpty()) return null
             val requires = (objectValue["requires_effective_processing"] as? kotlinx.serialization.json.JsonPrimitive)
                 ?.takeIf { !it.isString }?.content == "true"
-            return PlaybackEnhancement(active, details, requires)
+            return PlaybackEnhancement(active, details, requires, DvMetadataTexts.fromJson(objectValue["dv_metadata"]))
         }
     }
 }
@@ -944,6 +1115,8 @@ data class HlsStart(
      * so a malformed or newer shape can never fail the whole create response.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
+    val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,

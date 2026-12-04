@@ -131,7 +131,7 @@ fn source_failure(error: PeerError) -> ApiError {
             "sharing_asset_unsupported",
             "The Source cannot provide this asset for this track",
         ),
-        PeerError::Rejected(StatusCode::TOO_MANY_REQUESTS) => capacity(),
+        PeerError::Rejected(StatusCode::TOO_MANY_REQUESTS) | PeerError::Busy { .. } => capacity(),
         _ => unavailable(),
     }
 }
@@ -517,7 +517,7 @@ mod tests {
     const LOCAL_VTT: &str = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nLocal caption\n";
 
     struct ReceiverFixture {
-        _directory: tempfile::TempDir,
+        directory: tempfile::TempDir,
         state: AppState,
         token: String,
         key: FileLocatorKey,
@@ -682,7 +682,7 @@ mod tests {
         };
         let base = key.issue(&reference).expect("locator").file_base();
         ReceiverFixture {
-            _directory: directory,
+            directory,
             state,
             token,
             key,
@@ -948,6 +948,18 @@ mod tests {
     #[tokio::test]
     async fn local_cached_subtitle_revision_requires_login_and_delivers_window() {
         let fixture = receiver_fixture().await;
+        // Cached windows belong to embedded tracks. The collision fixture
+        // normally uses a downloaded track, which is already complete.
+        let embedded = serde_json::json!([
+            {"index":0,"codec":"subrip","default":false,"forced":false}
+        ]);
+        rusqlite::Connection::open(fixture.directory.path().join("receiver.sqlite"))
+            .expect("B writer")
+            .execute(
+                "UPDATE files SET subtitle_streams = ?1, downloaded_subtitles = '[]' WHERE id = 0",
+                [embedded.to_string()],
+            )
+            .expect("Local embedded track");
         let file = fixture
             .state
             .store

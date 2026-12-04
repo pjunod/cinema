@@ -285,14 +285,13 @@ impl LocalSourceSnapshot {
 
     #[cfg(unix)]
     pub(super) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
-        file.metadata()
-            .map(|metadata| Self::from_metadata(&metadata))
+        plurx_core::media_io::fstat(file).map(|metadata| Self::from_metadata(&metadata))
     }
 
     #[cfg(windows)]
     pub(super) fn from_file(file: &std::fs::File) -> std::io::Result<Self> {
-        let metadata = file.metadata()?;
-        let identity = plurx_core::fs_secure::std_file_identity(file)?;
+        let metadata = plurx_core::media_io::fstat(file)?;
+        let identity = plurx_core::media_io::identity_in_place(file)?;
         let modified = metadata
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
@@ -560,13 +559,13 @@ pub async fn pretranscode_source_snapshot(
         }
         let path = path?;
         let open_path = path.clone();
-        let handle = tokio::task::spawn_blocking(move || {
+        let handle = plurx_core::media_io::blocking(move || {
             plurx_core::fs_secure::open_read_nofollow_blocking(&open_path)
         })
         .await
         .ok()?
         .ok()?;
-        let metadata = handle.metadata().ok()?;
+        let metadata = plurx_core::media_io::fstat(&handle).ok()?;
         let snapshot = LocalSourceSnapshot::from_file(&handle).ok()?;
         (metadata.is_file()
             && snapshot.bytes == file.size.max(0) as u64
@@ -638,6 +637,7 @@ pub struct PretranscodeFence {
     pub(super) job: PretranscodeJob,
     pub(super) durable: crate::background_jobs::JobFence,
     pub(super) admission: Arc<PretranscodeAdmission>,
+    original_claim: plurx_core::store::background_jobs::JobToken,
 }
 
 pub(crate) struct FragmentAdmission {
@@ -660,6 +660,15 @@ pub(crate) struct FragmentAdmission {
     // Both are absent only for a probe admission.
     pub(super) _permit: Option<crate::admission::TranscodePermit>,
     pub(super) _heavy: Option<tokio::sync::OwnedSemaphorePermit>,
+    // Last: release original physical permits before the admission barrier.
+    pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
+}
+
+impl plurx_core::process::bounded::OriginalWorkKeeper for FragmentAdmission {
+    fn retain_uncertainty(&self, reason: plurx_core::process::bounded::OriginalWorkUncertainty) {
+        self._restart_admission
+            .retain_native_cleanup_uncertainty(reason);
+    }
 }
 
 pub(crate) struct FragmentExtension {
@@ -669,13 +678,23 @@ pub(crate) struct FragmentExtension {
 }
 
 impl FragmentAdmission {
+    pub(crate) fn cpu_threads(&self) -> usize {
+        self.threads
+    }
+
+    pub(crate) fn register_disposable_background(
+        &self,
+    ) -> Option<Arc<crate::admission::DisposableBackground>> {
+        self._permit.as_ref()?.register_disposable_background()
+    }
+
     /// The admission a targeted library request runs under: `stat` and
     /// `ffprobe` on the files a caller named, holding no heavy-lane permit
     /// and no CPU or GPU reservation, so it is never refused because the
     /// heavy lane is busy and dropping it releases nothing. Fragment index,
     /// Dolby Vision title scan and cache work for what it places still queue
     /// on the heavy lane as before.
-    pub(crate) fn probe_only() -> Self {
+    pub(super) fn probe_only(restart_admission: crate::serving_fence::RestartAdmission) -> Self {
         Self {
             threads: 1,
             coexist: false,
@@ -684,6 +703,7 @@ impl FragmentAdmission {
             extension: std::sync::Mutex::new(None),
             _permit: None,
             _heavy: None,
+            _restart_admission: restart_admission,
         }
     }
 
@@ -721,7 +741,7 @@ impl FragmentAdmission {
             .is_some()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn install_extension(
         &self,
         permit: crate::admission::TranscodePermit,
@@ -749,7 +769,7 @@ impl FragmentAdmission {
     }
 
     /// Release the extension's capacity (the job's heavier step is over).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn release_extension(&self) {
         self.extension
             .lock()
@@ -758,12 +778,21 @@ impl FragmentAdmission {
     }
 }
 
+/// One original encoded preparation claim retains both gates through its
+/// publication/cleanup, even while the caller waits on a Store outcome.
+pub(crate) struct EncodedPreparationAdmission {
+    pub(super) _heavy: tokio::sync::OwnedSemaphorePermit,
+    pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
+}
+
 pub(crate) struct PretranscodeAdmission {
     pub(super) encoder: Encoder,
     pub(super) threads: usize,
     // A queued worker must see the released resources when it gets the gate.
     pub(super) _permit: crate::admission::TranscodePermit,
     pub(super) _heavy: tokio::sync::OwnedSemaphorePermit,
+    // Last: the original job/fence retains this through cleanup and permit Drop.
+    pub(super) _restart_admission: crate::serving_fence::RestartAdmission,
 }
 
 impl PretranscodeFence {
@@ -771,16 +800,27 @@ impl PretranscodeFence {
         job: PretranscodeJob,
         durable: crate::background_jobs::JobFence,
         admission: PretranscodeAdmission,
+        original_claim: plurx_core::store::background_jobs::JobToken,
     ) -> Self {
         Self {
             job,
             durable,
             admission: Arc::new(admission),
+            original_claim,
         }
     }
 
     pub async fn snapshot(&self) -> Option<PretranscodeJob> {
-        let token = self.durable.snapshot().await?;
+        let token = self
+            .durable
+            .snapshot_for_claim(&self.original_claim)
+            .await?;
+        if token.job_id != self.job.id
+            || token.node_id != self.job.owner_node_id
+            || token.fence != self.job.fence
+        {
+            return None;
+        }
         let mut job = self.job.clone();
         job.fence = token.fence;
         job.lease_expires_ms = token.lease_expires_ms;

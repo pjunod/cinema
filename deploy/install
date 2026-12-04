@@ -32,11 +32,12 @@
 #   --build-tray    developer option: compile the Linux tray locally
 #   --tray-release TAG  select a prebuilt Linux tray release (vX.Y.Z)
 #   --server-only   explicit legacy daemon-only install, without the tray app
+#   --no-start      macOS native source install: leave the server stopped
 #   --uninstall     remove the service and the binary; keep data and config
 #   --dry-run       print every command instead of running it
 #
-# A new/running install proves /readyz and reports the observed version. An
-# existing stopped install keeps its running and startup policy. Privileged steps run
+# A normal managed macOS source install starts the server and proves /readyz.
+# Other upgrade routes preserve startup policy. Privileged steps run
 # through sudo only when they have to; the build never does.
 #
 # Stays within bash 3.2, which is what macOS ships.
@@ -71,6 +72,7 @@ subtitle_engine_package=
 uninstall=0
 dry_run=0
 server_only=0
+macos_no_start=0
 build_tray=0
 tray_release=
 
@@ -215,6 +217,7 @@ while [ $# -gt 0 ]; do
     --tray-release) shift; [ $# -gt 0 ] || die "--tray-release needs a tag"; tray_release=$1 ;;
     --tray-release=*) tray_release=${1#--tray-release=} ;;
     --server-only) server_only=1 ;;
+    --no-start) macos_no_start=1 ;;
     --uninstall) uninstall=1 ;;
     --dry-run) dry_run=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -234,6 +237,9 @@ detect_platform() {
   esac
 }
 [ "$mode" = auto ] && mode=$(detect_platform)
+if [ "$macos_no_start" = 1 ] && { [ "$mode" != macos ] || [ "$server_only" = 1 ] || [ "$uninstall" = 1 ]; }; then
+  die '--no-start applies to native macOS source installation'
+fi
 # Refuse an Intel Mac before anything is changed: the release and every
 # bundled tool are Apple Silicon only.
 if [ "$mode" = macos ] && [ "$(uname -s)" = Darwin ] && [ "$(uname -m)" != arm64 ]; then
@@ -311,11 +317,28 @@ resolve_binary() {
   [ "$dry_run" = 1 ] || [ -x "$binary" ] || die "build produced no $binary"
 }
 
-# ffmpeg/ffprobe are the runtime dependency. A missing one is installed with
-# the platform's package manager rather than reported, because a service that
-# starts and then cannot play anything is worse than an install that pauses
-# for a download.
+# Match the Cinema runtime used by playback on Ubuntu amd64. Other hosts
+# install the tools supplied by their platform's package manager when needed.
 ensure_ffmpeg() {
+  if [ "$(uname -s)" = Linux ] && [ -r /etc/os-release ] \
+      && ( . /etc/os-release && [ "${ID:-}" = ubuntu ] ) \
+      && [ "$(uname -m)" = x86_64 ]; then
+    local cinema_runtime=/usr/lib/plurx/cinema-jellyfin cinema_package=plurx-cinema-jellyfin-runtime
+    local minimum=8.1.3-1+plurx3 installed
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "$cinema_package" 2>/dev/null || true)
+    if [[ $installed != installed\ * ]] ||
+        ! dpkg --compare-versions "${installed#installed }" ge "$minimum" ||
+        [ ! -x "$cinema_runtime/ffmpeg" ] || [ ! -x "$cinema_runtime/ffprobe" ] ||
+        [ ! -x "$cinema_runtime/sealed-ffprobe" ]; then
+      run_root apt-get satisfy -y --no-install-recommends "$cinema_package (>= $minimum)" \
+        || die "install the Cinema runtime from your configured signed Cinema APT repository"
+    fi
+    [ "$dry_run" = 1 ] || { "$cinema_runtime/ffmpeg" -version >/dev/null &&
+      "$cinema_runtime/ffprobe" -version >/dev/null &&
+      "$cinema_runtime/sealed-ffprobe" -version >/dev/null; } \
+      || die "the Cinema Jellyfin tools could not run; update the Cinema runtime package"
+    return
+  fi
   if command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1; then
     return
   fi
@@ -435,10 +458,10 @@ linux_server_only_install() {
   unit_dst=${DESTDIR:-}/etc/systemd/system/plurxd.service
   data=${DESTDIR:-}/var/lib/plurx
   resolve_binary
-  ensure_ffmpeg
   case $dir in
     /home/*|/root/*) die "the unit sets ProtectHome=true, so a prefix under $dir can never start; choose --prefix /opt/plurx or /usr/local" ;;
   esac
+  ensure_ffmpeg
   [ ! -f "$unit_dst" ] || was_installed=1
   if command -v systemctl >/dev/null 2>&1 && [ "$(systemctl show --property=LoadState --value plurxd.service 2>/dev/null || true)" = loaded ]; then was_installed=1; fi
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet plurxd 2>/dev/null; then
@@ -995,8 +1018,8 @@ macos_stop_legacy_for_native() {
 }
 
 macos_native_source_install() {
-  local package uid app port fresh_no_start=0
-  local request_no_start=${1:-0}
+  local package uid app port start_command keep_stopped=0
+  local binary_only=${1:-0}
   macos_refuse_root
   [ -z "$prefix" ] || die "macOS tray installs use the fixed per-user runtime and ~/Applications/Plurx Server.app; use --server-only for custom service prefixes"
   command -v python3 >/dev/null 2>&1 || die 'source tray installation requires Python 3, Rust and Swift; use a complete release archive without developer tools'
@@ -1011,26 +1034,32 @@ macos_native_source_install() {
     run python3 "$root/scripts/build-macos-source-runtime" "$@"
   else
     # Finish every build and integrity check before bootstrap can touch service
-    # state. The native controller preserves stopped/running and startup policy.
+    # state. The native controller owns service restoration and startup policy.
     python3 "$root/scripts/build-macos-source-runtime" "$@"
   fi
   run "$package/control/plurx-control" bootstrap macos-source --package "$package" --preflight
   if [ "$dry_run" != 1 ]; then macos_stop_legacy_for_native; fi
   set -- bootstrap macos-source --package "$package"
-  if [ "$request_no_start" = 1 ] \
+  if [ "$macos_no_start" = 1 ]; then
+    keep_stopped=1
+    set -- "$@" --no-start
+  elif [ "$binary_only" != 1 ] && [ -e "$HOME/Library/Application Support/plurx/installation.json" ]; then
+    macos_native_expect_ready=1
+    set -- "$@" --start
+  elif [ "$binary_only" = 1 ] \
       && [ ! -e "$HOME/Library/Application Support/plurx/installation.json" ] \
       && [ ! -e "$HOME/Library/LaunchAgents/$macos_agent_label.plist" ] \
       && [ "${macos_legacy_was_running:-0}" != 1 ]; then
-    fresh_no_start=1
+    keep_stopped=1
     set -- "$@" --no-start
   fi
   run "$package/control/plurx-control" "$@"
-  if [ "$dry_run" != 1 ] && [ "${macos_legacy_was_running:-0}" = 1 ]; then
+  if [ "$dry_run" != 1 ] && [ "$keep_stopped" != 1 ] && [ "${macos_legacy_was_running:-0}" = 1 ]; then
     # Bootstrap succeeded. A previously stopped legacy daemon stays stopped;
     # only the daemon which was running before migration is started again.
     run "$package/control/plurx-control" start
   fi
-  if [ "$dry_run" != 1 ] && [ "${macos_native_expect_ready:-0}" = 1 ] && [ "$fresh_no_start" != 1 ]; then
+  if [ "$dry_run" != 1 ] && [ "${macos_native_expect_ready:-0}" = 1 ] && [ "$keep_stopped" != 1 ]; then
     port=$(python3 - "$HOME/Library/Application Support/plurx/installation.json" <<'READ_PORT'
 import json, sys, urllib.parse
 with open(sys.argv[1]) as stream:
@@ -1053,6 +1082,22 @@ READ_PORT
     run /usr/bin/open "$app"
   else
     say "installed $app; open it from the GUI login to show the menu bar icon"
+  fi
+  if [ "$dry_run" != 1 ]; then
+    say 'Plurx installed successfully.'
+    if { [ "${macos_native_expect_ready:-0}" != 1 ] || [ "$keep_stopped" = 1 ]; } &&
+        "$package/control/plurx-control" status | python3 -c '
+import json, sys
+try:
+    status = json.load(sys.stdin).get("result") or {}
+    sys.exit(status.get("service_state") != "stopped")
+except ValueError:
+    sys.exit(1)
+'; then
+      printf -v start_command '%q start' "$HOME/Library/Application Support/plurx/runtime/control/plurx-control"
+      say 'The server is stopped.'
+      say "Start it from the menu bar or run: $start_command"
+    fi
   fi
 }
 

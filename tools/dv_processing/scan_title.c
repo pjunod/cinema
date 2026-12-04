@@ -29,6 +29,7 @@
 #include <inttypes.h>
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/parseutils.h>
 #include <libavutil/sha.h>
 #include <libdovi/rpu_parser.h>
@@ -106,6 +107,49 @@ static void open_title_io(AVFormatContext *input, const char *source) {
   input->pb = title_avio;
   input->flags |= AVFMT_FLAG_CUSTOM_IO;
   need(movie_source_bind_demuxer(input) >= 0, "closed title demux protocol authority");
+}
+// Where the source's Matroska Segment ends by its own declaration, read from
+// the first bytes before libavformat sees them: the EBML header, then a
+// known-size Segment directly after it. Zero when the source is not shaped so.
+static int64_t declared_segment_end;
+static bool ebml_number(const uint8_t *data, size_t size, size_t *at, bool id,
+                        uint64_t *value, bool *unknown) {
+  if (*at >= size || !data[*at]) return false;
+  unsigned length = 1;
+  while (!(data[*at] & (0x80 >> (length - 1)))) length++;
+  if (length > (id ? 4u : 8u) || size - *at < length) return false;
+  unsigned mask = 0xffu >> length;
+  uint64_t number = id ? data[*at] : (data[*at] & mask);
+  bool ones = (data[*at] & mask) == mask;
+  for (unsigned i = 1; i < length; i++) {
+    number = (number << 8) | data[*at + i];
+    ones = ones && data[*at + i] == 0xff;
+  }
+  *at += length;
+  *value = number;
+  if (unknown) *unknown = ones;
+  return true;
+}
+// Reads only bytes the demuxer's probe reads next, then rewinds inside the IO
+// buffer, so no source range is requested twice.
+static void read_declared_segment(AVIOContext *pb) {
+  uint8_t head[4096];
+  int got = avio_read(pb, head, sizeof(head));
+  need(avio_seek(pb, 0, SEEK_SET) == 0, "title IO rewind");
+  if (got <= 0) return;
+  size_t at = 0, size = (size_t)got;
+  uint64_t id, length;
+  bool unknown;
+  if (!ebml_number(head, size, &at, true, &id, NULL) || id != 0x1A45DFA3 ||
+      !ebml_number(head, size, &at, false, &length, &unknown) || unknown ||
+      length > size - at)
+    return;
+  at += (size_t)length;
+  if (!ebml_number(head, size, &at, true, &id, NULL) || id != 0x18538067 ||
+      !ebml_number(head, size, &at, false, &length, &unknown) || unknown ||
+      length > (uint64_t)INT64_MAX - at)
+    return;
+  declared_segment_end = (int64_t)(at + length);
 }
 static void unknown_constants(void) {
   dv_title_constants_unknown(&stats.mastering);
@@ -219,7 +263,7 @@ static void hold_rpu(const struct nal *nal) {
 }
 
 // One picture's metadata: the RPU the decoder attaches to it, if any.
-static void observe_rpu(int64_t pts) {
+static void observe_rpu(int64_t pts, bool m7_selected) {
   if (!rpu.held) {
     stats.missing++;
     unknown_constants();
@@ -241,6 +285,10 @@ static void observe_rpu(int64_t pts) {
     header = dovi_rpu_get_header(parsed);
     dm = dovi_rpu_get_vdr_dm_data(parsed);
   }
+  if (m7_selected)
+    need(header && !header->use_prev_vdr_rpu_flag && header->guessed_profile == 7 &&
+             header->el_type && strcmp(header->el_type, "FEL") == 0 && dm,
+         "fresh parsed FEL RPU for the M7 source census");
   // The rendering contract admits fresh metadata only.
   if (!header || header->use_prev_vdr_rpu_flag || !dm) {
     stats.invalid++;
@@ -304,6 +352,8 @@ done:
 // The decoder starts as if after an end of sequence, and an EOS/EOB NAL
 // reaches only the next packet it is handed (or its own, at the front).
 static bool seen_picture, eos_pending = true, skip_rasl;
+static int by_pts(const void *a, const void *b);
+#include "m7_title_census.h"
 
 // One demuxed access unit of the selected stream.
 static void observe_unit(const AVPacket *packet, int length_size) {
@@ -382,7 +432,8 @@ static void observe_unit(const AVPacket *packet, int length_size) {
   times[stats.frames].pts = packet->pts;
   times[stats.frames].duration = packet->duration;
   stats.frames++;
-  observe_rpu(packet->pts);
+  bool m7_selected = m7_window_count && m7_title_observe_coded(packet);
+  observe_rpu(packet->pts, m7_selected);
 }
 
 static int by_pts(const void *a, const void *b) {
@@ -415,8 +466,11 @@ static int configuration(const AVCodecParameters *par) {
 }
 
 int main(int argc, char **argv) {
-  need(argc == 3 || (argc == 5 && strcmp(argv[3], "--rpu-timeline") == 0),
-       "usage: scan_title HELD_SOURCE VIDEO_INDEX [--rpu-timeline OUTPUT]");
+  bool census = argc >= 7 && strcmp(argv[3], "--m7-window-census-v3") == 0;
+  need(argc == 3 || census || (argc == 5 && strcmp(argv[3], "--rpu-timeline") == 0),
+       "usage: scan_title HELD_SOURCE VIDEO_INDEX "
+       "[--rpu-timeline OUTPUT | --m7-window-census-v3 OUTPUT FIRST_PTS END_PTS ...]");
+  if (census) m7_title_select_windows(argc - 5, argv + 5);
   char *end;
   errno = 0;
   long index = strtol(argv[2], &end, 10);
@@ -430,6 +484,7 @@ int main(int argc, char **argv) {
   input->probesize = 1024 * 1024;
   input->max_analyze_duration = AV_TIME_BASE;
   open_title_io(input, argv[1]);
+  read_declared_segment(title_avio);
   need(avformat_open_input(&input, argv[1], NULL, NULL) >= 0, "source open");
   // Supported catalogue containers expose codec parameters on opening. Avoid
   // a second analysis pass and never seek past the start of the title.
@@ -441,10 +496,43 @@ int main(int argc, char **argv) {
   need(stream->codecpar->width > 0 && stream->codecpar->height > 0 &&
        (int64_t)stream->codecpar->width * stream->codecpar->height <= 4096 * 2160,
        "bounded picture size");
+  const AVDictionaryEntry *duration = av_dict_get(stream->metadata, "DURATION", NULL, 0);
+  // Matroska that declares no selected-video endpoint (MakeMKV and older
+  // mkvmerge write no per-track statistics tags) is proven complete by its
+  // Segment instead, which needs the audio tracks' timing: they are demuxed,
+  // never decoded. A title with any declared endpoint reads only its video.
+  bool segment_endpoint = stream->nb_frames <= 0 &&
+      !(stream->duration > 0 && stream->duration != AV_NOPTS_VALUE) && !duration &&
+      strncmp(input->iformat->name, "matroska", 8) == 0;
   for (unsigned i = 0; i < input->nb_streams; i++)
-    if (i != (unsigned long)index) input->streams[i]->discard = AVDISCARD_ALL;
+    if (i != (unsigned long)index &&
+        !(segment_endpoint && input->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO))
+      input->streams[i]->discard = AVDISCARD_ALL;
+  // Each audio stream's timing, for the Segment endpoint: a stream counts
+  // toward the title's tail only while its packets join one another.
+  static struct audio_timing {
+    int64_t first, end, longest, before_last, last;
+    bool seen, joined;
+  } audio[256];
   int length_size = configuration(stream->codecpar);
-  if (argc == 5) {
+  FILE *census_output = NULL;
+  if (census) {
+    need(m7_supported_raster(stream->codecpar->width, stream->codecpar->height),
+         "supported M7 census raster");
+    need(length_size == 4, "M7 census requires four-byte hvcC access units");
+    const AVPacketSideData *config = av_packet_side_data_get(
+        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_DOVI_CONF);
+    need(config && config->size >= sizeof(AVDOVIDecoderConfigurationRecord),
+         "declared M7 source Dolby Vision configuration");
+    const AVDOVIDecoderConfigurationRecord *cfg = (const void *)config->data;
+    need(cfg->dv_profile == 7 && cfg->bl_present_flag && cfg->el_present_flag && cfg->rpu_present_flag,
+         "declared M7 Profile 7 dual-layer source");
+    int output_fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    need(output_fd >= 0, "exclusive M7 census file");
+    census_output = fdopen(output_fd, "wb");
+    need(census_output != NULL, "M7 census output stream");
+  } else if (argc == 5) {
     rpu_timeline = fopen(argv[4], "wx");
     need(rpu_timeline != NULL, "exclusive RPU timeline sidecar");
     need(fprintf(rpu_timeline, "# %d/%d\n", stream->time_base.num,
@@ -456,7 +544,34 @@ int main(int argc, char **argv) {
   while ((ret = av_read_frame(input, packet)) >= 0) {
     if (packet->stream_index == index) {
       need(!(packet->flags & AV_PKT_FLAG_CORRUPT), "corrupt demux packet");
+      if (census)
+        need(packet->size > 0 && packet->size <= M7_TITLE_MAX_PACKET_BYTES,
+             "bounded positive M7 selected video packet size");
+      const uint64_t previous_frames = stats.frames;
       observe_unit(packet, length_size);
+      // Each packet in the M7 rate numerator must supply its own picture.
+      need(!census || stats.frames == previous_frames + 1,
+           "one admitted display picture per M7 selected video packet");
+    } else if (segment_endpoint) {
+      // A lost cluster takes every track's blocks with it, so it leaves a
+      // gap here even where the video has already ended. A gap of up to one
+      // frame is timestamp rounding (DTS frames are not whole milliseconds).
+      struct audio_timing *a = &audio[packet->stream_index];
+      bool timed = packet->pts != AV_NOPTS_VALUE && packet->duration > 0 &&
+                   packet->pts <= INT64_MAX - packet->duration;
+      if (!a->seen) {
+        *a = (struct audio_timing){.first = packet->pts, .end = 0, .seen = true,
+                                   .joined = timed};
+      } else if (a->joined) {
+        a->joined = timed && packet->pts >= a->end - 1 &&
+                    packet->pts - a->end <= a->longest;
+      }
+      if (a->joined) {
+        a->before_last = a->longest;
+        if (packet->duration > a->longest) a->longest = packet->duration;
+        a->last = packet->duration;
+        a->end = packet->pts + packet->duration;
+      }
     }
     av_packet_unref(packet);
   }
@@ -467,11 +582,14 @@ int main(int argc, char **argv) {
   // Pictures leave the decoder in presentation order; prove that order is
   // contiguous, allowing one source tick of packet-clock rounding per step.
   qsort(times, stats.frames, sizeof(*times), by_pts);
-  int64_t first_pts = times[0].pts, last_end = times[0].pts;
+  int64_t first_pts = times[0].pts, last_end = times[0].pts, max_end = times[0].pts;
   for (uint64_t i = 0; i < stats.frames; i++) {
     need(i == 0 || (times[i].pts >= last_end - 1 && times[i].pts <= last_end + 1),
          "contiguous decoded title coverage");
+    need(!census || i == 0 || times[i].pts > times[i - 1].pts,
+         "unique M7 title presentation time");
     last_end = times[i].pts + times[i].duration;
+    if (last_end > max_end) max_end = last_end;
   }
   need(stream->start_time != AV_NOPTS_VALUE && first_pts == stream->start_time &&
        last_end < INT64_MAX, "observed declared video origin");
@@ -487,7 +605,6 @@ int main(int argc, char **argv) {
          "complete selected video duration");
     endpoint_known = true;
   }
-  const AVDictionaryEntry *duration = av_dict_get(stream->metadata, "DURATION", NULL, 0);
   if (duration) {
     int64_t duration_us;
     need(av_parse_time(&duration_us, duration->value, 1) >= 0 && duration_us > 0,
@@ -501,7 +618,45 @@ int main(int argc, char **argv) {
          "complete selected video duration tag");
     endpoint_known = true;
   }
+  if (segment_endpoint) {
+    // The Segment's declared byte span must be the whole source, so no byte
+    // of it is missing, and the video or an unbroken audio stream must reach
+    // its declared duration, so the demuxer did not stop or resynchronise
+    // past a lost tail (matroskadec drops a damaged cluster without an
+    // error). The video itself may end earlier, as authored. Subtitle
+    // durations are display times, so they are not counted. The Segment Info duration is
+    // a timestamp endpoint like the DURATION tag, and comes from the header
+    // alone, since no stream analysis pass runs. Every track shares the
+    // Segment's TimestampScale time base, the rounding allowed here.
+    int64_t source_size = avio_size(input->pb);
+    need(declared_segment_end > 0 && source_size == declared_segment_end,
+         "complete declared Matroska segment");
+    need(input->duration > 0 && input->duration != AV_NOPTS_VALUE,
+         "declared Matroska segment duration");
+    // An audio stream carries the tail only if it joined the video (began
+    // before the video ended), every packet joined the one before, and its
+    // last packet is no longer than the ones before it: one damaged block
+    // duration cannot stand in for the lost tail.
+    int64_t tail = last_end;
+    AVRational tail_time_base = stream->time_base;
+    for (unsigned i = 0; i < input->nb_streams; i++) {
+      const struct audio_timing *a = &audio[i];
+      AVRational time_base = input->streams[i]->time_base;
+      if (!a->seen || !a->joined || a->before_last <= 0 || a->last > a->before_last ||
+          av_compare_ts(a->first, time_base, last_end, stream->time_base) > 0)
+        continue;
+      if (av_compare_ts(a->end, time_base, tail, tail_time_base) > 0) {
+        tail = a->end;
+        tail_time_base = time_base;
+      }
+    }
+    need(tail < INT64_MAX &&
+         av_compare_ts(tail + 1, tail_time_base, input->duration, AV_TIME_BASE_Q) >= 0,
+         "Matroska segment tail reached");
+    endpoint_known = true;
+  }
   need(endpoint_known, "independent complete selected-video endpoint unavailable");
+  if (census_output) m7_title_write_windows(census_output, stream, index, first_pts, max_end);
   // `decoded_frames` keeps its schema-1 name: it counts the pictures the
   // decoder would output, established here without decoding them.
   printf("{\"schema\":1,\"complete\":true,\"decoded_frames\":%"PRIu64

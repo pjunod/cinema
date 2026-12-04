@@ -256,7 +256,7 @@ function fullOpenHarness() {
     shippedSource("playbackSeekPublishedRangeMs"),
     shippedSource("playbackSeekBufferCovers"),
     shippedSource("naturalBoundaryQualityCandidate"),
-    shippedSource("seekTo"), shippedSource("switchAudio"), shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("burnSub"),
+    shippedSource("seekTo"), shippedSource("switchAudio"), shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"), shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),
     shippedSource("offsetLabel"), shippedSource("setSync"),
     shippedSource("playerWantsPlayback"), transportTelemetrySources(),shippedSource("resumeQualityBoundary"),shippedSource("togglePlay"),
     shippedSource("playerInputSurface"), shippedSource("watchRouteInput"),
@@ -302,7 +302,7 @@ test("native default subtitle waits for track registration without reopening",as
   const build=new PlaybackContextFunction("video","player",[
     "let PLAYER=player;const document={getElementById:()=>video};",
     "function pbSyncSubIcon(){}function nativeHlsSubtitleOrdinal(){return 0;}",
-    shippedSource("clearSubs"),shippedSource("attachPlaybackSubtitle"),
+    shippedSource("clearSubs"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),
     "return {attach:()=>attachPlaybackSubtitle(video,player,0),clear:()=>clearSubs(video),replace(){player.mediaAttachment={};}};",
   ].join("\n"));
   const h=build(v,p);
@@ -1323,7 +1323,7 @@ async function main() {
       // retained branch reads the staged-successor slot before Apply.
       shippedSource("preparedState"),
       shippedSource("setQuality"),shippedSource("setSync"),
-      shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("burnSub"),shippedSource("switchAudio"),
+      shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),shippedSource("switchAudio"),shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"),
       // A directed change settles a promise chain rather than reopening
       // inline, so the harness hands back a form the cases can await.
       "async function qualityMenuPick(q){setQuality(q);for(let turn=0;turn<6;turn+=1)await Promise.resolve();if(retainedQualityChange(PLAYER))applyQualityWithRestart();}",
@@ -4321,7 +4321,7 @@ async function main() {
         "function endWait(){}function pbSyncSubIcon(){}function subNeedsBurn(s){return !!s?.burn;}",
         "function restartPendingPlaybackOpen(){return false;}function burnSub(){throw Error('unexpected subtitle burn');}",
         shippedSource("clearSubs"),shippedSource("rememberPlaybackSelection"),
-        shippedSource("nativeHlsSubtitleOrdinal"),shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),
+        shippedSource("nativeHlsSubtitleOrdinal"),shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),
         shippedSource("playbackAttemptTerminallyStopped"),shippedSource("hlsStartupCurrent"),
         shippedSource("hlsStartupIncomplete"),shippedSource("hlsStartupEpisode"),
         shippedSource("wireHlsObservers"),shippedSource("onHlsError"),
@@ -4612,7 +4612,8 @@ async function main() {
         directedChange:{intentGeneration:0,tappedAt:0,settled:false,
           autoMove:{from:720,to:480,candidateId:requested,previousCandidateId:previous}}}));
       const selection=h.selection(),intent=h.intent(),change=p.directedChange,attachment=p.mediaAttachment;
-      h.handle({...prepareAction(),effective_selection:{...PREPARE_FIXTURE.effective_selection,
+      h.handle({...prepareAction(),playlist_url:`/api/v1/hls/${PREPARE_SESSION}/master.m3u8`,
+        effective_selection:{...PREPARE_FIXTURE.effective_selection,
         candidate_id:requested,height:480}});
       const staged=h.instances[0];
       staged.events.manifest();h.spare.ranges=[[0,30]];staged.events.append();h.provePrepared(false);
@@ -7493,7 +7494,7 @@ async function vendoredHlsStartupTests(){
         shippedSource("streamFailureResponseBodyNow"),shippedSource("streamFailureResponseBody"),
         shippedSource("observeStreamFailureResponse"),
         shippedSource("createHlsStartupLoader"),
-        nextEpisodeCancellationSources(),shippedSource("supersedePlaybackControlIntent"),shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),
+        nextEpisodeCancellationSources(),shippedSource("supersedePlaybackControlIntent"),shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),
         shippedSource("scheduleHlsNetworkRetry"),
         "const Loader=createHlsStartupLoader(StockLoader,episode);const loader=new Loader({xhrSetup});",
         "loader.load({type:'manifest',url:'/delayed/index.m3u8',responseType:'text'},",
@@ -8452,7 +8453,7 @@ test("paused subtitle selection projects ordinal zero and Off immediately", asyn
     "function supersedePlaybackControlIntent(){}function notifyPlaybackControl(){}function restartPendingPlaybackOpen(){return false;}function nativeHlsSubtitleOrdinal(){return 0;}",
     "function playbackOwnsAttachedMedia(){return false;}function esc(s){return String(s);}function fmtMbps(){return '';}function fmtSize(){return '';}function fmtDur(){return '';}",
     "function audioFactLabel(t){return t.title;}function subFactLabel(t){return t.title;}function langName(){return 'English';}",
-    ...["setSub","attachPlaybackSubtitle","clearSubs","rememberPlaybackSelection","pbSyncSubIcon","watchCurrentFile",
+    ...["setSub","attachPlaybackSubtitle","renderPlaybackVtt","clearSubs","rememberPlaybackSelection","pbSyncSubIcon","watchCurrentFile",
       "watchSelectedAudio","watchSelectedSub","watchTrackChip","watchFoldButton","watchTrackRow",
       "watchDeliveryRow","watchLedgerHtml","watchBindLedger","watchRenderLedger","watchFolds","watchRenderSubtitleGeneration","watchCanGenerateSubtitles","watchGenerationAction","watchTranslationAction"].map(shippedSource),
     "return {setSub,video,player:PLAYER,ledger,band,ccOn:()=>ccOn};",

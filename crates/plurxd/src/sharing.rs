@@ -749,7 +749,7 @@ impl SharingManager {
         let mut span = UnknownSpan::default();
         let mut wake = ListenerWake::new(
             state.cluster.subscribe_authority(),
-            Box::new(|| state.applied.sharing_watch(LISTENER_WATCH)),
+            Box::new(|| state.cluster.watch(LISTENER_WATCH)),
         );
         loop {
             if let Ok((pin, expiry)) = identity.status() {
@@ -1143,6 +1143,83 @@ struct PeerEndpointManifest {
     endpoints: Vec<plurx_core::sharing::Endpoint>,
 }
 impl SharingManager {
+    /// The end outbox: tell the Source that an import deleted here has ended.
+    /// A `disabled` import that still holds its grant id has not been
+    /// delivered yet; success, an already ended grant or a definitive
+    /// credential refusal settles it. A Source that does not advertise
+    /// [`crate::sharing_client::GRANT_END_FEATURE`] keeps it pending.
+    /// Run the claim loop's next pass now (for example to deliver an end).
+    pub(crate) fn wake_claims(&self) {
+        self.wake.claims.notify_one();
+    }
+    pub(crate) async fn deliver_import_end(
+        &self,
+        state: &AppState,
+        import: plurx_core::sharing::StoredImport,
+    ) -> Result<bool, crate::sharing_client::PeerError> {
+        use crate::sharing_client::{PeerConnection, PeerError, GRANT_END_FEATURE};
+        use plurx_core::{secrets::SharingSecretPurpose, sharing::SharingIdentity};
+        let Some(grant) = import.summary.remote_grant_id else {
+            return Ok(true);
+        };
+        if import.summary.state != "disabled" {
+            return Ok(false);
+        }
+        let local = state
+            .store
+            .sharing_identity(clock_ms())
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = ImportCredential::open(self, local.server_id, &import)
+            .map_err(|_| PeerError::Unavailable)?;
+        let source = SharingIdentity {
+            server_id: import.summary.source_server_id,
+            catalogue_epoch: import.summary.catalogue_epoch,
+            created_at_ms: 0,
+        };
+        let (mut peer, identity) =
+            PeerConnection::verified(self, &import.summary.endpoints, &source).await?;
+        if !identity.supports(GRANT_END_FEATURE) {
+            return Ok(false);
+        }
+        // A rotation interrupted by the delete may have moved the Source to
+        // the replacement credential: offer both. Only when the pinned,
+        // identity-verified Source refuses every credential this server holds
+        // is the grant gone there.
+        let mut offered = vec![credentials.credential];
+        if let Some(sealed) = state
+            .store
+            .sharing_import_end_rotation(import.summary.id)
+            .await
+            .map_err(|_| PeerError::Unavailable)?
+        {
+            let clear = self
+                .key
+                .open_sharing(
+                    SharingSecretPurpose::Rotation,
+                    local.server_id,
+                    import.summary.id,
+                    &sealed,
+                )
+                .map_err(|_| PeerError::Unavailable)?;
+            let replacement: ImportCredential =
+                serde_json::from_str(clear.expose()).map_err(|_| PeerError::InvalidResponse)?;
+            offered.push(replacement.credential);
+        }
+        for credential in &offered {
+            match peer.end_grant(credential).await {
+                Ok(_) => break,
+                Err(PeerError::Authentication) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        state
+            .store
+            .settle_share_import_end(import.summary.id, grant)
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        Ok(true)
+    }
     pub(crate) async fn refresh_active_import(
         &self,
         state: &AppState,
@@ -1176,6 +1253,30 @@ impl SharingManager {
             || grant.protocol_min > grant.protocol_max
         {
             return Err(PeerError::ProtocolUnsupported);
+        }
+        if matches!(grant.state.as_str(), "revoked" | "disabled") {
+            // An authenticated, identity-matched answer that the grant ended:
+            // the Source ended this share. Only the lifecycle CAS winner
+            // writes the activity entry, so cluster nodes record it once.
+            if state
+                .store
+                .end_share_import_by_source(
+                    import.summary.id,
+                    import.summary.lifecycle_generation,
+                    clock_ms(),
+                )
+                .await
+                .map_err(|_| PeerError::Unavailable)?
+                == MutationOutcome::Applied
+            {
+                tracing::info!(
+                    target: "plurx::sharing",
+                    import_id = %import.summary.id,
+                    "{} stopped sharing with you; its libraries were removed from this server",
+                    import.summary.source_name
+                );
+            }
+            return Ok(());
         }
         if grant.state != "active" {
             return Err(PeerError::Unavailable);
@@ -1457,15 +1558,24 @@ impl SharingManager {
         // its predecessor's backoff.
         let mut retry =
             std::collections::HashMap::<uuid::Uuid, (u32, tokio::time::Instant, i64)>::new();
+        // When the end of each deleted import is next offered to its Source.
+        let mut end_due = std::collections::HashMap::<uuid::Uuid, tokio::time::Instant>::new();
         loop {
             if shutdown.is_cancelled() {
                 return;
             }
             // Known only after a pass that read the imports; otherwise the
             // loop sleeps the bounded poll, never on a stale schedule.
+            let idle_watch = state.cluster.watch(&["settings", "sharing_imports"]);
+            let mut known_empty = false;
             let mut next_due = None;
-            if matches!(loop_enabled(&state.applied).await, Ok(true)) {
+            let enabled = loop_enabled(&state.applied).await;
+            if matches!(enabled, Ok(false)) {
+                known_empty = true;
+            }
+            if matches!(enabled, Ok(true)) {
                 if let Ok(imports) = state.store.sharing_imports().await {
+                    known_empty = imports.is_empty();
                     self.status
                         .write()
                         .expect("sharing status lock")
@@ -1489,6 +1599,12 @@ impl SharingManager {
                                 )
                         })
                     });
+                    let ends: Vec<uuid::Uuid> = imports
+                        .iter()
+                        .filter(|i| i.state == "disabled" && i.remote_grant_id.is_some())
+                        .map(|i| i.id)
+                        .collect();
+                    end_due.retain(|id, _| ends.contains(id));
                     let mut requests = FuturesUnordered::new();
                     let state = &state;
                     let manager = &self;
@@ -1575,8 +1691,39 @@ impl SharingManager {
                             }
                         }
                     }
+                    // At most four ends per pass, so unreachable Sources cannot
+                    // hold the claim loop for long; the rest wait their turn.
+                    let due_now: Vec<_> = ends
+                        .into_iter()
+                        .filter(|id| {
+                            end_due
+                                .get(id)
+                                .is_none_or(|due| *due <= tokio::time::Instant::now())
+                        })
+                        .take(4)
+                        .collect();
+                    for id in due_now {
+                        let now = tokio::time::Instant::now();
+                        if end_due.get(&id).is_some_and(|due| *due > now) {
+                            continue;
+                        }
+                        end_due.insert(id, now + ENDED_IMPORT_RETRY);
+                        if let Ok(Some(import)) = state.store.sharing_import(id).await {
+                            if let Err(error) = manager.deliver_import_end(state, import).await {
+                                tracing::debug!(import_id = %id, code = crate::http::sharing::peer_error_code(&error), "ended share not yet delivered to its source; retrying");
+                            }
+                        }
+                    }
                     next_due = retry.values().map(|(_, due, _)| *due).min();
                 }
+            }
+            if known_empty && idle_watch.unchanged() {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = idle_watch.changed() => {},
+                    () = self.wake.claims.notified() => {},
+                }
+                continue;
             }
             if !self.claims_idle(next_due, &shutdown).await {
                 return;
@@ -1600,6 +1747,9 @@ impl SharingManager {
         }
     }
 }
+/// How often a deleted import's end is offered again to an unreachable or
+/// not yet upgraded Source.
+const ENDED_IMPORT_RETRY: Duration = Duration::from_secs(300);
 /// How long an import waits after a pass before it is looked at again.
 /// Failures back off from 10 s to a 60 s ceiling, jittered so the fleet does
 /// not retry a lost peer in step. A claim still in flight is followed every
@@ -1849,14 +1999,19 @@ impl CatalogueAdmission {
     ) -> Result<CataloguePermit, crate::sharing_client::PeerError> {
         // Reserve the import first; cancellation and every early refusal drop it.
         let mut imports = self.imports.lock().expect("catalogue admission");
+        // A read already in flight for this import (or a full global pool)
+        // is a short local wait, typed as one, never a refusal.
+        let busy = || crate::sharing_client::PeerError::Busy {
+            retry_after_secs: 1,
+        };
         if imports.contains(&import) {
-            return Err(crate::sharing_client::PeerError::Rejected(
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-            ));
+            return Err(busy());
         }
-        let global = self.global.clone().try_acquire_owned().map_err(|_| {
-            crate::sharing_client::PeerError::Rejected(axum::http::StatusCode::TOO_MANY_REQUESTS)
-        })?;
+        let global = self
+            .global
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy())?;
         imports.insert(import);
         drop(imports);
         Ok(CataloguePermit {
@@ -1876,6 +2031,10 @@ pub(crate) enum CatalogueRead {
         q: String,
         cursor: Option<String>,
         limit: usize,
+        /// Root-list order. Used only with a Source that advertises browse
+        /// v2; any other Source answers in title order, which the reply
+        /// shows by carrying no `total`.
+        sort: plurx_core::sharing_catalogue::CatalogueSort,
     },
     Batch(plurx_core::sharing_catalogue::MetadataBatch),
     Item(plurx_core::sharing::SourceId),
@@ -2088,16 +2247,18 @@ impl SharingManager {
         crate::sharing_client::PeerError,
     > {
         use crate::sharing_client::PeerError;
-        tokio::time::timeout(Duration::from_secs(15), async {
+        // The decision's 15 s budget, owned by the wait so a late cut-off
+        // after a typed wait still answers "busy", not "unavailable".
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        honour_peer_wait(deadline, || async {
             let _permit = self.catalogue_admission.acquire(reference.item.import_id)?;
             let (summary, credentials, mut peer) =
                 self.assigned_file_peer(state, user, reference).await?;
             let reply = peer.file_decision(&credentials.credential, request).await?;
             self.ensure_current(state, &summary).await?;
-            Ok((summary, reply))
+            Ok::<_, PeerError>((summary, reply))
         })
         .await
-        .map_err(|_| PeerError::Unavailable)?
     }
 
     /// A fresh pinned read of one closed pre-session file asset (subtitle
@@ -2497,13 +2658,14 @@ impl SharingManager {
             created_at_ms: 0,
         };
         let verify_started = std::time::Instant::now();
-        let (mut peer, _) = PeerConnection::verified(self, &import.summary.endpoints, &expected)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
+        let (mut peer, identity) =
+            PeerConnection::verified(self, &import.summary.endpoints, &expected)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(phase = "catalogue_verify", %import_id, ?error,
                     elapsed_ms = verify_started.elapsed().as_millis() as u64,
                     "shared catalogue peer verification failed");
-            })?;
+                })?;
         self.ensure_current(state, &import.summary).await?;
         let request_started = std::time::Instant::now();
         let mut reply = async {
@@ -2519,14 +2681,21 @@ impl SharingManager {
                     q,
                     cursor,
                     limit,
+                    sort,
                 } => CatalogueReply::Page(
                     peer.catalogue_page(
                         &credentials.credential,
                         &library,
                         parent.as_ref(),
-                        &q,
-                        cursor.as_deref(),
-                        limit,
+                        crate::sharing_client::PageQuery {
+                            q: &q,
+                            cursor: cursor.as_deref(),
+                            limit,
+                            browse: (parent.is_none()
+                                && identity
+                                    .supports(crate::sharing_client::CATALOGUE_BROWSE_FEATURE))
+                            .then_some(sort),
+                        },
                     )
                     .await?,
                 ),
@@ -2697,6 +2866,178 @@ mod catalogue_admission_tests {
                 .acquire(ids[0])
                 .expect("synthetic catalogue fixture"),
         );
+    }
+}
+
+#[cfg(test)]
+mod peer_wait_tests {
+    use super::*;
+    use crate::sharing_client::PeerError;
+
+    /// Regression (M4 Air, 2026-11-23 16:06:36Z, 'Avatar'): a shared decision
+    /// read met a typed busy answer and the viewer was told the host "could
+    /// not determine how to play this file". A wait that fits the read's
+    /// budget is waited out and the same read asked again.
+    #[tokio::test(start_paused = true)]
+    async fn a_typed_wait_inside_the_budget_is_waited_out_and_asked_again() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let answer = honour_peer_wait(start + Duration::from_secs(15), || async {
+            match attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 | 1 => Err(PeerError::Busy {
+                    retry_after_secs: 2,
+                }),
+                _ => Ok("decision"),
+            }
+        })
+        .await;
+        assert!(matches!(answer, Ok("decision")), "{answer:?}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        // The Source's 2 s, then doubled, each with under half a second of
+        // jitter: 6 s and less than 7 s in all.
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(6) && elapsed < Duration::from_secs(7),
+            "{elapsed:?}"
+        );
+    }
+
+    /// Review follow-up: a host that stays busy is asked three times at most,
+    /// never every second until the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_stays_busy_is_asked_three_times_at_most() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let answer = honour_peer_wait(start + Duration::from_secs(60), || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<(), _>(PeerError::Busy {
+                retry_after_secs: 1,
+            })
+        })
+        .await;
+        assert!(matches!(
+            answer,
+            Err(PeerError::Busy {
+                retry_after_secs: 1
+            })
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// Review follow-up: the decision read is the one that waits. Removing the
+    /// wait from it must fail a test, not leave every test green.
+    #[test]
+    fn the_shared_decision_read_waits_out_a_busy_host() {
+        let source = include_str!("sharing.rs");
+        let start = source
+            .find("pub async fn read_file_decision(")
+            .expect("decision read");
+        let body = &source[start..];
+        let body = &body[..body.find("\n    }\n").expect("decision read end")];
+        let wait = body
+            .find("honour_peer_wait(deadline,")
+            .expect("the decision read waits");
+        let admission = body
+            .find("self.catalogue_admission.acquire(")
+            .expect("admission is taken");
+        let decision = body.find(".file_decision(").expect("the Source is asked");
+        assert!(
+            wait < admission && admission < decision,
+            "each attempt takes its own admission and asks the Source inside the wait"
+        );
+        assert!(
+            !body.contains("tokio::time::timeout("),
+            "the wait owns the deadline"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_past_the_budget_and_every_refusal_come_back_as_they_came() {
+        let start = tokio::time::Instant::now();
+        let busy = honour_peer_wait(start + Duration::from_secs(3), || async {
+            Err::<(), _>(PeerError::Busy {
+                retry_after_secs: 5,
+            })
+        })
+        .await;
+        assert!(matches!(
+            busy,
+            Err(PeerError::Busy {
+                retry_after_secs: 5
+            })
+        ));
+        assert_eq!(
+            start.elapsed(),
+            Duration::ZERO,
+            "a wait that cannot fit is not slept"
+        );
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let refused = honour_peer_wait(start + Duration::from_secs(15), || async {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<(), _>(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))
+        })
+        .await;
+        assert!(matches!(
+            refused,
+            Err(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))
+        ));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Review follow-up: a read the deadline cuts off after a typed wait is
+    /// that wait, so the viewer is still told "retry shortly".
+    #[tokio::test(start_paused = true)]
+    async fn a_read_cut_off_after_a_wait_reports_the_wait_not_a_timeout() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let start = tokio::time::Instant::now();
+        let answer = honour_peer_wait(start + Duration::from_secs(15), || async {
+            match attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    Err::<(), _>(PeerError::Busy {
+                        retry_after_secs: 1,
+                    })
+                }
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert!(
+            matches!(
+                answer,
+                Err(PeerError::Busy {
+                    retry_after_secs: 1
+                })
+            ),
+            "{answer:?}"
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(15));
+        let never = honour_peer_wait(start + Duration::from_secs(20), || async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok::<(), PeerError>(())
+        })
+        .await;
+        assert!(
+            matches!(never, Err(PeerError::Unavailable)),
+            "a plain timeout stays one"
+        );
+    }
+
+    /// The receiver's own one-read-per-import admission is a typed wait too.
+    #[test]
+    fn a_busy_catalogue_admission_is_a_typed_wait() {
+        let admission = Arc::new(CatalogueAdmission::default());
+        let import = uuid::Uuid::new_v4();
+        let _held = admission.acquire(import).expect("first read");
+        assert!(matches!(
+            admission.acquire(import),
+            Err(PeerError::Busy {
+                retry_after_secs: 1
+            })
+        ));
     }
 }
 
@@ -3009,6 +3350,7 @@ mod catalogue_cache_tests {
             );
         }
         let page = |q: &str, cursor: Option<String>| CatalogueRead::Page {
+            sort: Default::default(),
             library: plurx_core::sharing::SourceId::parse("1").expect("ID"),
             parent: None,
             q: q.into(),
@@ -3407,4 +3749,55 @@ mod loop_pacing_tests {
         assert!(!manager.listener_idle(&shutdown).await);
         assert!(!manager.claims_idle(None, &shutdown).await);
     }
+}
+
+/// Honour a typed peer wait inside a read's own deadline, which this owns: a
+/// `Busy` answer (the Source's or ingress's 429 with Retry-After, or this
+/// receiver's own catalogue admission) is waited out and the same read asked
+/// again while the wake still fits before `deadline`; each attempt is bounded
+/// by the same deadline. A read the deadline cuts off after a wait reports
+/// that wait, never a bare timeout, so the caller can still answer the viewer
+/// "retry shortly". Every other answer comes back as it came.
+pub(crate) async fn honour_peer_wait<T, Read, Reading>(
+    deadline: tokio::time::Instant,
+    mut read: Read,
+) -> Result<T, crate::sharing_client::PeerError>
+where
+    Read: FnMut() -> Reading,
+    Reading: std::future::Future<Output = Result<T, crate::sharing_client::PeerError>>,
+{
+    use crate::sharing_client::PeerError;
+    let mut waited = None;
+    for attempt in 0..PEER_WAIT_ATTEMPTS {
+        let answer = match tokio::time::timeout_at(deadline, read()).await {
+            Ok(answer) => answer,
+            // A hung read after a wait is reported as that wait: busy is
+            // still the honest advice ("try again shortly").
+            Err(_) => return Err(waited.unwrap_or(PeerError::Unavailable)),
+        };
+        match answer {
+            Err(PeerError::Busy { retry_after_secs }) if attempt + 1 < PEER_WAIT_ATTEMPTS => {
+                let busy = PeerError::Busy { retry_after_secs };
+                // The Source's wait, doubled per attempt, plus jitter so
+                // viewers that met the same busy answer do not return in step.
+                let wait =
+                    Duration::from_secs(retry_after_secs.max(1) << attempt) + peer_wait_jitter();
+                let wake = tokio::time::Instant::now() + wait;
+                if wake >= deadline {
+                    return Err(busy);
+                }
+                waited = Some(busy);
+                tokio::time::sleep_until(wake).await;
+            }
+            answer => return answer,
+        }
+    }
+    Err(waited.unwrap_or(PeerError::Unavailable))
+}
+
+/// A busy read is asked at most this many times in all, inside its deadline.
+const PEER_WAIT_ATTEMPTS: u32 = 3;
+/// Up to half a second, so viewers that met one busy answer spread out.
+fn peer_wait_jitter() -> Duration {
+    Duration::from_millis((uuid::Uuid::new_v4().as_u128() % 500) as u64)
 }

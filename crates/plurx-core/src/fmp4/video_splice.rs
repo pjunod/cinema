@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-pub use super::video_splice_format::{SpliceBoundary, SpliceVideoFormat, SpliceVideoRendition};
+pub use super::video_splice_format::{
+    CopyStaticMetadata, SpliceBoundary, SpliceVideoFormat, SpliceVideoRendition,
+};
 
 use super::{
     be_u32, build_moof, children, malformed, parse_moof, peek_box, Fmp4Error, Fragment, Plan,
@@ -40,12 +42,32 @@ pub struct VerifiedCopyPictureClock {
 /// A copy reader has proved the first retained pictures and their exact
 /// source-to-copy translation. The renderer supplies its own held-source
 /// origin and cadence when it needs to turn these timestamps into frames.
+#[derive(Debug, Clone)]
 pub struct CopiedPictureClock {
     source_pts: Vec<i64>,
     ticks: (u32, u32),
     first_decode_offset: i128,
     steady_offset: i128,
     scale: i128,
+    cra: Option<CopyCraOpening>,
+}
+
+/// Random-access startup evidence. The leading pictures stay in the ordinary
+/// copy and in the source ordinal accounting, but a fresh CRA decoder skips
+/// them before presenting this picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyCraOpening {
+    pub presentation_ticks: u64,
+    pub timescale: u32,
+    pub rasl_pictures: usize,
+}
+
+/// The frozen film origin and the proved presentation position for a fresh
+/// nonzero Resume. The raw opening still includes the suppressed RASL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedCraResume {
+    pub binding: VerifiedCopyPictureClock,
+    pub media_position_us: u64,
 }
 
 /// Match an initial closed copy fragment against a bounded SHA-256 clock from
@@ -76,6 +98,74 @@ pub fn observe_copy_picture_clock(
     init: &super::Init,
     observations: &[crate::segplan::packet_clock::SourcePictureObservation],
 ) -> Result<CopiedPictureClock, Fmp4Error> {
+    observe_copy_pictures(fragment, init, observations, ClockAnchor::Decode)
+}
+
+/// Observe an initial native Resume fragment. This additionally identifies a
+/// CRA with a proved RASL leading run. A caller still needs source-grid, seek
+/// and audio timing evidence before it can publish a split at that opening.
+pub fn observe_native_resume_copy_picture_clock(
+    fragment: &Fragment,
+    init: &super::Init,
+    observations: &[crate::segplan::packet_clock::SourcePictureObservation],
+) -> Result<CopiedPictureClock, Fmp4Error> {
+    observe_copy_pictures(fragment, init, observations, ClockAnchor::NativeResume)
+}
+
+/// Tie the source clock and both output tracks to the same first fragment
+/// before using a CRA opening to choose a fresh Resume contract.
+pub fn qualify_native_cra_resume(
+    fragment: &Fragment,
+    init: &super::Init,
+    observations: &[crate::segplan::packet_clock::SourcePictureObservation],
+    source_origin: crate::transcode::dv_processing::DvSourceOrigin,
+    grid: crate::transcode::VodFrameGrid,
+    source_video_index: u32,
+    requested_us: u64,
+) -> Result<(CopiedPictureClock, VerifiedCraResume), Fmp4Error> {
+    let clock = observe_native_resume_copy_picture_clock(fragment, init, observations)?;
+    let resume = clock.qualify_cra_resume(
+        fragment,
+        init,
+        source_origin,
+        grid,
+        source_video_index,
+        requested_us,
+    )?;
+    Ok((clock, resume))
+}
+
+/// [`observe_copy_picture_clock`] for a caller that only times samples and
+/// splices nothing, so the copy may open on leading pictures (an open-GOP
+/// seek): each sample is still proved by its own hash and decode position.
+/// The translation is measured on presentation times, because a source
+/// whose container stores none may report leading pictures at one decode
+/// time (Matroska), while their presentation times stay exact.
+pub fn observe_copy_picture_timing(
+    fragment: &Fragment,
+    init: &super::Init,
+    observations: &[crate::segplan::packet_clock::SourcePictureObservation],
+) -> Result<CopiedPictureClock, Fmp4Error> {
+    observe_copy_pictures(fragment, init, observations, ClockAnchor::Presentation)
+}
+
+/// Which source time a clock's translation is measured on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockAnchor {
+    /// Decode times, strictly increasing: a splice continues the decode clock.
+    Decode,
+    /// Decode clock with a proved initial CRA and its associated RASL run.
+    NativeResume,
+    /// Presentation times: a sample's message follows the picture it shows.
+    Presentation,
+}
+
+fn observe_copy_pictures(
+    fragment: &Fragment,
+    init: &super::Init,
+    observations: &[crate::segplan::packet_clock::SourcePictureObservation],
+    anchor: ClockAnchor,
+) -> Result<CopiedPictureClock, Fmp4Error> {
     let input = init
         .video()
         .filter(|video| {
@@ -84,9 +174,16 @@ pub fn observe_copy_picture_clock(
                 && video.timescale != 0
         })
         .ok_or_else(|| unsupported("copy picture clock requires four-byte HEVC framing"))?;
-    if !super::classify(fragment, init).is_clean() {
-        return Err(unsupported("copy picture clock requires a clean opening"));
-    }
+    let require_cra = if anchor == ClockAnchor::Presentation {
+        false
+    } else {
+        let cut = super::classify(fragment, init);
+        let require_cra = anchor == ClockAnchor::NativeResume && cut == super::CutClass::Dirty;
+        if !cut.is_clean() && !require_cra {
+            return Err(unsupported("copy picture clock requires a clean opening"));
+        }
+        require_cra
+    };
     let moof = check_fragment_track_boxes(fragment, init.tracks.len())?;
     if parse_moof(&fragment.bytes[..moof.size], moof.header_len, &init.tracks)? != fragment.tracks {
         return malformed("copy picture clock differs from serialized samples");
@@ -112,9 +209,11 @@ pub fn observe_copy_picture_clock(
             && first.time_base_den != 0
             && observations.len() >= 2
             && observations.len() == video.sample_count()
-            && observations
-                .windows(2)
-                .all(|pair| pair[0].dts < pair[1].dts)
+            && observations.windows(2).enumerate().all(|(index, pair)| {
+                pair[0].dts < pair[1].dts
+                    || (pair[0].dts == pair[1].dts
+                        && (anchor == ClockAnchor::Presentation || (require_cra && index == 0)))
+            })
     }) else {
         return Err(unsupported("copy picture clock has an incomplete fragment"));
     };
@@ -125,6 +224,8 @@ pub fn observe_copy_picture_clock(
     let mut first_decode_offset = 0;
     let mut steady = None::<i128>;
     let mut source_pts = Vec::with_capacity(observations.len());
+    let mut cra = None::<CopyCraOpening>;
+    let mut trailing_picture = false;
     for (index, ((sample, bytes), observed)) in fragment
         .samples_with_bytes(input.id)
         .into_iter()
@@ -132,7 +233,7 @@ pub fn observe_copy_picture_clock(
         .enumerate()
     {
         let bytes = bytes.ok_or_else(|| unsupported("copy picture lies outside mdat"))?;
-        let (hash, size) = super::hevc_cbs_base_layer_vcl_identity(bytes)?;
+        let (kind, hash, size) = super::hevc_cbs_base_layer_vcl_picture(bytes)?;
         if observed.sequence != index as u64
             || (observed.time_base_num, observed.time_base_den) != ticks
             || observed.checksum != hash
@@ -147,12 +248,43 @@ pub fn observe_copy_picture_clock(
             .checked_sub(i128::from(dts) * local_scale)
             .ok_or_else(|| unsupported("copy decode clock overflows"))?;
         let pts = i128::from(dts) + i128::from(sample.cto);
+        if require_cra {
+            if index == 0 {
+                if kind != 21 || !sample.is_sync() {
+                    return Err(unsupported("copy Resume requires a CRA opening"));
+                }
+                let presentation_ticks = u64::try_from(pts)
+                    .map_err(|_| unsupported("copy CRA has negative presentation time"))?;
+                cra = Some(CopyCraOpening {
+                    presentation_ticks,
+                    timescale: input.timescale,
+                    rasl_pictures: 0,
+                });
+            } else if let Some(opening) = cra.as_mut() {
+                let cra_ticks = i128::from(opening.presentation_ticks);
+                match kind {
+                    8 | 9 if !trailing_picture && pts < cra_ticks && observed.pts < first.pts => {
+                        opening.rasl_pictures += 1;
+                    }
+                    0..=5 if pts > cra_ticks && observed.pts > first.pts => {
+                        trailing_picture = true;
+                    }
+                    _ => return Err(unsupported("copy CRA has unsupported leading pictures")),
+                }
+            }
+        }
         let present_offset = (i128::from(observed.pts) * source_scale)
             .checked_sub(pts * local_scale)
             .ok_or_else(|| unsupported("copy presentation clock overflows"))?;
-        if decode_offset.abs_diff(present_offset) > u128::from(ticks.1) {
+        if anchor != ClockAnchor::Presentation
+            && decode_offset.abs_diff(present_offset) > u128::from(ticks.1)
+        {
             return Err(unsupported("copy picture composition offset changed"));
         }
+        let decode_offset = match anchor {
+            ClockAnchor::Decode | ClockAnchor::NativeResume => decode_offset,
+            ClockAnchor::Presentation => present_offset,
+        };
 
         // The ordinary MP4 mux can extend the first video sample to align
         // with audio. Keep its actual source PTS. All subsequent samples
@@ -177,18 +309,172 @@ pub fn observe_copy_picture_clock(
     source_pts.sort_unstable();
     let steady_offset =
         steady.ok_or_else(|| unsupported("copy steady timeline was not observed"))?;
+    if require_cra && !cra.is_some_and(|opening| opening.rasl_pictures > 0 && trailing_picture) {
+        return Err(unsupported(
+            "copy CRA witness needs leading and trailing pictures",
+        ));
+    }
     Ok(CopiedPictureClock {
         source_pts,
         ticks,
         first_decode_offset,
         steady_offset,
         scale,
+        cra,
     })
 }
 
+fn public_copy_origin_us(origin_us: i64) -> i128 {
+    // Match the daemon's seconds field and the response's media_origin_ms
+    // conversion, including values just below a float's half-tick boundary.
+    let seconds = origin_us as f64 / 1_000_000.0;
+    i128::from((seconds * 1_000.0).round() as i64) * 1_000
+}
+
 impl CopiedPictureClock {
+    pub fn cra_opening(&self) -> Option<CopyCraOpening> {
+        self.cra
+    }
+
     pub fn source_tick(&self) -> (u32, u32) {
         self.ticks
+    }
+
+    /// Check the actual same-child opening before using its origin to freeze a
+    /// fresh presentation. `fragment` and `init` are the raw input that made
+    /// this witness, before metadata promotion or track projection.
+    fn qualify_cra_resume(
+        &self,
+        fragment: &Fragment,
+        init: &super::Init,
+        source_origin: crate::transcode::dv_processing::DvSourceOrigin,
+        grid: crate::transcode::VodFrameGrid,
+        source_video_index: u32,
+        requested_us: u64,
+    ) -> Result<VerifiedCraResume, Fmp4Error> {
+        let opening = self
+            .cra
+            .ok_or_else(|| unsupported("copy Resume has no CRA opening"))?;
+        let binding = self.bind(source_origin, grid, source_video_index, 0)?;
+        if binding.media_origin_us < 0 {
+            return Err(unsupported("copy Resume has a negative film origin"));
+        }
+        let exact_origin_us = i128::from(binding.media_origin_us);
+        // The player receives the origin as rounded milliseconds, while
+        // the writer and source-grid witness retain microsecond precision.
+        // Refuse a request close enough to a sample edge to disagree.
+        let public_origin_us = public_copy_origin_us(binding.media_origin_us);
+        let requested = i128::from(requested_us);
+        let exact_position_us = requested - exact_origin_us;
+        let public_position_us = requested - public_origin_us;
+        let media_position_us = u64::try_from(public_position_us)
+            .map_err(|_| unsupported("requested Resume precedes the copy origin"))?;
+        let video = init
+            .video()
+            .filter(|video| !video.has_edit_list && video.timescale == opening.timescale)
+            .and_then(|video| fragment.track(video.id))
+            .ok_or_else(|| unsupported("copy Resume has no unedited video track"))?;
+        let mut decode = i128::from(video.base_decode_time);
+        let mut presented = Vec::with_capacity(self.source_pts.len());
+        for (index, sample) in video.samples().enumerate() {
+            if index == 0 || index > opening.rasl_pictures {
+                presented.push((decode + i128::from(sample.cto)) * 1_000_000);
+            }
+            decode += i128::from(sample.duration);
+        }
+        presented.sort_unstable();
+        let film_pts = &self.source_pts[opening.rasl_pictures..];
+        let (origin_num, origin_den) = source_origin.exact();
+        let origin_den = i128::from(origin_den);
+        let source_den = i128::from(self.ticks.1);
+        let requested_source = i128::from(requested_us) * origin_den * source_den
+            + i128::from(origin_num) * 1_000_000 * source_den;
+        let source_index = film_pts
+            .partition_point(|pts| i128::from(*pts) * 1_000_000 * origin_den <= requested_source);
+        let media_index = |position| {
+            let requested_video = position * i128::from(opening.timescale);
+            presented.partition_point(|pts| *pts <= requested_video)
+        };
+        if presented.len() != film_pts.len()
+            || source_index != media_index(exact_position_us)
+            || source_index != media_index(public_position_us)
+            || source_index == 0
+            || source_index == presented.len()
+        {
+            return Err(unsupported(
+                "copy CRA Resume does not select the same displayed picture",
+            ));
+        }
+        if init.tracks.len() != 2 {
+            return Err(unsupported(
+                "copy CRA Resume requires one selected audio track",
+            ));
+        }
+        let audio = init
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Audio)
+            .filter(|track| track.timescale != 0 && !track.has_edit_list)
+            .ok_or_else(|| unsupported("copy CRA Resume has no unedited selected audio"))?;
+        let audio_samples = fragment
+            .track(audio.id)
+            .ok_or_else(|| unsupported("copy CRA Resume has no audio fragment"))?;
+        let mut samples = audio_samples.samples();
+        let first = samples
+            .next()
+            .filter(|sample| sample.duration != 0 && sample.size != 0 && sample.cto == 0)
+            .ok_or_else(|| unsupported("copy CRA Resume has no audio opening sample"))?;
+        // A freshly encoded AAC frame may include encoder priming. Require
+        // coverage after the first access unit even if the track was copied.
+        let first_usable = i128::from(audio_samples.base_decode_time) + i128::from(first.duration);
+        let after_last = samples
+            .try_fold(first_usable, |end, sample| {
+                (sample.duration != 0 && sample.size != 0 && sample.cto == 0)
+                    .then_some(end + i128::from(sample.duration))
+            })
+            .ok_or_else(|| unsupported("copy CRA Resume has ambiguous audio timing"))?;
+        let audio_extent = first_usable * 1_000_000..after_last * 1_000_000;
+        if [exact_position_us, public_position_us]
+            .into_iter()
+            .any(|position| !audio_extent.contains(&(position * i128::from(audio.timescale))))
+        {
+            return Err(unsupported(
+                "selected audio does not cover the copy CRA Resume",
+            ));
+        }
+        Ok(VerifiedCraResume {
+            binding,
+            media_position_us,
+        })
+    }
+
+    /// The source presentation time, in source ticks, of a sample of the
+    /// same copy process that presents at `media_pts` (video track ticks).
+    ///
+    /// `first_sample` names the observed fragment's first sample, which
+    /// keeps its own observed translation because the mux may stretch it.
+    /// Every other sample uses the steady translation: a copy process shifts
+    /// its timestamps once, so it holds for the whole process as long as the
+    /// caller has checked that its fragments follow one another. Rounded to
+    /// the nearest source tick, at most half a tick from the exact time.
+    pub fn source_pts(&self, media_pts: u64, first_sample: bool) -> Option<i64> {
+        let offset = if first_sample {
+            self.first_decode_offset
+        } else {
+            self.steady_offset
+        };
+        let numerator = i128::from(media_pts)
+            .checked_mul(i128::from(self.ticks.1))?
+            .checked_add(offset)?;
+        // `scale` is the source tick denominator times the track timescale.
+        let denominator =
+            (self.scale / i128::from(self.ticks.1)).checked_mul(i128::from(self.ticks.0))?;
+        if denominator <= 0 {
+            return None;
+        }
+        let rounded = (numerator.checked_mul(2)?.checked_add(denominator)?)
+            .div_euclid(denominator.checked_mul(2)?);
+        i64::try_from(rounded).ok()
     }
 
     pub fn bind(
@@ -757,6 +1043,137 @@ mod tests {
                 media_origin_us: 1_980_667,
             }
         );
+    }
+
+    #[test]
+    fn native_resume_observes_a_real_open_gop_without_reclassifying_the_cut() {
+        use crate::fmp4::{CutClass, FragmentReader, Unit};
+        use crate::segplan::packet_clock::PictureClockParser;
+        use crate::transcode::dv_processing::{DvSourceOrigin, DvTimestamp};
+        use crate::transcode::{VodFrameGrid, VodSourceClock};
+
+        // Capture one ordinary Resume fragment and its same-child VCL
+        // witness. Newer FFmpeg releases can discard the opening RASL during
+        // seek, so a fresh remux would no longer exercise the dirty cut.
+        let mut reader = FragmentReader::new();
+        reader.push(include_bytes!(
+            "../../tests/fixtures/dv-runtime/native-cra-resume.mp4"
+        ));
+        let Some(Unit::Init(init)) = reader.next_unit().expect("init") else {
+            panic!("missing Resume init");
+        };
+        let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fragment") else {
+            panic!("missing Resume fragment");
+        };
+        assert_eq!(super::super::classify(&fragment, &init), CutClass::Dirty);
+        let video = init.video().expect("Resume video");
+        let count = fragment
+            .track(video.id)
+            .expect("Resume samples")
+            .sample_count();
+        let mut parser = PictureClockParser::default();
+        let clock: Vec<_> =
+            include_str!("../../tests/fixtures/dv-runtime/native-cra-resume.framehash")
+                .lines()
+                .filter_map(|line| parser.push_line(line).expect("framehash row"))
+                .collect();
+        assert_eq!(clock.len(), count, "one witness per video sample");
+        let observe =
+            |clock: &[_]| observe_native_resume_copy_picture_clock(&fragment, &init, clock);
+        assert!(observe_copy_picture_clock(&fragment, &init, &clock).is_err());
+        let proved = observe(&clock).expect("same-child CRA and RASL witnesses");
+        let opening = proved.cra_opening().expect("CRA startup evidence");
+        assert_eq!(opening.timescale, video.timescale);
+        assert!(opening.rasl_pictures > 0);
+        let source = DvSourceOrigin::observed_common(
+            DvTimestamp::new(0, 1).expect("zero timestamp"),
+            VodSourceClock::ReportedOrigin(0),
+        )
+        .expect("common source clock");
+        let grid = VodFrameGrid::new(24, 1).expect("24 fps");
+        let binding = proved
+            .bind(source, grid, 0, 1)
+            .expect("source picture grid");
+        assert_eq!(
+            binding.first_source_frame + opening.rasl_pictures as u64,
+            42
+        );
+        let (_, resume) =
+            qualify_native_cra_resume(&fragment, &init, &clock, source, grid, 0, 1_950_000)
+                .expect("both tracks cover the proved CRA Resume position");
+        assert_eq!(resume.binding, binding);
+        assert_eq!(
+            public_copy_origin_us(resume.binding.media_origin_us)
+                + i128::from(resume.media_position_us),
+            1_950_000
+        );
+        assert_eq!(public_copy_origin_us(128_000_500), 128_000_000);
+        assert!(
+            qualify_native_cra_resume(&fragment, &init, &clock, source, grid, 0, 1_712_000)
+                .is_err()
+        );
+        // The public origin rounds up. A seek just past the source picture
+        // boundary would still request the preceding picture in Safari.
+        assert!(
+            qualify_native_cra_resume(&fragment, &init, &clock, source, grid, 0, 1_792_100)
+                .is_err()
+        );
+        assert!(
+            qualify_native_cra_resume(&fragment, &init, &clock, source, grid, 0, 1_792_500).is_ok()
+        );
+
+        let mut changed = clock.clone();
+        changed[1].checksum[0] ^= 1;
+        assert!(observe(&changed).is_err());
+        let mut late_tie = clock.clone();
+        late_tie[2].dts = late_tie[1].dts;
+        assert!(observe(&late_tie).is_err());
+        let mut wrong_pts = clock;
+        wrong_pts[1].pts = wrong_pts[0].pts;
+        assert!(observe(&wrong_pts).is_err());
+    }
+
+    /// Every copied sample maps back to the source picture FFmpeg reported
+    /// for it, the first (stretched) sample included.
+    #[test]
+    fn a_copied_sample_maps_back_to_its_source_presentation_time() {
+        use crate::fmp4::{FragmentReader, Unit};
+        use crate::segplan::packet_clock::PictureClockParser;
+
+        let mut reader = FragmentReader::new();
+        reader.push(include_bytes!(
+            "../../tests/fixtures/dv-runtime/authored-with-aac.mp4"
+        ));
+        let Some(Unit::Init(init)) = reader.next_unit().expect("fixture init") else {
+            panic!("missing fixture init");
+        };
+        let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fixture fragment") else {
+            panic!("missing fixture fragment");
+        };
+        let mut parser = PictureClockParser::default();
+        let observed: Vec<_> =
+            include_str!("../../tests/fixtures/dv-runtime/authored-with-aac.framehash")
+                .lines()
+                .filter_map(|line| parser.push_line(line).expect("framehash row"))
+                .collect();
+        let clock = observe_copy_picture_clock(&fragment, &init, &observed).expect("clock");
+        let video = init.video().expect("video");
+        let track = fragment.track(video.id).expect("video fragment");
+        let mut dts = track.base_decode_time;
+        for (index, ((sample, _), source)) in fragment
+            .samples_with_bytes(video.id)
+            .into_iter()
+            .zip(&observed)
+            .enumerate()
+        {
+            let media_pts = u64::try_from(i128::from(dts) + i128::from(sample.cto)).unwrap();
+            assert_eq!(
+                clock.source_pts(media_pts, index == 0),
+                Some(source.pts),
+                "sample {index}"
+            );
+            dts += u64::from(sample.duration);
+        }
     }
 
     fn video(id: u32, timescale: u32) -> Track {

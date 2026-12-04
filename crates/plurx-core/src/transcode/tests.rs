@@ -246,6 +246,50 @@ fn vulkan_playback_returns_frames_to_the_vaapi_encoder() {
     );
 }
 
+/// The QSV pairing: one filter device (Vulkan), QSV and Vulkan derived from
+/// one VA-API parent, and the encoder upload recovering QSV from that chain,
+/// including after a subtitle composite.
+#[test]
+fn vulkan_playback_returns_frames_to_the_qsv_encoder() {
+    let source = file(Some("hdr10"));
+    let upload = "hwupload=derive_device=qsv:extra_hw_frames=64,format=qsv";
+    for burn in [None, Some(true)] {
+        let options = TranscodeOptions {
+            pipeline: Pipeline::Libplacebo,
+            target_height: 1080,
+            subtitle_burn: burn.map(|bitmap| SubtitleBurn {
+                subtitle_index: 0,
+                bitmap,
+            }),
+            ..Default::default()
+        };
+        let args = hls_args(&source, Encoder::Qsv, &options, Pacing::unpaced(), "/tmp/s");
+        let joined = args.join(" ");
+        assert_eq!(
+            args.iter().filter(|a| *a == "-filter_hw_device").count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains("-init_hw_device vaapi=va:"), "{joined}");
+        assert!(joined.contains("-init_hw_device qsv=hw@va"), "{joined}");
+        assert!(joined.contains("-init_hw_device vulkan=vk@va"), "{joined}");
+        assert!(joined.contains("-filter_hw_device vk"), "{joined}");
+        assert!(joined.contains("h264_qsv"), "{joined}");
+        let flag = if burn.is_some() {
+            "-filter_complex"
+        } else {
+            "-vf"
+        };
+        let graph = &args[args.iter().position(|a| a == flag).expect("video graph") + 1];
+        assert!(graph.contains("hwupload,libplacebo="), "{graph}");
+        if burn.is_some() {
+            assert!(graph.ends_with(&format!("{upload}[vout]")), "{graph}");
+        } else {
+            assert!(graph.ends_with(upload), "{graph}");
+        }
+    }
+}
+
 #[test]
 fn vulkan_vaapi_playback_transfers_only_for_subtitle_burns() {
     let source = file(Some("hdr10"));
@@ -2598,5 +2642,290 @@ fn a_copy_session_begins_at_the_keyframe_before_the_requested_start() {
         requested - origin > 1.0,
         "this fixture must actually exercise the lead, got {}s",
         requested - origin
+    );
+}
+
+/// A scan verdict persisted after one decode probe must give later stored
+/// planning the exact facts the probe produced: the same progressive scan type
+/// and the same facts digest. A verdict for another stream proves nothing.
+#[test]
+fn stored_hevc_scan_verdict_matches_the_probed_refinement() {
+    let probe = serde_json::json!({"streams":[{
+        "index":0,"codec_type":"video","codec_name":"hevc","profile":"Main 10",
+        "pix_fmt":"yuv420p10le","width":3840,"height":2160,
+        "avg_frame_rate":"24000/1001","r_frame_rate":"24000/1001"
+    }]});
+    let unscanned = DecodeFacts::from_ffprobe_json(
+        &probe,
+        DecodeSourceIdentity::from_sha256("a".repeat(64)).expect("source identity"),
+    )
+    .expect("bound decode facts");
+    assert_eq!(unscanned.scan_type(), crate::domain::ScanType::Unknown);
+    let refinement: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/hevc-progressive-configuration.json"
+    ))
+    .expect("captured HEVC document");
+    let probed = unscanned.clone().with_hevc_scan_metadata(&refinement);
+    assert_eq!(probed.scan_type(), crate::domain::ScanType::Progressive);
+    let evidence = probed
+        .hevc_scan_evidence()
+        .expect("progressive verdict to persist");
+
+    let mut stored_probe = probe.clone();
+    stored_probe[HEVC_SCAN_PROBE_KEY] = evidence;
+    let stored = unscanned.clone().with_stored_hevc_scan(&stored_probe);
+    assert_eq!(stored.scan_type(), crate::domain::ScanType::Progressive);
+    assert_eq!(stored.facts_digest(), probed.facts_digest());
+    assert!(unscanned.hevc_scan_evidence().is_none());
+
+    let mut other_stream = probe;
+    other_stream[HEVC_SCAN_PROBE_KEY] =
+        serde_json::json!({"stream_index": 1, "progressive_frame_only": true});
+    let ignored = unscanned.clone().with_stored_hevc_scan(&other_stream);
+    assert_eq!(ignored.scan_type(), crate::domain::ScanType::Unknown);
+    assert_eq!(ignored.facts_digest(), unscanned.facts_digest());
+}
+
+#[test]
+fn muxed_truehd_copy_relaxes_only_the_mp4_output() {
+    use crate::playback::audio::{AudioAction, AudioDelivery};
+
+    let mut media = file(None);
+    media.audio_streams = vec![crate::domain::AudioStream {
+        codec: "truehd".into(),
+        channels: Some(8),
+        ..Default::default()
+    }];
+    let video = CopyVideoOptions::new(false, false);
+    let delivery = |codec: &str| AudioDelivery {
+        action: AudioAction::Copy {
+            codec: codec.into(),
+            channels: 8,
+        },
+        downmix: None,
+        reason: String::new(),
+    };
+    for (audio, expected) in [
+        (Some(delivery("truehd")), true),
+        (Some(delivery("dts")), false),
+        (None, false),
+    ] {
+        let pipe = copy_pipe_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            audio.as_ref(),
+        );
+        let hls = hls_copy_args_with_audio_delivery(
+            &media,
+            0.0,
+            None,
+            audio.is_none(),
+            Pacing::unpaced(),
+            video,
+            0,
+            "init.mp4",
+            "output",
+            audio.as_ref(),
+        );
+        assert_eq!(
+            pipe.windows(2)
+                .any(|pair| pair == ["-strict", "experimental"]),
+            expected
+        );
+        assert_eq!(
+            hls.windows(2)
+                .any(|pair| pair == ["-hls_segment_options", "strict=experimental"]),
+            expected
+        );
+        if expected {
+            let input = pipe
+                .iter()
+                .position(|arg| arg == "-i")
+                .expect("input argument");
+            let strict = pipe
+                .iter()
+                .position(|arg| arg == "-strict")
+                .expect("TrueHD strictness argument");
+            let output = pipe
+                .iter()
+                .position(|arg| arg == "-f")
+                .expect("output format argument");
+            assert!(input < strict && strict < output);
+        }
+    }
+    assert!(
+        !copy_video_only_pipe_args(&media, 0.0, Pacing::unpaced(), video)
+            .iter()
+            .any(|arg| arg == "experimental")
+    );
+}
+
+#[test]
+fn split_copy_video_is_the_muxed_copy_video_without_any_audio_input() {
+    let mut media = file(None);
+    media.audio_offset_ms = 250;
+    media.audio_streams = vec![
+        crate::domain::AudioStream {
+            codec: "aac".into(),
+            channels: Some(2),
+            index: 1,
+            ..Default::default()
+        },
+        crate::domain::AudioStream {
+            codec: "dts".into(),
+            channels: Some(6),
+            index: 2,
+            ..Default::default()
+        },
+    ];
+    let video = CopyVideoOptions::new(false, false);
+    let split = copy_video_only_pipe_args(&media, 12.5, Pacing::unpaced(), video);
+    let muxed = copy_pipe_args_with_audio_delivery(
+        &media,
+        12.5,
+        Some(2),
+        true,
+        Pacing::unpaced(),
+        video,
+        None,
+    );
+    // One input: an audio offset never adds the legacy second read.
+    assert_eq!(split.iter().filter(|arg| *arg == "-i").count(), 1);
+    assert!(split.windows(2).any(|pair| pair == ["-map", "0:v:0"]));
+    assert!(split.iter().any(|arg| arg == "-an"));
+    assert!(!split
+        .iter()
+        .any(|arg| arg.contains(":a") || arg == "-c:a" || arg == "-af" || arg == "-itsoffset"));
+    // Seek, video bitstream handling and fMP4 output are the muxed copy's own.
+    let video_only = |args: &[String]| {
+        args.iter()
+            .filter(|arg| !arg.contains(":a") && !["-an", "-sn"].contains(&arg.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(split.last(), muxed.last());
+    for needle in ["-ss", "-c:v", "-movflags"] {
+        let at = |args: &[String]| {
+            args.iter()
+                .position(|arg| arg == needle)
+                .map(|i| args[i + 1].clone())
+        };
+        assert_eq!(at(&split), at(&muxed), "{needle}");
+    }
+    // Language, offset and audio delivery are not inputs of the shared video.
+    media.audio_offset_ms = 0;
+    assert_eq!(
+        video_only(&split),
+        video_only(&copy_video_only_pipe_args(
+            &media,
+            12.5,
+            Pacing::unpaced(),
+            video
+        ))
+    );
+}
+
+/// A DVB image subtitle picked for burn-in on an SDR delivery gets the bitmap
+/// overlay graph, and that graph — the production arguments, not a copy of
+/// them — draws the cue when ffmpeg runs it over a real `dvb_subtitle`
+/// stream. The deny-list classifier called DVB text, which handed the stream
+/// to libass's `subtitles=` filter instead.
+#[test]
+fn a_dvb_subtitle_burn_composites_its_bitmaps_on_an_sdr_delivery() {
+    let fixture = crate::testfixtures::dvb_subtitle_source();
+    let burn = SubtitleBurn::for_codec(0, "dvb_subtitle").expect("DVB is an image format");
+    assert!(burn.bitmap, "DVB must take the overlay graph");
+    assert!(
+        SubtitleBurn::for_codec(0, "dvb_teletext").is_err(),
+        "a codec no decoder reads must not build any graph"
+    );
+
+    let mut source = file(None);
+    source.path = fixture.clone();
+    source.container = Some("mpegts".into());
+    source.video_codec = Some("mpeg2video".into());
+    source.video_profile = None;
+    source.width = Some(640);
+    source.height = Some(360);
+    source.bit_depth = Some(8);
+    source.bitrate = Some(1_000_000);
+    let options = TranscodeOptions {
+        pipeline: Pipeline::Cpu,
+        target_height: 360,
+        subtitle_burn: Some(burn),
+        ..Default::default()
+    };
+    let args = hls_args(
+        &source,
+        Encoder::Software,
+        &options,
+        Pacing::unpaced(),
+        "/tmp/session",
+    );
+    let graph = &args[args
+        .iter()
+        .position(|arg| arg == "-filter_complex")
+        .expect("a bitmap burn is a composite graph")
+        + 1];
+    assert!(graph.contains("[0:s:0]scale=640:360"), "{graph}");
+    assert!(graph.contains("overlay"), "{graph}");
+    assert!(
+        !graph.contains("subtitles="),
+        "never libass over an image: {graph}"
+    );
+    let output = graph
+        .rsplit('[')
+        .next()
+        .map(|label| format!("[{label}"))
+        .expect("the graph names its output");
+
+    // Run exactly that graph over the fixture and read the frames back.
+    let frames = crate::testfixtures::run(
+        std::process::Command::new(crate::testfixtures::ffmpeg())
+            .args(["-v", "error", "-nostdin", "-i"])
+            .arg(&fixture)
+            .args(["-filter_complex", graph, "-map", &output])
+            .args([
+                "-frames:v",
+                "60",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ]),
+    );
+    let size = 640 * 360;
+    let lit_rows = |frame: &[u8]| -> Vec<usize> {
+        frame
+            .iter()
+            .enumerate()
+            .filter(|(_, luma)| **luma > 64)
+            .map(|(offset, _)| offset / 640)
+            .collect()
+    };
+    let frames: Vec<&[u8]> = frames.chunks_exact(size).collect();
+    assert_eq!(frames.len(), 60, "three seconds at 25 fps, the first 60");
+    assert!(
+        lit_rows(frames[10]).is_empty(),
+        "before the cue the black picture is untouched"
+    );
+    let cue = lit_rows(frames[50]);
+    assert!(
+        !cue.is_empty(),
+        "the DVB cue must be drawn into the picture"
+    );
+    // The authored cue sits at 82% of its 1920×1080 canvas. Scaled to the
+    // 640×360 output it lands in the bottom fifth; unscaled it would be off
+    // the picture entirely.
+    assert!(
+        cue.iter().all(|row| (288..360).contains(row)),
+        "cue rows {:?}..{:?}",
+        cue.first(),
+        cue.last()
     );
 }

@@ -1008,6 +1008,181 @@ async fn sharing_source_http_real_encoded_h1_h2_playlist_init_and_segment() {
     Box::pin(actual_source_resource_delivery(SourceFixtureMode::Encoded)).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_split_finite_serves_both_children() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("warn,hiqlite=error,plurxd::vodserve=info,plurxd::copyrange=info")
+        .try_init();
+    for mode in [
+        SourceFixtureMode::SplitCopy,
+        SourceFixtureMode::SplitEncoded,
+    ] {
+        Box::pin(actual_source_split_delivery(mode)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_growing_split_reads_a_committed_pair() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("warn,hiqlite=error,plurxd::vodserve=info,plurxd::copyrange=info")
+        .try_init();
+    Box::pin(actual_source_split_delivery(
+        SourceFixtureMode::RangeSplitCopy,
+    ))
+    .await;
+}
+
+async fn actual_source_split_delivery(mode: SourceFixtureMode) {
+    let mut fixture = real_source_start_fixture_with(mode, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let start = fixture_start(
+        axum::extract::State((*fixture.state).clone()),
+        fixture.headers.clone(),
+        axum::extract::Path((
+            fixture.reference.item_id.as_str().to_owned(),
+            fixture.reference.file_id.as_str().to_owned(),
+        )),
+        axum::body::Body::from(fixture.request.clone()),
+    )
+    .await
+    .expect("publish exact Source pair");
+    let bytes = axum::body::to_bytes(start.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("Source Start");
+    let decoded = super::super::decode_source_start_response(&bytes, &fixture.reference)
+        .expect("Receiver accepts Source Start");
+    assert!(decoded.response().playlist_url.ends_with("/master.m3u8"));
+    let mut request: Value = serde_json::from_slice(&fixture.request).expect("request");
+    let id = request["session"]["request_id"]
+        .as_str()
+        .expect("request ID")
+        .to_owned();
+    request["incarnation_id"] = json!(decoded.incarnation_id());
+    request["session_id"] = json!(decoded.response().session_id);
+    request["control_epoch"] = json!(
+        decoded
+            .response()
+            .control
+            .as_ref()
+            .expect("control")
+            .control_epoch
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(crate::serve_http(
+        listener,
+        super::super::sharing::peer_router((*fixture.state).clone()),
+        async move {
+            let _ = stopped.await;
+        },
+        crate::HTTP_TIMEOUTS,
+    ));
+    let url = format!(
+        "http://{address}/sharing/v1/items/{}/files/{}/sessions/{id}/resources",
+        fixture.reference.item_id.as_str(),
+        fixture.reference.file_id.as_str(),
+    );
+    let get = |resource: String| {
+        let mut request = request.clone();
+        request["resource"] = json!(resource);
+        let headers = fixture.headers.clone();
+        let url = &url;
+        async move {
+            let response = actual_resource_request(
+                address,
+                true,
+                url,
+                headers,
+                serde_json::to_vec(&request).expect("resource request"),
+            )
+            .await;
+            let status = response.status();
+            let mime = response.headers().get("content-type").cloned();
+            let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .expect("body");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{mode:?}: {resource}: {}",
+                String::from_utf8_lossy(&body)
+            );
+            (mime, body)
+        }
+    };
+    let (_, master) = get("master.m3u8".into()).await;
+    let master = std::str::from_utf8(&master).expect("split master");
+    let mut growing_counts = Vec::new();
+    for role in ["video", "audio"] {
+        let marker = format!("{role}/");
+        let rest = master
+            .split_once(&marker)
+            .unwrap_or_else(|| panic!("{mode:?}: {master}"))
+            .1;
+        let id = &rest[..rest.find('/').expect("rendition")];
+        let (_, playlist) = get(format!("{role}/{id}/index.m3u8")).await;
+        let playlist = if matches!(mode, SourceFixtureMode::RangeSplitCopy) {
+            tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                let mut playlist = playlist;
+                while !playlist.ends_with(b"#EXT-X-ENDLIST\n") {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    playlist = get(format!("{role}/{id}/index.m3u8")).await.1;
+                }
+                playlist
+            })
+            .await
+            .expect("range playlists close after the final verified audio flush")
+        } else {
+            playlist
+        };
+        let playlist = std::str::from_utf8(&playlist).expect("split child");
+        let init = playlist
+            .lines()
+            .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+            .and_then(|line| line.strip_suffix('"'))
+            .expect("child init");
+        let segment = playlist
+            .lines()
+            .find(|line| line.starts_with("segment/"))
+            .expect("child segment");
+        if matches!(mode, SourceFixtureMode::RangeSplitCopy) {
+            let count = playlist
+                .lines()
+                .filter(|line| line.starts_with("segment/"))
+                .count();
+            growing_counts.push(count);
+            if role == "audio" {
+                let last = playlist
+                    .lines()
+                    .rfind(|line| line.starts_with("segment/"))
+                    .expect("audio tail");
+                assert!(!get(format!("{role}/{id}/{last}")).await.1.is_empty());
+            }
+        }
+        for child in [init, segment] {
+            let (mime, bytes) = get(format!("{role}/{id}/{child}")).await;
+            assert!(!bytes.is_empty(), "{role} child object");
+            let mime = mime.expect("typed child MIME");
+            assert!(mime.to_str().expect("MIME text").starts_with(role));
+        }
+    }
+    if let [video, audio] = growing_counts.as_slice() {
+        assert_eq!(
+            *audio,
+            video + 1,
+            "the audio-only tail must never advertise a video object"
+        );
+    }
+    let _ = stop.send(());
+    server.await.expect("server").expect("shutdown");
+    fixture.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_native_copy_h1_h2_vtt_and_held_body_end() {
     Box::pin(actual_source_resource_delivery(
         SourceFixtureMode::NativeCopy,
@@ -1162,6 +1337,7 @@ async fn sharing_source_http_offers_a_processed_upgrade_only_to_an_affirming_rec
                     SourceStartTaskStage::ReadingIntent { .. } => "reading_intent".to_owned(),
                     SourceStartTaskStage::IntentReady { .. } => "intent_ready".to_owned(),
                     SourceStartTaskStage::Claiming { .. } => "claiming".to_owned(),
+                    SourceStartTaskStage::Unclaimed { .. } => "claim_refused".to_owned(),
                     SourceStartTaskStage::Acquired(_) => "acquired".to_owned(),
                     SourceStartTaskStage::Assigning(_) => "assigning".to_owned(),
                     SourceStartTaskStage::Assigned(_) => "assigned".to_owned(),
@@ -1207,6 +1383,1583 @@ async fn sharing_source_http_dolby_vision_stripped_h1_h2_and_confirmed_end() {
         SourceFixtureMode::DolbyVisionStripped,
     ))
     .await;
+}
+/// A claim the Store answers "unavailable" wrote no binding. Its Start is
+/// refused, and the receiver's cleanup End must then settle: nothing durable
+/// is owed, so there is no row for a release to find. Before this, End
+/// answered 503 for ever and the entry held one of the registry's eight
+/// slots until the node restarted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_refused_claim_settles_end_and_frees_its_registry_slot() {
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Copy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let pause = fixture
+        .state
+        .transcode
+        .source_http_starts
+        .preparation_finished_pause
+        .arm("Source preparation finished before a refused claim");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(crate::serve_http(
+        listener,
+        super::super::sharing::peer_router((*fixture.state).clone()),
+        async move {
+            let _ = stopped.await;
+        },
+        crate::HTTP_TIMEOUTS,
+    ));
+    let sessions = format!(
+        "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+        fixture.reference.item_id.as_str(),
+        fixture.reference.file_id.as_str()
+    );
+    let (url, headers, body) = (
+        sessions.clone(),
+        fixture.headers.clone(),
+        fixture.request.clone(),
+    );
+    let starting =
+        tokio::spawn(
+            async move { actual_resource_request(address, true, &url, headers, body).await },
+        );
+    let held = pause.reached().await;
+    // Preparation passed with sharing on. The claim's own guard reads the
+    // switch again in its transaction and now refuses, writing nothing.
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::SHARING_ENABLED, "0")
+        .await
+        .expect("sharing switched off before the claim");
+    held.release();
+    let response = starting.await.expect("refused Start task");
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .expect("refusal body");
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let refusal: Value = serde_json::from_slice(&bytes).expect("typed refusal");
+    assert_eq!(refusal["code"], "sharing_start_unavailable");
+    fixture
+        .state
+        .store
+        .put_setting(plurx_core::store::keys::SHARING_ENABLED, "1")
+        .await
+        .expect("sharing switched back on");
+    assert_eq!(fixture.active_source_sessions().await, 0);
+    assert_eq!(
+        fixture.state.transcode.source_http_starts.live_entries(),
+        0,
+        "a claim that wrote nothing holds no registry slot"
+    );
+    let recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    let request = recipe["session"]["request_id"].as_str().expect("request");
+    for _ in 0..2 {
+        // The receiver's cleanup End, and its exact replay.
+        let response = actual_resource_request(
+            address,
+            true,
+            &format!("{sessions}/{request}/end"),
+            fixture.headers.clone(),
+            fixture.request.clone(),
+        )
+        .await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+            .await
+            .expect("End receipt");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "End after a refused claim: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let receipt: Value = serde_json::from_slice(&bytes).expect("End receipt");
+        assert_eq!(receipt["settled"], json!(true));
+        assert_eq!(receipt["state"], json!("settled"));
+        assert!(receipt.get("session_id").is_none());
+    }
+    assert_eq!(fixture.state.transcode.source_http_starts.live_entries(), 0);
+    let _ = stop.send(());
+    let _ = server.await;
+    fixture.shutdown().await;
+}
+/// The production web shape on one node: range caps through a receiver that
+/// affirms ranges, Dolby Vision relay and processed upgrades. The Source runs
+/// its growing copy owner, and Start, the receiver's confirming Status, the
+/// session playlist and End all answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_range_copy_start_status_playlist_and_end() {
+    Box::pin(actual_source_range_delivery(SourceFixtureMode::RangeCopy)).await;
+}
+/// The same for a title with text subtitles, started with native subtitles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_range_native_copy_start_status_playlist_and_end() {
+    Box::pin(actual_source_range_delivery(
+        SourceFixtureMode::RangeNativeCopy,
+    ))
+    .await;
+}
+/// A scanned remux's shape: Matroska with an E-AC-3 5.1 track.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_range_audio_copy_start_status_playlist_and_end() {
+    Box::pin(actual_source_range_delivery(
+        SourceFixtureMode::RangeAudioCopy,
+    ))
+    .await;
+}
+/// A scanned Dolby Vision Profile 7 remux with TrueHD audio, started without
+/// an `aac` ask by caps that name no audio sinks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_range_dolby_vision_converted_start_status_playlist_and_end() {
+    Box::pin(actual_source_range_delivery(
+        SourceFixtureMode::RangeDolbyVisionConverted,
+    ))
+    .await;
+}
+/// Production 2026-11-22 (M6 file 6751): a 3840x2160 Dolby Vision Profile 7
+/// remux started Auto by a client enumerating Profile 8 resolves a rung under
+/// this node's Dolby Vision transcode ceiling and is still a Profile 8.1 Copy.
+/// A head that matches the scan must pass `growing.copy_head_caps`; comparing
+/// it with the resolved rung refused every such shared Start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_auto_profile7_copy_head_is_judged_by_the_source_not_the_rung() {
+    use super::super::hls::{prepare_source_playback, CreateSession};
+    let mut fixture =
+        real_source_start_fixture_with(SourceFixtureMode::RangeDolbyVisionScanned4k, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    let session = recipe["session"].as_object_mut().expect("session");
+    session.remove("height");
+    session.insert("quality_auto".into(), json!(true));
+    let body: CreateSession =
+        serde_json::from_value(recipe["session"].clone()).expect("complete session");
+    let prepared = Box::pin(prepare_source_playback(
+        &fixture.state,
+        &fixture.headers,
+        fixture.reference.clone(),
+        body,
+    ))
+    .await
+    .expect("Auto Profile 7 Source preparation");
+    assert!(
+        matches!(
+            prepared.request().kind,
+            crate::transcode::SessionKind::Copy {
+                preserve_dolby_vision: true,
+                convert_dolby_vision: true,
+                ..
+            }
+        ),
+        "still a Profile 8.1 copy: {:?}",
+        prepared.request().kind
+    );
+    assert!(
+        prepared.resolved_height() < 2160,
+        "Auto resolved {} under the Dolby Vision ceiling",
+        prepared.resolved_height()
+    );
+    // The converted head as the real title's copy writes it.
+    let head = plurx_core::fmp4::CopyVideoSampleEntryFacts {
+        codec: plurx_core::fmp4::VideoCodec::Hevc,
+        sample_entry: *b"hvc1",
+        width: 3840,
+        height: 2160,
+        profile_idc: 2,
+        level_idc: 153,
+        bit_depth: 10,
+        chroma_format_idc: 1,
+        color: Some((9, 16, 9, false)),
+        dolby_vision_config: true,
+    };
+    prepared
+        .validate_copy_head_facts(&head)
+        .expect("a head matching the scan passes whatever rung Auto resolved");
+    let mut smaller = head.clone();
+    smaller.height = 1080;
+    assert!(
+        prepared.validate_copy_head_facts(&smaller).is_err(),
+        "a head that differs from the scan still refuses"
+    );
+    fixture.shutdown().await;
+}
+
+/// File 3122's shape (H.264 SDR, E-AC-3 5.1, two SubRip tracks, one SDH)
+/// started by the web player's real caps with `aac` asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_range_web_native_audio_copy_start_status_playlist_and_end() {
+    Box::pin(actual_source_range_delivery(
+        SourceFixtureMode::RangeWebNativeAudioCopy,
+    ))
+    .await;
+}
+/// One resource of the range session, named relative to `base`'s resource.
+async fn actual_range_resource(
+    address: std::net::SocketAddr,
+    operation: &str,
+    fixture: &RealSourceStartFixture,
+    base: &Value,
+    uri: &str,
+) -> (Value, axum::body::Bytes) {
+    let mut request = base.clone();
+    request["resource"] = json!(base["resource"]
+        .as_str()
+        .expect("base resource")
+        .rsplit_once('/')
+        .map_or_else(|| uri.to_owned(), |(dir, _)| format!("{dir}/{uri}")));
+    let response = actual_resource_request(
+        address,
+        true,
+        &format!("{operation}/resources"),
+        fixture.headers.clone(),
+        serde_json::to_vec(&request).expect("resource body"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "range resource {uri}");
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("resource bytes");
+    (request, bytes)
+}
+
+/// The served initialization segment the range playlist names (through its
+/// first variant when it is a multivariant playlist), parsed.
+async fn actual_range_init(
+    address: std::net::SocketAddr,
+    operation: &str,
+    fixture: &RealSourceStartFixture,
+    playlist: &Value,
+    playlist_bytes: &[u8],
+) -> plurx_core::fmp4::Init {
+    let mut base = playlist.clone();
+    let mut text = std::str::from_utf8(playlist_bytes)
+        .expect("playlist text")
+        .to_owned();
+    if text.contains("#EXT-X-STREAM-INF") {
+        let variant = text
+            .lines()
+            .skip_while(|line| !line.starts_with("#EXT-X-STREAM-INF"))
+            .nth(1)
+            .expect("a variant follows its stream info")
+            .to_owned();
+        let (request, bytes) =
+            actual_range_resource(address, operation, fixture, &base, &variant).await;
+        base = request;
+        text = String::from_utf8(bytes.to_vec()).expect("variant text");
+    }
+    let map = text
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("the range playlist names its initialization segment")
+        .to_owned();
+    let (_, bytes) = actual_range_resource(address, operation, fixture, &base, &map).await;
+    let mut reader = plurx_core::fmp4::FragmentReader::new();
+    reader.push(&bytes);
+    match reader.next_unit().expect("served init parses") {
+        Some(plurx_core::fmp4::Unit::Init(init)) => init,
+        _ => panic!("the range init is an initialization segment"),
+    }
+}
+
+/// A publication the ingress admission refused for now is answered as the
+/// typed retry; one it refused outright keeps its old plain answer.
+#[test]
+fn publication_refusals_answer_by_their_persistence() {
+    use crate::transcode::source_actor::RefusalPersistence;
+    match ApiError::from(super::ingress::PublicationRefusal(
+        RefusalPersistence::Transient,
+    )) {
+        ApiError::TypedRetry {
+            status,
+            code,
+            retry_after_seconds,
+            ..
+        } => {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(code, crate::sharing_client::SOURCE_LIVE_RETRY_CODE);
+            assert!(retry_after_seconds > 0);
+        }
+        other => panic!("a transient publication refusal retries: {other:?}"),
+    }
+    assert!(!matches!(
+        ApiError::from(super::ingress::PublicationRefusal(
+            RefusalPersistence::Terminal
+        )),
+        ApiError::TypedRetry { .. }
+    ));
+}
+/// Production 2026-11-22 (M6 file 6751): a live growing copy's Status was
+/// refused once and answered with the terminal-only projection, so the
+/// receiver retired a healthy session and Safari froze when its buffer ran
+/// out. A refusal that passes on its own (here, the actor's open-body limit)
+/// must be answered as a retry the receiver keeps the session through, on
+/// Status and on resources alike, and the next Status must succeed; a dead
+/// producer must still end the session, in the projection an older receiver
+/// already reads as the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_live_refusals_retry_while_they_pass_and_end_only_when_the_copy_does() {
+    use crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS;
+    use std::time::{Duration, Instant};
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(crate::serve_http(
+        listener,
+        super::super::sharing::peer_router((*fixture.state).clone()),
+        async move {
+            let _ = stopped.await;
+        },
+        crate::HTTP_TIMEOUTS,
+    ));
+    let sessions = format!(
+        "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+        fixture.reference.item_id.as_str(),
+        fixture.reference.file_id.as_str()
+    );
+    let response = actual_resource_request(
+        address,
+        true,
+        &sessions,
+        fixture.headers.clone(),
+        fixture.request.clone(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK, "range Start");
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("Start envelope");
+    let decoded = super::super::decode_source_start_response(&bytes, &fixture.reference)
+        .expect("strict Source envelope");
+    assert!(!decoded.response().vod, "a growing copy");
+    assert_eq!(
+        decoded
+            .response()
+            .control
+            .as_ref()
+            .expect("control")
+            .lease_timeout_ms,
+        GROWING_LEASE_TIMEOUT_MS
+    );
+    let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    let request = recipe["session"]["request_id"]
+        .as_str()
+        .expect("request")
+        .to_owned();
+    recipe["incarnation_id"] = json!(decoded.incarnation_id());
+    recipe["session_id"] = json!(decoded.response().session_id);
+    recipe["control_epoch"] = json!(
+        decoded
+            .response()
+            .control
+            .as_ref()
+            .expect("control")
+            .control_epoch
+    );
+    let operation = format!("{sessions}/{request}");
+    let status = || {
+        let body = serde_json::to_vec(&recipe).expect("status body");
+        let headers = fixture.headers.clone();
+        let url = format!("{operation}/status");
+        async move { actual_resource_request(address, true, &url, headers, body).await }
+    };
+    let mut playlist = recipe.clone();
+    playlist["resource"] = json!(decoded
+        .response()
+        .playlist_url
+        .strip_prefix(&format!("/api/v1/hls/{}/", decoded.response().session_id))
+        .expect("session playlist"));
+    let resource = || {
+        let body = serde_json::to_vec(&playlist).expect("resource body");
+        let headers = fixture.headers.clone();
+        let url = format!("{operation}/resources");
+        async move { actual_resource_request(address, true, &url, headers, body).await }
+    };
+    assert_eq!(
+        status().await.status(),
+        StatusCode::OK,
+        "Status of the live copy"
+    );
+
+    let entry = fixture
+        .state
+        .transcode
+        .source_http_starts
+        .entries
+        .lock()
+        .expect("registry")
+        .first()
+        .cloned()
+        .expect("actual entry");
+    let owned = entry
+        .wait(Instant::now() + Duration::from_secs(1))
+        .await
+        .expect("actual actor");
+    // Fill the actor's open bodies, as 64 transfers still in flight do.
+    let mut bodies = Vec::new();
+    while let Ok((_, guard)) = owned
+        .actor
+        .open_start_response(Instant::now() + Duration::from_secs(5))
+        .await
+    {
+        bodies.push(guard);
+        assert!(bodies.len() <= 64, "the open-body limit holds");
+    }
+    assert!(
+        !bodies.is_empty(),
+        "the copy served bodies before its limit"
+    );
+    for (what, answer) in [("Status", status().await), ("playlist", resource().await)] {
+        assert_eq!(
+            answer.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{what} retries"
+        );
+        let retry = answer
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .cloned();
+        assert!(retry.is_some(), "{what} names when to ask again");
+        // What the receiver reads it as: the Source unavailable for now,
+        // which its Status owner and resource relay both keep a session
+        // through (`peer_failure` maps it to `PeerUnavailable`).
+        assert!(matches!(
+            crate::sharing_client::peer_status_refusal(answer.status(), retry.as_ref()),
+            crate::sharing_client::PeerError::Unavailable
+        ));
+        let body = axum::body::to_bytes(answer.into_body(), 64 * 1024)
+            .await
+            .expect("retry body");
+        let body: Value = serde_json::from_slice(&body).expect("typed retry");
+        assert_eq!(body["code"], "sharing_source_retry", "{what}");
+    }
+    assert_eq!(
+        owned.actor.settlement_status(),
+        None,
+        "the session is not retired"
+    );
+    drop(bodies);
+    let answer = status().await;
+    assert_eq!(answer.status(), StatusCode::OK, "the next Status succeeds");
+    let body = axum::body::to_bytes(answer.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("Status envelope");
+    super::super::decode_source_start_response(&body, &fixture.reference)
+        .expect("the live Start response again");
+
+    // The producer dies. That is the session's end: the first Status after
+    // it is terminal to the receiver, and the actor is retired, by that
+    // Status or by its own loop waking on the dead copy first (either may
+    // win); once the actor settles, Status answers the projection, which
+    // every receiver's own parse refuses and ends its session over.
+    owned
+        .actor
+        .growing_backing()
+        .expect("growing copy")
+        .retire();
+    let answer = status().await;
+    let code = answer.status();
+    let retry = answer
+        .headers()
+        .contains_key(axum::http::header::RETRY_AFTER);
+    assert!(!retry, "a dead copy is never answered as a retry: {code}");
+    assert!(
+        owned.actor.retirement_requested_for_test(),
+        "a dead copy's actor is retired"
+    );
+    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
+        .await
+        .expect("a dead copy's actor settles promptly")
+        .expect("settled cleanly");
+    let answer = status().await;
+    assert_eq!(answer.status(), StatusCode::OK, "the terminal projection");
+    assert!(!answer
+        .headers()
+        .contains_key(axum::http::header::RETRY_AFTER));
+    let body = axum::body::to_bytes(answer.into_body(), 64 * 1024)
+        .await
+        .expect("terminal body");
+    let projection: Value = serde_json::from_slice(&body).expect("terminal projection");
+    assert!(projection.get("response").is_none(), "{projection}");
+    for key in ["reference", "request_id", "incarnation_id", "state"] {
+        assert!(projection.get(key).is_some(), "{key} in {projection}");
+    }
+    let session =
+        crate::sharing_client::SourcePeerSession::new(fixture.reference.clone(), &fixture.request)
+            .expect("receiver peer session");
+    let known = crate::sharing_client::SourcePeerLineage::from_start(
+        decoded.incarnation_id(),
+        decoded.response(),
+    )
+    .expect("Source lineage");
+    let parsed =
+        crate::sharing_client::SourceStatusReceipt::parse_for_test(&body, &session, &known);
+    // No receiver reads the projection as a live response: its Status parse
+    // refuses the shape, and that refusal ends the receiver's session rather
+    // than keeping it (`peer_failure` maps it to `Unresolved`, never to
+    // `PeerUnavailable`).
+    let Err(error) = parsed else {
+        panic!("the receiver read the terminal projection as a live Status");
+    };
+    assert!(
+        matches!(error, crate::sharing_client::PeerError::InvalidResponse),
+        "{error:?}"
+    );
+    assert!(matches!(
+        crate::http::shared_receiver_playback::peer_failure(error),
+        crate::http::shared_receiver_playback::ReceiverStartError::Unresolved
+    ));
+    let _ = stop.send(());
+    let _ = server.await;
+    fixture.shutdown().await;
+}
+/// A live Source session as a receiver holds it: the peer router serving
+/// it, and the exact Status a receiver sends for it.
+struct LiveSourceSession {
+    direct: bool,
+    address: std::net::SocketAddr,
+    operation: String,
+    status_body: Vec<u8>,
+    stop: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<anyhow::Result<crate::HttpDrain>>,
+}
+impl LiveSourceSession {
+    async fn start(fixture: &RealSourceStartFixture, direct: bool) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_http(
+            listener,
+            super::super::sharing::peer_router((*fixture.state).clone()),
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        let sessions = format!(
+            "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str()
+        );
+        let response = actual_resource_request(
+            address,
+            true,
+            &sessions,
+            fixture.headers.clone(),
+            fixture.request.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK, "Start");
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("Start envelope");
+        let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+        let request = recipe["session"]["request_id"]
+            .as_str()
+            .expect("request")
+            .to_owned();
+        if direct {
+            let decoded = crate::http::sharing_direct_wire::DecodedSourceDirectStart::parse(
+                &bytes,
+                &fixture.reference,
+            )
+            .expect("strict direct Start");
+            recipe["incarnation_id"] = json!(decoded.incarnation_id());
+            recipe["session_id"] = json!(decoded.direct().session_id);
+            recipe["control_epoch"] = json!(decoded.direct().control_epoch);
+        } else {
+            let decoded = super::super::decode_source_start_response(&bytes, &fixture.reference)
+                .expect("strict Source envelope");
+            recipe["incarnation_id"] = json!(decoded.incarnation_id());
+            recipe["session_id"] = json!(decoded.response().session_id);
+            recipe["control_epoch"] = json!(
+                decoded
+                    .response()
+                    .control
+                    .as_ref()
+                    .expect("control")
+                    .control_epoch
+            );
+        }
+        Self {
+            direct,
+            address,
+            operation: format!("{sessions}/{request}"),
+            status_body: serde_json::to_vec(&recipe).expect("status body"),
+            stop,
+            server,
+        }
+    }
+    async fn status(&self, fixture: &RealSourceStartFixture) -> axum::response::Response {
+        actual_resource_request(
+            self.address,
+            true,
+            &format!("{}/status", self.operation),
+            fixture.headers.clone(),
+            self.status_body.clone(),
+        )
+        .await
+    }
+    /// A Status answered with the live session, not the terminal projection
+    /// (which is a 200 as well).
+    async fn assert_live(&self, fixture: &RealSourceStartFixture, what: &str) {
+        let answer = self.status(fixture).await;
+        assert_eq!(answer.status(), StatusCode::OK, "{what}");
+        let body = axum::body::to_bytes(answer.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("Status envelope");
+        let live = if self.direct {
+            crate::http::sharing_direct_wire::DecodedSourceDirectStart::parse(
+                &body,
+                &fixture.reference,
+            )
+            .is_ok()
+        } else {
+            super::super::decode_source_start_response(&body, &fixture.reference).is_ok()
+        };
+        assert!(live, "{what}: {}", String::from_utf8_lossy(&body));
+    }
+    /// Whether the answer is the typed retry a receiver keeps its session
+    /// through.
+    async fn is_retry(answer: axum::response::Response) -> bool {
+        let code = answer.status();
+        let retry = code == StatusCode::SERVICE_UNAVAILABLE
+            && answer
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER);
+        let body = axum::body::to_bytes(answer.into_body(), 64 * 1024)
+            .await
+            .expect("answer body");
+        retry
+            && serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|body| body["code"] == "sharing_source_retry")
+    }
+    async fn stop(self) {
+        let _ = self.stop.send(());
+        let _ = self.server.await;
+    }
+}
+
+async fn live_source_owner(fixture: &RealSourceStartFixture) -> super::SourceStartOwned {
+    let entry = fixture
+        .state
+        .transcode
+        .source_http_starts
+        .entries
+        .lock()
+        .expect("registry")
+        .first()
+        .cloned()
+        .expect("actual entry");
+    entry
+        .wait(std::time::Instant::now() + std::time::Duration::from_secs(1))
+        .await
+        .expect("actual actor")
+}
+
+/// Make the Source ingress ledger one the Store cannot answer for, or
+/// restore it exactly: its row stays valid JSON (the table checks that) but
+/// no longer decodes as custody.
+async fn set_ledger_unreadable(fixture: &RealSourceStartFixture, unreadable: bool) {
+    let client = fixture
+        .selected
+        .local_client()
+        .expect("actual selected one-voter client");
+    let statement = if unreadable {
+        "UPDATE sharing_ingress_custody SET custody_json='['||custody_json||']' WHERE principal_kind='source'"
+    } else {
+        "UPDATE sharing_ingress_custody SET custody_json=substr(custody_json,2,length(custody_json)-2) WHERE principal_kind='source'"
+    };
+    client
+        .execute(statement, hiqlite::params![])
+        .await
+        .expect("ledger fixture");
+}
+
+/// A Store that cannot answer just now is not the session's end: Status
+/// answers it as a retry and the owner's renewal tick keeps the session.
+/// Nothing renews the lease meanwhile, so the lease the Store last confirmed
+/// bounds that: once it has passed, the same refusal is terminal and the
+/// tick itself retires the owner, though the Store still cannot say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_unanswerable_store_passes_within_the_confirmed_lease_and_ends_past_it() {
+    use std::time::Duration;
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let session = LiveSourceSession::start(&fixture, false).await;
+    session
+        .assert_live(&fixture, "Status of the live copy")
+        .await;
+    let owned = live_source_owner(&fixture).await;
+    set_ledger_unreadable(&fixture, true).await;
+    assert!(
+        LiveSourceSession::is_retry(session.status(&fixture).await).await,
+        "a Store that cannot answer is a retry"
+    );
+    // A renewal tick runs to its end while the Store cannot answer: the
+    // next one begins, and the owner is still not retiring.
+    tokio::time::timeout(Duration::from_secs(30), owned.actor.ticks_for_test(2))
+        .await
+        .expect("renewal ticks run");
+    assert!(
+        !owned.actor.retirement_requested_for_test(),
+        "the tick keeps the session while the lease holds"
+    );
+    assert_eq!(owned.actor.settlement_status(), None);
+    owned.actor.lapse_lease_for_test();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        owned.actor.retirement_requested_wait_for_test(),
+    )
+    .await
+    .expect("past the confirmed lease the tick retires the owner");
+    assert!(
+        !LiveSourceSession::is_retry(session.status(&fixture).await).await,
+        "past the confirmed lease nothing is answered as a retry"
+    );
+    set_ledger_unreadable(&fixture, false).await;
+    // The owner settles promptly. Its settlement may itself have met the
+    // Store that could not answer, and then says so rather than claiming a
+    // clean release.
+    let settled = tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
+        .await
+        .expect("the retired owner settles");
+    assert!(
+        matches!(
+            settled,
+            Ok(()) | Err(crate::transcode::source_actor::SourceWorkerError::Unresolved)
+        ),
+        "{settled:?}"
+    );
+    session.stop().await;
+    fixture.shutdown().await;
+}
+
+/// The growing deadline judgement on a real owner: a wait over a producer
+/// that advanced passes and keeps the owner; a stuck one is terminal and
+/// retires it, with Revoke, and the owner settles. Judging the same stall
+/// again (the request's own deadline after its inner wait) changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_a_stuck_producer_retires_its_owner_and_a_slow_one_does_not() {
+    use std::time::Duration;
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let session = LiveSourceSession::start(&fixture, false).await;
+    session
+        .assert_live(&fixture, "Status of the live copy")
+        .await;
+    let owned = live_source_owner(&fixture).await;
+    let slow = owned.actor.deadline_refusal_for_test(false);
+    assert!(slow.is_transient());
+    assert!(!owned.actor.retirement_requested_for_test());
+    session
+        .assert_live(&fixture, "a slow producer keeps the session")
+        .await;
+    let stuck = owned.actor.deadline_refusal_for_test(true);
+    assert!(!stuck.is_transient());
+    assert!(owned.actor.retirement_requested_for_test());
+    assert!(!owned.actor.deadline_refusal_for_test(true).is_transient());
+    assert!(
+        !LiveSourceSession::is_retry(session.status(&fixture).await).await,
+        "a stuck producer's session is never answered as a retry"
+    );
+    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
+        .await
+        .expect("the stuck owner settles")
+        .expect("settled cleanly");
+    session.stop().await;
+    fixture.shutdown().await;
+}
+
+/// A real copy's drive loop charges memory as it goes (each step checks the
+/// charge covers its hold), and a finished copy returns all of it, though
+/// its production stays up for its viewers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_a_real_copy_charges_what_it_holds() {
+    use std::time::Duration;
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let session = LiveSourceSession::start(&fixture, false).await;
+    session
+        .assert_live(&fixture, "Status of the live copy")
+        .await;
+    let owned = live_source_owner(&fixture).await;
+    let production = owned
+        .actor
+        .growing_backing()
+        .expect("growing copy")
+        .production
+        .clone();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !production.files.lock().await.complete() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fixture copy finishes");
+    // A finished copy holds nothing: its charge goes back to the pool,
+    // though the production that served it lives on for its viewers.
+    let pool = fixture.state.transcode.admissions().copy_memory();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while production.memory_for_test().0.is_some() || pool.usage().0 != 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the finished copy releases its charge");
+    let (_, peak) = production.memory_for_test();
+    assert!(peak > 0, "the copy was charged while it ran");
+    session.stop().await;
+    fixture.shutdown().await;
+}
+
+/// A segment request whose own deadline passes, its read parked, is judged
+/// by production progress on the real owner. A copy that finished producing
+/// committed nothing during the wait, and is still not stuck: the refusal
+/// passes and the session stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_a_finished_copys_segment_deadline_is_not_a_stall() {
+    use std::time::{Duration, Instant};
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let session = LiveSourceSession::start(&fixture, false).await;
+    session
+        .assert_live(&fixture, "Status of the live copy")
+        .await;
+    let owned = live_source_owner(&fixture).await;
+    let init = plurx_core::sharing_resources::SharingHlsResource::parse("init.mp4")
+        .expect("the copy's init");
+    // A hang here is the regression: the deadline must answer while the
+    // parked read still holds its open.
+    let refused = tokio::time::timeout(
+        Duration::from_secs(20),
+        owned
+            .actor
+            .open_resource_past_deadline_for_test(&init, Instant::now() + Duration::from_secs(2)),
+    )
+    .await
+    .expect("the request answers at its deadline")
+    .err()
+    .expect("the parked read misses its deadline");
+    assert_eq!(
+        refused.error,
+        crate::transcode::source_actor::SourceWorkerError::Deadline
+    );
+    assert!(refused.is_transient(), "a finished copy is not stuck");
+    assert!(!owned.actor.retirement_requested_for_test());
+    session
+        .assert_live(&fixture, "the session outlives the missed deadline")
+        .await;
+    session.stop().await;
+    fixture.shutdown().await;
+}
+
+/// The stall judgement reads lock-free mirrors of the real range: once the
+/// copy has produced, they agree with the range itself, and the child's
+/// delivered media was counted. A re-anchor a waiting viewer requests moves the
+/// real read bank to the produced end at its next refresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_a_real_copy_mirrors_its_progress_and_applies_a_reanchor() {
+    use std::time::Duration;
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let session = LiveSourceSession::start(&fixture, false).await;
+    session
+        .assert_live(&fixture, "Status of the live copy")
+        .await;
+    let owned = live_source_owner(&fixture).await;
+    let production = owned
+        .actor
+        .growing_backing()
+        .expect("growing copy")
+        .production
+        .clone();
+    let (mirror, real) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (mirror, real) = production.stall_mirrors_for_test().await;
+            if real.1 {
+                return (mirror, real);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fixture copy finishes");
+    assert_eq!(
+        (mirror.0, mirror.1),
+        real,
+        "the mirrors are the range's own counts"
+    );
+    assert!(real.0 > 1, "the copy committed its init and segments");
+    assert!(mirror.2 > 0, "the child's delivered media was counted");
+    let end = production.produced_end_for_test().expect("an origin");
+    production.reanchor_at_head();
+    production
+        .refresh_read_bank()
+        .await
+        .expect("the bank refreshes");
+    assert_eq!(production.bank_anchor_for_test().await, end);
+    assert!(!production.reanchor_pending());
+    session.stop().await;
+    fixture.shutdown().await;
+}
+
+/// A direct owner answers Status like a growing one: a refusal that passes
+/// (its open bodies full, a ledger the Store cannot answer for) is a retry
+/// and keeps the owner; a refusal that does not (its file replaced) retires
+/// it, and the next Status is the terminal projection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_direct_status_retries_what_passes_and_retires_over_what_does_not() {
+    use std::time::{Duration, Instant};
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::Direct, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let session = LiveSourceSession::start(&fixture, true).await;
+    session
+        .assert_live(&fixture, "Status of the direct session")
+        .await;
+    let owned = live_source_owner(&fixture).await;
+    assert!(owned.actor.is_direct());
+
+    let mut bodies = Vec::new();
+    while let Ok((_, guard)) = owned
+        .actor
+        .open_direct_start(Instant::now() + Duration::from_secs(5))
+        .await
+    {
+        bodies.push(guard);
+        assert!(bodies.len() <= 64, "the open-body limit holds");
+    }
+    assert!(
+        LiveSourceSession::is_retry(session.status(&fixture).await).await,
+        "full open bodies are a retry"
+    );
+    assert!(!owned.actor.retirement_requested_for_test());
+    drop(bodies);
+    session
+        .assert_live(&fixture, "Status once bodies close")
+        .await;
+
+    set_ledger_unreadable(&fixture, true).await;
+    let unreadable = LiveSourceSession::is_retry(session.status(&fixture).await).await;
+    set_ledger_unreadable(&fixture, false).await;
+    assert!(
+        unreadable,
+        "a ledger the Store cannot answer for is a retry"
+    );
+    assert!(!owned.actor.retirement_requested_for_test());
+    session
+        .assert_live(&fixture, "Status once the ledger reads")
+        .await;
+
+    // A file replaced under the session: its identity no longer matches.
+    let path = owned.actor.source_path_for_test();
+    let modified = std::fs::metadata(&path)
+        .expect("source metadata")
+        .modified()
+        .expect("source mtime");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .expect("source file")
+        .set_modified(modified + Duration::from_secs(60))
+        .expect("replaced source");
+    assert!(
+        !LiveSourceSession::is_retry(session.status(&fixture).await).await,
+        "a replaced file is never a retry"
+    );
+    assert!(
+        owned.actor.retirement_requested_for_test(),
+        "the terminal direct refusal retires the owner"
+    );
+    tokio::time::timeout(Duration::from_secs(20), owned.actor.settled_for_test())
+        .await
+        .expect("the retired direct owner settles")
+        .expect("settled cleanly");
+    let answer = session.status(&fixture).await;
+    assert_eq!(answer.status(), StatusCode::OK, "the terminal projection");
+    let body = axum::body::to_bytes(answer.into_body(), 64 * 1024)
+        .await
+        .expect("terminal body");
+    let projection: Value = serde_json::from_slice(&body).expect("terminal projection");
+    assert!(projection.get("direct").is_none(), "{projection}");
+    assert!(projection.get("state").is_some(), "{projection}");
+    session.stop().await;
+    fixture.shutdown().await;
+}
+async fn actual_source_range_delivery(mode: SourceFixtureMode) {
+    Box::pin(actual_source_range_delivery_with(mode, false)).await;
+}
+/// A measurement the Source records while a shared copy plays (here the
+/// Dolby Vision levels backfill's graft, as a background pass writes it)
+/// leaves the receiver's session answering. Every Status and resource request
+/// re-checks the live file revision, and before the probe became an allowlist
+/// in that revision the graft re-keyed the file, so the receiver's next
+/// Status and every later playlist and segment were refused mid-playback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_http_a_measurement_recorded_mid_session_keeps_the_receivers_session() {
+    Box::pin(actual_source_range_delivery_with(
+        SourceFixtureMode::RangeCopy,
+        true,
+    ))
+    .await;
+}
+async fn actual_source_range_delivery_with(mode: SourceFixtureMode, graft_mid_session: bool) {
+    let mut fixture = real_source_start_fixture_with(mode, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(crate::serve_http(
+        listener,
+        super::super::sharing::peer_router((*fixture.state).clone()),
+        async move {
+            let _ = stopped.await;
+        },
+        crate::HTTP_TIMEOUTS,
+    ));
+    let sessions = format!(
+        "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+        fixture.reference.item_id.as_str(),
+        fixture.reference.file_id.as_str()
+    );
+    let response = actual_resource_request(
+        address,
+        true,
+        &sessions,
+        fixture.headers.clone(),
+        fixture.request.clone(),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("Start envelope");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{mode:?} range Start: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let decoded = super::super::decode_source_start_response(&bytes, &fixture.reference)
+        .expect("strict Source envelope");
+    assert!(!decoded.response().vod, "a growing copy is a bounded view");
+    // A copy's output is the source's own geometry, whatever rung its plan
+    // resolved (the Profile 7 fixture asks for a lower one).
+    assert_eq!(
+        decoded.response().height,
+        180,
+        "{mode:?}: the source's height"
+    );
+    assert!(receiver_presentation::response_presentable(
+        decoded.response(),
+        true,
+        true
+    ));
+    let mut recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    let request = recipe["session"]["request_id"]
+        .as_str()
+        .expect("request")
+        .to_owned();
+    recipe["incarnation_id"] = json!(decoded.incarnation_id());
+    recipe["session_id"] = json!(decoded.response().session_id);
+    recipe["control_epoch"] = json!(
+        decoded
+            .response()
+            .control
+            .as_ref()
+            .expect("control")
+            .control_epoch
+    );
+    let operation = format!("{sessions}/{request}");
+    if graft_mid_session {
+        let file = fixture
+            .state
+            .store
+            .get_file(1)
+            .await
+            .expect("stored file")
+            .expect("the shared file");
+        assert!(fixture
+            .state
+            .store
+            .merge_file_probe_dv_levels(
+                file.id,
+                file.size,
+                file.mtime,
+                &plurx_core::scan::dv_levels::DvLevelsRecord::unreadable("mid-session"),
+            )
+            .await
+            .expect("DV levels graft"));
+    }
+    let response = actual_resource_request(
+        address,
+        true,
+        &format!("{operation}/status"),
+        fixture.headers.clone(),
+        serde_json::to_vec(&recipe).expect("status body"),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("Status envelope");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{mode:?} Status after Start: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let confirmed = super::super::decode_source_start_response(&bytes, &fixture.reference)
+        .expect("strict Source status envelope");
+    assert_eq!(confirmed.incarnation_id(), decoded.incarnation_id());
+    assert_eq!(
+        confirmed.response().session_id,
+        decoded.response().session_id
+    );
+    let mut playlist = recipe.clone();
+    playlist["resource"] = json!(decoded
+        .response()
+        .playlist_url
+        .strip_prefix(&format!("/api/v1/hls/{}/", decoded.response().session_id))
+        .expect("session playlist"));
+    let response = actual_resource_request(
+        address,
+        true,
+        &format!("{operation}/resources"),
+        fixture.headers.clone(),
+        serde_json::to_vec(&playlist).expect("playlist body"),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("playlist bytes");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{mode:?} playlist: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert!(bytes.starts_with(b"#EXTM3U"));
+    if matches!(
+        mode,
+        SourceFixtureMode::RangeAudioCopy
+            | SourceFixtureMode::RangeDolbyVisionConverted
+            | SourceFixtureMode::RangeWebNativeAudioCopy
+    ) {
+        let init = actual_range_init(address, &operation, &fixture, &playlist, &bytes).await;
+        let has = |needle: &[u8]| init.bytes.windows(needle.len()).any(|w| w == needle);
+        let video = init.video().expect("the AV init carries its video");
+        assert_eq!(init.tracks.len(), 2, "{mode:?}: video and audio");
+        if matches!(mode, SourceFixtureMode::RangeWebNativeAudioCopy) {
+            // Chrome decodes no E-AC-3: its AAC sink takes the conversion.
+            assert!(has(b"mp4a") && !has(b"ec-3"), "E-AC-3 converts to AAC");
+            assert!(!video.dolby_vision_config, "SDR video");
+        } else if matches!(mode, SourceFixtureMode::RangeAudioCopy) {
+            // E-AC-3 passes through, so the muxer's Dolby brand reached this
+            // output: the case the canonical/AV companion check must accept.
+            assert!(has(b"ec-3") && has(b"dec3"), "E-AC-3 passes through");
+            assert!(!has(b"mp4a"), "E-AC-3 is not converted");
+            assert!(!video.dolby_vision_config, "SDR video");
+        } else {
+            // TrueHD converts to AAC; the Profile 8.1 conversion keeps its
+            // Dolby Vision record and brand on the served video.
+            let master = String::from_utf8_lossy(&bytes);
+            assert!(
+                master.contains("SUPPLEMENTAL-CODECS=\"dvh1.08."),
+                "Profile 8.1 signalled: {master}"
+            );
+            assert!(has(b"mp4a") && !has(b"mlpa"), "TrueHD converts to AAC");
+            assert!(video.dolby_vision_config, "Dolby Vision record kept");
+            assert!(has(b"dby1"), "Dolby Vision brand kept");
+        }
+    }
+    let response = actual_resource_request(
+        address,
+        true,
+        &format!("{operation}/end"),
+        fixture.headers.clone(),
+        serde_json::to_vec(&recipe).expect("End body"),
+    )
+    .await;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+        .await
+        .expect("End receipt");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{mode:?} End: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let receipt: Value = serde_json::from_slice(&bytes).expect("End receipt");
+    assert_eq!(receipt["settled"], json!(true));
+    assert_eq!(receipt["incarnation_id"], json!(decoded.incarnation_id()));
+    let _ = stop.send(());
+    let _ = server.await;
+    fixture.shutdown().await;
+}
+/// The receiver half of the production web Start (2026-11-21: published on
+/// the Source, never fetched, `sharing_start_unresolved` at the viewer). The
+/// receiver's own pinned-connection client sends the range Start with the
+/// viewer's start clock and all three affirmations, re-posts typed "not yet"
+/// answers as its owner does, confirms with Status on a fresh connection, and
+/// then runs the owner's acceptance and B's public projection on what came
+/// back. The bounded view is the Source's growing copy with its rolling
+/// control lease, and the reply B publishes must be one a shared client binds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_receiver_consumes_the_range_copy_start_the_source_published() {
+    use crate::sharing_client::{PeerConnection, SourcePeerLineage, SourcePeerSession, StartRetry};
+    use std::time::Duration;
+    let mut fixture = real_source_start_fixture_with(SourceFixtureMode::RangeCopy, None).await;
+    fixture.keep_fixture_membership_stable().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(crate::serve_http(
+        listener,
+        super::super::sharing::peer_router((*fixture.state).clone()),
+        async move {
+            let _ = stopped.await;
+        },
+        crate::HTTP_TIMEOUTS,
+    ));
+    let endpoint = plurx_core::sharing::Endpoint {
+        ipv4: std::net::Ipv4Addr::LOCALHOST,
+        ipv6: None,
+        ts_fqdn: "source.fixture.ts.net".into(),
+        port: address.port(),
+        spki_sha256: "0".repeat(64),
+    };
+    let credential = plurx_core::secrets::Secret::from_cleartext(
+        fixture.headers["authorization"]
+            .to_str()
+            .expect("credential header")
+            .strip_prefix("CinemaShare ")
+            .expect("CinemaShare credential"),
+    );
+    let viewer = fixture.headers["cinemashare-viewer"]
+        .to_str()
+        .expect("viewer header")
+        .to_owned();
+    let wrapper = String::from_utf8(fixture.request.clone()).expect("canonical wrapper");
+    let recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    // B retains the viewer's own request; the wrapper's session is that
+    // request with B's request and playback identities.
+    let request_json = recipe["session"].to_string();
+    let connect = || async {
+        PeerConnection::fixture_verified(
+            tokio::net::TcpStream::connect(address)
+                .await
+                .expect("pinned Source connection"),
+            endpoint.clone(),
+        )
+        .await
+        .expect("receiver peer connection")
+    };
+    let mut peer = connect().await;
+    let viewer_end = tokio::time::Instant::now() + Duration::from_secs(120);
+    let decoded = loop {
+        let remaining = viewer_end.saturating_duration_since(tokio::time::Instant::now());
+        match peer
+            .file_start(
+                &credential,
+                &fixture.reference,
+                &viewer,
+                &wrapper,
+                Some(remaining),
+            )
+            .await
+        {
+            Err(error) if StartRetry::from_peer(error).is_some() => {
+                let retry = StartRetry::from_peer(error).expect("typed retry");
+                assert!(
+                    tokio::time::Instant::now() < viewer_end,
+                    "the Source never published the range Start"
+                );
+                tokio::time::sleep(Duration::from_secs(retry.retry_after_secs)).await;
+            }
+            result => break result.expect("receiver Start exchange"),
+        }
+    };
+    let affirmed = peer.receiver_presentation_affirmed();
+    assert!(affirmed, "the receiver's Start affirms bounded ranges");
+    let crate::http::sharing_direct_wire::DecodedSourceStart::Hls(decoded) = decoded else {
+        panic!("an HLS range Start");
+    };
+    let (_, incarnation, response) = (*decoded).into_parts();
+    assert!(!response.vod, "a range Start runs the growing copy");
+    // The owner's acceptance of the received Start (`run_owner`).
+    let client_range = receiver_presentation::client_supports_range(&request_json);
+    assert!(receiver_presentation::response_presentable(
+        &response,
+        client_range,
+        affirmed
+    ));
+    assert!(
+        crate::http::sharing_start_decode::delivered_range_presentable(&request_json, &response)
+    );
+    let known = SourcePeerLineage::from_start(incarnation, &response).expect("Source lineage");
+    let session = SourcePeerSession::new(fixture.reference.clone(), &fixture.request)
+        .expect("receiver peer session");
+    // Status on a fresh pinned connection, as the owner's confirmation opens.
+    let status = connect()
+        .await
+        .file_status(&credential, &viewer, &session, &known)
+        .await
+        .expect("receiver Status after Start");
+    let confirmed = status.response().expect("HLS Status").clone();
+    // The copy advertises the lease it keeps: the shared session lease.
+    let source_control = response.control.clone().expect("Source control bootstrap");
+    assert_eq!(
+        source_control.lease_timeout_ms,
+        crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS
+    );
+    // One control exchange, relayed as B relays its viewer's, on a fresh
+    // pinned connection: the Source accepts it and reports the same lease.
+    // The copy may start on the keyframe before zero; a control position is
+    // never negative, and zero is inside the produced range either way.
+    let origin = response
+        .media_origin_ms
+        .expect("signed bounded origin")
+        .max(0);
+    let exchange = {
+        use crate::playback_control as pc;
+        pc::ControlRequestV1 {
+            intent: None,
+            protocol: pc::PROTOCOL_V1.to_owned(),
+            generation: source_control.generation.clone(),
+            control_epoch: source_control.control_epoch,
+            client_instance_id: "6f1c2d1e-7f9a-4b8e-9d3c-2a1b0c9d8e7f".to_owned(),
+            sequence: 1,
+            demand: pc::PlaybackDemand::Active,
+            position_ms: origin,
+            buffered_from_ms: Some(origin),
+            buffered_through_ms: origin + 500,
+            playback_rate: 1.0,
+            render_state: pc::RenderState::Rendering,
+            seek_target_ms: None,
+            observed_download_bps: None,
+            selection: pc::ClientSelection {
+                quality: pc::QualitySelection::Original,
+                audio_track: None,
+                subtitle: pc::SubtitleSelection {
+                    mode: pc::SubtitleMode::Off,
+                    track: None,
+                },
+                audio_offset_ms: 0,
+                codec: pc::CodecPolicy::Auto,
+                dynamic_range: pc::DynamicRangePolicy::Auto,
+            },
+            capabilities: Some(pc::DynamicCapabilities {
+                presentation_target: None,
+                decoder_caps: None,
+                platform: pc::ClientPlatform::Web,
+                max_height: 1080,
+                codecs: vec![pc::CodecPolicy::H264],
+                dynamic_ranges: vec![pc::DynamicRangePolicy::Sdr],
+                dual_player_preparation: false,
+            }),
+            observation: None,
+            acknowledgement: None,
+            supported_actions: Some(vec!["hold".to_owned(), "retry_resource".to_owned()]),
+        }
+    };
+    // The live copy's own expiry, read at chosen instants: a renewal at or
+    // after `before` keeps it alive one lease past `before`; without one, it
+    // has expired by then. No wall-clock wait or tolerance is involved.
+    let request_id = Uuid::parse_str(
+        recipe["session"]["request_id"]
+            .as_str()
+            .expect("Source request"),
+    )
+    .expect("Source request id");
+    let backing = fixture
+        .state
+        .transcode
+        .source_http_starts
+        .growing_backing(request_id)
+        .expect("the range Start is served from a growing copy");
+    let lease = Duration::from_millis(u64::from(
+        crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS,
+    ));
+    let renewed_since = |before: std::time::Instant| !backing.activity_expired_at(before + lease);
+    let before = std::time::Instant::now();
+    let accepted = connect()
+        .await
+        .file_control(&credential, &viewer, &session, &known, &exchange)
+        .await
+        .expect("relayed control exchange")
+        .into_outcome()
+        .expect("the Source accepts the exchange");
+    assert_eq!(accepted.accepted_sequence, 1);
+    assert!(
+        renewed_since(before),
+        "an accepted exchange renews the copy"
+    );
+    let kept = accepted.lease.expires_at_unix_ms - accepted.server_time_unix_ms;
+    let advertised = i64::from(crate::transcode::source_actor::GROWING_LEASE_TIMEOUT_MS);
+    assert!(
+        kept > i64::from(crate::playback_control::ROLLING_LEASE_TIMEOUT_MS) && kept <= advertised,
+        "the copy reports the lease it advertised, not the rolling one: {kept} ms"
+    );
+    // (d) B's own Status says B's owner is alive, not that anyone watches.
+    let before = std::time::Instant::now();
+    connect()
+        .await
+        .file_status(&credential, &viewer, &session, &known)
+        .await
+        .expect("receiver Status");
+    assert!(!renewed_since(before), "Status does not renew the copy");
+    // (c) Every resource the viewer fetches renews it: the playlist, and the
+    // initialization segment it names.
+    let operation = format!(
+        "http://{address}/sharing/v1/items/{}/files/{}/sessions/{request_id}",
+        fixture.reference.item_id.as_str(),
+        fixture.reference.file_id.as_str()
+    );
+    let mut lineage = recipe.clone();
+    lineage["incarnation_id"] = json!(incarnation);
+    lineage["session_id"] = json!(response.session_id);
+    lineage["control_epoch"] = json!(source_control.control_epoch);
+    let prefix = format!("/api/v1/hls/{}/", response.session_id);
+    let fetch = |resource: String| {
+        let mut body = lineage.clone();
+        body["resource"] = json!(resource);
+        let headers = fixture.headers.clone();
+        let url = format!("{operation}/resources");
+        async move {
+            let response = actual_resource_request(
+                address,
+                true,
+                &url,
+                headers,
+                serde_json::to_vec(&body).expect("resource body"),
+            )
+            .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+                .await
+                .expect("resource bytes");
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            bytes
+        }
+    };
+    let before = std::time::Instant::now();
+    let playlist = fetch(
+        response
+            .playlist_url
+            .strip_prefix(&prefix)
+            .expect("session playlist")
+            .to_owned(),
+    )
+    .await;
+    assert!(renewed_since(before), "a playlist fetch renews the copy");
+    let playlist = String::from_utf8(playlist.to_vec()).expect("playlist text");
+    let init = playlist
+        .lines()
+        .find_map(|line| line.strip_prefix("#EXT-X-MAP:URI=\""))
+        .and_then(|rest| rest.split('"').next())
+        .expect("the copy's playlist names its initialization segment")
+        .to_owned();
+    let before = std::time::Instant::now();
+    fetch(init).await;
+    assert!(renewed_since(before), "an init fetch renews the copy");
+    // (a) Exchanges whose anchor is past everything produced are refused,
+    // as B's 500 ms retries of one would be, and renew nothing. (b) So the
+    // copy that serves nothing more retires one lease after it last served,
+    // yet still outlives the old 60 s window.
+    let last_served = std::time::Instant::now();
+    let beyond = response.duration_ms.expect("fixture duration") + 1_000;
+    for sequence in 2..=4 {
+        let mut refused = exchange.clone();
+        refused.sequence = sequence;
+        refused.position_ms = beyond;
+        refused.buffered_from_ms = Some(beyond);
+        refused.buffered_through_ms = beyond;
+        let answer = connect()
+            .await
+            .file_control(&credential, &viewer, &session, &known, &refused)
+            .await
+            .map(|receipt| receipt.into_outcome());
+        assert!(
+            !matches!(answer, Ok(Ok(_))),
+            "an anchor past the produced range is refused"
+        );
+    }
+    assert!(
+        !renewed_since(last_served),
+        "refusals do not renew the copy"
+    );
+    assert!(
+        !backing.activity_expired_at(last_served + Duration::from_secs(61)),
+        "the copy outlives 60 s after it last served"
+    );
+    assert!(
+        backing.activity_expired_at(last_served + lease),
+        "it retires one lease after it last served"
+    );
+    assert_eq!(confirmed.session_id, response.session_id);
+    let source_session = Uuid::parse_str(&response.session_id).expect("Source session");
+    let receiver_session = Uuid::new_v4();
+    let receiver_incarnation = Uuid::new_v4();
+    let public = crate::http::sharing_playback_wire::project_shared_start_with_receiver(
+        confirmed,
+        source_session,
+        receiver_session,
+        receiver_incarnation,
+        1,
+        affirmed && client_range,
+    )
+    .expect("B projects the Start the Source published");
+    // What every shared client binds (web `sharedPlaybackStartContext`,
+    // Apple and Android `bindInitial`): B's session, control and lease.
+    assert!(!public.vod);
+    assert!(public.media_origin_ms.is_some());
+    assert_eq!(public.session_id, receiver_session.to_string());
+    let control = public.control.expect("B control bootstrap");
+    assert_eq!(
+        control.url,
+        format!("/api/v1/hls/{receiver_session}/control")
+    );
+    assert_eq!(control.generation, receiver_incarnation.to_string());
+    assert_eq!(control.next_exchange_ms, 5000);
+    assert_eq!(
+        control.lease_timeout_ms,
+        crate::playback_control::VOD_LEASE_TIMEOUT_MS
+    );
+    connect()
+        .await
+        .file_end(&credential, &viewer, &session, Some(&known))
+        .await
+        .expect("receiver End");
+    let _ = stop.send(());
+    let _ = server.await;
+    fixture.shutdown().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sharing_source_http_dolby_vision_converted_h1_h2_and_confirmed_end() {
@@ -1348,10 +3101,13 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
     let incarnation_id = Uuid::new_v4();
     let incarnation = incarnation_id.to_string();
     let info = crate::transcode::StartInfo {
+        hdr10plus_carried: false,
+        hdr10plus_generated: false,
+        vod_copy_layout: None,
+        rolling_hls_layout: None,
         processed_dv_profile: None,
         processed_fel: None,
         degraded_processing: None,
-        processing_note: None,
         audio_delivery: prepared.request().audio_delivery.clone(),
         retained_output: None,
         session_id: session.clone(),
@@ -1691,6 +3447,64 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
         fixture.reference.item_id.as_str(),
         fixture.reference.file_id.as_str()
     );
+    if matches!(mode, SourceFixtureMode::NativeEncoded) {
+        // Order a real singleton heartbeat between the native resource's
+        // bound renewal guard and its SQL proposal. The old proposal must
+        // refuse and the same request must still return its actual master.
+        let (bound, propose, refused) =
+            plurx_core::store::HiqliteAuthStore::validation_pause_source_renewal(
+                decoded.incarnation_id(),
+            );
+        recipe["resource"] = json!("master.m3u8?subtitle=0");
+        let request = actual_resource_request(
+            address,
+            true,
+            &url,
+            fixture.headers.clone(),
+            serde_json::to_vec(&recipe).expect("heartbeat collision request"),
+        );
+        let collision = async {
+            let bound = bound.await.expect("actual renewal clock bound");
+            // The guard allows heartbeats committed while a write is in
+            // flight. Cross its exact upper bound before writing a heartbeat.
+            let bound = bound.saturating_add(
+                plurx_core::cluster::timing::membership::SOURCE_MEMBER_OBSERVATION_MAX_AGE_MS,
+            );
+            let remaining = bound
+                .saturating_add(1)
+                .saturating_sub(crate::state::clock_ms());
+            tokio::time::sleep(Duration::from_millis(remaining.max(0) as u64)).await;
+            fixture
+                .state
+                .cluster
+                .test_membership()
+                .validation_force_heartbeat()
+                .await
+                .expect("commit real same-member heartbeat");
+            propose.send(()).expect("release the guarded proposal");
+            refused.await.expect("original bound SQL refuses");
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(25), async {
+            tokio::join!(request, collision)
+        })
+        .await
+        .expect("membership collision and resource fit their existing deadline");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "fresh same-owner renewal"
+        );
+        assert_eq!(
+            response.headers()["cinemashare-resource"],
+            "master.m3u8?subtitle=0"
+        );
+        let playlist = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("real master bytes");
+        assert!(std::str::from_utf8(&playlist)
+            .expect("real master text")
+            .contains("subs/1/index.m3u8"));
+    }
     // An HDR or Dolby Vision session opens on the master even without a
     // selected subtitle: only the master can say VIDEO-RANGE and
     // SUPPLEMENTAL-CODECS.
@@ -1898,6 +3712,50 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
                     serde_json::to_vec(&recipe).expect("native request"),
                 )
                 .await;
+                if response.status() != StatusCode::OK {
+                    let status = response.status();
+                    let body = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        axum::body::to_bytes(response.into_body(), 128 * 1024),
+                    )
+                    .await;
+                    let body = match body {
+                        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                        Ok(Err(error)) => format!("native failure body read failed: {error}"),
+                        Err(_) => "native failure body exceeded the 2s diagnostic bound".to_owned(),
+                    };
+                    let retained = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fixture
+                            .state
+                            .transcode
+                            .hls_session_status(&decoded.response().session_id),
+                    )
+                    .await;
+                    let retained = match retained {
+                        Ok(value) => {
+                            serde_json::to_value(value).expect("retained native HLS diagnostic")
+                        }
+                        Err(_) => json!({"diagnostic_timeout":"retained_status"}),
+                    };
+                    let task = fixture_start_diagnostic(
+                        &fixture.state,
+                        &fixture.headers,
+                        &fixture.request,
+                        fixture.reference.item_id.as_str(),
+                        fixture.reference.file_id.as_str(),
+                    );
+                    let members = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        fixture.state.cluster.source_members().observe(),
+                    )
+                    .await;
+                    panic!(
+                        "actual native Source resource {resource} h2={h2} refused: {status}; body={}; retained={retained}; task={task}; current_member_floor={:?}",
+                        body,
+                        members.as_ref().map(|value| value.as_ref().map(|observation| observation.is_some())),
+                    );
+                }
                 assert_eq!(response.status(), StatusCode::OK, "native {resource}");
                 assert_eq!(response.headers()["cinemashare-resource"], resource);
                 let mime = response.headers()["content-type"]
@@ -2147,15 +4005,60 @@ async fn actual_vtt_writer_end(
         ))
         .expect("request");
     *request.headers_mut() = fixture.headers.clone();
-    let send = tokio::spawn(async move { sender.send_request(request).await });
+    let mut send = tokio::spawn(async move { sender.send_request(request).await });
     let connection = captured.await.expect("actual accepted VTT connection");
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // Keep the same marker and deadline, but observe the real request instead
+    // of treating every failed response/transport as an unobserved DATA wait.
+    let marker_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut received: Option<hyper::Response<hyper::body::Incoming>> = None;
+    let mut send_completed = false;
+    let marker = tokio::time::timeout_at(marker_deadline, async {
         while !probe.blocked.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
+            tokio::select! {
+                result = &mut send, if !send_completed => {
+                    send_completed = true;
+                    let response = match result {
+                        Ok(Ok(response)) => response,
+                        Ok(Err(error)) => panic!(
+                            "actual VTT request failed before DATA: {error}; task={}; actor_settlement={:?}; connection_closed={}",
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(),
+                        ),
+                        Err(error) => panic!(
+                            "actual VTT request task failed before DATA: {error}; task={}; actor_settlement={:?}",
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(),
+                        ),
+                    };
+                    if response.status() != StatusCode::OK {
+                        let status = response.status();
+                        eprintln!("actual VTT refused before DATA: {status}; task={}", fixture_task_diagnostic(entry));
+                        let body = tokio::time::timeout_at(
+                            marker_deadline,
+                            axum::body::to_bytes(axum::body::Body::new(response.into_body()), 128 * 1024),
+                        ).await;
+                        let body = match body {
+                            Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                            Ok(Err(error)) => format!("body read failed: {error}"),
+                            Err(_) => "body did not finish within the original DATA deadline".to_owned(),
+                        };
+                        panic!(
+                            "actual VTT refused before DATA: {status}; body={body}; task={}; actor_settlement={:?}; connection_closed={}",
+                            fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(),
+                        );
+                    }
+                    // Retain the actual successful incoming body just as the
+                    // JoinHandle retained its response before diagnostics.
+                    received = Some(response);
+                }
+                () = tokio::task::yield_now() => {}
+            }
         }
-    })
-    .await
-    .expect("actual VTT DATA at blocked accepted writer");
+    }).await;
+    assert!(
+        marker.is_ok(),
+        "actual VTT DATA at blocked accepted writer timed out; response_status={:?}; send_completed={send_completed}; send_finished={}; task={}; actor_settlement={:?}; connection_closed={}; writer_dropped={}",
+        received.as_ref().map(|response| response.status()), send.is_finished(),
+        fixture_task_diagnostic(entry), owned.actor.settlement_status(), connection.closed().is_closed(), probe.dropped.load(Ordering::SeqCst),
+    );
     assert!(probe.queued_start.load(Ordering::SeqCst));
     assert!(!probe.dropped.load(Ordering::SeqCst));
     assert!(!connection.closed().is_closed());
@@ -2217,8 +4120,11 @@ async fn actual_vtt_writer_end(
         receipt["incarnation_id"],
         owned.assignment.binding().incarnation_id().to_string()
     );
-    send.abort();
-    let _ = send.await;
+    if !send_completed {
+        send.abort();
+        let _ = send.await;
+    }
+    drop(received);
     driver.abort();
     let _ = driver.await;
     let _ = stop.send(());
@@ -2851,6 +4757,250 @@ async fn actual_source_genuine_invitation() {
         matches!(replay,ClaimOutcome::Replay(grant) if grant==status.grant),
         "bootstrap secret must match the actual consumed invitation and unchanged approved grant"
     );
+    fixture.shutdown().await;
+}
+/// The owner process restarts under a live Source playback. The new process
+/// has no entry for it and a new driver registry boot, so the receiver's End
+/// was refused as retryable forever and the binding stayed held against the
+/// grant (a Source owner, 2026-11-27). It now settles from the durable rows: the
+/// binding releases, the session ends, and a replay gets the same receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharing_source_end_after_owner_restart_settles_the_superseded_incarnation() {
+    Box::pin(actual_source_end_after_owner_restart()).await;
+}
+async fn actual_source_end_after_owner_restart() {
+    use std::time::Duration;
+    let mut fixture = real_source_start_fixture().await;
+    fixture.keep_fixture_membership_stable().await;
+    let serve = |state: crate::state::AppState| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("actual private listener");
+        let address = listener.local_addr().expect("address");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(crate::serve_http(
+            listener,
+            super::super::sharing::peer_router(state),
+            async move {
+                let _ = stopped.await;
+            },
+            crate::HTTP_TIMEOUTS,
+        ));
+        (address, stop, server)
+    };
+    let sessions = |address: std::net::SocketAddr| {
+        format!(
+            "http://{address}/sharing/v1/items/{}/files/{}/sessions",
+            fixture.reference.item_id.as_str(),
+            fixture.reference.file_id.as_str()
+        )
+    };
+    let (address, stop, server) = Box::pin(serve((*fixture.state).clone())).await;
+    let started = Box::pin(actual_resource_request(
+        address,
+        true,
+        &sessions(address),
+        fixture.headers.clone(),
+        fixture.request.clone(),
+    ))
+    .await;
+    assert_eq!(started.status(), StatusCode::OK);
+    let start_bytes = axum::body::to_bytes(started.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("actual full Source envelope");
+    let decoded = super::super::decode_source_start_response(&start_bytes, &fixture.reference)
+        .expect("actual full strict Start");
+    assert_eq!(fixture.held_source_bindings().await, 1);
+    // The owner process dies: its listener and every connection go.
+    let _ = stop.send(());
+    let _ = server.await;
+    let restarted = Box::pin(fixture.restarted_state()).await;
+    assert_eq!(restarted.transcode.source_http_starts.live_entries(), 0);
+    // The forwarded gate: only the exact signed authority for this node's
+    // superseded boot passes; any other field keeps it fail-closed.
+    let found = super::superseded::lookup(&restarted, None, None, 4)
+        .await
+        .expect("durable lookup");
+    assert_eq!(found.len(), 1, "the dead boot's held incarnation");
+    let found = &found[0];
+    assert_eq!(
+        found.dead_boot(),
+        fixture.state.sharing.accepted_drivers.boot_id()
+    );
+    let binding = found.assignment().binding();
+    let wire = forwarding::ForwardAuthority {
+        credential_hash: found.initial_credential_hash().to_owned(),
+        principal: binding.principal().clone(),
+        owner_node_id: restarted.node_id.clone(),
+        incarnation_id: binding.incarnation_id(),
+        dispatch_generation: 1,
+        expected_registry_boot: found.dead_boot(),
+        reference: fixture.reference.clone(),
+        request_id: binding.request_id().parse().expect("request uuid"),
+        request_fingerprint: binding.request_fingerprint().to_owned(),
+        playback_id: binding.playback_id().to_owned(),
+        owner_identity: found.assignment().custody_identity(),
+        cleanup_only: true,
+    };
+    assert!(super::superseded::forwarded(&restarted, &wire)
+        .await
+        .is_some());
+    let refused = |change: fn(&mut forwarding::ForwardAuthority, Uuid)| {
+        let mut wire = wire.clone();
+        change(&mut wire, restarted.sharing.accepted_drivers.boot_id());
+        wire
+    };
+    for wire in [
+        refused(|wire, current| wire.expected_registry_boot = current),
+        refused(|wire, _| wire.expected_registry_boot = Uuid::new_v4()),
+        refused(|wire, _| wire.owner_node_id = "another-node".into()),
+        refused(|wire, _| wire.owner_identity = "e".repeat(64)),
+        refused(|wire, _| wire.incarnation_id = Uuid::new_v4()),
+        refused(|wire, _| wire.request_fingerprint = "f".repeat(64)),
+    ] {
+        assert!(super::superseded::forwarded(&restarted, &wire)
+            .await
+            .is_none());
+    }
+    let (address, stop, server) = Box::pin(serve((*restarted).clone())).await;
+    let recipe: Value = serde_json::from_slice(&fixture.request).expect("recipe");
+    let request = recipe["session"]["request_id"].as_str().expect("request");
+    let end = format!("{}/{request}/end", sessions(address));
+    // A receiver that received the Start names its lineage on End and
+    // accepts only a receipt that echoes it.
+    let control_epoch = decoded
+        .response()
+        .control
+        .as_ref()
+        .expect("actual control")
+        .control_epoch;
+    let mut known = recipe.clone();
+    known["incarnation_id"] = json!(decoded.incarnation_id());
+    known["session_id"] = json!(decoded.response().session_id);
+    known["control_epoch"] = json!(control_epoch);
+    let mut other = known.clone();
+    other["session_id"] = json!(Uuid::new_v4());
+    let conflict = Box::pin(actual_resource_request(
+        address,
+        true,
+        &end,
+        fixture.headers.clone(),
+        serde_json::to_vec(&other).expect("other lineage"),
+    ))
+    .await;
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let known = serde_json::to_vec(&known).expect("known lineage");
+    let status = Box::pin(actual_resource_request(
+        address,
+        true,
+        &format!("{}/{request}/status", sessions(address)),
+        fixture.headers.clone(),
+        known.clone(),
+    ))
+    .await;
+    assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+    if !cfg!(any(target_os = "linux", windows)) {
+        let response = Box::pin(actual_resource_request(
+            address,
+            true,
+            &end,
+            fixture.headers.clone(),
+            known.clone(),
+        ))
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(fixture.held_source_bindings().await, 1);
+        let status = Box::pin(actual_resource_request(
+            address,
+            true,
+            &format!("{}/{request}/status", sessions(address)),
+            fixture.headers.clone(),
+            known.clone(),
+        ))
+        .await;
+        assert_eq!(status.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let ledger = restarted
+            .store
+            .source_ingress_custody(found.assignment())
+            .await
+            .expect("refused local cleanup ledger")
+            .expect("exact Source ledger");
+        assert!(!ledger.state.is_sealed());
+    } else {
+        let mut receipts = Vec::new();
+        // The receiver keeps retrying End. Before the fix every attempt was 503.
+        for _ in 0..20 {
+            let response = Box::pin(actual_resource_request(
+                address,
+                true,
+                &end,
+                fixture.headers.clone(),
+                known.clone(),
+            ))
+            .await;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 128 * 1024)
+                .await
+                .expect("End body");
+            if status == StatusCode::OK {
+                receipts.push(serde_json::from_slice::<Value>(&bytes).expect("End receipt"));
+                if receipts.len() == 2 {
+                    break;
+                }
+                continue;
+            }
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(
+            receipts.len(),
+            2,
+            "End across the owner restart must settle, not retry forever"
+        );
+        assert_eq!(
+            receipts[0], receipts[1],
+            "an exact replay keeps its receipt"
+        );
+        let receipt = &receipts[0];
+        assert_eq!(receipt["settled"], json!(true));
+        assert_eq!(receipt["state"], json!("settled"));
+        assert_eq!(receipt["incarnation_id"], json!(decoded.incarnation_id()));
+        assert_eq!(receipt["reference"], json!(fixture.reference));
+        assert_eq!(receipt["request_id"], json!(request));
+        assert_eq!(receipt["session_id"], json!(decoded.response().session_id));
+        assert_eq!(receipt["control_epoch"], json!(control_epoch));
+        assert_eq!(
+            fixture.held_source_bindings().await,
+            0,
+            "the grant's occupancy is released"
+        );
+        assert_eq!(fixture.active_source_sessions().await, 0);
+        assert!(super::superseded::lookup(&restarted, None, None, 4)
+            .await
+            .expect("durable lookup")
+            .is_empty());
+    }
+    // A request this node never assigned still finds nothing to settle.
+    let mut unknown = recipe.clone();
+    let stranger = Uuid::new_v4();
+    unknown["session"]["request_id"] = json!(stranger);
+    let refused = Box::pin(actual_resource_request(
+        address,
+        true,
+        &format!("{}/{stranger}/end", sessions(address)),
+        fixture.headers.clone(),
+        serde_json::to_vec(&unknown).expect("unknown request"),
+    ))
+    .await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = stop.send(());
+    let _ = server.await;
+    drop(restarted);
     fixture.shutdown().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4160,40 +6310,44 @@ async fn actual_source_budgeted_start() {
         "local fall-through preserves the ingress clock"
     );
     // Past the viewer's whole window (2 s plus the re-post grace) the
-    // entry is still retained in pure preparation on its own budget. After
-    // this viewer window, release it into the real queue and rejoin only
-    // once its actual owned index child is held after spawn.
+    // same entry is still retained in pure preparation on its own budget.
     tokio::time::sleep_until(tokio::time::Instant::from_std(
         began + Duration::from_millis(4_600),
     ))
     .await;
     let held_preparation = preparation.reached().await;
+    let entry = entry_of(abandoned).expect("the original start is still retained");
+    let planned_incarnation = entry
+        .task
+        .stage
+        .lock()
+        .expect("stage")
+        .incarnation()
+        .expect("the original start has a planned incarnation");
+    // The first answer expired before assignment, so its driver could not
+    // register ingress custody. Repost without an answer clock so the real
+    // driver can register once preparation releases and the factory can run.
+    let mut admission = tokio::spawn(post(body(abandoned), None));
     let viewer_elapsed_before_release = began.elapsed();
     let preparation_released_at = Instant::now();
     held_preparation.release();
     // Free capacity before the actual queue's five-second limit. The next
     // observation is the real owned index child, with permit/fence/authority.
     drop(hold);
-    let entry = entry_of(abandoned).expect("the abandoned start's retained entry");
-    // The first POST answered while pure preparation was held, before any
-    // assignment or ingress registration. Observe this same entry's actual
-    // assignment before rejoining: the factory must see the rejoin driver's
-    // durable ingress custody before it may spawn a source-reading child.
-    let assignment = super::ingress::assigned(
-        &fixture.state,
-        &entry,
-        preparation_released_at + crate::seam_hooks::ASYNC_PAUSE_BOUND,
-    )
-    .await
-    .expect("the retained owner assigns on its preparation budget");
-    // Drive the original clocked rejoin while observing the actual child.
-    // Waiting for the child first would wait for custody that this very POST
-    // has not registered yet. Its original 300 ms answer clock is unchanged.
-    let (held_index, (status, _, bytes)) =
-        tokio::join!(index_pause.reached(), post(body(abandoned), Some(300)));
+    let held_index = tokio::select! {
+        held = index_pause.reached() => held,
+        answer = &mut admission => {
+            let (status, _, bytes) = answer.expect("admission caller joined");
+            panic!(
+                "the admission repost answered before the cold index spawned: {status} {}",
+                String::from_utf8_lossy(&bytes),
+            );
+        }
+    };
     let index_after_preparation_release = preparation_released_at.elapsed();
     // Rejoin while the actual owned index child is held, rather than
     // inferring a live cold-index operation from a planned incarnation.
+    let (status, _, bytes) = post(body(abandoned), Some(300)).await;
     assert_eq!(
         (status, typed(&bytes[..])),
         (
@@ -4203,14 +6357,15 @@ async fn actual_source_budgeted_start() {
         "the viewer's window does not end owned preparation: {}; viewer_elapsed={viewer_elapsed_before_release:?}, index_after_preparation_release={index_after_preparation_release:?}",
         String::from_utf8_lossy(&bytes)
     );
-    let incarnation = entry
-        .task
-        .stage
-        .lock()
-        .expect("stage")
-        .incarnation()
-        .expect("the entry owns its claim");
-    assert_eq!(incarnation, assignment.binding().incarnation_id());
+    assert!(std::sync::Arc::ptr_eq(
+        &entry,
+        &entry_of(abandoned).expect("the abandoned start's entry")
+    ));
+    let incarnation = ingress::actual_assignment(&entry)
+        .expect("the entry owns its assignment")
+        .binding()
+        .incarnation_id();
+    assert_eq!(incarnation, planned_incarnation);
     // Deliver End while this exact owned index child is held after spawn.
     // Its stage cannot complete or its queue expire before End ownership.
     // Releasing the existing seam lets the real index persist and settle.
@@ -4240,13 +6395,13 @@ async fn actual_source_budgeted_start() {
             bytes
         }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while entry.ending.lock().expect("End").is_none() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the End is owned");
+    let (status, _, bytes) = tokio::time::timeout(Duration::from_secs(5), admission)
+        .await
+        .expect("End retires the admitted Start waiter")
+        .expect("admission caller joined");
+    assert!(entry.ending.lock().expect("End").is_some());
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(typed(&bytes), "sharing_start_unavailable");
     assert!(
         held_index.is_held(),
         "owned index hold expired before End observation"
@@ -4424,4 +6579,184 @@ async fn actual_source_unclocked_start() {
         .expect("server joined")
         .expect("server drained");
     fixture.shutdown().await;
+}
+
+/// The receiver relays exactly the codes in `SOURCE_START_REFUSAL_CODES`: the
+/// list is every typed 422 a Source Start answers and nothing else. The match
+/// is exhaustive, so a new failure must be placed; a stale entry fails the
+/// set equality.
+#[test]
+fn every_typed_source_start_refusal_is_relayable() {
+    use SourceStartFailure as F;
+    fn every() -> [F; 18] {
+        // Compile-time completeness: adding a variant breaks this match.
+        let _ = |failure: F| match failure {
+            F::Unavailable
+            | F::NotYet
+            | F::RescanRequired
+            | F::CopyTargetExceeded
+            | F::CopyInitContractChanged
+            | F::CopyClockUnknown
+            | F::CopySyncUnverified
+            | F::CopyInputLimit
+            | F::CopyOutputSkew
+            | F::CopyHevcInspectionFailed
+            | F::HevcConfigurationUnsupported
+            | F::SourceDeclarationUnsupported(_)
+            | F::Capacity
+            | F::Conflict
+            | F::Unresolved
+            | F::Unsupported
+            | F::Deadline
+            | F::RetargetUnassigned => (),
+        };
+        [
+            F::Unavailable,
+            F::NotYet,
+            F::RescanRequired,
+            F::CopyTargetExceeded,
+            F::CopyInitContractChanged,
+            F::CopyClockUnknown,
+            F::CopySyncUnverified,
+            F::CopyInputLimit,
+            F::CopyOutputSkew,
+            F::CopyHevcInspectionFailed,
+            F::HevcConfigurationUnsupported,
+            F::SourceDeclarationUnsupported("bit_depth"),
+            F::Capacity,
+            F::Conflict,
+            F::Unresolved,
+            F::Unsupported,
+            F::Deadline,
+            F::RetargetUnassigned,
+        ]
+    }
+    let answered: std::collections::BTreeSet<&str> = every()
+        .into_iter()
+        .filter_map(|failure| match failure.response() {
+            ApiError::Typed {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code,
+                ..
+            } => Some(code),
+            _ => None,
+        })
+        .collect();
+    let listed: std::collections::BTreeSet<&str> =
+        super::SOURCE_START_REFUSAL_CODES.iter().copied().collect();
+    assert_eq!(answered, listed);
+    assert_eq!(listed.len(), super::SOURCE_START_REFUSAL_CODES.len());
+}
+
+/// A declaration the copy cannot carry answers its own typed 422, never the
+/// 409 `source_rescan_required`, and the reply names the condition.
+#[test]
+fn a_source_declaration_refusal_answers_its_own_code_and_condition() {
+    let producer = crate::transcode::source_actor::SourceWorkerError::SourceDeclarationUnsupported(
+        "bit_depth",
+    );
+    let ApiError::Typed {
+        status,
+        code,
+        message,
+    } = SourceStartFailure::from(producer).response()
+    else {
+        panic!("a typed refusal");
+    };
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(code, "source_declaration_unsupported");
+    assert!(message.contains("bit_depth"), "{message}");
+    assert!(super::SOURCE_START_REFUSAL_CODES.contains(&code));
+}
+
+#[test]
+fn source_start_refusals_expose_stage_and_response_code() {
+    let counts = super::SourceStartRefusals::default();
+    let producer = crate::transcode::source_actor::SourceWorkerError::CopyHevcInspectionFailed;
+    let mut inspection = SourceStartFailure::from(producer)
+        .response()
+        .into_response();
+    assert_eq!(inspection.status(), StatusCode::SERVICE_UNAVAILABLE);
+    inspection
+        .extensions_mut()
+        .insert(super::SourceStartStage("wait_ready"));
+    for _ in 0..2 {
+        counts.record(&inspection);
+    }
+    inspection
+        .extensions_mut()
+        .insert(super::SourceStartStage("prepare"));
+    counts.record(&inspection);
+    counts.record(&ApiError::Unauthorized.into_response());
+    counts.record(&StatusCode::OK.into_response());
+    let exposition = counts.prometheus();
+    assert_eq!(
+        exposition.lines().skip(1).collect::<Vec<_>>(),
+        [
+            "# TYPE plurx_shared_source_start_refusals_total counter",
+            "plurx_shared_source_start_refusals_total{stage=\"peer_guard\",code=\"401\"} 1",
+            "plurx_shared_source_start_refusals_total{stage=\"prepare\",code=\"copy_hevc_inspection_failed\"} 1",
+            "plurx_shared_source_start_refusals_total{stage=\"wait_ready\",code=\"copy_hevc_inspection_failed\"} 2",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn source_start_observer_counts_the_final_post_response_once() {
+    use tower::ServiceExt as _;
+    async fn answer() -> axum::response::Response {
+        let mut response = ApiError::typed(
+            StatusCode::TOO_MANY_REQUESTS,
+            "sharing_body_capacity",
+            "sharing body capacity",
+        )
+        .into_response();
+        response
+            .extensions_mut()
+            .insert(super::SourceStartStage("test_start_observer"));
+        response
+    }
+    let app = axum::Router::new()
+        .route(
+            super::forwarding::INGRESS_ROUTE,
+            axum::routing::post(answer).get(answer),
+        )
+        .route_layer(axum::middleware::from_fn(super::observe_source_start));
+    for method in ["GET", "POST"] {
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri("/sharing/v1/items/item/files/file/sessions")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert!(super::source_start_refusals_prometheus().lines().any(|line|
+        line == "plurx_shared_source_start_refusals_total{stage=\"test_start_observer\",code=\"sharing_body_capacity\"} 1"));
+}
+
+/// Avatar 6751 (2026-11-23): the viewer was told `copy_sync_unverified` for a
+/// copy whose fragments outgrew the copy's input hold. The receiver relays a
+/// Source Start refusal's code as it is, so the code must be the cause.
+#[test]
+fn a_copy_input_limit_reaches_the_receiver_as_its_own_code() {
+    let answer =
+        SourceStartFailure::from(crate::transcode::source_actor::SourceWorkerError::CopyInputLimit)
+            .response();
+    assert!(
+        matches!(
+            answer,
+            ApiError::Typed {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                code: "copy_range_input_limit",
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
 }

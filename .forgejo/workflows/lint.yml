@@ -1,0 +1,75 @@
+name: lint
+
+# Manual only: a release tag's code passed rustfmt and Clippy in its fast
+# lane, so tagging it does not rerun them (release-tag.yml).
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: false
+
+# Manual badge workflow. Ready main pull requests run workspace
+# Clippy in main-fast-lane.yml (`make lint`) after the one adversarial review.
+jobs:
+  lint:
+    if: github.server_url != 'https://github.com'
+    name: rustfmt + clippy
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 40
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/rust-native-deps
+        with:
+          desktop: "true"
+      - uses: https://github.com/Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
+      - name: Run rustfmt and Clippy
+        id: lint
+        continue-on-error: true
+        run: make fmt-check lint
+      - name: Publish the lint result
+        if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          LINT_RESULT: ${{ steps.lint.outcome }}
+        run: |
+          if [ "$LINT_RESULT" = success ]; then
+            message=passing; fill='#4c1'; color=brightgreen
+          else
+            message=failing; fill='#e05d44'; color=red
+          fi
+          scripts/publish-badge \
+            --branch badges-lint \
+            --alias codex/badges-lint \
+            --filename lint \
+            --label 'main lint' \
+            --message "$message" \
+            --fill "$fill" \
+            --json-color "$color" \
+            --label-width 54 \
+            --message-width 48
+      - name: Preserve the lint verdict
+        if: steps.lint.outcome != 'success'
+        run: exit 1
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"

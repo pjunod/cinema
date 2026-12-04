@@ -6,6 +6,61 @@ use super::*;
 pub(crate) use crate::serving_fence::SERVING_FENCE_SESSION_GRACE;
 
 impl TranscodeManager {
+    /// None identifies the existing legacy/VOD route; selected rolling End
+    /// probes its own actor with the same original exchange deadline.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn selected_preparation_requirement(
+        &self,
+        session_id: &str,
+        generation: &str,
+        owner_epoch: u64,
+        request: &crate::playback_control::ControlRequestV1,
+        deadline_unix_ms: i64,
+    ) -> Result<Option<bool>, crate::playback_control::ControlStateError> {
+        let Some(session) = self.sessions.lock().await.get(session_id).cloned() else {
+            return Ok(None);
+        };
+        session
+            .control
+            .preparation_requirement_before(generation, owner_epoch, request, deadline_unix_ms)
+            .await
+            .map(|requirement| requirement.map(|value| value.needed))
+    }
+
+    pub(crate) async fn reserve_rolling_control_context(
+        &self,
+        session_id: &str,
+        bytes: Option<usize>,
+    ) -> Result<
+        (
+            Option<crate::playback_control::ActorPayloadAllocation>,
+            crate::playback_control::ActorPayloadLifetime,
+        ),
+        crate::playback_control::ControlStateError,
+    > {
+        match self.sessions.lock().await.get(session_id).cloned() {
+            Some(session) => session.control.reserve_context_payload(bytes),
+            None => Ok((None, Default::default())),
+        }
+    }
+
+    /// No new admission: borrow the current selected rolling session's own
+    /// role partition before HTTP creates a retained context copy.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn reserve_rolling_control_payload(
+        &self,
+        session_id: &str,
+        bytes: usize,
+    ) -> Result<
+        Option<crate::playback_control::ActorPayloadAllocation>,
+        crate::playback_control::ControlStateError,
+    > {
+        match self.sessions.lock().await.get(session_id).cloned() {
+            Some(session) => session.control.reserve_selected_payload(bytes),
+            None => Ok(None),
+        }
+    }
+
     pub(crate) async fn preparation_storage_diagnostics(
         &self,
     ) -> crate::vodserve::preparation_storage::StorageDiagnostics {
@@ -628,20 +683,7 @@ impl TranscodeManager {
                     terminal_committer: terminal_committer.clone(),
                 }) as Arc<dyn crate::playback_control::RollingTerminalAdmission>
             });
-        let (
-            disposition,
-            accepted_sequence,
-            action,
-            action_suppressed,
-            preparation_directive,
-            platform,
-            selection,
-            lease_expires_at_unix_ms,
-            lease_timeout_ms,
-            flow_ticket,
-            lease_state,
-            acknowledged_end,
-        ) = match session
+        let (outcome, acknowledged_end) = match session
             .accept_control(
                 control,
                 deadline_unix_ms,
@@ -653,6 +695,7 @@ impl TranscodeManager {
             Ok(outcome) => outcome,
             Err(error) => return Some(Err(error)),
         };
+        let disposition = outcome.disposition;
         drop(transition);
         if acknowledged_end {
             let terminal = session
@@ -682,24 +725,7 @@ impl TranscodeManager {
         }
         Some(
             Arc::clone(self)
-                .finish_hls_session_control(
-                    session_id,
-                    session,
-                    disposition,
-                    accepted_sequence,
-                    action,
-                    action_suppressed,
-                    preparation_directive,
-                    platform,
-                    selection,
-                    lease_expires_at_unix_ms,
-                    lease_timeout_ms,
-                    flow_ticket,
-                    lease_state,
-                    false,
-                    None,
-                    None,
-                )
+                .finish_hls_session_control(session_id, session, outcome, false, None, None)
                 .await,
         )
     }
@@ -709,17 +735,7 @@ impl TranscodeManager {
         self: Arc<Self>,
         session_id: String,
         session: Arc<Session>,
-        disposition: crate::playback_control::ControlDisposition,
-        accepted_sequence: u64,
-        action: crate::playback_control::ControlAction,
-        action_suppressed: bool,
-        preparation_directive: Option<crate::playback_control::PreparationDirective>,
-        platform: crate::playback_control::ClientPlatform,
-        selection: crate::playback_control::SelectionObservation,
-        lease_expires_at_unix_ms: i64,
-        lease_timeout_ms: u32,
-        flow_ticket: u64,
-        lease_state: &'static str,
+        outcome: crate::playback_control::RollingControlOutcome,
         acknowledged_end: bool,
         terminal_handoff: Option<crate::playback_control::TerminalResponseHandoff>,
         terminal_committer: Option<Arc<dyn crate::playback_control::TerminalControlCommitter>>,
@@ -727,8 +743,22 @@ impl TranscodeManager {
         crate::playback_control::LocalControlResult,
         crate::playback_control::ControlStateError,
     > {
+        let disposition = outcome.disposition;
+        let accepted_sequence = outcome.accepted_sequence;
+        let action_suppressed = outcome.action_suppressed;
+        let platform = outcome.platform;
+        let flow_ticket = outcome.flow_ticket;
+        let lease_expires_at_unix_ms = outcome.lease.expires_at_unix_ms();
+        let lease_timeout_ms = outcome.lease.timeout_ms();
+        let lease_state = outcome.lease.terminal.map_or(
+            "active",
+            crate::playback_control::RollingTerminalCause::status,
+        );
         let rescue = terminal_handoff.clone();
-        let outcome = async {
+        let result = async move {
+            // Capture the complete carrier, not disjoint heap fields whose
+            // accounting guard could be dropped before a remaining snapshot.
+            let mut outcome = outcome;
             session.hooks.get().after_control_applied().await;
             // The actor also tickets replayed sequences. A caller whose first
             // response was lost can therefore wait for physical convergence.
@@ -756,14 +786,24 @@ impl TranscodeManager {
             {
                 return Err(crate::playback_control::ControlStateError::OwnerTransition);
             }
-            let status = session_info(
+            #[cfg(target_os = "linux")]
+            let moved_result_bytes = outcome
+                .requested_result_fields_bytes()
+                .ok_or(crate::playback_control::ControlStateError::Unavailable)?;
+            #[cfg(not(target_os = "linux"))]
+            let moved_result_bytes = 0;
+            let selected_consumer = outcome.consumer_allocation.is_some();
+            let owned_status = session_info_owned(
                 &session_id,
                 &session,
                 limits,
                 global_live_bytes,
                 global_ahead_bytes,
+                selected_consumer.then_some(&outcome.lease),
+                outcome.consumer_allocation.take(),
+                moved_result_bytes,
             )
-            .await;
+            .await?;
             if session.control.is_retired() && !acknowledged_end {
                 return Err(session
                     .control
@@ -787,17 +827,21 @@ impl TranscodeManager {
             let mut result = crate::playback_control::LocalControlResult {
                 disposition,
                 accepted_sequence,
-                action,
+                action: outcome.action,
                 action_suppressed,
-                preparation_directive,
+                preparation_directive: outcome.preparation_directive,
                 lease_expires_at_unix_ms,
                 lease_timeout_ms,
                 lease_state,
-                status: HlsSessionInfo::Live(Box::new(status)),
+                status: HlsSessionInfo::Live(Box::new(owned_status.status)),
                 platform,
                 terminal_handoff,
                 terminal_commit: None,
-                selection,
+                selection: outcome.selection,
+                #[cfg(target_os = "linux")]
+                finite_client_slot: owned_status
+                    .allocation
+                    .map(crate::playback_control::ActorPayloadAllocation::into_slot),
             };
             if acknowledged_end {
                 if let Some(committer) = terminal_committer {
@@ -809,12 +853,12 @@ impl TranscodeManager {
             Ok(result)
         }
         .await;
-        if outcome.is_err() {
+        if result.is_err() {
             if let Some(handoff) = rescue {
                 handoff.complete();
             }
         }
-        outcome
+        result
     }
 
     pub(super) async fn emit_session_event(
@@ -915,7 +959,14 @@ impl TranscodeManager {
             .lock()
             .await
             .get(session_id)
-            .is_some_and(|retired| Instant::now() < retired.serve_until);
+            .is_some_and(|retired| {
+                Instant::now()
+                    < retired
+                        .session
+                        .retired_release
+                        .deadline()
+                        .unwrap_or(retired.serve_until)
+            });
         let adoption = match (!promised_namespace)
             .then(|| self.session_adoption_token(session_id))
             .flatten()
@@ -1043,6 +1094,22 @@ impl TranscodeManager {
         // owner. The await only gives the synchronous caller a settled result.
         let _ = retirement.wait().await;
         Err(rejection)
+    }
+
+    pub(crate) fn remember_resume_candidate(&self, user_id: i64, file_id: i64, session_id: &str) {
+        self.vod
+            .remember_resume_candidate(user_id, file_id, session_id);
+    }
+
+    pub(crate) fn offer_predicted_resume(
+        &self,
+        user_id: i64,
+        progress: &[plurx_core::domain::InProgressItem],
+        shutdown: &tokio_util::sync::CancellationToken,
+        slot: crate::subtitle_translation::ReadPreparationSlot,
+    ) {
+        self.vod
+            .offer_predicted_resume(user_id, progress, shutdown, slot);
     }
 
     /// End one session now. True if it existed.
@@ -2105,7 +2172,12 @@ impl TranscodeManager {
             .is_some_and(|retired| {
                 retired.producer_attempt == producer_attempt
                     && Arc::ptr_eq(&retired.session, session)
-                    && Instant::now() < retired.serve_until
+                    && Instant::now()
+                        < retired
+                            .session
+                            .retired_release
+                            .deadline()
+                            .unwrap_or(retired.serve_until)
             })
     }
 

@@ -3362,27 +3362,39 @@ with a newly issued token. Never copy the removed directory back into service.
 
 ## Rolling upgrades
 
-Settings → Cluster reports each node's build, media protocol
-(`PROTOCOL_VERSION` in `crates/plurxd/src/media_pool.rs`), and eligible-owner
-status. Placement requires a fresh, exact-protocol advertisement, available
-egress and an encoder; the card explains refusals. Different protocols form
-separate placement cohorts. Build skew alone does not prevent placement.
+Settings → Cluster reports each node's build, media protocol and owner
+eligibility. Placement requires a fresh, exact-protocol advertisement, an
+available encoder and egress. Build skew alone permits placement.
 
-1. Upgrade one node at a time. Confirm ready, the new build/protocol and
-   eligible-owner status before proceeding.
-2. Keep an eligible owner in each protocol cohort while its ingress serves
-   requests. Without one, old ingress can only start locally.
-3. Drain old ingress and finish or move its sessions before upgrading the
-   last old node: new-protocol workers cannot accept old placement.
+1. Upgrade one node at a time. Confirm readiness, the reported protocol and
+   owner eligibility.
+2. Keep an eligible owner in each active ingress cohort.
+3. Drain old ingress and its sessions before upgrading the last old node.
 
-Strict media-pool envelope changes require a protocol bump and dated note
-here (`make paperwork` checks this). Newest first:
+Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
+here. Newest first:
 
+- 2026-12-01: protocol 18 carries the selected source audio claim and
+  delivery for muxed fMP4. Workers in this cohort can mux qualified TrueHD.
+  Keep an eligible owner for each protocol. Drain protocol 17 ingress and
+  its sessions before upgrading the last protocol 17 node.
+- 2026-11-30: protocol 17 — the strict split VOD soundtrack identity can
+  bind a prepared TrueHD proof. Keep an eligible owner for each protocol
+  during the rollout. Drain protocol 16 ingress and its sessions before
+  upgrading the last protocol 16 node.
+- 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
+  sequence epochs. Drain by cohort.
+- 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.
+  [Contract](streaming/SPLIT-HLS-RENDITION-CONTRACT.md).
+- 2026-11-27: protocol 14 — sealed VOD copy layout and soundtrack URLs.
+- 2026-11-27: protocol 13 — the `hls-split-fmp4-v1` copy offer omits its
+  soundtrack so languages reuse video. [Detail](streaming/SPLIT-HLS-RENDITION-CONTRACT.md#4-the-offer-names-its-artifact-protocol-13).
+- 2026-11-22: protocol 12 — `split_audio` on the strict `SessionRequest`
+  (one shared video, soundtracks as alternates); protocol 11 refuses it, so
+  drain by cohort. [Detail](streaming/SHARED-VIDEO-MULTILINGUAL-VOD.md).
 - 2026-11-13: protocol 11 — a server-selected F+ curve digest on the strict
-  `SessionRequest` media-worker envelope, combined with protocol 10 catalog
-  provenance. Use the cohort/drain procedure above; clients send no new
-  platform signal. Detail:
-  [FEL-RPU-REFIT-BUILD.md](streaming/FEL-RPU-REFIT-BUILD.md).
+  `SessionRequest`, with protocol 10 catalog provenance; drain by cohort.
+  [Detail](streaming/FEL-RPU-REFIT-BUILD.md).
 
 - 2026-11-13: protocol 10 — retain validated source, track and full-capability
   catalog-query provenance in `CandidateCatalogContext` so processed commits
@@ -3438,6 +3450,7 @@ membership addresses and token-file paths are intentionally file-only:
 | — | `cluster.artwork_url` | `http://<advertise_host>:<server port>` | Node-specific public plurxd base peers use to recover local artwork. Set an explicit per-node URL when `join_url` names a shared proxy or load balancer |
 | — | `cluster.join_token_file` | empty | Owner-only file containing one token on a fresh joining node. Empty bootstraps or reopens; a successful join deletes it |
 | `PLURX_CONFIG` | — | — | Explicit config-file path (must exist if set) |
+| `PLURX_COPY_MEMORY_BUDGET` | — | ⅛ of node memory | Bytes this node's verified copies may hold in plurxd's heap at once (not FFmpeg children; per node). Admission, growth and refusal: [COPY-MEMORY-BUDGET](server/COPY-MEMORY-BUDGET.md) |
 | `PLURX_FFMPEG` | — | `ffmpeg` | ffmpeg binary — point at jellyfin-ffmpeg for best hwaccel |
 | `PLURX_FFPROBE` | — | `ffprobe` | ffprobe binary (inspection + chapter markers) |
 | `PLURX_DOVI_TOOL` | — | `dovi_tool` | `dovi_tool` binary for permanent Profile 7 → 8.1 conversion; probed at boot and required only when that feature is enabled |
@@ -4606,8 +4619,9 @@ generations. It does not encode them. The generation identity includes the
 requested encoder and rate-control policy plus normalized audio language,
 subtitle language, and subtitle mode. Every eligible voter or ready learner with a configured local
 cache then competes for a compatible durable artifact job. Whole-title preparation and
-fragment indexing share one ownership queue, one heavy worker per node and two
-reader slots per shared storage domain. Unmapped roots use one global domain. Spare nodes can prepare different titles
+fragment indexing share one ownership queue, one heavy worker per node and its
+background source readers ([source leases](server/SOURCE-LEASES-OPERATIONS.md)).
+Spare nodes can prepare different titles
 without duplicating the same computation or multiplying NAS reads by node count.
 
 Settings → Libraries → Shared storage budgets assigns the same domain name to
@@ -5017,6 +5031,12 @@ snapshot. When the optional retained-output lookup cannot plan, the start goes
 ahead without it and counts
 `plurx_rolling_retained_lookup_skipped_total{reason}`.
 
+A copy resume can attach a complete retained output on the serving node when
+the source, selected audio, playback recipe and media engine match. The
+playlist retains its original timeline, and the player seeks to the saved
+position. If the complete output is unavailable, the server produces media
+from the requested position using the normal startup window.
+
 **Pre-transcode audio and the rollout rule.** Speculative pre-transcodes are
 now produced with the canonical stereo AAC audio claim, so a current client
 on a stereo route computes the same cache key (see
@@ -5097,69 +5117,7 @@ and ordinary rescans; replacing the media invalidates its old associations.
 
 ## Generate subtitles offline
 
-Offline generation is optional and runs locally on CPU. In
-**Settings → Maintenance → Generate subtitles**, open **Configure transcription**
-and choose Managed mode. The service package supplies the recognizer; choose
-**Base English** (`base.en`) for English speech or **Base multilingual**
-(`base`) for its listed spoken languages. Save the enable choice and sweep interval. Saving is allowed
-before any model is installed; readiness explains what work must wait for.
-
-Choose named workers, then **Install**. Each accepted worker gets its own
-Activity job. The job downloads the server-pinned model, checks its bytes and
-runs a speech diagnostic automatically. Wait for **Verified** on a current
-worker; a missing or stale observation means unknown readiness, not confirmed
-absence. **Test** requests verification again. Restart retains model bytes but
-requires automatic verification for the new boot before ready. There is no
-model-removal control in this release.
-
-Stop cancels the durable operation and prevents its success/readiness receipt.
-Complete checksum-valid bytes may remain as unverified download cache after
-Stop converges; this is not an installed/Verified model. Use a fresh explicit
-Install or Test to finish setup. Restart may reverify an unchanged model that
-already has a successful receipt; it cannot complete a cancelled first install
-or replacement merely because its cache file exists. Stop does not uninstall
-an unchanged model that was already accepted before the stopped operation.
-
-In the web player, on a local title or while it is playing, choose **Generate subtitles**, select
-the exact audio track and its spoken language, then submit. An untagged track
-needs an explicit language; an English-only model cannot recognize another
-language. The accepted request keeps this source/audio/language/model identity
-even if Settings later changes. Activity shows the exact durable job and Stop.
-Queued work explains missing model, media access, worker readiness or playback
-capacity rather than inventing a progress percentage.
-
-Web completion adds the matching track to the subtitle picker without reloading
-the page or changing the current Off/track selection. Choose **Use** to enable
-it. The video element and playback position remain owned by the current player.
-Source replacement, a stale worker lease or Stop cannot publish for a different
-source. Captions and provenance persist in the acquired-caption store; source
-media stays unchanged. Android direct playback cannot yet attach an acquired or
-newly generated external caption without rebuilding playback; native playback
-qualification remains open in the [usability ledger](features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md#qualification-ledger--integration-snapshot-2026-10-15).
-
-Interval zero permits manual requests only; a positive interval scans bounded
-pages for captions missing in the configured known language. Disabling or
-switching modes prevents new admission; an already-owned attempt can finish
-unless Stop, shutdown or foreground resource pressure interrupts it. Shared
-playback admission gives foreground work priority.
-
-Advanced mode preserves the command and absolute model path for an operator's
-existing installation. Saving it explicitly activates that mode and pauses
-Managed admission. Managed activation preserves the Advanced values and
-atomically pauses the legacy configuration. Older servers or stale legacy
-settings pages are competing administrative writers: a conflicting legacy
-write is visible and blocks new Managed work until Settings is reviewed and
-saved. Do not assume universal mixed-version atomicity.
-
-The admission ceiling is four hours of finite, probed audio/video. This is a
-safety bound, not a qualified four-hour workload or throughput promise. Recognition
-uses two CPU threads and no GPU. Managed processing rejects exact digital
-silence and bounds cue times to decoded media; it does not remove every
-hallucination or guarantee accuracy. A silence refusal means choose another
-audio track. Recognition language is the speech language, not a translation
-target. See the [implementation and qualification ledger](features/SUBTITLE-GENERATION-USABILITY-IMPLEMENTATION.md)
-for the current platform, workload and client evidence; incomplete acceptance
-is not a reason to overwrite the saved enable choice.
+Optional local CPU transcription (Settings → Maintenance → Generate subtitles): setup, install, verification, Stop and troubleshooting are in [Generate subtitles offline — operations](server/SUBTITLE-GENERATION-OPERATIONS.md).
 
 ## Sharing Cinema addresses — set up before creating invitations
 
@@ -5806,6 +5764,10 @@ detail.
 | `GET /metrics` | Prometheus text: process, playback, storage, Raft progress, and cached cluster-membership health |
 | `GET /api/v1/system/playback-events` | Admin-only node-local playback rows; filter by unix-ms `since`, exact `event`, and capped `limit` |
 
+`plurx_shared_source_start_refusals_total{stage,code}` counts peer Start
+refusals. Query its increase by stage. `code` uses HTTP status when the
+ingress has no recognized typed code.
+
 The image's `HEALTHCHECK` runs `plurxd healthcheck`, which probes `/readyz`.
 Docker therefore marks a process with no leader or usable replicated store
 unhealthy instead of accepting the shallower `/healthz` liveness answer. Keep
@@ -5877,6 +5839,7 @@ session, a title or a path. Nothing here names content.
 | Metric | How to read it |
 |---|---|
 | `plurx_http_requests_total{route_group,method,status}` | Every request's outcome, counted outside the cluster capacity gate — so a learner, fenced or maintenance 503 is counted, which is the point. `status` is the class (`2xx`…`5xx`, `other`), not a code: a node that has turned every request into `5xx` or every request into a `503` shows up here and nowhere else. |
+| `plurx_hls_*`, `plurx_vod_segment_answers_total` | HLS GETs, bytes by role; VOD reuse ([labels](streaming/SPLIT-HLS-DEFAULT-INVENTORY.md#5-how-the-baseline-is-measured)). |
 | `plurx_http_route_seconds{route_group,role}` | **Response-header** latency: it stops when the handler returns its response, before a byte of the body is read. This is the number to alert on for JSON pages, and the number a two-hour direct play would otherwise ruin. |
 | `plurx_http_body_seconds{route_group}` | **Body delivery** time, from the handler's response to the body's last frame or its drop. A different scale from the line above — seconds to hours rather than milliseconds — which is why it is a separate family rather than more buckets. It is per **response body**, so a direct play answered as ten range requests is ten observations, not one viewing. |
 | `plurx_http_bodies_total{route_group,outcome="complete\|aborted"}` | How bodies ended. `complete` is a body that handed the connection everything it promised: it reached its end, or — for a response with a `Content-Length`, which is every direct play range and HLS segment — it yielded the declared number of bytes (hyper stops polling a fixed-length body once those are written, so "reached its end" alone would miss every one of them). `aborted` is a body let go of short of that, or one that ended in an error. `complete` means handed to the connection, not acknowledged by the client. A HEAD, 204 or 304 response promises no body and counts `complete`. **`aborted` is not an error rate**: on a media route a consumer that leaves mid-body — a seek, a player that drops a segment it no longer needs — is ordinary. But a body delivered in full is `complete` whatever its framing, so `aborted` counts real departures only. Read it against `complete` on the *same* route group, and read a change in the ratio rather than its level. |
@@ -6024,8 +5987,7 @@ sample.
 
 A node no longer stops indexing because one of its encoders is in use. The
 analysis worker claims requests one after another for as long as the claim's
-source-capacity rule admits one (two readers per storage domain; without a live
-viewer, a background read takes only a domain no other reader holds), and the
+source-capacity rule admits one ([source leases](server/SOURCE-LEASES-OPERATIONS.md)), and the
 rule is asked again before the read starts, while it reads (every 2 s; the
 node-local "viewer queuing" check every 0.5 s) and before the result is
 submitted — a foreground stream that takes the source in between makes
@@ -6081,6 +6043,20 @@ lacks the create's catalog scope.
 upgrades (`scheduled`, `staged`, `not_staged`, `declined`,
 `admission_refused`, `not_applicable`, `qualification_pending`, `displaced`,
 `cancelled`).
+`plurx_playback_preparation_processed_recovery_unavailable_total{stage,reason}`
+counts the reads of a playback's recovery memory, for a processed recipe, that
+could not answer. `stage` is `before_trial` (the trial still runs, and the
+check after it decides) or `after_trial` (the upgrade is refused as
+`admission_refused`). `reason` names the read and the exit:
+`deadline_route_read`, `deadline_source_identity`, `deadline_route_reread`
+and `deadline_memory_read` are the deadline passing during that read. The
+others are an answer that could not bind the incumbent: `route_*` (including
+`route_reread_store_error`, `route_reread_missing` and `route_moved` at the
+re-read after the source fence), `no_route`, `recipe_mismatch`,
+`response_mismatch`, `candidate_mismatch`, `candidate_identity`,
+`no_network_user`, `no_credential_generation`, `source_fence_open`,
+`source_changed`, `scope_invalid`, `memory_store_error`. A refusal after the
+trial carries the same label in its `processing_skip` reason.
 `plurx_playback_preparation_seams_total{platform,processed,outcome}` counts the
 prepared switches the clients reported at their seam (`committed`, `refused`,
 `switched_without_a_frame`) and

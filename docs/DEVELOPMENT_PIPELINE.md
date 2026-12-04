@@ -2,7 +2,7 @@
 
 > **Workflow correction, 2026-09-10, amended 2026-09-13:** Main-bound pull
 > requests use only
-> [main-fast-lane.yml](../.github/workflows/main-fast-lane.yml): open as draft,
+> [main-fast-lane.yml](../.forgejo/workflows/main-fast-lane.yml): open as draft,
 > obtain exactly one adversarial review, address it, then mark ready. Marking
 > ready starts the lane; returning the PR to draft cancels it; draft PRs
 > allocate no jobs. The `fast-lane` label is gone — it was an opt-in on top of
@@ -16,11 +16,18 @@
 > dependency audit remains. These rules supersede the older automatic
 > qualification and post-merge instructions below pending their rewrite.
 
+> **Requested-lane amendment, 2026-11-24:** marking ready now starts only the
+> cheap gate (paperwork, scope, fast Rust fmt/Clippy, web syntax and types,
+> Android compile), and so does every later push. The heavy jobs and the
+> `Main promotion gate` run once per head when a session adds the `lane`
+> label (`ci-fleet lane request`); `scripts/land` then requires that gate.
+> The merge train is retired. [docs/ci/REQUESTED-LANE.md](ci/REQUESTED-LANE.md).
+
 > **Test-lane amendment, 2026-10-07, superseding 2026-09-20:** The ready
 > main-bound fast Rust job compiles every target and runs workspace and
 > vendored Hiqlite Clippy on the pinned FFmpeg 6 runner surface. The full
 > Rust unit and SQLite suites run in manually dispatched
-> [ci.yml](../.github/workflows/ci.yml), outside the blocking PR lane.
+> [ci.yml](../.forgejo/workflows/ci.yml), outside the blocking PR lane.
 > Run the smallest focused regression locally before pushing and record its
 > command in the PR, with each `Regression-Test:` anchor on its own line.
 > Preflight validates those anchors in the merge candidate; it does not
@@ -45,18 +52,23 @@
 > surfaces. A passing subset does not close the whole-app or physical-device
 > acceptance matrix, and no periodic schedule is introduced.
 
-> **Coverage amendment, 2026-10-29:** [coverage.yml](../.github/workflows/coverage.yml)
-> refreshes the dated unit coverage badge only by manual dispatch on `main`.
-> It uses the existing capacity-one `unit-memory-16g` host registration, sharing
-> that queue with full-unit qualification rather than general merge jobs.
-> [The coverage command](../scripts/unit-coverage) launches a standard Docker
-> child with three CPUs, 16 GiB resident/18 GiB combined memory, one Cargo job
-> and two test threads. Its fixed corpus covers default workspace tests,
-> isolated sharing and replicated contracts; it preserves the existing source
-> exclusions and records exact source/artifact identities. Only successful
-> execution creates badge publication inputs. A failed or cancelled refresh
-> retains the previous successful badge and its UTC measurement date. See
-> [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for corpus and evidence limits.
+> **Coverage amendment, 2026-11-30:** An authenticated full promotion can
+> enroll Rust coverage with the `measure_coverage` input in
+> [ci.yml](../.forgejo/workflows/ci.yml). The coverage job supplies that run's
+> workspace unit and VOD restart results. Only the contributing Store,
+> lineage and daemon test invocations also collect profiles. After landing,
+> [coverage.yml](../.forgejo/workflows/coverage.yml)
+> publishes a matching complete artifact to the existing Forgejo badge branch.
+> See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
+>
+> When a full official Forgejo run on `main` is already planned, set
+> `measure_coverage=true` and `coverage_main_sha` to its exact commit.
+> This uses the complete instrumented Rust report as the release evidence
+> for that run's workspace tests. The ordinary partition runs stay off.
+> After it succeeds, dispatch [coverage.yml](../.forgejo/workflows/coverage.yml)
+> on `main` with that run's Forgejo API ID as `main_run_id`. This publishes
+> the landed commit's coverage with a `main` label and its short commit ID.
+> Eligible PR coverage takes precedence for the same commit.
 
 
 **Status:** accepted and implemented · **Decider:** Paul · **Written:**
@@ -125,7 +137,7 @@ gh pr create --base effort/<project>    # task branches target the effort
 git commit                              # lint/syntax hook; no tests or effort compile
 ```
 
-The [`effort-ci.yml`](../.github/workflows/effort-ci.yml) gate runs only:
+The [`effort-ci.yml`](../.forgejo/workflows/effort-ci.yml) gate runs only:
 
 | Surface | Blocking evidence | Deliberately deferred |
 |---|---|---|
@@ -170,7 +182,7 @@ required before an effort push, and ordinary changes still need their affected
 validation before a pull request.
 
 `make hooks` also installs a pre-push hook that runs `scripts/paperwork`: the
-bookkeeping rules — doc index rows, release counters, infra names, API route
+bookkeeping rules — doc index rows, mobile versions, infra names, API route
 docs, status-page shape, `Regression-Test:` lines — in seconds, with the fix
 printed beside each failure. The fast lane, the effort lane and every pull
 request into an effort branch run the same script as their first job, and no
@@ -312,7 +324,7 @@ When the project is complete:
    work.
 3. **Open `effort/<project>` into `main`, then dispatch qualification manually.**
    Full CI is manual or release-tag-only; opening the PR does not allocate its
-   runtime sweep. Dispatch [ci.yml](../.github/workflows/ci.yml) on the frozen
+   runtime sweep. Dispatch [ci.yml](../.forgejo/workflows/ci.yml) on the frozen
    promotion head branch with `promotion_pr`, `promotion_head_sha` and
    `promotion_base_sha` naming that open same-repository PR and both exact tips.
    Authenticated API metadata must agree with the dispatched checkout, and
@@ -406,8 +418,10 @@ defect, but it is no longer a wait point for starting the next task.
 - **It does not reuse stale evidence.** Every qualification currently runs all
   surfaces. Reuse lands only after the fingerprint plan proves zero stale
   matches.
-- **It does not expose self-hosted runners to public code.** The repository
-  remains private; runner trust boundaries are unchanged.
+- **It does not expose self-hosted runners to public code.** The public GitHub
+  mirror carries these workflows but has no self-hosted runner registered, and
+  every job is gated off on github.com; runner trust boundaries are unchanged.
+  See docs/VALIDATION.md, "CI control plane".
 
 ## 8. Acceptance — prove the scheduler before using it
 

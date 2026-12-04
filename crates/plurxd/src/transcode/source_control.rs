@@ -61,6 +61,20 @@ impl SourceOpenedControl {
 trait ControlHooks: std::any::Any + Send + Sync {
     fn observed(&self) -> crate::seam_hooks::HookFuture<'_>;
     fn accepting(&self) -> crate::seam_hooks::HookFuture<'_>;
+    /// The settlement SQL retry cadence, when a hook sets one.
+    fn settlement_retry_delay(&self) -> Option<Duration>;
+    /// A Store result to use in place of the settlement write, when a hook
+    /// supplies one. The physical settlement and assignment stay actual.
+    fn settlement_result_override(
+        &self,
+        physical: Option<&SourcePhysicalSettlement>,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    >;
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any;
 }
@@ -71,6 +85,21 @@ impl ControlHooks for NoControlHooks {
     }
     fn accepting(&self) -> crate::seam_hooks::HookFuture<'_> {
         Box::pin(crate::seam_hooks::HookReady)
+    }
+    fn settlement_retry_delay(&self) -> Option<Duration> {
+        None
+    }
+    fn settlement_result_override(
+        &self,
+        _: Option<&SourcePhysicalSettlement>,
+        _: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    > {
+        None
     }
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
@@ -93,6 +122,9 @@ impl Default for SourceControlHookOwner {
 struct PausingControlHooks {
     observed: crate::seam_hooks::PauseSlot,
     accepting: crate::seam_hooks::PauseSlot,
+    settlement_sql_fault: std::sync::atomic::AtomicU8,
+    settlement_sql_attempts: std::sync::atomic::AtomicUsize,
+    settlement_registered_proofs: std::sync::atomic::AtomicUsize,
 }
 #[cfg(test)]
 impl ControlHooks for PausingControlHooks {
@@ -102,8 +134,69 @@ impl ControlHooks for PausingControlHooks {
     fn accepting(&self) -> crate::seam_hooks::HookFuture<'_> {
         self.accepting.hold()
     }
+    /// Advance the existing retry loop promptly; its real attempt bound and
+    /// deadline checks remain unchanged. This never manufactures a timeout.
+    fn settlement_retry_delay(&self) -> Option<Duration> {
+        (self
+            .settlement_sql_fault
+            .load(std::sync::atomic::Ordering::Acquire)
+            != 0)
+            .then_some(Duration::ZERO)
+    }
+    fn settlement_result_override(
+        &self,
+        physical: Option<&SourcePhysicalSettlement>,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    > {
+        use std::sync::atomic::Ordering;
+        let selected = self.settlement_sql_fault.load(Ordering::Acquire);
+        if selected == 0 {
+            return None;
+        }
+        let physical = physical.expect("original Source physical settlement");
+        assert!(
+            physical.matches(assignment),
+            "SQL injection follows actual matching native/preparation closure"
+        );
+        self.settlement_sql_attempts.fetch_add(1, Ordering::AcqRel);
+        if matches!(physical, SourcePhysicalSettlement::Registered(_, _)) {
+            self.settlement_registered_proofs
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        Some(match selected {
+            1 => Err(plurx_core::error::StoreError::Database(
+                "fixture Source SQL failure after original physical settlement".into(),
+            )),
+            2 => Ok(plurx_core::sharing_source_sessions::SourceReleaseOutcome::Refused),
+            _ => unreachable!("test-only SQL fault selector"),
+        })
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+impl SourceControlHookOwner {
+    pub(super) fn settlement_retry_delay(&self) -> Option<Duration> {
+        self.slot.get().settlement_retry_delay()
+    }
+    pub(super) fn settlement_result_override(
+        &self,
+        physical: Option<&SourcePhysicalSettlement>,
+        assignment: &SourceDispatchAssignment,
+    ) -> Option<
+        Result<
+            plurx_core::sharing_source_sessions::SourceReleaseOutcome,
+            plurx_core::error::StoreError,
+        >,
+    > {
+        self.slot
+            .get()
+            .settlement_result_override(physical, assignment)
     }
 }
 #[cfg(test)]
@@ -120,6 +213,57 @@ impl SourceControlHookOwner {
         } else {
             hooks.accepting.arm("source_control_accepting")
         }
+    }
+}
+
+/// An ordinary Source Store result injected only after the actual original
+/// producer/preparation proof has been retained. Neither variant closes work.
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(super) enum SourceSettlementSqlFault {
+    Transient,
+    Refused,
+}
+
+#[cfg(test)]
+impl SourceControlHookOwner {
+    #[cfg(target_os = "linux")]
+    pub(super) fn fixture_arm_settlement_sql(&self, fault: SourceSettlementSqlFault) {
+        let hooks = self
+            .slot
+            .get_or_install(|| Box::new(PausingControlHooks::default()))
+            .as_any()
+            .downcast_ref::<PausingControlHooks>()
+            .expect("Source settlement test hooks");
+        assert_eq!(
+            hooks.settlement_sql_fault.swap(
+                match fault {
+                    SourceSettlementSqlFault::Transient => 1,
+                    SourceSettlementSqlFault::Refused => 2,
+                },
+                std::sync::atomic::Ordering::AcqRel,
+            ),
+            0,
+            "one SQL fault selection per actual owner"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn fixture_settlement_sql_observations(&self) -> (usize, usize) {
+        self.slot
+            .get()
+            .as_any()
+            .downcast_ref::<PausingControlHooks>()
+            .map_or((0, 0), |hooks| {
+                (
+                    hooks
+                        .settlement_sql_attempts
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    hooks
+                        .settlement_registered_proofs
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+            })
     }
 }
 
@@ -169,7 +313,7 @@ impl SourceControlAuthority<'_> {
     }
     fn validate_physical(&self) -> Result<(), ControlStateError> {
         if Instant::now() >= self.deadline
-            || !self.source.unchanged()
+            || !self.source.unchanged_in_place()
             || self
                 .actor
                 .0
@@ -218,7 +362,7 @@ impl SourceViewerActor {
         if request.demand == PlaybackDemand::End
             || request.acknowledgement.is_some()
             || request.intent.is_some()
-            || self.0.direct.is_some()
+            || self.0.direct
         {
             return Err(SourceWorkerError::Unsupported);
         }
@@ -426,26 +570,27 @@ impl SourceGrowingBacking {
     ) -> Result<LocalControlResult, ControlStateError> {
         let _lifecycle = self.lifecycle.lock().await;
         if control.session_id != self.session_id || !self.is_live() {
-            return Err(ControlStateError::Unavailable);
+            return Err(growing_refused("session", self.production.failed()));
         }
         authority.refresh(&control).await?;
         let target = control.snapshot.buffer_anchor_ms();
         let files = self.production.files.lock().await;
         let origin = files
             .media_origin_ms()
-            .ok_or(ControlStateError::Unavailable)?;
+            .ok_or_else(|| growing_refused("origin", None))?;
         let seconds = files
             .segments()
             .iter()
             .map(|segment| segment.seconds)
             .sum::<f64>();
         let (start, end) = super::status::growing_range_bounds(origin, seconds)
-            .map_err(|_| ControlStateError::Unavailable)?;
+            .map_err(|_| growing_refused("range_bounds", None))?;
         if target < start
             || target > end
             || (target == end && control.snapshot.seek_target_ms.is_some())
             || files.segments().is_empty()
         {
+            tracing::warn!(target: "plurxd::transcode", stage = "target_outside_range", target_ms = target, start_ms = start, end_ms = end, seeking = control.snapshot.seek_target_ms.is_some(), "Source growing control refused");
             return Err(ControlStateError::Unavailable);
         }
         drop(files);
@@ -456,7 +601,7 @@ impl SourceGrowingBacking {
             || crate::media_sessions::unix_ms() >= deadline_unix_ms
             || !self.owners.contains_live_assignment(authority.assignment())
         {
-            return Err(ControlStateError::Unavailable);
+            return Err(growing_refused("acceptance", self.production.failed()));
         }
         let (disposition, accepted_sequence, action, platform, action_suppressed) =
             state.fence.accept(
@@ -497,7 +642,7 @@ impl SourceGrowingBacking {
             );
             state.snapshot = Some(control.snapshot);
             state.lease_expires_at_unix_ms = crate::media_sessions::unix_ms()
-                .saturating_add(i64::from(crate::playback_control::VOD_LEASE_TIMEOUT_MS));
+                .saturating_add(i64::from(GROWING_LEASE_TIMEOUT_MS));
         }
         let mark_rendered = state.presented.presented();
         let lease_expires_at_unix_ms = state.lease_expires_at_unix_ms;
@@ -505,18 +650,18 @@ impl SourceGrowingBacking {
         if let Some(demand) = accepted_demand {
             self.observe_demand(demand)
                 .await
-                .map_err(|_| ControlStateError::Unavailable)?;
+                .map_err(|error| growing_refused("observe_demand", Some(error)))?;
         }
         if mark_rendered {
             self.production
                 .mark_rendered()
                 .await
-                .map_err(|_| ControlStateError::Unavailable)?;
+                .map_err(|error| growing_refused("mark_rendered", Some(error)))?;
         }
         let status = self
             .status_info()
             .await
-            .map_err(|_| ControlStateError::Unavailable)?;
+            .map_err(|_| growing_refused("status", None))?;
         Ok(LocalControlResult {
             disposition,
             accepted_sequence,
@@ -524,15 +669,25 @@ impl SourceGrowingBacking {
             action_suppressed,
             preparation_directive: None,
             lease_expires_at_unix_ms,
-            lease_timeout_ms: crate::playback_control::VOD_LEASE_TIMEOUT_MS,
+            lease_timeout_ms: GROWING_LEASE_TIMEOUT_MS,
             lease_state: "active",
             status: crate::transcode::HlsSessionInfo::Vod(Box::new(status)),
             platform,
             terminal_handoff: None,
             terminal_commit: None,
             selection,
+            #[cfg(target_os = "linux")]
+            finite_client_slot: None,
         })
     }
+}
+
+/// The growing copy's control refusals all answer `Unavailable`; the Source
+/// log names which step and, for a stopped producer, its own failure code.
+#[cfg(unix)]
+fn growing_refused(stage: &'static str, reason: Option<String>) -> ControlStateError {
+    tracing::warn!(target: "plurxd::transcode", stage, reason = reason.as_deref().unwrap_or(""), "Source growing control refused");
+    ControlStateError::Unavailable
 }
 
 #[cfg(all(test, unix))]

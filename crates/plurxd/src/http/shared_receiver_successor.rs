@@ -119,7 +119,9 @@ impl SuccessorSlot {
                     "Source has not prepared the optional processed upgrade."
                 }
             },
-            ReceiverStartError::DolbyVisionUnsupported | ReceiverStartError::Unsupported => {
+            ReceiverStartError::DolbyVisionUnsupported
+            | ReceiverStartError::Unsupported
+            | ReceiverStartError::SourceRefused(_) => {
                 "Source declined the optional processed upgrade."
             }
             _ => "Optional processed upgrade could not be completed.",
@@ -426,6 +428,7 @@ pub(super) fn successor_request(
 fn successor_effective(request_json: &str, start: &StartResponse) -> EffectiveSelection {
     let request: Value = serde_json::from_str(request_json).unwrap_or(Value::Null);
     EffectiveSelection {
+        audio_alternates: false,
         candidate_id: None,
         quality_auto: request["quality_auto"].as_bool().unwrap_or(false),
         height: start.height,
@@ -814,15 +817,16 @@ impl ReceiverStartActor {
                     response.action = ControlAction::Prepare {
                         enhancement: start.enhancement.clone().map(Box::new),
                         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+                        processed_transition: None,
                         action_id,
                         session_id: start.session_id.clone(),
                         playlist_url: start.playlist_url.clone(),
                         control: start.control.clone().map(Box::new),
                         media_origin_ms: start.media_origin_ms.unwrap_or(0),
-                        effective_selection: successor_effective(
+                        effective_selection: Box::new(successor_effective(
                             &slot.successor.intent.recipe.request_json,
                             &start,
-                        ),
+                        )),
                     };
                     "offered"
                 }

@@ -148,8 +148,8 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         // The title's FEL reconstruction recipe has no quality measurement
         // yet (queued or running). It is a wait, not a failure: the deferred
         // processed upgrade holds the viewer until the measurement lands, and
-        // ordinary delivery never sees the private continuation data
-        // (`ordinary_processing_decline`), so no fallback is wanted.
+        // only that upgrade's trial ever produces the private continuation
+        // data, so no fallback is wanted.
         ("fel_qualification_pending", Refuse),
         // ---- No engine would serve this request as asked: refuse. ----
         // Invalid or VOD-only service requests (passive retention, finite
@@ -164,10 +164,17 @@ pub(crate) const VOD_REFUSAL_CODES: &[(&str, VodRefusalClass)] = {
         ("vod_continuous_audio_invalid", Refuse),
         ("vod_family_invalid", Refuse),
         ("vod_family_capacity", Refuse),
+        // A processed (FEL) preparation found no admitted worker here: the
+        // slot is held or adaptive admission refused. The processed upgrade
+        // retries it on an eligible peer; a rolling fallback would serve a
+        // different picture than the trial was asked to qualify.
+        ("processed_worker_capacity", Refuse),
         ("vod_family_catalog_missing", Refuse),
         // The selected track does not exist in the source.
         ("vod_audio_track_missing", Refuse),
         ("vod_subtitle_track_missing", Refuse),
+        // The selected track exists but no decoder can read it.
+        ("vod_subtitle_undeliverable", Refuse),
         // The source no longer matches its scan; every engine plans from the
         // scan, so it must be rescanned first.
         ("vod_source_rescan_required", Refuse),

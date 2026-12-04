@@ -973,7 +973,9 @@ async fn installed_source_lifecycle(cluster: &source_contract::SourceContractClu
             )
             .await
             .expect("unresolved owned refusal"),
-        SourceOwnedRouteAuthorityRead::Unavailable
+        SourceOwnedRouteAuthorityRead::Unavailable(
+            plurx_core::sharing_source_sessions::SourceRouteUnavailable::NotPublished
+        )
     ));
     // Actual coupled Store publication; this installed SQL receipt does not
     // allocate a producer or qualify physical readiness.
@@ -1269,4 +1271,40 @@ async fn installed_source_lifecycle(cluster: &source_contract::SourceContractClu
     );
     let rows=client.query_consistent_map::<SchemaText,_>("SELECT CAST(count(*) AS TEXT) AS value FROM sharing_source_session_bindings WHERE reservation_state='held'",hiqlite::params!()).await.expect("other grants retained");
     assert_eq!(rows[0].value, "6");
+    let replacement = Uuid::new_v4();
+    cluster.publish_metadata_ingress_boot(replacement).await;
+    let proof = observation(&client, &credential, local_raft_id).await;
+    let incarnation = assignment.binding().incarnation_id();
+    let replay = store
+        .superseded_source_incarnations(
+            &owner_node_id,
+            replacement,
+            Some(incarnation),
+            None,
+            &proof,
+            1,
+        )
+        .await
+        .expect("exact released incarnation after real replicated boot change");
+    let [found] = replay.as_slice() else {
+        panic!("superseded receipt appears only for exact owner")
+    };
+    assert_eq!(found.dead_boot(), boot);
+    assert_eq!(
+        found.assignment().custody_identity(),
+        assignment.custody_identity()
+    );
+    assert!(found.credential_matches(&"f".repeat(64)));
+    assert!(found.released());
+    assert!(store
+        .superseded_source_incarnations(&owner_node_id, boot, Some(incarnation), None, &proof, 1)
+        .await
+        .expect("unpublished current boot")
+        .is_empty());
+    assert!(store
+        .superseded_source_incarnations(&owner_node_id, replacement, None, None, &proof, 64)
+        .await
+        .expect("maintenance scans only held dispatches")
+        .iter()
+        .all(|row| row.assignment().binding().incarnation_id() != incarnation));
 }

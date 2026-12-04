@@ -57,6 +57,8 @@ pub(crate) struct AppState {
     #[cfg(feature = "backup")]
     pub backups_dir: String,
     pub id: NodeId,
+    #[cfg(feature = "sqlite")]
+    pub append_timing_epoch: u64,
     #[cfg(feature = "cache")]
     pub nodes: Vec<crate::Node>,
     pub addr_api: String,
@@ -101,6 +103,9 @@ pub struct StateRaftDB {
     pub shutdown_handle: hiqlite_wal::ShutdownHandle,
     pub wal_status: hiqlite_wal::WalStatusHandle,
     pub sql_writer: flume::Sender<WriterRequest>,
+    /// The state-machine worker and detached snapshot builders must retire
+    /// before shutdown closes the writer they can still use.
+    pub(crate) storage_drain: crate::startup_cleanup::SqliteStorageDrain,
     pub read_pool: SqlitePool,
     /// Plurx patch 27: shared with the writer and the state machine.
     pub(crate) applied_mark: Arc<crate::applied_mark::AppliedMark>,
@@ -131,6 +136,7 @@ impl StateRaftDB {
         &self,
         members: impl Into<openraft::ChangeMembers<NodeId, crate::Node>>,
         retain: bool,
+        _membership: crate::proposal_gate::MembershipPermit,
     ) -> Result<
         openraft::raft::ClientWriteResponse<TypeConfigSqlite>,
         openraft::error::RaftError<NodeId, openraft::error::ClientWriteError<NodeId, crate::Node>>,
@@ -144,6 +150,7 @@ impl StateRaftDB {
         id: NodeId,
         node: crate::Node,
         blocking: bool,
+        membership: crate::proposal_gate::MembershipPermit,
     ) -> Result<
         openraft::raft::ClientWriteResponse<TypeConfigSqlite>,
         openraft::error::RaftError<NodeId, openraft::error::ClientWriteError<NodeId, crate::Node>>,
@@ -156,6 +163,7 @@ impl StateRaftDB {
             let _permit = self.proposals.permit().await;
             self.raft.add_learner(id, node, false).await?
         };
+        drop(membership);
         if blocking && self.raft.metrics().borrow().id != id {
             // OpenRaft's `blocking = true` condition, unchanged: done once the
             // membership entry is reported and the learner is removed, this
@@ -168,9 +176,7 @@ impl StateRaftDB {
                 .raft
                 .wait(None)
                 .metrics(
-                    |metrics| {
-                        learner_caught_up(metrics, id, &membership_log_id, lag_threshold)
-                    },
+                    |metrics| learner_caught_up(metrics, id, &membership_log_id, lag_threshold),
                     "wait new learner to become line-rate",
                 )
                 .await;

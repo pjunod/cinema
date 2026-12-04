@@ -1,7 +1,8 @@
 //! Content-addressed fragment-index blobs, source attestation, and peer hydration.
 
 use std::collections::HashMap;
-use std::io::SeekFrom;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,12 +16,14 @@ use plurx_core::store::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use futures_util::StreamExt;
+
 use crate::http::peer_transport::{PeerAuthMode, PeerTransport};
 
 mod source_digest;
 
 pub(crate) const PEER_PATH_PREFIX: &str = "/internal/media/fragment-index/";
-const PEER_DEADLINE: Duration = Duration::from_secs(8);
+const PEER_DEADLINE: Duration = plurx_core::cluster::timing::holders::FRAGMENT_INDEX_PEER_DEADLINE;
 const HASH_CHUNK: usize = 256 * 1024;
 /// How far a whole-file digest reads between checkpoints a later attempt may
 /// resume from. At the ~105 MB/s a NAS mount gives, that is under a second of
@@ -67,6 +70,7 @@ const SAMPLE_DOMAIN: &[u8] = b"plurx/source-attestation/sampled-v1\0";
 /// node re-attests — two seconds now, rather than the forty-three minutes
 /// that made this change necessary — and the upsert replaces the row. Move
 /// this token whenever [`SAMPLE_DOMAIN`] or the extent layout moves.
+#[cfg(any(windows, test))]
 const ATTESTATION_REGIME: &str = "s1";
 
 /// The byte ranges a sampled digest covers, ascending, as `(offset, len)`.
@@ -175,19 +179,115 @@ pub(crate) struct AttestedSource {
     pub(crate) observation: FragmentIndexSourceObservation,
 }
 
+pub(crate) enum SourceHandle {
+    Legacy(std::fs::File),
+    #[cfg(unix)]
+    #[expect(
+        dead_code,
+        reason = "The held-source cluster-index handoff is not wired to the finite direct-source lease yet. Preserve the move-only original lease variant; reopening by path cannot replace its native ownership."
+    )]
+    Retained(plurx_core::adaptive_resources::runtime::RetainedSourceLease),
+}
+
+impl Deref for SourceHandle {
+    type Target = std::fs::File;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Legacy(file) => file,
+            #[cfg(unix)]
+            Self::Retained(lease) => lease.file(),
+        }
+    }
+}
+
+impl From<std::fs::File> for SourceHandle {
+    fn from(file: std::fs::File) -> Self {
+        Self::Legacy(file)
+    }
+}
+
+impl AsRef<std::fs::File> for SourceHandle {
+    fn as_ref(&self) -> &std::fs::File {
+        self
+    }
+}
+
+impl Read for SourceHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut file = self.as_ref();
+        Read::read(&mut file, buffer)
+    }
+}
+
+impl Seek for SourceHandle {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let mut file = self.as_ref();
+        Seek::seek(&mut file, position)
+    }
+}
+
+impl Read for &SourceHandle {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut file = (**self).as_ref();
+        Read::read(&mut file, buffer)
+    }
+}
+
+impl Seek for &SourceHandle {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        let mut file = (**self).as_ref();
+        Seek::seek(&mut file, position)
+    }
+}
+
 pub(crate) struct SourceFence {
-    pub(crate) handle: std::fs::File,
+    pub(crate) handle: SourceHandle,
     object_version: String,
 }
 
 impl SourceFence {
+    #[cfg(unix)]
+    #[expect(
+        dead_code,
+        reason = "The cluster-index reader still enters through legacy source fences; the retained-source handoff is not connected. Preserve its exact original-lease identity guard rather than substitute a path reopen."
+    )]
+    pub(crate) fn from_retained(
+        lease: plurx_core::adaptive_resources::runtime::RetainedSourceLease,
+        expected_object_version: &str,
+    ) -> Result<Self, String> {
+        let metadata = lease
+            .file()
+            .metadata()
+            .map_err(|error| format!("stating retained source descriptor: {error}"))?;
+        let object_version =
+            plurx_core::source_identity::SourceIdentity::from_metadata(&metadata).render_s1();
+        if object_version != expected_object_version {
+            return Err("retained source changed after cluster index resolution".to_owned());
+        }
+        Ok(Self {
+            handle: SourceHandle::Retained(lease),
+            object_version,
+        })
+    }
+
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> usize {
+        self.object_version.capacity()
+    }
+
     /// Preserve an existing descriptor capability when a probe has no separate
     /// attestation argument. Parent callers still enforce their original key.
     pub(crate) fn clone_current_held(source: &std::fs::File) -> Result<Self, String> {
         #[cfg(unix)]
         let version = object_version(
-            &source
-                .metadata()
+            &plurx_core::media_io::fstat(source)
                 .map_err(|error| format!("checking held source: {error}"))?,
         )?;
         #[cfg(windows)]
@@ -206,8 +306,7 @@ impl SourceFence {
             .map_err(|error| format!("duplicating held source: {error}"))?;
         #[cfg(unix)]
         let version = object_version(
-            &handle
-                .metadata()
+            &plurx_core::media_io::fstat(&handle)
                 .map_err(|error| format!("checking held source: {error}"))?,
         )?;
         #[cfg(windows)]
@@ -216,7 +315,7 @@ impl SourceFence {
             return Err("held source identity changed before AVIO input".into());
         }
         Ok(Self {
-            handle,
+            handle: SourceHandle::Legacy(handle),
             object_version: version,
         })
     }
@@ -229,11 +328,27 @@ impl SourceFence {
     /// opening /dev/fd/N duplicates its seek offset, unlike Linux procfs.
     /// Reopen by name only after checking the complete held object identity.
     pub(crate) async fn reopen(&self, file: &MediaFile) -> Result<Self, String> {
-        open_source_fence(file, Some(&self.object_version)).await
+        match &self.handle {
+            SourceHandle::Legacy(_) => open_source_fence(file, Some(&self.object_version)).await,
+            #[cfg(unix)]
+            SourceHandle::Retained(_) => Err(
+                "retained source requires a predeclared independent finite source copy".to_owned(),
+            ),
+        }
     }
 
-    pub(crate) fn unchanged(&self) -> bool {
-        self.drift().is_none()
+    /// [`Self::reopen`], saying whether its failure can pass.
+    pub(crate) async fn reopen_classified(
+        &self,
+        file: &MediaFile,
+    ) -> Result<Self, SourceFenceError> {
+        open_source_fence_classified(file, Some(&self.object_version)).await
+    }
+
+    /// Whether the held source is still the object this fence attested.
+    /// See [`Self::drift`].
+    pub(crate) async fn unchanged(&self) -> bool {
+        self.drift().await.is_none()
     }
 
     /// What moved under this fence, in the operator's terms, or `None` if
@@ -251,27 +366,52 @@ impl SourceFence {
     /// Naming the component makes the refusal a diagnosis. Sizes and times
     /// come from the same `fstat` the object version is built from, so this
     /// adds no syscall to the hot path beyond the one already there.
-    pub(crate) fn drift(&self) -> Option<String> {
-        #[cfg(unix)]
-        let metadata = match self.handle.metadata() {
-            Ok(metadata) => metadata,
-            // A fence whose own descriptor cannot be stated is not evidence
-            // that the source changed. It is refused just the same, because
-            // publishing against a source nothing can vouch for is worse, but
-            // it is refused under its own name.
+    ///
+    /// That `fstat` revalidates against the media server on NFS, so it runs
+    /// on the bounded media pool (`media_io::blocking`): a hung mount parks
+    /// one of its 64 threads and only this caller waits. Once the slot is
+    /// held, the descriptor is duplicated for the call (`dup` is local to the
+    /// kernel and never reaches the server) so the fence itself stays with
+    /// the caller, and a queued check holds no extra descriptor.
+    pub(crate) async fn drift(&self) -> Option<String> {
+        let slot = plurx_core::media_io::slot().await;
+        let handle = match self.handle.try_clone() {
+            Ok(handle) => handle,
             Err(error) => {
                 return Some(format!(
-                    "the source descriptor could not be stated: {error}"
+                    "the source descriptor could not be duplicated: {error}"
                 ));
             }
         };
-        #[cfg(unix)]
-        let current = object_version(&metadata);
-        #[cfg(windows)]
-        let current = windows_object_version(&self.handle);
+        let current = slot
+            .run(move || current_object_version(&handle))
+            .await
+            .unwrap_or_else(|error| Err(format!("the source check did not run: {error}")));
+        self.compare(current)
+    }
+
+    /// [`Self::unchanged`] for code that cannot await.
+    pub(crate) fn unchanged_in_place(&self) -> bool {
+        self.drift_in_place().is_none()
+    }
+
+    /// [`Self::drift`] for code that cannot await: synchronous decision code
+    /// and work already on the blocking pool. On a runtime worker the `fstat`
+    /// runs through `media_io::in_place`, which hands the worker's scheduler
+    /// to another thread while the call is parked, but holds a thread outside
+    /// the media pool's bound. Use [`Self::drift`] wherever the caller can
+    /// await.
+    pub(crate) fn drift_in_place(&self) -> Option<String> {
+        let handle = &self.handle;
+        self.compare(plurx_core::media_io::in_place(|| {
+            current_object_version(handle)
+        }))
+    }
+
+    fn compare(&self, current: Result<String, String>) -> Option<String> {
         let current = match current {
             Ok(version) => version,
-            Err(error) => return Some(format!("the source identity could not be read: {error}")),
+            Err(error) => return Some(error),
         };
         if current == self.object_version {
             return None;
@@ -280,6 +420,79 @@ impl SourceFence {
             &self.object_version,
             &current,
         ))
+    }
+}
+
+/// The awaitable source checks for a fence that may not be held, so
+/// `Option` call sites read like the `is_some_and`/`is_none_or` they replace
+/// while still awaiting [`SourceFence::unchanged`] on the media pool.
+pub(crate) trait HeldSource {
+    /// Held, and still the attested object.
+    async fn held_unchanged(self) -> bool;
+    /// Not held, or no longer the attested object.
+    async fn missing_or_changed(self) -> bool;
+    /// Held, and no longer the attested object.
+    async fn held_and_changed(self) -> bool;
+    /// Held, unchanged, and attested at exactly `version`.
+    async fn held_unchanged_as(self, version: &str) -> bool;
+    /// What moved under a held fence; `None` when nothing did or none is held.
+    async fn held_drift(self) -> Option<String>;
+}
+
+impl HeldSource for Option<&SourceFence> {
+    async fn held_unchanged(self) -> bool {
+        match self {
+            Some(source) => source.unchanged().await,
+            None => false,
+        }
+    }
+
+    async fn missing_or_changed(self) -> bool {
+        !self.held_unchanged().await
+    }
+
+    async fn held_and_changed(self) -> bool {
+        match self {
+            Some(source) => !source.unchanged().await,
+            None => false,
+        }
+    }
+
+    async fn held_unchanged_as(self, version: &str) -> bool {
+        match self {
+            Some(source) => source.object_version() == version && source.unchanged().await,
+            None => false,
+        }
+    }
+
+    async fn held_drift(self) -> Option<String> {
+        match self {
+            Some(source) => source.drift().await,
+            None => None,
+        }
+    }
+}
+
+/// The object version of a held descriptor, for [`SourceFence::drift`]. It
+/// makes the media call directly; callers put it on the media pool or run it
+/// in place.
+fn current_object_version(handle: &std::fs::File) -> Result<String, String> {
+    #[cfg(unix)]
+    {
+        // A fence whose own descriptor cannot be stated is not evidence that
+        // the source changed. It is refused just the same, because publishing
+        // against a source nothing can vouch for is worse, but it is refused
+        // under its own name.
+        let metadata = handle
+            .metadata()
+            .map_err(|error| format!("the source descriptor could not be stated: {error}"))?;
+        object_version(&metadata)
+            .map_err(|error| format!("the source identity could not be read: {error}"))
+    }
+    #[cfg(windows)]
+    {
+        windows_object_version(handle)
+            .map_err(|error| format!("the source identity could not be read: {error}"))
     }
 }
 
@@ -327,53 +540,232 @@ fn describe_object_version_drift(before: &str, after: &str) -> String {
     moved.join(", ")
 }
 
+/// Why a source fence could not be opened.
+///
+/// A fence answers two different questions, and their failures mean opposite
+/// things. Whether the object is still the one admitted: a size, mtime,
+/// object-version or length mismatch, a missing file, or a link where a file
+/// was named are all proof it is not, and no retry can change that. Whether
+/// it could be read just now: a failed open, stat or blocking task says
+/// nothing about the object, and the next attempt may succeed.
+#[derive(Debug)]
+pub(crate) enum SourceFenceError {
+    /// The object is not the one admitted, or is gone.
+    Changed(String),
+    /// The object could not be read this time.
+    Unreachable(String),
+}
+impl SourceFenceError {
+    pub(crate) fn is_transient(&self) -> bool {
+        matches!(self, Self::Unreachable(_))
+    }
+    fn from_open(context: String, error: &std::io::Error) -> Self {
+        #[cfg(unix)]
+        let link = error.raw_os_error() == Some(libc::ELOOP);
+        #[cfg(not(unix))]
+        let link = false;
+        if error.kind() == std::io::ErrorKind::NotFound || link {
+            Self::Changed(context)
+        } else {
+            Self::Unreachable(context)
+        }
+    }
+}
+/// The I/O error the next fence open of a path meets, for a test that needs
+/// an object the fence cannot read just now. A mode change cannot stand in:
+/// it moves the file's ctime, and a privileged test runner reads through it.
+#[cfg(test)]
+static OPEN_FAULTS: std::sync::Mutex<Vec<(PathBuf, i32)>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) struct OpenFaultForTest(PathBuf);
+#[cfg(test)]
+impl OpenFaultForTest {
+    /// Every fence open of `path` fails with OS error `errno` until dropped.
+    pub(crate) fn new(path: &Path, errno: i32) -> Self {
+        OPEN_FAULTS
+            .lock()
+            .expect("open faults")
+            .push((path.to_path_buf(), errno));
+        Self(path.to_path_buf())
+    }
+}
+#[cfg(test)]
+impl Drop for OpenFaultForTest {
+    fn drop(&mut self) {
+        OPEN_FAULTS
+            .lock()
+            .expect("open faults")
+            .retain(|(path, _)| path != &self.0);
+    }
+}
+/// A fence open's own result, or the fault a test injected for its path.
+fn opened<T>(path: &Path, result: std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(test)]
+    if let Some((_, errno)) = OPEN_FAULTS
+        .lock()
+        .expect("open faults")
+        .iter()
+        .find(|(faulted, _)| faulted == path)
+    {
+        return Err(std::io::Error::from_raw_os_error(*errno));
+    }
+    #[cfg(not(test))]
+    let _ = path;
+    result
+}
+
+impl std::fmt::Display for SourceFenceError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Changed(reason) | Self::Unreachable(reason) => formatter.write_str(reason),
+        }
+    }
+}
+impl From<SourceFenceError> for String {
+    fn from(error: SourceFenceError) -> Self {
+        error.to_string()
+    }
+}
+
 pub(crate) async fn open_source_fence(
     file: &MediaFile,
     expected_object_version: Option<&str>,
 ) -> Result<SourceFence, String> {
+    open_source_fence_classified(file, expected_object_version)
+        .await
+        .map_err(String::from)
+}
+
+/// [`open_source_fence`], saying whether its failure can pass.
+pub(crate) async fn open_source_fence_classified(
+    file: &MediaFile,
+    expected_object_version: Option<&str>,
+) -> Result<SourceFence, SourceFenceError> {
+    // Observe the existing legacy open/fstat as one original retained job.
+    // Its File AND metadata remain in that job/result carrier if this waiter
+    // disappears. Known results disarm only this private observation.
+    let mut observation = SourceOpenObservation {
+        keeper: plurx_core::process::bounded::original_keeper(),
+        native_result_observed: false,
+    };
+    let path = file.path.clone();
+    #[cfg(test)]
+    let after_open = PLAYBACK_OPEN_AFTER_OPEN
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    #[cfg(test)]
+    let after_metadata = LEGACY_OPEN_AFTER_METADATA
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    // The open and its fstat reach the media server, so the admitted job
+    // holds a media I/O slot for them (media_io; A-0A22BF6A).
+    let media_slot = plurx_core::media_io::slot().await;
+    let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
+        let _media_slot = media_slot;
+        // Unix legacy reopening intentionally follows links. Playback's
+        // separate no-follow policy must not replace this existing policy.
+        #[cfg(unix)]
+        let source = opened(&path, std::fs::File::open(&path)).map_err(|error| {
+            SourceFenceError::from_open(format!("opening {}: {error}", path.display()), &error)
+        })?;
+        #[cfg(windows)]
+        let source = opened(
+            &path,
+            plurx_core::fs_secure::open_read_nofollow_blocking(&path),
+        )
+        .map_err(|error| {
+            SourceFenceError::from_open(format!("opening {}: {error}", path.display()), &error)
+        })?;
+        #[cfg(test)]
+        if let Some(after_open) = after_open {
+            after_open(&source);
+        }
+        let metadata = source.metadata().map_err(|error| {
+            #[cfg(unix)]
+            let context = format!("fstat {}: {error}", path.display());
+            #[cfg(windows)]
+            let context = format!("stating {}: {error}", path.display());
+            SourceFenceError::Unreachable(context)
+        })?;
+        #[cfg(test)]
+        if let Some(after_metadata) = after_metadata {
+            after_metadata(&source, &metadata);
+        }
+        Ok::<_, SourceFenceError>((source, metadata))
+    })
+    .await
+    .map_err(|error| {
+        SourceFenceError::Unreachable(format!("opening source task failed: {error}"))
+    })?;
+    observation.native_result_observed = true;
+    let (source, metadata) = native_result?;
     #[cfg(unix)]
     {
-        let source = tokio::fs::File::open(&file.path)
-            .await
-            .map_err(|error| format!("opening {}: {error}", file.path.display()))?;
-        let metadata = source
-            .metadata()
-            .await
-            .map_err(|error| format!("fstat {}: {error}", file.path.display()))?;
-        let object_version = object_version(&metadata)?;
+        let object_version = object_version(&metadata).map_err(SourceFenceError::Changed)?;
         if let Some(expected) = expected_object_version {
-            scanner_identity_matches(&metadata, file)?;
+            scanner_identity_matches(&metadata, file).map_err(SourceFenceError::Changed)?;
             if expected != object_version {
-                return Err("source changed after cluster index resolution".to_owned());
+                return Err(SourceFenceError::Changed(
+                    "source changed after cluster index resolution".to_owned(),
+                ));
             }
         }
         Ok(SourceFence {
-            handle: source.into_std().await,
+            handle: source.into(),
             object_version,
         })
     }
     #[cfg(windows)]
     {
-        let path = file.path.clone();
-        let source = tokio::task::spawn_blocking(move || {
-            plurx_core::fs_secure::open_read_nofollow_blocking(&path)
-        })
-        .await
-        .map_err(|error| format!("opening source task failed: {error}"))?
-        .map_err(|error| format!("opening {}: {error}", file.path.display()))?;
-        let metadata = source
-            .metadata()
-            .map_err(|error| format!("stating {}: {error}", file.path.display()))?;
-        scanner_identity_matches(&metadata, file)?;
-        let object_version = windows_object_version(&source)?;
+        scanner_identity_matches(&metadata, file).map_err(SourceFenceError::Changed)?;
+        let object_version =
+            windows_object_version(&source).map_err(SourceFenceError::Unreachable)?;
         if expected_object_version.is_some_and(|expected| expected != object_version) {
-            return Err("source changed after cluster index resolution".to_owned());
+            return Err(SourceFenceError::Changed(
+                "source changed after cluster index resolution".to_owned(),
+            ));
         }
         Ok(SourceFence {
-            handle: source,
+            handle: source.into(),
             object_version,
         })
     }
+}
+
+// This observes only whether the original opener returned its native result.
+// Its absence is uncertainty, never a no-acquisition or physical-close fact.
+struct SourceOpenObservation {
+    keeper: Option<std::sync::Arc<dyn plurx_core::process::bounded::OriginalWorkKeeper>>,
+    native_result_observed: bool,
+}
+impl Drop for SourceOpenObservation {
+    fn drop(&mut self) {
+        if self.native_result_observed {
+            return;
+        }
+        let Some(keeper) = &self.keeper else {
+            return;
+        };
+        keeper.retain_uncertainty(
+            plurx_core::process::bounded::OriginalWorkUncertainty::CollectorDropped,
+        );
+        tracing::debug!("original source opener result unobserved; cleanup remains unknown");
+    }
+}
+
+#[cfg(test)]
+type PlaybackOpenAfterOpen = std::sync::Arc<dyn Fn(&std::fs::File) + Send + Sync>;
+#[cfg(test)]
+type LegacyOpenAfterMetadata =
+    std::sync::Arc<dyn Fn(&std::fs::File, &std::fs::Metadata) + Send + Sync>;
+#[cfg(test)]
+tokio::task_local! {
+    // Per-call fixture gate AFTER the actual native open, inside the SAME
+    // blocking job. No production hook/frame field or replacement opener.
+    static PLAYBACK_OPEN_AFTER_OPEN: PlaybackOpenAfterOpen;
+    // Distinct fixture phase after the SAME worker's actual fstat. It can
+    // gate a real returning File/Metadata result, never certify its disposal.
+    static LEGACY_OPEN_AFTER_METADATA: LegacyOpenAfterMetadata;
 }
 
 /// Source playback always checks the scanner facts and refuses link traversal.
@@ -383,29 +775,96 @@ pub(crate) async fn open_source_playback_fence(
     file: &MediaFile,
     expected_object_version: Option<&str>,
 ) -> Result<SourceFence, String> {
+    open_source_playback_fence_classified(file, expected_object_version)
+        .await
+        .map_err(String::from)
+}
+
+/// [`open_source_playback_fence`], saying whether its failure can pass.
+pub(crate) async fn open_source_playback_fence_classified(
+    file: &MediaFile,
+    expected_object_version: Option<&str>,
+) -> Result<SourceFence, SourceFenceError> {
+    open_source_playback_fence_with_queue_deadline(file, expected_object_version, None).await
+}
+
+pub(crate) async fn open_source_playback_fence_with_queue_deadline(
+    file: &MediaFile,
+    expected_object_version: Option<&str>,
+    queue_deadline: Option<tokio::time::Instant>,
+) -> Result<SourceFence, SourceFenceError> {
+    // Install observation BEFORE the existing job starts. A deadline/Stop can
+    // discard its JoinHandle but cannot release the same admitted keeper from
+    // its actual queued input, worker, or unclaimed File result.
+    let mut observation = SourceOpenObservation {
+        keeper: plurx_core::process::bounded::original_keeper(),
+        native_result_observed: false,
+    };
     let path = file.path.clone();
-    let source = tokio::task::spawn_blocking(move || {
-        plurx_core::fs_secure::open_read_nofollow_blocking(&path)
+    #[cfg(test)]
+    let after_open = PLAYBACK_OPEN_AFTER_OPEN
+        .try_with(std::sync::Arc::clone)
+        .ok();
+    // The open reaches the media server, so the admitted job holds a media
+    // I/O slot for it (media_io; A-0A22BF6A). The slot is taken before the
+    // job so a queued open holds no blocking thread.
+    let media_slot = match queue_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(deadline, plurx_core::media_io::slot()).await {
+                Ok(slot) => slot,
+                Err(_) => {
+                    // The queued caller expired before launching the native job.
+                    observation.native_result_observed = true;
+                    return Err(SourceFenceError::Unreachable(
+                        "Source file open queue deadline elapsed".into(),
+                    ));
+                }
+            }
+        }
+        None => plurx_core::media_io::slot().await,
+    };
+    let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
+        let _media_slot = media_slot;
+        let source = opened(
+            &path,
+            plurx_core::fs_secure::open_read_nofollow_blocking(&path),
+        )?;
+        #[cfg(test)]
+        if let Some(after_open) = after_open {
+            after_open(&source);
+        }
+        Ok::<_, std::io::Error>(source)
     })
     .await
-    .map_err(|_| "Source file open task failed".to_owned())?
-    .map_err(|_| "Source file cannot be opened without following links".to_owned())?;
-    let metadata = source
-        .metadata()
-        .map_err(|_| "Source file cannot be stated".to_owned())?;
+    .map_err(|_| SourceFenceError::Unreachable("Source file open task failed".to_owned()))?;
+    // Disarm ONLY this lost-result observation. Neither a known native error
+    // nor a returned File proves FD closure or clears any prior Unknown.
+    observation.native_result_observed = true;
+    let source = native_result.map_err(|error| {
+        SourceFenceError::from_open(
+            "Source file cannot be opened without following links".to_owned(),
+            &error,
+        )
+    })?;
+    let metadata = plurx_core::media_io::fstat(&source)
+        .map_err(|_| SourceFenceError::Unreachable("Source file cannot be stated".to_owned()))?;
     if !metadata.is_file() || file.size < 0 {
-        return Err("Source file is not a bounded regular media object".to_owned());
+        return Err(SourceFenceError::Changed(
+            "Source file is not a bounded regular media object".to_owned(),
+        ));
     }
-    scanner_identity_matches(&metadata, file)?;
+    scanner_identity_matches(&metadata, file).map_err(SourceFenceError::Changed)?;
     #[cfg(unix)]
-    let object_version = object_version(&metadata)?;
+    let object_version = object_version(&metadata).map_err(SourceFenceError::Changed)?;
     #[cfg(windows)]
-    let object_version = windows_object_version(&source)?;
+    let object_version = windows_object_version(&source).map_err(SourceFenceError::Unreachable)?;
     if expected_object_version.is_some_and(|expected| expected != object_version) {
-        return Err("Source file changed after its owned observation".to_owned());
+        return Err(SourceFenceError::Changed(
+            "Source file changed after its owned observation".to_owned(),
+        ));
     }
     Ok(SourceFence {
-        handle: source,
+        handle: source.into(),
         object_version,
     })
 }
@@ -1333,13 +1792,9 @@ pub(crate) fn source_still_matches(
 }
 
 fn scanner_identity_matches(metadata: &std::fs::Metadata, file: &MediaFile) -> Result<(), String> {
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs().min(i64::MAX as u64) as i64)
-        .unwrap_or(0);
-    if metadata.len() != file.size.max(0) as u64 || modified != file.mtime {
+    if !plurx_core::source_identity::SourceIdentity::scanner_matches(
+        metadata, file.size, file.mtime,
+    ) {
         return Err("source no longer matches the scanner's size/mtime identity".to_owned());
     }
     Ok(())
@@ -1355,16 +1810,16 @@ fn object_version(metadata: &std::fs::Metadata) -> Result<String, String> {
 /// The one rendering of a stat-named source object, shared by the attesting
 /// paths and item detail's observation-based lookup.
 fn stat_object_version(object: &crate::availability::StatObject) -> String {
-    format!(
-        "{ATTESTATION_REGIME}:{}:{}:{}:{}:{}:{}:{}",
+    plurx_core::source_identity::SourceIdentity::from_fields(
         object.dev,
         object.ino,
         object.size,
         object.mtime,
         object.mtime_nsec,
         object.ctime,
-        object.ctime_nsec
+        object.ctime_nsec,
     )
+    .render_s1()
 }
 
 /// What [`inspect_copy_source`] would answer, from a stat the caller already
@@ -1470,6 +1925,12 @@ fn pipeline_digest_for_transform(
     transform: Option<&str>,
 ) -> String {
     let mut args = plurx_core::transcode::copy_index_pipe_args(file, video);
+    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
+        args.push(format!(
+            "{{plurx-copy-landing-clock:{}}}",
+            plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
+        ));
+    }
     if matches!(file.video_codec.as_deref(), Some("hevc" | "h265")) {
         args.push(format!(
             "{{plurx-hdr10-index:{}}}",
@@ -1495,7 +1956,18 @@ fn pipeline_digest_for_transform(
         args.push(format!("{{plurx-output-transform:{transform}}}"));
         if let Some(digest) = video.dolby_vision_refit() {
             args.push(format!("{{plurx-dv-refit-digest:{}}}", hex::encode(digest)));
+            args.push("{plurx-dv-refit-cadence:1}".into());
         }
+    }
+    if let Some(digest) = video.hdr10plus_generated() {
+        args.push(format!(
+            "{{plurx-output-transform:{}}}",
+            crate::fragindex::HDR10PLUS_GENERATED_TRANSFORM_REVISION
+        ));
+        args.push(format!(
+            "{{plurx-hdr10plus-generated:{}}}",
+            hex::encode(digest)
+        ));
     }
     cluster_fragment_index_pipeline_digest(engine_sha256, &args)
         .expect("the engine probe always returns a SHA-256 digest")
@@ -1580,62 +2052,71 @@ async fn hydrate_inner(
                 .map(|base| (peer.node_id.clone(), (base, peer.reachable)))
         })
         .collect::<HashMap<_, _>>();
-    let locations = store
+    let mut locations = store
         .cluster_fragment_index_locations(&artifact.cache_key)
         .await
         .map_err(|error| error.to_string())?;
     let transport = calls;
     let path = format!("{PEER_PATH_PREFIX}{}", artifact.cache_key);
-    for location in locations {
-        let Some((base, _)) = peers.get(&location.node_id) else {
-            continue;
-        };
-        let deadline = tokio::time::Instant::now() + PEER_DEADLINE;
-        let response = transport
-            .request(
-                &location.node_id,
-                base,
-                reqwest::Method::GET,
-                &path,
-                Vec::new(),
-                deadline,
-                MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES,
-                PeerAuthMode::ExactRequest,
-            )
-            .await;
-        let Ok(response) = response else { continue };
-        if response.status == reqwest::StatusCode::NOT_FOUND {
-            // Best-effort: this peer has already been excluded from the
-            // current hydration attempt; later repair retries stale cleanup.
-            crate::store_result::observe(
-                crate::store_result::Operation::ForgetMissingPeerIndex,
-                crate::store_result::Discard::BestEffort,
-                store
-                    .forget_cluster_fragment_index_location(&artifact.cache_key, &location.node_id)
-                    .await,
-            );
-            continue;
-        }
-        if !response.status.is_success() {
-            continue;
-        }
-        if validate_blob(&response.body, artifact).is_err() {
-            // Best-effort: the invalid blob is never installed, and future
-            // reconciliation can remove this peer's stale location row.
-            crate::store_result::observe(
-                crate::store_result::Operation::ForgetCorruptPeerIndex,
-                crate::store_result::Discard::BestEffort,
-                store
-                    .forget_cluster_fragment_index_location(&artifact.cache_key, &location.node_id)
-                    .await,
-            );
-            continue;
-        }
-        install_local_blob(root, artifact, &response.body).await?;
+    locations.sort_by_cached_key(|location| {
+        peers.get(&location.node_id).map_or(1, |(base, _)| {
+            transport.preference(&location.node_id, base, PEER_DEADLINE)
+        })
+    });
+    let deadline = tokio::time::Instant::now() + PEER_DEADLINE;
+    let requests = locations.into_iter().filter_map(|location| {
+        let (base, _) = peers.get(&location.node_id)?;
+        let path = &path;
+        Some(async move {
+            let response = transport
+                .request(
+                    &location.node_id,
+                    base,
+                    reqwest::Method::GET,
+                    path,
+                    Vec::new(),
+                    deadline,
+                    MAX_CLUSTER_FRAGMENT_INDEX_BLOB_BYTES,
+                    PeerAuthMode::ExactRequest,
+                )
+                .await;
+            let Ok(response) = response else { return None };
+            let forget = if response.status == reqwest::StatusCode::NOT_FOUND {
+                Some(crate::store_result::Operation::ForgetMissingPeerIndex)
+            } else if response.status.is_success()
+                && validate_blob(&response.body, artifact).is_err()
+            {
+                Some(crate::store_result::Operation::ForgetCorruptPeerIndex)
+            } else {
+                None
+            };
+            if let Some(operation) = forget {
+                // Cleanup belongs to this candidate's future: a slow Store
+                // cannot hold up a different, already valid holder.
+                crate::store_result::observe(
+                    operation,
+                    crate::store_result::Discard::BestEffort,
+                    store
+                        .forget_cluster_fragment_index_location(
+                            &artifact.cache_key,
+                            &location.node_id,
+                        )
+                        .await,
+                );
+                return None;
+            }
+            response.status.is_success().then_some(response.body)
+        })
+    });
+    let responses = crate::cluster::calls::race_holders(requests, deadline);
+    futures_util::pin_mut!(responses);
+    while let Some(candidate) = responses.next().await {
+        let Some(body) = candidate else { continue };
+        install_local_blob(root, artifact, &body).await?;
         if publish {
             publish_location(store, node_id, artifact).await?;
         }
-        return decode_artifact(&response.body, artifact).map(Some);
+        return decode_artifact(&body, artifact).map(Some);
     }
     Ok(None)
 }
@@ -1671,6 +2152,57 @@ pub(crate) fn unix_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod legacy_opener;
+    #[cfg(unix)]
+    mod timed_opener;
+
+    /// An awaited source check runs on the bounded media pool, not on the
+    /// runtime worker that awaits it (A-0A22BF6A).
+    ///
+    /// Every media slot held is the state a hung mount leaves the pool in:
+    /// each slot's thread parked in the kernel. An awaited `unchanged()` must
+    /// then queue behind the bound and run only once a slot comes back. Run
+    /// in place it would hold another thread outside the bound instead, so
+    /// the in-place check completing at the same moment is what shows this
+    /// test can tell the two paths apart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_awaited_source_check_queues_on_the_media_bound() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("source.mkv");
+        std::fs::write(&path, b"source bytes").expect("source");
+        let fence = std::sync::Arc::new(
+            super::SourceFence::clone_current_held(&std::fs::File::open(&path).expect("open"))
+                .expect("fence"),
+        );
+
+        let held = plurx_core::media_io::hold_every_slot().await;
+        let awaited = tokio::spawn({
+            let fence = std::sync::Arc::clone(&fence);
+            async move { fence.unchanged().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            plurx_core::media_io::observation().1 >= 1,
+            "the awaited check never reached the media semaphore"
+        );
+        assert!(
+            !awaited.is_finished(),
+            "the awaited check ran without a media slot"
+        );
+        assert!(
+            fence.unchanged_in_place(),
+            "the in-place check runs outside the bound"
+        );
+
+        drop(held);
+        let unchanged = tokio::time::timeout(Duration::from_secs(5), awaited)
+            .await
+            .expect("the check runs once a slot is free")
+            .expect("check task");
+        assert!(unchanged, "an untouched source is unchanged");
+    }
     /// The refusal has to say which component moved, because the three things
     /// it covers need opposite responses and the sentence in front of it —
     /// "source changed" — is only true for one of them.
@@ -1813,6 +2345,78 @@ mod tests {
             .expect("second page");
         assert_eq!(second_removed, 1);
         assert_eq!(cursor, "01/");
+    }
+
+    // ---- fence failures ------------------------------------------------
+
+    /// Only an object that could not be read just now passes. A missing
+    /// file, a link where a file was named, a size or mtime that no longer
+    /// matches the scan, or an object version other than the one held are
+    /// all proof the object is not the one admitted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fence_failure_passes_only_when_the_object_could_not_be_read() {
+        let dir = tempfile::tempdir().expect("fence directory");
+        let path = dir.path().join("source.mkv");
+        std::fs::write(&path, filler(4096)).expect("source");
+        let file = sampled_file(path.clone());
+        let held = open_source_playback_fence_classified(&file, None)
+            .await
+            .expect("the scanned object");
+        let changed = |result: Result<SourceFence, SourceFenceError>| match result {
+            Err(error) => !error.is_transient(),
+            Ok(_) => panic!("a fence over a different object opened"),
+        };
+
+        assert!(changed(
+            open_source_playback_fence_classified(&file, Some("not-the-held-version")).await
+        ));
+        assert!(changed(
+            open_source_fence_classified(&file, Some("not-the-held-version")).await
+        ));
+        let mut resized = file.clone();
+        resized.size += 1;
+        assert!(changed(
+            open_source_playback_fence_classified(&resized, None).await
+        ));
+        let mut retimed = file.clone();
+        retimed.mtime += 1;
+        assert!(changed(held.reopen_classified(&retimed).await));
+        let link = dir.path().join("link.mkv");
+        std::os::unix::fs::symlink(&path, &link).expect("link");
+        let mut linked = file.clone();
+        linked.path = link;
+        assert!(changed(
+            open_source_playback_fence_classified(&linked, None).await
+        ));
+        let mut missing = file.clone();
+        missing.path = dir.path().join("missing.mkv");
+        assert!(changed(
+            open_source_playback_fence_classified(&missing, None).await
+        ));
+        assert!(changed(held.reopen_classified(&missing).await));
+
+        // The same object, unreadable just now (the I/O error an offline
+        // share answers): a retry may succeed, and does once it reads again.
+        let offline = OpenFaultForTest::new(&path, libc::EIO);
+        let playback = open_source_playback_fence_classified(&file, Some(held.object_version()))
+            .await
+            .err()
+            .expect("an unreadable object is not fenced");
+        let reopened = held
+            .reopen_classified(&file)
+            .await
+            .err()
+            .expect("not reopened");
+        drop(offline);
+        assert!(playback.is_transient(), "{playback}");
+        assert!(reopened.is_transient(), "{reopened}");
+        assert!(
+            open_source_playback_fence_classified(&file, Some(held.object_version()))
+                .await
+                .is_ok()
+        );
+        assert!(held.reopen_classified(&file).await.is_ok());
     }
 
     // ---- sampled source attestation -----------------------------------

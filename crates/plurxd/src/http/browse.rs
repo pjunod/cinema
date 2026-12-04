@@ -745,15 +745,26 @@ pub async fn item_detail(
     // or a media probe. Missing/unmounted files can therefore still explain
     // which tracks they contain and which policy choice would apply.
     //
-    // Both settings this page uses are display choices, read once through the
+    // The settings this page uses are display choices, read once through the
     // catalogue reader (K-04): they were two Authority reads on every item
-    // page, which alone put the route over its one-read bar.
-    let (playback_prefs, convert_setting) = state.transcode.detail_display_from(
-        state
-            .catalogue
-            .display_settings(&crate::transcode::TranscodeManager::DETAIL_DISPLAY_SETTING_KEYS)
-            .await,
+    // page, which alone put the route over its one-read bar. How a version
+    // plays on the caller's own device is not here: `POST /files/{id}/picture`
+    // answers it as the Picture row (`super::picture`).
+    let preference_key = crate::ai_subtitles::preferences::key(user.id);
+    let mut keys = crate::transcode::TranscodeManager::DETAIL_DISPLAY_SETTING_KEYS.to_vec();
+    keys.push(&preference_key);
+    let settings = state.catalogue.display_settings(&keys).await;
+    let personal = settings
+        .as_ref()
+        .ok()
+        .and_then(|values| values.get(&preference_key))
+        .and_then(|raw| crate::ai_subtitles::preferences::decode(raw));
+    let display = state.transcode.detail_display_from(settings);
+    let playback_prefs = personal.map_or_else(
+        || display.prefs.clone(),
+        |personal| personal.apply(display.prefs.clone()),
     );
+    let convert_setting = display.dv_convert;
     let availability = state
         .detail_availability
         .observe_many(
@@ -787,7 +798,21 @@ pub async fn item_detail(
     {
         let path = f.path.clone();
         let duration_ms = f.duration_ms.unwrap_or(0).max(0);
+        // The probe is parsed only for the complete-title scan's
+        // enhancement-layer kind.
+        let el_kind = (f.dolby_vision.el_present == Some(true))
+            .then(|| {
+                raw_probe
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            })
+            .flatten()
+            .as_ref()
+            .and_then(super::dto::dv_el_kind);
+        let dolby_vision = f.dolby_vision;
         let mut dto = FileDto::from_media_file(f, &playback_prefs);
+        dto.dv_el_kind = el_kind.map(super::dto::el_kind_str);
+        dto.dv_facts = plurx_core::playback::hdr_devices::dv_facts_line(&dolby_vision, el_kind);
         dto.available = observation.available();
         dto.availability = observation.state.as_str();
         dto.availability_observed_at_ms = observation.observed_at_ms;
@@ -1037,6 +1062,15 @@ pub async fn hubs(
             .map_err(ApiError::from)
     };
     let ((in_progress, next), recent) = tokio::try_join!(progress_rows, recent_rows)?;
+    if let Some(slot) = state
+        .subtitle_models
+        .translation
+        .try_borrow_read_preparation_slot()
+    {
+        state
+            .transcode
+            .offer_predicted_resume(user.id, &in_progress, &state.shutdown, slot);
+    }
     let mut continue_watching: Vec<ItemDto> =
         in_progress.into_iter().map(in_progress_dto).collect();
 
@@ -1284,6 +1318,7 @@ mod tests {
                 (0..rows)
                     .map(|n| IndexRow {
                         dts: n as u64 * 1000,
+                        first_cto: None,
                         duration: 1000,
                         bytes: 100,
                         video_bytes: 90,
@@ -1474,6 +1509,7 @@ mod tests {
             1000,
             vec![plurx_core::segplan::IndexRow {
                 dts: 0,
+                first_cto: None,
                 duration: 1000,
                 bytes: 100,
                 video_bytes: 90,
@@ -2089,7 +2125,9 @@ mod tests {
         config.cluster.raft_bind = raft.local_addr().expect("Raft address");
         config.cluster.api_bind = api.local_addr().expect("API address");
         config.cluster.advertise_host = "localhost".into();
-        drop((raft, api));
+        // Keep the bound sockets: the voter serves on them, so no other socket
+        // can take either port before it starts.
+        config.cluster.listeners = plurx_core::config::ClusterListeners::owned(raft, api);
         let selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual replicated voter");

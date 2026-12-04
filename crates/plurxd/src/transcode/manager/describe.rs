@@ -22,6 +22,21 @@ impl TranscodeManager {
         Some((facts, guard))
     }
 
+    /// The VOD rendition's report with its display-target facts. A native
+    /// split serves a reconstructed 8.1, which no display target applies to.
+    pub(crate) async fn dv_effective_report_with_display(
+        &self,
+        session_id: &str,
+        incarnation_id: &str,
+    ) -> Option<(
+        plurx_core::transcode::dv_processing::DvEffectiveProcessingReport,
+        crate::vodserve::DvReportDisplay,
+    )> {
+        self.vod
+            .dv_effective_report_with_display(session_id, incarnation_id)
+            .await
+    }
+
     pub(crate) async fn dv_effective_report(
         &self,
         session_id: &str,
@@ -81,15 +96,28 @@ impl TranscodeManager {
             let facts = self.vod.hls_facts(&recovered.start.session_id).await?;
             let encoding = facts.encoding.as_ref();
             return Some(StartInfo {
+                hdr10plus_carried: facts.hdr10plus_generated_copy
+                    || encoding.is_some_and(|encoding| encoding.hdr10plus.is_some()),
+                hdr10plus_generated: facts.hdr10plus_generated_copy
+                    || encoding.is_some_and(|encoding| encoding.hdr10plus_generated.is_some()),
+                vod_copy_layout: recovered.start.vod_copy_layout,
+                rolling_hls_layout: None,
                 processed_dv_profile: encoding
                     .filter(|encoding| encoding.preserves_processed_dv())
                     .map(|_| 8),
                 processed_fel: encoding.and_then(|encoding| encoding.processed_fel()),
                 degraded_processing: None,
-                processing_note: None,
                 retained_output: facts.response_owner.retained_output_facts(),
                 audio_delivery: facts.audio_delivery,
-                playlist_url: format!("/api/v1/hls/{}/index.m3u8", recovered.start.session_id),
+                playlist_url: format!(
+                    "/api/v1/hls/{}/{}.m3u8",
+                    recovered.start.session_id,
+                    if recovered.start.split {
+                        "master"
+                    } else {
+                        "index"
+                    },
+                ),
                 session_id: recovered.start.session_id,
                 duration_ms: Some(recovered.start.duration_ms),
                 start_seconds: 0.0,
@@ -117,14 +145,29 @@ impl TranscodeManager {
             .flatten()
             .and_then(|f| f.duration_ms);
         let encoder = *session.encoder_label.lock().await;
+        let rolling_hls_layout = session
+            .native_split
+            .as_ref()
+            .and_then(|split| split.sealed_layout());
+        // What the session's HDR10+ writer reports now, not at its start.
+        let (hdr10plus_carried, hdr10plus_generated) =
+            crate::hdr10plus_rolling::current(session_id);
         Some(StartInfo {
+            hdr10plus_carried,
+            hdr10plus_generated,
+            vod_copy_layout: None,
+            rolling_hls_layout: rolling_hls_layout.clone(),
             processed_dv_profile: None,
             processed_fel: None,
             degraded_processing: None,
-            processing_note: None,
             retained_output: None,
             audio_delivery: session.audio_delivery.clone(),
-            playlist_url: format!("/api/v1/hls/{session_id}/index.m3u8"),
+            playlist_url: format!(
+                "/api/v1/hls/{session_id}/{}",
+                rolling_hls_layout
+                    .as_ref()
+                    .map_or("index.m3u8", RollingHlsLayout::playlist_filename),
+            ),
             session_id: session_id.to_owned(),
             duration_ms,
             start_seconds: session.start_seconds,
@@ -1319,19 +1362,19 @@ impl TranscodeManager {
     pub(crate) fn detail_display_from(
         &self,
         settings: Result<std::collections::BTreeMap<String, String>, plurx_core::error::StoreError>,
-    ) -> (plurx_core::tracks::LangPrefs, bool) {
+    ) -> DetailDisplay {
         match settings {
-            Ok(settings) => (
-                Self::lang_prefs_from(&settings),
-                plurx_core::store::stored_switch(
+            Ok(settings) => DetailDisplay {
+                prefs: Self::lang_prefs_from(&settings),
+                dv_convert: plurx_core::store::stored_switch(
                     settings.get(keys::DV_CONVERT).map(String::as_str),
                     true,
                 ),
-            ),
-            Err(_) => (
-                plurx_core::tracks::LangPrefs::default(),
-                self.dv_convertible,
-            ),
+            },
+            Err(_) => DetailDisplay {
+                prefs: plurx_core::tracks::LangPrefs::default(),
+                dv_convert: self.dv_convertible,
+            },
         }
     }
 
@@ -1456,4 +1499,11 @@ impl TranscodeManager {
         self.reap_superseded_until(deadline, supersession_user, playback_id)
             .await
     }
+}
+
+/// The settings item detail reads once, as [`TranscodeManager::detail_display_from`]
+/// resolves them.
+pub(crate) struct DetailDisplay {
+    pub prefs: plurx_core::tracks::LangPrefs,
+    pub dv_convert: bool,
 }

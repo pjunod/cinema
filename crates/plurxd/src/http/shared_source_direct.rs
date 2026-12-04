@@ -1,6 +1,11 @@
 //! Source direct play: preparation by current Source authority and the actual
 //! decision engine, and the admitted byte exchange. Admission, claim,
 //! assignment, lease and End are the parent's Source session machinery.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[path = "direct_start_failure_tests.rs"]
+mod start_failure_tests;
+
 use super::*;
 use crate::http::{
     hls::PreparedSourcePlayback,
@@ -10,8 +15,69 @@ use crate::http::{
     },
     stream::{file_range_head, plan_file_range, FileRangePlan},
 };
-use crate::transcode::source_actor::{direct::SourceDirectFile, SourceViewerActor};
+use crate::transcode::source_actor::{
+    direct::{SourceDirectFile, SourceDirectPayload},
+    SourceViewerActor,
+};
 use plurx_core::playback_principal::PlaybackPrincipal;
+
+#[cfg(target_os = "linux")]
+fn admitted_source_body(
+    owner: std::sync::Arc<
+        plurx_core::adaptive_resources::runtime::direct_source::DirectSourceOwner,
+    >,
+    body: plurx_core::adaptive_resources::runtime::direct_source::DirectSourceBody,
+    guard: std::sync::Arc<crate::transcode::source_actor::SourceResponseGuard>,
+    start: u64,
+    length: u64,
+    transfer: Option<crate::source_custody::DirectTransfer>,
+) -> axum::body::Body {
+    let stream = futures_util::stream::try_unfold(
+        (owner, body, guard, start, length, transfer),
+        |(owner, body, guard, offset, remaining, mut transfer)| async move {
+            if remaining == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let chunk = remaining.min(64 * 1024) as usize;
+            let (chunk, activity) = match transfer.as_mut() {
+                Some(transfer) => {
+                    let (chunk, activity) = tokio::select! { biased;
+                        () = guard.cancelled() => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Source body retired")),
+                        reservation = transfer.reserve_read(chunk) => reservation?,
+                    };
+                    (chunk, Some(activity))
+                }
+                None => (chunk, None),
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+            let permit = tokio::select! { biased;
+                () = guard.cancelled() => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Source body retired")),
+                permit = std::sync::Arc::clone(&SOURCE_READ_JOBS).acquire_owned() => permit.map_err(std::io::Error::other)?,
+            };
+            let buffer = tokio::select! { biased;
+                () = guard.cancelled() => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Source body retired")),
+                result = owner.read_at_with_guard(&body, offset, chunk, permit, deadline, activity) => result.map_err(std::io::Error::other)?,
+            };
+            if buffer.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Source resource truncated",
+                ));
+            }
+            owner.unchanged().map_err(std::io::Error::other)?;
+            let actual = buffer.len() as u64;
+            let next = offset
+                .checked_add(actual)
+                .ok_or_else(|| std::io::Error::other("Source offset overflow"))?;
+            let bytes = bytes::Bytes::from_owner(buffer);
+            Ok(Some((
+                bytes,
+                (owner, body, guard, next, remaining - actual, transfer),
+            )))
+        },
+    );
+    axum::body::Body::from_stream(stream)
+}
 
 /// Prepared by current Source authority and the actual decision engine with
 /// the player's real capabilities. No wire constructor; carries no admission.
@@ -23,12 +89,22 @@ pub(crate) struct PreparedSourceDirect {
     fingerprint: String,
     invocation_fingerprint: Option<String>,
     file: plurx_core::domain::MediaFile,
-    object_version: String,
+    object_version: Option<String>,
     length: u64,
     mime: &'static str,
     recipe_json: String,
 }
 impl PreparedSourceDirect {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn persistent_direct_heap_bytes(&self) -> Option<usize> {
+        self.file
+            .requested_heap_bytes()?
+            .checked_add(self.recipe_json.capacity())
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn source_file(&self) -> &plurx_core::domain::MediaFile {
+        &self.file
+    }
     pub(crate) fn matches_assignment(
         &self,
         assignment: &plurx_core::sharing_source_sessions::SourceDispatchAssignment,
@@ -188,14 +264,21 @@ pub(super) async fn prepare_source_direct(
     if !DIRECT_MIMES.contains(&mime) {
         return Err(SourceStartFailure::Unsupported);
     }
-    // The planned object: a regular file opened without following links whose
-    // size and mtime are the scanner's. Every later open must be this object.
-    let fence = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
-        .await
-        .map_err(|_| refused)?;
-    let length = fence.handle.metadata().map_err(|_| refused)?.len();
-    let object_version = fence.object_version().to_owned();
-    drop(fence);
+    // The selected Linux direct owner reserves its typed source claim before
+    // entering the native file. Scanner size/mtime are a preadmission plan;
+    // the original admitted open records the actual S1 object identity.
+    #[cfg(target_os = "linux")]
+    let (length, object_version) = (u64::try_from(file.size).map_err(|_| refused)?, None);
+    #[cfg(not(target_os = "linux"))]
+    let (length, object_version) = {
+        let fence = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
+            .await
+            .map_err(|_| refused)?;
+        let length = plurx_core::media_io::fstat(&fence.handle)
+            .map_err(|_| refused)?
+            .len();
+        (length, Some(fence.object_version().to_owned()))
+    };
     let SourceDetailsRead::Authorized(current) = read_witness().await.map_err(|_| refused)? else {
         return Err(refused);
     };
@@ -314,11 +397,15 @@ pub(super) async fn prepare_source_start(
         state, headers, reference, session,
     ))
     .await
-    .map_err(|error| match error {
-        // The shared planner's own refusal of a burn that would cost this
-        // session its HDR grade: a definite answer, not an outage.
-        ApiError::Unprocessable(_) => SourceStartFailure::Unsupported,
-        _ => SourceStartFailure::Unavailable,
+    .map_err(|error| {
+        #[cfg(test)]
+        eprintln!("Source Start diagnostic stage=hls_preparation error={error:?}");
+        match error {
+            // The shared planner's own refusal of a burn that would cost this
+            // session its HDR grade: a definite answer, not an outage.
+            ApiError::Unprocessable(_) => SourceStartFailure::Unsupported,
+            _ => SourceStartFailure::Unavailable,
+        }
     })?;
     if dolby_vision_withheld && plurx_core::playback::is_dolby_vision(prepared.file()) {
         prepared.add_plan_note(super::receiver_presentation::DOLBY_VISION_WITHHELD_NOTE);
@@ -355,9 +442,13 @@ pub(super) async fn start_prepared_worker(
                 .start_source_worker(state, assignment, activation, ingress, *prepared, deadline)
                 .await
         }
-        PreparedSourceStart::Direct(prepared) => manager.start_source_direct_worker(
-            state, assignment, activation, ingress, *prepared, deadline,
-        ),
+        PreparedSourceStart::Direct(prepared) => {
+            manager
+                .start_source_direct_worker(
+                    state, assignment, activation, ingress, *prepared, deadline,
+                )
+                .await
+        }
     }
 }
 
@@ -385,6 +476,22 @@ fn observe_direct_published(
 
 /// The published direct envelope for Start and live status, held by the
 /// owner's response guard. Status renews the lease, never viewer activity.
+/// A refused published reply: the answer to send, and whether it passes
+/// (then the answer is the typed retry the receiver keeps its session
+/// through).
+pub(super) struct PublishedRefusal {
+    pub(super) answer: ApiError,
+    pub(super) transient: bool,
+}
+impl From<ApiError> for PublishedRefusal {
+    fn from(answer: ApiError) -> Self {
+        Self {
+            answer,
+            transient: false,
+        }
+    }
+}
+
 pub(super) async fn published_reply(
     state: &crate::state::AppState,
     headers: &(impl super::forwarding::AuthenticationHeaders + Send + Sync + ?Sized),
@@ -393,17 +500,32 @@ pub(super) async fn published_reply(
     target: &SourcePlaybackTarget,
     grant: Uuid,
     deadline: std::time::Instant,
-) -> Result<axum::response::Response, ApiError> {
-    super::ingress::publication_allowed(state, &owned.assignment).await?;
+) -> Result<axum::response::Response, PublishedRefusal> {
+    super::ingress::publication_allowed(state, &owned.assignment)
+        .await
+        .map_err(|refusal| PublishedRefusal {
+            transient: refusal.is_transient(),
+            answer: refusal.into(),
+        })?;
     let (start, guard) = owned
         .actor
         .open_direct_start(deadline)
         .await
-        .map_err(|e| { tracing::warn!(target: "plurx::sharing", stage = "source_status.direct_actor", error_class = ?e, "Source direct status refused"); SourceStartFailure::from(e).response() })?;
+        .map_err(|refusal| {
+            tracing::warn!(target: "plurx::sharing", stage = "source_status.direct_actor", error_class = ?refusal.error, transient = refusal.is_transient(), "Source direct status refused");
+            PublishedRefusal {
+                transient: refusal.is_transient(),
+                answer: if refusal.is_transient() {
+                    super::live_refusal_retry()
+                } else {
+                    SourceStartFailure::from(refusal.error).response()
+                },
+            }
+        })?;
     let (_, current_grant) = current_reference(state, headers, target).await.inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.direct_reference", error_class = "refused", "Source admission refused"); })?;
     if current_grant != grant || entry.grant != grant {
         tracing::warn!(target: "plurx::sharing", stage = "source_status.direct_grant", error_class = "mismatch", "Source admission refused");
-        return Err(unavailable());
+        return Err(unavailable().into());
     }
     observe_direct_published(entry, owned, &start).inspect_err(|_| { tracing::warn!(target: "plurx::sharing", stage = "source_status.direct_observed", error_class = "refused", "Source admission refused"); }).map_err(SourceStartFailure::response)?;
     let response = super::super::shared_library::source_file_json(
@@ -497,7 +619,13 @@ pub(super) async fn direct_bytes(
     if current_grant != grant {
         return Err(unavailable());
     }
-    let (file, length, mime, guard) = opened.into_parts();
+    let (payload, length, mime, guard) = opened.into_parts();
+    #[cfg(all(test, target_os = "linux"))]
+    if let (Some(gate), SourceDirectPayload::Admitted { owner, .. }) = (&read_gate, &payload) {
+        owner
+            .install_read_gate(std::sync::Arc::clone(&gate.0.core))
+            .map_err(|_| unavailable())?;
+    }
     let guard = std::sync::Arc::new(guard);
     let method = demand.method();
     super::ingress::publication_allowed(&state, &owned.assignment).await?;
@@ -510,19 +638,49 @@ pub(super) async fn direct_bytes(
         _ => None,
     };
     let body = match body {
-        Some(start) => {
-            source_file_body(
-                tokio::fs::File::from_std(file),
-                std::sync::Arc::clone(&guard),
-                body_length,
-                Some(start),
-                #[cfg(test)]
-                read_gate.map(|gate| gate.0),
-            )
-            .await?
-        }
+        Some(start) => match payload {
+            #[cfg(target_os = "linux")]
+            SourceDirectPayload::Admitted { owner, body } => {
+                let transfer = if let Some(request) = guard.source_request.clone() {
+                    let version = owner.object_version().map_err(|_| unavailable())?;
+                    Some(
+                        crate::source_custody::DirectTransfer::start(
+                            request,
+                            &version,
+                            start,
+                            body_length,
+                        )
+                        .await
+                        .map_err(|_| unavailable())?,
+                    )
+                } else {
+                    None
+                };
+                admitted_source_body(
+                    owner,
+                    body,
+                    std::sync::Arc::clone(&guard),
+                    start,
+                    body_length,
+                    transfer,
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            SourceDirectPayload::Legacy(file) => {
+                source_file_body(
+                    tokio::fs::File::from_std(file).into(),
+                    std::sync::Arc::clone(&guard),
+                    body_length,
+                    Some(start),
+                    None,
+                    #[cfg(test)]
+                    read_gate.map(|gate| gate.0),
+                )
+                .await?
+            }
+        },
         None => {
-            drop(file);
+            drop(payload);
             axum::body::Body::empty()
         }
     };

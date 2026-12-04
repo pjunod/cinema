@@ -2840,6 +2840,7 @@ test("the web app calls only the cluster endpoints the node API ships", () => {
       "/cluster/jobs",
       "/cluster/jobs/<id>",
       "/cluster/jobs/<id>/cancel",
+      "/cluster/jobs/<id>/prioritize",
       "/cluster/jobs/<id>/retry",
       "/cluster/join-tokens",
       "/cluster/learner-join-tokens",
@@ -4531,6 +4532,43 @@ test("the status strip states the healthy cluster from roster and direct status"
   // The candidate is named by hostname: the old card printed the node id.
   assert.equal(s.get("restart").value, "Safe");
   assert.equal(s.get("restart").sub, "next: lab2");
+});
+
+test("busy followers block restart while the serving cluster stays healthy", () => {
+  const ui = sandbox();
+  const cluster = labCluster();
+  const ops = operationStatus(cluster, { safe: false });
+  ops.verdict.blockers = [{ code: "no_drained_non_leader_candidate", message: "no drained follower" }];
+  for (const row of ops.nodes) {
+    row.status.media = { drained: false, local_active_sessions: 0, admissions_in_flight: 1 };
+    row.status.workers = { heavy_in_use: 1 };
+  }
+  const strip = () => stripMap(PANEL.clusterStripCells(ui.env, cluster, ops));
+  assert.equal(strip().get("cluster").value, "Healthy");
+  assert.equal(strip().get("restart").value, "Blocked");
+  const maintenance = ui.clusterMaintenanceCard(cluster, ops);
+  assert.match(maintenance, /lab2<\/b> · 1 admission in flight, background worker active/);
+  assert.doesNotMatch(maintenance, /(?:lab1|lab5)<\/b> · 1 admission/);
+  assert.match(maintenance, /disabled>Prepare<\/button>/);
+  assert.doesNotMatch(ui.clusterAlerts(cluster, ops), /Do not restart/);
+
+  const follower = ops.nodes.find(row => row.membership.hostname === "lab2").status;
+  follower.workers = null;
+  follower.media = { drained: false, owned_work: { state: "known", counts: {
+    registered_adaptive_attempts: 1, planning_metadata_roles: 0, native_producer_roles: 2,
+    legacy_software_threads: 3, legacy_background_active: true, background_heavy_held: true,
+    future_field: 99,
+  } } };
+  const inventory = ui.clusterMaintenanceCard(cluster, ops);
+  assert.match(inventory, /lab2<\/b> · 1 adaptive playback attempt, 2 native producers, 3 software threads, 2 more work categories<\/li>/);
+  assert.doesNotMatch(inventory, /0 metadata planning|future_field/);
+  follower.media.owned_work.counts = { legacy_background_active: true, background_heavy_held: true };
+  assert.match(ui.clusterMaintenanceCard(cluster, ops), /lab2<\/b> · background work active, heavy-work slot held<\/li>/);
+
+  cluster.replication = { ...REPLICATION, health: "degraded" };
+  assert.equal(strip().get("cluster").sub, "replication degraded");
+  ops.verdict.blockers.push({ code: "wal_not_healthy", node_id: "node-2" });
+  assert.equal(strip().get("cluster").sub, "wal not healthy on lab2");
 });
 
 test("the strip's leader and lag cells read the direct status, not the roster", () => {

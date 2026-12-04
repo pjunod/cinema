@@ -15,7 +15,7 @@ pub(super) struct Rendition {
     /// A private processing actor, never a complete-output cache artifact.
     /// Its plan and public candidate remain canonical across instances.
     pub(super) ephemeral_processing: bool,
-    pub(super) _processed_instance_allowance: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    pub(super) _processed_instance_allowance: Option<Arc<ProcessedInstanceAllowance>>,
     pub(super) key: String,
     pub(super) dir: RenditionDir,
     pub(super) recipe: Recipe,
@@ -36,11 +36,25 @@ pub(super) struct Rendition {
     pub(super) working_set_budget: u64,
     pub(super) completed_cache_budget: u64,
     pub(super) materialize_budget: Duration,
+    /// Seconds a generation's transfer input reads before epoch pacing.
+    pub(super) source_burst_secs: f64,
+    /// The settings this incarnation was built with; a finite successor
+    /// generation is built with the same ones. Inline, no heap.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Only a Linux finite successor rebuilds from them."
+        )
+    )]
+    pub(super) build_settings: Option<VodSettings>,
     pub(super) manifest: Mutex<Manifest>,
     pub(super) output_measurement: StdMutex<PublishedOutputMeasurement>,
     /// Immutable storage domain. Job release cannot turn private bytes ordinary.
     pub(super) private_storage: Option<Arc<super::copy_preparation::PreparationAllowance>>,
     pub(super) copy_preparation: StdMutex<Option<Arc<super::copy_preparation::CopyPreparation>>>,
+    pub(super) resume_preparation:
+        StdMutex<Option<super::resume_preparation::ResumePreparationDispatch>>,
     pub(super) preparation_epoch: AtomicU64,
     /// Identity of the complete output already handed to retained assembly
     /// (in flight or assembled). Maintenance never re-offers it.
@@ -52,7 +66,7 @@ pub(super) struct Rendition {
     /// Capacity can be shared by parents of this exact immutable rendition,
     /// without keeping a cache-only rendition admitted after the final reap.
     pub(super) retained_admission: crate::vodencode::RetainedEncodeAdmission,
-    pub(super) readers: Mutex<HashMap<String, Reader>>,
+    pub(super) readers: Mutex<ReaderTable>,
     /// Monotonic identity of each successful segment publication. The ledger
     /// stores this beside an entry index so eviction followed by ordinary
     /// rematerialization cannot inherit stale prewarm credit.
@@ -96,7 +110,7 @@ pub(super) struct Rendition {
     /// index counts from, measured once by the first landing probe that needs
     /// it ([`super::generation::LandingProbe`]). The held source cannot change
     /// under the rendition, so neither can this.
-    pub(super) landing_origin: tokio::sync::OnceCell<f64>,
+    pub(super) landing_origin: tokio::sync::OnceCell<super::generation::LandingPacket>,
     /// The capacity hold this rendition is under, if any, retained across the
     /// producer that was terminated for it.
     ///
@@ -140,12 +154,119 @@ pub(super) struct Rendition {
     /// One expiry wake-up task per parked episode.
     pub(super) handoff_expiry_armed: AtomicBool,
     /// First blocked demand per plan entry, retained across HTTP 503 retries.
-    pub(super) demand_since: StdMutex<HashMap<u32, MaterializeClock>>,
+    pub(super) demand_since: StdMutex<DemandTable>,
     /// The last fragment the output writer received, as (generation epoch,
     /// plan entry). An expired deadline uses it to tell "the producer
     /// delivered this entry and publication did not finish" from "the
     /// producer never delivered it".
     pub(super) fragment_received: StdMutex<Option<(u64, u32)>>,
+    /// Holds the in-role metadata partition while any published Arc of this
+    /// immutable rendition remains live. It is intentionally the last field
+    /// so normal field drop releases the lease after the metadata owners.
+    #[cfg(target_os = "linux")]
+    pub(super) finite_metadata_lease:
+        Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteMetadataLease>,
+    /// Client allocations retain their own slots after reader/ledger aliases
+    /// leave the rendition. Keep the sole top lease after both tables.
+    #[cfg(target_os = "linux")]
+    pub(super) finite_client_lease:
+        Option<plurx_core::adaptive_resources::runtime::finite_vod::FiniteClientStateLease>,
+    /// Last field. A response's alias observes settlement only after this
+    /// exact rendition's source, manifest, reader and admission fields drop.
+    #[cfg(target_os = "linux")]
+    pub(super) processed_owner_release: std::sync::OnceLock<ProcessedOwnerRelease>,
+}
+
+/// The exact facts a retained-output attachment compares. It can exist
+/// before any rendition is built, so a capturable retained S is selected
+/// without admitting or starting a replacement finite producer.
+pub(super) struct RetainedAttachProbe<'a> {
+    pub(super) key: &'a str,
+    pub(super) playlist: &'a [u8],
+    pub(super) recipe: &'a Recipe,
+    source: RetainedAttachSource<'a>,
+}
+
+enum RetainedAttachSource<'a> {
+    /// A legacy rendition's own daemon source fence.
+    Fence(&'a crate::fragment_index_cluster::SourceFence),
+    /// Finite output: core holds the source; the recipe freezes its version.
+    #[cfg(target_os = "linux")]
+    Finite,
+    Absent,
+}
+
+impl<'a> RetainedAttachProbe<'a> {
+    /// The finite output a selected software recipe would produce under `key`.
+    #[cfg(target_os = "linux")]
+    pub(super) fn finite(key: &'a str, playlist: &'a [u8], recipe: &'a Recipe) -> Self {
+        Self {
+            key,
+            playlist,
+            recipe,
+            source: RetainedAttachSource::Finite,
+        }
+    }
+
+    pub(super) fn source_present(&self) -> bool {
+        matches!(self.source, RetainedAttachSource::Fence(_))
+    }
+
+    pub(super) fn source_unchanged(&self) -> bool {
+        matches!(self.source, RetainedAttachSource::Fence(source) if source.unchanged_in_place())
+    }
+
+    /// Whether this target attaches under the held source `version` a
+    /// retained artifact was produced from. A legacy rendition holds its own
+    /// daemon `SourceFence` for its whole life, and that fence must still be
+    /// unchanged. Finite output has no daemon fence: core owns the actual held
+    /// source, and the exact object version frozen in its recipe and encoding
+    /// is the identity every artifact of that output carries.
+    pub(super) fn attaches_under_source_version(&self, version: &str) -> bool {
+        match self.source {
+            RetainedAttachSource::Fence(source) => {
+                source.unchanged_in_place() && source.object_version() == version
+            }
+            #[cfg(target_os = "linux")]
+            RetainedAttachSource::Finite => {
+                super::finite_profile::source_version(self.recipe).is_ok_and(|held| held == version)
+            }
+            RetainedAttachSource::Absent => false,
+        }
+    }
+}
+
+impl Rendition {
+    pub(super) fn retained_probe(&self) -> RetainedAttachProbe<'_> {
+        RetainedAttachProbe {
+            key: &self.key,
+            playlist: &self.playlist,
+            recipe: &self.recipe,
+            source: match self.source.as_ref() {
+                Some(source) => RetainedAttachSource::Fence(source),
+                #[cfg(target_os = "linux")]
+                None if self.dir.is_finite() => RetainedAttachSource::Finite,
+                None => RetainedAttachSource::Absent,
+            },
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Rendition {
+    pub(super) fn requested_retained_metadata_bytes(&self) -> Option<usize> {
+        super::finite_metadata::actual_rendition_bytes(self)
+    }
+
+    pub(super) async fn validate_retained_metadata(&self) -> std::io::Result<()> {
+        let Some(lease) = &self.finite_metadata_lease else {
+            return Ok(());
+        };
+        let actual = super::finite_metadata::live_rendition_bytes(self)
+            .await
+            .ok_or_else(|| std::io::Error::other("finite metadata capacity is unavailable"))?;
+        lease.validate_actual(actual)
+    }
 }
 
 /// The points of a [`Rendition`]'s driver that a test observes
@@ -211,6 +332,68 @@ impl RenditionHooks for RenditionTestHooks {
 }
 
 impl Rendition {
+    /// The exact source object this incarnation serves. A legacy rendition
+    /// holds a source fence; a finite one leaves its source to core and was
+    /// admitted under its recipe's frozen object version.
+    pub(super) fn source_object_version(&self) -> Option<&str> {
+        if let Some(source) = self.source.as_ref() {
+            return Some(source.object_version());
+        }
+        #[cfg(unix)]
+        if self.dir.is_finite() {
+            return self
+                .recipe
+                .source_object_version
+                .as_deref()
+                .or_else(|| {
+                    self.recipe
+                        .encoding
+                        .as_ref()
+                        .map(|encoding| encoding.source_object_version.as_str())
+                })
+                .filter(|version| !version.is_empty());
+        }
+        None
+    }
+
+    /// Whether this incarnation can no longer vouch for its exact source. A
+    /// legacy rendition answers through its fence. A finite one holds no
+    /// fence: core opens its source natively (refusing a changed object) and
+    /// the incarnation is bound to the frozen version it was admitted under.
+    pub(super) async fn source_unverified(&self) -> bool {
+        use crate::fragment_index_cluster::HeldSource as _;
+        #[cfg(unix)]
+        if self.source.is_none() && self.dir.is_finite() {
+            return self.source_object_version().is_none();
+        }
+        self.source.as_ref().missing_or_changed().await
+    }
+
+    pub(super) fn prepare_client_reader(
+        &self,
+        key: &str,
+        frontier: u32,
+        priority: crate::admission::Priority,
+    ) -> Result<(String, Reader), String> {
+        #[cfg(target_os = "linux")]
+        if let Some(lease) = &self.finite_client_lease {
+            return Reader::with_priority_finite(key, frontier, priority, lease)
+                .map_err(|error| format!("finite reader capacity refused: {error}"));
+        }
+        Ok((key.to_owned(), Reader::with_priority(frontier, priority)))
+    }
+
+    /// Diagnostic producer belief for user-facing state. Finite VOD retains
+    /// its persistent executor after setup; it does not replace core's
+    /// physical closure or settlement authority.
+    pub(super) async fn producer_belief(&self) -> Producer {
+        #[cfg(target_os = "linux")]
+        if let Some(producer) = self.dir.finite_producer() {
+            return producer.belief();
+        }
+        self.slot.belief().await
+    }
+
     pub(super) fn kick(&self) {
         self.wake.notify_one();
     }
@@ -470,6 +653,17 @@ impl Rendition {
             .remove(&index);
     }
 
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive production callers are Linux-only; preserve this portable metadata/owner interface for unsupported-platform behavior and fixtures."
+        )
+    )]
+    pub(super) fn clear_all_demands(&self) {
+        self.demand_since.lock().expect("demand lock").clear();
+    }
+
     #[cfg(test)]
     pub(super) async fn attach_reader(&self, session_id: &str, frontier: u32) {
         let mut reader = Reader::new(frontier);
@@ -637,7 +831,7 @@ impl Drop for TerminalCleanupGuard {
 pub(super) struct HeadChildOwner {
     child: Option<tokio::process::Child>,
     child_job: Option<crate::process_control::ChildJob>,
-    pub(super) permit: Option<crate::vodencode::EncodePermit>,
+    pub(super) permit: Option<crate::vodencode::EncodeWorkerPermit>,
     /// Shared with the reaper task, which outlives the owner.
     hooks: Arc<dyn HeadChildOwnerHooks>,
 }
@@ -789,7 +983,7 @@ pub(super) fn deferred_terminal_commit(
                 receipt.retry();
             }
             tokio::spawn(async move {
-                attempt.complete(receipt.wait().await);
+                attempt.complete_answer(receipt.wait().await);
             });
         }
     });
@@ -834,6 +1028,65 @@ pub(super) struct ParentMediaReader {
     /// release this claim. Workers retain their own claim through confirmed reap.
     pub(super) _reservation: Option<crate::vodencode::EncodePermit>,
 }
+/// A child media role with no Rendition incarnation: a deferred companion
+/// before its promotion. It holds no reader, demand, encode credit, R,
+/// compatibility permit or child process, only what installing it needs.
+/// Installation builds its incarnation under its build gate, the parent's
+/// lifecycle and incarnation fence, then attaches it as a ParentMediaReader.
+pub(super) struct ParkedMediaReader {
+    pub(super) versioned_family: bool,
+    pub(super) controlled: bool,
+    pub(super) candidate_id: Option<plurx_core::playback::candidate::CandidateId>,
+    pub(super) rendition_key: String,
+    /// The child's own create request and frozen recipe, with the create's
+    /// settings, viewer demand and admission purpose.
+    pub(super) request: Box<crate::transcode::SessionRequest>,
+    pub(super) encoding: Arc<crate::vodencode::Encoding>,
+    pub(super) settings: VodSettings,
+    pub(super) viewer: Option<crate::state::PlaybackViewerDemand>,
+    pub(super) admission_priority: crate::admission::Priority,
+}
+
+impl ParkedMediaReader {
+    /// Requested heap capacity beyond the inline value: the key, the boxed
+    /// request and its own heap, the viewer, and the Arc-held recipe. While
+    /// parked no Rendition holds this recipe's charge, so its pointee is
+    /// counted whole, as the session counts its media file. No `..`: adding a
+    /// field forces this inventory to be reviewed.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The finite session record that charges a parked child is Linux-only; keep this portable projection compiled and tested on every platform."
+        )
+    )]
+    pub(super) fn requested_heap_bytes(&self) -> Option<usize> {
+        let Self {
+            versioned_family: _,
+            controlled: _,
+            candidate_id: _,
+            rendition_key,
+            request,
+            encoding,
+            // Inline durations, counts and flags; no owned heap.
+            settings: _,
+            viewer,
+            admission_priority: _,
+        } = self;
+        let mut bytes = rendition_key
+            .capacity()
+            .checked_add(std::mem::size_of::<crate::transcode::SessionRequest>())?
+            .checked_add(request.requested_heap_bytes()?)?
+            // `Encoding::requested_heap_bytes` includes its inline value.
+            .checked_add(2 * std::mem::size_of::<usize>())?
+            .checked_add(encoding.requested_heap_bytes()?)?;
+        if let Some(viewer) = viewer {
+            bytes = bytes.checked_add(viewer.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+}
+
 impl ParentMediaReader {
     pub(super) async fn detach(self, pool: &crate::waitpool::WaitPool) {
         self.rendition
@@ -843,9 +1096,29 @@ impl ParentMediaReader {
     }
 }
 
+/// Original reader application ownership of one adopted finite route.
+#[derive(Default)]
+pub(super) struct AdoptedReaderTerminal(std::sync::atomic::AtomicU8);
+
+impl AdoptedReaderTerminal {
+    pub(super) fn attach(&self) -> bool {
+        self.0.compare_exchange(0, 1, AcqRel, Acquire).is_ok()
+    }
+
+    pub(super) fn finish_detach(&self) {
+        let _ = self.0.compare_exchange(1, 2, AcqRel, Acquire);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn detached(&self) -> bool {
+        self.0.load(Acquire) == 2
+    }
+}
+
 /// One session handle (plan §2.5): auth attribution, sliding TTL, reader
 /// window, and — once it ends for good — a tombstone.
 pub(super) struct Session {
+    pub(super) adopted_reader: Option<Arc<AdoptedReaderTerminal>>,
     /// Cleared synchronously by the detached terminal cleanup owner before it
     /// publishes completion. The compact fields below retain exact 410/replay
     /// identity without retaining manifests, source handles, readers, or the
@@ -853,6 +1126,19 @@ pub(super) struct Session {
     /// Private video/audio readers share this parent's authority and cleanup.
     /// They never allocate additional public playback sessions or captions.
     pub(super) children: Vec<ParentMediaReader>,
+    /// Child roles with no incarnation yet; see [`ParkedMediaReader`].
+    pub(super) parked_children: Vec<ParkedMediaReader>,
+    /// Attachments parked while a finite successor generation replaces the
+    /// incarnation they were on.
+    #[cfg(target_os = "linux")]
+    pub(super) succession: Option<super::succession::SuccessionState>,
+    /// The soundtrack this viewer asked for. A split copy's shared video
+    /// recipe belongs to whichever viewer created it, so its master marks
+    /// this session's own choice as DEFAULT.
+    pub(super) requested_audio_index: Option<i64>,
+    pub(super) vod_copy_layout: Option<crate::transcode::VodCopyLayout>,
+    pub(super) encoded_projection:
+        Option<Arc<super::vod_serve_encoded_split::EncodedVodProjection>>,
     /// Keeps a prepared root admitted without adding a stale private reader.
     /// A running worker retains its own clone until physical reap.
     pub(super) root_admission: Option<crate::vodencode::EncodePermit>,
@@ -866,6 +1152,9 @@ pub(super) struct Session {
     pub(super) passive_grant: Option<Arc<passive_grant::Grant>>,
     pub(super) retained_output: Option<Arc<retained::RetainedVodArtifact>>,
     pub(super) rendition_key: String,
+    /// True only for the frozen file of the original viewer start. An ordinary
+    /// VOD recipe can reconstruct this file with different saved captions.
+    pub(super) original_subtitle_catalog: bool,
     pub(super) file: Arc<MediaFile>,
     pub(super) playback_id: String,
     pub(super) user_name: String,
@@ -925,6 +1214,14 @@ pub(super) struct Session {
     /// prepared successor. A predecessor hands its encoder permit only to the
     /// session whose incarnation its own preparation slot names.
     pub(super) prepared_incarnation: Option<String>,
+    /// The finite attachment's original identity, marker and initial fence
+    /// payload. Keep its provenance after all fields whose heap it charges.
+    #[cfg(target_os = "linux")]
+    pub(super) finite_session_slot: Option<super::client_state::ClientSlot>,
+    /// Replaced only after a complete control candidate fits. In-flight
+    /// marker controls keep aliases of the old slot until their payload drops.
+    #[cfg(target_os = "linux")]
+    pub(super) finite_control_slot: Option<super::client_state::ClientSlot>,
 }
 
 impl Session {
@@ -1000,6 +1297,7 @@ impl Session {
 
     /// An immutable retained response keeps the viewer's control identity,
     /// but has no missing bytes for this rendition's producer to generate.
+    #[cfg(test)]
     pub(super) fn attachment_reader(&self, frontier: u32) -> Reader {
         let mut reader = Reader::new(frontier);
         reader.authority_only =
@@ -1070,10 +1368,18 @@ impl Session {
         })
     }
 
+    pub(super) fn encoded_split_only(&self) -> bool {
+        self.vod_copy_layout
+            .as_ref()
+            .is_some_and(|layout| layout.encoded() && (layout.pending() || layout.split()))
+    }
+
     pub(super) fn response_owner(&self) -> ResponseOwner {
         ResponseOwner {
+            original_subtitle_catalog: self.original_subtitle_catalog,
             preferred_start_ms: self.preferred_start_ms,
-            scalar_playlist: self.children.is_empty(),
+            scalar_playlist: self.children.is_empty() && !self.encoded_split_only(),
+            encoded_split_only: self.encoded_split_only(),
             lifecycle: Arc::clone(&self.lifecycle),
             incarnation: Arc::clone(&self.incarnation),
             retained_output: self
@@ -1148,6 +1454,26 @@ impl VodPreparationGate {
 }
 
 impl crate::playback_control::PreparationGate for VodPreparationGate {
+    fn accepted_client_platform<'a>(
+        &'a self,
+        generation: String,
+        owner_epoch: i64,
+    ) -> crate::playback_control::ClientPlatformAnswer<'a> {
+        Box::pin(async move {
+            let mut sessions = self.shared.sessions.lock().await;
+            let session = self.bound(&mut sessions)?;
+            if session.tombstone.is_some() {
+                return None;
+            }
+            let platform = session
+                .control
+                .lock()
+                .ok()?
+                .client_platform_for_owner(&generation, owner_epoch);
+            platform
+        })
+    }
+
     fn staged_observation_is_current<'a>(
         &'a self,
         fence: crate::playback_control::AcceptedControlFence,
@@ -1220,6 +1546,27 @@ impl crate::playback_control::PreparationGate for VodPreparationGate {
             // wherever a tombstone put it.
             if session.tombstone.is_some() {
                 return false;
+            }
+            #[cfg(target_os = "linux")]
+            if session
+                .rendition
+                .as_ref()
+                .and_then(|rendition| rendition.finite_client_lease.as_ref())
+                .is_some()
+            {
+                let growth = session
+                    .control
+                    .lock()
+                    .expect("control lock")
+                    .finite_stage_growth_bytes(
+                        &staged_incarnation_id,
+                        &predecessor_incarnation_id,
+                        desired_digest.as_deref(),
+                    );
+                let Some(growth) = growth else { return false };
+                if session.reserve_finite_control_growth(growth).is_err() {
+                    return false;
+                }
             }
             let staged = session
                 .control
@@ -1312,6 +1659,20 @@ impl crate::playback_control::PreparationGate for VodPreparationGate {
             let Some(session) = self.bound(&mut sessions) else {
                 return false;
             };
+            #[cfg(target_os = "linux")]
+            if session
+                .rendition
+                .as_ref()
+                .and_then(|rendition| rendition.finite_client_lease.as_ref())
+                .is_some()
+            {
+                let Some(growth) = staged_incarnation_id.len().checked_mul(2) else {
+                    return false;
+                };
+                if session.reserve_finite_control_growth(growth).is_err() {
+                    return false;
+                }
+            }
             let rejected = session
                 .control
                 .lock()
@@ -1380,9 +1741,36 @@ impl crate::playback_control::PreparationGate for VodPreparationGate {
 /// ownership is cancellation-independent; if its requester disappears, the
 /// detached owner finishes any child reap and drops this unused guard only at
 /// the transaction boundary.
+#[derive(Debug)]
+pub(super) struct InitialHardwarePermit {
+    pub(super) start: InitialHardwareStart,
+    pub(super) permit: crate::vodencode::EncodePermit,
+}
+
+pub(super) struct InitialHardwareEntry {
+    pub(super) entry: u32,
+    pub(super) start: InitialHardwareStart,
+    // Each Reader constructs its own marker ledger Arc and never replaces
+    // it. Holding it can preserve identity, but only the table proves that
+    // the original reader still owns this start.
+    pub(super) reader_identity: Arc<StdMutex<MarkerPrewarmLedger>>,
+}
+
+impl InitialHardwareEntry {
+    pub(super) fn reader_is_current(&self, readers: &ReaderTable) -> bool {
+        readers.values().any(|reader| {
+            Arc::ptr_eq(&self.reader_identity, &reader.marker_prewarm)
+                && !reader.authority_only
+                && !reader.draining_after_prepared_commit
+                && reader.frontier == self.entry
+        })
+    }
+}
+
 pub(super) struct RenditionAttachment {
     pub(super) rendition: Arc<Rendition>,
-    pub(super) _build_guard: tokio::sync::OwnedMutexGuard<()>,
+    pub(super) initial_hardware: Option<InitialHardwarePermit>,
+    pub(super) _build_guard: super::shared::RenditionBuildGuard,
 }
 
 pub(super) struct TerminalEvictionCandidate {
@@ -1437,4 +1825,160 @@ where
         let _ = result_tx.send(result);
     });
     result_rx
+}
+
+#[cfg(target_os = "linux")]
+impl Session {
+    /// Charge the fully constructed attachment before it replaces any prior
+    /// session or reader. The inline Session and the separately cloned media
+    /// metadata are included; reader and table slots have their own owners.
+    pub(super) fn reserve_finite_session_state(&mut self, table_key: &str) -> Result<(), String> {
+        let Some(rendition) = self.rendition.as_ref() else {
+            return Ok(());
+        };
+        let Some(lease) = rendition.finite_client_lease.as_ref() else {
+            return Ok(());
+        };
+        let mut bytes = std::mem::size_of::<Self>()
+            .checked_add(table_key.len())
+            .and_then(|value| {
+                value.checked_add(
+                    self.children
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<ParentMediaReader>())?,
+                )
+            })
+            .and_then(|value| {
+                value.checked_add(
+                    self.parked_children
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<ParkedMediaReader>())?,
+                )
+            })
+            .ok_or("finite session size overflow")?;
+        // A parked child's request, recipe and viewer intent until it installs.
+        for parked in &self.parked_children {
+            bytes = parked
+                .requested_heap_bytes()
+                .and_then(|heap| bytes.checked_add(heap))
+                .ok_or("finite parked child size overflow")?;
+        }
+        for text in [
+            &self.rendition_key,
+            &self.playback_id,
+            &self.user_name,
+            &self.item_title,
+            &self.supersession_user,
+        ] {
+            bytes = bytes
+                .checked_add(text.capacity())
+                .ok_or("finite session size overflow")?;
+        }
+        if let Some(value) = &self.prepared_incarnation {
+            bytes = bytes
+                .checked_add(value.capacity())
+                .ok_or("finite session size overflow")?;
+        }
+        // Inline in Session; only its keys and refusal are separate heap.
+        if let Some(state) = &self.succession {
+            bytes = state
+                .requested_heap_bytes()
+                .and_then(|heap| bytes.checked_add(heap))
+                .ok_or("finite session size overflow")?;
+        }
+        bytes = bytes
+            .checked_add(
+                self.marker_destinations
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<MarkerDestination>())
+                    .ok_or("finite marker capacity overflow")?,
+            )
+            .ok_or("finite session size overflow")?;
+        bytes = bytes
+            .checked_add(
+                self.control
+                    .lock()
+                    .map_err(|_| "finite control lock poisoned")?
+                    .requested_heap_bytes()
+                    .ok_or("finite control size overflow")?,
+            )
+            .ok_or("finite session size overflow")?;
+        bytes = bytes
+            .checked_add(
+                std::mem::size_of::<MediaFile>()
+                    .checked_add(
+                        self.file
+                            .requested_heap_bytes()
+                            .ok_or("finite media size overflow")?,
+                    )
+                    .and_then(|value| value.checked_add(2 * std::mem::size_of::<usize>()))
+                    .ok_or("finite media size overflow")?,
+            )
+            .ok_or("finite session size overflow")?;
+        let slot = super::client_state::ClientSlot(
+            lease
+                .reserve(bytes)
+                .map_err(|error| format!("finite session capacity refused: {error}"))?,
+        );
+        slot.validate_actual(bytes)
+            .map_err(|error| format!("finite session capacity refused: {error}"))?;
+        self.finite_session_slot = Some(slot);
+        Ok(())
+    }
+
+    /// Reserve a replacement state slot before a preparation or durable-ask
+    /// mutation. The former slot stays alive through any marker-control alias.
+    pub(super) fn reserve_finite_control_growth(&mut self, extra: usize) -> Result<(), String> {
+        let Some(rendition) = self.rendition.as_ref() else {
+            return Ok(());
+        };
+        let Some(lease) = rendition.finite_client_lease.as_ref() else {
+            return Ok(());
+        };
+        let mut bytes = self
+            .control
+            .lock()
+            .map_err(|_| "finite control lock poisoned")?
+            .requested_heap_bytes()
+            .ok_or("finite control size overflow")?;
+        bytes = bytes
+            .checked_add(extra)
+            .ok_or("finite control size overflow")?;
+        if let Some(snapshot) = &self.last_control_snapshot {
+            bytes = bytes
+                .checked_add(
+                    snapshot
+                        .requested_heap_bytes()
+                        .ok_or("finite snapshot size overflow")?,
+                )
+                .ok_or("finite control size overflow")?;
+        }
+        if let Some(snapshot) = &self.control_end_snapshot {
+            bytes = bytes
+                .checked_add(
+                    snapshot
+                        .requested_heap_bytes()
+                        .ok_or("finite snapshot size overflow")?,
+                )
+                .ok_or("finite control size overflow")?;
+        }
+        if let Some(result) = &self.control_end {
+            bytes = bytes
+                .checked_add(
+                    result
+                        .requested_vod_heap_bytes()
+                        .ok_or("finite terminal size overflow")?,
+                )
+                .ok_or("finite control size overflow")?;
+        }
+        let slot = super::client_state::ClientSlot(
+            lease
+                .reserve(bytes)
+                .map_err(|error| format!("finite control capacity refused: {error}"))?,
+        );
+        slot.validate_actual(bytes)
+            .map_err(|error| format!("finite control capacity refused: {error}"))?;
+        self.finite_control_slot = Some(slot);
+        Ok(())
+    }
 }

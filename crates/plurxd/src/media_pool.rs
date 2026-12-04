@@ -16,6 +16,7 @@ use plurx_core::cluster::membership::ActivityPeer;
 #[cfg(test)]
 use plurx_core::cluster::membership::MembershipManager;
 use plurx_core::domain::MediaFile;
+use plurx_core::store::background_jobs_resources::SourcePlacementPressure;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
@@ -27,29 +28,45 @@ use crate::state::AppState;
 pub(crate) const SNAPSHOT_PATH: &str = "/internal/v1/media/snapshot";
 pub(crate) const QUALITY_CANDIDATES_V2_PATH: &str = "/internal/v2/media/quality-candidates";
 pub(crate) const QUALITY_CANDIDATES_PATH: &str = "/internal/v1/media/quality-candidates";
-pub(crate) const QUALITY_CATALOG_DEADLINE: Duration = Duration::from_secs(2);
+pub(crate) const QUALITY_CATALOG_DEADLINE: Duration =
+    plurx_core::cluster::timing::pool::QUALITY_CATALOG_DEADLINE;
 pub(crate) const OFFERS_PATH: &str = "/internal/v1/media/offers";
+/// Protocol 18 carries a typed muxed fMP4 audio claim and delivery.
+/// Protocol 17 binds prepared TrueHD to the strict soundtrack identity.
+/// Protocol 14 seals a VOD copy's issued layout and soundtrack identities
+/// in the strict worker contract before publishing the session (P62 S3).
+/// Protocol 13 adds the split-copy offer contract (`OFFER_SPLIT_COPY`): an
+/// offer for a predicted split copy names its audio-free video, so placement
+/// and cache reuse no longer depend on the selected soundtrack (P62 S2).
+/// Protocol 12 added `split_audio` to the strict SessionRequest.
 /// Protocol 11 adds the server-selected F+ curve digest to strict SessionRequest.
 /// Protocol 10 retains the original descriptive catalog query in the strict
 /// CandidateCatalogContext. Protocol 9 added resolved audio facts. Exact-version
 /// placement excludes older workers, so rolling upgrades retain an eligible
 /// owner in each cohort and drain old ingress/sessions before the last old node.
-pub(crate) const PROTOCOL_VERSION: i64 = 11;
-pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(10);
-pub(crate) const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(2);
-pub(crate) const SNAPSHOT_EXPIRY: Duration = Duration::from_secs(15);
-pub(crate) const OFFER_DEADLINE: Duration = Duration::from_millis(200);
+pub(crate) const PROTOCOL_VERSION: i64 = 18;
+/// The offer contract of every placement except a predicted split copy.
+pub(crate) const OFFER_MUXED: &str = "hls-mpegts-v1";
+/// A predicted split copy: one shared video-only rendition, with every
+/// soundtrack beside it. The offer carries no audio selection.
+pub(crate) const OFFER_SPLIT_COPY: &str = "hls-split-fmp4-v1";
+pub(crate) const SNAPSHOT_INTERVAL: Duration = plurx_core::cluster::timing::pool::SNAPSHOT_INTERVAL;
+pub(crate) const SNAPSHOT_DEADLINE: Duration = plurx_core::cluster::timing::pool::SNAPSHOT_DEADLINE;
+pub(crate) const SNAPSHOT_EXPIRY: Duration = plurx_core::cluster::timing::pool::SNAPSHOT_EXPIRY;
+pub(crate) const OFFER_DEADLINE: Duration = plurx_core::cluster::timing::pool::OFFER_DEADLINE;
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024;
 const MAX_OFFER_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_PEERS: usize = 64;
+const MAX_CATALOGUE_SNAPSHOTS: usize = 64;
 const MAX_CAPABILITIES: usize = 16;
 const MAX_CAPABILITY_BYTES: usize = 64;
 const MAX_TRACK_INDEX: i64 = 1_024;
 const MAX_START_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
-const ROOT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const ROOT_READABILITY_TTL: Duration = Duration::from_secs(45);
-const ROOT_PROBE_COLLECTION_DEADLINE: Duration = Duration::from_secs(2);
+const ROOT_REFRESH_INTERVAL: Duration = plurx_core::cluster::timing::pool::ROOT_REFRESH_INTERVAL;
+const ROOT_READABILITY_TTL: Duration = plurx_core::cluster::timing::pool::ROOT_READABILITY_TTL;
+const ROOT_PROBE_COLLECTION_DEADLINE: Duration =
+    plurx_core::cluster::timing::pool::ROOT_PROBE_COLLECTION_DEADLINE;
 const MAX_LIBRARY_ROOTS: usize = 64;
 // One complete timed-out predecessor generation cannot prevent the current
 // configured generation from being observed. The process ceiling remains
@@ -77,6 +94,46 @@ impl PressureBand {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct MediaIoPressure {
+    /// Occupancy of the existing direct/shared read-job semaphore. Other
+    /// readers and a shared storage server's capacity are outside this scope.
+    pub source_read_jobs_in_use: u32,
+    pub source_read_job_limit: u32,
+    /// The relay and delivery byte counters measure traffic without a capacity
+    /// denominator. `None` represents unknown egress pressure.
+    pub egress_pressure: Option<PressureBand>,
+}
+
+impl MediaIoPressure {
+    fn local() -> Self {
+        let (used, limit) = crate::http::shared_source_playback::source_read_job_occupancy();
+        Self {
+            source_read_jobs_in_use: bounded_u32(used),
+            source_read_job_limit: bounded_u32(limit),
+            egress_pressure: None,
+        }
+    }
+
+    fn source_pressure(self) -> PressureBand {
+        let used = self.source_read_jobs_in_use;
+        let limit = self.source_read_job_limit;
+        if used.saturating_mul(4) >= limit.saturating_mul(3) {
+            PressureBand::High
+        } else if used.saturating_mul(2) >= limit {
+            PressureBand::Moderate
+        } else {
+            PressureBand::Idle
+        }
+    }
+
+    // The existing wire enum cannot express unknown. Use its middle band so
+    // an older recipient does not claim idle egress or prefilter this worker.
+    fn compatibility_egress_pressure(self) -> PressureBand {
+        self.egress_pressure.unwrap_or(PressureBand::Moderate)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct EncoderOfferCapability {
     pub family: String,
@@ -96,13 +153,63 @@ pub(crate) struct MediaIoObservation {
     pub storage_read_micros: Option<u64>,
     pub delivered_bytes_per_second: Option<u64>,
     pub peer_bytes_per_second: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ingress: Option<RelayIngressObservation>,
 }
+
+/// The two waits inside the bounded ingress body pump. These observations
+/// describe local relay responses, never capacity of a worker or network link.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RelayIngressObservation {
+    pub downstream_queue: RelayWaitObservation,
+    pub upstream_body: RelayWaitObservation,
+    pub body_bytes_handed_to_http: u64,
+    pub network_capacity_bytes_per_second: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RelayWaitObservation {
+    pub waits: u64,
+    pub waited_micros: u64,
+    pub no_progress_deadlines: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RelayIngressLeg {
+    DownstreamQueue,
+    UpstreamBody,
+}
+
+impl RelayIngressObservation {
+    pub(crate) fn record_wait(
+        &mut self,
+        leg: RelayIngressLeg,
+        waited: Option<Duration>,
+        no_progress: bool,
+    ) {
+        let event = match leg {
+            RelayIngressLeg::DownstreamQueue => &mut self.downstream_queue,
+            RelayIngressLeg::UpstreamBody => &mut self.upstream_body,
+        };
+        if let Some(elapsed) = waited {
+            event.waits = event.waits.saturating_add(1);
+            event.waited_micros = event
+                .waited_micros
+                .saturating_add(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+        }
+        if no_progress {
+            event.no_progress_deadlines = event.no_progress_deadlines.saturating_add(1);
+        }
+    }
+}
+
 struct IoWindow {
     started: std::time::Instant,
     reads: u64,
     read_micros: u64,
     delivered: u64,
     peer: u64,
+    relay_ingress: RelayIngressObservation,
 }
 impl Default for IoWindow {
     fn default() -> Self {
@@ -112,18 +219,45 @@ impl Default for IoWindow {
             read_micros: 0,
             delivered: 0,
             peer: 0,
+            relay_ingress: RelayIngressObservation::default(),
         }
     }
 }
 static MEDIA_IO: std::sync::LazyLock<Mutex<IoWindow>> =
     std::sync::LazyLock::new(|| Mutex::new(IoWindow::default()));
-pub(crate) fn observe_media_io(delivered: u64, peer: u64, storage_read: Option<Duration>) {
+fn active_media_io_window() -> std::sync::MutexGuard<'static, IoWindow> {
     let mut window = MEDIA_IO
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if window.started.elapsed() >= Duration::from_secs(30) {
         *window = IoWindow::default();
     }
+    window
+}
+
+pub(crate) fn observe_relay_ingress_wait(
+    leg: RelayIngressLeg,
+    waited: Option<Duration>,
+    no_progress: bool,
+) {
+    if waited.is_some() || no_progress {
+        active_media_io_window()
+            .relay_ingress
+            .record_wait(leg, waited, no_progress);
+    }
+}
+
+pub(crate) fn observe_relay_http_handoff(bytes: u64) {
+    if bytes > 0 {
+        let mut window = active_media_io_window();
+        let observation = &mut window.relay_ingress;
+        observation.body_bytes_handed_to_http =
+            observation.body_bytes_handed_to_http.saturating_add(bytes);
+    }
+}
+
+pub(crate) fn observe_media_io(delivered: u64, peer: u64, storage_read: Option<Duration>) {
+    let mut window = active_media_io_window();
     window.delivered = window.delivered.saturating_add(delivered);
     window.peer = window.peer.saturating_add(peer);
     if let Some(elapsed) = storage_read {
@@ -148,6 +282,8 @@ fn media_io_observation() -> MediaIoObservation {
         storage_read_micros: (window.reads > 0).then(|| window.read_micros / window.reads.max(1)),
         delivered_bytes_per_second: rate(window.delivered),
         peer_bytes_per_second: rate(window.peer),
+        relay_ingress: (window.relay_ingress != RelayIngressObservation::default())
+            .then_some(window.relay_ingress),
     }
 }
 
@@ -155,6 +291,8 @@ fn media_io_observation() -> MediaIoObservation {
 pub(crate) struct MediaNodeSnapshot {
     #[serde(default)]
     pub retained_output_receipts: bool,
+    #[serde(default)]
+    pub remote_processed_upgrades: bool,
     /// This node answers an authenticated PREPARE of a pending VOD successor
     /// by sealing its first-preparation output capture. A peer that predates
     /// capture (absent field, read as false) primes a full uncaptured
@@ -175,6 +313,8 @@ pub(crate) struct MediaNodeSnapshot {
     pub scratch_pressure: PressureBand,
     pub source_io_pressure: PressureBand,
     pub egress_pressure: PressureBand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_pressure: Option<MediaIoPressure>,
     pub live_waiting: bool,
     pub background_active: bool,
     #[serde(default)]
@@ -184,6 +324,98 @@ pub(crate) struct MediaNodeSnapshot {
     /// Durable resource admission; distinct from the removed protocol-4 relay.
     #[serde(default)]
     pub live_tv_resource_processing: bool,
+    /// Advisory M5 identity for worker preparation. This reports the actual
+    /// local runtime owner and serving generation; it is never a capacity
+    /// permit or a native reservation. This snapshot is returned only after
+    /// the authenticated internal-peer request check in `internal_media`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_worker_quote: Option<AdaptiveWorkerQuote>,
+    /// Understands exact source bindings in the ordinary adaptive protocol.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_source_scope: bool,
+    /// The negotiated worker can prepare an exact Profile 7 FEL request.
+    /// This is capability discovery, independent of cached candidate results.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_fel_prepare: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_fel_stage: bool,
+    /// Supports later exact attempts under the original deferred FEL request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adaptive_fel_stage_retry: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdaptiveWorkerQuote {
+    pub version: u16,
+    pub owner_id: uuid::Uuid,
+    pub serving_generation: u64,
+}
+
+impl AdaptiveWorkerQuote {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Advisory quote validation serves Linux physical-attempt selection and portable quote fixtures; it never grants native capacity."
+        )
+    )]
+    pub(crate) fn valid(&self) -> bool {
+        self.version == 1 && !self.owner_id.is_nil()
+    }
+}
+
+/// Borrow existing catalog services without retaining a deep AppState copy.
+/// Concrete views preserve the same membership, readiness and source checks.
+pub(crate) trait QualityCatalogServices: Send + Sync {
+    fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store>;
+    fn quality_transcode(&self) -> &Arc<crate::transcode::TranscodeManager>;
+    fn quality_node_id(&self) -> &str;
+    fn quality_maintenance_active(&self) -> bool;
+    fn quality_serving(&self) -> crate::serving_fence::ServingAuthority;
+    fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
+        None
+    }
+}
+impl QualityCatalogServices for AppState {
+    fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        &self.store
+    }
+    fn quality_transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        &self.transcode
+    }
+    fn quality_node_id(&self) -> &str {
+        &self.node_id
+    }
+    fn quality_maintenance_active(&self) -> bool {
+        self.cluster.maintenance_active()
+    }
+    fn quality_serving(&self) -> crate::serving_fence::ServingAuthority {
+        self.cluster.authority()
+    }
+    fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
+        Some(&self.applied)
+    }
+}
+impl<T: QualityCatalogServices + ?Sized> QualityCatalogServices for Arc<T> {
+    fn quality_store(&self) -> &Arc<dyn plurx_core::store::Store> {
+        self.as_ref().quality_store()
+    }
+    fn quality_transcode(&self) -> &Arc<crate::transcode::TranscodeManager> {
+        self.as_ref().quality_transcode()
+    }
+    fn quality_node_id(&self) -> &str {
+        self.as_ref().quality_node_id()
+    }
+    fn quality_maintenance_active(&self) -> bool {
+        self.as_ref().quality_maintenance_active()
+    }
+    fn quality_serving(&self) -> crate::serving_fence::ServingAuthority {
+        self.as_ref().quality_serving()
+    }
+    fn quality_applied(&self) -> Option<&plurx_core::store::AppliedView> {
+        self.as_ref().quality_applied()
+    }
 }
 
 /// Separate additive protocol: old workers return 404 rather than parsing a
@@ -208,6 +440,37 @@ pub(crate) struct QualityCatalogRequest {
 }
 
 impl QualityCatalogRequest {
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "Current finite/adaptive consumers are Linux-only; preserve this requested-capacity projection and portable metadata API for other platform callers."
+        )
+    )]
+    pub(crate) fn requested_heap_bytes(&self) -> Option<usize> {
+        let Self {
+            audio_claim,
+            audio_delivery,
+            caps,
+            copy_contract: _,
+            file_id: _,
+            source_size: _,
+            source_mtime: _,
+            audio_index: _,
+            audio_offset_ms: _,
+            subtitle_burn: _,
+            presentation: _,
+        } = self;
+        let mut bytes = crate::media_sessions::selected_finite_device_caps_heap_bytes(caps)?;
+        if let Some(claim) = audio_claim {
+            bytes = bytes.checked_add(claim.requested_heap_bytes()?)?;
+        }
+        if let Some(delivery) = audio_delivery {
+            bytes = bytes.checked_add(delivery.requested_heap_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), CatalogValidationError> {
         let failure = |clause: &str, observed, limit| CatalogValidationError {
             clause: clause.to_owned(),
@@ -320,19 +583,39 @@ pub(crate) struct PlanningBinding {
     pub source_digest: String,
 }
 impl PlanningBinding {
-    pub(crate) fn from_snapshot(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> Self {
-        use sha2::{Digest, Sha256};
-        let encoded = serde_json::to_vec(&(
-            "plurx:planning-source-reorder:v1",
+    fn snapshot_inputs(
+        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+    ) -> impl Serialize + '_ {
+        (
+            "plurx:planning-source-reorder-capacity:v2",
             &snapshot.file,
             &snapshot.probe_json,
             crate::transcode::TranscodeManager::vod_reorder_from_snapshot(snapshot),
-        ))
-        .expect("source snapshot serializes");
+            &snapshot.capacity.binding,
+            [
+                plurx_core::store::keys::MAX_HW_SESSIONS,
+                plurx_core::store::keys::SW_POOL_THREADS,
+                plurx_core::store::keys::MAX_HW_SESSIONS_PROVENANCE,
+                plurx_core::store::keys::SW_POOL_THREADS_PROVENANCE,
+            ]
+            .map(|key| (key, snapshot.settings.get(key))),
+        )
+    }
+
+    pub(crate) fn from_snapshot(snapshot: &plurx_core::store::PlaybackPlanningSnapshot) -> Self {
+        let encoded = serde_json::to_vec(&Self::snapshot_inputs(snapshot))
+            .expect("source snapshot serializes");
         Self {
             generation: snapshot.generation,
             source_digest: hex::encode(Sha256::digest(encoded)),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn bounded_source_digest(
+        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+    ) -> Option<[u8; 32]> {
+        crate::media_sessions::bounded_adaptive_digest_bytes(&Self::snapshot_inputs(snapshot)).ok()
     }
 }
 
@@ -346,8 +629,19 @@ pub(crate) struct BudgetedCatalogRequest {
 
 #[derive(Clone)]
 pub(crate) struct CreateStartupBudget {
+    /// Linux original elapsed-time cutoff, independent of Tokio suspension,
+    /// captured on local evidence at ingress. A local attempt carries it into
+    /// P and R; a remote grant is derived from it under the strict cluster
+    /// policy. Absence refuses new remote grants; it does not mint fallback
+    /// time.
+    continuous_prepare_cutoff: Option<plurx_core::cluster::clock::ContinuousDeadline>,
+    /// The SAME capture's full-allowance cutoff, paired with `deadline`. It
+    /// bounds a local attempt's Adopt: activation is what the
+    /// [`CREATE_ACTIVATION_ALLOWANCE`] between the two cutoffs is kept for.
+    continuous_activation_cutoff: Option<plurx_core::cluster::clock::ContinuousDeadline>,
     pub deadline: tokio::time::Instant,
     calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    local_resolver_calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
     binding: std::sync::Arc<std::sync::Mutex<Option<PlanningBinding>>>,
     /// The ONE advisory-evidence deadline of this create, minted on first use
     /// and shared by every later advisory read of the same request.
@@ -387,7 +681,8 @@ struct CreatePlanFlags {
 
 /// Keeps the viewer's end a finite instant whatever a client sends; the
 /// claim's window bounds an owner long before this does.
-const VIEWER_REMAINING_CEILING_MS: u64 = 600_000;
+const VIEWER_REMAINING_CEILING_MS: u64 =
+    plurx_core::cluster::timing::pool::VIEWER_REMAINING_CEILING_MS;
 
 /// The per-phase split of one create, logged on its read-budget line.
 ///
@@ -431,7 +726,10 @@ impl CreateStartupBudget {
         Self {
             deadline: now + Duration::from_millis(remaining_ms.min(10_000)),
             viewer_end: now + Duration::from_millis(remaining_ms.min(VIEWER_REMAINING_CEILING_MS)),
+            continuous_prepare_cutoff: None,
+            continuous_activation_cutoff: None,
             calls: Default::default(),
+            local_resolver_calls: Default::default(),
             binding: Default::default(),
             advisory: Default::default(),
             source_link: Default::default(),
@@ -441,6 +739,38 @@ impl CreateStartupBudget {
             start_plan: Default::default(),
         }
     }
+    /// Production ingress captures the original elapsed budget before any
+    /// awaited work. The standard instant starts before the potentially
+    /// contended capture; neither lock wait nor scope transfer can renew B.
+    /// The capture is local evidence only, so a cluster-clock lapse cannot
+    /// remove a local create's cutoff; an unreadable BOOTTIME or a local
+    /// discontinuity keeps local scheduling bounded and refuses fresh
+    /// cross-node grants.
+    pub(crate) fn new_with_clock(
+        remaining_ms: u64,
+        clock: &std::sync::Arc<plurx_core::cluster::clock::ClusterClockGuard>,
+    ) -> Self {
+        let started = tokio::time::Instant::now();
+        let allowance = Duration::from_millis(remaining_ms.min(10_000));
+        let original = clock.capture_continuous().ok();
+        let mut budget = Self::new(remaining_ms);
+        budget.deadline = started + allowance;
+        budget.viewer_end =
+            started + Duration::from_millis(remaining_ms.min(VIEWER_REMAINING_CEILING_MS));
+        if let Some(original) = original {
+            if let Ok(total) = original.deadline_after(allowance) {
+                if let Ok(paired) = total.monotonic_cutoff() {
+                    budget.deadline = budget.deadline.min(paired.into());
+                    budget.continuous_activation_cutoff = Some(total);
+                }
+            }
+            budget.continuous_prepare_cutoff = allowance
+                .checked_sub(CREATE_ACTIVATION_ALLOWANCE)
+                .and_then(|prepare| original.deadline_after(prepare).ok());
+        }
+        budget
+    }
+
     /// The bound this create's own work runs to: the viewer's allowance until
     /// it owns its request claim, the claim's window after.
     pub(crate) fn work_deadline(&self) -> tokio::time::Instant {
@@ -473,6 +803,10 @@ impl CreateStartupBudget {
     }
     pub(crate) fn calls(&self) -> u32 {
         self.calls.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub(crate) fn local_resolver_calls(&self) -> u32 {
+        self.local_resolver_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Open the first phase: `counts` is the request's operation snapshot as
     /// the measured window starts.
@@ -629,10 +963,175 @@ pub(crate) fn mark_create_phase(name: &str) {
     });
 }
 
+/// Existing publication allowance, not a startup/cleanup performance bound.
+const CREATE_ACTIVATION_ALLOWANCE: Duration = Duration::from_millis(250);
+
+/// The same original local monotonic cutoff; absence is not permission to
+/// mint a fresh native preparation window after transport or caller loss.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn create_preparation_deadline() -> Option<tokio::time::Instant> {
+    CREATE_STARTUP_BUDGET
+        .try_with(|budget| budget.deadline - CREATE_ACTIVATION_ALLOWANCE)
+        .ok()
+}
+
+/// The same original continuous preparation cutoff that pairs with
+/// [`create_preparation_deadline`], for a local attempt to carry into P and
+/// R. Absent outside a create scope or without a healthy local BOOTTIME.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_continuous_entry_deadline(
+) -> Option<plurx_core::cluster::clock::ContinuousDeadline> {
+    CREATE_STARTUP_BUDGET
+        .try_with(|budget| budget.continuous_prepare_cutoff.clone())
+        .ok()
+        .flatten()
+}
+
+/// The same original full-allowance continuous cutoff that pairs with the
+/// create's own `deadline`, for a local attempt's Adopt. Absent outside a
+/// create scope or without a healthy local BOOTTIME.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_continuous_activation_deadline(
+) -> Option<plurx_core::cluster::clock::ContinuousDeadline> {
+    CREATE_STARTUP_BUDGET
+        .try_with(|budget| budget.continuous_activation_cutoff.clone())
+        .ok()
+        .flatten()
+}
+
+/// Why this create cannot hand a cross-node worker an original grant.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemoteGrantRefusal {
+    /// No original continuous cutoff: outside a create scope, or ingress had
+    /// no healthy local BOOTTIME.
+    NoOriginalCutoff,
+    /// The cluster clock does not currently admit a cross-node deadline.
+    ClusterClock(plurx_core::cluster::clock::ClockRefusal),
+    /// The original preparation allowance is spent.
+    Spent,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for RemoteGrantRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoOriginalCutoff => {
+                f.write_str("deadline_budget: no proved original create allowance remains")
+            }
+            Self::ClusterClock(reason) => write!(
+                f,
+                "cluster_clock: the cluster clock cannot prove a cross-node deadline ({reason})"
+            ),
+            Self::Spent => f.write_str("deadline_budget: the original create allowance is spent"),
+        }
+    }
+}
+
+/// Grant duration is derived only after the genuine registration receipt.
+/// Both original clocks and the caller's already clipped stage constrain it.
+/// Millisecond flooring never grants the fractional tail to the worker.
+/// This is where the strict cluster-clock policy applies to a create; it
+/// has no side effect beyond the clock's refusal counter, so placement also
+/// asks it before Claim to skip a worker it could never grant.
+#[cfg(target_os = "linux")]
+pub(crate) fn create_remote_grant(
+    stage_deadline: tokio::time::Instant,
+) -> Result<u32, RemoteGrantRefusal> {
+    CREATE_STARTUP_BUDGET
+        .try_with(|budget| {
+            let continuous = budget
+                .continuous_prepare_cutoff
+                .as_ref()
+                .ok_or(RemoteGrantRefusal::NoOriginalCutoff)?
+                .grant_remaining()
+                .map_err(RemoteGrantRefusal::ClusterClock)?;
+            let cutoff = budget
+                .deadline
+                .checked_sub(CREATE_ACTIVATION_ALLOWANCE)
+                .map(|prepare| stage_deadline.min(prepare))
+                .ok_or(RemoteGrantRefusal::Spent)?;
+            let remaining = cutoff
+                .checked_duration_since(tokio::time::Instant::now())
+                .map(|monotonic| continuous.min(monotonic))
+                .ok_or(RemoteGrantRefusal::Spent)?;
+            u32::try_from(remaining.as_millis())
+                .ok()
+                .filter(|millis| *millis != 0)
+                .ok_or(RemoteGrantRefusal::Spent)
+        })
+        .unwrap_or(Err(RemoteGrantRefusal::NoOriginalCutoff))
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(crate) fn create_remote_grant_ms(stage_deadline: tokio::time::Instant) -> Option<u32> {
+    create_remote_grant(stage_deadline).ok()
+}
+
+/// Remote adaptive placement outcomes on this coordinator: what a peer's
+/// encode time was spent on, and why a peer was passed over. Closed label
+/// vocabulary; no node, session or caller-supplied labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RemotePlacementOutcome {
+    /// A peer prepared the attempt and was selected as its worker.
+    Placed,
+    /// Skipped before Claim: the cluster clock could not grant that peer.
+    ClockSkipped,
+    /// Registered, then the grant was refused on cluster-clock evidence; the
+    /// original attempt was fenced through its worker and placement moved on.
+    GrantRefused,
+    /// Any other refused or uncertain remote attempt.
+    Failed,
+}
+
+impl RemotePlacementOutcome {
+    const ALL: [Self; 4] = [
+        Self::Placed,
+        Self::ClockSkipped,
+        Self::GrantRefused,
+        Self::Failed,
+    ];
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Placed => "placed",
+            Self::ClockSkipped => "clock_skipped",
+            Self::GrantRefused => "grant_refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+static REMOTE_PLACEMENTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(target_os = "linux")]
+pub(crate) fn record_remote_placement(outcome: RemotePlacementOutcome) {
+    REMOTE_PLACEMENTS[outcome as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn remote_placement_count(outcome: RemotePlacementOutcome) -> u64 {
+    REMOTE_PLACEMENTS[outcome as usize].load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn prometheus_remote_placements() -> String {
+    let mut out = String::from(
+        "# HELP plurx_adaptive_remote_placements_total Adaptive creates this coordinator offered to a peer worker, by outcome.\n\
+         # TYPE plurx_adaptive_remote_placements_total counter\n",
+    );
+    for outcome in RemotePlacementOutcome::ALL {
+        out.push_str(&format!(
+            "plurx_adaptive_remote_placements_total{{outcome=\"{}\"}} {}\n",
+            outcome.label(),
+            remote_placement_count(outcome)
+        ));
+    }
+    out
+}
+
 pub(crate) fn create_stage_deadline(maximum: Duration) -> tokio::time::Instant {
     let deadline = deadline_after(maximum);
     CREATE_STARTUP_BUDGET
-        .try_with(|budget| deadline.min(budget.work_deadline() - Duration::from_millis(250)))
+        .try_with(|budget| deadline.min(budget.work_deadline() - CREATE_ACTIVATION_ALLOWANCE))
         .unwrap_or(deadline)
 }
 
@@ -810,6 +1309,14 @@ pub(crate) fn create_replanned() -> bool {
 
 tokio::task_local! { static CREATE_STARTUP_BUDGET: CreateStartupBudget; }
 
+pub(crate) fn note_local_catalog_resolution() {
+    let _ = CREATE_STARTUP_BUDGET.try_with(|budget| {
+        budget
+            .local_resolver_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
 /// Completion and bounded causes survive aggregation; empty rows alone are
 /// never proof that discovery completed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -819,6 +1326,77 @@ pub(crate) struct QualityCatalogResult {
     pub authority_refused: bool,
     pub complete: bool,
     pub causes: Vec<CatalogCause>,
+    /// Measurements from this node's completed resolver invocation. Worker
+    /// responses and cached peer observations carry only catalog descriptions.
+    #[serde(skip)]
+    pub local_measurements: Option<LocalCatalogMeasurements>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LocalCatalogMeasurements {
+    pub binding: PlanningBinding,
+    pub outputs: Vec<crate::vodserve::retained::MeasuredCandidateOutput>,
+    pub create_receipts: Option<CreateReceiptMeasurements>,
+}
+
+/// Discovery-time evidence eligible under the response's decoder snapshot.
+/// Dispatch still chooses which audio byte identity and copy recipe to report.
+#[derive(Clone, Debug)]
+pub(crate) struct CreateReceiptMeasurements {
+    pub audio_index: Option<i64>,
+    pub audio_offset_ms: i64,
+    pub subtitle_burn: Option<i64>,
+    pub copy_contract: Option<(bool, bool, bool)>,
+    pub copy_matches_default: bool,
+    pub outputs: Vec<crate::vodserve::retained::CatalogMeasuredOutput>,
+}
+
+/// An additive query attached only to the selected ordinary finite route.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FiniteServiceRequest {
+    pub(crate) recipe_inputs: [u8; 32],
+    pub(crate) planning_generation: i64,
+    pub(crate) planning_source_digest: [u8; 32],
+}
+
+impl FiniteServiceRequest {
+    pub(crate) fn observation_key(
+        &self,
+        file_id: i64,
+        source_size: i64,
+        source_mtime: i64,
+        target_height: i64,
+        audio_index: Option<i64>,
+    ) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"plurx:finite-service-offer:v1");
+        for value in [
+            file_id,
+            source_size,
+            source_mtime,
+            target_height,
+            audio_index.unwrap_or(-1),
+        ] {
+            hash.update(value.to_le_bytes());
+        }
+        hash.update(self.planning_generation.to_le_bytes());
+        hash.update(self.planning_source_digest);
+        hash.update(self.recipe_inputs);
+        hash.finalize().into()
+    }
+}
+
+/// One measured service window for the matching recipe and current mix.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct FiniteServiceEvidence {
+    request_digest: [u8; 32],
+    observed_recipe: [u8; 32],
+    incumbent_mix: [u8; 32],
+    elapsed_ns_per_unit: u64,
+    cpu_ns_per_unit: u64,
+    completed_units: u64,
+    sample_age_upper_ms: u32,
+    remaining_freshness_ms: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -836,9 +1414,53 @@ pub(crate) struct MediaOfferRequest {
     pub hdr10: bool,
     pub output_contract: String,
     pub scratch_bytes_required: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finite_service: Option<FiniteServiceRequest>,
+}
+
+impl FiniteServiceEvidence {
+    fn age_at(
+        mut self,
+        request_digest: [u8; 32],
+        exchange_started: &plurx_core::cluster::clock::ContinuousClockCapture,
+    ) -> Option<Self> {
+        let max_ms =
+            u32::try_from(plurx_core::resource_history::RECENT_LIFETIME.as_millis()).ok()?;
+        if self.request_digest != request_digest
+            || self.observed_recipe == [0; 32]
+            || self.incumbent_mix == [0; 32]
+            || self.elapsed_ns_per_unit == 0
+            || self.completed_units == 0
+            || self.remaining_freshness_ms == 0
+            || self
+                .sample_age_upper_ms
+                .checked_add(self.remaining_freshness_ms)?
+                > max_ms
+        {
+            return None;
+        }
+        let advertised = Duration::from_millis(u64::from(self.remaining_freshness_ms));
+        // Reuse the conservative causal age from the original local exchange
+        // start. The signed worker response was computed within that exchange.
+        // No remote clock value is compared to an ingress clock value.
+        let remaining = exchange_started
+            .deadline_after(advertised)
+            .ok()?
+            .entry_remaining()
+            .ok()?;
+        let remaining_ms = u32::try_from(remaining.as_millis()).ok()?;
+        self.sample_age_upper_ms = self
+            .sample_age_upper_ms
+            .checked_add(self.remaining_freshness_ms.checked_sub(remaining_ms)?)?;
+        self.remaining_freshness_ms = remaining_ms;
+        (remaining_ms != 0).then_some(self)
+    }
 }
 
 impl MediaOfferRequest {
+    /// An offer for the presentation the ingress predicts. A split copy's
+    /// offer drops the audio selection: its video is the same for every
+    /// soundtrack, so every soundtrack must place and reuse the same way.
     pub(crate) fn new(
         file: &MediaFile,
         target_height: i64,
@@ -846,7 +1468,9 @@ impl MediaOfferRequest {
         audio_index: Option<i64>,
         subtitle_index: Option<i64>,
         hdr10: bool,
+        split_copy: bool,
     ) -> Result<Self, &'static str> {
+        let audio_index = if split_copy { None } else { audio_index };
         let decoder = decoder_contract(file).ok_or("unsupported_decoder")?;
         let scratch_bytes_required = scratch_estimate(file, target_height);
         let mut request = Self {
@@ -861,14 +1485,31 @@ impl MediaOfferRequest {
             audio_index,
             subtitle_index,
             hdr10,
-            output_contract: "hls-mpegts-v1".to_owned(),
+            output_contract: if split_copy {
+                OFFER_SPLIT_COPY
+            } else {
+                OFFER_MUXED
+            }
+            .to_owned(),
             scratch_bytes_required,
+            finite_service: None,
         };
         request.request_fingerprint = request.fingerprint();
         request
             .is_valid()
             .then_some(request)
             .ok_or("invalid_request")
+    }
+
+    fn finite_service_key(&self) -> Option<[u8; 32]> {
+        let query = self.finite_service.as_ref()?;
+        Some(query.observation_key(
+            self.file_id,
+            self.source_size,
+            self.source_mtime,
+            self.target_height,
+            self.audio_index,
+        ))
     }
 
     pub(crate) fn is_valid(&self) -> bool {
@@ -887,7 +1528,10 @@ impl MediaOfferRequest {
                 .is_none_or(|index| (0..=MAX_TRACK_INDEX).contains(&index))
             && self.decoder.len() <= MAX_CAPABILITY_BYTES
             && !self.decoder.is_empty()
-            && self.output_contract == "hls-mpegts-v1"
+            && (self.output_contract == OFFER_MUXED
+                || (self.output_contract == OFFER_SPLIT_COPY
+                    && self.audio_index.is_none()
+                    && self.subtitle_index.is_none()))
             && self.scratch_bytes_required > 0
             && self.request_fingerprint.len() == 64
             && self.request_fingerprint == self.fingerprint()
@@ -916,6 +1560,33 @@ impl MediaOfferRequest {
         }
         hex::encode(hasher.finalize())
     }
+
+    pub(crate) fn split_copy(&self) -> bool {
+        self.output_contract == OFFER_SPLIT_COPY
+    }
+
+    /// The key rendezvous ranks peers by. A split copy is keyed on its video
+    /// alone — source, decoder and contract — so viewers who start the same
+    /// title at another position or in another language rank the same peers
+    /// in the same order. Every other offer keeps its request fingerprint.
+    pub(crate) fn placement_key(&self) -> String {
+        if !self.split_copy() {
+            return self.request_fingerprint.clone();
+        }
+        let mut hasher = Sha256::new();
+        for value in [
+            self.protocol_version.to_string(),
+            self.file_id.to_string(),
+            self.source_size.to_string(),
+            self.source_mtime.to_string(),
+            self.decoder.clone(),
+            self.output_contract.clone(),
+        ] {
+            hasher.update(u64::try_from(value.len()).unwrap_or(u64::MAX).to_be_bytes());
+            hasher.update(value.as_bytes());
+        }
+        hex::encode(hasher.finalize())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -936,12 +1607,18 @@ pub(crate) struct MediaOffer {
     pub scratch_bytes_free: u64,
     pub source_io_pressure: PressureBand,
     pub egress_pressure: PressureBand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_pressure: Option<MediaIoPressure>,
     pub method: MediaDeliveryMethod,
     pub encoder: String,
     pub pipeline: String,
     pub free_hardware_slots: u32,
     pub free_software_threads: u32,
     pub recent_speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initial_hardware_vod: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) finite_service: Option<FiniteServiceEvidence>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -949,6 +1626,9 @@ pub(crate) struct PlacementDiagnostics {
     pub request_fingerprint: String,
     pub budget_ms: u64,
     pub selected_node_id: Option<String>,
+    pub shared_source_pressure: SourcePlacementPressure,
+    /// This ingress's recent relay events, scoped separately from worker offers.
+    pub local_relay_ingress: Option<RelayIngressObservation>,
     pub offers: Vec<MediaOffer>,
 }
 
@@ -970,6 +1650,123 @@ pub(crate) struct MediaDirectoryDiagnostics {
 struct CachedSnapshot {
     snapshot: MediaNodeSnapshot,
     expires_at: tokio::time::Instant,
+}
+
+/// Descriptions only: no execution context, token or admission proof is held.
+struct CachedCatalogue {
+    result: QualityCatalogResult,
+    expires_at: tokio::time::Instant,
+    inserted_at: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct CatalogueSnapshots {
+    entries: BTreeMap<[u8; 32], CachedCatalogue>,
+}
+
+impl CatalogueSnapshots {
+    fn get(&mut self, key: &[u8; 32], now: tokio::time::Instant) -> Option<QualityCatalogResult> {
+        self.entries.retain(|_, row| now < row.expires_at);
+        self.entries.get(key).map(|row| row.result.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: [u8; 32],
+        expires_at: tokio::time::Instant,
+        binding: &PlanningBinding,
+        result: &QualityCatalogResult,
+        now: tokio::time::Instant,
+    ) {
+        // Never turn an incomplete/refused/legacy answer into a reusable fact.
+        if now >= expires_at
+            || !result.complete
+            || result.authority_refused
+            || !result.causes.is_empty()
+            || result.candidates.len() > 32
+            || result.candidates.iter().any(|row| {
+                row.partial
+                    || row.binding.as_ref() != Some(binding)
+                    || !row.candidate.identity_matches()
+            })
+        {
+            return;
+        }
+        if !serde_json::to_vec(result).is_ok_and(|bytes| bytes.len() <= MAX_OFFER_BYTES) {
+            return;
+        }
+        self.entries.retain(|_, row| now < row.expires_at);
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_CATALOGUE_SNAPSHOTS {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, row)| row.inserted_at)
+                .map(|(key, _)| *key)
+                .expect("a full catalogue cache has an oldest entry");
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(
+            key,
+            CachedCatalogue {
+                result: result.clone(),
+                expires_at,
+                inserted_at: now,
+            },
+        );
+    }
+}
+
+fn catalogue_transport_cause(
+    error: crate::http::peer_transport::PeerTransportError,
+) -> CatalogCause {
+    use crate::http::peer_transport::PeerTransportError;
+    match error {
+        PeerTransportError::TimedOut => CatalogCause::PeerDeadline,
+        PeerTransportError::InvalidResponse => CatalogCause::PeerProtocol,
+        PeerTransportError::Unreachable => CatalogCause::Transport,
+        PeerTransportError::LocalUnavailable => CatalogCause::SnapshotUnavailable,
+        PeerTransportError::UnauthenticatedStatus(_) => CatalogCause::PeerProtocol,
+        PeerTransportError::AuthenticationRefused(reason) => {
+            use crate::cluster::calls::PeerAuthRefusal;
+            match reason {
+                PeerAuthRefusal::RateLimited | PeerAuthRefusal::ReplayCapacity => {
+                    CatalogCause::PeerBusy
+                }
+                PeerAuthRefusal::AuthorityUnavailable => CatalogCause::SnapshotUnavailable,
+                PeerAuthRefusal::InvalidProof | PeerAuthRefusal::Unclassified => {
+                    CatalogCause::AuthorityRefused
+                }
+            }
+        }
+    }
+}
+
+/// Scope from the current roster and a still-fresh actual advertisement.
+/// The selected owner reconstructs its exact recipe before execution.
+fn catalogue_snapshot_scope(
+    request: &QualityCatalogRequest,
+    binding: &PlanningBinding,
+    peer: &ActivityPeer,
+    snapshot: &CachedSnapshot,
+    now: tokio::time::Instant,
+) -> Option<([u8; 32], tokio::time::Instant)> {
+    if !peer.reachable
+        || peer.http_base.is_none()
+        || peer.node_id != snapshot.snapshot.node_id
+        || snapshot.snapshot.protocol_version != PROTOCOL_VERSION
+        || now >= snapshot.expires_at
+    {
+        return None;
+    }
+    let scope = serde_json::to_vec(&(
+        request,
+        binding,
+        &peer.node_id,
+        &peer.http_base,
+        &snapshot.snapshot,
+    ))
+    .ok()?;
+    Some((Sha256::digest(scope).into(), snapshot.expires_at))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -996,6 +1793,7 @@ pub(crate) struct MediaPool {
     directory: crate::cluster::Directory,
     transport: PeerTransport,
     snapshots: Arc<RwLock<BTreeMap<String, CachedSnapshot>>>,
+    catalogues: Arc<Mutex<CatalogueSnapshots>>,
     root_readability: Arc<RwLock<BTreeMap<PathBuf, RootReadability>>>,
     root_probes: Arc<Mutex<RootProbeRegistry>>,
     root_probe_launcher: Arc<tokio::sync::Semaphore>,
@@ -1008,6 +1806,119 @@ pub(crate) struct MediaPool {
 }
 
 impl MediaPool {
+    /// Advisory worker identity from the same bounded snapshot cache used by
+    /// placement. The worker rechecks its actual owner and generation when it
+    /// receives Claim; this cached quote never grants native authority. A
+    /// remote quote must be fresh and same-protocol: its deadline evidence
+    /// comes from the causal Register/Grant exchange, not from the quote.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(
+            dead_code,
+            reason = "The physical-attempt selection consumer is Linux-only; retain the same advisory worker-identity snapshot API on other platforms."
+        )
+    )]
+    pub(crate) async fn adaptive_worker_quote(
+        &self,
+        state: &AppState,
+        node_id: &str,
+    ) -> Option<AdaptiveWorkerQuote> {
+        if node_id == state.node_id {
+            return local_snapshot(state)
+                .await
+                .adaptive_worker_quote
+                .filter(AdaptiveWorkerQuote::valid);
+        }
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .filter(|cached| {
+                now <= cached.expires_at && cached.snapshot.protocol_version == PROTOCOL_VERSION
+            })
+            .and_then(|cached| cached.snapshot.adaptive_worker_quote.clone())
+            .filter(AdaptiveWorkerQuote::valid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn adaptive_source_scope_supported(
+        &self,
+        local_node_id: &str,
+        node_id: &str,
+        quote: &AdaptiveWorkerQuote,
+    ) -> bool {
+        if node_id == local_node_id {
+            return true;
+        }
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .is_some_and(|cached| {
+                tokio::time::Instant::now() <= cached.expires_at
+                    && cached.snapshot.protocol_version == PROTOCOL_VERSION
+                    && cached.snapshot.adaptive_source_scope
+                    && cached.snapshot.adaptive_worker_quote.as_ref() == Some(quote)
+            })
+    }
+
+    pub(crate) async fn adaptive_fel_stage_quote(
+        &self,
+        node_id: &str,
+        retry: bool,
+    ) -> Option<AdaptiveWorkerQuote> {
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .filter(|row| {
+                now <= row.expires_at
+                    && row.snapshot.protocol_version == PROTOCOL_VERSION
+                    && row.snapshot.adaptive_fel_stage
+                    && (!retry || row.snapshot.adaptive_fel_stage_retry)
+                    && placement_refusal(&row.snapshot).is_none()
+            })
+            .and_then(|row| row.snapshot.adaptive_worker_quote.clone())
+            .filter(AdaptiveWorkerQuote::valid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn adaptive_fel_workers(&self, state: &AppState, staged: bool) -> Vec<String> {
+        let now = tokio::time::Instant::now();
+        let mut peers = self
+            .snapshots
+            .read()
+            .await
+            .iter()
+            .filter(|(node, row)| {
+                node.as_str() != state.node_id
+                    && now <= row.expires_at
+                    && row.snapshot.protocol_version == PROTOCOL_VERSION
+                    && (if staged {
+                        row.snapshot.adaptive_fel_stage
+                    } else {
+                        row.snapshot.adaptive_fel_prepare
+                    })
+                    && row
+                        .snapshot
+                        .adaptive_worker_quote
+                        .as_ref()
+                        .is_some_and(AdaptiveWorkerQuote::valid)
+                    && placement_refusal(&row.snapshot).is_none()
+            })
+            .map(|(node, _)| node.clone())
+            .collect::<Vec<_>>();
+        peers.sort_unstable();
+        let mut ordered = Vec::new();
+        if !staged && local_snapshot(state).await.adaptive_fel_prepare {
+            ordered.push(state.node_id.clone());
+        }
+        ordered.extend(peers.into_iter().take(3 - ordered.len()));
+        ordered
+    }
+
     #[cfg(test)]
     pub(crate) fn inject_peer_answers_for_test(&self, answers: Vec<QualityCatalogResult>) {
         self.injected_peer_answers
@@ -1034,6 +1945,19 @@ impl MediaPool {
                 now <= cached.expires_at
                     && cached.snapshot.protocol_version == PROTOCOL_VERSION
                     && cached.snapshot.retained_output_receipts
+            })
+    }
+
+    pub(crate) async fn remote_processed_upgrade_receiver(&self, node_id: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.snapshots
+            .read()
+            .await
+            .get(node_id)
+            .is_some_and(|cached| {
+                now <= cached.expires_at
+                    && cached.snapshot.protocol_version == PROTOCOL_VERSION
+                    && cached.snapshot.remote_processed_upgrades
             })
     }
 
@@ -1085,6 +2009,7 @@ impl MediaPool {
             transport,
             directory,
             snapshots: Arc::new(RwLock::new(BTreeMap::new())),
+            catalogues: Arc::new(Mutex::new(CatalogueSnapshots::default())),
             root_readability: Arc::new(RwLock::new(BTreeMap::new())),
             root_probes: Arc::new(Mutex::new(RootProbeRegistry::default())),
             root_probe_launcher: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1566,12 +2491,48 @@ impl MediaPool {
         )
     }
 
+    async fn catalogue_observation<F>(
+        &self,
+        scope: Option<([u8; 32], tokio::time::Instant)>,
+        binding: Option<&PlanningBinding>,
+        observed_at: tokio::time::Instant,
+        fetch: F,
+    ) -> QualityCatalogResult
+    where
+        F: std::future::Future<Output = QualityCatalogResult>,
+    {
+        if let (Some((key, _)), Some(_)) = (scope, binding) {
+            let cached = self
+                .catalogues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key, observed_at);
+            if let Some(result) = cached {
+                return result;
+            }
+        }
+        let result = fetch.await;
+        if let (Some((key, snapshot_expiry)), Some(binding)) = (scope, binding) {
+            self.catalogues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    key,
+                    snapshot_expiry.min(observed_at + SNAPSHOT_INTERVAL),
+                    binding,
+                    &result,
+                    tokio::time::Instant::now(),
+                );
+        }
+        result
+    }
+
     /// Local and remote catalogs share one deadline. Missing/old/busy workers
     /// contribute no evidence; a successful worker stays explicitly attached
     /// to its exact recipe so placement cannot spend another worker's proof.
     pub(crate) async fn quality_candidates(
         &self,
-        state: &AppState,
+        state: &impl QualityCatalogServices,
         request: QualityCatalogRequest,
     ) -> Vec<WorkerQualityCandidate> {
         self.quality_catalog(state, request).await.candidates
@@ -1579,7 +2540,7 @@ impl MediaPool {
 
     pub(crate) async fn quality_catalog(
         &self,
-        state: &AppState,
+        state: &impl QualityCatalogServices,
         request: QualityCatalogRequest,
     ) -> QualityCatalogResult {
         let result = self.quality_catalog_answer(state, request).await;
@@ -1589,9 +2550,28 @@ impl MediaPool {
         result
     }
 
-    async fn quality_catalog_answer(
+    /// Speculative detail planning may use the local snapshot but may not
+    /// probe the media or ask a peer to run its interactive catalogue.
+    pub(crate) async fn stored_quality_catalog(
         &self,
         state: &AppState,
+        request: &QualityCatalogRequest,
+    ) -> QualityCatalogResult {
+        let plan = create_plan_for(request.file_id);
+        let result = local_quality_catalog(
+            state,
+            request,
+            create_stage_deadline(QUALITY_CATALOG_DEADLINE),
+            CatalogSource::Stored(plan.as_ref()),
+        )
+        .await;
+        note_create_catalog(&result);
+        result
+    }
+
+    async fn quality_catalog_answer(
+        &self,
+        state: &impl QualityCatalogServices,
         request: QualityCatalogRequest,
     ) -> QualityCatalogResult {
         let started = tokio::time::Instant::now();
@@ -1662,7 +2642,9 @@ impl MediaPool {
                 peers
                     .into_iter()
                     .filter(|peer| {
-                        peer.reachable && peer.http_base.is_some() && peer.node_id != state.node_id
+                        peer.reachable
+                            && peer.http_base.is_some()
+                            && peer.node_id != state.quality_node_id()
                     })
                     .take(MAX_PEERS)
                     .map(|peer| {
@@ -1672,54 +2654,45 @@ impl MediaPool {
                             let Some(base) = peer.http_base.as_deref() else {
                                 return QualityCatalogResult::unavailable(CatalogCause::Transport);
                             };
-                            // Clock independent duration: subtract both transit reserves before
-                            // signing, and never restart the parent deadline on fallback.
-                            let budget_ms = deadline
-                                .saturating_duration_since(tokio::time::Instant::now())
-                                .saturating_sub(Duration::from_millis(500))
-                                .as_millis()
-                                .min(1500) as u32;
-                            if budget_ms == 0 {
+                            let observed_at = tokio::time::Instant::now();
+                            if observed_at >= deadline {
                                 return QualityCatalogResult::unavailable(
                                     CatalogCause::PeerDeadline,
                                 );
                             }
-                            let Ok(body) = serde_json::to_vec(&BudgetedCatalogRequest {
-                                budget_ms,
-                                request: request.clone(),
-                                expected_binding,
-                            }) else {
-                                return QualityCatalogResult::unavailable(
-                                    CatalogCause::PeerProtocol,
-                                );
+                            let scope = {
+                                let snapshots = self.snapshots.read().await;
+                                expected_binding.as_ref().and_then(|binding| {
+                                    snapshots.get(&peer.node_id).and_then(|snapshot| {
+                                        catalogue_snapshot_scope(
+                                            &request,
+                                            binding,
+                                            &peer,
+                                            snapshot,
+                                            observed_at,
+                                        )
+                                    })
+                                })
                             };
-                            if body.len() > MAX_REQUEST_BYTES {
-                                return QualityCatalogResult::unavailable(
-                                    CatalogCause::PeerProtocol,
-                                );
-                            }
-                            let response = self
-                                .transport
-                                .request(
-                                    &peer.node_id,
-                                    base,
-                                    reqwest::Method::POST,
-                                    QUALITY_CANDIDATES_V2_PATH,
-                                    body,
-                                    deadline,
-                                    MAX_OFFER_BYTES,
-                                    PeerAuthMode::ExactRequest,
-                                )
-                                .await;
-                            let mut response = match response {
-                                Ok(response) => response,
-                                Err(crate::http::peer_transport::PeerTransportError::TimedOut) => return QualityCatalogResult::unavailable(CatalogCause::PeerDeadline),
-                                Err(crate::http::peer_transport::PeerTransportError::InvalidResponse) => return QualityCatalogResult::unavailable(CatalogCause::PeerProtocol),
-                                Err(crate::http::peer_transport::PeerTransportError::Unreachable) => return QualityCatalogResult::unavailable(CatalogCause::Transport),
-                            };
-                            let legacy = response.status == reqwest::StatusCode::NOT_FOUND;
-                            if legacy {
-                                let Ok(body) = serde_json::to_vec(&request) else {
+                            let fetch = async {
+                                // Clock independent duration: subtract both transit reserves before
+                                // signing, and never restart the parent deadline on fallback.
+                                let budget_ms = deadline
+                                    .saturating_duration_since(tokio::time::Instant::now())
+                                    .saturating_sub(Duration::from_millis(500))
+                                    .as_millis()
+                                    .min(1500)
+                                    as u32;
+                                if budget_ms == 0 {
+                                    return QualityCatalogResult::unavailable(
+                                        CatalogCause::PeerDeadline,
+                                    );
+                                }
+                                let Ok(body) = serde_json::to_vec(&BudgetedCatalogRequest {
+                                    budget_ms,
+                                    request: request.clone(),
+                                    expected_binding: expected_binding.clone(),
+                                }) else {
                                     return QualityCatalogResult::unavailable(
                                         CatalogCause::PeerProtocol,
                                     );
@@ -1729,31 +2702,63 @@ impl MediaPool {
                                         CatalogCause::PeerProtocol,
                                     );
                                 }
-                                response = match self
+                                let response = self
                                     .transport
                                     .request(
                                         &peer.node_id,
                                         base,
                                         reqwest::Method::POST,
-                                        QUALITY_CANDIDATES_PATH,
+                                        QUALITY_CANDIDATES_V2_PATH,
                                         body,
                                         deadline,
                                         MAX_OFFER_BYTES,
                                         PeerAuthMode::ExactRequest,
                                     )
-                                    .await
-                                {
+                                    .await;
+                                let mut response = match response {
                                     Ok(response) => response,
-                                    Err(_) => {
+                                    Err(error) => {
                                         return QualityCatalogResult::unavailable(
-                                            CatalogCause::Transport,
+                                            catalogue_transport_cause(error),
                                         )
                                     }
                                 };
-                            }
-                            if !response.status.is_success() {
-                                let cause =
-                                    match response.status.as_u16() {
+                                let legacy = response.status == reqwest::StatusCode::NOT_FOUND;
+                                if legacy {
+                                    let Ok(body) = serde_json::to_vec(&request) else {
+                                        return QualityCatalogResult::unavailable(
+                                            CatalogCause::PeerProtocol,
+                                        );
+                                    };
+                                    if body.len() > MAX_REQUEST_BYTES {
+                                        return QualityCatalogResult::unavailable(
+                                            CatalogCause::PeerProtocol,
+                                        );
+                                    }
+                                    response = match self
+                                        .transport
+                                        .request(
+                                            &peer.node_id,
+                                            base,
+                                            reqwest::Method::POST,
+                                            QUALITY_CANDIDATES_PATH,
+                                            body,
+                                            deadline,
+                                            MAX_OFFER_BYTES,
+                                            PeerAuthMode::ExactRequest,
+                                        )
+                                        .await
+                                    {
+                                        Ok(response) => response,
+                                        Err(error) => {
+                                            return QualityCatalogResult::unavailable(
+                                                catalogue_transport_cause(error),
+                                            )
+                                        }
+                                    };
+                                }
+                                if !response.status.is_success() {
+                                    let cause = match response.status.as_u16() {
                                         429 => CatalogCause::PeerBusy,
                                         504 => CatalogCause::PeerDeadline,
                                         400 => CatalogCause::PeerProtocol,
@@ -1772,46 +2777,55 @@ impl MediaPool {
                                             }
                                         }
                                     };
-                                return QualityCatalogResult::unavailable(cause);
-                            }
-                            let outcome = if legacy {
-                                serde_json::from_slice::<Vec<WorkerQualityCandidate>>(
-                                    &response.body,
-                                )
-                                .map(|candidates| {
-                                    QualityCatalogResult {
-                                        candidates,
-                                        complete: false,
-                                        causes: vec![CatalogCause::PeerProtocol],
-                                        authority_refused: false,
-                                    }
-                                })
-                            } else {
-                                serde_json::from_slice::<QualityCatalogResult>(&response.body)
+                                    return QualityCatalogResult::unavailable(cause);
+                                }
+                                let outcome = if legacy {
+                                    serde_json::from_slice::<Vec<WorkerQualityCandidate>>(
+                                        &response.body,
+                                    )
+                                    .map(|candidates| {
+                                        QualityCatalogResult {
+                                            candidates,
+                                            complete: false,
+                                            causes: vec![CatalogCause::PeerProtocol],
+                                            authority_refused: false,
+                                            local_measurements: None,
+                                        }
+                                    })
+                                } else {
+                                    serde_json::from_slice::<QualityCatalogResult>(&response.body)
+                                };
+                                let Ok(outcome) = outcome else {
+                                    return QualityCatalogResult::unavailable(
+                                        CatalogCause::PeerProtocol,
+                                    );
+                                };
+                                if outcome.candidates.len() > 32
+                                    || outcome.causes.len() > 16
+                                    || outcome.candidates.iter().any(|entry| {
+                                        entry.node_id != peer.node_id
+                                            || !entry.candidate.identity_matches()
+                                            || !(1..=16_384).contains(&entry.candidate.width)
+                                            || !(1..=16_384).contains(&entry.candidate.height)
+                                            || entry.binding.as_ref().is_some_and(|binding| {
+                                                binding.generation < 0
+                                                    || binding.source_digest.len() != 64
+                                            })
+                                    })
+                                {
+                                    return QualityCatalogResult::unavailable(
+                                        CatalogCause::PeerProtocol,
+                                    );
+                                }
+                                outcome
                             };
-                            let Ok(outcome) = outcome else {
-                                return QualityCatalogResult::unavailable(
-                                    CatalogCause::PeerProtocol,
-                                );
-                            };
-                            if outcome.candidates.len() > 32
-                                || outcome.causes.len() > 16
-                                || outcome.candidates.iter().any(|entry| {
-                                    entry.node_id != peer.node_id
-                                        || !entry.candidate.identity_matches()
-                                        || !(1..=16_384).contains(&entry.candidate.width)
-                                        || !(1..=16_384).contains(&entry.candidate.height)
-                                        || entry.binding.as_ref().is_some_and(|binding| {
-                                            binding.generation < 0
-                                                || binding.source_digest.len() != 64
-                                        })
-                                })
-                            {
-                                return QualityCatalogResult::unavailable(
-                                    CatalogCause::PeerProtocol,
-                                );
-                            }
-                            outcome
+                            self.catalogue_observation(
+                                scope,
+                                expected_binding.as_ref(),
+                                observed_at,
+                                fetch,
+                            )
+                            .await
                         }
                     }),
             )
@@ -1851,25 +2865,105 @@ impl MediaPool {
         state: &AppState,
         request: MediaOfferRequest,
     ) -> PlacementDiagnostics {
-        let deadline = deadline_after(OFFER_DEADLINE);
-        if !request.is_valid() {
+        // Offer collection spends the same original create cutoff and must
+        // leave its activation allowance; no per-retry advisory reset past it.
+        let deadline = create_stage_deadline(OFFER_DEADLINE);
+        let exhausted = tokio::time::Instant::now() >= deadline;
+        if !request.is_valid() || exhausted {
             return PlacementDiagnostics {
                 request_fingerprint: request.request_fingerprint,
-                budget_ms: u64::try_from(OFFER_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+                budget_ms: if exhausted {
+                    0
+                } else {
+                    u64::try_from(OFFER_DEADLINE.as_millis()).unwrap_or(u64::MAX)
+                },
                 selected_node_id: None,
+                shared_source_pressure: SourcePlacementPressure::Unknown,
+                local_relay_ingress: media_io_observation().relay_ingress,
                 offers: Vec::new(),
             };
         }
-        self.expire().await;
-        let snapshots = self
-            .snapshots
-            .read()
-            .await
-            .values()
-            .map(|cached| (cached.snapshot.node_id.clone(), cached.snapshot.clone()))
-            .collect::<HashMap<_, _>>();
+        // All offers name the same scanner stamp. Read its common source
+        // commitments once at ingress while the ordinary offers are collected.
+        // A slow observation cannot delay a usable offer or its activation.
+        let (collected, mut shared_source_pressure) = {
+            let pressure = tokio::time::timeout_at(
+                deadline,
+                state.store.placement_source_pressure(
+                    request.file_id,
+                    request.source_size,
+                    request.source_mtime,
+                    unix_ms(),
+                ),
+            );
+            let collection = self.collect_offers(state, &request, deadline);
+            tokio::pin!(pressure, collection);
+            tokio::select! {
+               biased;
+               observed = &mut pressure => (
+                   collection.await,
+                   observed.ok().and_then(Result::ok).unwrap_or_default(),
+               ),
+               collected = &mut collection => (collected, SourcePlacementPressure::Unknown),
+            }
+        };
+        let Some((mut offers, ranking_snapshots)) = collected else {
+            return PlacementDiagnostics {
+                request_fingerprint: request.request_fingerprint,
+                budget_ms: 0,
+                selected_node_id: None,
+                shared_source_pressure: SourcePlacementPressure::Unknown,
+                local_relay_ingress: media_io_observation().relay_ingress,
+                offers: Vec::new(),
+            };
+        };
+        if tokio::time::Instant::now() >= deadline {
+            shared_source_pressure = SourcePlacementPressure::Unknown;
+        }
+        rank_offers(
+            &mut offers,
+            &ranking_snapshots,
+            &request.placement_key(),
+            &state.node_id,
+            shared_source_pressure,
+        );
+        let selected_node_id = offers
+            .first()
+            .filter(|offer| offer.eligible)
+            .map(|offer| offer.node_id.clone());
+        PlacementDiagnostics {
+            request_fingerprint: request.request_fingerprint,
+            budget_ms: u64::try_from(OFFER_DEADLINE.as_millis()).unwrap_or(u64::MAX),
+            selected_node_id,
+            shared_source_pressure,
+            local_relay_ingress: media_io_observation().relay_ingress,
+            offers,
+        }
+    }
+
+    async fn collect_offers(
+        &self,
+        state: &AppState,
+        request: &MediaOfferRequest,
+        deadline: tokio::time::Instant,
+    ) -> Option<(Vec<MediaOffer>, HashMap<String, MediaNodeSnapshot>)> {
+        let evidence_exchange = request
+            .finite_service
+            .as_ref()
+            .and_then(|_| state.cluster.clock().capture_continuous().ok());
+        let snapshots = tokio::time::timeout_at(deadline, async {
+            self.expire().await;
+            self.snapshots
+                .read()
+                .await
+                .values()
+                .map(|cached| (cached.snapshot.node_id.clone(), cached.snapshot.clone()))
+                .collect::<HashMap<_, _>>()
+        })
+        .await
+        .ok()?;
         let (mut offers, local_snapshot) = match tokio::time::timeout_at(deadline, async {
-            tokio::join!(local_offer(state, &request), local_snapshot(state))
+            tokio::join!(local_offer(state, request), local_snapshot(state))
         })
         .await
         {
@@ -1887,12 +2981,12 @@ impl MediaPool {
                     && peer.http_base.is_some()
                     && snapshots
                         .get(&peer.node_id)
-                        .is_some_and(|snapshot| snapshot_can_answer(snapshot, &request))
+                        .is_some_and(|snapshot| snapshot_can_answer(snapshot, request))
             })
             .take(MAX_PEERS)
             .collect::<Vec<_>>();
         if !peers.is_empty() && tokio::time::Instant::now() < deadline {
-            let body = serde_json::to_vec(&request).unwrap_or_default();
+            let body = serde_json::to_vec(request).unwrap_or_default();
             let transport = self.transport.clone();
             let remote = stream::iter(peers.into_iter().map(|peer| {
                 let transport = transport.clone();
@@ -1923,22 +3017,14 @@ impl MediaPool {
         if let Some(local_snapshot) = local_snapshot {
             ranking_snapshots.insert(state.node_id.clone(), local_snapshot);
         }
-        rank_offers(
-            &mut offers,
-            &ranking_snapshots,
-            &request.request_fingerprint,
-            &state.node_id,
-        );
-        let selected_node_id = offers
-            .first()
-            .filter(|offer| offer.eligible)
-            .map(|offer| offer.node_id.clone());
-        PlacementDiagnostics {
-            request_fingerprint: request.request_fingerprint,
-            budget_ms: u64::try_from(OFFER_DEADLINE.as_millis()).unwrap_or(u64::MAX),
-            selected_node_id,
-            offers,
+        let evidence_window = request.finite_service_key().zip(evidence_exchange.as_ref());
+        for row in &mut offers {
+            row.finite_service = row
+                .finite_service
+                .zip(evidence_window)
+                .and_then(|(evidence, (digest, exchange))| evidence.age_at(digest, exchange));
         }
+        Some((offers, ranking_snapshots))
     }
 }
 
@@ -2087,8 +3173,8 @@ async fn fetch_offer(
     deadline: tokio::time::Instant,
 ) -> Option<MediaOffer> {
     let base = peer.http_base.as_deref()?;
-    let response = transport
-        .request(
+    let (response, verified) = transport
+        .request_with_optional_member_response(
             &peer.node_id,
             base,
             reqwest::Method::POST,
@@ -2096,24 +3182,51 @@ async fn fetch_offer(
             body,
             deadline,
             MAX_OFFER_BYTES,
-            PeerAuthMode::ExactRequest,
         )
         .await
         .ok()?;
     if !response.status.is_success() {
         return None;
     }
-    let offer = serde_json::from_slice::<MediaOffer>(&response.body).ok()?;
+    let mut offer = serde_json::from_slice::<MediaOffer>(&response.body).ok()?;
+    if !verified || !offer.eligible {
+        offer.initial_hardware_vod = false;
+    }
+    if !verified || !offer.eligible || offer.encoder != "software" {
+        offer.finite_service = None;
+    }
     offer_is_bounded(&offer, &peer.node_id, fingerprint, scratch_bytes_required).then_some(offer)
 }
 
 pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
     let runtime = state.transcode.media_node_runtime().await;
+    #[cfg(target_os = "linux")]
+    let adaptive_worker_quote = {
+        let accepting = state.cluster.admitting_new_media().await;
+        let serving = state.cluster.authority().state();
+        state
+            .resource_runtime
+            .as_ref()
+            .filter(|_| accepting && serving.ready && !state.cluster.maintenance_active())
+            .map(|runtime| AdaptiveWorkerQuote {
+                version: 1,
+                owner_id: runtime.owner().owner_id,
+                serving_generation: serving.loss_generation,
+            })
+    };
+    #[cfg(not(target_os = "linux"))]
+    let adaptive_worker_quote = None;
+    #[cfg(target_os = "linux")]
+    let adaptive_fel_prepare =
+        adaptive_worker_quote.is_some() && state.transcode.fel_qualification_capable();
+    #[cfg(not(target_os = "linux"))]
+    let adaptive_fel_prepare = false;
     let scratch_pressure =
         capacity_pressure(runtime.scratch_bytes_free, runtime.scratch_target_bytes);
-    let workload_pressure = count_pressure(runtime.active_sessions, runtime.session_pressure_limit);
+    let io_pressure = MediaIoPressure::local();
     MediaNodeSnapshot {
         retained_output_receipts: true,
+        remote_processed_upgrades: true,
         prepared_output_capture: true,
         node_id: state.node_id.clone(),
         observed_at_unix_ms: unix_ms(),
@@ -2139,8 +3252,9 @@ pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
         software_threads_max: bounded_u32(runtime.software_threads_max),
         scratch_bytes_free: runtime.scratch_bytes_free,
         scratch_pressure,
-        source_io_pressure: workload_pressure,
-        egress_pressure: workload_pressure,
+        source_io_pressure: io_pressure.source_pressure(),
+        egress_pressure: io_pressure.compatibility_egress_pressure(),
+        io_pressure: Some(io_pressure),
         live_waiting: runtime.live_waiting,
         background_active: runtime.background_active,
         io: media_io_observation(),
@@ -2148,6 +3262,11 @@ pub(crate) async fn local_snapshot(state: &AppState) -> MediaNodeSnapshot {
         live_tv_processing: false,
         live_tv_resource_processing: state.cluster.ready()
             && state.cluster.role().admission != Admission::Maintenance,
+        adaptive_source_scope: cfg!(target_os = "linux") && adaptive_worker_quote.is_some(),
+        adaptive_worker_quote,
+        adaptive_fel_prepare,
+        adaptive_fel_stage: adaptive_fel_prepare,
+        adaptive_fel_stage_retry: adaptive_fel_prepare,
     }
 }
 
@@ -2158,6 +3277,7 @@ impl QualityCatalogResult {
             authority_refused: cause == CatalogCause::AuthorityRefused,
             complete: false,
             causes: vec![cause],
+            local_measurements: None,
         }
     }
 }
@@ -2171,13 +3291,15 @@ pub(crate) enum CatalogSource<'a> {
     Quorum(Option<&'a PlanningBinding>),
     /// The create's own plan (D3d): no read.
     Plan(&'a crate::http::hls::start_plan::StartPlan),
+    /// The local plan or a local catalogue snapshot, using stored facts only.
+    Stored(Option<&'a crate::http::hls::start_plan::StartPlan>),
     /// A peer's request at the ingress's binding (D3d): this node's view,
     /// then Authority once, `StaleSource` when Authority differs.
     PeerView(&'a PlanningBinding),
 }
 
 pub(crate) async fn local_quality_catalog(
-    state: &AppState,
+    state: &impl QualityCatalogServices,
     request: &QualityCatalogRequest,
     deadline: tokio::time::Instant,
     source: CatalogSource<'_>,
@@ -2188,33 +3310,37 @@ pub(crate) async fn local_quality_catalog(
     if let Err(error) = request.validate() {
         return QualityCatalogResult::unavailable(CatalogCause::RequestInvalid(error));
     }
-    if state.cluster.role().admission == Admission::Maintenance {
+    if state.quality_maintenance_active() {
         return QualityCatalogResult::unavailable(CatalogCause::Maintenance);
     }
     let progress = std::sync::Mutex::new(Vec::new());
     let complete_descriptions = std::sync::Mutex::new(Vec::new());
     let binding = std::sync::Mutex::new(None);
     let work = async {
-        if !state.cluster.admitting_new_media().await {
+        if !state.quality_serving().accepting_new_media().await {
             return Err(CatalogCause::AuthorityRefused);
         }
         let quorum_snapshot;
         let peer_plan;
         let (snapshot, plan_binding): (&plurx_core::store::PlaybackPlanningSnapshot, _) =
             match source {
-                CatalogSource::Plan(plan) => (&*plan.snapshot, Some(plan.binding.clone())),
+                CatalogSource::Plan(plan) | CatalogSource::Stored(Some(plan)) => {
+                    (&*plan.snapshot, Some(plan.binding.clone()))
+                }
                 CatalogSource::PeerView(expected) => {
                     peer_plan = crate::http::hls::start_plan::peer_catalog_plan(
-                        &state.applied,
+                        state
+                            .quality_applied()
+                            .ok_or(CatalogCause::AuthorityRefused)?,
                         request.file_id,
                         expected,
                     )
                     .await?;
                     (&*peer_plan.snapshot, Some(peer_plan.binding.clone()))
                 }
-                CatalogSource::Quorum(_) => {
+                CatalogSource::Quorum(_) | CatalogSource::Stored(None) => {
                     quorum_snapshot = state
-                        .store
+                        .quality_store()
                         .playback_planning_snapshot(
                             request.file_id,
                             &crate::transcode::QUALITY_PLANNING_KEYS,
@@ -2242,7 +3368,7 @@ pub(crate) async fn local_quality_catalog(
         // An unrelated ordinary planner timeout cannot erase an explicit ID
         // before its subsequent admitted qualification can start.
         let described = state
-            .transcode
+            .quality_transcode()
             .processed_quality_descriptions(snapshot, request);
         *complete_descriptions
             .lock()
@@ -2252,10 +3378,20 @@ pub(crate) async fn local_quality_catalog(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(described);
-        state.transcode.before_quality_catalog_ordinary().await;
         state
-            .transcode
-            .quality_catalog_from_snapshot_progress(
+            .quality_transcode()
+            .before_quality_catalog_ordinary()
+            .await;
+        let receipt_caps = matches!(source, CatalogSource::Plan(_))
+            .then(|| {
+                crate::playback_control::DecoderCapsSnapshot::from_device_caps(&request.caps, 1)
+                    .ok()
+            })
+            .flatten()
+            .map(|caps| caps.device_caps());
+        let resolved = state
+            .quality_transcode()
+            .quality_catalog_from_snapshot_with_probe_policy(
                 snapshot,
                 &request.caps,
                 request.audio_index,
@@ -2267,15 +3403,20 @@ pub(crate) async fn local_quality_catalog(
                 request.audio_claim.as_ref(),
                 Some(&progress),
                 None,
+                !matches!(source, CatalogSource::Stored(_)),
+                receipt_caps.as_ref(),
             )
             .await;
-        Ok(())
+        Ok(resolved)
     };
-    let (complete, causes) = match tokio::time::timeout_at(deadline, work).await {
-        Ok(Ok(())) => (true, Vec::new()),
-        Ok(Err(cause)) => (false, vec![cause]),
-        Err(_) => (false, vec![CatalogCause::LocalDeadline]),
+    // A deadline can leave usable catalog rows in progress. Receipts require
+    // a completed local observation, so partial rows carry no measurements.
+    let (outputs, causes) = match tokio::time::timeout_at(deadline, work).await {
+        Ok(Ok(resolved)) => (Some(resolved), Vec::new()),
+        Ok(Err(cause)) => (None, vec![cause]),
+        Err(_) => (None, vec![CatalogCause::LocalDeadline]),
     };
+    let complete = outputs.is_some();
     let binding = binding
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2290,7 +3431,7 @@ pub(crate) async fn local_quality_catalog(
         .map(|candidate| {
             let partial = !complete && !complete_descriptions.contains(&candidate.id);
             WorkerQualityCandidate {
-                node_id: state.node_id.clone(),
+                node_id: state.quality_node_id().to_owned(),
                 candidate,
                 binding: binding.clone(),
                 partial,
@@ -2303,6 +3444,13 @@ pub(crate) async fn local_quality_catalog(
         authority_refused: causes.contains(&CatalogCause::AuthorityRefused),
         complete,
         causes,
+        local_measurements: binding.zip(outputs).map(|(binding, resolved)| {
+            LocalCatalogMeasurements {
+                binding,
+                outputs: resolved.measured_candidate_outputs,
+                create_receipts: resolved.create_receipts,
+            }
+        }),
     }
 }
 
@@ -2375,6 +3523,84 @@ pub(crate) async fn prepared_vod_owner(
 }
 
 pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
+    #[cfg(target_os = "linux")]
+    if let Some(query) = request.finite_service.as_ref().filter(|query| {
+        request.start_millis == 0
+            && !request.hdr10
+            && request.subtitle_index.is_none()
+            && query.planning_generation >= 0
+            && query.planning_source_digest != [0; 32]
+    }) {
+        let request_digest = query.observation_key(
+            request.file_id,
+            request.source_size,
+            request.source_mtime,
+            request.target_height,
+            request.audio_index,
+        );
+        if let Some(runtime) = state
+            .resource_runtime
+            .as_ref()
+            .filter(|runtime| runtime.finite_placement_hint(request_digest).is_some())
+        {
+            let base = base_local_offer(state, request);
+            let corroborate = state.store.playback_planning_snapshot(
+                request.file_id,
+                &crate::transcode::QUALITY_PLANNING_KEYS,
+            );
+            tokio::pin!(base, corroborate);
+            // The speculative lookup may finish on the existing offer's
+            // time. Once the ordinary result is ready it owns the reply.
+            return tokio::select! {
+                biased;
+                snapshot = &mut corroborate => {
+                    let binding_matches = snapshot.ok().flatten().is_some_and(|snapshot| {
+                        snapshot.generation == query.planning_generation
+                            && PlanningBinding::bounded_source_digest(&snapshot)
+                                == Some(query.planning_source_digest)
+                    });
+                    let mut offer = base.await;
+                    if binding_matches && offer.eligible && offer.encoder == "software" {
+                        offer.finite_service = state.cluster.clock()
+                            .capture_continuous().ok()
+                            .zip(runtime.finite_placement_hint(request_digest))
+                            .and_then(|(clock, sample)| finite_service_evidence(request_digest, sample, &clock));
+                    }
+                    offer
+                }
+                offer = &mut base => offer,
+            };
+        }
+    }
+    base_local_offer(state, request).await
+}
+
+#[cfg(target_os = "linux")]
+fn finite_service_evidence(
+    request_digest: [u8; 32],
+    sample: plurx_core::resource_history::FinitePlacementHint,
+    clock: &plurx_core::cluster::clock::ContinuousClockCapture,
+) -> Option<FiniteServiceEvidence> {
+    let elapsed_ns_per_unit = u64::try_from(sample.elapsed_per_unit.as_nanos()).ok()?;
+    let sample_age_upper_ms =
+        u32::try_from(sample.sample_age.as_nanos().div_ceil(1_000_000)).ok()?;
+    let remaining_freshness_ms = u32::try_from(sample.remaining_freshness.as_millis()).ok()?;
+    FiniteServiceEvidence {
+        request_digest,
+        observed_recipe: sample.recipe,
+        incumbent_mix: sample.incumbents,
+        elapsed_ns_per_unit,
+        cpu_ns_per_unit: sample.cpu_ns_per_unit,
+        completed_units: sample.completed_units,
+        sample_age_upper_ms,
+        remaining_freshness_ms,
+    }
+    .age_at(request_digest, clock)
+}
+
+async fn base_local_offer(state: &AppState, request: &MediaOfferRequest) -> MediaOffer {
+    let io_pressure = MediaIoPressure::local();
+    let egress_pressure = io_pressure.compatibility_egress_pressure();
     let base = || MediaOffer {
         node_id: state.node_id.clone(),
         request_fingerprint: request.request_fingerprint.clone(),
@@ -2384,14 +3610,17 @@ pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -
         source_likely_readable: false,
         scratch_bytes_required: request.scratch_bytes_required,
         scratch_bytes_free: 0,
-        source_io_pressure: PressureBand::Idle,
-        egress_pressure: PressureBand::Idle,
+        source_io_pressure: io_pressure.source_pressure(),
+        egress_pressure,
+        io_pressure: Some(io_pressure),
         method: MediaDeliveryMethod::Transcode,
         encoder: String::new(),
         pipeline: String::new(),
         free_hardware_slots: 0,
         free_software_threads: 0,
         recent_speed: None,
+        initial_hardware_vod: false,
+        finite_service: None,
     };
     if !request.is_valid() {
         return MediaOffer {
@@ -2468,25 +3697,32 @@ pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -
         .await
     {
         Ok(probe) => {
-            let source_io_pressure =
-                count_pressure(probe.active_sessions, probe.session_pressure_limit);
-            let egress_pressure = source_io_pressure;
             let scratch_ok = probe.scratch_bytes_free >= request.scratch_bytes_required;
+            // A split copy reuses its shared video, which the live-transcode
+            // plan for one soundtrack cannot describe.
+            let cache_hit = if request.split_copy() {
+                state.transcode.vod_holds_split_video(&file).await
+            } else {
+                probe.cache_hit
+            };
             let capability_ok = probe.decoder_supported
                 && probe.target_supported
-                && request.output_contract == "hls-mpegts-v1";
+                && (request.output_contract == OFFER_MUXED || request.split_copy());
             let pressure_ok = !matches!(egress_pressure, PressureBand::Unavailable);
+            // A held muxed output needs neither source nor scratch. A held
+            // split video still needs both: its soundtracks are encoded here.
+            let reuse_suffices = cache_hit && !request.split_copy();
             let eligible = capability_ok
                 && pressure_ok
-                && (probe.cache_hit || (source_likely_readable && scratch_ok));
+                && (reuse_suffices || (source_likely_readable && scratch_ok));
             let refusal_code = (!eligible).then(|| {
                 if !capability_ok {
                     "incapable"
                 } else if !pressure_ok {
                     "egress_saturated"
-                } else if !source_likely_readable && !probe.cache_hit {
+                } else if !source_likely_readable && !reuse_suffices {
                     "source_unverified"
-                } else if !scratch_ok && !probe.cache_hit {
+                } else if !scratch_ok && !reuse_suffices {
                     "scratch_full"
                 } else {
                     "temporarily_busy"
@@ -2496,11 +3732,13 @@ pub(crate) async fn local_offer(state: &AppState, request: &MediaOfferRequest) -
             MediaOffer {
                 eligible,
                 refusal_code,
-                cache_hit: probe.cache_hit,
+                cache_hit,
                 source_likely_readable,
                 scratch_bytes_free: probe.scratch_bytes_free,
-                source_io_pressure,
-                egress_pressure,
+                initial_hardware_vod: cfg!(target_os = "linux")
+                    && eligible
+                    && probe.encoder != "software"
+                    && (probe.free_hardware_slots > 0 || probe.cache_hit),
                 encoder: probe.encoder,
                 pipeline: probe.pipeline,
                 free_hardware_slots: bounded_u32(probe.free_hardware_slots),
@@ -2642,10 +3880,19 @@ fn rank_offers(
     snapshots: &HashMap<String, MediaNodeSnapshot>,
     fingerprint: &str,
     local_node_id: &str,
+    shared_source_pressure: SourcePlacementPressure,
 ) {
+    let common_source_held = shared_source_pressure != SourcePlacementPressure::Unknown;
     offers.sort_by(|left, right| {
-        compare_offer(right, left, snapshots, fingerprint, local_node_id)
-            .then_with(|| left.node_id.cmp(&right.node_id))
+        compare_offer(
+            right,
+            left,
+            snapshots,
+            fingerprint,
+            local_node_id,
+            common_source_held,
+        )
+        .then_with(|| left.node_id.cmp(&right.node_id))
     });
 }
 
@@ -2655,6 +3902,7 @@ fn compare_offer(
     snapshots: &HashMap<String, MediaNodeSnapshot>,
     fingerprint: &str,
     local_node_id: &str,
+    common_source_held: bool,
 ) -> Ordering {
     let left_snapshot = snapshots.get(&left.node_id);
     let right_snapshot = snapshots.get(&right.node_id);
@@ -2664,8 +3912,13 @@ fn compare_offer(
         .cmp(&right.eligible)
         .then_with(|| left.cache_hit.cmp(&right.cache_hit))
         .then_with(|| left_can_start.cmp(&right_can_start))
-        .then_with(|| pressure_score(left).cmp(&pressure_score(right)))
         .then_with(|| {
+            pressure_score(left, common_source_held).cmp(&pressure_score(right, common_source_held))
+        })
+        .then_with(|| {
+            if common_source_held {
+                return Ordering::Equal;
+            }
             match (
                 left_snapshot.and_then(|node| node.io.storage_read_micros),
                 right_snapshot.and_then(|node| node.io.storage_read_micros),
@@ -2676,7 +3929,29 @@ fn compare_offer(
                 (None, None) => Ordering::Equal,
             }
         })
-        .then_with(|| compare_speed(left.recent_speed, right.recent_speed))
+        .then_with(|| {
+            let measured = |offer: &MediaOffer| {
+                offer.finite_service.map(|evidence| {
+                    (
+                        std::cmp::Reverse(if common_source_held {
+                            0
+                        } else {
+                            evidence.elapsed_ns_per_unit
+                        }),
+                        std::cmp::Reverse(evidence.cpu_ns_per_unit),
+                        evidence.completed_units,
+                    )
+                })
+            };
+            measured(left).cmp(&measured(right))
+        })
+        .then_with(|| {
+            if common_source_held {
+                Ordering::Equal
+            } else {
+                compare_speed(left.recent_speed, right.recent_speed)
+            }
+        })
         .then_with(|| compare_spare(left, right, left_snapshot, right_snapshot))
         .then_with(|| {
             rendezvous(fingerprint, &left.node_id).cmp(&rendezvous(fingerprint, &right.node_id))
@@ -2690,10 +3965,16 @@ fn can_start_now(offer: &MediaOffer, snapshot: Option<&MediaNodeSnapshot>) -> bo
             && snapshot.is_none_or(|snapshot| !snapshot.background_active)
 }
 
-fn pressure_score(offer: &MediaOffer) -> (u8, u8, u8) {
+fn pressure_score(offer: &MediaOffer, common_source_held: bool) -> (u8, u8, u8) {
     (
         capacity_pressure(offer.scratch_bytes_free, offer.scratch_bytes_required).preference(),
-        offer.source_io_pressure.preference(),
+        // A quieter worker's read-job semaphore cannot clear the same
+        // requested source's shared constraint.
+        if common_source_held {
+            0
+        } else {
+            offer.source_io_pressure.preference()
+        },
         offer.egress_pressure.preference(),
     )
 }
@@ -2780,18 +4061,6 @@ fn capacity_pressure(free: u64, target: u64) -> PressureBand {
     }
 }
 
-fn count_pressure(used: usize, limit: usize) -> PressureBand {
-    if limit == 0 || used >= limit {
-        PressureBand::Unavailable
-    } else if used.saturating_mul(4) >= limit.saturating_mul(3) {
-        PressureBand::High
-    } else if used.saturating_mul(2) >= limit {
-        PressureBand::Moderate
-    } else {
-        PressureBand::Idle
-    }
-}
-
 fn bounded_u32(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -2814,6 +4083,311 @@ mod tests {
     use plurx_core::domain::{AudioStream, SubtitleStream};
     use tokio::sync::mpsc;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn original_continuous_create_grant_keeps_activation_and_decreases_after_receipt_delay() {
+        let clock = std::sync::Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(false));
+        let budget = CreateStartupBudget::new_with_clock(1_000, &clock);
+        let original_deadline = budget.deadline;
+        budget
+            .scope(async {
+                let first = create_remote_grant_ms(original_deadline)
+                    .expect("actual healthy original budget");
+                assert!(first <= 750 && first > 0);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let second = create_remote_grant_ms(original_deadline)
+                    .expect("same original budget after actual delay");
+                assert!(second < first);
+                assert_eq!(
+                    CREATE_STARTUP_BUDGET.with(|original| original.deadline),
+                    original_deadline
+                );
+                assert!(create_remote_grant_ms(tokio::time::Instant::now()).is_none());
+            })
+            .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn unknown_original_continuous_clock_cannot_mint_cross_node_grant() {
+        let clock = std::sync::Arc::new(plurx_core::cluster::clock::ClusterClockGuard::new(true));
+        assert!(
+            !clock.is_enforced(),
+            "operator advisory mode cannot grant elapsed-time authority"
+        );
+        let budget = CreateStartupBudget::new_with_clock(1_000, &clock);
+        budget
+            .scope(async {
+                assert!(
+                    create_preparation_deadline().expect("actual local scheduling budget")
+                        > tokio::time::Instant::now()
+                );
+                // The ingress capture is local evidence: a local attempt still
+                // carries its cutoff; only the cross-node grant is refused.
+                let local = create_continuous_entry_deadline()
+                    .expect("local continuous cutoff without cluster evidence");
+                local
+                    .entry_remaining()
+                    .expect("local entry needs no cluster evidence");
+                assert!(create_remote_grant_ms(budget.deadline).is_none());
+            })
+            .await;
+    }
+
+    fn catalogue_request() -> QualityCatalogRequest {
+        QualityCatalogRequest {
+            audio_claim: None,
+            audio_delivery: None,
+            copy_contract: None,
+            file_id: 1,
+            source_size: 10,
+            source_mtime: 1,
+            caps: serde_json::from_value(serde_json::json!({
+                "v": 2, "video": [{"codec": "h264", "present": ["sdr"]}]
+            }))
+            .expect("bounded client caps"),
+            audio_index: Some(1),
+            audio_offset_ms: 0,
+            subtitle_burn: None,
+            presentation: crate::transcode::Presentation::Vod,
+        }
+    }
+
+    fn catalogue_answer(binding: &PlanningBinding) -> QualityCatalogResult {
+        use plurx_core::playback::candidate::{CandidateId, CandidateRoute, QualityCandidate};
+        let recipe_digest = [7; 32];
+        QualityCatalogResult {
+            complete: true,
+            authority_refused: false,
+            causes: Vec::new(),
+            local_measurements: None,
+            candidates: vec![WorkerQualityCandidate {
+                node_id: "worker".into(),
+                binding: Some(binding.clone()),
+                partial: false,
+                dispatch_supported: true,
+                candidate: QualityCandidate {
+                    id: CandidateId::for_recipe_digest(recipe_digest),
+                    recipe_digest,
+                    route: CandidateRoute::Remux,
+                    planned_codec: None,
+                    processed_dv: false,
+                    normalized_geometry: true,
+                    width: 1280,
+                    height: 720,
+                    target_height: 720,
+                    average_bps: Some(1000),
+                    peak_bps: None,
+                    grade: plurx_core::transcode::OutputGrade::Sdr,
+                    decoder_compatible: true,
+                    complete_cache: false,
+                    sustainable: true,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn catalogue_snapshots_never_cross_request_source_endpoint_or_advertisement_scope() {
+        let now = tokio::time::Instant::now();
+        let request = catalogue_request();
+        let binding = PlanningBinding {
+            generation: 1,
+            source_digest: "a".repeat(64),
+        };
+        let peer = ActivityPeer {
+            node_id: "worker".into(),
+            raft_id: 2,
+            http_base: Some("http://worker:9080".into()),
+            reachable: true,
+        };
+        let advertised = CachedSnapshot {
+            snapshot: snapshot("worker", &["h264"], 1080),
+            expires_at: now + SNAPSHOT_EXPIRY,
+        };
+        let scope = |query: &QualityCatalogRequest,
+                     binding: &PlanningBinding,
+                     peer: &ActivityPeer,
+                     advertised: &CachedSnapshot| {
+            catalogue_snapshot_scope(query, binding, peer, advertised, now).map(|s| s.0)
+        };
+        let original = scope(&request, &binding, &peer, &advertised).expect("current scope");
+        let mut variants = Vec::new();
+        let mut query = request.clone();
+        query.source_mtime += 1;
+        variants.push(query);
+        let mut query = request.clone();
+        query.audio_index = Some(2);
+        variants.push(query);
+        let mut query = request.clone();
+        query.audio_offset_ms = 10;
+        variants.push(query);
+        let mut query = request.clone();
+        query.subtitle_burn = Some(3);
+        variants.push(query);
+        let mut query = request.clone();
+        query.copy_contract = Some((true, false, false));
+        variants.push(query);
+        for query in variants {
+            assert_ne!(scope(&query, &binding, &peer, &advertised), Some(original));
+        }
+        let mut changed_binding = binding.clone();
+        changed_binding.generation += 1;
+        assert_ne!(
+            scope(&request, &changed_binding, &peer, &advertised),
+            Some(original)
+        );
+        let mut changed_binding = binding.clone();
+        changed_binding.source_digest = "b".repeat(64);
+        assert_ne!(
+            scope(&request, &changed_binding, &peer, &advertised),
+            Some(original)
+        );
+        let mut moved = peer.clone();
+        moved.http_base = Some("http://replacement:9080".into());
+        assert_ne!(
+            scope(&request, &binding, &moved, &advertised),
+            Some(original)
+        );
+        let mut replaced = advertised.clone();
+        replaced.snapshot.build = "replacement".into();
+        assert_ne!(scope(&request, &binding, &peer, &replaced), Some(original));
+        moved.reachable = false;
+        assert!(scope(&request, &binding, &moved, &advertised).is_none());
+        replaced.snapshot.protocol_version -= 1;
+        assert!(scope(&request, &binding, &peer, &replaced).is_none());
+        assert!(catalogue_snapshot_scope(
+            &request,
+            &binding,
+            &peer,
+            &advertised,
+            advertised.expires_at
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn catalogue_snapshots_refuse_partial_failed_unbound_and_changed_recipe_answers() {
+        let now = tokio::time::Instant::now();
+        let binding = PlanningBinding {
+            generation: 1,
+            source_digest: "a".repeat(64),
+        };
+        let good = catalogue_answer(&binding);
+        let mut invalid = Vec::new();
+        let mut row = good.clone();
+        row.complete = false;
+        invalid.push(row);
+        let mut row = good.clone();
+        row.authority_refused = true;
+        invalid.push(row);
+        let mut row = good.clone();
+        row.causes.push(CatalogCause::StaleSource);
+        invalid.push(row);
+        let mut row = good.clone();
+        row.candidates[0].partial = true;
+        invalid.push(row);
+        let mut row = good.clone();
+        row.candidates[0].binding = None;
+        invalid.push(row);
+        let mut row = good.clone();
+        row.candidates[0]
+            .binding
+            .as_mut()
+            .expect("catalogue fixture carries its original planning binding")
+            .generation += 1;
+        invalid.push(row);
+        let mut row = good.clone();
+        row.candidates[0].candidate.recipe_digest = [8; 32];
+        invalid.push(row);
+        for answer in invalid {
+            let mut held = CatalogueSnapshots::default();
+            held.insert([1; 32], now + SNAPSHOT_INTERVAL, &binding, &answer, now);
+            assert!(held.get(&[1; 32], now).is_none());
+        }
+        let mut held = CatalogueSnapshots::default();
+        held.insert([1; 32], now + SNAPSHOT_INTERVAL, &binding, &good, now);
+        let answer = held.get(&[1; 32], now).expect("complete bound description");
+        assert_eq!(
+            answer.candidates[0].candidate.id,
+            good.candidates[0].candidate.id
+        );
+        assert_eq!(answer.candidates[0].binding, good.candidates[0].binding);
+        assert!(held.get(&[1; 32], now + SNAPSHOT_INTERVAL).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn warm_catalogue_observations_skip_peer_work_and_expiry_reenters_it() {
+        let pool = MediaPool::new(
+            crate::cluster::test_calls(MembershipManager::unavailable()),
+            crate::cluster::Directory::new(MembershipManager::unavailable()),
+        );
+        let binding = PlanningBinding {
+            generation: 1,
+            source_digest: "a".repeat(64),
+        };
+        let answer = catalogue_answer(&binding);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let scope = Some(([1; 32], started + SNAPSHOT_EXPIRY));
+        for expected_calls in [1, 1] {
+            let observed = pool
+                .catalogue_observation(scope, Some(&binding), started, async {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    answer.clone()
+                })
+                .await;
+            assert_eq!(
+                observed.candidates[0].candidate.id,
+                answer.candidates[0].candidate.id
+            );
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::Relaxed),
+                expected_calls
+            );
+        }
+        tokio::time::advance(SNAPSHOT_INTERVAL).await;
+        pool.catalogue_observation(scope, Some(&binding), tokio::time::Instant::now(), async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            answer.clone()
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        pool.catalogue_observation(None, Some(&binding), tokio::time::Instant::now(), async {
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            answer
+        })
+        .await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn catalogue_snapshot_storage_stays_bounded_and_never_renews_on_read() {
+        let now = tokio::time::Instant::now();
+        let binding = PlanningBinding {
+            generation: 1,
+            source_digest: "a".repeat(64),
+        };
+        let good = catalogue_answer(&binding);
+        let mut held = CatalogueSnapshots::default();
+        for index in 0..=MAX_CATALOGUE_SNAPSHOTS {
+            held.insert(
+                [index as u8; 32],
+                now + SNAPSHOT_INTERVAL,
+                &binding,
+                &good,
+                now + Duration::from_millis(index as u64),
+            );
+            assert!(held.entries.len() <= MAX_CATALOGUE_SNAPSHOTS);
+        }
+        assert!(held.get(&[0; 32], now).is_none());
+        let key = [MAX_CATALOGUE_SNAPSHOTS as u8; 32];
+        assert!(held
+            .get(&key, now + SNAPSHOT_INTERVAL - Duration::from_millis(1))
+            .is_some());
+        assert!(held.get(&key, now + SNAPSHOT_INTERVAL).is_none());
+    }
+
     #[tokio::test]
     async fn retained_receipt_receiver_requires_fresh_actual_peer_advertisement() {
         let pool = MediaPool::new(
@@ -2821,13 +4395,18 @@ mod tests {
             crate::cluster::Directory::new(MembershipManager::unavailable()),
         );
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
         let legacy = snapshot("worker", &["h264"], 1080);
         let mut wire = serde_json::to_value(&legacy).expect("snapshot");
         wire.as_object_mut()
             .expect("snapshot object")
             .remove("retained_output_receipts");
+        wire.as_object_mut()
+            .expect("snapshot object")
+            .remove("remote_processed_upgrades");
         let restored: MediaNodeSnapshot = serde_json::from_value(wire).expect("old advertisement");
         assert!(!restored.retained_output_receipts);
+        assert_eq!(restored.adaptive_worker_quote, None);
         let now = tokio::time::Instant::now();
         pool.snapshots.write().await.insert(
             "worker".to_owned(),
@@ -2837,14 +4416,15 @@ mod tests {
             },
         );
         assert!(!pool.retained_output_receiver("worker").await);
-        pool.snapshots
-            .write()
-            .await
-            .get_mut("worker")
-            .expect("cached peer")
-            .snapshot
-            .retained_output_receipts = true;
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
+        {
+            let mut snapshots = pool.snapshots.write().await;
+            let cached = snapshots.get_mut("worker").expect("cached peer");
+            cached.snapshot.retained_output_receipts = true;
+            cached.snapshot.remote_processed_upgrades = true;
+        }
         assert!(pool.retained_output_receiver("worker").await);
+        assert!(pool.remote_processed_upgrade_receiver("worker").await);
         pool.snapshots
             .write()
             .await
@@ -2852,17 +4432,20 @@ mod tests {
             .expect("cached peer")
             .expires_at = now - Duration::from_secs(1);
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
         let mut snapshots = pool.snapshots.write().await;
         let cached = snapshots.get_mut("worker").expect("cached peer");
         cached.expires_at = now + Duration::from_secs(15);
         cached.snapshot.protocol_version = PROTOCOL_VERSION - 1;
         drop(snapshots);
         assert!(!pool.retained_output_receiver("worker").await);
+        assert!(!pool.remote_processed_upgrade_receiver("worker").await);
     }
 
     fn snapshot(node: &str, decoders: &[&str], max_height: i64) -> MediaNodeSnapshot {
         MediaNodeSnapshot {
             retained_output_receipts: false,
+            remote_processed_upgrades: false,
             prepared_output_capture: false,
             node_id: node.to_owned(),
             observed_at_unix_ms: unix_ms(),
@@ -2882,12 +4465,50 @@ mod tests {
             scratch_pressure: PressureBand::Idle,
             source_io_pressure: PressureBand::Idle,
             egress_pressure: PressureBand::Idle,
+            io_pressure: None,
             live_waiting: false,
             background_active: false,
             io: MediaIoObservation::default(),
             live_tv_processing: false,
             live_tv_resource_processing: true,
+            adaptive_worker_quote: None,
+            adaptive_source_scope: false,
+            adaptive_fel_prepare: false,
+            adaptive_fel_stage: false,
+            adaptive_fel_stage_retry: false,
         }
+    }
+
+    #[test]
+    fn adaptive_worker_quote_requires_version_one_and_non_nil_owner() {
+        let valid = AdaptiveWorkerQuote {
+            version: 1,
+            owner_id: uuid::Uuid::new_v4(),
+            serving_generation: 0,
+        };
+        assert!(valid.valid());
+
+        let unsupported = AdaptiveWorkerQuote {
+            version: 2,
+            ..valid.clone()
+        };
+        assert!(!unsupported.valid());
+        let nil_owner = AdaptiveWorkerQuote {
+            owner_id: uuid::Uuid::nil(),
+            ..valid
+        };
+        assert!(!nil_owner.valid());
+    }
+
+    #[test]
+    fn adaptive_worker_quote_wire_rejects_unknown_fields() {
+        let wire = serde_json::json!({
+            "version": 1,
+            "owner_id": uuid::Uuid::new_v4(),
+            "serving_generation": 0,
+            "capacity_permit": true
+        });
+        assert!(serde_json::from_value::<AdaptiveWorkerQuote>(wire).is_err());
     }
 
     #[test]
@@ -2946,6 +4567,256 @@ mod tests {
         // Outside any create the free function is a no-op.
         mark_create_phase("outside");
         assert!(!budget.phases().contains("outside"));
+    }
+
+    #[tokio::test]
+    async fn fresh_same_protocol_peer_quote_is_offered_and_stale_or_old_protocol_quote_is_not() {
+        let state = crate::http::internal_media_sessions::output_capture_test_state();
+        let peer = "peer-with-causal-grant-path";
+        let quote = AdaptiveWorkerQuote {
+            version: 1,
+            owner_id: uuid::Uuid::new_v4(),
+            serving_generation: 7,
+        };
+        let mut observed = snapshot(peer, &["h264"], 1080);
+        observed.adaptive_worker_quote = Some(quote.clone());
+        assert!(snapshot_is_bounded(&observed, peer));
+        state.media_pool.cache_snapshot_for_test(observed).await;
+        // Identity only: the deadline evidence arrives with the causal grant.
+        assert_eq!(
+            state.media_pool.adaptive_worker_quote(&state, peer).await,
+            Some(quote.clone())
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            !state
+                .media_pool
+                .adaptive_source_scope_supported(&state.node_id, peer, &quote)
+                .await
+        );
+        let set = |edit: fn(&mut CachedSnapshot)| {
+            let pool = std::sync::Arc::clone(&state.media_pool);
+            async move {
+                edit(
+                    pool.snapshots
+                        .write()
+                        .await
+                        .get_mut(peer)
+                        .expect("cached peer"),
+                );
+            }
+        };
+        set(|cached| cached.snapshot.adaptive_source_scope = true).await;
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                state
+                    .media_pool
+                    .adaptive_source_scope_supported(&state.node_id, peer, &quote)
+                    .await
+            );
+            let restarted = AdaptiveWorkerQuote {
+                serving_generation: quote.serving_generation + 1,
+                ..quote.clone()
+            };
+            assert!(
+                !state
+                    .media_pool
+                    .adaptive_source_scope_supported(&state.node_id, peer, &restarted)
+                    .await
+            );
+        }
+        set(|cached| cached.snapshot.protocol_version = PROTOCOL_VERSION - 1).await;
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, peer)
+            .await
+            .is_none());
+        set(|cached| cached.snapshot.protocol_version = PROTOCOL_VERSION).await;
+        set(|cached| {
+            cached.snapshot.adaptive_worker_quote = Some(AdaptiveWorkerQuote {
+                version: 1,
+                owner_id: uuid::Uuid::nil(),
+                serving_generation: 7,
+            })
+        })
+        .await;
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, peer)
+            .await
+            .is_none());
+        set(|cached| {
+            cached.snapshot.adaptive_worker_quote = Some(AdaptiveWorkerQuote {
+                version: 1,
+                owner_id: uuid::Uuid::from_u128(1),
+                serving_generation: 7,
+            })
+        })
+        .await;
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, peer)
+            .await
+            .is_some());
+        set(|cached| cached.expires_at = tokio::time::Instant::now() - Duration::from_secs(1))
+            .await;
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, peer)
+            .await
+            .is_none());
+        assert!(state
+            .media_pool
+            .adaptive_worker_quote(&state, "never-advertised")
+            .await
+            .is_none());
+        state.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::async_yields_async,
+        reason = "The create scope returns the original worker handle so the test joins that SAME task."
+    )]
+    async fn owned_create_worker_keeps_original_prepare_cutoff_after_ingress_scope() {
+        let budget = CreateStartupBudget::new(1_000);
+        let original = budget.deadline - CREATE_ACTIVATION_ALLOWANCE;
+        let (entered, entry) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let worker = budget
+            .scope(async {
+                // The production wrapper owns its original budget past the
+                // ingress scope. Retain and positively join that SAME task.
+                spawn_create_worker(async move {
+                    entered
+                        .send(create_preparation_deadline())
+                        .expect("entry receiver");
+                    released.await.expect("original worker release");
+                    let first = create_preparation_deadline();
+                    tokio::task::yield_now().await;
+                    let retry = create_preparation_deadline();
+                    (first, retry, create_stage_deadline(Duration::from_secs(50)))
+                })
+            })
+            .await;
+        assert_eq!(
+            entry.await.expect("actual original worker entry"),
+            Some(original)
+        );
+        assert!(create_preparation_deadline().is_none());
+        release
+            .send(())
+            .expect("same original worker remains owned");
+        let (first, retry, stage) = worker.await.expect("original worker positively joined");
+        assert_eq!(first, Some(original));
+        assert_eq!(retry, first);
+        assert_eq!(stage, original);
+    }
+
+    fn offer_request_for_original_budget_test() -> MediaOfferRequest {
+        let mut request = MediaOfferRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_fingerprint: String::new(),
+            file_id: 1,
+            source_size: 1,
+            source_mtime: 1,
+            decoder: "h264".into(),
+            target_height: 720,
+            start_millis: 0,
+            audio_index: None,
+            subtitle_index: None,
+            hdr10: false,
+            output_contract: "hls-mpegts-v1".into(),
+            scratch_bytes_required: 1,
+            finite_service: None,
+        };
+        request.request_fingerprint = request.fingerprint();
+        assert!(request.is_valid());
+        request
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expired_original_offer_cutoff_reports_zero_budget_and_no_candidate() {
+        let state = crate::http::internal_media_sessions::output_capture_test_state();
+        let request = offer_request_for_original_budget_test();
+        let budget = CreateStartupBudget::new(10_000);
+        let original = budget.deadline - CREATE_ACTIVATION_ALLOWANCE;
+        let offers = budget
+            .scope(async {
+                tokio::time::advance(Duration::from_millis(9_800)).await;
+                assert!(tokio::time::Instant::now() > original);
+                assert!(tokio::time::Instant::now() < budget.deadline);
+                state.media_pool.offers(&state, request).await
+            })
+            .await;
+        assert_eq!(
+            offers.budget_ms, 0,
+            "expired placement cannot advertise a fresh200ms budget"
+        );
+        assert!(offers.offers.is_empty());
+        assert!(offers.selected_node_id.is_none());
+        assert!(
+            tokio::time::Instant::now() < budget.deadline,
+            "original activation time remains"
+        );
+        state.shutdown.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contended_offer_snapshot_stage_keeps_original_activation_allowance() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let state = crate::http::internal_media_sessions::output_capture_test_state();
+        let competing = state.media_pool.snapshots.write().await;
+        let budget = CreateStartupBudget::new(1_000);
+        budget
+            .scope(async {
+                tokio::time::advance(Duration::from_millis(600)).await;
+                let request = offer_request_for_original_budget_test();
+                let mut original = Box::pin(state.media_pool.offers(&state, request));
+                std::future::poll_fn(|cx| {
+                    assert!(
+                        matches!(original.as_mut().poll(cx), Poll::Pending),
+                        "the real original offer waits on its contended snapshot stage"
+                    );
+                    Poll::Ready(())
+                })
+                .await;
+                tokio::time::advance(Duration::from_millis(150)).await;
+                let result =
+                    tokio::time::timeout_at(budget.deadline - Duration::from_millis(1), original)
+                        .await
+                        .expect("snapshot contention cannot consume activation allowance");
+                assert_eq!(result.budget_ms, 0);
+                assert!(result.offers.is_empty());
+                assert!(result.selected_node_id.is_none());
+                assert!(tokio::time::Instant::now() < budget.deadline);
+                assert!(
+                    state.media_pool.snapshots.try_read().is_err(),
+                    "the same competing writer is still held, not artificially released"
+                );
+            })
+            .await;
+        drop(competing);
+        state.shutdown.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn original_prepare_cutoff_never_spends_activation_or_renews_after_expiry() {
+        let budget = CreateStartupBudget::new(10_000);
+        let original = budget.deadline - CREATE_ACTIVATION_ALLOWANCE;
+        budget
+            .scope(async {
+                assert_eq!(create_preparation_deadline(), Some(original));
+                tokio::time::advance(Duration::from_millis(9_800)).await;
+                assert_eq!(create_preparation_deadline(), Some(original));
+                assert!(original < tokio::time::Instant::now());
+                assert_eq!(create_stage_deadline(OFFER_DEADLINE), original);
+                assert!(budget.deadline > tokio::time::Instant::now());
+            })
+            .await;
     }
 
     #[tokio::test]
@@ -3170,12 +5041,15 @@ mod tests {
             scratch_bytes_free: 1_000,
             source_io_pressure: PressureBand::Idle,
             egress_pressure: PressureBand::Idle,
+            io_pressure: None,
             method: MediaDeliveryMethod::Transcode,
             encoder: "software".to_owned(),
             pipeline: "cpu".to_owned(),
             free_hardware_slots: 0,
             free_software_threads: 4,
             recent_speed: Some(2.0),
+            initial_hardware_vod: false,
+            finite_service: None,
         }
     }
 
@@ -3218,6 +5092,88 @@ mod tests {
         }
     }
 
+    /// The P49 canary: a split copy of one title placed by its selected
+    /// soundtrack (audio 0 on one node, audio 1 on another) packaged the same
+    /// audio-free video twice. A split copy offer names only its video.
+    #[test]
+    fn split_copy_offer_places_every_soundtrack_and_start_by_its_video() {
+        let file = media_file_with_tracks();
+        let split = |audio, start| {
+            MediaOfferRequest::new(&file, 1080, start, audio, None, false, true)
+                .expect("split offer")
+        };
+        let first = split(Some(4), 0);
+        assert_eq!(first.output_contract, OFFER_SPLIT_COPY);
+        assert_eq!(
+            first.audio_index, None,
+            "the soundtrack is not part of the offer"
+        );
+        assert!(first.is_valid());
+        assert_eq!(
+            first.request_fingerprint,
+            split(Some(9), 0).request_fingerprint
+        );
+        assert_eq!(
+            first.request_fingerprint,
+            split(None, 0).request_fingerprint
+        );
+        // Another start position is another request, but the same placement.
+        let later = split(Some(4), 600);
+        assert_ne!(first.request_fingerprint, later.request_fingerprint);
+        assert_eq!(first.placement_key(), later.placement_key());
+
+        let muxed = |audio| {
+            MediaOfferRequest::new(&file, 1080, 0, audio, None, false, false).expect("muxed offer")
+        };
+        assert_eq!(muxed(Some(4)).output_contract, OFFER_MUXED);
+        assert_ne!(
+            muxed(Some(4)).request_fingerprint,
+            muxed(None).request_fingerprint,
+            "a muxed transcode still differs per soundtrack"
+        );
+        assert_eq!(
+            muxed(Some(4)).placement_key(),
+            muxed(Some(4)).request_fingerprint
+        );
+        assert_ne!(muxed(None).placement_key(), first.placement_key());
+
+        // A forged split offer that names a soundtrack or a burn is refused.
+        let mut forged = first.clone();
+        forged.audio_index = Some(4);
+        forged.request_fingerprint = forged.fingerprint();
+        assert!(!forged.is_valid());
+        let mut forged = first.clone();
+        forged.subtitle_index = Some(7);
+        forged.request_fingerprint = forged.fingerprint();
+        assert!(!forged.is_valid());
+        let mut unknown = first;
+        unknown.output_contract = "hls-split-fmp4-v2".to_owned();
+        unknown.request_fingerprint = unknown.fingerprint();
+        assert!(!unknown.is_valid());
+
+        // Rendezvous over the placement key orders peers identically for
+        // every soundtrack of the split copy.
+        let nodes = ["peer-a", "peer-b", "peer-c", "peer-d"];
+        let order = |key: &str| {
+            let mut offers: Vec<_> = nodes.iter().map(|node| offer(node)).collect();
+            rank_offers(
+                &mut offers,
+                &HashMap::new(),
+                key,
+                "elsewhere",
+                SourcePlacementPressure::Unknown,
+            );
+            offers
+                .into_iter()
+                .map(|offer| offer.node_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&split(Some(4), 0).placement_key()),
+            order(&split(Some(9), 1_000).placement_key())
+        );
+    }
+
     #[test]
     fn snapshot_bounds_reject_wrong_identity_and_protocol() {
         let accepted = snapshot("peer-a", &["hevc"], 1080);
@@ -3227,6 +5183,8 @@ mod tests {
         let mut incompatible = accepted;
         incompatible.protocol_version = PROTOCOL_VERSION.saturating_add(1);
         assert!(!snapshot_is_bounded(&incompatible, "peer-a"));
+        incompatible.protocol_version = PROTOCOL_VERSION - 1;
+        assert_eq!(placement_refusal(&incompatible), Some("protocol_mismatch"));
     }
 
     /// The rollout answer as behaviour, on the facts one voter snapshot
@@ -3337,6 +5295,44 @@ mod tests {
     }
 
     #[test]
+    fn scoped_io_pressure_preserves_legacy_wire_bands() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyBand {
+            Idle,
+            Moderate,
+            High,
+            Unavailable,
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyPressureFields {
+            source_io_pressure: LegacyBand,
+            egress_pressure: LegacyBand,
+        }
+
+        let mut offer = offer("worker");
+        let old_payload = serde_json::to_value(&offer).expect("legacy-shaped offer");
+        assert!(old_payload.get("io_pressure").is_none());
+        let received: MediaOffer = serde_json::from_value(old_payload).expect("accepted old offer");
+        assert!(received.io_pressure.is_none());
+
+        let pressure = MediaIoPressure {
+            source_read_jobs_in_use: 8,
+            source_read_job_limit: 8,
+            egress_pressure: None,
+        };
+        offer.io_pressure = Some(pressure);
+        offer.source_io_pressure = pressure.source_pressure();
+        offer.egress_pressure = pressure.compatibility_egress_pressure();
+        let payload = serde_json::to_value(&offer).expect("new offer");
+        assert!(payload["io_pressure"]["egress_pressure"].is_null());
+        let old: LegacyPressureFields = serde_json::from_value(payload).expect("old parser");
+        assert_eq!(old.source_io_pressure, LegacyBand::High);
+        assert_eq!(old.egress_pressure, LegacyBand::Moderate);
+    }
+
+    #[test]
     fn verified_cache_beats_source_and_pressure() {
         let mut cached = offer("cache");
         cached.cache_hit = true;
@@ -3344,7 +5340,13 @@ mod tests {
         cached.source_io_pressure = PressureBand::High;
         let idle = offer("idle");
         let mut offers = vec![idle, cached];
-        rank_offers(&mut offers, &HashMap::new(), &"a".repeat(64), "idle");
+        rank_offers(
+            &mut offers,
+            &HashMap::new(),
+            &"a".repeat(64),
+            "idle",
+            SourcePlacementPressure::Unknown,
+        );
         assert_eq!(offers[0].node_id, "cache");
     }
 
@@ -3359,7 +5361,13 @@ mod tests {
         saturated.eligible = false;
         saturated.egress_pressure = PressureBand::Unavailable;
         let mut offers = vec![saturated, stale, healthy];
-        rank_offers(&mut offers, &HashMap::new(), &"a".repeat(64), "healthy");
+        rank_offers(
+            &mut offers,
+            &HashMap::new(),
+            &"a".repeat(64),
+            "healthy",
+            SourcePlacementPressure::Unknown,
+        );
         assert_eq!(offers[0].node_id, "healthy");
     }
 
@@ -3379,6 +5387,7 @@ mod tests {
             hdr10: false,
             output_contract: "hls-mpegts-v1".to_owned(),
             scratch_bytes_required: 1,
+            finite_service: None,
         };
         assert!(snapshot_can_answer(
             &snapshot("capable", &["hevc"], 1080),
@@ -3412,7 +5421,13 @@ mod tests {
         saturated.egress_pressure = PressureBand::Unavailable;
         saturated.cache_hit = true;
         let mut offers = vec![scratch_full, stale, saturated, healthy];
-        rank_offers(&mut offers, &HashMap::new(), &"a".repeat(64), "healthy");
+        rank_offers(
+            &mut offers,
+            &HashMap::new(),
+            &"a".repeat(64),
+            "healthy",
+            SourcePlacementPressure::Unknown,
+        );
         assert_eq!(offers[0].node_id, "healthy");
     }
 
@@ -3605,6 +5620,88 @@ mod tests {
     }
 
     #[test]
+    fn finite_service_key_binds_the_authenticated_planning_fields() {
+        let mut request = offer_request_for_original_budget_test();
+        let query = FiniteServiceRequest {
+            recipe_inputs: [1; 32],
+            planning_generation: 12,
+            planning_source_digest: [2; 32],
+        };
+        request.finite_service = Some(query.clone());
+        let observed = request
+            .finite_service_key()
+            .expect("the original finite query");
+
+        request.finite_service = Some(FiniteServiceRequest {
+            planning_generation: query.planning_generation + 1,
+            ..query.clone()
+        });
+        let body = serde_json::to_vec(&request).expect("rebound offer JSON");
+        let rebound: MediaOfferRequest = serde_json::from_slice(&body).expect("rebound offer wire");
+        assert!(rebound.is_valid());
+        assert_ne!(rebound.finite_service_key(), Some(observed));
+
+        request.finite_service = Some(FiniteServiceRequest {
+            planning_source_digest: [3; 32],
+            ..query
+        });
+        let body = serde_json::to_vec(&request).expect("rebound offer JSON");
+        let rebound: MediaOfferRequest = serde_json::from_slice(&body).expect("rebound offer wire");
+        assert!(rebound.is_valid());
+        assert_ne!(rebound.finite_service_key(), Some(observed));
+    }
+
+    #[test]
+    fn measured_finite_service_orders_eligible_workers_after_cache_and_capacity() {
+        let mut slow = offer("slow");
+        slow.recent_speed = Some(6.0);
+        slow.finite_service = Some(FiniteServiceEvidence {
+            request_digest: [1; 32],
+            observed_recipe: [2; 32],
+            incumbent_mix: [3; 32],
+            elapsed_ns_per_unit: 2_000_000_000,
+            cpu_ns_per_unit: 1_000_000_000,
+            completed_units: 1,
+            sample_age_upper_ms: 1,
+            remaining_freshness_ms: 14_999,
+        });
+        let mut fast = offer("fast");
+        fast.recent_speed = Some(1.0);
+        fast.finite_service = slow.finite_service.map(|sample| FiniteServiceEvidence {
+            elapsed_ns_per_unit: 1_000_000_000,
+            ..sample
+        });
+        let mut unavailable = offer("unavailable");
+        unavailable.eligible = false;
+        unavailable.finite_service = fast.finite_service;
+        let mut busy = offer("busy");
+        busy.free_software_threads = 0;
+        busy.finite_service = fast.finite_service;
+        let mut cached = offer("cache");
+        cached.cache_hit = true;
+        // An absent field is the original wire shape and remains eligible.
+        let wire = serde_json::to_value(&cached).expect("legacy-compatible offer JSON");
+        assert!(wire.get("finite_service").is_none());
+        let legacy: MediaOffer =
+            serde_json::from_value(wire).expect("legacy-compatible offer parser");
+        assert!(legacy.eligible && legacy.finite_service.is_none());
+
+        let mut candidates = vec![slow, fast, busy, unavailable, legacy];
+        rank_offers(
+            &mut candidates,
+            &HashMap::new(),
+            "request",
+            "slow",
+            SourcePlacementPressure::Unknown,
+        );
+        let order = candidates
+            .iter()
+            .map(|offer| offer.node_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(order, ["cache", "fast", "slow", "busy", "unavailable"]);
+    }
+
+    #[test]
     fn recent_storage_latency_ranks_workers_without_refusing_missing_samples() {
         let mut slow = snapshot("slow", &["h264"], 1080);
         slow.io.storage_read_micros = Some(50_000);
@@ -3612,7 +5709,13 @@ mod tests {
         fast.io.storage_read_micros = Some(1000);
         let snapshots = HashMap::from([("slow".into(), slow), ("fast".into(), fast)]);
         let mut candidates = vec![offer("slow"), offer("fast")];
-        rank_offers(&mut candidates, &snapshots, "request", "slow");
+        rank_offers(
+            &mut candidates,
+            &snapshots,
+            "request",
+            "slow",
+            SourcePlacementPressure::Unknown,
+        );
         assert_eq!(candidates[0].node_id, "fast");
         let unknown = offer("unknown");
         assert!(unknown.eligible);
@@ -3622,6 +5725,51 @@ mod tests {
             &"a".repeat(64),
             unknown.scratch_bytes_required
         ));
+    }
+
+    #[test]
+    fn common_source_pressure_preserves_cache_and_worker_headroom() {
+        let mut roomy = offer("roomy");
+        roomy.free_software_threads = 8;
+        roomy.source_io_pressure = PressureBand::High;
+        roomy.recent_speed = Some(1.0);
+        let mut fast = offer("fast-storage");
+        fast.free_software_threads = 2;
+        fast.recent_speed = Some(6.0);
+        let mut cache = offer("cache");
+        cache.cache_hit = true;
+        let mut slower_disk = snapshot("roomy", &["h264"], 1080);
+        slower_disk.io.storage_read_micros = Some(50_000);
+        let mut faster_disk = snapshot("fast-storage", &["h264"], 1080);
+        faster_disk.io.storage_read_micros = Some(1_000);
+        let snapshots = HashMap::from([
+            ("roomy".into(), slower_disk),
+            ("fast-storage".into(), faster_disk),
+        ]);
+        let mut candidates = vec![roomy, fast, cache];
+        rank_offers(
+            &mut candidates,
+            &snapshots,
+            "same-requested-file",
+            "roomy",
+            SourcePlacementPressure::BackgroundReaderSlotsHeld,
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|offer| offer.node_id.as_str())
+                .collect::<Vec<_>>(),
+            ["cache", "roomy", "fast-storage"]
+        );
+        assert!(candidates.iter().all(|offer| offer.eligible));
+        rank_offers(
+            &mut candidates,
+            &snapshots,
+            "same-requested-file",
+            "roomy",
+            SourcePlacementPressure::Unknown,
+        );
+        assert_eq!(candidates[1].node_id, "fast-storage");
     }
 
     #[tokio::test(start_paused = true)]
@@ -3635,6 +5783,7 @@ mod tests {
             CachedSnapshot {
                 snapshot: MediaNodeSnapshot {
                     retained_output_receipts: false,
+                    remote_processed_upgrades: false,
                     prepared_output_capture: false,
                     node_id: "peer".to_owned(),
                     observed_at_unix_ms: 1,
@@ -3650,11 +5799,17 @@ mod tests {
                     scratch_pressure: PressureBand::Unavailable,
                     source_io_pressure: PressureBand::Unavailable,
                     egress_pressure: PressureBand::Unavailable,
+                    io_pressure: None,
                     live_waiting: false,
                     background_active: false,
                     io: MediaIoObservation::default(),
                     live_tv_processing: false,
                     live_tv_resource_processing: true,
+                    adaptive_worker_quote: None,
+                    adaptive_source_scope: false,
+                    adaptive_fel_prepare: false,
+                    adaptive_fel_stage: false,
+                    adaptive_fel_stage_retry: false,
                 },
                 expires_at: tokio::time::Instant::now() + SNAPSHOT_EXPIRY,
             },

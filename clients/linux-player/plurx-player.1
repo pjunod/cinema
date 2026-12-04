@@ -1,4 +1,4 @@
-.TH PLURX-PLAYER 1 2026-11-17 "plurx-player 0.5.2" "User Commands"
+.TH PLURX-PLAYER 1 2026-12-02 "plurx-player 0.5.10" "User Commands"
 .SH NAME
 plurx-player \- play a plurx title handed over by the plurx web app
 .SH SYNOPSIS
@@ -33,9 +33,8 @@ through its desktop entry.
 It can also be run by hand with such a URL.
 .PP
 It redeems the code for a token scoped to one file, asks the server how to
-deliver the file, plays it in the system mpv in
-.IR /usr/bin/mpv ,
-and keeps the server informed until mpv closes.
+deliver the file, plays it in mpv, and keeps the server informed until mpv
+closes.
 The token is kept in memory only.
 .PP
 Any URL other than exactly
@@ -48,11 +47,13 @@ is refused.
 .SH RENDERER
 The package contains the Python launcher and Cinema Lua controls.
 It depends on the system mpv package and does not ship mpv or libplacebo.
-An executable
+When installed, the Cinema Jellyfin wrapper at
+.I /usr/lib/plurx/cinema-jellyfin/mpv
+runs a compatible system mpv with Cinema's FFmpeg libraries. Otherwise, the player
+uses an executable
 .I /usr/bin/mpv
-is the default, followed by mpv on PATH; an old Cinema-bundled executable is
-never selected implicitly. Explicit command-line and environment overrides
-remain available.
+or looks up mpv on PATH. An explicit command-line path takes precedence,
+followed by the environment override.
 .PP
 HDR output needs a capable compositor and renderer. Native Dolby Vision
 reconstruction and enhancement-layer composition require the compiled

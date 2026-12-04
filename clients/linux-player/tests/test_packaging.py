@@ -7,6 +7,8 @@ capabilities of the selected system mpv.
 import configparser
 import glob
 import hashlib
+import importlib.util
+import io
 import os
 import re
 import shutil
@@ -22,6 +24,70 @@ ROOT = support.PACKAGE_ROOT
 
 
 class Packaging(unittest.TestCase):
+    def test_companion_assets_use_scoped_attachment_ids(self):
+        path = os.path.join(ROOT, "packaging/attach-apt-release.py")
+        spec = importlib.util.spec_from_file_location("attach_apt_release", path)
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        origin = "https://forge.invalid"
+        attachment = "01234567-89ab-cdef-0123-456789abcdef"
+        asset = {
+            "name": "SHA256SUMS",
+            "uuid": attachment,
+            "browser_download_url": "https://different.invalid/draft-download",
+        }
+        self.assertEqual(
+            release.companion_assets([asset], origin),
+            {"SHA256SUMS": f"{origin}/attachments/{attachment}"},
+        )
+        with self.assertRaises(ValueError):
+            release.companion_assets([asset, asset], origin)
+        with self.assertRaises(ValueError):
+            release.companion_assets([{**asset, "uuid": "../wrong"}], origin)
+
+    def test_companion_oidc_reads_only_scoped_attachments(self):
+        path = os.path.join(ROOT, "packaging/attach-apt-release.py")
+        spec = importlib.util.spec_from_file_location("attach_apt_release", path)
+        release = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(release)
+        origin = "https://forge.invalid"
+        endpoint = f"{origin}/api/actions/_apis/pipelines/workflows/41/idtoken"
+        attachment = f"{origin}/attachments/01234567-89ab-cdef-0123-456789abcdef"
+        environment = {
+            "CINEMA_RELEASE_ATTACHMENT_AUDIENCE": "u:1:01234567-89ab-cdef-0123-456789abcdef",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": f"{endpoint}?placeholder=true",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc-request-test-token",
+        }
+        opener = mock.Mock()
+        opener.open.side_effect = [io.BytesIO(b'{"value":"test.read.token"}'),
+                                   io.BytesIO(b"staged manifest")]
+        with mock.patch.dict(os.environ, environment):
+            read_attachment = release.oidc_attachment_reader(opener, origin)
+            with read_attachment(attachment) as response:
+                self.assertEqual(response.read(), b"staged manifest")
+            for invalid in (attachment.replace(origin, "https://other.invalid"),
+                            f"{origin}/api/v1/repos/o/r/releases", attachment + "?foo=bar"):
+                with self.assertRaisesRegex(ValueError, "protected byte route"):
+                    read_attachment(invalid)
+
+        mint, download = [call.args[0] for call in opener.open.call_args_list]
+        self.assertEqual(
+            mint.full_url,
+            f"{endpoint}?placeholder=true&audience=u%3A1%3A01234567-89ab-cdef-0123-456789abcdef",
+        )
+        self.assertEqual(mint.get_header("Authorization"), "Bearer oidc-request-test-token")
+        self.assertEqual(download.full_url, attachment)
+        self.assertEqual(download.get_header("Authorization"), "Bearer test.read.token")
+        self.assertEqual(download.get_method(), "GET")
+
+        opener.reset_mock()
+        for invalid in (f"https://other.invalid{endpoint.removeprefix(origin)}",
+                        f"{origin}/other/path", f"{endpoint}?audience=already-set"):
+            with mock.patch.dict(os.environ, environment | {"ACTIONS_ID_TOKEN_REQUEST_URL": invalid}):
+                with self.assertRaisesRegex(ValueError, "Unexpected Forgejo Actions OIDC endpoint"):
+                    release.oidc_attachment_reader(opener, origin)
+        opener.open.assert_not_called()
+
     def test_desktop_entry_handles_the_scheme(self):
         entry = configparser.ConfigParser(interpolation=None)
         entry.optionxform = str
@@ -70,11 +136,44 @@ class Packaging(unittest.TestCase):
 
 class BinarySelection(unittest.TestCase):
     @mock.patch.dict(os.environ, {}, clear=True)
-    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+    def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):
         with mock.patch.object(mpv.os, "access", return_value=True) as access, \
+                mock.patch.object(mpv, "_probe_version", return_value="") as probe, \
+                mock.patch.object(mpv.shutil, "which") as which:
+            self.assertEqual(mpv.resolve_binary(), "/usr/lib/plurx/cinema-jellyfin/mpv")
+        access.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK)
+        probe.assert_called_once_with("/usr/lib/plurx/cinema-jellyfin/mpv")
+        which.assert_not_called()
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", side_effect=[None, version, None]) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.DEFAULT_BINARY, True))
+            self.assertEqual(mpv.resolve_renderer(mpv.JELLYFIN_BINARY), (mpv.JELLYFIN_BINARY, False))
+        self.assertEqual(probe.call_args_list, [
+            mock.call(mpv.JELLYFIN_BINARY), mock.call(mpv.DEFAULT_BINARY), mock.call(mpv.JELLYFIN_BINARY),
+        ])
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_renderer_reuses_the_companion_compatibility_probe_for_dolby_vision(self):
+        version = "List of enabled features: native-dovi-api-1"
+        with mock.patch.object(mpv.os, "access", return_value=True), \
+                mock.patch.object(mpv, "_probe_version", return_value=version) as probe:
+            self.assertEqual(mpv.resolve_renderer(), (mpv.JELLYFIN_BINARY, True))
+        probe.assert_called_once_with(mpv.JELLYFIN_BINARY)
+
+    @mock.patch.dict(os.environ, {}, clear=True)
+    def test_system_mpv_wins_even_when_legacy_bundle_is_executable(self):
+        with mock.patch.object(mpv.os, "access",
+                               side_effect=lambda path, mode: path != mpv.JELLYFIN_BINARY) as access, \
                 mock.patch.object(mpv.shutil, "which") as which:
             self.assertEqual(mpv.resolve_binary(), "/usr/bin/mpv")
-        access.assert_called_once_with("/usr/bin/mpv", os.X_OK)
+        self.assertEqual(access.call_args_list, [
+            mock.call("/usr/lib/plurx/cinema-jellyfin/mpv", os.X_OK),
+            mock.call("/usr/bin/mpv", os.X_OK),
+        ])
         which.assert_not_called()
 
     @mock.patch.dict(os.environ, {"PLURX_PLAYER_MPV": "/custom/env-mpv"}, clear=True)
@@ -182,6 +281,26 @@ class PrivateBuild(unittest.TestCase):
         self.assertLess(snapshot.index('if [ -f "$marker" ]'), snapshot.index("apt-get -q -o APT::Update::Error-Mode=any"))
         self.assertIn('flock -n 9', build)
 
+    def test_every_changelog_trailer_names_a_mail_host_lintian_accepts(self):
+        # lintian's bogus-mail-host-in-debian-changelog is an error, and the
+        # package verification runs lintian before its install checks: a
+        # dotless host anywhere in the shipped changelog stops all of them.
+        trailers = re.findall(r"^ -- (.+?) <([^>]*)>  ", read("debian/changelog"), re.MULTILINE)
+        self.assertTrue(trailers)
+        for name, address in trailers:
+            host = address.rpartition("@")[2]
+            self.assertIn(".", host, f"{name} <{address}>")
+
+    def test_no_changelog_entry_is_dated_in_the_future(self):
+        # dpkg-buildpackage takes SOURCE_DATE_EPOCH from the newest entry and
+        # only clamps file times later than it: a future date leaves every
+        # file at its build time, so two builds of one source differ.
+        from email.utils import parsedate_to_datetime
+        import datetime
+        now = datetime.datetime.now(datetime.timezone.utc)
+        for stamp in re.findall(r"^ -- .+?>  (.+)$", read("debian/changelog"), re.MULTILINE):
+            self.assertLessEqual(parsedate_to_datetime(stamp), now, stamp)
+
     def test_package_version_names_only_the_frontend(self):
         version = re.match(r"plurx-player \(([^)]+)\)", read("debian/changelog")).group(1)
         self.assertEqual(version, f"{VERSION}-1")
@@ -218,6 +337,8 @@ class PrivateBuild(unittest.TestCase):
         control = read("debian/control")
         depends = re.search(r"^Depends: (.*)$", control, re.M).group(1).split(", ")
         self.assertIn("mpv", depends)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("plurx-cinema-jellyfin-runtime", recommends)
         self.assertNotIn("Built-Using:", control)
         self.assertNotIn("libdovi", control)
         rules = read("debian/rules")
@@ -241,7 +362,9 @@ class PrivateBuild(unittest.TestCase):
         self.assertIn("wp_color_manager_v1 in HDR mode", control)
         self.assertIn("reports the panel's real luminance", control)
         self.assertIn("require the native-dovi-api-1 compiled capability", control)
-        self.assertIn("Recommends: desktop-file-utils, mesa-vulkan-drivers | vulkan-icd", control)
+        recommends = re.search(r"^Recommends: (.*)$", control, re.M).group(1).split(", ")
+        self.assertIn("desktop-file-utils", recommends)
+        self.assertIn("mesa-vulkan-drivers | vulkan-icd", recommends)
 
     def test_libplacebo_is_linked_in_renamed_and_hidden(self):
         # The system FFmpeg's libavfilter loads the system libplacebo into

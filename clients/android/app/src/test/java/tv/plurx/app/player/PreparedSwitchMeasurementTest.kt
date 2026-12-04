@@ -265,4 +265,46 @@ class PreparedSwitchMeasurementTest {
         val rebind = settle.indexOf("rebindMediaSessionTransport()")
         assertTrue("rebound only after the frame", proof in 0 until rebind)
     }
+
+    @Test
+    fun preparedPlayerSwapsRefreshConfirmedAudioFromTheNewAttachment() {
+        val controller = "src/main/java/tv/plurx/app/player/Controller.kt"
+        val module = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
+            .first { java.io.File(it, controller).isFile }
+        val source = java.io.File(module, controller).readText()
+        val adoption = source.substringAfter("private fun commitPreparedReplacement(")
+            .substringBefore("private fun settleCommitOnFirstFrame(")
+        val rollback = source.substringAfter("private fun rollbackSwitchedReplacement(")
+            .substringBefore("private fun failSwitchedReplacement(")
+        val adoptTracks = adoption.indexOf("confirmSplitAudio(successor.currentTracks)")
+        assertTrue("the successor owns both the player and session before confirming audio",
+            adoption.indexOf("player = successor") in 0 until adoptTracks &&
+                adoption.indexOf("sessionId = successorSession") in 0 until adoptTracks)
+        val restoreTracks = rollback.indexOf("confirmSplitAudio(predecessor.player.currentTracks)")
+        assertTrue("the restored player and session own the audio confirmation",
+            rollback.indexOf("player = predecessor.player") in 0 until restoreTracks &&
+                rollback.indexOf("sessionId = predecessor.sessionId") in 0 until restoreTracks)
+    }
+
+    @Test
+    fun preparedQualityOwnsSeeksOnlyAfterTheSuccessorsProvenFrame() {
+        val module = generateSequence(java.io.File("").absoluteFile) { it.parentFile }
+            .first { java.io.File(it, "src/main/java/tv/plurx/app/player/Controller.kt").isFile }
+        val source = java.io.File(module, "src/main/java/tv/plurx/app/player/Controller.kt").readText()
+        val presented = "planReplacement.presented(change.quality)"
+        val switch = source.substringAfter("private fun commitPreparedReplacement(")
+            .substringBefore("private fun settleCommitOnFirstFrame(")
+        val settle = source.substringAfter("private fun settleCommitOnFirstFrame(")
+            .substringBefore("private fun drainSeekDeferredBehindSwitch(")
+        val rollback = source.substringAfter("private fun rollbackSwitchedReplacement(")
+            .substringBefore("private fun releaseSuccessor(")
+        assertFalse(switch.contains(presented))
+        assertFalse(rollback.contains(presented))
+        val frame = settle.indexOf("preparedSwitch.noteFirstFrame(")
+        val owned = settle.indexOf("directedChange?.takeIf(::directedChangeOutstanding)")
+        val quality = settle.indexOf(presented)
+        val seek = settle.indexOf("drainSeekDeferredBehindSwitch()")
+        assertTrue("a proven directed presentation updates the plan before a held seek",
+            frame >= 0 && frame < owned && owned < quality && quality < seek)
+    }
 }

@@ -8,6 +8,10 @@ mod gap_fill_tests;
 mod physical;
 #[cfg(test)]
 mod quarantine_tests;
+#[cfg(unix)]
+pub(crate) mod truehd_artifact;
+#[cfg(unix)]
+pub(crate) mod truehd_work;
 mod work;
 
 pub(crate) use work::{
@@ -299,6 +303,16 @@ impl CopyIndexDemand {
         source: AnalysisCoordinationSource,
         recipe: CopyRecipe,
     ) -> Result<Self, &'static str> {
+        // The ordinary Analysis seal has no fitted pre-conversion proofs.
+        // The dedicated fitted index builder owns this recipe.
+        if recipe.video.dolby_vision_refit().is_some() {
+            return Err("fitted copy requires its dedicated index builder");
+        }
+        // The same for a stripped copy carrying generated HDR10+: Analysis
+        // writes no post-muxer rewrite, so its seal would describe other bytes.
+        if recipe.video.hdr10plus_generated().is_some() {
+            return Err("a copy carrying generated HDR10+ requires the local index builder");
+        }
         Ok(Self {
             file,
             catalog_namespace,
@@ -773,7 +787,7 @@ impl CopyObservationSet {
     }
 
     fn merge(&mut self, observed: ObservedRows<'_>) -> Result<(), CopyObservationError> {
-        if observed.source_origin != self.source_origin
+        if !observed.source_origin.same_instant(self.source_origin)
             || observed.canonical_title_start != self.canonical_title_start
             || observed.timescale != self.rows.timescale()
             || observed.promotion != &self.promotion
@@ -905,6 +919,7 @@ impl CopyObservationSet {
                 stream_index: 0,
                 slices,
                 refusal: None,
+                parser: 0,
             });
         }
         // The whole-title HDR10 maximum the legacy index pass computes, from

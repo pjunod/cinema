@@ -68,14 +68,15 @@ impl VodSourceClock {
         bytes
     }
 
-    fn origin_microseconds(self) -> i64 {
+    pub fn origin_microseconds(self) -> i64 {
         match self {
             Self::ReportedOrigin(value) => value,
             Self::ProducerDefaultZero => 0,
         }
     }
 
-    fn input_offset(self) -> String {
+    /// The `-itsoffset` that puts this origin at film zero.
+    pub fn input_offset(self) -> String {
         let value = -i128::from(self.origin_microseconds());
         let sign = if value < 0 { "-" } else { "" };
         let value = value.abs();
@@ -85,6 +86,10 @@ impl VodSourceClock {
 
 pub const VOD_AUDIO_RATE: u32 = 48_000;
 pub const VOD_AAC_FRAME_SAMPLES: u64 = 1_024;
+/// The copy plan's 15-second ceiling plus allowance for rounding at both
+/// ends. The publisher also enforces its separate interval byte limit.
+pub(crate) const VOD_AAC_MAX_SEGMENT_TICKS: u64 =
+    VOD_AUDIO_RATE as u64 * super::COPY_SEGMENT_MAX_SECS as u64 + VOD_AAC_FRAME_SAMPLES;
 /// The sample entry promised by encoded HEVC HLS presentations. The fMP4
 /// normalizer already promotes/removes in-band parameter sets for this entry.
 pub const VOD_HEVC_SAMPLE_ENTRY: &str = "hvc1";
@@ -139,11 +144,7 @@ fn shared_audio_plan_ticks(duration: u64, bitrate_kbps: u32) -> SegmentPlan {
             kind: PlanEntryKind::AudioTail,
             start_ticks: start,
             duration_ticks: ticks,
-            est_bytes: u64::from(bitrate_kbps)
-                .saturating_mul(1_000)
-                .saturating_mul(ticks)
-                .saturating_mul(3)
-                / (u64::from(VOD_AUDIO_RATE) * 16),
+            est_bytes: shared_audio_entry_bytes(bitrate_kbps, ticks),
             cut: if start + ticks == duration {
                 PlanCut::EndOfStream
             } else {
@@ -159,6 +160,90 @@ fn shared_audio_plan_ticks(duration: u64, bitrate_kbps: u32) -> SegmentPlan {
         target_duration: if entries.is_empty() { 0 } else { 3 },
         entries,
     }
+}
+
+fn shared_audio_entry_bytes(bitrate_kbps: u32, ticks: u64) -> u64 {
+    u64::from(bitrate_kbps)
+        .saturating_mul(1_000)
+        .saturating_mul(ticks)
+        .saturating_mul(3)
+        / (u64::from(VOD_AUDIO_RATE) * 16)
+}
+
+fn shared_audio_plan_aligned_to_video(
+    video: &SegmentPlan,
+    end_ticks: u64,
+    bitrate_kbps: u32,
+) -> Option<SegmentPlan> {
+    shared_audio_plan_aligned_to_video_with_width(
+        video,
+        end_ticks,
+        bitrate_kbps,
+        VOD_AAC_FRAME_SAMPLES,
+    )
+}
+
+fn shared_audio_plan_aligned_to_video_with_width(
+    video: &SegmentPlan,
+    end_ticks: u64,
+    bitrate_kbps: u32,
+    packet_ticks: u64,
+) -> Option<SegmentPlan> {
+    let first = video.entries.first()?;
+    if first.start_ticks != 0 || video.timescale == 0 || video.len() > 100_000 {
+        return None;
+    }
+    let frame_denominator = u128::from(video.timescale) * u128::from(packet_ticks);
+    let mut plan = SegmentPlan {
+        version: SEGPLAN_VERSION,
+        timescale: VOD_AUDIO_RATE,
+        entries: Vec::with_capacity(video.len()),
+        target_duration: 0,
+    };
+    let mut start = 0_u64;
+    for boundary in video.entries.iter().skip(1).map(|entry| entry.start_ticks) {
+        // Round each absolute time once. A tie goes to the later packet.
+        let numerator = u128::from(boundary) * u128::from(VOD_AUDIO_RATE);
+        let frame = (numerator + frame_denominator / 2) / frame_denominator;
+        let end = u64::try_from(frame * u128::from(packet_ticks)).ok()?;
+        if end >= end_ticks {
+            return None;
+        }
+        push_shared_audio_interval(&mut plan, bitrate_kbps, start, end, PlanCut::Clean)?;
+        start = end;
+    }
+    push_shared_audio_interval(
+        &mut plan,
+        bitrate_kbps,
+        start,
+        end_ticks,
+        PlanCut::EndOfStream,
+    )?;
+    Some(plan)
+}
+
+fn push_shared_audio_interval(
+    plan: &mut SegmentPlan,
+    bitrate_kbps: u32,
+    start: u64,
+    end: u64,
+    cut: PlanCut,
+) -> Option<()> {
+    let ticks = end
+        .checked_sub(start)
+        .filter(|ticks| (1..=VOD_AAC_MAX_SEGMENT_TICKS).contains(ticks))?;
+    let seconds = u32::try_from(ticks.div_ceil(u64::from(VOD_AUDIO_RATE))).ok()?;
+    plan.target_duration = plan.target_duration.max(seconds);
+    plan.entries.push(PlanEntry {
+        index: u32::try_from(plan.entries.len()).ok()?,
+        kind: PlanEntryKind::AudioTail,
+        start_ticks: start,
+        duration_ticks: ticks,
+        est_bytes: shared_audio_entry_bytes(bitrate_kbps, ticks),
+        cut,
+        fragments: 0,
+    });
+    Some(())
 }
 
 /// The declared OUTPUT cadence, not a claim that the input is constant-rate.
@@ -472,8 +557,9 @@ pub struct VodSharedAudioRendition {
     init_id: String,
     recipe_id: String,
     source_object_version: String,
-    facts: crate::fmp4::AacSampleEntryFacts,
+    facts: VodAudioSampleEntryFacts,
     bitrate_kbps: u32,
+    aligned_plan: Option<std::sync::Arc<SegmentPlan>>,
 }
 
 impl VodSharedAudioRendition {
@@ -494,7 +580,7 @@ impl VodSharedAudioRendition {
             || source_object_version
                 .bytes()
                 .any(|byte| byte.is_ascii_control())
-            || VodSharedAudioRecipe::from_plan(plan).as_ref() != Some(recipe)
+            || VodSharedAudioRecipe::from_plan(plan).is_none_or(|base| base.digest != recipe.digest)
         {
             return Err(crate::fmp4::Fmp4Error::Unsupported(
                 "soundtrack does not match its source-bound recipe".into(),
@@ -503,12 +589,54 @@ impl VodSharedAudioRendition {
         Ok(Self {
             rendition_id: rendition_id.to_owned(),
             init_id: hex::encode(Sha256::digest(&init.bytes)),
-            recipe_id: recipe.digest.clone(),
+            recipe_id: recipe.digest().to_owned(),
             source_object_version: source_object_version.to_owned(),
             facts: recipe.verify_init(init)?,
             bitrate_kbps: recipe.audio_bitrate_kbps,
+            aligned_plan: recipe
+                .alignment
+                .as_ref()
+                .map(|alignment| alignment.plan.clone()),
         })
     }
+    /// Describe the sample table from its exact prepared TrueHD manifest.
+    /// The caller has matched init bytes to that witness and pins its spool.
+    pub fn from_prepared_truehd(
+        init: &crate::fmp4::Init,
+        rendition_id: &str,
+        source_object_version: &str,
+        witness: &str,
+        aligned_plan: std::sync::Arc<SegmentPlan>,
+    ) -> Result<Self, crate::fmp4::Fmp4Error> {
+        use sha2::{Digest, Sha256};
+        if rendition_id.len() != 64
+            || source_object_version.is_empty()
+            || source_object_version.len() > 512
+            || witness.len() != 134
+            || !witness.starts_with("thd1:")
+            || aligned_plan.timescale != 48_000
+        {
+            return Err(crate::fmp4::Fmp4Error::Unsupported(
+                "invalid prepared TrueHD soundtrack identity".into(),
+            ));
+        }
+        let channels = crate::fmp4::truehd_audio_channels(init)?;
+        Ok(Self {
+            rendition_id: rendition_id.to_owned(),
+            init_id: hex::encode(Sha256::digest(&init.bytes)),
+            recipe_id: hex::encode(Sha256::digest(witness)),
+            source_object_version: source_object_version.to_owned(),
+            facts: VodAudioSampleEntryFacts {
+                codec: "mlpa",
+                channels,
+                sample_rate: 48_000,
+                samples_per_frame: 40,
+            },
+            bitrate_kbps: 18_000,
+            aligned_plan: Some(aligned_plan),
+        })
+    }
+
     pub fn rendition_id(&self) -> &str {
         &self.rendition_id
     }
@@ -521,7 +649,7 @@ impl VodSharedAudioRendition {
     pub fn source_object_version(&self) -> &str {
         &self.source_object_version
     }
-    pub fn facts(&self) -> &crate::fmp4::AacSampleEntryFacts {
+    pub fn facts(&self) -> &VodAudioSampleEntryFacts {
         &self.facts
     }
     pub fn bitrate_kbps(&self) -> u32 {
@@ -529,6 +657,14 @@ impl VodSharedAudioRendition {
     }
 
     pub fn media_playlist(&self, plan: &SegmentPlan) -> Result<String, crate::fmp4::Fmp4Error> {
+        if let Some(aligned) = self.aligned_plan.as_deref() {
+            if aligned != plan {
+                return Err(crate::fmp4::Fmp4Error::Unsupported(
+                    "split soundtrack plan differs from its verified recipe".into(),
+                ));
+            }
+            return Ok(vod_split_media_playlist(plan, &self.init_id));
+        }
         continuous_media_playlist(
             plan,
             &self.init_id,
@@ -550,8 +686,12 @@ fn continuous_media_playlist(
     frame_ticks: u64,
     kind: PlanEntryKind,
 ) -> Result<String, crate::fmp4::Fmp4Error> {
-    use std::fmt::Write;
     validate_continuous_media_plan(plan, timescale, span, frame_ticks, kind)?;
+    Ok(vod_split_media_playlist(plan, init_id))
+}
+
+pub fn vod_split_media_playlist(plan: &SegmentPlan, init_id: &str) -> String {
+    use std::fmt::Write;
     let mut out = String::with_capacity(256 + plan.entries.len() * 48);
     out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
     let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", plan.target_duration);
@@ -561,12 +701,12 @@ fn continuous_media_playlist(
         let _ = writeln!(
             out,
             "#EXTINF:{:.6},\nsegment/{}.m4s",
-            entry.seconds(timescale),
+            entry.seconds(plan.timescale),
             entry.index
         );
     }
     out.push_str("#EXT-X-ENDLIST\n");
-    Ok(out)
+    out
 }
 
 fn validate_continuous_media_plan(
@@ -633,6 +773,13 @@ impl VodRenditionBandwidth {
             && self
                 .sustained_bps
                 .is_none_or(|sustained| sustained > 0 && sustained <= self.peak_bps)
+    }
+
+    fn split_budget(&self) -> super::split_master::SplitBudget {
+        super::split_master::SplitBudget {
+            peak_bps: self.peak_bps,
+            average_bps: self.average_bps,
+        }
     }
 }
 
@@ -794,14 +941,19 @@ impl VodPresentationFamily {
         Ok(dependencies)
     }
 
-    /// Render only verified media identities. The owner must independently
-    /// retain admission and a bounded serving path for every advertised URI.
-    /// Relative paths keep each rendition under the existing parent capability.
-    pub fn master_playlist(
+    /// Describe only verified media identities for the one split master
+    /// writer. The owner must independently retain admission and a bounded
+    /// serving path for every advertised URI. Relative paths keep each
+    /// rendition under the existing parent capability.
+    pub fn presentation(
         &self,
         video_budgets: &[VodRenditionBandwidth],
         audio_budget: Option<&VodRenditionBandwidth>,
-    ) -> Result<String, crate::fmp4::Fmp4Error> {
+        audio_source: Option<&super::split_master::SplitAudioSource>,
+    ) -> Result<super::split_master::SplitPresentation, crate::fmp4::Fmp4Error> {
+        use super::split_master::{
+            SplitAudio, SplitBandwidth, SplitPresentation, SplitVideo, VideoRange,
+        };
         let refuse = || {
             crate::fmp4::Fmp4Error::Unsupported(
                 "continuous master has incomplete or conflicting rendition budgets".into(),
@@ -829,46 +981,339 @@ impl VodPresentationFamily {
         {
             return Err(refuse());
         }
-        let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n");
-        if let Some(audio) = &self.audio {
-            out.push_str(&format!(
-                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"shared\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"{}\",URI=\"audio/{}/index.m3u8\"\n",
-                audio.facts.channels, audio.rendition_id,
+        let variants = self
+            .video
+            .rungs
+            .iter()
+            .map(|rung| {
+                let budget = budgets[rung.rendition_id()];
+                SplitVideo {
+                    rendition_id: rung.rendition_id.clone(),
+                    codec: rung.facts.codec.clone(),
+                    supplemental_codecs: None,
+                    width: Some(u32::from(rung.facts.width)),
+                    height: Some(u32::from(rung.facts.height)),
+                    frame_rate: Some(
+                        f64::from(rung.grid.numerator) / f64::from(rung.grid.denominator),
+                    ),
+                    video_range: VideoRange::of_avc(rung.facts.color_transfer),
+                    budget: Some(budget.split_budget()),
+                }
+            })
+            .collect();
+        let audio = match (&self.audio, audio_budget) {
+            (Some(audio), Some(budget)) => {
+                let source = audio_source.ok_or_else(refuse)?;
+                vec![SplitAudio {
+                    rendition_id: audio.rendition_id.clone(),
+                    source_index: source.source_index,
+                    title: source.title.clone(),
+                    language: source.language.clone(),
+                    default: true,
+                    channels: Some(audio.facts.channels),
+                    codec: audio.facts.codec.to_owned(),
+                    budget: Some(budget.split_budget()),
+                }]
+            }
+            _ => Vec::new(),
+        };
+        Ok(SplitPresentation {
+            variants,
+            audio,
+            bandwidth: SplitBandwidth::PerRole,
+            subtitles: String::new(),
+            // Init verification alone cannot attest every fragment join.
+            independent_segments: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn master_playlist(
+        &self,
+        video_budgets: &[VodRenditionBandwidth],
+        audio_budget: Option<&VodRenditionBandwidth>,
+    ) -> Result<String, crate::fmp4::Fmp4Error> {
+        let source = super::split_master::SplitAudioSource {
+            source_index: 1,
+            title: None,
+            language: Some("eng".into()),
+        };
+        self.presentation(video_budgets, audio_budget, Some(&source))?
+            .master_text()
+            .map_err(|error| crate::fmp4::Fmp4Error::Unsupported(error.to_string()))
+    }
+}
+
+/// A video-only rendition copied from the source and cut on its own keyframe
+/// grid. Unlike `VodVideoRung` it has no encoded constant frame grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodCopyVideoRendition {
+    rendition_id: String,
+    init_id: String,
+    source_object_version: String,
+    facts: crate::fmp4::AvcSampleEntryFacts,
+    frame_rate: Option<(u32, u32)>,
+}
+
+impl VodCopyVideoRendition {
+    pub fn from_verified_init(
+        init: &crate::fmp4::Init,
+        rendition_id: &str,
+        source_object_version: &str,
+        frame_rate: Option<(u32, u32)>,
+    ) -> Result<Self, crate::fmp4::Fmp4Error> {
+        use sha2::{Digest, Sha256};
+        let refuse = || {
+            crate::fmp4::Fmp4Error::Unsupported(
+                "copy rendition is not a verified single-track AVC init".into(),
+            )
+        };
+        if rendition_id.len() != 64
+            || !rendition_id
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || source_object_version.is_empty()
+            || source_object_version.len() > 512
+            || source_object_version
+                .bytes()
+                .any(|byte| byte.is_ascii_control())
+            || init.tracks.len() != 1
+        {
+            return Err(refuse());
+        }
+        let facts = crate::fmp4::avc_copy_sample_entry_facts(init)?.ok_or_else(refuse)?;
+        Ok(Self {
+            rendition_id: rendition_id.to_owned(),
+            init_id: hex::encode(Sha256::digest(&init.bytes)),
+            source_object_version: source_object_version.to_owned(),
+            facts,
+            frame_rate: frame_rate.filter(|(num, den)| *num != 0 && *den != 0),
+        })
+    }
+    pub fn rendition_id(&self) -> &str {
+        &self.rendition_id
+    }
+    pub fn init_id(&self) -> &str {
+        &self.init_id
+    }
+    pub fn source_object_version(&self) -> &str {
+        &self.source_object_version
+    }
+    pub fn facts(&self) -> &crate::fmp4::AvcSampleEntryFacts {
+        &self.facts
+    }
+    pub fn frame_rate(&self) -> Option<(u32, u32)> {
+        self.frame_rate
+    }
+    /// The child media playlist over the copy's own immutable keyframe plan,
+    /// addressed like every family child: `init/<id>.mp4`, `segment/<n>.m4s`.
+    /// Refuses a plan that names anything but video.
+    pub fn media_playlist(&self, plan: &SegmentPlan) -> Result<String, crate::fmp4::Fmp4Error> {
+        use std::fmt::Write;
+        if plan.entries.is_empty()
+            || plan.timescale == 0
+            || plan
+                .entries
+                .iter()
+                .enumerate()
+                .any(|(at, entry)| entry.index as usize != at || entry.kind != PlanEntryKind::Video)
+        {
+            return Err(crate::fmp4::Fmp4Error::Unsupported(
+                "split copy video plan is empty, unordered or not video-only".into(),
             ));
         }
-        for rung in &self.video.rungs {
-            let budget = budgets[rung.rendition_id()];
-            let peak = budget
-                .peak_bps
-                .checked_add(audio_budget.map_or(0, |audio| audio.peak_bps))
-                .ok_or_else(refuse)?;
-            out.push_str(&format!("#EXT-X-STREAM-INF:BANDWIDTH={peak}"));
-            let average = match (budget.average_bps, audio_budget) {
-                (Some(video), None) => Some(video),
-                (Some(video), Some(audio)) => audio
-                    .average_bps
-                    .map(|audio| video.checked_add(audio).ok_or_else(refuse))
-                    .transpose()?,
-                _ => None,
-            };
-            if let Some(average) = average {
-                out.push_str(&format!(",AVERAGE-BANDWIDTH={average}"));
-            }
-            let codecs = self.audio.as_ref().map_or_else(
-                || rung.facts.codec.clone(),
-                |audio| format!("{},{}", rung.facts.codec, audio.facts.codec),
+        let mut out = String::with_capacity(256 + plan.entries.len() * 48);
+        out.push_str("#EXTM3U\n#EXT-X-VERSION:7\n");
+        let _ = writeln!(out, "#EXT-X-TARGETDURATION:{}", plan.target_duration.max(1));
+        out.push_str("#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
+        let _ = writeln!(out, "#EXT-X-MAP:URI=\"init/{}.mp4\"", self.init_id);
+        for entry in &plan.entries {
+            let _ = writeln!(
+                out,
+                "#EXTINF:{:.6},\nsegment/{}.m4s",
+                entry.seconds(plan.timescale),
+                entry.index
             );
-            let rate = f64::from(rung.grid.numerator) / f64::from(rung.grid.denominator);
-            out.push_str(&format!(
-                ",RESOLUTION={}x{},FRAME-RATE={rate:.3},CODECS=\"{codecs}\"",
-                rung.facts.width, rung.facts.height,
-            ));
-            if self.audio.is_some() {
-                out.push_str(",AUDIO=\"shared\"");
-            }
-            out.push_str(&format!("\nvideo/{}/index.m3u8\n", rung.rendition_id));
         }
+        out.push_str("#EXT-X-ENDLIST\n");
         Ok(out)
+    }
+}
+
+/// One shared AAC soundtrack for one source audio stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodSplitSoundtrack {
+    pub audio: VodSharedAudioRendition,
+    pub source_index: i64,
+    pub language: Option<String>,
+    /// The stream title; the master derives a unique NAME from it.
+    pub title: Option<String>,
+}
+
+/// One copied video rendition plus a soundtrack per source language. The
+/// identity excludes the default selection so viewers with different
+/// defaults share one family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodSplitCopyFamily {
+    id: String,
+    video: VodCopyVideoRendition,
+    soundtracks: Vec<VodSplitSoundtrack>,
+    default_source_index: i64,
+}
+
+impl VodSplitCopyFamily {
+    pub fn new(
+        video: VodCopyVideoRendition,
+        mut soundtracks: Vec<VodSplitSoundtrack>,
+        default_source_index: i64,
+    ) -> Result<Self, crate::fmp4::Fmp4Error> {
+        use sha2::{Digest, Sha256};
+        let refuse = || {
+            crate::fmp4::Fmp4Error::Unsupported(
+                "split copy family soundtracks do not name one source and distinct renditions"
+                    .into(),
+            )
+        };
+        soundtracks.sort_by_key(|track| track.source_index);
+        // Two streams can have byte-identical decoder configuration. Their
+        // init URLs are still distinct because each is under its rendition.
+        let mut renditions = std::collections::BTreeSet::new();
+        if soundtracks.is_empty()
+            || soundtracks
+                .windows(2)
+                .any(|pair| pair[0].source_index == pair[1].source_index)
+            || soundtracks.iter().any(|track| {
+                track.audio.source_object_version != video.source_object_version
+                    || track.audio.rendition_id == video.rendition_id
+                    || track.audio.init_id == video.init_id
+                    || !renditions.insert(track.audio.rendition_id.as_str())
+            })
+            || !soundtracks
+                .iter()
+                .any(|track| track.source_index == default_source_index)
+        {
+            return Err(refuse());
+        }
+        let mut identity = Sha256::new();
+        identity.update(b"plurx-vod-split-copy-family-v1\0");
+        identity.update(video.rendition_id.as_bytes());
+        identity.update(video.init_id.as_bytes());
+        identity.update((soundtracks.len() as u64).to_le_bytes());
+        for track in &soundtracks {
+            identity.update(track.source_index.to_le_bytes());
+            identity.update(track.audio.rendition_id.as_bytes());
+            identity.update(track.audio.init_id.as_bytes());
+            identity.update(track.audio.recipe_id.as_bytes());
+        }
+        Ok(Self {
+            id: hex::encode(identity.finalize()),
+            video,
+            soundtracks,
+            default_source_index,
+        })
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn video(&self) -> &VodCopyVideoRendition {
+        &self.video
+    }
+    pub fn soundtracks(&self) -> &[VodSplitSoundtrack] {
+        &self.soundtracks
+    }
+    pub fn default_source_index(&self) -> i64 {
+        self.default_source_index
+    }
+    pub fn soundtrack(&self, rendition_id: &str) -> Option<&VodSplitSoundtrack> {
+        self.soundtracks
+            .iter()
+            .find(|track| track.audio.rendition_id == rendition_id)
+    }
+
+    /// Alternate-audio presentation: one video variant, one rendition per
+    /// language, for the one split master writer. Budgets must cover exactly
+    /// the advertised renditions.
+    pub fn presentation(
+        &self,
+        video_budget: &VodRenditionBandwidth,
+        audio_budgets: &[VodRenditionBandwidth],
+        default_source_index: i64,
+    ) -> Result<super::split_master::SplitPresentation, crate::fmp4::Fmp4Error> {
+        use super::split_master::{
+            SplitAudio, SplitBandwidth, SplitPresentation, SplitVideo, VideoRange,
+        };
+        let refuse = || {
+            crate::fmp4::Fmp4Error::Unsupported(
+                "split copy master has incomplete or conflicting rendition budgets".into(),
+            )
+        };
+        let budgets: std::collections::BTreeMap<_, _> = audio_budgets
+            .iter()
+            .map(|budget| (budget.rendition_id.as_str(), budget))
+            .collect();
+        if !video_budget.valid()
+            || video_budget.rendition_id != self.video.rendition_id
+            || budgets.len() != audio_budgets.len()
+            || audio_budgets.len() != self.soundtracks.len()
+            || audio_budgets.iter().any(|budget| !budget.valid())
+            || self
+                .soundtracks
+                .iter()
+                .any(|track| !budgets.contains_key(track.audio.rendition_id.as_str()))
+            || !self
+                .soundtracks
+                .iter()
+                .any(|track| track.source_index == default_source_index)
+        {
+            return Err(refuse());
+        }
+        let video = SplitVideo {
+            rendition_id: self.video.rendition_id.clone(),
+            codec: self.video.facts.codec.clone(),
+            supplemental_codecs: None,
+            width: Some(u32::from(self.video.facts.width)),
+            height: Some(u32::from(self.video.facts.height)),
+            frame_rate: self
+                .video
+                .frame_rate
+                .map(|(num, den)| f64::from(num) / f64::from(den)),
+            video_range: VideoRange::of_avc(self.video.facts.color_transfer),
+            budget: Some(video_budget.split_budget()),
+        };
+        let audio = self
+            .soundtracks
+            .iter()
+            .map(|track| SplitAudio {
+                rendition_id: track.audio.rendition_id.clone(),
+                source_index: track.source_index,
+                title: track.title.clone(),
+                language: track.language.clone(),
+                default: track.source_index == default_source_index,
+                channels: Some(track.audio.facts.channels),
+                codec: track.audio.facts.codec.to_owned(),
+                budget: Some(budgets[track.audio.rendition_id.as_str()].split_budget()),
+            })
+            .collect();
+        Ok(SplitPresentation {
+            variants: vec![video],
+            audio,
+            bandwidth: SplitBandwidth::PerRole,
+            subtitles: String::new(),
+            // The copy video can cut on its ceiling, which breaks the claim.
+            independent_segments: false,
+        })
+    }
+
+    #[cfg(test)]
+    fn master_playlist(
+        &self,
+        video_budget: &VodRenditionBandwidth,
+        audio_budgets: &[VodRenditionBandwidth],
+        default_source_index: i64,
+    ) -> Result<String, crate::fmp4::Fmp4Error> {
+        self.presentation(video_budget, audio_budgets, default_source_index)?
+            .master_text()
+            .map_err(|error| crate::fmp4::Fmp4Error::Unsupported(error.to_string()))
     }
 }
 
@@ -906,6 +1351,107 @@ impl AudioClock {
     }
 }
 
+/// Verified configuration of a split or continuous soundtrack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodAudioSampleEntryFacts {
+    pub codec: &'static str,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub samples_per_frame: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceAudioCodec {
+    Aac,
+    Ac3,
+    Eac3,
+}
+
+/// Complete, contiguous source packet evidence. Hashes are ordered by film
+/// sample clock so a seeked producer cannot substitute different packets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VodSourceAudio {
+    codec: SourceAudioCodec,
+    channels: u16,
+    clock_tolerance: u32,
+    packets: std::sync::Arc<[([u8; 32], u32)]>,
+}
+
+impl VodSourceAudio {
+    pub fn new(
+        codec: &str,
+        channels: u16,
+        clock_tolerance: u32,
+        packets: Vec<([u8; 32], u32)>,
+    ) -> Option<Self> {
+        let codec = match codec {
+            "aac" => SourceAudioCodec::Aac,
+            "ac3" => SourceAudioCodec::Ac3,
+            "eac3" => SourceAudioCodec::Eac3,
+            _ => return None,
+        };
+        if !(1..=8).contains(&channels)
+            || clock_tolerance > VOD_AUDIO_RATE / 1000
+            || packets.is_empty()
+            || packets.iter().any(|(_, size)| !(1..=16_384).contains(size))
+        {
+            return None;
+        }
+        Some(Self {
+            codec,
+            channels,
+            clock_tolerance,
+            packets: packets.into(),
+        })
+    }
+
+    pub fn packet_evidence_bytes(&self) -> usize {
+        std::mem::size_of_val(self.packets.as_ref())
+    }
+
+    pub fn packet_ticks(&self) -> u64 {
+        match self.codec {
+            SourceAudioCodec::Aac => VOD_AAC_FRAME_SAMPLES,
+            SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => 1536,
+        }
+    }
+
+    pub(crate) fn clock_tolerance(&self) -> u64 {
+        u64::from(self.clock_tolerance)
+    }
+
+    pub(crate) fn matches_packet(&self, tick: u64, bytes: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        let index = usize::try_from(tick / self.packet_ticks()).ok();
+        index
+            .and_then(|index| self.packets.get(index))
+            .is_some_and(|(hash, size)| {
+                usize::try_from(*size).ok() == Some(bytes.len())
+                    && *hash == <[u8; 32]>::from(Sha256::digest(bytes))
+            })
+    }
+
+    fn interval_bytes(&self, start: u64, end: u64) -> Option<u64> {
+        let low = usize::try_from(start / self.packet_ticks()).ok()?;
+        let high = usize::try_from(end / self.packet_ticks()).ok()?;
+        let packets = self.packets.get(low..high)?;
+        // Packet table and fixed fragment headers, rounded above merge's
+        // serialized overhead. This cap also guides the immutable cache.
+        let bytes = 2048
+            + packets
+                .iter()
+                .map(|(_, size)| u64::from(*size) + 16)
+                .sum::<u64>();
+        (bytes <= 16 * 1024 * 1024).then_some(bytes)
+    }
+
+    fn end_ticks(&self) -> Option<u64> {
+        u64::try_from(self.packets.len())
+            .ok()?
+            .checked_mul(self.packet_ticks())
+    }
+}
+
 /// Frozen soundtrack semantics. Video shape, bitrate and encoder selection
 /// never enter this digest, so all rungs reuse one audio recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -914,13 +1460,26 @@ pub struct VodSharedAudioRecipe {
     audio_offset_ms: i64,
     audio_channels: u32,
     audio_bitrate_kbps: u32,
+    alignment: Option<CopySoundtrackAlignment>,
+    source_copy: Option<VodSourceAudio>,
     digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopySoundtrackAlignment {
+    plan: std::sync::Arc<SegmentPlan>,
+    digest: String,
+    source_rates: Option<(u64, u64)>,
 }
 
 /// One decoder, one filter worker and one AAC encoder worker are reserved.
 pub const VOD_SHARED_AUDIO_CPU_THREADS: usize = 3;
 
 impl VodSharedAudioRecipe {
+    pub fn requested_heap_bytes(&self) -> usize {
+        self.digest.capacity()
+    }
+
     pub fn from_plan(plan: &ResolvedTranscode) -> Option<Self> {
         use sha2::{Digest, Sha256};
         let media = plan.options();
@@ -949,37 +1508,195 @@ impl VodSharedAudioRecipe {
             audio_offset_ms: media.audio_offset_ms,
             audio_channels: media.audio_channels,
             audio_bitrate_kbps: media.audio_bitrate_kbps,
+            alignment: None,
+            source_copy: None,
             digest: hex::encode(hash.finalize()),
         })
     }
 
     pub fn digest(&self) -> &str {
-        &self.digest
+        self.alignment
+            .as_ref()
+            .map_or(&self.digest, |alignment| &alignment.digest)
+    }
+
+    pub fn source_copy(&self) -> Option<&VodSourceAudio> {
+        self.source_copy.as_ref()
+    }
+
+    pub fn is_source_copy(&self) -> bool {
+        self.source_copy.is_some()
+    }
+
+    pub fn select_source_copy(&mut self, source: VodSourceAudio) -> bool {
+        if self.audio_offset_ms != 0 || self.alignment.is_some() {
+            return false;
+        }
+        self.source_copy = Some(source);
+        true
+    }
+
+    pub fn source_copy_rates(&self) -> Option<(u64, u64)> {
+        self.alignment.as_ref()?.source_rates
+    }
+
+    pub fn discard_source_copy(&mut self) {
+        self.source_copy = None;
+    }
+
+    /// Freeze a copy presentation's AAC cuts without changing the shared
+    /// video's identity or the continuous-quality soundtrack's fixed grid.
+    pub fn align_to_copy_video(
+        &mut self,
+        video: &SegmentPlan,
+        duration_ms: i64,
+        grid: VodFrameGrid,
+    ) -> Option<()> {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        let aligned = if let Some(source) = &self.source_copy {
+            let end = source.end_ticks()?;
+            let video_end = video.entries.last()?.end_ticks();
+            let clock = u128::from(video.timescale);
+            if (u128::from(end) * clock)
+                .abs_diff(u128::from(video_end) * u128::from(VOD_AUDIO_RATE))
+                > clock * 2_400
+            {
+                return None;
+            }
+            hash.update(b"vod-copy-video-aligned-source-audio-v1\0");
+            hash.update([match source.codec {
+                SourceAudioCodec::Aac => 1,
+                SourceAudioCodec::Ac3 => 2,
+                SourceAudioCodec::Eac3 => 3,
+            }]);
+            hash.update(source.channels.to_le_bytes());
+            hash.update(source.clock_tolerance.to_le_bytes());
+            for (digest, size) in source.packets.iter() {
+                hash.update(digest);
+                hash.update(size.to_le_bytes());
+            }
+            let mut aligned = shared_audio_plan_aligned_to_video_with_width(
+                video,
+                end,
+                self.audio_bitrate_kbps,
+                source.packet_ticks(),
+            )?;
+            for entry in &mut aligned.entries {
+                entry.est_bytes = source.interval_bytes(entry.start_ticks, entry.end_ticks())?;
+            }
+            aligned
+        } else {
+            hash.update(b"vod-copy-video-aligned-aac-v1\0");
+            shared_audio_plan_aligned_to_video(
+                video,
+                grid.shared_audio_end_ticks(duration_ms),
+                self.audio_bitrate_kbps,
+            )?
+        };
+        hash.update(self.digest.as_bytes());
+        hash.update(aligned.timescale.to_le_bytes());
+        for entry in &aligned.entries {
+            hash.update(entry.start_ticks.to_le_bytes());
+            hash.update(entry.duration_ticks.to_le_bytes());
+        }
+        let source_rates = if self.source_copy.is_some() {
+            Some(copy_soundtrack_rates(&aligned)?)
+        } else {
+            None
+        };
+        self.alignment = Some(CopySoundtrackAlignment {
+            plan: std::sync::Arc::new(aligned),
+            digest: hex::encode(hash.finalize()),
+            source_rates,
+        });
+        Some(())
+    }
+
+    pub fn end_ticks_on_grid(&self, duration_ms: i64, grid: VodFrameGrid) -> u64 {
+        self.alignment
+            .as_ref()
+            .and_then(|alignment| alignment.plan.entries.last())
+            .map_or_else(
+                || grid.shared_audio_end_ticks(duration_ms),
+                PlanEntry::end_ticks,
+            )
     }
 
     pub fn verify_init(
         &self,
         init: &crate::fmp4::Init,
-    ) -> Result<crate::fmp4::AacSampleEntryFacts, crate::fmp4::Fmp4Error> {
+    ) -> Result<VodAudioSampleEntryFacts, crate::fmp4::Fmp4Error> {
+        if let Some(source) = &self.source_copy {
+            let (codec, channels) = match source.codec {
+                SourceAudioCodec::Aac => {
+                    let facts = crate::fmp4::aac_lc_sample_entry_facts(init)?;
+                    (facts.codec, facts.channels)
+                }
+                SourceAudioCodec::Ac3 | SourceAudioCodec::Eac3 => {
+                    let facts = crate::fmp4::dolby_audio_sample_entry_facts(init)?;
+                    if facts.joc {
+                        return Err(crate::fmp4::Fmp4Error::Unsupported(
+                            "copied E-AC-3 JOC requires HLS channel signaling".into(),
+                        ));
+                    }
+                    (facts.codec, facts.channels)
+                }
+            };
+            let expected_codec = match source.codec {
+                SourceAudioCodec::Aac => "mp4a.40.2",
+                SourceAudioCodec::Ac3 => "ac-3",
+                SourceAudioCodec::Eac3 => "ec-3",
+            };
+            if codec != expected_codec
+                || channels != source.channels
+                || init.tracks[0].timescale != VOD_AUDIO_RATE
+                || init.tracks[0].has_edit_list
+            {
+                return Err(crate::fmp4::Fmp4Error::Unsupported(
+                    "copied audio init differs from its frozen source track".into(),
+                ));
+            }
+            return Ok(VodAudioSampleEntryFacts {
+                codec,
+                channels,
+                sample_rate: VOD_AUDIO_RATE,
+                samples_per_frame: source.packet_ticks() as u16,
+            });
+        }
         let facts = crate::fmp4::aac_lc_sample_entry_facts(init)?;
         if u32::from(facts.channels) != self.audio_channels {
             return Err(crate::fmp4::Fmp4Error::Unsupported(
                 "shared AAC output channels differ from the frozen recipe".into(),
             ));
         }
-        Ok(facts)
+        Ok(VodAudioSampleEntryFacts {
+            codec: facts.codec,
+            channels: facts.channels,
+            sample_rate: facts.sample_rate,
+            samples_per_frame: facts.samples_per_frame,
+        })
     }
 
     pub fn plan(&self, duration_ms: i64) -> SegmentPlan {
-        vod_shared_audio_plan(duration_ms, self.audio_bitrate_kbps)
+        self.alignment.as_ref().map_or_else(
+            || vod_shared_audio_plan(duration_ms, self.audio_bitrate_kbps),
+            |alignment| alignment.plan.as_ref().clone(),
+        )
     }
 
     /// A presentation's soundtrack shares its film end with the frozen video
     /// cadence while keeping independent, whole-AAC-frame interval boundaries.
     pub fn plan_on_grid(&self, duration_ms: i64, grid: VodFrameGrid) -> SegmentPlan {
-        shared_audio_plan_ticks(
-            grid.shared_audio_end_ticks(duration_ms),
-            self.audio_bitrate_kbps,
+        self.alignment.as_ref().map_or_else(
+            || {
+                shared_audio_plan_ticks(
+                    grid.shared_audio_end_ticks(duration_ms),
+                    self.audio_bitrate_kbps,
+                )
+            },
+            |alignment| alignment.plan.as_ref().clone(),
         )
     }
 
@@ -1009,6 +1726,52 @@ impl VodSharedAudioRecipe {
             || execution.start_seconds < 0.0
         {
             return None;
+        }
+        if let Some(source) = &self.source_copy {
+            // Select the first whole planned packet with an output seek. A
+            // small preroll lets the demuxer seek independently. The writer
+            // verifies the resulting packet against its absolute plan before
+            // restoring the muxer's zero-based decode clock.
+            let preroll = (execution.start_seconds - 2.0).max(0.0);
+            let threshold = execution.start_seconds
+                - source.packet_ticks() as f64 / (2.0 * f64::from(VOD_AUDIO_RATE));
+            let mut args = vec![
+                "-copyts".into(),
+                "-itsoffset".into(),
+                source_clock.input_offset(),
+                "-ss".into(),
+                format!("{preroll:.9}"),
+                "-threads".into(),
+                "1".into(),
+                "-i".into(),
+                execution.source_path.to_string_lossy().into_owned(),
+            ];
+            if execution.start_seconds > 0.0 {
+                args.extend(["-ss".into(), format!("{threshold:.9}")]);
+            }
+            args.extend([
+                "-map".into(),
+                format!("0:a:{}", self.audio_index),
+                "-vn".into(),
+                "-sn".into(),
+                "-dn".into(),
+                "-map_chapters".into(),
+                "-1".into(),
+                "-c:a".into(),
+                "copy".into(),
+                "-avoid_negative_ts".into(),
+                "disabled".into(),
+                "-use_editlist".into(),
+                "0".into(),
+                "-movflags".into(),
+                "+empty_moov+delay_moov+default_base_moof".into(),
+                "-frag_duration".into(),
+                "2000000".into(),
+                "-f".into(),
+                "mp4".into(),
+                "pipe:1".into(),
+            ]);
+            return Some(args);
         }
         let clock = AudioClock::new(execution.start_seconds, self.audio_offset_ms);
         let anchor = vod_audio_anchor(execution.start_seconds) as f64 / f64::from(VOD_AUDIO_RATE);
@@ -1061,6 +1824,21 @@ impl VodSharedAudioRecipe {
             "pipe:1".into(),
         ])
     }
+}
+
+fn copy_soundtrack_rates(plan: &SegmentPlan) -> Option<(u64, u64)> {
+    let end = plan.entries.last()?.end_ticks();
+    let mut total = 0_u128;
+    let mut peak = 0_u128;
+    for entry in &plan.entries {
+        let bits_scaled = u128::from(entry.est_bytes) * 8 * u128::from(plan.timescale);
+        total += bits_scaled;
+        peak = peak.max(bits_scaled.div_ceil(u128::from(entry.duration_ticks)));
+    }
+    Some((
+        u64::try_from(peak).ok()?,
+        u64::try_from(total.div_ceil(u128::from(end))).ok()?,
+    ))
 }
 
 /// Compatibility entry point for existing resolved VOD callers.
@@ -1664,6 +2442,61 @@ pub fn vod_completed_reconstructed_pipe_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_soundtrack_uses_nearest_aac_frames_on_the_indexed_video_timeline() {
+        let mut video = SegmentPlan {
+            version: SEGPLAN_VERSION,
+            timescale: 90_000,
+            entries: Vec::new(),
+            target_duration: 15,
+        };
+        // The first boundary is exactly halfway between AAC frames. The
+        // second is irregular and must be rounded from the absolute origin.
+        for (index, [start, end]) in [[0, 540_480], [540_480, 1_361_110], [1_361_110, 1_900_000]]
+            .into_iter()
+            .enumerate()
+        {
+            video.entries.push(PlanEntry {
+                index: index as u32,
+                kind: PlanEntryKind::Video,
+                start_ticks: start,
+                duration_ticks: end - start,
+                est_bytes: 0,
+                cut: PlanCut::Clean,
+                fragments: 1,
+            });
+        }
+        let end = 1_013_333;
+        let audio = shared_audio_plan_aligned_to_video(&video, end, 160).expect("aligned AAC plan");
+        let starts = audio
+            .entries
+            .iter()
+            .map(|entry| entry.start_ticks)
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [0, 288_768, 726_016]);
+        let last = audio.entries.last().expect("final AAC segment");
+        assert_eq!(last.end_ticks(), end);
+        assert_eq!(audio.target_duration, 10);
+        assert_eq!(last.cut, PlanCut::EndOfStream);
+        assert!(audio
+            .entries
+            .windows(2)
+            .all(|pair| pair[0].end_ticks() == pair[1].start_ticks));
+        let mut rendition = split_audio('a', 'b', 2);
+        rendition.aligned_plan = Some(std::sync::Arc::new(audio.clone()));
+        let playlist = rendition
+            .media_playlist(&audio)
+            .expect("verified aligned playlist");
+        assert!(playlist.contains("#EXT-X-TARGETDURATION:10\n"));
+        assert!(playlist.contains("#EXTINF:6.016000,\nsegment/0.m4s"));
+        assert!(rendition
+            .media_playlist(&vod_shared_audio_plan(21_000, 160))
+            .is_err());
+        assert!(shared_audio_plan_aligned_to_video(&video, 726_016, 160).is_none());
+        video.entries[1].start_ticks = 1;
+        assert!(shared_audio_plan_aligned_to_video(&video, end, 160).is_none());
+    }
 
     #[test]
     fn held_source_origin_is_precise_signed_and_distinguishes_demux_default() {
@@ -2894,13 +3727,14 @@ mod tests {
             init_id: "e".repeat(64),
             recipe_id: "c".repeat(64),
             source_object_version: "source-one".into(),
-            facts: crate::fmp4::AacSampleEntryFacts {
+            facts: VodAudioSampleEntryFacts {
                 codec: "mp4a.40.2",
                 channels: 2,
                 sample_rate: 48_000,
                 samples_per_frame: 1_024,
             },
             bitrate_kbps: 160,
+            aligned_plan: None,
         };
         assert!(VodPresentationFamily::new(family.clone(), Some(soundtrack.clone())).is_err());
         let mut voiced = family;
@@ -3029,7 +3863,9 @@ mod tests {
             .master_playlist(&budgets, Some(&audio_budget))
             .expect("master");
         assert_eq!(master.matches("#EXT-X-MEDIA:TYPE=AUDIO").count(), 1);
-        assert_eq!(master.matches("AUDIO=\"shared\"").count(), 2);
+        assert_eq!(master.matches("AUDIO=\"audio\"").count(), 2);
+        assert_eq!(master.matches("VIDEO-RANGE=SDR").count(), 2);
+        assert!(master.contains("NAME=\"eng\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\""));
         assert!(master.contains("BANDWIDTH=4192000,AVERAGE-BANDWIDTH=3160000"));
         assert!(master.contains("BANDWIDTH=8192000,AVERAGE-BANDWIDTH=6160000"));
         assert!(master.contains("FRAME-RATE=23.976,CODECS=\"avc1.640032,mp4a.40.2\""));
@@ -3201,5 +4037,242 @@ mod tests {
             VodFrameGrid::new(60_000, 2_002),
             VodFrameGrid::new(30_000, 1_001)
         );
+    }
+
+    fn split_video() -> VodCopyVideoRendition {
+        VodCopyVideoRendition {
+            rendition_id: "a".repeat(64),
+            init_id: "b".repeat(64),
+            source_object_version: "source-one".into(),
+            facts: crate::fmp4::AvcSampleEntryFacts {
+                codec: "avc1.640028".into(),
+                width: 1920,
+                height: 1080,
+                color_primaries: 1,
+                color_transfer: 1,
+                color_matrix: 1,
+                full_range: false,
+            },
+            frame_rate: Some((24_000, 1_001)),
+        }
+    }
+
+    fn split_audio(id: char, init: char, channels: u16) -> VodSharedAudioRendition {
+        VodSharedAudioRendition {
+            rendition_id: id.to_string().repeat(64),
+            init_id: init.to_string().repeat(64),
+            recipe_id: "c".repeat(64),
+            source_object_version: "source-one".into(),
+            facts: VodAudioSampleEntryFacts {
+                codec: "mp4a.40.2",
+                channels,
+                sample_rate: 48_000,
+                samples_per_frame: 1_024,
+            },
+            bitrate_kbps: 160,
+            aligned_plan: None,
+        }
+    }
+
+    fn split_track(
+        id: char,
+        init: char,
+        index: i64,
+        lang: Option<&str>,
+        name: &str,
+    ) -> VodSplitSoundtrack {
+        VodSplitSoundtrack {
+            audio: split_audio(id, init, 2),
+            source_index: index,
+            language: lang.map(str::to_owned),
+            title: Some(name.into()),
+        }
+    }
+
+    fn budget(id: &str, peak: u64, average: Option<u64>) -> VodRenditionBandwidth {
+        VodRenditionBandwidth {
+            rendition_id: id.into(),
+            peak_bps: peak,
+            average_bps: average,
+            sustained_bps: None,
+        }
+    }
+
+    fn split_family() -> VodSplitCopyFamily {
+        VodSplitCopyFamily::new(
+            split_video(),
+            vec![
+                split_track('f', 'e', 2, Some("fre"), "Francais"),
+                split_track('d', '1', 1, Some("eng"), "English"),
+            ],
+            1,
+        )
+        .expect("family")
+    }
+
+    fn split_budgets() -> (VodRenditionBandwidth, Vec<VodRenditionBandwidth>) {
+        (
+            budget(&"a".repeat(64), 8_000_000, Some(6_000_000)),
+            vec![
+                budget(&"d".repeat(64), 200_000, Some(160_000)),
+                budget(&"f".repeat(64), 250_000, Some(150_000)),
+            ],
+        )
+    }
+
+    #[test]
+    fn split_copy_master_lists_every_language_with_one_default() {
+        let family = split_family();
+        let (video, audio) = split_budgets();
+        let master = family.master_playlist(&video, &audio, 1).expect("master");
+        let expected = format!(
+            "#EXTM3U\n#EXT-X-VERSION:7\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a1\",URI=\"audio/{d}/index.m3u8\"\n\
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"Francais\",LANGUAGE=\"fr\",DEFAULT=NO,AUTOSELECT=YES,CHANNELS=\"2\",STABLE-RENDITION-ID=\"a2\",URI=\"audio/{f}/index.m3u8\"\n\
+#EXT-X-STREAM-INF:BANDWIDTH=8250000,AVERAGE-BANDWIDTH=6160000,RESOLUTION=1920x1080,FRAME-RATE=23.976,CODECS=\"avc1.640028,mp4a.40.2\",VIDEO-RANGE=SDR,AUDIO=\"audio\"\n\
+video/{a}/index.m3u8\n",
+            d = "d".repeat(64),
+            f = "f".repeat(64),
+            a = "a".repeat(64),
+        );
+        assert_eq!(master, expected);
+        assert_eq!(
+            family
+                .soundtrack(&"f".repeat(64))
+                .expect("fre")
+                .source_index,
+            2
+        );
+        assert!(family.soundtrack(&"0".repeat(64)).is_none());
+    }
+
+    #[test]
+    fn split_copy_default_changes_flags_but_not_identity() {
+        let family = split_family();
+        let (video, audio) = split_budgets();
+        let eng = family.master_playlist(&video, &audio, 1).expect("eng");
+        let fre = family.master_playlist(&video, &audio, 2).expect("fre");
+        assert_ne!(eng, fre);
+        let strip = |text: &str| {
+            text.replace("DEFAULT=YES", "DEFAULT=_")
+                .replace("DEFAULT=NO", "DEFAULT=_")
+        };
+        assert_eq!(strip(&eng), strip(&fre));
+        assert!(eng.contains("NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES"));
+        assert!(fre.contains("NAME=\"Francais\",LANGUAGE=\"fr\",DEFAULT=YES"));
+        let other = VodSplitCopyFamily::new(
+            split_video(),
+            family.soundtracks().iter().rev().cloned().collect(),
+            2,
+        )
+        .expect("other default");
+        assert_eq!(family.id(), other.id());
+        assert_eq!(other.default_source_index(), 2);
+        let mut changed = family.soundtracks().to_vec();
+        changed[0].audio.init_id = "9".repeat(64);
+        assert_ne!(
+            family.id(),
+            VodSplitCopyFamily::new(split_video(), changed, 1)
+                .expect("changed")
+                .id()
+        );
+    }
+
+    #[test]
+    fn split_copy_family_refuses_inconsistent_soundtracks() {
+        let tracks = || {
+            vec![
+                split_track('d', '1', 1, Some("eng"), "English"),
+                split_track('f', 'e', 2, Some("fre"), "Francais"),
+            ]
+        };
+        assert!(VodSplitCopyFamily::new(split_video(), vec![], 1).is_err());
+        let mut dup_index = tracks();
+        dup_index[1].source_index = 1;
+        assert!(VodSplitCopyFamily::new(split_video(), dup_index, 1).is_err());
+        let mut other_source = tracks();
+        other_source[1].audio.source_object_version = "source-two".into();
+        assert!(VodSplitCopyFamily::new(split_video(), other_source, 1).is_err());
+        assert!(VodSplitCopyFamily::new(split_video(), tracks(), 9).is_err());
+        let mut dup_rendition = tracks();
+        dup_rendition[1].audio.rendition_id = dup_rendition[0].audio.rendition_id.clone();
+        assert!(VodSplitCopyFamily::new(split_video(), dup_rendition, 1).is_err());
+        let mut dup_init = tracks();
+        dup_init[1].audio.init_id = dup_init[0].audio.init_id.clone();
+        assert!(VodSplitCopyFamily::new(split_video(), dup_init, 1).is_ok());
+        let mut video_rendition = tracks();
+        video_rendition[0].audio.rendition_id = "a".repeat(64);
+        assert!(VodSplitCopyFamily::new(split_video(), video_rendition, 1).is_err());
+        let mut video_init = tracks();
+        video_init[0].audio.init_id = "b".repeat(64);
+        assert!(VodSplitCopyFamily::new(split_video(), video_init, 1).is_err());
+    }
+
+    #[test]
+    fn split_copy_master_refuses_incomplete_or_wrong_budgets() {
+        let family = split_family();
+        let (video, audio) = split_budgets();
+        assert!(family.master_playlist(&video, &audio[..1], 1).is_err());
+        let mut extra = audio.clone();
+        extra.push(budget(&"0".repeat(64), 100_000, None));
+        assert!(family.master_playlist(&video, &extra, 1).is_err());
+        let mut duplicate = audio.clone();
+        duplicate[1] = duplicate[0].clone();
+        assert!(family.master_playlist(&video, &duplicate, 1).is_err());
+        let wrong_video = budget(&"0".repeat(64), 8_000_000, None);
+        assert!(family.master_playlist(&wrong_video, &audio, 1).is_err());
+        assert!(family.master_playlist(&video, &audio, 7).is_err());
+        let invalid = budget(&"a".repeat(64), 0, None);
+        assert!(family.master_playlist(&invalid, &audio, 1).is_err());
+        let overflow = budget(&"a".repeat(64), u64::MAX, None);
+        assert!(family.master_playlist(&overflow, &audio, 1).is_err());
+    }
+
+    #[test]
+    fn split_copy_master_sanitizes_names_and_languages() {
+        let family = VodSplitCopyFamily::new(
+            split_video(),
+            vec![
+                split_track('d', '1', 1, Some("e\"n g\r\n-US"), "Say \"hi\"\r\nnow"),
+                split_track('f', 'e', 2, Some("  "), "Plain"),
+            ],
+            1,
+        )
+        .expect("family");
+        let (video, audio) = split_budgets();
+        let master = family.master_playlist(&video, &audio, 1).expect("master");
+        assert!(master.contains("NAME=\"Say 'hi'  now\",LANGUAGE=\"eng-US\",DEFAULT=YES"));
+        assert!(master.contains("NAME=\"Plain\",DEFAULT=NO"));
+        assert!(!master.contains("LANGUAGE=\"\""));
+        assert_eq!(master.lines().count(), 6);
+    }
+
+    #[test]
+    fn split_copy_master_omits_average_when_any_budget_lacks_one() {
+        let family = split_family();
+        let (video, mut audio) = split_budgets();
+        audio[1].average_bps = None;
+        let master = family.master_playlist(&video, &audio, 1).expect("master");
+        assert!(master.contains("BANDWIDTH=8250000,RESOLUTION"));
+        assert!(!master.contains("AVERAGE-BANDWIDTH"));
+        let (mut video, audio) = split_budgets();
+        video.average_bps = None;
+        let master = family.master_playlist(&video, &audio, 1).expect("master");
+        assert!(!master.contains("AVERAGE-BANDWIDTH"));
+    }
+
+    #[test]
+    fn split_copy_master_omits_unknown_frame_rate_and_language() {
+        let mut video = split_video();
+        video.frame_rate = None;
+        let family =
+            VodSplitCopyFamily::new(video, vec![split_track('d', '1', 1, None, "Audio")], 1)
+                .expect("family");
+        let (video_budget, audio) = split_budgets();
+        let master = family
+            .master_playlist(&video_budget, &audio[..1], 1)
+            .expect("master");
+        assert!(!master.contains("FRAME-RATE"));
+        assert!(!master.contains("LANGUAGE"));
     }
 }

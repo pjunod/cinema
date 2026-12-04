@@ -1,9 +1,87 @@
+plurx-player (0.5.10-1) stonking; urgency=medium
+
+  * Preserve TrueHD and DTS-family audio in muxed HLS remux sessions for
+    single-soundtrack titles with the Cinema Jellyfin companion.
+  * Keep split playback for soundtrack switching, native Dolby Vision
+    conversion and servers that cannot supply the soundtrack in muxed HLS.
+
+ -- Codex <noreply@openai.com>  Wed, 02 Dec 2026 15:45:04 -0500
+
+plurx-player (0.5.9-1) stonking; urgency=medium
+
+  * Use the packaged Cinema Jellyfin runtime for normal playback when it is
+    installed, including playback started from the desktop menu or a link.
+  * Recommend installing the Cinema Jellyfin companion where available.
+
+ -- Codex <noreply@openai.com>  Mon, 30 Nov 2026 12:35:00 -0500
+
+plurx-player (0.5.8-1) stonking; urgency=medium
+
+  * Ship route-aware playback so a change between a passthrough receiver
+    and a PCM output can keep the current title, position and audio track.
+  * Keep playback responsive when the route monitor or mpv IPC fails.
+
+ -- Codex <noreply@openai.com>  Sun, 29 Nov 2026 20:09:00 -0500
+
+plurx-player (0.5.7-1) stonking; urgency=medium
+
+  * Name the EL pill FEL or MEL from the renderer's own per-frame NLQ level
+    (mpv +rogdv5.8 enhancement-layer-nlq-active) as soon as frames are
+    mapped, instead of waiting for the server's title scan; the scan stays a
+    cross-check, and a disagreement is marked on the pill and named in Info.
+
+ -- Claude Agent <noreply@anthropic.com>  Fri, 27 Nov 2026 15:20:00 -0500
+
+plurx-player (0.5.6-1) stonking; urgency=medium
+
+  * Name the EL pill FEL or MEL when the server's title scan has classified
+    a Dolby Vision Profile 7 enhancement layer, as the Info panel does; an
+    unclassified layer keeps EL.
+  * Keep the server's MEL row on processed routes and name the composed
+    layer FEL or MEL in the EL detail (from #1950).
+  * Show the Dolby Vision metadata and display target rows, grouped as
+    Input, Processing and Output.
+  * Coalesce Cinema's renders so a slow one cannot starve the hide timer, and
+    flush the click binding in the pass that changes it.
+
+ -- Claude Agent <noreply@anthropic.com>  Thu, 26 Nov 2026 11:59:20 -0500
+
+plurx-player (0.5.5-1) stonking; urgency=medium
+
+  * Hide Cinema's playback controls again during Dolby Vision playback: take
+    native-dovi-target-state from its notification instead of reading it on
+    every render, which waited a frame on mpv's video-output thread and kept
+    the hide timer from running.
+
+ -- Claude Agent <noreply@anthropic.com>  Wed, 25 Nov 2026 15:35:23 -0500
+
+plurx-player (0.5.4-1) stonking; urgency=medium
+
+  * Light Cinema's EL pill from mpv's enhancement-layer-composed level in
+    native-dovi-target-state, so it follows the presented frame and returns
+    after a seek; an mpv without the field keeps the earlier inference.
+  * Keep mpv's control socket within the AF_UNIX path limit when the runtime
+    or temporary directory is deep.
+
+ -- Claude Agent <noreply@anthropic.com>  Wed, 25 Nov 2026 10:38:29 -0500
+
+plurx-player (0.5.3-1) stonking; urgency=medium
+
+  * Draw the web player's quality pills in Cinema: resolution, dynamic range
+    (source -> what mpv renders), the active Dolby Vision enhancements
+    (FEL / EL / RPU / DYN) and the audio format, with matching Playback info
+    rows for the mapper and each enhancement.
+  * Read the mapper only from VO info lines, and keep the current server
+    processing report across a failed control exchange.
+
+ -- Claude Agent <noreply@anthropic.com>  Sat, 21 Nov 2026 22:41:14 -0500
+
 plurx-player (0.5.2-1) stonking; urgency=medium
 
   * Identify mpv as the session consumer on initial playback, seek recreation
     and quality replacement so the server can select its startup contract.
 
- -- Codex Agent <codex-agent@invalid>  Tue, 17 Nov 2026 16:38:25 +0000
+ -- Codex Agent <codex-agent@plurx.invalid>  Tue, 17 Nov 2026 16:38:25 +0000
 
 plurx-player (0.5.1-1) stonking; urgency=medium
 
@@ -11,7 +89,7 @@ plurx-player (0.5.1-1) stonking; urgency=medium
     owner epoch, including seek, retry and next-episode replacement.
   * Preserve the incumbent counter when a provisional quality change rolls back.
 
- -- Codex Agent <codex-agent@invalid>  Fri, 13 Nov 2026 19:40:00 +0000
+ -- Codex Agent <codex-agent@plurx.invalid>  Fri, 13 Nov 2026 19:40:00 +0000
 
 plurx-player (0.5.0-1) stonking; urgency=medium
 

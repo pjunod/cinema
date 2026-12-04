@@ -149,6 +149,8 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case seekPresentationDeadline = "seek_presentation_deadline"
     /// Seek telemetry survives Pause and same-target reopen, but not a new destination.
     case seekTelemetrySupersession = "seek_telemetry_supersession"
+    /// Preparing a position survives a change to transport intent alone.
+    case seekPreparationDestination = "seek_preparation_destination"
     /// `makePeriodicPlaybackObservation`: the black-frame decode-failure
     /// handler. `started` stays beside it as a predicate.
     case blackFrameDecodeFailure = "black_frame_decode_failure"
@@ -157,6 +159,10 @@ enum AttemptFence: String, CaseIterable, Sendable {
     case stallRecovery = "stall_recovery"
     /// `handleItemFailure`: the failure ladder after its control ask.
     case itemFailureLadder = "item_failure_ladder"
+    case startupSurfaceFrame = "startup_surface_frame"
+    case displaySwitchObservation = "display_switch_observation"
+    case displaySwitchRetry = "display_switch_retry"
+    case displaySwitchFallback = "display_switch_fallback"
     case blackFrameDecoderAcknowledgement = "black_frame_decoder_acknowledgement"
     case itemDecoderAcknowledgement = "item_decoder_acknowledgement"
     case stallCandidateAcknowledgement = "stall_candidate_acknowledgement"
@@ -203,6 +209,13 @@ enum AttemptFence: String, CaseIterable, Sendable {
     /// report belongs to the explicit Apply with restart that asked for it.
     case retainedQualityRestart = "retained_quality_restart"
 
+    /// An awaited in-place soundtrack selection belongs to its viewer action.
+    case splitAudioSelectionOwner = "split_audio_selection_owner"
+    /// Only the original action may settle its pending soundtrack selection.
+    case splitAudioSelectionCompletion = "split_audio_selection_completion"
+    /// A soundtrack reopen follows the action and its captured seek destination.
+    case audioReopenAfterControl = "audio_reopen_after_control"
+
     /// A subtitle reopen may report success only to its original viewer action.
     case subtitleReopenCompletion = "subtitle_reopen_completion"
     /// Only the current caption selection may clear its owned task.
@@ -228,9 +241,14 @@ enum AttemptFence: String, CaseIterable, Sendable {
         switch self {
         case .seekPresentationDeadline: return [.open, .viewerAction, .seek]
         case .seekTelemetrySupersession: return [.seek]
+        case .seekPreparationDestination: return [.viewerAction, .seek]
         case .blackFrameDecodeFailure: return [.lifecycle, .viewerAction]
         case .stallRecovery: return [.open, .viewerAction]
         case .itemFailureLadder: return [.open, .viewerAction]
+        case .startupSurfaceFrame: return [.open, .viewerAction]
+        case .displaySwitchObservation: return [.open, .viewerAction]
+        case .displaySwitchRetry: return [.open, .viewerAction]
+        case .displaySwitchFallback: return [.open, .viewerAction]
         case .blackFrameDecoderAcknowledgement: return [.lifecycle, .viewerAction]
         case .itemDecoderAcknowledgement: return [.open, .viewerAction]
         case .stallCandidateAcknowledgement: return [.open, .viewerAction]
@@ -252,6 +270,9 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .preparedPipelineRollback: return [.lifecycle, .open, .seek]
         case .preparedCommit: return [.viewerAction]
         case .retainedQualityRestart: return [.viewerAction]
+        case .splitAudioSelectionOwner: return [.viewerAction]
+        case .splitAudioSelectionCompletion: return [.viewerAction]
+        case .audioReopenAfterControl: return [.viewerAction, .seek]
         case .subtitleReopenCompletion: return [.viewerAction]
         case .progressiveCaptionCleanup: return [.viewerAction]
         case .progressiveCaptionAfterControl: return [.viewerAction]
@@ -262,5 +283,14 @@ enum AttemptFence: String, CaseIterable, Sendable {
         case .translatedCaptionDecision: return [.viewerAction]
         case .translatedCaptionFailure: return [.viewerAction]
         }
+    }
+
+    func isCurrent(_ captured: Attempt, now: Attempt) -> Bool {
+        if self == .seekPreparationDestination {
+            // Either authority can keep the destination current. The caller
+            // separately requires the same lifecycle, open attempt, and item.
+            return captured.staleScopes(now, scopes: scopes).count < scopes.count
+        }
+        return captured.stillCurrent(now, scopes: scopes)
     }
 }

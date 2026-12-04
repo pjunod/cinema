@@ -73,10 +73,12 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+import tv.plurx.app.data.Session
 import tv.plurx.app.data.ItemAnnotations
 import tv.plurx.app.data.Item
 import tv.plurx.app.data.ItemDetail
 import tv.plurx.app.data.MediaFileDto
+import tv.plurx.app.data.Picture
 import tv.plurx.app.data.ReadingState
 import tv.plurx.app.ui.components.ChoicePicker
 import tv.plurx.app.ui.components.LoadingBox
@@ -92,6 +94,11 @@ import tv.plurx.app.ui.components.formatTime
 import tv.plurx.app.ui.components.imageUrl
 import tv.plurx.app.ui.components.safeDisplayInsets
 import tv.plurx.app.ui.components.detailMediaFacts
+import tv.plurx.app.ui.components.FactSection
+import tv.plurx.app.ui.components.PictureRow
+import tv.plurx.app.ui.components.dolbyVisionFacts
+import tv.plurx.app.ui.components.fileFacts
+import tv.plurx.app.ui.components.videoFacts
 import tv.plurx.app.ui.components.audioPreferredLanguageLine
 import tv.plurx.app.ui.components.audioStreamLabel
 import tv.plurx.app.ui.components.subtitlePreferredLanguageLine
@@ -321,10 +328,11 @@ private fun DetailContent(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     if (item.isPlayableVideo && detail.files.size > 1 && best != null) {
-                        ChoicePicker(label = "Version", value = best, options = detail.files, optionLabel = { it.filename }, onSelect = { selectedVersion = it.id })
+                        ChoicePicker(label = "Version", value = best, options = detail.files, optionLabel = { it.filename }, onSelect = { selectedVersion = it.id }, optionDetail = { it.dv_facts })
                     }
                     (if (item.isPlayableVideo && best != null) listOf(best) else detail.files).forEachIndexed { index, file ->
-                        val chosen = trackChoices[file.id] ?: PreplayTracks.NONE
+                        val chosen = (trackChoices[file.id] ?: PreplayTracks.NONE)
+                            .withCurrentSubtitles(file.subtitle_streams)
                         VersionCard(
                             vm = vm,
                             file = file,
@@ -348,6 +356,7 @@ private fun DetailContent(
                             // or a book has nothing here worth a picker.
                             showTracks = item.isPlayableVideo,
                             tracks = chosen,
+                            onSubtitlesChanged = onWatchedChanged,
                             onTracks = { picked ->
                                 trackChoices = trackChoices + (file.id to picked)
                             },
@@ -827,6 +836,7 @@ private fun VersionCard(
     showTracks: Boolean,
     tracks: PreplayTracks,
     onTracks: (PreplayTracks) -> Unit,
+    onSubtitlesChanged: () -> Unit,
 ) {
     Column(
         Modifier.fillMaxWidth().background(SurfaceHi, MaterialTheme.shapes.medium)
@@ -838,9 +848,67 @@ private fun VersionCard(
             if (!file.available) SpecChip("Missing", MaterialTheme.colorScheme.error)
             if (showPlay) TvOutlinedButton(onClick = { onPlay(playStartMs) }) { Text("Play") }
         }
-        Text(detailMediaFacts(file).joinToString(" · ") { it.label }, style = MaterialTheme.typography.bodyMedium)
-        Text(file.filename, color = Muted, style = MaterialTheme.typography.labelMedium)
-        Text(fileSpecLine(file), color = Muted, style = MaterialTheme.typography.bodyMedium)
+        // Flat labelled sections with hairlines, not dot-separated strings.
+        FactSection("Video", videoFacts(file))
+        FactSection("Dolby Vision", dolbyVisionFacts(file))
+        if (showTracks && file.video_codec != null && file.available) {
+            // What plays on THIS device, answered by `/decision` for its own
+            // capabilities. Hidden until it answers, and when the server
+            // returns no row; opening it never starts work, only Prepare does.
+            val scope = rememberCoroutineScope()
+            val context = androidx.compose.ui.platform.LocalContext.current
+            var picture by remember(file.id) { mutableStateOf<Picture?>(null) }
+            var asked by remember(file.id) { mutableIntStateOf(0) }
+            var preparing by remember(file.id) { mutableStateOf(false) }
+            var jobSheet by remember(file.id) { mutableStateOf<String?>(null) }
+            jobSheet?.let { id ->
+                tv.plurx.app.ui.components.EnhancementWorkSheet(
+                    jobId = id,
+                    load = vm::enhancementWork,
+                    prioritize = vm::prioritizeEnhancementWork,
+                    cancel = vm::cancelEnhancementWork,
+                    onDismiss = { jobSheet = null; asked += 1 },
+                )
+            }
+            LaunchedEffect(file.id, asked) {
+                picture = try {
+                    vm.picture(file.id)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            picture?.let { shown ->
+                PictureRow(
+                    picture = shown,
+                    preparing = preparing,
+                    onPrepare = {
+                        scope.launch {
+                            preparing = true
+                            val outcome = try {
+                                vm.prepareEnhancements(file.id)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                tv.plurx.app.ui.components.PrepareOutcome(false, null)
+                            }
+                            val accepted = outcome.accepted
+                            android.widget.Toast.makeText(
+                                context,
+                                if (accepted) "Preparing enhancements"
+                                else outcome.message ?: "Couldn\u2019t prepare enhancements",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
+                            preparing = false
+                            if (accepted) asked += 1
+                        }
+                    },
+                    onViewJob = { jobSheet = it },
+                )
+            }
+        }
+        FactSection("File", fileFacts(file))
         if (!file.available) {
             Text(
                 file.missing_path ?: "This file is missing on the server and cannot be played.",
@@ -860,6 +928,7 @@ private fun VersionCard(
                 enabled = file.available,
                 tracks = tracks,
                 onTracks = onTracks,
+                onSubtitlesChanged = onSubtitlesChanged,
             )
         }
         if (showTracks) {
@@ -909,6 +978,7 @@ private fun TrackFactsCard(
     enabled: Boolean,
     tracks: PreplayTracks,
     onTracks: (PreplayTracks) -> Unit,
+    onSubtitlesChanged: () -> Unit,
 ) {
     // Pricing a subtitle is the server's answer too. Ask `/decision` with the
     // pending selection and read `selection`; a newer choice supersedes the
@@ -929,13 +999,22 @@ private fun TrackFactsCard(
             }
         }
     }
+    val aiSelection = remember(file.id, Session.playbackAuthorization().generation) { ItemSubtitleSelection() }
     TrackFactsSection(
         file = file,
         enabled = enabled,
         tracks = tracks,
         subtitleNotice = preplaySubtitleNotice(cost),
-        onTracks = onTracks,
+        onTracks = { picked ->
+            aiSelection.cancel()
+            onTracks(picked)
+        },
     )
+    if (file.video_codec != null) {
+        AISubtitleItemSection(vm, file, enabled, tracks, aiSelection, onSubtitlesChanged) { choice ->
+            onTracks(tracks.copy(subtitle = choice))
+        }
+    }
 }
 
 @Composable
@@ -998,7 +1077,7 @@ internal fun TrackFactsSection(
             TrackChoiceRow("Off", chosenSubtitle == null, defaults != null && defaults.subtitle.selected_index == null, enabled, { onTracks(tracks.copy(subtitle = SubtitleChoice(null))) })
             subMatches.take(if (subAll) subMatches.size else 6).forEach { stream ->
                 val index = stream.index
-                TrackChoiceRow(subtitleStreamLabel(stream), index != null && index == chosenSubtitle, index != null && index == defaults?.subtitle?.selected_index, enabled && index != null, { if (index != null) onTracks(tracks.copy(subtitle = SubtitleChoice(index))) })
+                TrackChoiceRow(subtitleStreamLabel(stream), index != null && index == chosenSubtitle, index != null && index == defaults?.subtitle?.selected_index, enabled && index != null, { if (index != null) onTracks(tracks.copy(subtitle = SubtitleChoice(index, stream.track_id))) })
             }
             if (subMatches.size > 6) TvTextButton(onClick = { subAll = !subAll }) { Text(if (subAll) "Show fewer tracks" else "Show all ${subMatches.size} tracks") }
             if (subMatches.isEmpty()) Text("No matching tracks", color = Muted)
@@ -1108,16 +1187,6 @@ private fun SpecChip(text: String, color: Color = Accent) {
         style = MaterialTheme.typography.labelMedium,
         modifier = Modifier.border(1.dp, color, MaterialTheme.shapes.small).padding(horizontal = 8.dp, vertical = 4.dp),
     )
-}
-
-private fun fileSpecLine(file: MediaFileDto): String {
-    val bits = listOfNotNull(
-        file.duration_ms?.takeIf { it > 0 }?.let(::formatTime),
-        file.container?.uppercase(),
-        file.bitrate?.let { "%.1f Mbps".format(it / 1_000_000.0) },
-        file.size.takeIf { it > 0 }?.let { "%.1f GB".format(it / 1_073_741_824.0) },
-    )
-    return bits.joinToString("   ")
 }
 
 internal fun playbackFile(item: Item, files: List<MediaFileDto>, positionMs: Long): MediaFileDto? {

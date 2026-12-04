@@ -507,9 +507,14 @@ struct PlurxAPI {
         caps: DeviceCaps,
         query: [URLQueryItem],
         legacyQuery: () -> [URLQueryItem],
-        fileContext: PlaybackFileContext? = nil
+        fileContext: PlaybackFileContext? = nil,
+        speculative: Bool = false
     ) async throws -> Decision {
         let context = try PlaybackFileContext.localCall(fileId, context: fileContext)
+        if speculative {
+            return try await post(try context.apiPath("hls/startup-decision"),
+                                  query: query, body: DecisionBody(caps: caps))
+        }
         do {
             return try await post(
                 try context.apiPath("decision"),
@@ -520,6 +525,57 @@ struct PlurxAPI {
             guard Self.shouldFallBackToLegacyDecision(after: error, caps: caps) else { throw error }
             return try await get(try context.apiPath("decision"), query: legacyQuery())
         }
+    }
+
+    private struct EmptyBody: Encodable {}
+
+    /// Ask the server to run the complete-title scan this file's enhancement
+    /// needs (`POST /files/{id}/enhancements/prepare`, docs/API.md section 7.2).
+    /// A one-time analysis request, not a playback dependency: Play never waits
+    /// on it. 200 and 202 are both success; the caller asks `/decision` again.
+    func prepareEnhancements(fileId: Int) async throws {
+        // Read the body: a 429 `prepare_rate_limited` carries the message the
+        // viewer is shown.
+        var req = try jsonRequest("files/\(fileId)/enhancements/prepare", body: EmptyBody())
+        Session.shared.authorize(&req)
+        let (data, resp) = try await ReadAfterHTTP.shared.data(for: req, using: session)
+        try Self.check(resp, data: data)
+    }
+
+    struct PictureResponse: Decodable {
+        let fileId: Int
+        /// Null for a file without video; never fails the decode.
+        let picture: PictureOutlook?
+    }
+
+    /// This device's Picture row (`POST /files/{id}/picture`, docs/API.md
+    /// section 7.2): planned from stored evidence, so opening an item never
+    /// launches a probe. `caps` is the document `/decision` takes.
+    func picture(fileId: Int, caps: DeviceCaps) async throws -> PictureOutlook? {
+        let response: PictureResponse = try await post("files/\(fileId)/picture", body: DecisionBody(caps: caps))
+        return response.fileId == fileId ? response.picture : nil
+    }
+
+    /// The viewer-safe job view behind "View job" (docs/API.md,
+    /// `GET /enhancement-work/{job_id}`); 404 for any other kind of job.
+    func enhancementWork(jobId: String) async throws -> EnhancementWork {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encoded = jobId.addingPercentEncoding(withAllowedCharacters: allowed) ?? jobId
+        return try await get("enhancement-work/\(encoded)")
+    }
+
+    /// Admin only: move a queued enhancement ahead of ordinary analysis.
+    func prioritizeClusterJob(id: String) async throws {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+        try await postNoContent("cluster/jobs/\(encoded)/prioritize", body: EmptyBody())
+    }
+
+    /// Admin only: idempotent cooperative cancellation.
+    func cancelClusterJob(id: String) async throws {
+        let allowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: allowed) ?? id
+        try await postNoContent("cluster/jobs/\(encoded)/cancel", body: EmptyBody())
     }
 
     /// Behaviour-preserving across the `.refused` split: a server that now
@@ -639,6 +695,14 @@ struct PlurxAPI {
             using: preparationSession
         )
         return Self.acceptHlsSessionPresentation(started)
+    }
+
+    func prepareHlsStartup(fileId: Int, body: CreateSessionRequest) async throws {
+        let context = try PlaybackFileContext.local(fileId)
+        var request = try jsonRequest(try context.apiPath("hls/prepare-startup"), body: body)
+        Session.shared.authorize(&request)
+        let (data, response) = try await ReadAfterHTTP.shared.data(for: request, using: preparationSession)
+        try Self.check(response, data: data)
     }
 
     // MARK: - Library channels
@@ -891,6 +955,9 @@ struct CaptionServiceError: LocalizedError {
     let code: String
     var operationId: String? = nil
     var ambiguous: Bool { status == 408 || status >= 500 }
+    var endsAISubtitleOperation: Bool {
+        [401, 403, 404].contains(status) || (status == 409 && code == "source_changed")
+    }
     var errorDescription: String? { Self.message(code) }
     static func message(_ code: String?) -> String {
         switch code {
@@ -939,6 +1006,18 @@ extension PlurxAPI {
                                          headers: headers, maximumBytes: maximumBytes)
         return CaptionHTTPReply(value: try Self.decoder.decode(T.self, from: raw.value),
                                 response: raw.response, elapsedMs: raw.elapsedMs)
+    }
+
+    /// HLS uses the session capability in the asset URL. A response from a
+    /// redirect, cache, or different session cannot attest its rendition names.
+    func attachedSubtitleMaster(at url: URL) async throws -> String {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        request.setValue("application/vnd.apple.mpegurl", forHTTPHeaderField: "Accept")
+        let (bytes, response) = try await ReadAfterHTTP.shared.boundedData(
+            for: request, using: session, maximumBytes: 256 * 1024)
+        guard let http = response as? HTTPURLResponse, http.url == url, http.statusCode == 200,
+              let master = String(data: bytes, encoding: .utf8) else { throw CaptionProtocolError.invalid }
+        return master
     }
 
     func captionBytes(_ path: String, method: String = "GET",

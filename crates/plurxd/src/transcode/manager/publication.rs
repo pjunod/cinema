@@ -363,15 +363,22 @@ impl TranscodeManager {
             {
                 return Err(MediaResponsePublicationRejection::OwnerGone);
             }
-            if object == crate::playback_control::RollingResponseObject::VideoMediaPlaylist && {
-                require_publication_authority!();
-                !tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    session.publish_compatibility_playlist(*producer_attempt, deadline),
-                )
-                .await
-                .unwrap_or(false)
-            } {
+            #[cfg(target_os = "linux")]
+            let core_copy_playlist = session.selected_core_copy;
+            #[cfg(not(target_os = "linux"))]
+            let core_copy_playlist = false;
+            if object == crate::playback_control::RollingResponseObject::VideoMediaPlaylist
+                && !core_copy_playlist
+                && {
+                    require_publication_authority!();
+                    !tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        session.publish_compatibility_playlist(*producer_attempt, deadline),
+                    )
+                    .await
+                    .unwrap_or(false)
+                }
+            {
                 require_publication_authority!();
                 fail_prepublication_transaction(
                     session,
@@ -1034,6 +1041,7 @@ impl TranscodeManager {
                     // here would advertise `dvh1.07.06` for that media.
                     convert_dolby_vision: facts.convert_dolby_vision,
                     dual_layer_as_copied: false,
+                    hdr10plus_generated: false,
                 },
                 probe_json.as_deref(),
             );
@@ -1190,6 +1198,7 @@ impl TranscodeManager {
     ) -> Result<(Vec<u8>, MediaResponseOwner), PlaylistPublicationError> {
         self.playlist_with_owner_before(session_id, self.playlist_request_deadline())
             .await
+            .map(|(bytes, owner)| (bytes.into_bytes().to_vec(), owner))
     }
 
     /// One absolute HTTP patience boundary. Reclassification may inspect a
@@ -1202,7 +1211,7 @@ impl TranscodeManager {
         self: &Arc<Self>,
         session_id: &str,
         deadline: Instant,
-    ) -> Result<(Vec<u8>, MediaResponseOwner), PlaylistPublicationError> {
+    ) -> Result<(crate::vodserve::ReadyBytes, MediaResponseOwner), PlaylistPublicationError> {
         let budget = self.playlist_wait();
         if tokio::time::Instant::now().into_std() >= deadline {
             return Err(PlaylistPublicationError::without_owner(
@@ -1271,7 +1280,7 @@ impl TranscodeManager {
         session: Arc<Session>,
         deadline: Instant,
         budget: Duration,
-    ) -> Result<(Vec<u8>, MediaResponseOwner), PlaylistPublicationError> {
+    ) -> Result<(crate::vodserve::ReadyBytes, MediaResponseOwner), PlaylistPublicationError> {
         // Hold the request until the playlist exists. On the transcode path
         // that is a beat after ffmpeg starts; on the copy path it is the
         // publish gate filling (COPY_PUBLISH_GATE_SECS), which on a
@@ -1323,52 +1332,83 @@ impl TranscodeManager {
                 // fallback. Fence each concrete read, not the whole wait, so old
                 // bytes are retried while valid successor bytes keep the original
                 // request alive.
-                let playlist_bytes = if let Some(manifest) = &session.cache_manifest {
-                    if session
-                        .cache_location
-                        .as_ref()
-                        .is_some_and(|location| location.storage_class == "shared")
-                    {
-                        let Some(shared_cache) = self.shared_cache.as_ref() else {
-                            return Err(PlaylistPublicationError::for_session(
-                                PlaylistError::SessionFailed(
-                                    "shared cache coordinator is unavailable".to_owned(),
-                                ),
-                                &session,
-                            ));
-                        };
-                        let manifest = Arc::clone(manifest);
-                        let directory = session.dir.clone();
-                        shared_cache
-                            .run_mount_io("shared_playlist_read_timeout", async move {
-                                manifest
-                                    .read_verified_playlist(&directory, "index.m3u8")
-                                    .await
-                                    .map_err(|error| error.to_string())
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        manifest
-                            .read_verified_playlist(&session.dir, "index.m3u8")
-                            .await
-                            .ok()
-                            .flatten()
-                    }
-                } else if session.cached {
-                    plurx_core::transcode::manifest::read_bounded_playlist(
-                        &session.dir,
-                        "index.m3u8",
-                    )
+                #[cfg(target_os = "linux")]
+                let core_copy_output = session
+                    .core_copy
+                    .lock()
                     .await
-                    .ok()
-                    .flatten()
+                    .as_ref()
+                    .map(|owner| owner.output());
+                #[cfg(not(target_os = "linux"))]
+                let core_copy_output: Option<()> = None;
+                let playlist_bytes = if let Some(core_copy_output) = core_copy_output.as_ref() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        core_copy_output
+                            .playlist_buffer(deadline)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(crate::vodserve::ReadyBytes::Finite)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = core_copy_output;
+                        None
+                    }
+                } else if session.selected_core_copy {
+                    // The selected copy owner may have moved into its compact
+                    // close ticket. Its pathname is never a legacy fallback.
+                    None
                 } else {
-                    session
-                        .served_playlist(producer_attempt)
+                    let legacy = if let Some(manifest) = &session.cache_manifest {
+                        if session
+                            .cache_location
+                            .as_ref()
+                            .is_some_and(|location| location.storage_class == "shared")
+                        {
+                            let Some(shared_cache) = self.shared_cache.as_ref() else {
+                                return Err(PlaylistPublicationError::for_session(
+                                    PlaylistError::SessionFailed(
+                                        "shared cache coordinator is unavailable".to_owned(),
+                                    ),
+                                    &session,
+                                ));
+                            };
+                            let manifest = Arc::clone(manifest);
+                            let directory = session.dir.clone();
+                            shared_cache
+                                .run_mount_io("shared_playlist_read_timeout", async move {
+                                    manifest
+                                        .read_verified_playlist(&directory, "index.m3u8")
+                                        .await
+                                        .map_err(|error| error.to_string())
+                                })
+                                .await
+                                .ok()
+                                .flatten()
+                        } else {
+                            manifest
+                                .read_verified_playlist(&session.dir, "index.m3u8")
+                                .await
+                                .ok()
+                                .flatten()
+                        }
+                    } else if session.cached {
+                        plurx_core::transcode::manifest::read_bounded_playlist(
+                            &session.dir,
+                            "index.m3u8",
+                        )
                         .await
-                        .map(|bytes| bytes.as_ref().to_vec())
+                        .ok()
+                        .flatten()
+                    } else {
+                        session
+                            .served_playlist(producer_attempt)
+                            .await
+                            .map(|bytes| bytes.as_ref().to_vec())
+                    };
+                    legacy.map(crate::vodserve::ReadyBytes::Local)
                 };
                 if session.replacing_child.load(Acquire)
                     || session.control.current_producer_attempt() != producer_attempt
@@ -1708,6 +1748,9 @@ impl TranscodeManager {
             {
                 return Err(MediaResponsePublicationRejection::StateChanged);
             }
+            if let Some(artifact) = &session.rolling_artifact {
+                return Ok(artifact.segment_window_seconds(segment_index));
+            }
             let window = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 session.segments.lock(),
@@ -1767,7 +1810,6 @@ impl TranscodeManager {
         root: &crate::vodserve::PreparedRootAdmission,
         cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<bool, String> {
-        use plurx_core::fmp4::{segment_name, FragmentReader, Unit};
         let session = self
             .sessions
             .lock()
@@ -1792,7 +1834,7 @@ impl TranscodeManager {
             .ok_or("native splice has no FEL renderer")?;
         if !encoding.preserves_processed_dv()
             || encoding.processed_fel() != Some(true)
-            || !runtime.source.unchanged()
+            || !runtime.source.unchanged().await
         {
             return Ok(false);
         }
@@ -1834,14 +1876,13 @@ impl TranscodeManager {
         } else {
             0
         };
-        let input = tokio::fs::read(session.dir.join("init.mp4"))
-            .await
-            .map_err(|err| err.to_string())?;
-        let mut reader = FragmentReader::new();
-        reader.push(&input);
-        let Some(Unit::Init(init)) = reader.next_unit().map_err(|err| err.to_string())? else {
-            return Err("native splice copy init missing".into());
-        };
+        let format = split
+            .committed_video_format()
+            .ok_or("native splice has no committed video format")?;
+        let track = format
+            .init()
+            .video()
+            .ok_or("native splice format has no video")?;
         let grants = || {
             crate::copyseg::WriteGrants::new(
                 Arc::clone(permit.ledger()),
@@ -1859,6 +1900,9 @@ impl TranscodeManager {
         let mut had_commit = false;
         let mut last_committed = split.prepared_head_frontier(attempt);
         let mut last_attempted = last_committed.unwrap_or(0);
+        let mut preparation_decline_logged = false;
+        let mut publication_decline_logged = false;
+        let session_log_id = session_log_id(session_id);
         loop {
             let changed = split.changed.notified();
             tokio::pin!(changed);
@@ -1867,7 +1911,7 @@ impl TranscodeManager {
                 || session.control.is_retired()
                 || session.failed.load(Relaxed)
                 || session.control.current_producer_attempt() != attempt
-                || !runtime.source.unchanged()
+                || !runtime.source.unchanged().await
             {
                 return Ok(had_commit);
             }
@@ -1927,39 +1971,45 @@ impl TranscodeManager {
                 }
             };
             last_attempted = index;
+            let started_at = Instant::now();
             let prepared = async {
-                let raw = tokio::fs::read(session.dir.join(segment_name(index)))
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let next_raw = tokio::fs::read(session.dir.join(segment_name(index + 1)))
-                    .await
-                    .map_err(|err| err.to_string())?;
-                let mut author = crate::copyseg::NativeSplitAuthor::new(init.clone())
-                    .map_err(|err| err.to_string())?;
-                let first_sequence = u32::try_from(index)
+                let segment = split
+                    .open_splice_video(&session.dir, index, &format)
+                    .await?;
+                let next = split
+                    .open_splice_video(&session.dir, index + 1, &format)
+                    .await?;
+                let epoch_start = session
+                    .takeover
+                    .as_ref()
+                    .map_or(0, |epoch| epoch.media_sequence);
+                let first_sequence = u64::try_from(epoch_start)
                     .ok()
+                    .and_then(|first| index.checked_sub(first))
+                    .and_then(|relative| u32::try_from(relative).ok())
                     .and_then(|i| i.checked_mul(256))
                     .ok_or("native splice sequence overflow")?;
-                let mut segment = author
-                    .segment(&raw, first_sequence)
-                    .map_err(|err| err.to_string())?;
-                let next = author
-                    .segment(
-                        &next_raw,
-                        first_sequence
-                            .checked_add(256)
-                            .ok_or("native splice sequence overflow")?,
-                    )
-                    .map_err(|err| err.to_string())?;
-                if !author.video.admits_ordinary_return(&next.public_video)
-                    || segment.ordinary.tracks[0].sample_count() as u64 != entry.samples
+                let ordinary = segment
+                    .track(track.id)
+                    .ok_or("native splice ordinary video is missing")?;
+                let return_extent = next
+                    .track(track.id)
+                    .ok_or("native splice return video is missing")?;
+                if !format.admits_ordinary_return(&next)
+                    || ordinary.sample_count() as u64 != entry.samples
+                    || ordinary.base_decode_time.checked_add(ordinary.duration())
+                        != Some(return_extent.base_decode_time)
                 {
                     return Err("native splice has no verified ordinary return boundary".into());
                 }
-                segment.first_source_frame = source_frame_base
+                let first_source_frame = source_frame_base
                     .checked_add(entry.first_source_frame)
                     .ok_or("native splice source frame overflow")?;
-                let entries = segment.fel_windows(encoding.grid)?;
+                let entries = crate::copyseg::native_fel_windows(
+                    first_source_frame,
+                    entry.samples,
+                    encoding.grid,
+                )?;
                 let (windows, _) = runtime
                     .render_native_fel_windows(
                         file,
@@ -1973,9 +2023,15 @@ impl TranscodeManager {
                         Some(plan),
                     )
                     .await?;
-                let (bytes, proof) = segment
-                    .enhanced_video(&author, windows, first_sequence)?
-                    .into_parts();
+                let (bytes, proof) = crate::copyseg::NativeFelSegment::package(
+                    &segment,
+                    track,
+                    &segment,
+                    &format,
+                    windows,
+                    first_sequence,
+                )?
+                .into_parts();
                 let report = proof.report_for_publication(&bytes, plan, incarnation_id)?;
                 Ok::<_, String>((bytes, report))
             };
@@ -1987,7 +2043,14 @@ impl TranscodeManager {
             {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    tracing::debug!(target: "plurxd::transcode", index, %error, "native FEL object declined");
+                    let error = session_log_text(&error, session_id);
+                    tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier, %error, "native FEL object declined");
+                    if !preparation_decline_logged && !cancellation.is_cancelled() {
+                        tracing::info!(target: "plurxd::transcode", session = %session_log_id,
+                            attempt, index, frontier, %error, "native FEL candidate failed preparation");
+                        preparation_decline_logged = true;
+                    }
                     last_committed = None;
                     continue;
                 }
@@ -2013,7 +2076,7 @@ impl TranscodeManager {
                 && !session.replacing_child.load(Acquire)
                 && session.control.current_producer_attempt() == attempt
                 && !session.control.is_retired()
-                && runtime.source.unchanged()
+                && runtime.source.unchanged_in_place()
                 && clock.served.as_ref().is_some_and(|snapshot| {
                     snapshot.producer_attempt == attempt
                         && u64::try_from(snapshot.last_segment).is_ok_and(|last| last < index)
@@ -2027,16 +2090,31 @@ impl TranscodeManager {
                     report,
                     bytes.len() as i64,
                 );
+            let published_attempt = clock
+                .served
+                .as_ref()
+                .map(|snapshot| snapshot.producer_attempt);
+            let published_frontier = clock.served.as_ref().map(|snapshot| snapshot.last_segment);
             drop(clock);
             drop(transition);
             if !installed {
+                tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                    attempt, index, frontier, ?published_attempt, ?published_frontier, eligible,
+                    "native FEL candidate missed publication");
+                if !publication_decline_logged && !cancellation.is_cancelled() {
+                    tracing::info!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier, ?published_attempt, ?published_frontier, eligible,
+                        elapsed_ms = started_at.elapsed().as_millis(),
+                        "native FEL candidate missed publication");
+                    publication_decline_logged = true;
+                }
                 let _ = tokio::fs::remove_file(session.dir.join(object)).await;
                 last_committed = None;
                 continue;
             }
             last_committed = Some(index);
             had_commit = true;
-            tracing::info!(target: "plurxd::transcode", session = %session_log_id(session_id), index,
+            tracing::info!(target: "plurxd::transcode", session = %session_log_id, attempt, index,
                 "native FEL object sealed for rolling publication");
         }
     }
@@ -2045,13 +2123,49 @@ impl TranscodeManager {
         self: &Arc<Self>,
         session_id: &str,
         deadline: Instant,
-    ) -> Option<crate::copyseg::NativeSplitInitIds> {
+    ) -> Option<(crate::copyseg::NativeSplitInitIds, Option<i64>)> {
         let session = self.sessions.lock().await.get(session_id).cloned()?;
-        let split = session.native_split.as_ref()?;
-        if session.publication.lock().await.served.is_none() {
-            self.playlist_with_owner_before(session_id, deadline)
+        let Some(split) = session.native_split.as_ref() else {
+            if matches!(
+                session.kind,
+                SessionKind::Copy {
+                    convert_dolby_vision: true,
+                    ..
+                }
+            ) {
+                tracing::info!(
+                    target: "plurxd::http::hls",
+                    session = %session_log_id(session_id),
+                    file_id = session.file_id,
+                    layout = "muxed",
+                    "native HLS split inventory unavailable"
+                );
+            }
+            return None;
+        };
+        if session.publication.lock().await.served.is_none()
+            && self
+                .playlist_with_owner_before(session_id, deadline)
                 .await
-                .ok()?;
+                .is_err()
+        {
+            if split.writer_owns_layout() {
+                return None;
+            }
+            // The handler now serves the muxed master. Record that as the
+            // layout, so a prepared or resumed start stops owning FEL
+            // processing and its upgrade can use the successor instead of a
+            // splice that can no longer be selected.
+            let _ = split.choose(None);
+            tracing::info!(
+                target: "plurxd::http::hls",
+                session = %session_log_id(session_id),
+                file_id = session.file_id,
+                layout = "muxed",
+                reason = split.decline_reason().unwrap_or("-"),
+                "selected native HLS layout before the first publication"
+            );
+            return None;
         }
         let published = session.publication.lock().await;
         let range = published
@@ -2066,7 +2180,24 @@ impl TranscodeManager {
                     u64::try_from(snapshot.last_segment).ok()?,
                 ))
             });
-        split.choose(range)
+        let chosen = if split.writer_owns_layout() {
+            let (first, last) = range?;
+            split.window(first, last)?;
+            split.active_ids().cloned()
+        } else {
+            split.choose(range)
+        };
+        tracing::info!(
+            target: "plurxd::http::hls",
+            session = %session_log_id(session_id),
+            file_id = session.file_id,
+            layout = if chosen.is_some() { "split" } else { "muxed" },
+            reason = split.decline_reason().unwrap_or("-"),
+            first_segment = range.map(|(first, _)| first),
+            last_segment = range.map(|(_, last)| last),
+            "selected native HLS layout"
+        );
+        chosen.map(|ids| (ids, split.audio_index()))
     }
 
     pub(crate) async fn native_split_child_playlist(
@@ -2092,24 +2223,52 @@ impl TranscodeManager {
         let target = legacy
             .lines()
             .find(|line| line.starts_with("#EXT-X-TARGETDURATION:"))?;
-        let video_durations: Vec<_> = legacy
+        let mut playlist =
+            format!("#EXTM3U\n#EXT-X-VERSION:7\n{target}\n#EXT-X-MEDIA-SEQUENCE:{first}\n",);
+        // Both children start at the position selected by the served rolling
+        // snapshot. Without its hint, Safari can start near the live edge.
+        if let Some(start) = legacy
             .lines()
-            .filter(|line| line.starts_with("#EXTINF:"))
-            .collect();
-        if video_durations.len() != entries.len() {
-            return None;
+            .find(|line| line.starts_with("#EXT-X-START:"))
+        {
+            let _ = writeln!(playlist, "{start}");
         }
-        let mut playlist = format!(
-            "#EXTM3U\n#EXT-X-VERSION:7\n{target}\n#EXT-X-MEDIA-SEQUENCE:{first}\n#EXT-X-MAP:URI=\"init/{rendition}.mp4\"\n",
-        );
-        for ((index, entry), video_duration) in (first..=last).zip(entries).zip(video_durations) {
-            if role == "audio" {
-                let seconds = entry.audio_ticks as f64 / 48_000.0;
-                let _ = writeln!(playlist, "#EXTINF:{seconds:.6},");
-            } else {
-                let _ = writeln!(playlist, "{video_duration}");
+        if let Some(sequence) = legacy
+            .lines()
+            .find(|line| line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:"))
+        {
+            let _ = writeln!(playlist, "{sequence}");
+        }
+        let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{rendition}.mp4\"");
+        let mut entries = entries.into_iter();
+        let mut next_index = first;
+        let mut pending_duration = false;
+        for line in legacy.lines().map(str::trim) {
+            if line == "#EXT-X-DISCONTINUITY" || line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") {
+                let _ = writeln!(playlist, "{line}");
+            } else if line.starts_with("#EXTINF:") {
+                if pending_duration {
+                    return None;
+                }
+                let entry = entries.next()?;
+                pending_duration = true;
+                if role == "audio" {
+                    let seconds = entry.audio_ticks as f64 / 48_000.0;
+                    let _ = writeln!(playlist, "#EXTINF:{seconds:.6},");
+                } else {
+                    let _ = writeln!(playlist, "{line}");
+                }
+            } else if !line.starts_with('#') && !line.is_empty() {
+                if !pending_duration || u64::try_from(segment_index(line)?).ok()? != next_index {
+                    return None;
+                }
+                let _ = writeln!(playlist, "segment/{next_index}.m4s");
+                next_index = next_index.checked_add(1)?;
+                pending_duration = false;
             }
-            let _ = writeln!(playlist, "segment/{index}.m4s");
+        }
+        if pending_duration || next_index.checked_sub(1)? != last || entries.next().is_some() {
+            return None;
         }
         if snapshot.end_list {
             playlist.push_str("#EXT-X-ENDLIST\n");
@@ -2182,7 +2341,14 @@ impl TranscodeManager {
             .await
             .map_err(|_| SegmentOpenError::Capacity)?
             .get(session_id)
-            .filter(|retired| Instant::now() < retired.serve_until)
+            .filter(|retired| {
+                Instant::now()
+                    < retired
+                        .session
+                        .retired_release
+                        .deadline()
+                        .unwrap_or(retired.serve_until)
+            })
             .cloned()
         } else {
             None
@@ -2205,6 +2371,28 @@ impl TranscodeManager {
         child: Option<&crate::vodserve::ChildMediaRequest>,
         deadline: Instant,
     ) -> Result<SegmentPublication, SegmentOpenError> {
+        self.rolling_object_for_publication_before(session_id, name, child, false, deadline)
+            .await
+    }
+
+    pub(crate) async fn rolling_init_for_inspection_before(
+        self: &Arc<Self>,
+        session_id: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<SegmentPublication, SegmentOpenError> {
+        self.rolling_object_for_publication_before(session_id, name, None, true, deadline)
+            .await
+    }
+
+    async fn rolling_object_for_publication_before(
+        self: &Arc<Self>,
+        session_id: &str,
+        name: &str,
+        child: Option<&crate::vodserve::ChildMediaRequest>,
+        inspecting_init: bool,
+        deadline: Instant,
+    ) -> Result<SegmentPublication, SegmentOpenError> {
         // Guard against path traversal: segment names are `segNNNNN.ts` only.
         if !is_safe_segment(name) {
             return Ok(SegmentPublication::Missing(None));
@@ -2224,6 +2412,32 @@ impl TranscodeManager {
                 session: Arc::clone(&session),
                 producer_attempt: resolved_attempt,
             })
+        };
+        #[cfg(target_os = "linux")]
+        let core_copy_output = session
+            .core_copy
+            .lock()
+            .await
+            .as_ref()
+            .map(|owner| owner.output());
+        #[cfg(not(target_os = "linux"))]
+        let core_copy_output: Option<()> = None;
+        #[cfg(target_os = "linux")]
+        if session.selected_core_copy && core_copy_output.is_none() {
+            return Ok(SegmentPublication::Missing(Some(current_owner())));
+        }
+        #[cfg(target_os = "linux")]
+        let core_copy_file = if core_copy_output.is_some() {
+            let Some(file) =
+                plurx_core::adaptive_resources::runtime::copy_vod::CopyFile::from_canonical_name(
+                    name,
+                )
+            else {
+                return Ok(SegmentPublication::Missing(Some(current_owner())));
+            };
+            Some(file)
+        } else {
+            None
         };
         if !retired_owner && session.failed.load(Relaxed) {
             return Ok(SegmentPublication::Failed(
@@ -2255,11 +2469,25 @@ impl TranscodeManager {
                 if inventory.window(index, index).is_none() {
                     return Ok(SegmentPublication::Pending(current_owner()));
                 }
-                session.dir.join(format!("split-{}-{name}", child.role))
-            } else {
-                session.dir.join(format!("split-{}.mp4", child.role))
             }
+            session.dir.join(inventory.child_object(
+                &child.role,
+                idx.map(|_| name),
+                &init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch)),
+            ))
         } else {
+            if let Some(split) = session
+                .native_split
+                .as_ref()
+                .filter(|split| !split.allows_scalar())
+            {
+                if !split.primary_video() {
+                    return Ok(SegmentPublication::Pending(current_owner()));
+                }
+                if !inspecting_init || idx.is_some() {
+                    return Ok(SegmentPublication::Missing(Some(current_owner())));
+                }
+            }
             session.dir.join(name)
         };
         let (first_retained, requested_visibility) = {
@@ -2417,6 +2645,15 @@ impl TranscodeManager {
                 continue;
             };
             if !session.cached {
+                #[cfg(target_os = "linux")]
+                let core_copy_available = core_copy_output
+                    .as_ref()
+                    .zip(core_copy_file)
+                    .map(|(output, file)| output.playlist_names(file))
+                    .transpose()
+                    .map_err(|_| SegmentOpenError::Capacity)?;
+                #[cfg(not(target_os = "linux"))]
+                let core_copy_available: Option<bool> = None;
                 let current_visibility = if let Some(index) = idx {
                     session
                         .segments
@@ -2448,7 +2685,25 @@ impl TranscodeManager {
                 } else {
                     true
                 };
-                let available = if retired_owner {
+                let available = if let Some(published) = core_copy_available {
+                    published
+                        && (!retired_owner
+                            || self
+                                .retired_presentations
+                                .lock()
+                                .await
+                                .get(session_id)
+                                .is_some_and(|retired| {
+                                    retired.producer_attempt == producer_attempt
+                                        && Arc::ptr_eq(&retired.session, &session)
+                                        && Instant::now()
+                                            < retired
+                                                .session
+                                                .retired_release
+                                                .deadline()
+                                                .unwrap_or(retired.serve_until)
+                                }))
+                } else if retired_owner {
                     let owner_current = self
                         .retired_presentations
                         .lock()
@@ -2457,7 +2712,12 @@ impl TranscodeManager {
                         .is_some_and(|retired| {
                             retired.producer_attempt == producer_attempt
                                 && Arc::ptr_eq(&retired.session, &session)
-                                && Instant::now() < retired.serve_until
+                                && Instant::now()
+                                    < retired
+                                        .session
+                                        .retired_release
+                                        .deadline()
+                                        .unwrap_or(retired.serve_until)
                         });
                     owner_current
                         && idx.is_none_or(|_| {
@@ -2502,6 +2762,33 @@ impl TranscodeManager {
                     continue;
                 }
             }
+            #[cfg(target_os = "linux")]
+            let opened_copy =
+                if let Some((output, file)) = core_copy_output.as_ref().zip(core_copy_file) {
+                    output
+                        .file_len(file)
+                        .await
+                        .map_err(|_| SegmentOpenError::Capacity)?
+                        .map(|len| {
+                            (
+                                crate::vodserve::ReadyFile::Copy {
+                                    output: output.clone(),
+                                    file,
+                                    len,
+                                },
+                                Some(len),
+                                None,
+                            )
+                        })
+                } else {
+                    None
+                };
+            #[cfg(not(target_os = "linux"))]
+            let opened_copy: Option<(
+                crate::vodserve::ReadyFile,
+                Option<u64>,
+                Option<plurx_core::transcode::manifest::VerifiedObjectLease>,
+            )> = None;
             let enhanced = child
                 .filter(|child| child.role == "video")
                 .and(idx)
@@ -2513,25 +2800,30 @@ impl TranscodeManager {
                         .fel_object(index, producer_attempt)
                 });
             let path = enhanced.map_or_else(|| path.clone(), |object| session.dir.join(object));
-            let opened = if let Some(opened) = authenticated_cached_file.take() {
-                Some((opened.file, Some(opened.bytes), Some(opened.lease)))
+            let opened = if core_copy_output.is_some() {
+                // A selected copy object is readable only through its counted
+                // scratch cell. A miss cannot fall through to an uncharged
+                // pathname open in the legacy rolling directory.
+                opened_copy
+            } else if let Some(opened) = authenticated_cached_file.take() {
+                Some((opened.file.into(), Some(opened.bytes), Some(opened.lease)))
             } else if session.cached {
                 plurx_core::transcode::manifest::open_bounded_regular_object(&session.dir, name)
                     .await
                     .ok()
                     .flatten()
-                    .map(|(file, len)| (file, Some(len), None))
+                    .map(|(file, len)| (file.into(), Some(len), None))
             } else {
                 tokio::fs::File::open(&path)
                     .await
                     .ok()
-                    .map(|file| (file, None, None))
+                    .map(|file| (file.into(), None, None))
             };
             if let Some((file, authenticated_len, snapshot_lease)) = opened {
                 let len = match authenticated_len {
                     Some(len) => len,
-                    None => match file.metadata().await {
-                        Ok(metadata) => metadata.len(),
+                    None => match file.length().await {
+                        Ok(len) => len,
                         Err(_) => {
                             return Ok(SegmentPublication::Unavailable(MediaResponseOwner(
                                 MediaResponseOwnerKind::Rolling {
@@ -2556,7 +2848,12 @@ impl TranscodeManager {
                         .is_some_and(|retired| {
                             retired.producer_attempt == producer_attempt
                                 && Arc::ptr_eq(&retired.session, &session)
-                                && Instant::now() < retired.serve_until
+                                && Instant::now()
+                                    < retired
+                                        .session
+                                        .retired_release
+                                        .deadline()
+                                        .unwrap_or(retired.serve_until)
                         });
                     if !exact {
                         return Ok(SegmentPublication::Missing(Some(current_owner())));
@@ -2811,7 +3108,7 @@ mod prepublication_wait_tests {
             .split_once("pub(crate) async fn segment_for_publication_before(")
             .expect("wait function")
             .1
-            .split_once("let opened = if let Some(opened) = authenticated_cached_file.take()")
+            .split_once("let opened = if core_copy_output.is_some() {")
             .expect("the wait before any object is opened")
             .0;
         // The two branches that wait before this attempt has a served

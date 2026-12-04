@@ -80,10 +80,15 @@ function playbackFileSuffix(suffix){
     ||new RegExp(`^chapters/${index}/thumb$`).test(suffix)) return suffix;
   playbackFileReject();
 }
-// Local text translation reads choices or creates an administrative job. These
-// exact routes never enter the Shared grammar or inherit a media session.
+// Only local files may start AI work or change their stored subtitle tracks.
+// These routes never inherit a media session.
 function localPlaybackFileWorkSuffix(suffix){
-  if(suffix==="subtitle-text-translation/options")return true;
+  if(["ai-subtitles","subtitles/search","subtitle-text-translation/options","subs/stored.vtt"].includes(suffix))return true;
+  if(typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,5})(?:\/timing)?$/.test(suffix))return true;
+  // The item window's Prepare: a request on this server's own title scan.
+  if(suffix==="enhancements/prepare")return true;
+  // The item window's Picture row, a read-only answer for this device.
+  if(suffix==="picture")return true;
   // JobPayload::SubtitleTextTranslate validates this source index at 0..=1023.
   const match=typeof suffix==="string"&&/^subtitles\/(0|[1-9][0-9]{0,3})\/translation$/.exec(suffix);
   return !!match&&Number(match[1])<=1023;
@@ -99,6 +104,11 @@ function sharedPlaybackFileSuffix(suffix){
 }
 function playbackFileQuery(suffix,query){
   if(!query||typeof query!=="object"||Array.isArray(query)) playbackFileReject();
+  if(suffix==="subs/stored.vtt"){
+    const id=query.track_id;
+    if(Object.keys(query).length!==1||typeof id!=="string"||! /^(?:[a-f0-9]{64}|provider:[0-9]{1,19})$/.test(id))playbackFileReject();
+    return "track_id="+encodeURIComponent(id);
+  }
   if(suffix==="captions"||suffix.startsWith("captions/")){
     const keys=Object.keys(query);
     if(suffix==="captions"){
@@ -120,11 +130,18 @@ function playbackFileQuery(suffix,query){
   const allowed=suffix==="decision"?capabilities.concat(["force","audio","subtitle","audio_offset_ms",
     "achannels","capver","hdrtypes","dvdecoders","dvraw","dvstatus"])
     :suffix==="stream.mp4"?capabilities.concat(["force","audio","audio_offset_ms","start","stream"])
-      :suffix.startsWith("chapters/")?["v"]:[];
+      :suffix.startsWith("chapters/")?["v"]
+        :suffix==="ai-subtitles"?["target","audio_index"]
+          :suffix==="subtitles/search"?["language"]
+            :/^subtitles\/[0-9]+(?:\/timing)?$/.test(suffix)?["track_id"]:[];
   return Object.entries(query).map(([key,value])=>{
     if(!allowed.includes(key)) playbackFileReject();
     const text=String(value);
-    if(["hdr","dv","dvhls","hdr10t"].includes(key)){
+    if(key==="target"||key==="language"){
+      if(!/^[a-zA-Z]{2,8}(?:[-_][a-zA-Z0-9]{1,8}){0,3}$/.test(text))playbackFileReject();
+    }else if(key==="track_id"){
+      if(!/^[a-f0-9]{64}$/.test(text))playbackFileReject();
+    }else if(["hdr","dv","dvhls","hdr10t"].includes(key)){
       if(!/^[01]$/.test(text)) playbackFileReject();
     }else if(["vcodec","acodec","container"].includes(key)){
       // Profile data and native decoders are not limited to browser codecs.
@@ -288,15 +305,24 @@ function sharedPlaybackStatusMetrics(value,reply){
     ||SHARED_STATUS_WORDS.some(k=>status[k]!=null&&!sharedPlaybackStatusToken(status[k]))) return null;
   return status;
 }
+// Whether a Start request advertised the bounded-range timeline, exactly as B
+// reads it (`receiver_presentation::client_supports_range`).
+function sharedPlaybackRequestBoundedRange(request){
+  const transports=request&&request.caps&&request.caps.transports;
+  return Array.isArray(transports)&&transports.includes("hls")&&transports.includes("hls-bounded-range-v1");
+}
 // Ordinary complete B Start reply, bound to the authenticated signed-file
 // request. This validates routing metadata; it is not Source producer evidence.
-function sharedPlaybackStartContext(value,response){
+// A bounded view (`vod: false`, the Source's growing copy) binds only for a
+// request that advertised the bounded-range timeline, with its signed origin.
+function sharedPlaybackStartContext(value,response,request=null){
   const c=playbackFileContext(value);
   if(c.source_ref.kind==="local"||c.session_id||!response||typeof response!=="object") playbackFileReject();
   const id=response.session_id,control=response.control;
+  const bounded=response.vod===false&&sharedPlaybackRequestBoundedRange(request)&&Number.isSafeInteger(response.media_origin_ms);
   if(typeof id!=="string"||id.length!==36||! /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)
     ||!sharedPlaybackSessionPlaylist(response.playlist_url,id)
-    ||response.vod!==true||!Number.isFinite(response.start_seconds)||response.start_seconds<0
+    ||response.vod!==true&&!bounded||!Number.isFinite(response.start_seconds)||response.start_seconds<0
     ||response.start_seconds>9007199254740
     ||response.duration_ms!=null&&(!Number.isSafeInteger(response.duration_ms)||response.duration_ms<0)
     ||response.media_origin_ms!=null&&!Number.isSafeInteger(response.media_origin_ms)

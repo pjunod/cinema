@@ -1,5 +1,18 @@
 use super::*;
 
+const INITIAL_HARDWARE_CAPACITY_PREFIX: &str =
+    "transcode capacity is temporarily unavailable: initial hardware VOD admission: ";
+
+/// Emitted only by the exact rendition builder before it can open its
+/// producer source or publish an attachment.
+pub(crate) fn initial_hardware_capacity_error() -> String {
+    format!("{INITIAL_HARDWARE_CAPACITY_PREFIX}the selected hardware recipe is busy")
+}
+
+pub(crate) fn is_initial_hardware_capacity_error(error: &str) -> bool {
+    error.starts_with(INITIAL_HARDWARE_CAPACITY_PREFIX)
+}
+
 /// A capacity refusal a retry of the same request can outlive: a hardware
 /// slot, a CPU share, a queue position or a gate that frees on its own.
 pub(super) fn capacity_error(message: impl AsRef<str>) -> String {
@@ -222,15 +235,6 @@ pub(crate) fn pending_fel_qualification(error: &str) -> Option<PendingFelQualifi
     }
     let wait: PendingFelQualification = serde_json::from_str(body).ok()?;
     wait.valid().then_some(wait)
-}
-
-/// Ordinary delivery reports an explanation, never the private continuation
-/// data that a deferred upgrade alone is allowed to consume.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-pub(crate) fn ordinary_processing_decline(reason: String) -> String {
-    pending_fel_qualification(&reason)
-        .map(|wait| wait.reason().to_owned())
-        .unwrap_or(reason)
 }
 
 /// Catalog evidence became unavailable before dispatch; the existing create

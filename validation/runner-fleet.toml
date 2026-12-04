@@ -14,7 +14,7 @@
 # `ci-store` while exactly one runner in the fleet carried it, and on
 # 2026-09-02 that lane took 45 attempts, started 15, and had 27 cancelled while
 # still queued, with waits reaching 234 minutes. Separately,
-# `.github/workflows/store-shards.yml` pinned a shard to `ci-store-shard-1`, a
+# `.forgejo/workflows/store-shards.yml` pinned a shard to `ci-store-shard-1`, a
 # label no runner has ever carried; flipping `CI_EXECUTION_MODE` to
 # `accelerated` would have parked every pull request behind a job that can
 # never be scheduled. Neither is a syntax error, neither fails fast, and
@@ -73,12 +73,43 @@ voter_hosts = ["lab6", "lab3", "lab4", "media1"]
 host_exclusive_labels = ["ci-nonvoter-store", "ci-topology"]
 
 # CI Fleet registers a runner with this exact label for one approved attempt
-# and removes the registration after the job.
+# and removes the registration after the job. It trusts the attempt by the
+# reviewed bytes of the workflow and its inputs at the run commit; the switch
+# variable only routes the job (a `commit_variable` instead pins one commit).
 [[ephemeral_jobs]]
-workflow = ".github/workflows/validation-marker-units.yml"
+workflow = ".forgejo/workflows/validation-marker-units.yml"
 job = "validation-markers"
 label = "ci-fleet-plurx-markers-v1"
-commit_variable = "CI_FLEET_MARKER_UNITS_SHA"
+switch_variable = "CI_FLEET_MARKER_UNITS"
+switch_value = "firecracker"
+
+# An agent session's RAM-heavy build, submitted with `ci-fleet compile`. CI
+# Fleet trusts it as it trusts this repository's own branches (a dispatch on
+# main whose inputs name a snapshot ref); its compile policy is a background
+# policy: one at a time, and only on hosts no waiting CI job could use. No
+# persistent runner carries the label, so nothing else can run it.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/compile.yml"
+job = "compile"
+label = "ci-fleet-plurx-compile-v1"
+trust = "same_repository"
+
+# The uncapped node lane: plurxd in a job container with no cgroup limit, the
+# default install's shape. Its CI Fleet policy sets `uncapped_container` and
+# places it only on non-voter Firecracker slots; the VM size bounds it.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/uncapped-lane.yml"
+job = "uncapped"
+label = "ci-fleet-plurx-uncapped-v1"
+trust = "same_repository"
+
+# A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
+# before offering this job to an ephemeral Firecracker runner.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/cluster-wal-backstop.yml"
+job = "cluster_wal"
+label = "ci-fleet-plurx-wal-v1"
+trust = "content"
 
 # --- lab1: Incus guest host, non-voter -------------------------------------
 [[runners]]
@@ -234,8 +265,15 @@ arch = "X64"
 # a merge slot. One daemon per 8 GiB guest; duplicate services are disabled.
 labels = ["lab", "incus", "ubuntu-24.04", "ci-coverage"]
 
-# lab3 runners are retired (2026-10-11): observability and production share
-# its disk. boot.autostart=false and no recovery allowlist entry keep them off.
+# The former lab3 guests remain retired. A dedicated host registration
+# is dedicated to effort metadata compilation with explicit 8 GiB/no-swap,
+# four-CPU child bounds. It cannot take Store/topology or general jobs.
+[[runners]]
+name = "gha-lab3-effort-compile-01"
+host = "lab3"
+os = "Linux"
+arch = "X64"
+labels = ["lab", "baremetal", "ubuntu-26.04", "ci-effort-compile"]
 
 # The former lab6 general and lab4 guests are retired; recovery must not
 # recreate the obsolete FFmpeg capability. The diagnostic guest remains.

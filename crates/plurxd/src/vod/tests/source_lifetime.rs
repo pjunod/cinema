@@ -172,13 +172,17 @@ async fn source_generation_registration_close_and_cancel_retain_actual_resources
     for cancel_waiter in [false, true] {
         let base = crate::test_tempdir().expect("actual generation fixture");
         let (file, encoding) = encoded_fixture(base.path()).await;
-        let serve = bare_serve(&base.path().join("renditions"));
+        let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
         let mut rendition = serve
             .shared
             .build_rendition(
-                "owned-registration",
+                // The legacy generation path this drives is the one Source
+                // playback renditions take; an ordinary encoded key is a
+                // finite producer that admits at build.
+                "source-owned-registration",
                 None,
                 Recipe {
+                    audio_excluded: false,
                     dv_refit_gain: None,
                     source_telemetry: false,
                     // Physical legacy-AAC fixture, no candidate or retained artifact.
@@ -192,6 +196,7 @@ async fn source_generation_registration_close_and_cancel_retain_actual_resources
                     source_object_version: Some(encoding.source_object_version.clone()),
                     cluster_cache_key: None,
                     copy_index_init_contract: None,
+                    split_video_index_artifact: None,
                     encoding: Some(Arc::clone(&encoding)),
                 },
                 encoding.grid.plan(96_000, 428_000),
@@ -220,11 +225,19 @@ async fn source_generation_registration_close_and_cancel_retain_actual_resources
         let caller = tokio::spawn({
             let shared = Arc::clone(&serve.shared);
             let rendition = Arc::clone(&rendition);
-            async move { spawn_generation(&shared, &rendition, 0, Some(permit)).await }
+            async move { spawn_generation(&shared, &rendition, 0, Some(permit), None).await }
         });
         let registration_held = registration_pause.reached().await;
         let pid = rendition.last_child_pid.load(Relaxed);
         assert!(pid > 0, "actual FFmpeg was spawned before registration");
+        assert!(
+            rendition.slot.owns_registered_writer_task().await,
+            "actual VOD writer JoinHandle is owned before registration can await"
+        );
+        assert!(
+            rendition.slot.try_reserve_empty().is_err(),
+            "no competing producer may launch while association is paused"
+        );
         rendition.closed.store(true, Release);
         if cancel_waiter {
             caller.abort();
@@ -271,21 +284,29 @@ async fn source_generation_registration_close_and_cancel_retain_actual_resources
 async fn source_deferred_rendition_preparation_creates_no_visible_demand_or_child() {
     let base = crate::test_tempdir().expect("deferred fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
-    let serve = bare_serve(&base.path().join("renditions"));
+    let (serve, _serve_runtime) = bare_serve_with_runtime(&base.path().join("renditions")).await;
     let req = request("deferred-viewer", 0.0);
     // This physical preparation fixture has no Source principal or binding.
     // Resolve the ordinary deferred recipe; never invent Source admission.
     let mut prepared = VodRecipeRequest::from(&req);
     prepared.encoding = Some(Arc::clone(&encoding));
-    let (attachment, _) = serve
-        .resolve_rendition(&mut prepared, &file, &settings(), None, None)
+    let (attachment, _, _) = serve
+        .resolve_rendition(&mut prepared, &file, &settings(), None, None, None, false)
         .await
         .expect("actual prepared rendition");
     let rendition = Arc::clone(&attachment.rendition);
     assert!(serve.shared.sessions.lock().await.is_empty());
     assert!(rendition.readers.lock().await.is_empty());
     assert_eq!(rendition.last_child_pid.load(Relaxed), 0);
-    assert_eq!(encoding.admissions.software_in_use(), 0);
+    // A finite rendition (Linux) holds its admitted encoder claim from the
+    // build, without a reader, session or child; a legacy one admits only
+    // on demand.
+    let prepared_claim = encoding.admissions.software_in_use();
+    if cfg!(target_os = "linux") {
+        assert!(prepared_claim > 0, "the finite build owns its admitted claim");
+    } else {
+        assert_eq!(prepared_claim, 0);
+    }
     assert!(matches!(
         rendition.slot.belief().await,
         Producer::Absent { .. }
@@ -293,6 +314,26 @@ async fn source_deferred_rendition_preparation_creates_no_visible_demand_or_chil
     drop(attachment);
     assert!(serve.shared.sessions.lock().await.is_empty());
     assert_eq!(rendition.last_child_pid.load(Relaxed), 0);
+    // A finite close drains the rendition's own client allocations, which
+    // every rich alias keeps; hold only a weak view while it retires. A
+    // legacy rendition (not Linux) has no such drain and keeps its alias.
+    let key = rendition.key.clone();
+    let _legacy_alias = (!cfg!(target_os = "linux")).then(|| Arc::clone(&rendition));
+    // Move the strong handle in, so this test holds only the Weak after it.
+    let rendition = {
+        let strong = rendition;
+        Arc::downgrade(&strong)
+    };
+    serve.shared.purge_if_dormant(&key, Duration::ZERO).await;
+    wait_until(
+        "the unattached prepared rendition returns its claim",
+        Duration::from_secs(30),
+        async || encoding.admissions.software_in_use() == 0,
+    )
+    .await;
+    if let Some(rendition) = rendition.upgrade() {
+        assert_eq!(rendition.last_child_pid.load(Relaxed), 0);
+    }
 }
 
 /// Source-only build/spawn enforce actual scanner facts and no-follow opening.
@@ -305,6 +346,7 @@ async fn source_physical_build_and_spawn_refuse_identity_drift_and_symlinks() {
     let serve = bare_serve(&base.path().join("renditions"));
     let plan = encoding.grid.plan(96_000, 428_000);
     let recipe = |file: MediaFile| Recipe {
+        audio_excluded: false,
         dv_refit_gain: None,
         source_telemetry: false,
         audio_delivery: None,
@@ -317,6 +359,7 @@ async fn source_physical_build_and_spawn_refuse_identity_drift_and_symlinks() {
         source_object_version: Some(encoding.source_object_version.clone()),
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: Some(Arc::clone(&encoding)),
     };
     let mut wrong = file.clone();
@@ -380,7 +423,7 @@ async fn source_physical_build_and_spawn_refuse_identity_drift_and_symlinks() {
         .expect("actual file mutation")
         .write_all(b"changed")
         .expect("drift");
-    spawn_generation(&serve.shared, &rendition, 0, Some(permit)).await;
+    spawn_generation(&serve.shared, &rendition, 0, Some(permit), None).await;
     assert_eq!(
         rendition.last_child_pid.load(Relaxed),
         0,
@@ -402,6 +445,7 @@ async fn source_missing_cached_init_refuses_before_head_regeneration() {
     let (file, encoding) = encoded_fixture(base.path()).await;
     let serve = bare_serve(&base.path().join("renditions"));
     let recipe = Recipe {
+        audio_excluded: false,
         dv_refit_gain: None,
         source_telemetry: false,
         audio_delivery: None,
@@ -414,6 +458,7 @@ async fn source_missing_cached_init_refuses_before_head_regeneration() {
         source_object_version: Some(encoding.source_object_version.clone()),
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: Some(Arc::clone(&encoding)),
     };
     let plan = encoding.grid.plan(96_000, 428_000);
@@ -432,7 +477,7 @@ async fn source_missing_cached_init_refuses_before_head_regeneration() {
         .try_permit()
         .await
         .expect("actual physical admission");
-    spawn_generation(&serve.shared, &rendition, 0, Some(permit)).await;
+    spawn_generation(&serve.shared, &rendition, 0, Some(permit), None).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if rendition.dir.has_init().await
@@ -512,6 +557,7 @@ async fn source_copy_actual_cpu_admission_and_bounded_argv_retain_until_reap() {
         SourceCopyPermitRead::Capacity
     ));
     let recipe = Recipe {
+        audio_excluded: false,
         dv_refit_gain: None,
         source_telemetry: false,
         audio_delivery: None,
@@ -524,6 +570,7 @@ async fn source_copy_actual_cpu_admission_and_bounded_argv_retain_until_reap() {
         source_object_version: None,
         cluster_cache_key: None,
         copy_index_init_contract: None,
+        split_video_index_artifact: None,
         encoding: None,
     };
     let ordinary = recipe_pipe_args(&recipe, 0.0, false);

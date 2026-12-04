@@ -70,8 +70,9 @@ build() {
   local dir=$1 log=$2
   run plurx-player-deb-build -v "$dir:/out" -e JOBS="$jobs" \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-    "$image" bash /repo/clients/linux-player/packaging/build-in-container.sh > "$log" 2>&1 \
-    || { tail -40 "$log"; echo "build-deb.sh: build failed; see $log" >&2; exit 1; }
+    "$image" bash /repo/clients/linux-player/packaging/build-in-container.sh 2>&1 \
+    | tee "$log" \
+    || { echo "build-deb.sh: build failed; see $log" >&2; exit 1; }
 }
 
 start=$(date +%s)
@@ -95,9 +96,11 @@ if [ "$verify" = 1 ]; then
 
   echo "build-deb.sh: verifying in a fresh container; log in $out/verify.log"
   run plurx-player-deb-verify -v "$out:/out:ro" "$image" \
-    bash /repo/clients/linux-player/packaging/verify-in-container.sh > "$out/verify.log" 2>&1 \
-    || { tail -40 "$out/verify.log"; echo "build-deb.sh: verification failed; see $out/verify.log" >&2; exit 1; }
-  grep -E '^(PASS|FAIL):|^W:' "$out/verify.log"
+    bash /repo/clients/linux-player/packaging/verify-in-container.sh 2>&1 \
+    | tee "$out/verify.log" \
+    || { echo "build-deb.sh: verification failed; see $out/verify.log" >&2; exit 1; }
+  grep -qx 'ALL CHECKS PASSED' "$out/verify.log" \
+    || { echo "build-deb.sh: verification did not reach its final check" >&2; exit 1; }
   echo "build-deb.sh: verified in $(( $(date +%s) - built )) s"
 fi
 

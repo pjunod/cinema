@@ -167,9 +167,7 @@ impl TranscodeManager {
         held_video_bps: Option<u64>,
     ) -> Result<transcode::EnhancementRateEnvelope, String> {
         let ask = request
-            .candidate_context
-            .as_deref()
-            .map(ProcessedUpgradeAsk::from_candidate)
+            .processed_upgrade_ask()
             .ok_or("processed rate requires its current candidate context")?;
         Self::processed_enhancement_envelope_with_ask(
             snapshot,
@@ -401,9 +399,7 @@ impl TranscodeManager {
         height: i64,
     ) -> Result<(SessionRequest, crate::media_pool::QualityCatalogRequest), String> {
         let ask = request
-            .candidate_context
-            .as_deref()
-            .map(ProcessedUpgradeAsk::from_candidate)
+            .processed_upgrade_ask()
             .ok_or("processed trial context missing")?;
         Self::processed_qualification_input_with_ask(snapshot, request, height, &ask)
     }
@@ -476,11 +472,10 @@ impl TranscodeManager {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn processed_catalog_destination(
+    pub(crate) fn processed_catalog_destination(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<plurx_core::transcode::dv_processing::DvDestination> {
-        use plurx_core::transcode::dv_processing::DvDestination;
         query.validate().ok()?;
         if query.file_id != snapshot.file.id
             || query.source_size != snapshot.file.size
@@ -490,57 +485,48 @@ impl TranscodeManager {
         {
             return None;
         }
-        let preferences = Self::vod_dv_preferences_from_snapshot(snapshot);
-        let destination = match query.copy_contract {
-            Some((_, _, true))
-                if preferences.fel_reencode
-                    && preferences.conversion_permitted
-                    && snapshot.file.dolby_vision.profile == Some(7)
-                    && snapshot.file.dolby_vision.el_present != Some(false) =>
-            {
-                Some(DvDestination::Profile81)
-            }
-            Some((_, _, true)) | Some((_, true, false)) => None,
-            _ if preferences.hdr_processing
-                && query
-                    .caps
-                    .display
-                    .as_ref()
-                    .is_some_and(|display| !display.hdr && !display.dolby_vision)
-                && plurx_core::store::stored_switch(
-                    snapshot
-                        .settings
-                        .get(plurx_core::store::keys::DV_DISPLAY_TARGET)
-                        .map(String::as_str),
-                    false,
-                )
-                && matches!(snapshot.file.dolby_vision.profile, Some(5 | 7 | 8)) =>
-            {
-                Some(DvDestination::Sdr)
-            }
-            _ if preferences.hdr_processing
-                && matches!(snapshot.file.dolby_vision.profile, Some(5 | 7 | 8)) =>
-            {
-                Some(DvDestination::Hdr10)
+        match plurx_core::transcode::dv_processing::processed_destination(
+            &Self::processed_destination_inputs(
+                snapshot,
+                query.caps.display.as_ref(),
+                query.copy_contract,
+            ),
+        ) {
+            plurx_core::transcode::dv_processing::ProcessedDestination::Admitted(destination) => {
+                Some(destination)
             }
             _ => None,
-        }?;
-        plurx_core::transcode::dv_processing::dv_processing_preflight(
-            plurx_core::transcode::dv_processing::DvExistingRoute::Other,
-            true,
-            destination,
-            preferences,
-            &snapshot.file.dolby_vision,
-        )
-        .ok()?
-        .is_none()
-        .then_some(destination)
+        }
+    }
+
+    /// The saved choices, display and ordinary copy that decide a processed
+    /// destination, for the catalogue and for the item window's Picture row.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn processed_destination_inputs<'a>(
+        snapshot: &'a plurx_core::store::PlaybackPlanningSnapshot,
+        display: Option<&plurx_core::playback::caps::DisplayCaps>,
+        copy_contract: Option<(bool, bool, bool)>,
+    ) -> plurx_core::transcode::dv_processing::ProcessedDestinationInputs<'a> {
+        plurx_core::transcode::dv_processing::ProcessedDestinationInputs {
+            preferences: Self::vod_dv_preferences_from_snapshot(snapshot),
+            display_target_enabled: plurx_core::store::stored_switch(
+                snapshot
+                    .settings
+                    .get(plurx_core::store::keys::DV_DISPLAY_TARGET)
+                    .map(String::as_str),
+                false,
+            ),
+            sdr_display: display.is_some_and(|display| !display.hdr && !display.dolby_vision),
+            copy_preserves_dv: matches!(copy_contract, Some((_, true, _))),
+            copy_converts_dv: matches!(copy_contract, Some((_, _, true))),
+            catalog: &snapshot.file.dolby_vision,
+        }
     }
 
     /// One encoded audio projection for qualification and every hint consumer.
     /// Preserve the original copy provenance while replacing its audio route.
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn processed_catalog_query(
+    pub(crate) fn processed_catalog_query(
         snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
         query: &crate::media_pool::QualityCatalogRequest,
     ) -> Option<crate::media_pool::QualityCatalogRequest> {
@@ -551,7 +537,7 @@ impl TranscodeManager {
             || query
                 .audio_claim
                 .as_ref()
-                .is_some_and(|saved| saved != &claim)
+                .is_some_and(|saved| saved.clone().without_muxed_copy().as_ref() != Some(&claim))
         {
             return None;
         }
@@ -665,6 +651,7 @@ impl TranscodeManager {
 pub(crate) struct ResolvedQualityCatalog {
     pub(crate) candidates: Vec<QualityCandidate>,
     pub(crate) measured_candidate_outputs: Vec<crate::vodserve::retained::MeasuredCandidateOutput>,
+    pub(crate) create_receipts: Option<crate::media_pool::CreateReceiptMeasurements>,
     /// Actual selected construction availability, never a public permission.
     pub(crate) selected_unavailable: Option<String>,
 }
@@ -698,7 +685,8 @@ pub(super) fn copy_candidate_grade(file: &plurx_core::domain::MediaFile) -> Outp
     }
 }
 
-/// Catalog and dispatch share the exact pre-existing canonical copy identity.
+/// Catalog and dispatch share the copy identity. Only a qualified muxed
+/// source-audio copy adds typed audio bytes to the established hash.
 /// This is a recipe equality check, not measured-output authority.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_candidate_recipe_digest(
@@ -711,6 +699,7 @@ pub(crate) fn copy_candidate_recipe_digest(
     executable: Option<&str>,
     runtime_engine: Option<&str>,
     raster: (u32, u32),
+    audio_delivery: Option<&plurx_core::playback::audio::AudioDelivery>,
 ) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"plurx:auto-quality-copy-fmp4:v1\0");
@@ -737,6 +726,10 @@ pub(crate) fn copy_candidate_recipe_digest(
         ]))
         .expect("bounded candidate source identity is serializable"),
     );
+    if let Some(audio) = audio_delivery.filter(|audio| audio.muxed_fmp4_copy_codec().is_some()) {
+        hash.update(b"\0muxed-hls-audio\0");
+        hash.update(audio.byte_identity());
+    }
     hash.finalize().into()
 }
 
@@ -842,6 +835,17 @@ impl TranscodeManager {
         held_source: Option<&crate::fragment_index_cluster::SourceFence>,
     ) -> Option<crate::vodserve::retained::MeasuredCandidateCostProof> {
         let mut resolved = request.clone();
+        if candidate.route == CandidateRoute::Encode {
+            resolved.discard_muxed_audio();
+        }
+        // A proof needs the actual audio delivery. Without a resolved one it
+        // is derived from the client's audio claim, and with neither no proof
+        // can exist, so answer before reading the source row: a caps-v2
+        // client that sends no audio sinks would otherwise pay one Authority
+        // `get_file` per catalog rung for an answer that is always `None`.
+        if resolved.audio_delivery.is_none() && resolved.audio_claim.is_none() {
+            return None;
+        }
         let file = if held_source.is_none() || resolved.audio_delivery.is_none() {
             Some(self.store.get_file(request.file_id).await.ok()??)
         } else {
@@ -849,7 +853,7 @@ impl TranscodeManager {
         };
         if resolved.audio_delivery.is_none() {
             let file = file.as_ref()?;
-            let claim = request.audio_claim.as_ref()?;
+            let claim = resolved.audio_claim.as_ref()?;
             let selected = request.audio_index.map_or_else(
                 || file.audio_streams.first(),
                 |index| {
@@ -859,7 +863,7 @@ impl TranscodeManager {
                 },
             );
             let route = match candidate.route {
-                CandidateRoute::Remux => plurx_core::playback::audio::AudioRoute::Progressive,
+                CandidateRoute::Remux => claim.muxed_copy_route(),
                 CandidateRoute::Encode => plurx_core::playback::audio::AudioRoute::EncodedVod,
                 CandidateRoute::Original => return None,
             };
@@ -881,6 +885,12 @@ impl TranscodeManager {
         };
         self.vod
             .measured_candidate_cost(candidate, &resolved, source)
+    }
+    pub(crate) fn note_catalog_measurements_used(
+        &self,
+        outputs: &[crate::vodserve::retained::MeasuredCandidateOutput],
+    ) {
+        self.vod.note_catalog_measurements_used(outputs);
     }
     /// Companion PUBLIC descriptor projection from the same actual resolution.
     #[allow(clippy::too_many_arguments)]
@@ -905,6 +915,7 @@ impl TranscodeManager {
                 selected_unavailable: None,
                 candidates: Vec::new(),
                 measured_candidate_outputs: Vec::new(),
+                create_receipts: None,
             };
         };
         let identities = (
@@ -919,6 +930,7 @@ impl TranscodeManager {
                 selected_unavailable: None,
                 candidates: Vec::new(),
                 measured_candidate_outputs: Vec::new(),
+                create_receipts: None,
             };
         }
         self.quality_catalog_from_snapshot_progress(
@@ -985,6 +997,42 @@ impl TranscodeManager {
         progress: Option<&std::sync::Mutex<Vec<QualityCandidate>>>,
         selected: Option<&QualityCandidate>,
     ) -> ResolvedQualityCatalog {
+        self.quality_catalog_from_snapshot_with_probe_policy(
+            snapshot,
+            caps,
+            audio,
+            audio_offset_ms,
+            subtitle,
+            presentation,
+            retained_copy,
+            retained_audio,
+            retained_claim,
+            progress,
+            selected,
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn quality_catalog_from_snapshot_with_probe_policy(
+        &self,
+        snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+        caps: &plurx_core::playback::DeviceCaps,
+        audio: Option<i64>,
+        audio_offset_ms: i64,
+        subtitle: Option<i64>,
+        presentation: Presentation,
+        retained_copy: Option<(bool, bool, bool)>,
+        retained_audio: Option<&plurx_core::playback::audio::AudioDelivery>,
+        retained_claim: Option<&plurx_core::playback::audio::AudioClaim>,
+        progress: Option<&std::sync::Mutex<Vec<QualityCandidate>>>,
+        selected: Option<&QualityCandidate>,
+        source_probes_allowed: bool,
+        receipt_caps: Option<&plurx_core::playback::DeviceCaps>,
+    ) -> ResolvedQualityCatalog {
+        crate::media_pool::note_local_catalog_resolution();
         let scan_deadline = crate::media_pool::create_stage_deadline(
             crate::media_pool::QUALITY_CATALOG_DEADLINE.min(DECODE_PLAN_PROBE_BUDGET),
         );
@@ -1009,6 +1057,7 @@ impl TranscodeManager {
         catalog_file.audio_offset_ms = audio_offset_ms;
         let file = &catalog_file;
         let reorder_frames = Self::vod_reorder_from_snapshot(snapshot);
+        let requested_audio_index = audio;
         let audio = Self::candidate_audio_from_snapshot(snapshot, audio);
         let probe: serde_json::Value = match snapshot.probe_json.as_deref() {
             Some(encoded) => match serde_json::from_str(encoded) {
@@ -1018,6 +1067,7 @@ impl TranscodeManager {
                         selected_unavailable: None,
                         candidates: Vec::new(),
                         measured_candidate_outputs: Vec::new(),
+                        create_receipts: None,
                     }
                 }
             },
@@ -1029,9 +1079,13 @@ impl TranscodeManager {
                 selected_unavailable: None,
                 candidates: Vec::new(),
                 measured_candidate_outputs: Vec::new(),
+                create_receipts: None,
             };
         };
-        let audio_claim = retained_claim.cloned().or(audio_claim);
+        let copy_audio_claim = retained_claim.cloned().or(audio_claim);
+        let audio_claim = copy_audio_claim
+            .clone()
+            .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
         let preference = snapshot
             .settings
             .get(keys::HWACCEL)
@@ -1053,15 +1107,16 @@ impl TranscodeManager {
             quality_rc: self.rate_control_snapshot().quality_rc,
         };
         let mut result = Vec::new();
-        let copy_decision =
-            Self::catalog_copy_decision(snapshot, file, caps, crate::ffmpeg::has_dovi_rpu().await);
+        let strip_dovi = crate::ffmpeg::has_dovi_rpu().await;
+        let copy_decision = Self::catalog_copy_decision(snapshot, file, caps, strip_dovi);
         // Discovery has no retained Copy tuple. Resolve its canonical selected
         // track with the same sink/route/offset contract as session creation;
         // decide() alone still inspects the source's default audio track.
-        let resolved_copy_audio =
-            audio_claim
-                .as_ref()
-                .map_or(copy_decision.transcode_audio, |claim| {
+        let resolved_copy_delivery = retained_audio
+            .filter(|_| retained_copy.is_some())
+            .cloned()
+            .or_else(|| {
+                copy_audio_claim.as_ref().map(|claim| {
                     let selected = audio.map_or_else(
                         || file.audio_streams.first(),
                         |index| {
@@ -1073,11 +1128,22 @@ impl TranscodeManager {
                     plurx_core::playback::audio::resolve_audio(
                         selected,
                         &claim.profile(),
-                        plurx_core::playback::audio::AudioRoute::Progressive,
+                        claim.muxed_copy_route(),
                         audio_offset_ms,
                     )
-                    .transcodes()
-                });
+                })
+            });
+        let resolved_copy_audio = resolved_copy_delivery.as_ref().map_or_else(
+            || {
+                crate::http::hls::claimless_copy_converts_audio(
+                    file,
+                    &plurx_core::playback::DeviceProfile::from_caps_v2(caps),
+                    audio,
+                    copy_decision.transcode_audio,
+                )
+            },
+            plurx_core::playback::audio::AudioDelivery::transcodes,
+        );
         let (copy_audio, copy_dv, copy_conversion) = retained_copy.unwrap_or((
             resolved_copy_audio,
             copy_decision.preserve_dolby_vision,
@@ -1128,6 +1194,16 @@ impl TranscodeManager {
             .as_ref()
             .and_then(|facts| facts.frame_rate().value())
             .map(|rate| (rate.numerator(), rate.denominator()));
+        let mut create_receipts =
+            receipt_caps.map(|_| crate::media_pool::CreateReceiptMeasurements {
+                audio_index: requested_audio_index,
+                audio_offset_ms,
+                subtitle_burn: subtitle,
+                copy_contract: None,
+                copy_matches_default: false,
+                outputs: Vec::new(),
+            });
+        let mut receipt_encodes = std::collections::HashSet::new();
         if let (Some(width), Some(height)) = (
             file.width.and_then(|value| u32::try_from(value).ok()),
             file.height.and_then(|value| u32::try_from(value).ok()),
@@ -1140,6 +1216,23 @@ impl TranscodeManager {
                 && subtitle.is_none()
                 && copy_decoder_compatible(file, caps, coded_rate);
             if compatible {
+                if let (Some(caps), Some(receipts)) = (receipt_caps, create_receipts.as_mut()) {
+                    let decision = Self::catalog_copy_decision(snapshot, file, caps, strip_dovi);
+                    if decision.method != plurx_core::playback::PlaybackMethod::Transcode
+                        && copy_decoder_compatible(file, caps, coded_rate)
+                    {
+                        let fallback = (
+                            copy_audio_claim
+                                .as_ref()
+                                .map_or(decision.transcode_audio, |_| resolved_copy_audio),
+                            decision.preserve_dolby_vision,
+                            decision.convert_dolby_vision,
+                        );
+                        let contract = (copy_audio, copy_dv, copy_conversion);
+                        receipts.copy_contract = Some(contract);
+                        receipts.copy_matches_default = contract == fallback;
+                    }
+                }
                 let recipe_digest = copy_candidate_recipe_digest(
                     file,
                     audio,
@@ -1152,6 +1245,7 @@ impl TranscodeManager {
                         .as_ref()
                         .map(|engine| engine.digest.as_str()),
                     (width, height),
+                    resolved_copy_delivery.as_ref().filter(|_| !copy_audio),
                 );
                 let candidate = QualityCandidate {
                     processed_dv: false,
@@ -1180,7 +1274,7 @@ impl TranscodeManager {
             }
         }
 
-        if !selected_copy {
+        if !selected_copy && source_probes_allowed {
             source_facts = self
                 .quality_catalog_source_facts(
                     file,
@@ -1266,6 +1360,32 @@ impl TranscodeManager {
             if hdr_requested && grade != OutputGrade::Hdr10 {
                 continue;
             }
+            // A selected subtitle no graph can draw has no candidate at all;
+            // looking one up without the burn would offer the picture without
+            // the subtitle the viewer chose, so the selection says why instead.
+            let subtitle_burn = match subtitle {
+                Some(subtitle_index) => match file
+                    .subtitle_streams
+                    .get(subtitle_index as usize)
+                    .map(|stream| transcode::SubtitleBurn::for_codec(subtitle_index, &stream.codec))
+                {
+                    Some(Ok(burn)) => Some(burn),
+                    Some(Err(refusal)) => {
+                        if selected.is_some() {
+                            selected_unavailable = Some(refusal.to_string());
+                        }
+                        continue;
+                    }
+                    None => {
+                        if selected.is_some() {
+                            selected_unavailable =
+                                Some(format!("subtitle stream {subtitle_index} is missing"));
+                        }
+                        continue;
+                    }
+                },
+                None => None,
+            };
             let mut options = self.live_lookup_options(
                 rate_control,
                 encoder,
@@ -1273,15 +1393,7 @@ impl TranscodeManager {
                 height,
                 0.0,
                 audio,
-                subtitle.map(|subtitle_index| transcode::SubtitleBurn {
-                    subtitle_index,
-                    bitmap: file
-                        .subtitle_streams
-                        .get(subtitle_index as usize)
-                        .is_some_and(|stream| {
-                            plurx_core::tracks::is_bitmap_subtitle(&stream.codec)
-                        }),
-                }),
+                subtitle_burn,
                 None,
                 grade,
             );
@@ -1427,6 +1539,9 @@ impl TranscodeManager {
                 complete_cache,
                 sustainable,
             };
+            if receipt_caps.is_some_and(|caps| encoded_client_compatible(caps, &plan, facts)) {
+                receipt_encodes.insert(candidate.recipe_digest);
+            }
             if let Some(progress) = progress {
                 progress
                     .lock()
@@ -1440,6 +1555,16 @@ impl TranscodeManager {
         // the actual recipe and reacquires an exact private artifact.
         let mut measured_candidate_outputs = Vec::new();
         for candidate in &mut result {
+            let receipt_encode = receipt_encodes.contains(&candidate.recipe_digest);
+            // The response decoder snapshot can project extra transfers,
+            // such as mapping a Dolby Vision constraint to PQ. Its eligible
+            // row can carry a receipt without becoming playable in discovery.
+            let response_candidate =
+                (receipt_encode && !candidate.decoder_compatible).then(|| QualityCandidate {
+                    decoder_compatible: true,
+                    ..candidate.clone()
+                });
+            let measured_candidate = response_candidate.as_ref().unwrap_or(candidate);
             let kind = match candidate.route {
                 CandidateRoute::Remux => SessionKind::Copy {
                     aac: copy_audio,
@@ -1452,7 +1577,18 @@ impl TranscodeManager {
                 },
                 CandidateRoute::Original => continue,
             };
+            let claim = if candidate.route == CandidateRoute::Remux {
+                &copy_audio_claim
+            } else {
+                &audio_claim
+            };
+            let retained_audio = retained_audio.filter(|audio| {
+                candidate.route == CandidateRoute::Remux || audio.muxed_fmp4_copy_codec().is_none()
+            });
             let request = SessionRequest {
+                split_audio: false,
+                vod_copy_layout: None,
+                rolling_hls_layout: None,
                 source_telemetry: None,
                 dv_processing_destination: None,
                 retain_output: None,
@@ -1464,6 +1600,7 @@ impl TranscodeManager {
                 // This request probes a row while its catalog is still being
                 // built; it is not the dispatch request retaining that catalog.
                 quality_catalog: None,
+                accepted_processed_ask: None,
                 candidate_context: Some(Box::new(Self::candidate_context(candidate))),
                 file_id: file.id,
                 playback_id: String::new(),
@@ -1476,7 +1613,7 @@ impl TranscodeManager {
                 start_seconds: 0.0,
                 audio_index: audio,
                 audio_delivery: retained_audio.cloned().or_else(|| {
-                    audio_claim.as_ref().map(|claim| {
+                    claim.as_ref().map(|claim| {
                         let selected = audio.map_or_else(
                             || file.audio_streams.first(),
                             |index| {
@@ -1486,9 +1623,7 @@ impl TranscodeManager {
                             },
                         );
                         let route = match candidate.route {
-                            CandidateRoute::Remux => {
-                                plurx_core::playback::audio::AudioRoute::Progressive
-                            }
+                            CandidateRoute::Remux => claim.muxed_copy_route(),
                             _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
                         };
                         plurx_core::playback::audio::resolve_audio(
@@ -1499,7 +1634,7 @@ impl TranscodeManager {
                         )
                     })
                 }),
-                audio_claim: audio_claim.clone(),
+                audio_claim: claim.clone(),
                 subtitle_burn: subtitle,
                 audio_offset_ms,
                 hdr10: candidate.grade == OutputGrade::Hdr10,
@@ -1507,14 +1642,44 @@ impl TranscodeManager {
                 block_budget_secs: None,
                 transport: None,
             };
-            let proof = if let Some(source) = copy_source.as_ref() {
-                self.measured_candidate_cost(candidate, &request, Some(source))
+            let proof = if let Some((source, receipts)) = copy_source
+                .as_ref()
+                .zip(create_receipts.as_mut())
+                .filter(|(_, receipts)| {
+                    candidate.route == CandidateRoute::Remux && receipts.copy_contract.is_some()
+                }) {
+                let (proof, outputs) =
+                    self.vod
+                        .catalog_remux_costs(measured_candidate, &request, source);
+                receipts.outputs.extend(outputs);
+                proof
+            } else if let Some(source) = copy_source.as_ref() {
+                self.measured_candidate_cost(measured_candidate, &request, Some(source))
                     .await
             } else {
                 None
             };
             if let Some(proof) = proof {
                 let measured = proof.public_descriptor();
+                if let Some((receipts, audio)) = create_receipts
+                    .as_mut()
+                    .zip(request.audio_delivery.as_ref())
+                    .filter(|_| receipt_encode)
+                {
+                    // The encoded recipe digest already includes the resolved
+                    // audio plan. The response still matches the artifact's
+                    // independently attested byte identity.
+                    receipts
+                        .outputs
+                        .push(crate::vodserve::retained::CatalogMeasuredOutput {
+                            audio_identity: audio.byte_identity(),
+                            canonical_audio: true,
+                            output: measured.clone(),
+                        });
+                }
+                if !candidate.decoder_compatible {
+                    continue;
+                }
                 candidate.average_bps = Some(measured.average_bps);
                 candidate.peak_bps = Some(measured.peak_bps);
                 candidate.complete_cache = true;
@@ -1557,6 +1722,7 @@ impl TranscodeManager {
             selected_unavailable,
             candidates: result,
             measured_candidate_outputs,
+            create_receipts,
         }
     }
 
@@ -1647,7 +1813,27 @@ impl TranscodeManager {
             )
             .await
             .ok()?;
-        source.unchanged().then_some(collected)
+        if !source.unchanged().await {
+            return None;
+        }
+        // Persist the verdict for this source revision, so the next plan reads
+        // it from stored facts instead of probing the source again.
+        if let Some(evidence) = collected.hevc_scan_evidence() {
+            // Best effort: an unpersisted verdict is probed again next time.
+            crate::store_result::observe(
+                crate::store_result::Operation::MergeProbeHevcScan,
+                crate::store_result::Discard::BestEffort,
+                self.store
+                    .merge_file_probe_hevc_scan(
+                        file.id,
+                        file.size,
+                        file.mtime,
+                        &evidence.to_string(),
+                    )
+                    .await,
+            );
+        }
+        Some(collected)
     }
 
     pub(crate) async fn quality_source_facts(
@@ -1670,7 +1856,7 @@ impl TranscodeManager {
         Self::quality_facts_from_probe(&snapshot.file, &probe)
     }
 
-    pub(super) fn quality_facts_from_probe(
+    pub(crate) fn quality_facts_from_probe(
         file: &plurx_core::domain::MediaFile,
         probe: &serde_json::Value,
     ) -> Option<DecodeFacts> {
@@ -2026,6 +2212,7 @@ impl TranscodeManager {
         presentation: Presentation,
         options: TranscodeOptions,
     ) -> Result<TranscodeOptions, String> {
+        let retained = retained.filter(|audio| audio.muxed_fmp4_copy_codec().is_none());
         if presentation == Presentation::Vod {
             Self::encoded_audio_options(file, options.audio_index, claim, retained, options)
         } else {
@@ -2096,6 +2283,7 @@ impl TranscodeManager {
             catalog_query: None,
             display_target: None,
             display_target_note: None,
+            dv_row_facts: None,
             ordinary_request: None,
             retained_output: None,
             canonical_caps: None,
@@ -2399,10 +2587,10 @@ fn candidate_heights(source_height: Option<i64>) -> Vec<i64> {
 /// generation. One list on purpose: every snapshot that reaches a
 /// `CandidateExecutionContext` is fetched with it, so a start bound to a
 /// candidate sees exactly the keys an unbound start reads instead of reading
-/// some of them as unset. Widening it changes no planning identity:
-/// `PlanningBinding::from_snapshot` hashes the file, probe, reorder flag and
-/// generation, never this map.
-pub(crate) const QUALITY_PLANNING_KEYS: [&str; 32] = [
+/// some of them as unset. Capacity's four raw keys and verified installation
+/// also participate in the versioned admission binding, without normalizing
+/// this map or changing recipe-content identities.
+pub(crate) const QUALITY_PLANNING_KEYS: [&str; 34] = [
     keys::HWACCEL,
     keys::DV_CONVERT,
     keys::DV_HDR_PROCESSING,
@@ -2423,6 +2611,8 @@ pub(crate) const QUALITY_PLANNING_KEYS: [&str; 32] = [
     keys::HLS_BURST_SECS,
     keys::SW_POOL_THREADS,
     keys::MAX_HW_SESSIONS,
+    keys::SW_POOL_THREADS_PROVENANCE,
+    keys::MAX_HW_SESSIONS_PROVENANCE,
     keys::HLS_AHEAD_MAX_SECS,
     keys::HLS_AHEAD_MAX_BYTES,
     keys::HLS_SCRATCH_MAX_BYTES,
@@ -2670,6 +2860,7 @@ mod snapshot_catalog_regression {
             file,
             probe_json: Some(document.to_string()),
             settings: Default::default(),
+            capacity: plurx_core::store::PlanningCapacity::unverified(&Default::default()),
             generation: 1,
             item_title: Some("source-quality control".into()),
         };
@@ -3671,6 +3862,60 @@ mod snapshot_catalog_regression {
             Some(baseline),
             "changed retained bytes cannot alias"
         );
+        let mut muxed_snapshot = snapshot.clone();
+        muxed_snapshot.file.audio_streams[0].codec = "truehd".into();
+        let selected = muxed_snapshot.file.audio_streams.first();
+        let mut muxed_query = query.clone();
+        muxed_query.caps.audio.push("truehd".into());
+        muxed_query
+            .caps
+            .hls_audio_sample_entries
+            .push("mlpa".into());
+        let muxed_claim =
+            plurx_core::playback::audio::AudioClaim::for_muxed_copy(&muxed_query.caps, selected, 0)
+                .expect("valid caps")
+                .expect("qualified muxed claim");
+        let copied_audio = plurx_core::playback::audio::resolve_audio(
+            selected,
+            &muxed_claim.profile(),
+            muxed_claim.muxed_copy_route(),
+            0,
+        );
+        assert_eq!(copied_audio.muxed_fmp4_copy_codec(), Some("truehd"));
+        let ordinary_claim = plurx_core::playback::audio::AudioClaim::from_caps(&muxed_query.caps)
+            .expect("valid caps");
+        let alternative = manager
+            .candidate_audio_options(
+                &muxed_snapshot.file,
+                ordinary_claim.as_ref(),
+                Some(&copied_audio),
+                Presentation::Vod,
+                TranscodeOptions {
+                    audio_index: Some(0),
+                    ..Default::default()
+                },
+            )
+            .expect("retained muxed audio must not exclude the ordinary encoded alternative");
+        let alternative_audio = alternative.audio.expect("encoded alternative audio");
+        assert!(alternative_audio.transcodes());
+        assert_eq!(alternative_audio.codec(), Some("aac"));
+        muxed_query.audio_claim = Some(muxed_claim);
+        muxed_query.audio_delivery = Some(copied_audio);
+        muxed_query.copy_contract = Some((false, false, false));
+        let canonical = TranscodeManager::processed_catalog_query(&muxed_snapshot, &muxed_query)
+            .expect("an encoded candidate can project the muxed copy's audio claim");
+        assert_eq!(canonical.audio_claim, ordinary_claim);
+        assert_eq!(canonical.copy_contract, muxed_query.copy_contract);
+        let audio = canonical.audio_delivery.expect("encoded audio");
+        assert!(audio.transcodes());
+        assert_eq!(audio.codec(), Some("aac"));
+        assert!(muxed_query
+            .audio_claim
+            .as_ref()
+            .expect("original claim")
+            .muxed_copy
+            .is_some());
+
         query.audio_delivery = None;
         query
             .audio_claim
@@ -3994,6 +4239,7 @@ mod snapshot_catalog_regression {
                 &probe_path,
                 r#"#!/bin/sh
 if test "$1" = "-version"; then printf '%s\n' 'ffprobe version hevc-catalog'; exit 0; fi
+touch "$PLURX_TEST_PROBE_PATH.invoked"
 test ! -e "$PLURX_TEST_PROBE_PATH.blocked" || exit 71
 test ! -e "$PLURX_TEST_PROBE_PATH.slow" || sleep 5
 case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuration.json";;
@@ -4045,6 +4291,28 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             if case == "slow_copy" {
                 let copy_caps = serde_json::from_value(serde_json::json!({"v":2,"containers":["mp4"],"transports":["hls"],"video":[{"codec":"hevc","present":["pq"]},{"codec":"h264","present":["sdr"]}]})).expect("HDR copy caps");
                 std::fs::write(probe_path.with_extension("slow"), b"").expect("slow collection");
+                let stored = manager
+                    .quality_catalog_from_snapshot_with_probe_policy(
+                        &snapshot,
+                        &copy_caps,
+                        None,
+                        0,
+                        None,
+                        Presentation::Vod,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                    )
+                    .await;
+                assert!(stored
+                    .candidates
+                    .iter()
+                    .any(|row| row.route == CandidateRoute::Remux));
+                assert!(!probe_path.with_extension("invoked").exists());
                 let progress = std::sync::Mutex::new(Vec::new());
                 let timed = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -4747,7 +5015,9 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             .await
             .expect("snapshot")
             .expect("source");
-        assert_eq!(QUALITY_PLANNING_KEYS.len(), 32);
+        // 32 settings plus the two limit-provenance keys the frozen
+        // capacity authority reads (8ddae0e39).
+        assert_eq!(QUALITY_PLANNING_KEYS.len(), 34);
         assert!(QUALITY_PLANNING_KEYS.contains(&keys::DV_DISPLAY_TARGET));
         assert!(
             QUALITY_PLANNING_KEYS.len() <= plurx_core::store::PLANNING_SNAPSHOT_KEYS_MAX,
@@ -4950,6 +5220,9 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             assert!(!TranscodeManager::vod_reorder_from_snapshot(&snapshot));
         }
         let request = SessionRequest {
+            split_audio: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             source_telemetry: None,
             dv_processing_destination: None,
             retain_output: None,
@@ -4960,6 +5233,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             finite_bitrate_limit_bps: None,
             quality_catalog: None,
             candidate_context: None,
+            accepted_processed_ask: None,
             file_id: id,
             playback_id: "reorder".into(),
             request_id: Some("00000000-0000-4000-8000-0000000000f3".into()),
@@ -5159,6 +5433,8 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
                     audio_index: None,
                     audio_offset_ms: 0,
                     audio_claim: Some(plurx_core::playback::audio::AudioClaim {
+                        muxed_copy: None,
+                        hls_truehd_sample_entry: None,
                         decoders: vec!["aac".into()],
                         sinks: vec![],
                     }),
@@ -5633,6 +5909,8 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         wrong_offset.audio_offset_ms = 15_001;
         let mut wrong_claim = queued.clone();
         wrong_claim.audio_claim = Some(plurx_core::playback::audio::AudioClaim {
+            muxed_copy: None,
+            hls_truehd_sample_entry: None,
             decoders: vec!["unknown".into()],
             sinks: vec![],
         });
@@ -5908,12 +6186,16 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
         context.planning_binding =
             Some(crate::media_pool::PlanningBinding::from_snapshot(&planning));
         let mut request = SessionRequest {
+            split_audio: false,
+            vod_copy_layout: None,
+            rolling_hls_layout: None,
             source_telemetry: None,
             dv_processing_destination: None,
             retain_output: None,
             dv_refit_digest: None,
             continuous_media: None,
             quality_catalog: None,
+            accepted_processed_ask: None,
             candidate_context: Some(Box::new(context)),
             vod_only: false,
             passive_vod: false,

@@ -1,3 +1,4 @@
+use super::shared::AttachmentPurpose;
 use super::*;
 
 impl VodServe {
@@ -177,7 +178,31 @@ impl VodServe {
             .parent()
             .unwrap_or(base.as_path())
             .join(".runtime-cache");
-        Self::new_configured(base, runtime_cache, store, None, None, None, None)
+        Self::new_configured(base, runtime_cache, store, None, None, None, None, None)
+    }
+
+    /// [`Self::new`] holding the node resource runtime, as the daemon's
+    /// standalone `VodServe` does; finite VOD builds renditions through it.
+    #[cfg(test)]
+    pub(crate) fn new_with_runtime(
+        base: PathBuf,
+        store: Arc<dyn Store>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
+    ) -> Arc<VodServe> {
+        let runtime_cache = base
+            .parent()
+            .unwrap_or(base.as_path())
+            .join(".runtime-cache");
+        Self::new_configured(
+            base,
+            runtime_cache,
+            store,
+            None,
+            None,
+            None,
+            None,
+            resource_runtime,
+        )
     }
 
     /// Publish a producer-less VOD attachment for HTTP response-finalization
@@ -199,6 +224,7 @@ impl VodServe {
             let duration = if index % 2 == 0 { 28_016 } else { 28_032 };
             rows.push(IndexRow {
                 dts,
+                first_cto: None,
                 duration,
                 bytes: 100_000,
                 video_bytes: 99_400,
@@ -232,6 +258,7 @@ impl VodServe {
             key: format!("http-test-{}", uuid::Uuid::new_v4()),
             dir,
             recipe: Recipe {
+                audio_excluded: false,
                 dv_refit_gain: None,
                 source_telemetry: false,
                 retained_logical: None,
@@ -244,6 +271,7 @@ impl VodServe {
                 source_object_version: None,
                 cluster_cache_key: None,
                 copy_index_init_contract: None,
+                split_video_index_artifact: None,
                 encoding: None,
             },
             source: None,
@@ -257,10 +285,13 @@ impl VodServe {
             working_set_budget: 8 << 30,
             completed_cache_budget: 50 << 30,
             materialize_budget: Duration::from_secs(30),
+            source_burst_secs: crate::transcode::HLS_BURST_SECS_DEFAULT,
+            build_settings: None,
             manifest: Mutex::new(Manifest::new(plan.clone())),
             output_measurement: StdMutex::new(PublishedOutputMeasurement::default()),
             private_storage: None,
             copy_preparation: StdMutex::new(None),
+            resume_preparation: StdMutex::new(None),
             preparation_epoch: AtomicU64::new(0),
             retained_offer: StdMutex::new(None),
             cancelled_preparation_epoch: AtomicU64::new(0),
@@ -269,7 +300,7 @@ impl VodServe {
             slot: Arc::new(ProducerSlot::new()),
             source_owners: SourceRenditionOwners::default(),
             retained_admission: crate::vodencode::RetainedEncodeAdmission::default(),
-            readers: Mutex::new(HashMap::new()),
+            readers: Mutex::new(ReaderTable::legacy()),
             publication_serial: AtomicU64::new(0),
             publication_versions: StdMutex::new(vec![None; plan_len]),
             marker_prewarm_dispatch: StdMutex::new(None),
@@ -291,8 +322,14 @@ impl VodServe {
             permit_wait_logged: AtomicBool::new(false),
             handoff: StdMutex::new(None),
             handoff_expiry_armed: AtomicBool::new(false),
-            demand_since: StdMutex::new(HashMap::new()),
+            demand_since: StdMutex::new(DemandTable::legacy()),
             fragment_received: StdMutex::new(None),
+            #[cfg(target_os = "linux")]
+            finite_metadata_lease: None,
+            #[cfg(target_os = "linux")]
+            finite_client_lease: None,
+            #[cfg(target_os = "linux")]
+            processed_owner_release: std::sync::OnceLock::new(),
         });
 
         let lifecycle = self.shared.session_lifecycle(session_id);
@@ -314,6 +351,7 @@ impl VodServe {
         for child in children {
             child.detach(&self.shared.pool).await;
         }
+        let original_subtitle_catalog = previous.is_none();
         if let Some(previous) = previous {
             previous.detach_reader(&self.shared.pool, session_id).await;
         }
@@ -322,7 +360,15 @@ impl VodServe {
         self.shared.sessions.lock().await.insert(
             session_id.to_owned(),
             Session {
+                original_subtitle_catalog,
+                adopted_reader: None,
+                requested_audio_index: None,
+                vod_copy_layout: None,
+                encoded_projection: None,
                 children: Vec::new(),
+                parked_children: Vec::new(),
+                #[cfg(target_os = "linux")]
+                succession: None,
                 root_admission: None,
                 processed_reuse_scope: None,
                 processed_reuse_seed: None,
@@ -357,6 +403,10 @@ impl VodServe {
                 control_end: None,
                 control_end_snapshot: None,
                 prepared_incarnation: None,
+                #[cfg(target_os = "linux")]
+                finite_session_slot: None,
+                #[cfg(target_os = "linux")]
+                finite_control_slot: None,
                 terminal_cleanup: None,
                 tombstone: None,
             },
@@ -417,9 +467,11 @@ impl VodServe {
             cluster_index_root,
             calls,
             directory,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_cluster_with_runtime(
         base: PathBuf,
         runtime_cache: PathBuf,
@@ -428,6 +480,7 @@ impl VodServe {
         cluster_index_root: PathBuf,
         calls: Option<crate::cluster::calls::PeerTransport>,
         directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Arc<VodServe> {
         Self::new_configured(
             base,
@@ -437,9 +490,11 @@ impl VodServe {
             Some(cluster_index_root),
             calls,
             directory,
+            resource_runtime,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_configured(
         base: PathBuf,
         runtime_cache: PathBuf,
@@ -448,6 +503,7 @@ impl VodServe {
         cluster_index_root: Option<PathBuf>,
         cluster_calls: Option<crate::cluster::calls::PeerTransport>,
         cluster_directory: Option<crate::cluster::Directory>,
+        resource_runtime: Option<Arc<plurx_core::adaptive_resources::runtime::NodeResourceRuntime>>,
     ) -> Arc<VodServe> {
         let mut encoded_generation_scanner = EncodedGenerationScanner::new(base.clone());
         let obsolete_encoded_generations = encoded_generation_scanner.discover(
@@ -456,13 +512,28 @@ impl VodServe {
             ENCODED_RECONCILE_BATCH,
             &HashSet::new(),
         );
+        let rendition_builds = shared::RenditionBuildDirectory::default();
+        #[cfg(target_os = "linux")]
+        let ordinary_finalizer = Some(Arc::new(Mutex::new(
+            plurx_core::adaptive_resources::runtime::ordinary_finite_collector::OrdinaryFinalizerLifecycle::new(rendition_builds.clone()),
+        )));
         Arc::new(VodServe {
+            #[cfg(target_os = "linux")]
+            ordinary_finalizer,
             shared: Arc::new(Shared {
                 source_identity: StdMutex::new(None),
                 base,
                 runtime_cache,
                 store,
+                resource_runtime,
+                #[cfg(target_os = "linux")]
+                ordinary_collector: StdMutex::new(None),
+                #[cfg(target_os = "linux")]
+                ordinary_collector_required: AtomicBool::new(false),
+                #[cfg(target_os = "linux")]
+                ordinary_collector_draining: AtomicBool::new(false),
                 local_index_demand: StdMutex::new(VecDeque::new()),
+                resume_predictions: Default::default(),
                 obsolete_encoded_generations: Mutex::new(VecDeque::from(
                     obsolete_encoded_generations,
                 )),
@@ -477,11 +548,21 @@ impl VodServe {
                 passive_grants: passive_grant::Registry::default(),
                 preparing_sessions: StdMutex::new(HashMap::new()),
                 session_lifecycles: StdMutex::new(HashMap::new()),
-                rendition_builds: StdMutex::new(HashMap::new()),
+                rendition_builds,
                 renditions: Mutex::new(HashMap::new()),
+                #[cfg(target_os = "linux")]
+                finite_closing: Mutex::new(std::collections::BTreeMap::new()),
+                #[cfg(target_os = "linux")]
+                finite_close_progress: Arc::new(tokio::sync::Notify::new()),
+                #[cfg(target_os = "linux")]
+                pending_successors: std::sync::Mutex::new(HashMap::new()),
+                #[cfg(target_os = "linux")]
+                successions: std::sync::Mutex::new(std::collections::HashSet::new()),
                 head_regeneration_slots: Arc::new(Semaphore::new(HEAD_REGENERATION_CAPACITY)),
                 pool: WaitPool::new(DEFAULT_GLOBAL_WAIT_CAP, PER_SESSION_WAIT_CAP),
                 working_set: AtomicU64::new(0),
+                working_set_reclaim: Arc::new(Mutex::new(())),
+                working_set_requests: StdMutex::new(HashMap::new()),
                 preparation_media: AtomicU64::new(0),
                 preparation_storage: preparation_storage::StorageRegistry::default(),
                 preparation_attachment: StdMutex::new(0),
@@ -600,16 +681,35 @@ impl VodServe {
         &self,
         file: &MediaFile,
         video: CopyVideoOptions,
-    ) -> Option<crate::copy_index_v3::Resolution> {
-        let node_id = self.shared.cluster_node_id.as_deref()?;
+        purpose: AttachmentPurpose,
+    ) -> Result<Option<crate::copy_index_v3::Resolution>, String> {
+        self.try_copy_index_v3_matching(file, video, purpose, None)
+            .await
+    }
+
+    pub(super) async fn try_copy_index_v3_matching(
+        &self,
+        file: &MediaFile,
+        video: CopyVideoOptions,
+        purpose: AttachmentPurpose,
+        expected_key: Option<&str>,
+    ) -> Result<Option<crate::copy_index_v3::Resolution>, String> {
+        use crate::copy_index_v3::ResolveMode;
+        let Some(node_id) = self.shared.cluster_node_id.as_deref() else {
+            return Ok(None);
+        };
         // A recipe planned from a shared index is fenced on the engine at
         // every generation, exactly as a v2 one is. With a changed engine it
         // could not produce, so the node-local index keeps the title playing.
         // Nothing is returned, so no index is asked for either: a changed
         // engine could not build one.
         if !crate::ffmpeg::fragment_index_engine_is_current().await {
-            return None;
+            return Ok(None);
         }
+        let mode = match purpose {
+            AttachmentPurpose::Playback => ResolveMode::Foreground,
+            AttachmentPurpose::SelectedDetail => ResolveMode::LocalOnly,
+        };
         let resolved =
             async {
                 let namespace =
@@ -631,15 +731,18 @@ impl VodServe {
                     file,
                     video,
                     self.shared.copy_analysis.get().map(Arc::as_ref),
+                    mode,
+                    expected_key,
                 )
                 .await
             }
             .await;
         match resolved {
-            Ok(resolved) => Some(resolved),
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(reason) if purpose == AttachmentPurpose::SelectedDetail => Err(reason),
             Err(reason) => {
                 tracing::debug!(target: "plurxd::vodserve", file_id = file.id, %reason, "v3 copy index unavailable");
-                None
+                Ok(None)
             }
         }
     }
@@ -686,6 +789,21 @@ impl VodServe {
         file: &MediaFile,
         video: CopyVideoOptions,
         viewer: Option<&crate::state::PlaybackViewerDemand>,
+        purpose: AttachmentPurpose,
+        verify_hevc: bool,
+    ) -> Result<Option<(FragmentIndex, String, String)>, String> {
+        self.try_cluster_fragment_index_matching(file, video, viewer, purpose, None, verify_hevc)
+            .await
+    }
+
+    pub(super) async fn try_cluster_fragment_index_matching(
+        &self,
+        file: &MediaFile,
+        video: CopyVideoOptions,
+        viewer: Option<&crate::state::PlaybackViewerDemand>,
+        purpose: AttachmentPurpose,
+        expected_key: Option<&str>,
+        verify_hevc: bool,
     ) -> Result<Option<(FragmentIndex, String, String)>, String> {
         if let Some(viewer) = viewer {
             viewer.require_local_authority().map_err(str::to_owned)?;
@@ -740,15 +858,20 @@ impl VodServe {
         let artifact = self
             .shared
             .store
-            .cluster_fragment_index_artifact(&cache_key)
+            .cluster_fragment_index_artifact(expected_key.unwrap_or(&cache_key))
             .await
             .map_err(|error| format!("reading cluster index catalog: {error}"))?
             .filter(|artifact| {
-                artifact.source_size == file.size
+                expected_key.is_none_or(|key| artifact.cache_key == key)
+                    && artifact.file_id == file.id
+                    && artifact.source_size == file.size
                     && artifact.source_sha256 == observation.source_sha256
                     && artifact.pipeline_sha256 == pipeline
             });
         let Some(artifact) = artifact else {
+            if expected_key.is_some() || purpose == AttachmentPurpose::SelectedDetail {
+                return Ok(None);
+            }
             let queued = self
                 .shared
                 .store
@@ -777,16 +900,30 @@ impl VodServe {
                 "the exact v2 artifact is awaiting queue admission".to_owned()
             });
         };
-        let index = crate::fragment_index_cluster::hydrate(
-            self.shared.store.as_ref(),
-            self.shared.cluster_calls.as_ref(),
-            self.shared.cluster_directory.as_ref(),
-            node_id,
-            root,
-            &artifact,
-        )
-        .await?;
+        let index = if purpose == AttachmentPurpose::SelectedDetail {
+            let blob = crate::fragment_index_cluster::read_local_blob(root, &artifact)
+                .await?
+                .ok_or_else(|| {
+                    "the exact v2 copy index requires foreground hydration".to_owned()
+                })?;
+            Some(crate::fragment_index_cluster::decode_artifact(
+                &blob, &artifact,
+            )?)
+        } else {
+            crate::fragment_index_cluster::hydrate(
+                self.shared.store.as_ref(),
+                self.shared.cluster_calls.as_ref(),
+                self.shared.cluster_directory.as_ref(),
+                node_id,
+                root,
+                &artifact,
+            )
+            .await?
+        };
         let Some(mut index) = index else {
+            if expected_key.is_some() {
+                return Ok(None);
+            }
             let repair = repair_job_for_artifact(repair, &artifact);
             // Lost work: without this transition the exact artifact remains
             // permanently complete even though no verified holder can serve it.
@@ -806,6 +943,14 @@ impl VodServe {
         if let Some(proof) = index.promotion.hevc_configuration.as_mut() {
             if !proof.bind_equivalent_source(&observation.source_sha256, node_id, &object_version) {
                 return Err("HEVC artifact is not bound to the fully attested source".into());
+            }
+            // Let the caller use a fresh local index or queue preparation.
+            // The attested portable artifact itself remains intact.
+            if verify_hevc
+                && !video.retains_hevc_parameter_sets()
+                && proof.refusal_needs_reanalysis()
+            {
+                return Ok(None);
             }
         }
         Ok(Some((index, object_version, artifact.cache_key)))

@@ -312,24 +312,6 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         FinalizeJoinRequest, MembershipManager, RedeemJoinRequest,
     };
     use plurx_core::cluster::migration::select_daemon_store_observing;
-    fn config(root: &std::path::Path) -> Config {
-        let listeners: Vec<_> = (0..3)
-            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("port"))
-            .collect();
-        let addresses: Vec<_> = listeners
-            .iter()
-            .map(|listener| listener.local_addr().expect("address"))
-            .collect();
-        let mut config = Config::default();
-        config.storage.data_dir = root.into();
-        config.server.bind = addresses[0];
-        config.cluster.raft_bind = addresses[1];
-        config.cluster.api_bind = addresses[2];
-        config.cluster.advertise_host = "localhost".into();
-        config.cluster.join_url = format!("http://{}", config.server.bind);
-        config.cluster.artwork_url = config.cluster.join_url.clone();
-        config
-    }
     async fn redeem(
         State(manager): State<MembershipManager>,
         Json(request): Json<RedeemJoinRequest>,
@@ -444,12 +426,14 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         }
     }
     let source_root = crate::test_tempdir().expect("source");
-    let source_config = config(source_root.path());
+    let (source_config, source_http) = crate::owned_loopback_config(source_root.path());
     drop(
         plurx_core::store::SqliteStore::open(&source_root.path().join("plurx.db"))
             .expect("SQLite source"),
     );
-    let source_owner = Arc::new(StartupObservationHttp::new(source_config.server.bind));
+    let source_owner = Arc::new(
+        StartupObservationHttp::from_std_listener(source_http).expect("owned HTTP socket"),
+    );
     let source = select_daemon_store_observing(
         &source_config,
         Some(&crate::cluster::StartupClockAdapter(source_owner.as_ref())),
@@ -507,11 +491,13 @@ async fn k06_actual_voter_join_observes_committed_learner_before_promotion() {
         .await
         .expect("voter intent");
     let joining_root = crate::test_tempdir().expect("joiner");
-    let mut joining_config = config(joining_root.path());
+    let (mut joining_config, joining_http) = crate::owned_loopback_config(joining_root.path());
     let token_path = joining_root.path().join("join.token");
     std::fs::write(&token_path, format!("{}\n", token.token)).expect("test token");
     joining_config.cluster.join_token_file = token_path.clone();
-    let joining_owner = Arc::new(StartupObservationHttp::new(joining_config.server.bind));
+    let joining_owner = Arc::new(
+        StartupObservationHttp::from_std_listener(joining_http).expect("owned HTTP socket"),
+    );
     let observed = Arc::new(AtomicBool::new(false));
     let standing = Arc::new(std::sync::Mutex::new(None));
     let observer = AuditObserver {
@@ -2657,6 +2643,7 @@ fn booted_state(dir: &std::path::Path) -> AppState {
             cluster: Arc::new(logbuf::LogBuffer::new(64)),
             sharing: Arc::new(logbuf::LogBuffer::new(64)),
         },
+        None,
     )
 }
 
@@ -2684,6 +2671,7 @@ async fn https_prepared_socket_is_released_when_later_http_boot_binding_fails() 
         config,
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,
@@ -2736,11 +2724,18 @@ async fn https_and_http_share_full_router_auth_and_both_startup_owners_drain() {
             .await
             .expect("reserve TLS port");
         let tls_address = reservation.local_addr().expect("TLS address");
+        // Released on purpose, unlike the HTTP socket: the observation phase
+        // must refuse TLS connections, and the TLS server binds by address.
+        // Another socket can still take the port before that bind.
         drop(reservation);
         let mut plain_socket = Some(plain_socket);
         let observer = if observed {
-            drop(plain_socket.take());
-            let owner = Arc::new(StartupObservationHttp::new(plain_address));
+            let owner = Arc::new(
+                StartupObservationHttp::from_listener(
+                    plain_socket.take().expect("plain HTTP socket"),
+                )
+                .expect("owned HTTP socket"),
+            );
             crate::cluster::StartupClock::start(
                 &*owner,
                 crate::cluster::startup_clock(
@@ -2991,6 +2986,50 @@ async fn the_server_answers_until_it_is_asked_to_stop_and_then_drains() {
     );
 }
 
+/// Starting the daemon does not measure library storage. The measurement
+/// reads media from every library root with no source lease; run at every
+/// start, it read a slow mount through the whole of a viewer's first segment
+/// on 2026-11-28. Only an admin's Measure now may run it.
+#[tokio::test]
+async fn starting_the_daemon_does_not_measure_library_storage() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let tmp = crate::test_tempdir().expect("tempdir");
+    let state = booted_state(tmp.path());
+    let media = tmp.path().join("media");
+    std::fs::create_dir_all(&media).expect("media dir");
+    std::fs::write(media.join("title.mkv"), vec![0_u8; 1 << 20]).expect("media file");
+    state
+        .store
+        .create_library(&NewLibrary {
+            name: "Films".to_owned(),
+            kind: LibraryKind::Movies,
+            paths: vec![media.clone()],
+            anime: false,
+        })
+        .await
+        .expect("library");
+    state
+        .transcode
+        .initialize_rate_control()
+        .await
+        .expect("rate control");
+    let background_loops = BackgroundLoopGuard::new();
+    spawn_background_loops(&state, background_loops.token());
+
+    // The same root, measured here after the loops were spawned, completes:
+    // a measurement started with the loops has had as long and would have
+    // recorded its report by now.
+    let measured = crate::storeprobe::probe(vec![media], 0.0).await;
+    assert!(measured.ran, "the library's root can be measured");
+    tokio::task::yield_now().await;
+    let report = state.storage.read().await;
+    assert!(
+        !report.ran && report.mounts.is_empty() && report.measured_at.is_none(),
+        "nothing but an admin's request may measure library storage"
+    );
+}
+
 /// A served request carries its socket peer, because the network-priors
 /// handlers read one.
 ///
@@ -3154,12 +3193,16 @@ fn split_children_log_under_their_parent_target() {
                     // These files also emit explicitly routed diagnostic events.
                     // Native FEL qualification uses the DV channel. Segment
                     // publication and confirmed presentation use the HLS channel.
+                    // HDR10+ scan reads and peak measurements use dedicated channels.
                     let relative = path.strip_prefix(&src).expect("split child under src");
                     let dedicated = [
                         ("plurxd::retained_reuse", "transcode/manager/create.rs"),
                         ("plurxd::retained_reuse", "vod/retained.rs"),
                         ("plurxd::dv", "transcode/manager/create.rs"),
                         ("plurxd::dv", "transcode/manager/native_fel.rs"),
+                        ("plurxd::enhanced_hdr10_peak", "transcode/manager/create.rs"),
+                        ("plurxd::hdr10plus", "transcode/manager/start.rs"),
+                        ("plurxd::hdr10plus", "transcode/source_actor/growing.rs"),
                         ("plurxd::http::hls", "transcode/manager/describe.rs"),
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
@@ -3561,6 +3604,7 @@ async fn boot_serve_and_drain_in_runtime(
         config.clone(),
         Boot {
             source_activation_at_boot: None,
+            resource_runtime: None,
             store: handle.store,
             catalogue,
             applied,

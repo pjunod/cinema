@@ -401,7 +401,70 @@ pub(crate) async fn reserve(path: &Path, bytes: u64) -> io::Result<Option<CacheR
     let Some(budget) = lookup(path) else {
         return Ok(None);
     };
-    budget.reserve_owned(path, bytes).await.map(Some)
+    budget.reserve_owned(path, bytes, true).await.map(Some)
+}
+
+/// Speculative work may consume existing headroom, but cannot evict media.
+pub(crate) async fn reserve_without_eviction(
+    path: &Path,
+    bytes: u64,
+) -> io::Result<Option<CacheReservation>> {
+    let Some(budget) = lookup(path) else {
+        return Ok(None);
+    };
+    budget.reserve_owned(path, bytes, false).await.map(Some)
+}
+
+/// Require an authentic operator-budget grant before finite R admission.
+/// Existing global HashMap/PathBuf allocator peaks remain Unknown; this
+/// fixed token layout is not a proof of those shared allocations.
+#[cfg(target_os = "linux")]
+pub(crate) async fn reserve_finite(path: &Path, bytes: u64) -> io::Result<CacheReservation> {
+    reserve(path, bytes)
+        .await?
+        .ok_or_else(|| io::Error::other("finite output global playback budget is not registered"))
+}
+
+/// The SAME move-only quota grant after possible R/native entry. Only known
+/// original R-to-S or terminal completion settles it. Unexpected owner loss
+/// keeps the original pending quota/pin until process restart, rather than
+/// treating a dropped daemon selector as proof that native writes stopped.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct FiniteCacheReservation(Option<CacheReservation>);
+#[cfg(target_os = "linux")]
+impl FiniteCacheReservation {
+    pub(crate) fn enter(grant: CacheReservation) -> Self {
+        Self(Some(grant))
+    }
+    pub(crate) fn retained(mut self) {
+        if let Some(grant) = self.0.take() {
+            let bytes = grant
+                .budget
+                .lock()
+                .pending
+                .get(&grant.id)
+                .map(|pending| pending.bytes);
+            if let Some(bytes) = bytes {
+                grant.commit(bytes);
+            }
+        }
+    }
+    /// Called only after exact core pre-reservation provenance or successful
+    /// completion of the original typed close ticket, never a timeout/path.
+    pub(crate) fn known_closed(mut self) {
+        drop(self.0.take());
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for FiniteCacheReservation {
+    fn drop(&mut self) {
+        if let Some(grant) = self.0.take() {
+            // Preserve the exact grant and its shared budget. No replacement
+            // cleanup capability or detached watchdog is manufactured.
+            std::mem::forget(grant);
+        }
+    }
 }
 
 /// Best-effort metadata work while a private window is being verified. This
@@ -763,6 +826,7 @@ impl PlaybackCacheBudget {
         self: &Arc<Self>,
         path: &Path,
         bytes: u64,
+        allow_eviction: bool,
     ) -> io::Result<CacheReservation> {
         let path = normalized(path)?;
         let index = self.root_index(&path).ok_or_else(|| {
@@ -771,14 +835,26 @@ impl PlaybackCacheBudget {
                 "path is outside playback cache roots",
             )
         })?;
-        let _operation = self.operation().await?;
+        let _operation = if allow_eviction {
+            self.operation().await?
+        } else {
+            self.operations
+                .try_lock()
+                .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?
+        };
         // A cancelled write or eviction can invalidate a scan while it runs.
         // Reconcile again instead of turning that transient state into a fatal
         // StorageFull. Bound the whole retry sequence, including owner work.
-        tokio::time::timeout(IO_TIMEOUT + PRESSURE_TIMEOUT, async {
+        let timeout = if allow_eviction {
+            IO_TIMEOUT + PRESSURE_TIMEOUT
+        } else {
+            SAMPLE_AGE / 4
+        };
+        tokio::time::timeout(timeout, async {
             loop {
-                if let Some(reservation) =
-                    self.try_reserve_from_inventory(&path, index, bytes).await?
+                if let Some(reservation) = self
+                    .try_reserve_from_inventory(&path, index, bytes, allow_eviction)
+                    .await?
                 {
                     return Ok(reservation);
                 }
@@ -800,6 +876,7 @@ impl PlaybackCacheBudget {
         path: &Path,
         index: usize,
         bytes: u64,
+        allow_eviction: bool,
     ) -> io::Result<Option<CacheReservation>> {
         self.refresh(false).await?;
         let (device, allocation_unit) = {
@@ -831,7 +908,11 @@ impl PlaybackCacheBudget {
                 "write exceeds shared playback cache budget",
             ));
         }
-        let report = self.make_room(Some((device, bytes))).await?;
+        let report = if allow_eviction {
+            self.make_room(Some((device, bytes))).await?
+        } else {
+            SweepReport::default()
+        };
         let mut state = self.lock();
         if state.dirty {
             // The admission and pending grant share this lock, so a drop
@@ -844,19 +925,21 @@ impl PlaybackCacheBudget {
             } else {
                 "no_room"
             };
-            tracing::warn!(
-                cause,
-                requested_bytes = bytes,
-                ceiling = state.ceiling,
-                used = state.used(),
-                remaining = state.remaining(device),
-                dirty_revision = state.dirty_revision,
-                evicted = report.evicted,
-                protected = report.protected,
-                bytes_before = report.bytes_before,
-                bytes_after = report.bytes_after,
-                "shared playback cache reservation refused"
-            );
+            if allow_eviction {
+                tracing::warn!(
+                    cause,
+                    requested_bytes = bytes,
+                    ceiling = state.ceiling,
+                    used = state.used(),
+                    remaining = state.remaining(device),
+                    dirty_revision = state.dirty_revision,
+                    evicted = report.evicted,
+                    protected = report.protected,
+                    bytes_before = report.bytes_before,
+                    bytes_after = report.bytes_after,
+                    "shared playback cache reservation refused"
+                );
+            }
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "shared playback cache budget or filesystem reserve exhausted",
@@ -1218,7 +1301,7 @@ fn inventory(roots: &[PathBuf]) -> io::Result<Sample> {
                 Err(error) => return Err(error),
             }
         };
-        let identity = plurx_core::fs_secure::std_file_identity(&directory)?;
+        let identity = plurx_core::fs_secure::local_file_identity(&directory)?;
         sample.root_devices.push(identity.device);
         sample
             .disks
@@ -1456,7 +1539,7 @@ fn walk(
             "playback cache inventory exceeded depth bound",
         ));
     }
-    let identity = plurx_core::fs_secure::std_file_identity(directory)?;
+    let identity = plurx_core::fs_secure::local_file_identity(directory)?;
     if !seen.insert((identity.device, identity.inode)) {
         return Ok(0);
     }
@@ -1475,7 +1558,7 @@ fn walk(
         if held.metadata()?.is_dir() {
             bytes = bytes.saturating_add(walk(&held, &entry.path(), seen, depth + 1)?);
         } else {
-            let identity = plurx_core::fs_secure::std_file_identity(&held)?;
+            let identity = plurx_core::fs_secure::local_file_identity(&held)?;
             if seen.insert((identity.device, identity.inode)) {
                 bytes = bytes.saturating_add(allocated_bytes(&held)?);
             }
@@ -2124,6 +2207,27 @@ mod tests {
         assert!(reserve(&fixture.roots[0].join("second"), 1).await.is_err());
     }
 
+    #[tokio::test]
+    async fn speculative_reservation_preserves_other_cached_media() {
+        let fixture = Fixture::new();
+        let existing = fixture.file(0, "existing.m4s", 16 * 1024);
+        let baseline = fixture.used().await;
+        fixture.limit(baseline);
+        fixture.budget.register(Files::new(vec![existing.clone()]));
+        let dest = fixture.roots[1].join("optional.m4s");
+
+        let error = reserve_without_eviction(&dest, 8 * 1024)
+            .await
+            .expect_err("speculation cannot evict");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(existing.exists());
+        assert!(reserve(&dest, 8 * 1024)
+            .await
+            .expect("ordinary reservation")
+            .is_some());
+        assert!(!existing.exists(), "ordinary playback may still evict");
+    }
+
     /// M0: a refusal carries the sweep report, so the log alone says whether
     /// `make_room` found nothing to evict or an inventory was left dirty.
     #[tokio::test]
@@ -2715,5 +2819,39 @@ mod tests {
         });
         fixture.budget.sweep().await.expect("refresh minimum floor");
         assert!(reserve(&first, 8192).await.is_err());
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finite_unresolved_drop_retains_the_exact_pending_global_grant() {
+        let fixture = Fixture::new();
+        let path = fixture.roots[0].join("original-finite-r");
+        let grant = reserve_finite(&path, 4096)
+            .await
+            .expect("authentic global grant");
+        let original_id = grant.id;
+        let before = fixture
+            .budget
+            .lock()
+            .pending
+            .get(&original_id)
+            .expect("same pending entry")
+            .bytes;
+        drop(FiniteCacheReservation::enter(grant));
+        assert!(
+            is_pinned(&path),
+            "daemon/frame destruction is not native close authority"
+        );
+        assert_eq!(
+            fixture
+                .budget
+                .lock()
+                .pending
+                .get(&original_id)
+                .expect("same grant retained")
+                .bytes,
+            before
+        );
+        // No fabricated close or replacement token cleans this unknown state.
+        // The real-owner regressions release via the original typed ticket.
     }
 }

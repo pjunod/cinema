@@ -292,6 +292,9 @@ pub struct SourceCatalogueItem {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub art: Vec<crate::sharing_artwork::SourceArtwork>,
+    /// Replicated artwork invalidator, emitted only for receivers that support it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_revision: Option<String>,
     pub item_id: SourceId,
     pub library_id: SourceId,
     pub parent_id: Option<SourceId>,
@@ -303,6 +306,40 @@ pub struct SourceCatalogueItem {
     pub genres: Vec<String>,
     pub season_number: Option<i32>,
     pub episode_number: Option<i32>,
+    /// Best stored file height of a movie or episode. Sent only to a
+    /// receiver that asked for browse v2, which accepts the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<i32>,
+}
+/// Root-list orders a browse v2 receiver may ask for. Title is the v1 order
+/// and the default; the others put the newest, latest or sharpest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogueSort {
+    #[default]
+    Title,
+    Added,
+    Year,
+    Resolution,
+}
+impl CatalogueSort {
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "title" => Self::Title,
+            "added" => Self::Added,
+            "year" => Self::Year,
+            "resolution" => Self::Resolution,
+            _ => return None,
+        })
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Added => "added",
+            Self::Year => "year",
+            Self::Resolution => "resolution",
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -332,6 +369,9 @@ impl SourceCatalogueItem {
                 return Err(CatalogueError::Invalid);
             }
         }
+        if self.resolution.is_some_and(|h| !(1..=65535).contains(&h)) {
+            return Err(CatalogueError::Invalid);
+        }
         if self.title.len() > 512
             || self.sort_title.len() > 512
             || self.overview.as_ref().is_some_and(|v| v.len() > 8192)
@@ -352,6 +392,10 @@ pub struct CataloguePageRequest {
     pub query: String,
     pub boundary: Option<CatalogueBoundary>,
     pub limit: usize,
+    /// Root-list order; children always keep season/episode order.
+    pub sort: CatalogueSort,
+    /// Count the matching items (browse v2, first page only).
+    pub count: bool,
 }
 /// Internal records deliberately do not implement Serialize: local artwork names
 /// must be converted to grant-bound resources before a peer sees presentation.
@@ -361,12 +405,19 @@ pub struct SourceCatalogueRecord {
     pub boundary_sort_key: String,
     pub poster_filename: Option<String>,
     pub backdrop_filename: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    /// Best stored file height; presented only to browse v2 receivers.
+    #[serde(default)]
+    pub resolution: Option<i32>,
 }
 #[derive(Debug)]
 pub struct SourceCataloguePage {
     pub records: Vec<SourceCatalogueRecord>,
     pub counters: CatalogueCounters,
     pub has_more: bool,
+    /// Matching items in the whole list, when the request asked for it.
+    pub total: Option<i64>,
 }
 
 /// Closed response vocabulary shared by source presentation and the receiver.
@@ -378,6 +429,9 @@ pub struct CataloguePeerPage {
     pub catalogue_revision: i64,
     pub scope_generation: i64,
     pub catalogue_generation: i64,
+    /// Browse v2 only: matching items in the whole list (first page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<i64>,
 }
 impl CataloguePeerPage {
     pub fn validate(&self) -> Result<(), CatalogueError> {
@@ -386,6 +440,7 @@ impl CataloguePeerPage {
                 .next_cursor
                 .as_ref()
                 .is_some_and(|s| s.len() > MAX_CURSOR_BYTES)
+            || self.total.is_some_and(|n| n < self.items.len() as i64)
         {
             return Err(CatalogueError::Invalid);
         }
