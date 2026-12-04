@@ -9,6 +9,27 @@ use plurx_core::domain::Library;
 use plurx_core::store::Store;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[test]
+fn daemon_allocator_preserves_explicit_glibc_arena_settings() {
+    use std::ffi::OsStr;
+
+    assert!(has_glibc_arena_override(true, None));
+    assert!(!has_glibc_arena_override(false, None));
+    for settings in [
+        "glibc.malloc.arena_max=8",
+        "glibc.malloc.trim_threshold=4096:glibc.malloc.arena_test=2",
+    ] {
+        assert!(has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+    for settings in [
+        "",
+        "glibc.malloc.trim_threshold=4096",
+        "unrelated.glibc.malloc.arena_max=8",
+    ] {
+        assert!(!has_glibc_arena_override(false, Some(OsStr::new(settings))));
+    }
+}
 #[tokio::test]
 async fn media_runtime_record_uses_the_fragment_cache_engine_identity() {
     let record = media_runtime_identity().await;
