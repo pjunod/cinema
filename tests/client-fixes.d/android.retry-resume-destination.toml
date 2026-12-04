@@ -1,6 +1,6 @@
 [[fixes]]
 id = "android.retry-resume-destination"
-commits = ["42feb47a8b9c27220068bd1afae5be10b8b886cf", "9a3977c5d5d12589be387d38645d01d393020543"]
+commits = ["42feb47a8b9c27220068bd1afae5be10b8b886cf", "9a3977c5d5d12589be387d38645d01d393020543", "b2a5080dd107546576e5d93f6742913d2a141cd2"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
 source_anchor = "playbackIntent.positionForPlaybackIntent(realPosition(), openingDestinationMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/PlaybackIntentTest.kt"
