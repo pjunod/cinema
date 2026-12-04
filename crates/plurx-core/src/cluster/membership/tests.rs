@@ -1125,6 +1125,84 @@ async fn sharing_principal_floor_missing_membership_is_unavailable() {
 }
 
 #[test]
+fn plex_source_writes_need_every_member_to_publish_plex_source() {
+    let connection = sharing_principal_floor_fixture();
+    connection.execute_batch("CREATE TABLE cluster_sharing_membership_intents(id TEXT); CREATE TABLE cluster_sharing_join_declarations(token_hash TEXT); CREATE TABLE cluster_join_tokens(token_hash TEXT,state TEXT); CREATE TABLE sharing_purpose_census_intents(boot_metadata TEXT)").expect("unit transition and census metadata");
+    for sql in sharing_membership_generation_schema() {
+        connection
+            .execute_batch(&sql)
+            .expect("durable generation fixture");
+    }
+    let members = PlexSourceMembers::for_unit_test(
+        source_admission_members_for_unit_test(1, &BTreeSet::from([1, 2]), 1000000)
+            .expect("observation"),
+    );
+    let allows = || {
+        let (guard, roster, cutoff, now) = members
+            .write_guard(1000001, 1, 2, 3)
+            .expect("current private witness");
+        connection
+            .query_row(
+                &format!("SELECT {guard}"),
+                rusqlite::params![roster, cutoff, now],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("same-write predicate")
+    };
+    assert!(!allows(), "no member publishes plex_source_v1");
+    connection
+        .execute(
+            "INSERT INTO cluster_node_capabilities SELECT node_id,?1,last_seen_at FROM cluster_nodes",
+            [PLEX_SOURCE_CAPABILITY],
+        )
+        .expect("every member proves Plex support");
+    assert!(allows());
+    connection
+        .execute(
+            "DELETE FROM cluster_node_capabilities WHERE node_id='learner' AND capability=?1",
+            [PLEX_SOURCE_CAPABILITY],
+        )
+        .expect("one member is older");
+    assert!(!allows(), "one member without Plex support refuses");
+}
+
+#[test]
+fn plex_source_is_published_only_over_exact_plex_tables() {
+    let connection = rusqlite::Connection::open_in_memory().expect("database");
+    let ready = |connection: &rusqlite::Connection| {
+        connection
+            .query_row(
+                &format!(
+                    "SELECT {}",
+                    crate::store::plex_accounts::plex_adjunct_guard()
+                ),
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("shape predicate")
+    };
+    assert!(!ready(&connection), "no Plex tables");
+    for statement in crate::store::plex_accounts::PLEX_ADJUNCT_TABLES {
+        assert!(!ready(&connection), "a partial set is not ready");
+        connection.execute_batch(statement).expect("exact table");
+    }
+    assert!(ready(&connection));
+    connection
+        .execute_batch(
+            "CREATE TRIGGER plex_extra AFTER INSERT ON sharing_plex_sessions BEGIN SELECT 1; END;",
+        )
+        .expect("foreign trigger");
+    assert!(
+        !ready(&connection),
+        "a trigger on a Plex table is not exact"
+    );
+    connection
+        .execute_batch("DROP TRIGGER plex_extra; DROP TABLE sharing_plex_sessions; CREATE TABLE sharing_plex_sessions(incarnation_id TEXT PRIMARY KEY) STRICT;")
+        .expect("foreign shape");
+    assert!(!ready(&connection), "a different definition is not exact");
+}
+
+#[test]
 fn sharing_source_purpose_installation_invalidates_legacy_proof_and_requires_current_master() {
     let connection = sharing_principal_floor_fixture();
     connection.execute_batch("CREATE TABLE cluster_sharing_membership_intents(id TEXT); CREATE TABLE cluster_sharing_join_declarations(token_hash TEXT); CREATE TABLE cluster_join_tokens(token_hash TEXT,state TEXT); CREATE TABLE sharing_purpose_census_intents(boot_metadata TEXT)").expect("unit transition and census metadata");
@@ -11521,6 +11599,7 @@ mod floor_advisory {
             SharingMemberFloor::PurposeKeys,
             SharingMemberFloor::IngressCustody,
             SharingMemberFloor::AllSharing,
+            SharingMemberFloor::PlexSource,
         ];
         for floor in every {
             // A new floor fails to compile here until it is listed above.
@@ -11530,7 +11609,8 @@ mod floor_advisory {
                 | SharingMemberFloor::PrincipalAndCatalogue
                 | SharingMemberFloor::PurposeKeys
                 | SharingMemberFloor::IngressCustody
-                | SharingMemberFloor::AllSharing => {}
+                | SharingMemberFloor::AllSharing
+                | SharingMemberFloor::PlexSource => {}
             }
         }
         let slots = every.map(SharingMemberFloor::index);

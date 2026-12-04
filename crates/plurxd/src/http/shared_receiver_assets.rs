@@ -396,7 +396,9 @@ async fn serve(
         .sharing_import(import_id)
         .await?
         .ok_or_else(unavailable)?;
-    if stored.summary.state != "active" || !crate::sharing::enabled(state.store.as_ref()).await? {
+    if stored.summary.state != "active"
+        || !crate::sharing::kind_enabled(state.store.as_ref(), stored.summary.kind).await?
+    {
         return Err(unavailable());
     }
     let key = super::shared_artwork::receiver_key(&state)

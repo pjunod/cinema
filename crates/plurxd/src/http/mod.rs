@@ -3613,5 +3613,61 @@ pub(crate) fn source_actor_test_state() -> AppState {
     tests::test_state_without_router()
 }
 
+/// Create an active Plex import linked to `linked_user_id` through the store,
+/// as the T3 admin route will. It turns Plex serving on.
+#[cfg(test)]
+pub(crate) async fn plex_import_test_fixture(state: &AppState, linked_user_id: i64) -> uuid::Uuid {
+    use plurx_core::plex_source::{
+        plex_import_credential, NewPlexImport, PlexImportOutcome, PlexOwnerKind,
+    };
+    use plurx_core::secrets::{CredentialKey, PlexSecret, SharingSecretPurpose};
+    let key = CredentialKey::generate();
+    let id = uuid::Uuid::new_v4();
+    let client = format!("plex-fixture-{id}");
+    let created = state
+        .store
+        .create_plex_import(
+            NewPlexImport {
+                id,
+                source: plurx_core::sharing::SharingIdentity {
+                    server_id: uuid::Uuid::new_v4(),
+                    catalogue_epoch: uuid::Uuid::new_v4(),
+                    created_at_ms: 0,
+                },
+                source_name: "Plex Movies".into(),
+                claim_id: uuid::Uuid::new_v4(),
+                remote_grant_id: uuid::Uuid::new_v4(),
+                credential: key
+                    .seal_sharing(
+                        SharingSecretPurpose::Credential,
+                        uuid::Uuid::new_v4(),
+                        id,
+                        plex_import_credential().expose(),
+                    )
+                    .expect("seal credential"),
+                client_identifier: client.clone(),
+                library_identity: "1".into(),
+                owner_kind: PlexOwnerKind::Owned,
+                connections_json: "[]".into(),
+                token: key
+                    .seal_plex(
+                        PlexSecret::ServerToken {
+                            import: id,
+                            client_identifier: &client,
+                        },
+                        "server-token",
+                    )
+                    .expect("seal token"),
+                linked_user_id,
+                now_ms: 1_000,
+            },
+            None,
+        )
+        .await
+        .expect("create Plex import");
+    assert!(matches!(created, PlexImportOutcome::Created));
+    id
+}
+
 #[cfg(test)]
 mod tests;

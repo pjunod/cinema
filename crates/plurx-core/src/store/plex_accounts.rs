@@ -54,6 +54,24 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// True while every Plex adjunct table exists with exactly its definition and
+/// no triggers. The heartbeat publishes `plex_source_v1` only under it.
+#[cfg(feature = "hiqlite-store")]
+pub(crate) fn plex_adjunct_guard() -> String {
+    PLEX_ADJUNCT_TABLES
+        .iter()
+        .map(|statement| {
+            let name = quote(table_name(statement));
+            format!(
+                "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name={name} AND sql={sql}) \
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name={name})",
+                sql = quote(statement)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// `1` when the table exists with exactly `statement` as its definition and
 /// carries no triggers.
 #[cfg(feature = "hiqlite-store")]
@@ -131,3 +149,8 @@ pub(crate) async fn provision_plex_adjunct(
     }
     Ok(())
 }
+
+/// An account link turns Plex serving on (`$1` is seconds).
+pub(crate) const PLEX_SWITCH_ON: &str = "INSERT INTO settings(key,value,updated_at) VALUES('plex_source_enabled','true',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
+/// The last unlink turns it off (`$1` is seconds).
+pub(crate) const PLEX_SWITCH_OFF_IF_UNLINKED: &str = "INSERT INTO settings(key,value,updated_at) SELECT 'plex_source_enabled','false',$1 WHERE NOT EXISTS(SELECT 1 FROM plex_accounts) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";

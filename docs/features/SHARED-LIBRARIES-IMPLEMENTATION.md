@@ -850,6 +850,12 @@ serial metadata call per Continue Watching entry.
 
 ## 7. Playback — reuse the engine without impersonating a source user
 
+> **Plex sources.** A Plex import (`PLEX-SOURCE-CONNECTOR-PLAN.md` §3.3–3.4)
+> shares the media-session row, ingress up to `ReceiverCatalogueScope`, the
+> scope SQL, assignment and the catalogue. It plays through its own
+> `plex_source` producer and `sharing_plex_sessions` adjunct. The receiver
+> actor, capsules and receipts in this section remain Cinema-only.
+
 ### 7.1 The ownership prerequisite is a real work package
 
 Current session structs and `MediaSessionStore` use integer `user_id`, and

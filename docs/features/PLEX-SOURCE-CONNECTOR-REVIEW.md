@@ -78,4 +78,14 @@ questions:
 
 - Plex imports share Cinema's 32-active/64-total import capacity.
 - A cluster restore turns Plex off until it is re-enabled.
-
+- Floor scope (decided in T2 step 3): `plex_accounts` writes are not
+  floor-gated. An older member never reads that table, so a link made during
+  a rolling upgrade is inert until the floor holds; gating it would only delay
+  linking. The floor gates the Plex import insert and Plex sessions.
+- Sequencing (T2): the `plex_source` session store (activate, renew,
+  retire) and the Plex media middleware move to T3b, beside the Plex actor
+  that calls them, so their API is shaped by its one caller. T2 ships the
+  recipe kind's local-session exclusions and a typed refusal at ingress.
+- Known gap for T3a: deleting a user removes their `plex_accounts` row by
+  cascade without settling `plex_source_enabled`. The switch stays on until
+  the next unlink or restore; Plex imports still need their own token.

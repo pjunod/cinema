@@ -1,7 +1,7 @@
 # Plex source connector: HTTP API
 
-**Status:** open — T1 account routes implemented on `effort/plex-source`; admin server and import routes arrive with T3.
-**Updated:** 2026-12-03 · **Owner:** Claude (effort `E-F9EFF0DDC0`) · **Plan:** [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md)
+**Status:** open — T1 account routes and T2 refusals implemented on `effort/plex-source`; admin server and import routes arrive with T3.
+**Updated:** 2026-12-04 · **Owner:** Claude (effort `E-F9EFF0DDC0`) · **Plan:** [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md)
 
 This is the detailed reference for the Plex source connector. Each route also
 has a one-line row in [API.md](../API.md) §4, which lists every route.
@@ -48,3 +48,20 @@ same moment.
 **Device name.** plex.tv lists the server as one authorized device named
 "Cinema", with a client identifier derived one-way from the server's
 instance id, so every cluster member presents the same device.
+
+## Plex imports on existing Shared Libraries routes
+
+A Plex import (created by the T3 admin routes) is an ordinary Shared
+Libraries import. Each import summary carries `kind`: `"plex"` or `"cinema"`. Routes
+that only make sense for a Cinema peer refuse it with a typed answer:
+
+| Route | Answer for a Plex import |
+|---|---|
+| `GET /api/v1/sharing/imports` | Listed with `endpoints: []` and `pairing_code: null` |
+| `PUT /api/v1/sharing/imports/{id}/endpoints`, `POST …/re-pair` | `409 sharing_plex_import`: a Plex import has no Cinema endpoints or pairing |
+| Receiver playback start (`…/files/{locator}/hls/sessions`, `…/playback`) | `503 sharing_plex_playback_unavailable` until Plex playback lands (T3b) |
+
+Catalogue, artwork and scope reads for a Plex import answer
+`protocol_unsupported` until the Plex catalogue lands (T3a). Plex imports are
+on only while `plex_source_enabled` is true: linking an account turns it on,
+removing the last link turns it off, and a restored backup starts with it off.

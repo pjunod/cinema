@@ -46,6 +46,7 @@ pub mod metadata;
 pub mod output_measurement;
 pub mod playback;
 pub mod playback_principal;
+pub mod plex_source;
 pub mod process;
 pub mod remote_control;
 pub mod resource_custody;

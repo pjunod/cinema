@@ -1857,7 +1857,7 @@ impl LocalSessionSql {
             String::new()
         };
         format!(
-            "{principal} AND COALESCE(json_extract(CASE WHEN json_valid({table}.recipe_json) THEN {table}.recipe_json ELSE '{{}}' END,'$.kind'),'') != 'remote_source'"
+            "{principal} AND COALESCE(json_extract(CASE WHEN json_valid({table}.recipe_json) THEN {table}.recipe_json ELSE '{{}}' END,'$.kind'),'') NOT IN ('remote_source','plex_source')"
         )
     }
 
@@ -2047,7 +2047,10 @@ fn validate_activation(activation: &MediaSessionActivation) -> Result<(), StoreE
     if serde_json::from_str::<serde_json::Value>(&activation.recipe_json)
         .ok()
         .is_some_and(|recipe| {
-            recipe.get("kind").and_then(serde_json::Value::as_str) == Some("remote_source")
+            matches!(
+                recipe.get("kind").and_then(serde_json::Value::as_str),
+                Some("remote_source" | "plex_source")
+            )
         })
     {
         return Err(crate::sharing::invalid());

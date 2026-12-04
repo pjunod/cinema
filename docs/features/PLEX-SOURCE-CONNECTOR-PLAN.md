@@ -511,9 +511,10 @@ Copy that names "Cinema" for an unreachable source (`shared-libraries.js` 72,
   because the schema forks at 81/82. Member capability `plex_source_v1`
   (heartbeat, published only over the exact adjunct shape) gates every Plex
   write inside its transaction, as `SharingMemberFloor::PlexSource`. It lands
-  in T2 and covers `plex_accounts`, `sharing_plex_imports`,
-  `sharing_plex_sessions` and the Plex `sharing_imports` insert. The effort
-  reaches main as one unit.
+  in T2 and covers `sharing_plex_imports`, `sharing_plex_sessions` and the
+  Plex `sharing_imports` insert. `plex_accounts` writes are not gated: an
+  older member neither reads nor acts on that table. The effort reaches main
+  as one unit.
 - **Budgets:** per import, ≤N concurrent Plex transcodes (default 2) and ≤M
   direct proxies (default 4); per Plex server, a request budget for catalogue
   reads (default 20 rps) with typed `busy`.
@@ -536,9 +537,9 @@ paths it relies on.
 |---|---|---|---|
 | T0 | Spike against a real PMS + plex.tv: scrubbed fixtures for pins, user, resources, sections/metadata, decision (direct, direct-stream, transcode), master/index with and without `offset`, seek far segment, remote refusal, timeline side effects, `X-Forwarded-For`, idle-transcode expiry, library-identity signal | `crates/plurx-plex/tests/fixtures/`, findings in §14 | fixtures committed; plan updated |
 | T1 | `plurx-plex` plex.tv client; account manager, store (both backends), sealing, account routes, web link card | `crates/plurx-plex/`, `plurx-core/src/secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd/src/plex_account.rs`, `http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-plex`; `cargo test -p plurx-core --features hiqlite-store --lib plex`; `cargo test -p plurxd --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
-| T2 | Cinema goldens first; `sharing_plex_imports`/`sharing_plex_sessions` adjuncts; `PlexSource` floor; `ImportKind`; Plex import insert; Cinema loops skip Plex; `kind_enabled` + `plex_source_enabled`; catalogue/art/asset/scope dispatch scaffold; `plex_source` recipe (local exclusions, store, ingress dispatch, media stub); record the SHARED-LIBRARIES §7 change | `store/plex_*`, `cluster/membership.rs` (floor), `store/sharing.rs` (summary, insert, restore fence), `sharing.rs`, `shared_receiver_ingress.rs`, session stores | Cinema goldens (SQL text, v1 capsule bytes) and shared-library/receiver suites unchanged; floor refusal; census with a Plex row; switch matrix |
+| T2 | Cinema goldens first; `sharing_plex_imports`/`sharing_plex_sessions` adjuncts; `PlexSource` floor; `ImportKind`; Plex import insert; Cinema loops skip Plex; `kind_enabled` + `plex_source_enabled`; catalogue/art/asset/scope dispatch scaffold; `plex_source` recipe kind (local exclusions, typed ingress refusal); record the SHARED-LIBRARIES §7 change | `store/plex_*`, `cluster/membership.rs` (floor), `store/sharing.rs` (summary, insert, restore fence), `sharing.rs`, `shared_receiver_ingress.rs`, session stores | Cinema goldens (SQL text, v1 capsule bytes) and shared-library/receiver suites unchanged; floor refusal; census with a Plex row; switch matrix |
 | T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `sharing/plex/{mod,connect,catalogue,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
-| T3b | Playback: decision gate, synthesized Start/status/control, HLS normalisation, direct proxy, successors, End, orphan sweep, assets | `sharing/plex/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
+| T3b | Playback: `plex_source` session store (activate/renew/retire), decision gate, synthesized Start/status/control, HLS normalisation, direct proxy, successors, End, orphan sweep, assets | `sharing/plex/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
 | T4 | Viewer links (D1), timeline/scrobble, resume | `sharing/plex/progress.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
 | T5 | Failure reasons, source-neutral copy on web/Apple/Android, budgets, metrics, docs (REQ-PLEX-3 scope + REQ-PLEX-4, API.md, FEATURES, operator guide) | `http/error.rs`, client copy strings, docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
 | T6 | Live validation (§13), effort → `main` via requested lane and `scripts/land` | receipts | — |

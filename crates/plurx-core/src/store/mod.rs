@@ -132,7 +132,7 @@ mod fragment_index_cluster;
 mod fragment_prune_tests;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_classification;
-mod plex_accounts;
+pub(crate) mod plex_accounts;
 mod quality_cancellation;
 mod quality_ledger;
 pub use continuous_family::{
@@ -2522,6 +2522,10 @@ pub mod keys {
     /// then find it in Settings.
     pub const PGS_OVERLAY: &str = "subtitles.pgs_overlay";
     pub const SHARING_ENABLED: &str = "sharing_enabled";
+    /// Whether Plex imports serve (Plex source connector plan §11). An
+    /// account link or a Plex import create sets it, the last unlink clears
+    /// it, and a restore clears it. It is independent of `sharing_enabled`.
+    pub const PLEX_SOURCE_ENABLED: &str = "plex_source_enabled";
     /// Convert a Dolby Vision Profile 7 title to Profile 8.1 so a Dolby Vision
     /// client sees Dolby Vision rather than HDR10.
     ///

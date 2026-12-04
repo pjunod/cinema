@@ -53,6 +53,13 @@ fn unavailable() -> ApiError {
         "Shared playback authority is unavailable",
     )
 }
+fn plex_playback_unavailable() -> ApiError {
+    ApiError::typed(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sharing_plex_playback_unavailable",
+        "Playback from Plex servers is not available yet",
+    )
+}
 fn actor_error(error: ReceiverStartError) -> ApiError {
     let (status, code) = match error {
         ReceiverStartError::Unsupported => (
@@ -241,8 +248,15 @@ async fn start(
         .sharing_import(import_id)
         .await?
         .ok_or_else(unavailable)?;
-    if import.summary.state != "active" || !crate::sharing::enabled(state.store.as_ref()).await? {
+    if import.summary.state != "active"
+        || !crate::sharing::kind_enabled(state.store.as_ref(), import.summary.kind).await?
+    {
         return Err(unavailable());
+    }
+    // Plex imports play through the `plex_source` producer, never through
+    // Cinema's receiver actor (Plex plan §7). Until it lands, refuse typed.
+    if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
+        return Err(plex_playback_unavailable());
     }
     let key = super::shared_artwork::receiver_key(&state)
         .await?
@@ -677,6 +691,44 @@ mod tests {
                     .expect("public response")
                     .status(),
                 StatusCode::UNAUTHORIZED
+            );
+        }
+    }
+    /// A Plex import shares the import row and ingress gate but never
+    /// reaches Cinema's receiver actor: an enabled, active Plex import is
+    /// answered with its own typed refusal before any receiver key or body.
+    #[tokio::test]
+    async fn plex_imports_are_refused_typed_at_receiver_ingress() {
+        let state = super::super::source_actor_test_state();
+        let user = state
+            .store
+            .create_user("plex-ingress", "fixture-hash", false)
+            .await
+            .expect("B account");
+        let token = "plex-ingress-login";
+        state
+            .store
+            .create_token(&plurx_core::auth::hash_token(token), user.id, None)
+            .await
+            .expect("login");
+        let id = super::super::plex_import_test_fixture(&state, user.id).await;
+        let app = start_router().with_state(state.clone());
+        for suffix in ["hls/sessions", "playback"] {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/shared/imports/{id}/files/unsigned/{suffix}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .expect("request");
+            let response = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                response
+                    .extensions()
+                    .get::<super::super::error::ApiErrorCode>()
+                    .map(|code| code.0),
+                Some("sharing_plex_playback_unavailable"),
+                "{suffix}"
             );
         }
     }

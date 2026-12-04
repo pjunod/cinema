@@ -465,6 +465,7 @@ mod tests {
             endpoint_generation: 4,
             observed_endpoint_revision: Some(7),
             endpoints: Vec::new(),
+            kind: plurx_core::sharing::ImportKind::Cinema,
         };
         let scope = ReceiverCatalogueScope {
             import_id: import.id,

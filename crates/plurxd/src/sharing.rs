@@ -132,11 +132,19 @@ pub(crate) struct ReceiverSourceStartRequest<'a> {
     pub rejoin_window: Option<tokio::time::Instant>,
 }
 pub(crate) async fn enabled(store: &dyn Store) -> Result<bool, StoreError> {
-    enabled_within(
-        store.get_setting(setting_keys::SHARING_ENABLED),
-        Duration::from_secs(1),
-    )
-    .await
+    kind_enabled(store, plurx_core::sharing::ImportKind::Cinema).await
+}
+/// The receiving-side switch for one import's kind: Cinema imports follow
+/// `sharing_enabled`, Plex imports `plex_source_enabled` (Plex plan §11).
+pub(crate) async fn kind_enabled(
+    store: &dyn Store,
+    kind: plurx_core::sharing::ImportKind,
+) -> Result<bool, StoreError> {
+    let key = match kind {
+        plurx_core::sharing::ImportKind::Cinema => setting_keys::SHARING_ENABLED,
+        plurx_core::sharing::ImportKind::Plex => setting_keys::PLEX_SOURCE_ENABLED,
+    };
+    enabled_within(store.get_setting(key), Duration::from_secs(1)).await
 }
 /// The switch from one bounded read; a read past `deadline` is unknown.
 async fn enabled_within(
@@ -197,6 +205,23 @@ impl<'a> ListenerWake<'a> {
 }
 
 impl SharingManager {
+    /// Open an import's Cinema peer credential for a dispatch. A Plex import
+    /// has no Cinema peer, so the answer is a typed protocol refusal (Plex
+    /// plan §7), not an outage.
+    fn peer_credential(
+        &self,
+        local: uuid::Uuid,
+        import: &plurx_core::sharing::StoredImport,
+    ) -> Result<ImportCredential, crate::sharing_client::PeerError> {
+        if import.summary.kind != plurx_core::sharing::ImportKind::Cinema {
+            return Err(crate::sharing_client::PeerError::ProtocolUnsupported);
+        }
+        ImportCredential::open(self, local, import)
+            .map_err(|_| crate::sharing_client::PeerError::Unavailable)
+    }
+}
+
+impl SharingManager {
     /// Dispatch only after B has committed its blocked owner and retained the
     /// Source request identity. A received Source handle must survive a later
     /// B revocation so the owning task can settle its physical obligation.
@@ -251,8 +276,7 @@ impl SharingManager {
             .sharing_identity(clock_ms())
             .await
             .map_err(|_| PeerError::Unavailable)?;
-        let credential = ImportCredential::open(self, local.server_id, &import)
-            .map_err(|_| PeerError::Unavailable)?;
+        let credential = self.peer_credential(local.server_id, &import)?;
         let source = plurx_core::sharing::SharingIdentity {
             server_id: expected.server_id,
             catalogue_epoch: expected.catalogue_epoch,
@@ -1084,6 +1108,13 @@ impl ImportCredential {
         local: uuid::Uuid,
         import: &plurx_core::sharing::StoredImport,
     ) -> Result<Self, StoreError> {
+        // A Plex import has no Cinema peer; its sealed payload is a refused
+        // version too, but say so before decrypting.
+        if import.summary.kind != plurx_core::sharing::ImportKind::Cinema {
+            return Err(StoreError::Identity(
+                "sharing credential unavailable".into(),
+            ));
+        }
         let secret = manager
             .key
             .open_sharing(
@@ -1170,8 +1201,7 @@ impl SharingManager {
             .sharing_identity(clock_ms())
             .await
             .map_err(|_| PeerError::Unavailable)?;
-        let credentials = ImportCredential::open(self, local.server_id, &import)
-            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = self.peer_credential(local.server_id, &import)?;
         let source = SharingIdentity {
             server_id: import.summary.source_server_id,
             catalogue_epoch: import.summary.catalogue_epoch,
@@ -1232,8 +1262,7 @@ impl SharingManager {
             .sharing_identity(clock_ms())
             .await
             .map_err(|_| PeerError::Unavailable)?;
-        let credentials = ImportCredential::open(self, local.server_id, &import)
-            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = self.peer_credential(local.server_id, &import)?;
         let source = SharingIdentity {
             server_id: import.summary.source_server_id,
             catalogue_epoch: import.summary.catalogue_epoch,
@@ -1575,6 +1604,12 @@ impl SharingManager {
             }
             if matches!(enabled, Ok(true)) {
                 if let Ok(imports) = state.store.sharing_imports().await {
+                    // Claims, rotation, refresh and end delivery are the
+                    // Cinema peer protocol; Plex imports have no peer.
+                    let imports: Vec<_> = imports
+                        .into_iter()
+                        .filter(|import| import.kind == plurx_core::sharing::ImportKind::Cinema)
+                        .collect();
                     known_empty = imports.is_empty();
                     self.status
                         .write()
@@ -2220,8 +2255,7 @@ impl SharingManager {
             .sharing_identity(clock_ms())
             .await
             .map_err(|_| PeerError::Unavailable)?;
-        let credentials = ImportCredential::open(self, local.server_id, &import)
-            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = self.peer_credential(local.server_id, &import)?;
         let expected = plurx_core::sharing::SharingIdentity {
             server_id: summary.source_server_id,
             catalogue_epoch: summary.catalogue_epoch,
@@ -2359,8 +2393,7 @@ impl SharingManager {
                 .sharing_identity(clock_ms())
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            let credentials = ImportCredential::open(self, local.server_id, import)
-                .map_err(|_| PeerError::Unavailable)?;
+            let credentials = self.peer_credential(local.server_id, import)?;
             let expected = plurx_core::sharing::SharingIdentity {
                 server_id: summary.source_server_id,
                 catalogue_epoch: summary.catalogue_epoch,
@@ -2447,8 +2480,7 @@ impl SharingManager {
                 .sharing_identity(clock_ms())
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            let credentials = ImportCredential::open(self, local.server_id, &import)
-                .map_err(|_| PeerError::Unavailable)?;
+            let credentials = self.peer_credential(local.server_id, &import)?;
             let expected = SharingIdentity {
                 server_id: s.source_server_id,
                 catalogue_epoch: s.catalogue_epoch,
@@ -2525,8 +2557,7 @@ impl SharingManager {
                 .sharing_identity(clock_ms())
                 .await
                 .map_err(|_| PeerError::Unavailable)?;
-            let credentials = ImportCredential::open(self, local.server_id, &import)
-                .map_err(|_| PeerError::Unavailable)?;
+            let credentials = self.peer_credential(local.server_id, &import)?;
             let expected = plurx_core::sharing::SharingIdentity {
                 server_id: summary.source_server_id,
                 catalogue_epoch: summary.catalogue_epoch,
@@ -2650,8 +2681,7 @@ impl SharingManager {
             .sharing_identity(clock_ms())
             .await
             .map_err(|_| PeerError::Unavailable)?;
-        let credentials = ImportCredential::open(self, local.server_id, &import)
-            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = self.peer_credential(local.server_id, &import)?;
         let expected = SharingIdentity {
             server_id: import.summary.source_server_id,
             catalogue_epoch: import.summary.catalogue_epoch,
@@ -3235,6 +3265,7 @@ mod tests {
                 endpoint_generation: 1,
                 observed_endpoint_revision: None,
                 endpoints: vec![],
+                kind: plurx_core::sharing::ImportKind::Cinema,
             },
             credential,
             claim: None,
@@ -3254,6 +3285,57 @@ mod tests {
         assert!(ImportCredential::open(&manager, uuid::Uuid::new_v4(), &stored).is_err());
         stored.summary.id = uuid::Uuid::new_v4();
         assert!(ImportCredential::open(&manager, local, &stored).is_err());
+    }
+    #[test]
+    fn plex_imports_never_open_a_cinema_peer_credential() {
+        let key = Arc::new(CredentialKey::from_bytes([43; 32]));
+        let local = uuid::Uuid::new_v4();
+        let import_id = uuid::Uuid::new_v4();
+        let grant = plurx_core::sharing::new_secret().expect("synthetic grant");
+        let clear =
+            ImportCredential::encode(&grant, uuid::Uuid::new_v4(), 1000, "Viewer", 2000, None)
+                .expect("payload");
+        let credential = key
+            .seal_sharing(
+                SharingSecretPurpose::Credential,
+                local,
+                import_id,
+                clear.expose(),
+            )
+            .expect("sealed credential");
+        let mut stored = StoredImport {
+            summary: ImportSummary {
+                id: import_id,
+                source_server_id: uuid::Uuid::new_v4(),
+                catalogue_epoch: uuid::Uuid::new_v4(),
+                source_name: "Source".into(),
+                claim_id: uuid::Uuid::new_v4(),
+                remote_grant_id: Some(uuid::Uuid::new_v4()),
+                state: "active".into(),
+                assignment_generation: 1,
+                lifecycle_generation: 1,
+                endpoint_generation: 1,
+                observed_endpoint_revision: None,
+                endpoints: vec![],
+                kind: plurx_core::sharing::ImportKind::Cinema,
+            },
+            credential,
+            claim: None,
+        };
+        let manager = SharingManager::new(
+            key,
+            "unused fixture directory".into(),
+            SharingNetworkConfig::default(),
+        );
+        assert!(manager.peer_credential(local, &stored).is_ok());
+        // The same sealed bytes under a Plex import: refused before opening,
+        // and every Cinema dispatch answers a typed protocol refusal.
+        stored.summary.kind = plurx_core::sharing::ImportKind::Plex;
+        assert!(ImportCredential::open(&manager, local, &stored).is_err());
+        assert!(matches!(
+            manager.peer_credential(local, &stored),
+            Err(crate::sharing_client::PeerError::ProtocolUnsupported)
+        ));
     }
 }
 
@@ -3319,6 +3401,7 @@ mod catalogue_cache_tests {
             endpoint_generation: 1,
             observed_endpoint_revision: None,
             endpoints: Vec::new(),
+            kind: plurx_core::sharing::ImportKind::Cinema,
         };
         let request = CatalogueRead::Item(
             plurx_core::sharing::SourceId::parse("9007199254740993").expect("large ID"),

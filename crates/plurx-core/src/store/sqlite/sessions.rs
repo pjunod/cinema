@@ -131,9 +131,9 @@ fn live_local_session_predicate(rebuilt: bool, table: &str) -> String {
     } else {
         "1 = 1".into()
     };
-    // Remote Source owners require their dedicated current-login/scope proof.
+    // Remote Source and Plex source owners require their dedicated proofs.
     // Preserve legacy Local recipe tolerance without evaluating malformed JSON.
-    format!("({principal}) AND COALESCE(json_extract(CASE WHEN json_valid({table}.recipe_json) THEN {table}.recipe_json ELSE '{{}}' END,'$.kind'),'') != 'remote_source'")
+    format!("({principal}) AND COALESCE(json_extract(CASE WHEN json_valid({table}.recipe_json) THEN {table}.recipe_json ELSE '{{}}' END,'$.kind'),'') NOT IN ('remote_source','plex_source')")
 }
 
 fn quality_cancellation_from_row(
@@ -268,7 +268,10 @@ fn validate_activation(activation: &MediaSessionActivation) -> Result<(), StoreE
     if serde_json::from_str::<serde_json::Value>(&activation.recipe_json)
         .ok()
         .is_some_and(|recipe| {
-            recipe.get("kind").and_then(serde_json::Value::as_str) == Some("remote_source")
+            matches!(
+                recipe.get("kind").and_then(serde_json::Value::as_str),
+                Some("remote_source" | "plex_source")
+            )
         })
     {
         return Err(crate::sharing::invalid());

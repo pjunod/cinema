@@ -311,7 +311,9 @@ async fn viewer_decision(
         .sharing_import(import_id)
         .await?
         .ok_or_else(refused)?;
-    if import.summary.state != "active" || !crate::sharing::enabled(state.store.as_ref()).await? {
+    if import.summary.state != "active"
+        || !crate::sharing::kind_enabled(state.store.as_ref(), import.summary.kind).await?
+    {
         return Err(refused());
     }
     let key = super::shared_artwork::receiver_key(&state)
