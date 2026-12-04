@@ -144,6 +144,21 @@ def receipt(plan, outcomes):
             "job": rust_units.JOB_SHARD.format(index=1), "results": results}
 
 
+def compile_workspace(listing, here):
+    """The checkout path the archive was compiled at, which must be this job's own checkout.
+
+    The archive job lists the archive with `--workspace-remap .` from its checkout, so every suite's
+    cwd is under the path it compiled at. Executor slots mount the source there, because tests that
+    read the source tree use compiled-in paths that --workspace-remap does not move.
+    """
+    root = str(here).rstrip("/") + "/"
+    cwds = {suite.get("cwd", "") for suite in listing.get("rust-suites", {}).values()}
+    stray = sorted(c for c in cwds if not (c + "/").startswith(root))
+    rust_units.require(bool(cwds) and not stray,
+                       f"the archive was compiled outside this checkout ({root}): {stray[:3]}")
+    return str(here)
+
+
 class Run:
     def __init__(self, args, fanout=None, clock=time.time, sleep=time.sleep):
         self.args, self.clock, self.sleep = args, clock, sleep
@@ -234,6 +249,7 @@ class Run:
         rust_units.require(plan.get("executor") == "fanout" and plan["shards"] == 1,
                            "the plan is not a fan-out plan")
         tests, serial = planned(plan)
+        listing = rust_units.read_json(self.args.listing)
         attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
         self.args.run = f"ci-{plan['run']}-{attempt}-{datetime.now(timezone.utc):%H%M%S}"
         started = self.clock()
@@ -249,7 +265,7 @@ class Run:
             rust_min_stack=driver.RUST_MIN_STACK, slot_cpus=4, slot_memory="auto",
             source_url=self.fanout.presign(source_key, hours=3), bucket=driver.BUCKET, baked=driver.BAKED_IMAGE,
             run=self.args.run, archive_key=archive_key, archive_sha256=digest, listing_key=listing_key,
-            threads=4, deadline=VM_DEADLINE_MINUTES)
+            threads=4, deadline=VM_DEADLINE_MINUTES, workspace=compile_workspace(listing, Path.cwd()))
         types = driver.EXEC_TYPES.split(",")
         version = self.fanout.launch_version(driver.EXEC_TEMPLATE, self.fanout.image(), script, types[0])
         self.fanout.cleanups.append(lambda: self.client.ec2("DeleteLaunchTemplateVersions", {

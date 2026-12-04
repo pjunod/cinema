@@ -92,6 +92,21 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(ci.wanted_slots(10445, 40), 15)
 
 
+class WorkspaceTest(unittest.TestCase):
+    def listing(self, *cwds):
+        return {"rust-suites": {f"s{i}": {"cwd": cwd} for i, cwd in enumerate(cwds)}}
+
+    def test_slots_mount_the_source_where_the_archive_was_compiled(self):
+        listing = self.listing("/workspace/noirr/plurx/crates/plurx-core", "/workspace/noirr/plurx/crates/plurxd")
+        self.assertEqual(ci.compile_workspace(listing, Path("/workspace/noirr/plurx")), "/workspace/noirr/plurx")
+
+    def test_an_archive_compiled_elsewhere_is_refused(self):
+        for listing in (self.listing("/work/src/crates/plurx-core"), self.listing("/workspace/noirr/plurx2/crates/a"),
+                        self.listing()):
+            with self.subTest(listing), self.assertRaises(ru.UnitsError):
+                ci.compile_workspace(listing, Path("/workspace/noirr/plurx"))
+
+
 class HarnessTest(unittest.TestCase):
     def test_the_executor_image_was_baked_from_the_workflow_image(self):
         workflow = (ROOT / ".github" / "workflows" / "rust-units.yml").read_text()

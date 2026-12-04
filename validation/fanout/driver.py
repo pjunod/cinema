@@ -432,7 +432,7 @@ class Driver:
             rust_min_stack=RUST_MIN_STACK, slot_cpus=args.slot_cpus, slot_memory=args.slot_memory,
             source_url=self.presign(f"source/{source}.tar.gz"), bucket=BUCKET, baked=BAKED_IMAGE, run=run,
             archive_key=record["archive_key"], archive_sha256=record["archive_sha256"],
-            listing_key=record["listing_key"], threads=args.threads, deadline=60)
+            listing_key=record["listing_key"], threads=args.threads, deadline=60, workspace=BUILD_WORKSPACE)
         types = args.types.split(",")
         versions = {}
 
@@ -639,6 +639,9 @@ echo FANOUT-BAKE-OK | tee /dev/console
 poweroff
 """
 
+# Where BUILD_SCRIPT compiles, and so the path the executor slots of its archives are mounted at.
+BUILD_WORKSPACE = "/work/src"
+
 PREAMBLE = """#!/bin/bash
 set -uxo pipefail
 rm -f /var/log/fanout.log
@@ -668,6 +671,9 @@ poweroff
 """
 
 EXECUTOR_SCRIPT = PREAMBLE + """
+# Each slot's checkout is mounted where the archive was compiled ({workspace}): tests that read the
+# source tree use paths compiled in through env!("CARGO_MANIFEST_DIR") and file!(), which
+# --workspace-remap does not move.
 # One executor slot per 4 vCPUs, on its own 4 CPUs with its own checkout. The VM runs nothing else,
 # so a slot uses its whole share (CI's 3-CPU shard cap is a rule for shared hosts, not for these).
 slots=$(( $(nproc) / 4 )); [ "$slots" -ge 1 ] || slots=1
@@ -677,7 +683,7 @@ for s in $(seq 0 $((slots - 1))); do
   mkdir -p /work/slot$s && cp -a /work/src/. /work/slot$s/
   docker run -d --name exec$s --network host --memory $slot_memory --memory-swap $slot_memory --cpus {slot_cpus} \\
     --cpuset-cpus $((4 * s))-$((4 * s + 3)) --pids-limit 4096 \\
-    -v /work/slot$s:/work/src -w /work/src -e PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe \\
+    -v /work/slot$s:{workspace} -w {workspace} -e PLURX_BOUND_FFPROBE=/usr/local/lib/plurx/ffprobe \\
     -e RUST_MIN_STACK={rust_min_stack} -e CARGO_TERM_COLOR=never -e PYTHONUNBUFFERED=1 \\
     {baked} python3 -m validation.fanout.executor --run {run} --bucket {bucket} --slot $s \\
     --archive-key {archive_key} --archive-sha256 {archive_sha256} --listing-key {listing_key} --threads {threads} --cpus {slot_cpus}

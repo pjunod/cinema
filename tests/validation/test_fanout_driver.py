@@ -53,7 +53,7 @@ class ScriptTest(unittest.TestCase):
             "executor": driver.EXECUTOR_SCRIPT.format(rust_min_stack=8388608, slot_cpus=4, slot_memory='15g', source_url="https://s/x", bucket="bk", baked="b:baked",
                                                       run="r1", archive_key="archive/a.tar.zst",
                                                       archive_sha256="a", listing_key="build/c/listing.json",
-                                                      threads=2, deadline=60),
+                                                      threads=2, deadline=60, workspace="/workspace/o/r"),
         }
         for name, script in scripts.items():
             with self.subTest(name):
@@ -66,7 +66,9 @@ class ScriptTest(unittest.TestCase):
         self.assertIn("tar --no-same-permissions -xzf src.tar.gz", driver.PREAMBLE)
         self.assertIn("slot_memory=auto", driver.EXECUTOR_SCRIPT.format(
             rust_min_stack=1, slot_cpus=4, slot_memory="auto", source_url="u", bucket="b", baked="k", run="r",
-            archive_key="a", archive_sha256="s", listing_key="l", threads=4, deadline=60))
+            archive_key="a", archive_sha256="s", listing_key="l", threads=4, deadline=60, workspace="/w"))
+        # Slots run where the archive was compiled, so compiled-in source paths resolve.
+        self.assertIn("-v /work/slot$s:/workspace/o/r -w /workspace/o/r ", scripts["executor"])
         self.assertIn("zstd --version", scripts["bake"])  # the builder packs its sccache directory with it
 
 
