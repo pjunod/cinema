@@ -142,6 +142,7 @@ impl VodServe {
         deadline: Instant,
         expected_sequence: Option<u64>,
     ) -> Result<(), String> {
+        let wait_for_capacity = expected_sequence.is_none();
         let work = async {
             let (lifecycle, incarnation, mut media) = {
                 let sessions = self.shared.sessions.lock().await;
@@ -176,15 +177,19 @@ impl VodServe {
             media.sort_unstable_by(|left, right| left.key.cmp(&right.key));
             let mut gates = Vec::with_capacity(media.len());
             for rendition in &media {
-                gates.push(
-                    self.shared
-                        .rendition_build_gate(&rendition.key)
-                        .lock_owned()
-                        .await,
-                );
+                let gate = self.shared.rendition_build_gate(&rendition.key);
+                // A control exchange has already accepted the selection. An
+                // explicit media request may own this build gate while it queues.
+                let guard = if wait_for_capacity {
+                    gate.lock_owned().await
+                } else {
+                    gate.try_lock_owned()
+                        .map_err(|_| "controlled rendition admission is busy")?
+                };
+                gates.push(guard);
             }
-            let _lifecycle = lifecycle.lock().await;
             let (needs_reservation, priority) = {
+                let _lifecycle = lifecycle.lock().await;
                 let sessions = self.shared.sessions.lock().await;
                 let session = sessions
                     .get(session_id)
@@ -224,16 +229,24 @@ impl VodServe {
                 return Err("controlled source changed during admission".into());
             }
             let permits = if needs_reservation {
-                Some(Self::reserve_media_group(&media, priority).await?)
+                Some(Self::reserve_media_group(&media, priority, wait_for_capacity).await?)
             } else {
                 None
             };
-            // Lock every participant before publishing any credit or demand.
+            // Capacity may take time to become available. Reacquire the
+            // lifecycle gate and recheck the attachment before publishing credit.
+            let _lifecycle = lifecycle.lock().await;
+            if media.iter().any(|rendition| rendition.closed.load(Acquire)) {
+                return Err("controlled source changed during admission".into());
+            }
             let mut sessions = self.shared.sessions.lock().await;
             let session = sessions
                 .get_mut(session_id)
                 .ok_or("controlled parent disappeared")?;
-            if session.tombstone.is_some() || !Arc::ptr_eq(&session.incarnation, &incarnation) {
+            if session.tombstone.is_some()
+                || !Arc::ptr_eq(&session.incarnation, &incarnation)
+                || !Arc::ptr_eq(&session.lifecycle, &lifecycle)
+            {
                 return Err("controlled parent changed during admission".into());
             }
             let child = session
@@ -252,9 +265,14 @@ impl VodServe {
             }) {
                 return Err("selected companion control changed".into());
             }
-            // An already admitted producer still needs the new preparation
-            // frontier. Its retained credit is capacity, not a demand anchor.
-            if let Some(permits) = permits {
+            if reader.admission_priority != priority {
+                return Err("controlled reader priority changed during admission".into());
+            }
+            // A concurrent settlement can retire the old credit while this
+            // admission is between lifecycle guards. Never publish demand
+            // without a current permit.
+            if child._reservation.is_none() {
+                let permits = permits.ok_or("controlled credit was retired during admission")?;
                 let permit = media
                     .iter()
                     .zip(permits)
