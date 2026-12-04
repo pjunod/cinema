@@ -69,6 +69,15 @@ imports are on only while `plex_source_enabled` is true: linking an account
 turns it on, removing the last link turns it off, and a restored backup starts
 with it off.
 
+The two receiving switches are independent: every receiver route follows the
+switch of the import it reads, so a Plex import's catalogue, artwork and
+playback need only `plex_source_enabled`, and a Cinema import's only
+`sharing_enabled`. Art of an import whose switch is off is `404
+sharing_art_not_found`, as Cinema art always was. The lists that span imports,
+`GET /api/v1/shared/libraries` and `GET /api/v1/shared/continue-watching`,
+include only imports whose switch is on, and answer `503
+sharing_body_authority_unavailable` only when both switches are off.
+
 **Shared servers.** A server shared with the admin (not owned by the admin's
 Plex account) is readable only by the user who linked that account, until
 viewers' own links land (T4). `PUT /api/v1/sharing/imports/{id}/assignments`

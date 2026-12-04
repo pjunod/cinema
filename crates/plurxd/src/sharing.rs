@@ -150,6 +150,33 @@ pub(crate) async fn kind_enabled(
     };
     enabled_within(store.get_setting(key), Duration::from_secs(1)).await
 }
+/// Both receiving switches from one look, for a receiver path that lists or
+/// names imports of either kind before it holds a Source scope proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReceiverSwitches {
+    cinema: bool,
+    plex: bool,
+}
+impl ReceiverSwitches {
+    pub(crate) async fn read(store: &dyn Store) -> Result<Self, StoreError> {
+        Ok(Self {
+            cinema: enabled(store).await?,
+            plex: kind_enabled(store, plurx_core::sharing::ImportKind::Plex).await?,
+        })
+    }
+    /// The switch an import of `kind` follows.
+    pub(crate) fn on(self, kind: plurx_core::sharing::ImportKind) -> bool {
+        match kind {
+            plurx_core::sharing::ImportKind::Cinema => self.cinema,
+            plurx_core::sharing::ImportKind::Plex => self.plex,
+        }
+    }
+    /// Whether any import could be received at all: a path that names no
+    /// import refuses only when every switch is off.
+    pub(crate) fn any(self) -> bool {
+        self.cinema || self.plex
+    }
+}
 /// The switch from one bounded read; a read past `deadline` is unknown.
 async fn enabled_within(
     read: impl std::future::Future<Output = Result<Option<String>, StoreError>>,

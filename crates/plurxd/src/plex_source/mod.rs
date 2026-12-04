@@ -18,4 +18,6 @@ pub(crate) mod playback;
 pub(crate) mod reader;
 pub(crate) mod sweep;
 #[cfg(test)]
+mod switch_tests;
+#[cfg(test)]
 pub(crate) mod test_support;

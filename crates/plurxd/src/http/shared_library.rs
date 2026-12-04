@@ -1151,11 +1151,9 @@ async fn receiver_art_content_current(
     let [source] = authority.sources.as_slice() else {
         return Err(refused());
     };
-    if !crate::sharing::enabled(state.store.as_ref())
-        .await
-        .unwrap_or(false)
-        || receiver_login_current(state, authority).await != Some(true)
-    {
+    // The Source scope proof checks this import kind's own switch, so Plex
+    // art follows `plex_source_enabled` and Cinema art `sharing_enabled`.
+    if receiver_login_current(state, authority).await != Some(true) {
         return Err(refused());
     }
     let permit = state
@@ -1184,14 +1182,68 @@ async fn receiver_art_content_current(
     }
     Ok(())
 }
+/// The switches a body with no Source scope follows (B-private history and
+/// the receiver's own listings): each import it names follows its own kind's
+/// switch, and a body naming none, an empty listing, needs any switch on. On
+/// a receiver with only Cinema imports this is the Cinema switch alone. An
+/// import no longer present follows the Cinema switch; the login check
+/// refuses it anyway.
+async fn unscoped_switches_current(
+    state: &AppState,
+    scopes: &[plurx_core::store::sharing_catalogue::ReceiverCatalogueScope],
+) -> Option<bool> {
+    let switches = crate::sharing::ReceiverSwitches::read(state.store.as_ref())
+        .await
+        .ok()?;
+    if scopes.is_empty() {
+        return Some(switches.any());
+    }
+    for scope in scopes {
+        let kind = state
+            .store
+            .sharing_import(scope.import_id)
+            .await
+            .ok()?
+            .map_or(plurx_core::sharing::ImportKind::Cinema, |import| {
+                import.summary.kind
+            });
+        if !switches.on(kind) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+/// The switches and this receiver's imports, for a listing that keeps only
+/// imports whose kind's switch is on. An unreadable switch is refused as the
+/// body authority refuses it; an unreadable import list as a store outage.
+async fn receiver_listing_switches(
+    state: &AppState,
+) -> Result<
+    (
+        crate::sharing::ReceiverSwitches,
+        Vec<plurx_core::sharing::ImportSummary>,
+    ),
+    ApiError,
+> {
+    let switches = crate::sharing::ReceiverSwitches::read(state.store.as_ref())
+        .await
+        .map_err(|_| {
+            fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sharing_body_authority_unavailable",
+            )
+        })?;
+    let imports = state.store.sharing_imports().await.map_err(unavailable)?;
+    Ok((switches, imports))
+}
 async fn receiver_content_current(state: &AppState, authority: &ReceiverContentAuthority) -> bool {
     use futures_util::{stream, StreamExt};
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         // Each Source scope proof checks its own import kind's switch, so a
         // Plex body follows `plex_source_enabled`; a body with no Source scope
-        // (B-private history) follows the Cinema switch.
+        // follows the switch of each import it names.
         if authority.sources.is_empty()
-            && !crate::sharing::enabled(state.store.as_ref()).await.ok()?
+            && !unscoped_switches_current(state, &authority.scopes).await?
         {
             return Some(false);
         }
@@ -1645,6 +1697,18 @@ async fn viewer_continue_groups(
         )
     })?
     .map_err(unavailable)?;
+    // Each group is listed only while its import kind's switch is on; the
+    // body authority re-checks each listed import's switch.
+    let (switches, imports) = receiver_listing_switches(&state).await?;
+    let groups = groups
+        .into_iter()
+        .filter(|g| {
+            switches.on(imports
+                .iter()
+                .find(|i| i.id == g.scope.import_id)
+                .map_or(plurx_core::sharing::ImportKind::Cinema, |i| i.kind))
+        })
+        .collect::<Vec<_>>();
     let scopes = groups.iter().map(|g| g.scope.clone()).collect();
     let groups=groups.into_iter().map(|g|json!({"import_id":g.scope.import_id,"server_id":g.scope.source_server_id,"catalogue_epoch":g.scope.catalogue_epoch,"source_name":g.source_name,"count":g.items.len()})).collect::<Vec<_>>();
     receiver_json_scoped(
@@ -2378,10 +2442,15 @@ async fn viewer_assigned_libraries(
     super::extract::AuthUser(user): super::extract::AuthUser,
     super::extract::RawToken(token): super::extract::RawToken,
 ) -> Result<Response, ApiError> {
-    let imports = state.store.sharing_imports().await.map_err(unavailable)?;
+    // An import is listed only while its kind's switch is on; with none
+    // listed, the body answers while any switch is on.
+    let (switches, imports) = receiver_listing_switches(&state).await?;
     let mut libraries = Vec::new();
     let mut scopes = Vec::new();
-    for import in imports.into_iter().filter(|i| i.state == "active") {
+    for import in imports
+        .into_iter()
+        .filter(|i| i.state == "active" && switches.on(i.kind))
+    {
         let assigned = state
             .store
             .assigned_catalogue_libraries(
