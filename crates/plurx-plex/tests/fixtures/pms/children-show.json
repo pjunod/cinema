@@ -1,0 +1,51 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Image": [
+          {
+            "alt": "Season 1",
+            "type": "coverPoster",
+            "url": "/library/metadata/3/thumb/1796340092"
+          }
+        ],
+        "addedAt": 1796340091,
+        "guid": "local://4",
+        "index": 1,
+        "key": "/library/metadata/4/children",
+        "leafCount": 2,
+        "parentGuid": "plex://show/606f0b40f9c7a4002cfa8861",
+        "parentIndex": 1,
+        "parentKey": "/library/metadata/3",
+        "parentRatingKey": "3",
+        "parentSlug": "spike",
+        "parentThumb": "/library/metadata/3/thumb/1796340092",
+        "parentTitle": "Spike",
+        "parentYear": 2000,
+        "ratingKey": "4",
+        "summary": "",
+        "thumb": "/library/metadata/3/thumb/1796340092",
+        "title": "Season 1",
+        "type": "season",
+        "viewedLeafCount": 0
+      }
+    ],
+    "allowSync": true,
+    "art": "/:/resources/show-fanart.jpg",
+    "identifier": "com.plexapp.plugins.library",
+    "key": "3",
+    "librarySectionID": 2,
+    "librarySectionTitle": "TV Shows",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000002",
+    "nocache": true,
+    "parentIndex": 1,
+    "parentTitle": "Spike",
+    "parentYear": 2000,
+    "size": 1,
+    "thumb": "/library/metadata/3/thumb/1796340092",
+    "title1": "TV Shows",
+    "title2": "Spike",
+    "viewGroup": "season",
+    "viewMode": 65593
+  }
+}

@@ -1,5 +1,5 @@
 //! Cinema as a Plex *client*: link a Plex account, discover the servers it can
-//! reach, and choose a connection to each.
+//! reach, choose a connection to each, and read their libraries.
 //!
 //! This is the client side of the Plex source connector
 //! (docs/features/PLEX-SOURCE-CONNECTOR-PLAN.md). It is deliberately separate
@@ -10,9 +10,11 @@
 //! sent only in the `X-Plex-Token` header.
 
 pub mod net;
+pub mod pms;
 pub mod token;
 pub mod tv;
 
+pub use pms::{PmsClient, PmsError, ServerTarget};
 pub use token::PlexToken;
 pub use tv::{
     ClientInfo, Connection, Pin, PinState, PlexAccount, PlexTvClient, Resource, Subscription,

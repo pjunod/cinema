@@ -1,6 +1,6 @@
 [package]
 name = "plurx-plex"
-description = "Plex client for the Plex source connector: plex.tv account linking, server discovery and connection selection"
+description = "Plex client for the Plex source connector: plex.tv account linking, server discovery, connection selection and library reads"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,10 +12,10 @@ reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }
-tokio = { workspace = true }
 
 [lints]
 workspace = true
