@@ -94,6 +94,7 @@ public final class TrayController {
                 // the poll keeps following it without re-presenting the window
                 // (which takes focus) every cycle. Matches the shared tray core.
                 let changed = snapshot.update?.state != update.state
+                    || snapshot.update?.transactionId != update.transactionId
                 snapshot.update = update
                 if changed && (update.state == .failed || update.state == .recoveryRequired) {
                     environment?.showUpgrade(update)

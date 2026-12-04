@@ -317,8 +317,14 @@ impl Core {
                         update.state,
                         UpdateState::Failed | UpdateState::RecoveryRequired
                     );
-                    let changed =
-                        self.snapshot.update.as_ref().map(|u| u.state) != Some(update.state);
+                    // Announce a failure once per transaction and state, not on
+                    // every poll; a different transaction's failure is new.
+                    let changed = self
+                        .snapshot
+                        .update
+                        .as_ref()
+                        .map(|u| (u.state, u.transaction_id.as_deref()))
+                        != Some((update.state, update.transaction_id.as_deref()));
                     self.snapshot.update = Some(update);
                     if needs_attention && changed {
                         effects.push(Effect::ShowUpgrade);
