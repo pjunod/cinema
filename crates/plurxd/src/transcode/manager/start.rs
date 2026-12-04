@@ -13,6 +13,15 @@ fn copy_start_local_failure(preferred_native: bool, error: String) -> String {
 use super::*;
 
 #[cfg(target_os = "linux")]
+pub(super) const BROWSER_HDR10_SPLIT_UNAVAILABLE: &str = "browser_hdr10_split_unavailable";
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub(super) struct BrowserHdr10SplitStart {
+    pub(super) cleanup_deadline: tokio::time::Instant,
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct PreparedNativeFelStart {
     head: Option<Arc<super::manager_native_fel::NativeFelHead>>,
     scratch: crate::scratch_ledger::ScratchPermit,
@@ -2865,6 +2874,8 @@ impl TranscodeManager {
             None,
             #[cfg(target_os = "linux")]
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .await
     }
@@ -2915,6 +2926,7 @@ impl TranscodeManager {
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<PreparedNativeFelStart>,
+        #[cfg(target_os = "linux")] browser_split: Option<BrowserHdr10SplitStart>,
     ) -> Result<StartInfo, String> {
         #[cfg(target_os = "linux")]
         let playback_lane = self
@@ -3238,6 +3250,15 @@ impl TranscodeManager {
                 .and_then(Result::ok)
         });
         let native_split = split_reservation.is_some();
+        #[cfg(target_os = "linux")]
+        if browser_split.is_some()
+            && (!native_split || (start_seconds > 0.0 && resume_video_index.is_none()))
+        {
+            return Err(vod_refusal_error(
+                BROWSER_HDR10_SPLIT_UNAVAILABLE,
+                "the rolling start could not reserve split output or identify the Resume picture track",
+            ));
+        }
         if expected_layout.is_some() && !native_split {
             return Err("could not reserve scratch to reproduce the rolling generation".to_owned());
         }
@@ -3280,6 +3301,10 @@ impl TranscodeManager {
                 .is_some_and(|duration| start_seconds * 1_000.0 < duration as f64)
             && replacement_deadline.is_none()
             && self.vod.has_rolling_output_for_file(file_id);
+        #[cfg(target_os = "linux")]
+        let may_attach_retained = browser_split.is_none();
+        #[cfg(not(target_os = "linux"))]
+        let may_attach_retained = true;
         let retained_provenance = if !selected_core_copy
             && (start_seconds == 0.0 || retained_resume)
             && takeover.is_none()
@@ -3432,7 +3457,7 @@ impl TranscodeManager {
             supplemental_codecs: hls_supplemental_codecs.clone(),
             frame_rate: frozen_video_frame_rate(probe_json.as_deref()),
         };
-        if let Some(production) = &retained_provenance {
+        if let Some(production) = retained_provenance.as_ref().filter(|_| may_attach_retained) {
             if let Some(attached) = self
                 .attach_rolling_retained(
                     production,
@@ -4339,11 +4364,48 @@ impl TranscodeManager {
             start_settlement.disarm();
             return Err(reason);
         }
-        let rolling_hls_layout = match self
+        let sealed = self
             .seal_rolling_start_layout(&session_id, &session, replacement_deadline)
-            .await
+            .await;
+        #[cfg(target_os = "linux")]
+        let sealed = if browser_split.is_some()
+            && sealed.is_ok()
+            && (!self
+                .rolling_supports_hdr10_picture_upgrade(&session_id)
+                .await
+                || !self.rolling_split_has_picture_anchor(&session_id).await)
         {
+            Err(
+                "the rolling writer could not prove the HDR10 split and its source picture anchor"
+                    .into(),
+            )
+        } else {
+            sealed
+        };
+        let rolling_hls_layout = match sealed {
             Ok(layout) => layout,
+            #[cfg(target_os = "linux")]
+            Err(reason) if browser_split.is_some() => {
+                let attempt = browser_split.expect("preferred browser split");
+                let cause = "browser_split_start_unqualified";
+                let retired = self
+                    .retire_session_until_with_cause(
+                        &session_id,
+                        &session,
+                        Some(attempt.cleanup_deadline),
+                        cause,
+                    )
+                    .await;
+                start_settlement.disarm();
+                let retired = retired?;
+                if retired.removed
+                    && retired.participation == RollingRetirementParticipation::Won
+                    && retired.cause.as_ref() == cause
+                {
+                    return Err(vod_refusal_error(BROWSER_HDR10_SPLIT_UNAVAILABLE, reason));
+                }
+                return Err(reason);
+            }
             Err(reason) => {
                 let retired = self
                     .retire_session_until_with_cause(

@@ -2031,6 +2031,8 @@ async fn d3_start(
             None,
             #[cfg(target_os = "linux")]
             None,
+            #[cfg(target_os = "linux")]
+            None,
         )
         .await
         .expect("ordinary start");
