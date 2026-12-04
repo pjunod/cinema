@@ -736,20 +736,17 @@ pub(crate) async fn prepare_authorized(state: AppState, body: Bytes) -> Response
         node_id: state.node_id.clone(),
         source_authority: Some(std::sync::Arc::new(state.clone())),
     };
-    if state
-        .transcode
-        .vod_prepare_first_before(
-            &route.recipe_json,
-            &request.session_id,
-            user_id,
-            owner,
-            adoption,
-            request.expected_predecessor_owner_epoch,
-            deadline.into(),
-        )
-        .await
-        && authority.is_current(admitted_generation)
-    {
+    // Dropping this handler (the predecessor gave up) cancels the prime.
+    let mut prime = state.transcode.spawn_vod_prepare_first(
+        route.recipe_json.clone(),
+        request.session_id.clone(),
+        user_id,
+        owner,
+        adoption,
+        request.expected_predecessor_owner_epoch,
+        deadline.into(),
+    );
+    if prime.join().await && authority.is_current(admitted_generation) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         StatusCode::SERVICE_UNAVAILABLE.into_response()

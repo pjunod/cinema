@@ -3387,6 +3387,9 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             }
         }
         let prime_deadline = Instant::now() + PREPARATION_PRIME_BUDGET;
+        // A local VOD prime resurrects the whole create pipeline: it runs on
+        // its own worker task, never beneath this candidate's staging frames.
+        let mut local_vod_prime = None;
         let prime = async {
             if successor_owner == state.node_id {
                 if staged_request.presentation == crate::transcode::Presentation::Live {
@@ -3409,17 +3412,17 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                                 node_id: state.node_id.clone(),
                                 source_authority: Some(std::sync::Arc::new(state.clone())),
                             };
-                            state
-                                .transcode
-                                .vod_prepare_first_before(
-                                    &preparation.recipe_json,
-                                    &preparation.session_id,
+                            local_vod_prime
+                                .insert(state.transcode.spawn_vod_prepare_first(
+                                    preparation.recipe_json.clone(),
+                                    preparation.session_id.clone(),
                                     local_user_id,
                                     owner,
                                     adoption,
                                     Some(preparation.expected_predecessor_owner_epoch),
                                     prime_deadline,
-                                )
+                                ))
+                                .join()
                                 .await
                         }
                         None => false,
@@ -3450,8 +3453,19 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         // detached guard can cancel the token while cleaning up its own refusal.
         let primed = tokio::select! {
             biased;
-            () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::Prime),
-            primed = prime => primed,
+            () = active.cancelled.cancelled() => None,
+            primed = prime => Some(primed),
+        };
+        let Some(primed) = primed else {
+            // Settle the prime's own guards before this frame releases the
+            // reservation, as dropping an inline prime did.
+            if let Some(prime) = local_vod_prime.take() {
+                prime.cancel().await;
+            }
+            return PreparationStageOutcome::cancelled(
+                session_id,
+                PreparationStageCancellation::Prime,
+            );
         };
         // A completed prime refusal is terminal. Do not let a later cleanup
         // cancellation relabel that known failure as displacement.
