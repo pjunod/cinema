@@ -1894,6 +1894,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     request.control_sequence = None;
     request.quality_catalog = None;
     request.candidate_context = None;
+    request.transport = super::preparation::prepared_transport(&request, source);
     let catalog = crate::media_sessions::CandidateCatalogContext {
         caps: query.caps.clone(),
         candidate: requested.clone(),

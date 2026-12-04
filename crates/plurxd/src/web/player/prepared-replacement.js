@@ -438,7 +438,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     }
     const native=preferNativeHls(spare,state.selection)||!window.Hls||!Hls.isSupported();
     clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"attachment",
-      message:`prepared ${state.sessionId} attaching ${native?"native HLS":"MSE"} `+
+      message:`attaching ${native?"native HLS":"MSE"} `+
         `for ${preparedSelectionText(state.selection)}`},playbackContext()));
     if(native) preparedNativeAttach(p,state,spare);
     else preparedHlsAttach(p,state,spare);
