@@ -172,9 +172,12 @@ impl DvLevelsRecord {
 /// fence that keeps a fresh one from being overwritten. A macro so the
 /// background-job SQL, a `concat!` constant, can use it; the `2` is pinned
 /// to [`PARSER`] by a test.
-/// The levels job's dedupe key for one source revision. It names the
-/// [`PARSER`] revision, so a source whose record [`needs_read_sql`] selects for
-/// a re-read is not answered by the earlier parser's succeeded job.
+/// The levels job's dedupe key for one source revision, naming the
+/// [`PARSER`] revision it reads with. Dedupe covers active jobs only: demand
+/// comes from [`needs_read_sql`], so a source whose record is still from an
+/// earlier parser is enqueued again after any succeeded job. During a rolling
+/// upgrade an older node may run such a job and record its own revision; the
+/// record stays selected and is read again once a current node takes it.
 pub fn job_key(file_id: i64, size: i64, mtime: i64) -> String {
     format!("dv-levels-v1:{file_id}:{size}:{mtime}:parser{PARSER}")
 }
