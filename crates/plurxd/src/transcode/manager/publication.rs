@@ -1,5 +1,13 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RollingHdr10PictureConstraints {
+    pub(super) soundtrack_bps: u64,
+    pub(super) hevc_level_idc: Option<u8>,
+    producer_attempt: u64,
+}
+
 impl TranscodeManager {
     /// Admit one publication against serving authority. A refusal here is
     /// the fence's alone, so it carries the generation this node last held
@@ -1802,24 +1810,40 @@ impl TranscodeManager {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn rolling_split_hdr10_soundtrack_bps(&self, session_id: &str) -> Option<u64> {
-        self.sessions
-            .lock()
+    pub(crate) async fn rolling_supports_hdr10_picture_upgrade(&self, session_id: &str) -> bool {
+        self.rolling_hdr10_picture_constraints(session_id)
             .await
-            .get(session_id)
-            .filter(|session| {
-                session
-                    .native_split
-                    .as_ref()
-                    .is_some_and(|inventory| inventory.owns_hdr10_picture_upgrade())
-            })
-            .map(|session| {
-                let budget_kbps = session
-                    .audio_delivery
-                    .as_ref()
-                    .map_or(640, plurx_core::playback::audio::AudioDelivery::budget_kbps);
-                u64::from(budget_kbps) * 1000
-            })
+            .is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn rolling_hdr10_picture_constraints(
+        &self,
+        session_id: &str,
+    ) -> Option<RollingHdr10PictureConstraints> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(session_id)?;
+        let split = session
+            .native_split
+            .as_ref()
+            .filter(|split| split.owns_hdr10_picture_upgrade())?;
+        let video = split.active_ids()?.video_facts.as_ref()?;
+        // The RFC 6381 string comes from the published split video init.
+        let hevc_level_idc = video
+            .codec
+            .split('.')
+            .nth(3)
+            .and_then(|tier_level| tier_level.strip_prefix('H'))
+            .and_then(|level| level.parse().ok());
+        let budget_kbps = session
+            .audio_delivery
+            .as_ref()
+            .map_or(640, plurx_core::playback::audio::AudioDelivery::budget_kbps);
+        Some(RollingHdr10PictureConstraints {
+            soundtrack_bps: u64::from(budget_kbps) * 1000,
+            hevc_level_idc,
+            producer_attempt: session.control.current_producer_attempt(),
+        })
     }
 
     #[cfg(target_os = "linux")]

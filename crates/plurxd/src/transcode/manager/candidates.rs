@@ -178,6 +178,7 @@ impl TranscodeManager {
             destination,
             held_video_bps,
             &ask,
+            None,
         )
     }
 
@@ -192,6 +193,7 @@ impl TranscodeManager {
         destination: plurx_core::transcode::dv_processing::DvDestination,
         held_video_bps: Option<u64>,
         context: &ProcessedUpgradeAsk,
+        incumbent_hevc_level_idc: Option<u8>,
     ) -> Result<transcode::EnhancementRateEnvelope, String> {
         let caps = context
             .canonical_caps
@@ -270,14 +272,20 @@ impl TranscodeManager {
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
             transcode::EnhancementRateLimits {
                 video_peak_bps: video_peak,
+                preferred_hevc_level: incumbent_hevc_level_idc
+                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name),
                 ..Default::default()
             }
         };
         let make = |target, provenance| {
-            transcode::EnhancementRateEnvelope::resolve(
+            let envelope = transcode::EnhancementRateEnvelope::resolve(
                 target, provenance, width, height, rate, profile81, limits,
             )
-            .map_err(str::to_owned)
+            .map_err(str::to_owned)?;
+            if incumbent_hevc_level_idc.is_some_and(|limit| envelope.hevc_level_idc() > limit) {
+                return Err("the HDR10 window exceeds the incumbent HEVC level".to_owned());
+            }
+            Ok(envelope)
         };
         let rung_envelope = || make(rung, transcode::EnhancementRateProvenance::ExplicitEncode);
         let source_envelope = || {
@@ -2993,6 +3001,29 @@ mod snapshot_catalog_regression {
             "a stale 20 Mb/s root cannot be reused"
         );
         options.video_bitrate_kbps = rate;
+        let ask = request.processed_upgrade_ask().expect("source-copy ask");
+        let source_rate = Some(85_237_164);
+        let envelope_at_level = |level| {
+            TranscodeManager::processed_enhancement_envelope_with_ask(
+                &snapshot,
+                &request,
+                &options,
+                true,
+                true,
+                DvDestination::Hdr10,
+                source_rate,
+                &ask,
+                level,
+            )
+        };
+        let unconstrained = envelope_at_level(None).expect("unconstrained HDR10 recipe");
+        let capped = envelope_at_level(Some(153)).expect("the incumbent signals HEVC level 5.1");
+        assert_eq!(unconstrained.hevc_level_idc(), 156);
+        assert_eq!(capped.hevc_level_idc(), 153);
+        assert_eq!(capped.target_kbps(), 85_238);
+        assert_eq!(capped.peak_kbps(), unconstrained.peak_kbps());
+        assert_eq!(capped.buffer_kbits(), 160_000);
+        assert!(envelope_at_level(Some(123)).is_err());
         let store: Arc<dyn Store> =
             Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("store"));
         let root = crate::test_tempdir().expect("source-quality plan");

@@ -1293,9 +1293,8 @@ where
     let hdr10_pictures_only = android_vod
         && state
             .transcode
-            .rolling_split_hdr10_soundtrack_bps(&intent.session_id)
-            .await
-            .is_some();
+            .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
+            .await;
     #[cfg(not(target_os = "linux"))]
     let hdr10_pictures_only = false;
     #[cfg(target_os = "linux")]

@@ -1,10 +1,12 @@
+#[cfg(target_os = "linux")]
+use super::manager_publication::RollingHdr10PictureConstraints;
 use crate::transcode::VodCopyLayout;
 use crate::vodserve::StagedProcessedPredecessor;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
     #[cfg(target_os = "linux")]
-    hdr10_soundtrack_bps: Option<u64>,
+    hdr10_picture_constraints: Option<RollingHdr10PictureConstraints>,
     #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
     #[cfg(target_os = "linux")]
@@ -3005,11 +3007,11 @@ impl TranscodeManager {
             if hdr10_pictures_only && destination != DvDestination::Hdr10 {
                 return Ok(None);
             }
-            let hdr10_soundtrack_bps = if hdr10_pictures_only {
+            let hdr10_picture_constraints = if hdr10_pictures_only {
                 Some(
-                    self.rolling_split_hdr10_soundtrack_bps(session_id)
+                    self.rolling_hdr10_picture_constraints(session_id)
                         .await
-                        .ok_or("the HDR10 picture trial lost its rolling soundtrack")?,
+                        .ok_or("the HDR10 picture trial lost its rolling picture or soundtrack")?,
                 )
             } else {
                 None
@@ -3174,6 +3176,7 @@ impl TranscodeManager {
                             root.encoding.plan.enhancement_rate_envelope().filter(|envelope|envelope.provenance()==plurx_core::transcode::EnhancementRateProvenance::HeldVideoStream)
                                 .map(|envelope|u64::from(envelope.target_kbps())*1000),
                             original,
+                            None,
                         )?;
                         if destination == DvDestination::Profile81 {
                             self.reconstruction_qualified(
@@ -3218,7 +3221,7 @@ impl TranscodeManager {
                             Some(super::planning_hwaccel_preference(&planning)),
                             Some(PreparedEncodingAdmission {
                                 permit: &mut credit,
-                                hdr10_soundtrack_bps,
+                                hdr10_picture_constraints,
                                 deadline,
                                 original_cutoff: continuous,
                             }),
@@ -3323,11 +3326,10 @@ impl TranscodeManager {
             }
             let facts = Self::quality_facts_from_snapshot(&planning)
                 .ok_or("processed client facts unavailable")?;
-            let candidate = if let Some(soundtrack_bps) = hdr10_soundtrack_bps {
-                if self.rolling_split_hdr10_soundtrack_bps(session_id).await != Some(soundtrack_bps)
-                {
+            let candidate = if let Some(constraints) = hdr10_picture_constraints {
+                if self.rolling_hdr10_picture_constraints(session_id).await != Some(constraints) {
                     return Err(
-                        "the rolling soundtrack changed during HDR10 picture verification".into(),
+                        "the rolling picture or soundtrack changed during HDR10 picture verification".into(),
                     );
                 }
                 super::manager_candidates::prepared_hdr10_picture_candidate(
@@ -3336,7 +3338,7 @@ impl TranscodeManager {
                     &encoding.options,
                     caps,
                     &facts,
-                    soundtrack_bps,
+                    constraints.soundtrack_bps,
                 )?
             } else {
                 super::manager_candidates::prepared_processed_candidate(
@@ -3630,11 +3632,11 @@ impl TranscodeManager {
             hwaccel.or_else(|| plan.map(|plan| super::planning_hwaccel_preference(&plan.snapshot)));
         let processed_trial = prepared_admission.is_some();
         #[cfg(target_os = "linux")]
-        let hdr10_soundtrack_bps = prepared_admission
+        let hdr10_picture_constraints = prepared_admission
             .as_ref()
-            .and_then(|admission| admission.hdr10_soundtrack_bps);
+            .and_then(|admission| admission.hdr10_picture_constraints);
         #[cfg(target_os = "linux")]
-        let hdr10_pictures_only = hdr10_soundtrack_bps.is_some();
+        let hdr10_pictures_only = hdr10_picture_constraints.is_some();
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
             || processed_work.is_some() && (!processed_trial || source_evidence.is_none())
         {
@@ -4476,14 +4478,15 @@ impl TranscodeManager {
                         let processing_ask = processed_work.map(|work| &work.ask).or(request_ask.as_ref())
                             .ok_or("processed rate requires current admitted client facts")?;
                         let mut budget_options = processed_options.clone();
-                        if let Some(audio_bps) = hdr10_soundtrack_bps {
-                            budget_options.audio_bitrate_kbps = u32::try_from(audio_bps.div_ceil(1000))
+                        if let Some(constraints) = hdr10_picture_constraints {
+                            budget_options.audio_bitrate_kbps = u32::try_from(constraints.soundtrack_bps.div_ceil(1000))
                                 .map_err(|_| "the rolling soundtrack bitrate exceeds the encoder budget")?;
                         }
                         let envelope = Self::processed_enhancement_envelope_with_ask(&planning, req,
                             &budget_options, retained.0.options().input_has_audio || hdr10_pictures_only,
                             crate::ffmpeg::has_dovi_rpu().await, destination,
-                            plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask)?;
+                            plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask,
+                            hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc))?;
                         processed_options.video_bitrate_kbps = envelope.target_kbps();
                         Some(envelope)
                     } else { None };
