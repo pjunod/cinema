@@ -2610,38 +2610,36 @@ impl TranscodeManager {
             let Some(inventory) = inventory else {
                 return Ok(SegmentPublication::Missing(Some(current_owner())));
             };
-            if child.media_name().as_deref() != Some(name) {
+            let requested_init = child.object.strip_suffix(".mp4");
+            let alternate_init = requested_init.filter(|id| {
+                child.kind == "init"
+                    && child.role == "video"
+                    && *id != child.rendition.as_str()
+                    && inventory.owns_fel_video_init(id, producer_attempt)
+            });
+            if child.media_name().as_deref() != Some(name)
+                || (child.kind == "init"
+                    && requested_init != Some(child.rendition.as_str())
+                    && alternate_init.is_none())
+            {
                 return Ok(SegmentPublication::Missing(Some(current_owner())));
             }
-            let alternative_init = if child.kind == "init" {
-                let Some(id) = child.object.strip_suffix(".mp4") else {
-                    return Ok(SegmentPublication::Missing(Some(current_owner())));
-                };
-                if id == child.rendition {
-                    None
-                } else if child.role == "video"
-                    && inventory.owns_fel_video_init(id, producer_attempt)
-                {
-                    Some(format!("split-hdr10-{id}.mp4"))
-                } else {
-                    return Ok(SegmentPublication::Missing(Some(current_owner())));
-                }
-            } else {
-                None
-            };
             if let Some(index) = idx {
                 let index = u64::try_from(index).map_err(|_| SegmentOpenError::Capacity)?;
                 if inventory.window(index, index).is_none() {
                     return Ok(SegmentPublication::Pending(current_owner()));
                 }
             }
-            session.dir.join(alternative_init.unwrap_or_else(|| {
-                inventory.child_object(
-                    &child.role,
-                    idx.map(|_| name),
-                    &init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch)),
-                )
-            }))
+            session.dir.join(alternate_init.map_or_else(
+                || {
+                    inventory.child_object(
+                        &child.role,
+                        idx.map(|_| name),
+                        &init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch)),
+                    )
+                },
+                |id| format!("split-hdr10-{id}.mp4"),
+            ))
         } else {
             if let Some(split) = session
                 .native_split
