@@ -848,6 +848,11 @@ impl SourceResponseGuard {
         drop(state);
         self.owner.changed.notify_waiters();
     }
+    /// Returns once this owner is retiring. A source file replaced under the
+    /// guard is that owner's end, so the guard that sees it retires the owner
+    /// in Revoke mode before returning: whoever then settles the ingress
+    /// custody seals it for an owner that is retiring, never for one that
+    /// still answers Status, opens bodies or renews its lease.
     pub(crate) async fn cancelled(&self) {
         loop {
             #[cfg(target_os = "linux")]
@@ -857,9 +862,11 @@ impl SourceResponseGuard {
                 .as_ref()
                 .is_some_and(|direct| !direct.admitted_unchanged())
             {
+                self.request_revocation();
                 return;
             }
             if self.source.as_ref().held_and_changed().await {
+                self.request_revocation();
                 return;
             }
             let notification = self.owner.changed.notified();
