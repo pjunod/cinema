@@ -818,7 +818,8 @@ mod tests {
 
     #[test]
     fn parameters_are_validated_and_anchor_at_zero() {
-        let wire = SessionWire::new("c6bc3054-d703-40f8-be87-04ad3a5d6f79", None).expect("session wire");
+        let wire =
+            SessionWire::new("c6bc3054-d703-40f8-be87-04ad3a5d6f79", None).expect("session wire");
         let mut p = PlaybackParams {
             rating_key: "2".into(),
             media_index: 0,
