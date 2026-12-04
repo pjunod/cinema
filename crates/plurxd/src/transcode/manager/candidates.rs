@@ -1601,6 +1601,7 @@ impl TranscodeManager {
                 // built; it is not the dispatch request retaining that catalog.
                 quality_catalog: None,
                 accepted_processed_ask: None,
+                hdr10plus_known_peak: false,
                 candidate_context: Some(Box::new(Self::candidate_context(candidate))),
                 file_id: file.id,
                 playback_id: String::new(),
@@ -5234,6 +5235,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id: id,
             playback_id: "reorder".into(),
             request_id: Some("00000000-0000-4000-8000-0000000000f3".into()),
@@ -6196,6 +6198,7 @@ case "$*" in *-show_data*) cat "$(dirname "$PLURX_TEST_PROBE_PATH")/configuratio
             continuous_media: None,
             quality_catalog: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             candidate_context: Some(Box::new(context)),
             vod_only: false,
             passive_vod: false,
