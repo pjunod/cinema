@@ -6303,6 +6303,7 @@ async fn original_copy_keeps_the_accepted_hdr10plus_peak_across_worker_handoff()
             },
             None,
             CreateSession {
+                playback_id: "original-copy-hdr10plus-peak".into(),
                 caps: Some(caps),
                 copy: Some(true),
                 quality_auto: Some(false),
