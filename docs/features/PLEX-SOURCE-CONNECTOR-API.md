@@ -108,17 +108,24 @@ The session's media is `/api/v1/hls/{session}/master.m3u8`, `index.m3u8`,
 Every request re-proves the viewer's authority through the session's last
 renewal (every 10 s): an unlinked account, a deleted user, an unassigned
 library, a disabled import or `plex_source_enabled` turned off ends the
-session. A session is served only by the node that started it; another node
-answers `503` with `Retry-After` (control: `503 control_unavailable`). Plex
-is told to stop every ended session; a node that stopped answering for its
-sessions is cleaned up by any other node within a minute.
+session. A session is owned by the node that started it, and any node
+answers its media, status, control and DELETE: another node forwards the
+request to the owner over the authenticated cluster link, carrying the
+viewer's address as it saw it, and the owner answers exactly as if the
+request had arrived directly. If the owner cannot be reached, the answer is
+`503` with `Retry-After` (control: `503 control_unavailable`); a session
+whose owner stopped renewing it answers as ended. Plex is told to stop every
+ended session; a node that stopped answering for its sessions is cleaned up
+by any other node within a minute.
 
 The viewer's address is decided at Start. A public address is passed on to
 Plex, which decides by itself whether the viewer is remote. A private address
 plays only when this server reaches Plex on its local network and the viewer
 is on the same subnet as the Plex server; a later request from outside that
 subnet ends the session. A request that carries forwarding headers from a
-peer that is not a configured trusted proxy is refused.
+peer that is not a configured trusted proxy is refused: at Start and on the
+session's media and status (`409 sharing_plex_viewer_address_unverified`),
+and on control (`400 invalid_control`).
 
 | Code | Status | Meaning |
 |---|---|---|

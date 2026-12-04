@@ -2541,7 +2541,7 @@ pub(crate) async fn receiver_media(
     // before Cinema's receiver actor and never by Local HLS.
     if let Some(plex) = state.sharing.plex_sessions.get(session_id) {
         let suffix = suffix.to_owned();
-        return crate::plex_source::media::serve(&state, plex, &suffix, request).await;
+        return crate::plex_source::media::serve_public(&state, plex, &suffix, request).await;
     }
     let actor = state.sharing.receiver_starts.by_session(session_id);
     if actor.is_none()
@@ -2583,9 +2583,10 @@ pub(crate) async fn receiver_media(
         .await
         {
             // A Plex route this node holds no session for: another owner,
-            // or an ended one. It never reaches the Local HLS handlers.
+            // forwarded to it, or an ended one. It never reaches the Local
+            // HLS handlers.
             Ok(Some(route)) if crate::plex_source::media::is_plex_route(&route) => {
-                return crate::plex_source::media::not_here(&route, suffix, &request);
+                return crate::plex_source::media::elsewhere(&state, &route, suffix, request).await;
             }
             Ok(Some(route)) => {
                 // Only the explicit remote discriminant is inspected here;

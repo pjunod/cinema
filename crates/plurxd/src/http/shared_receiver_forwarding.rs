@@ -11,6 +11,11 @@ pub(super) const FORWARD_PATH: &str = "/internal/cluster/sharing/receiver/forwar
 pub(super) const CONTROL_PATH: &str = "/internal/cluster/sharing/receiver/control";
 pub(super) const REGISTER_PATH: &str = "/internal/cluster/sharing/receiver/register";
 pub(super) const ACK_PATH: &str = "/internal/cluster/sharing/receiver/ack";
+/// Plex playback's hop to its owner node: resources stream, the bounded
+/// exchanges are signed (docs/features/PLEX-SOURCE-CONNECTOR-PLAYBACK.md §4
+/// "Routing").
+pub(crate) const PLEX_FORWARD_PATH: &str = "/internal/cluster/sharing/receiver/plex/forward";
+pub(crate) const PLEX_CONTROL_PATH: &str = "/internal/cluster/sharing/receiver/plex/control";
 const MAX_REQUEST: usize = 128 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MEDIA_BUDGET: Duration = Duration::from_secs(25);
@@ -123,21 +128,20 @@ pub(super) enum ReceiverForwardOperation {
         viewer_id: i64,
     },
 }
+fn valid_relative(relative: &str) -> bool {
+    plurx_core::sharing_resources::SharingHlsResource::parse(relative).is_ok()
+}
+fn valid_control_body(canonical_body: &str) -> bool {
+    !canonical_body.is_empty()
+        && canonical_body.len() <= 64 * 1024
+        && serde_json::from_str::<crate::playback_control::ControlRequestV1>(canonical_body).is_ok()
+}
 impl ReceiverForwardOperation {
     fn valid(&self) -> bool {
         match self {
-            Self::Resource { relative } => {
-                plurx_core::sharing_resources::SharingHlsResource::parse(relative).is_ok()
-            }
+            Self::Resource { relative } => valid_relative(relative),
             Self::Status | Self::End => true,
-            Self::Control { canonical_body } => {
-                !canonical_body.is_empty()
-                    && canonical_body.len() <= 64 * 1024
-                    && serde_json::from_str::<crate::playback_control::ControlRequestV1>(
-                        canonical_body,
-                    )
-                    .is_ok()
-            }
+            Self::Control { canonical_body } => valid_control_body(canonical_body),
             Self::Direct {
                 demand, viewer_id, ..
             } => {
@@ -646,6 +650,7 @@ pub(super) async fn relay_operation(
             .media_sessions
             .receiver_forward_stream(
                 &authority.owner_node_id,
+                FORWARD_PATH,
                 body,
                 tokio::time::Instant::from_std(deadline),
             )
@@ -948,12 +953,329 @@ async fn receive_custody(
     .await
 }
 
+/// One Plex playback operation forwarded to its owner node. It names no
+/// Cinema custody: a Plex session holds no local producer, and its owner
+/// re-proves the session's authority itself on every request.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum PlexForwardOperation {
+    Resource { relative: String },
+    Status,
+    Control { canonical_body: String },
+    End,
+}
+impl PlexForwardOperation {
+    fn valid(&self) -> bool {
+        match self {
+            Self::Resource { relative } => valid_relative(relative),
+            Self::Status | Self::End => true,
+            Self::Control { canonical_body } => valid_control_body(canonical_body),
+        }
+    }
+    fn budget(&self) -> Duration {
+        if self.media() {
+            MEDIA_BUDGET
+        } else {
+            CONTROL_BUDGET
+        }
+    }
+    fn media(&self) -> bool {
+        matches!(self, Self::Resource { .. })
+    }
+}
+
+/// The Plex hop. The viewer address is the edge's own computation from its
+/// socket peer and trusted proxies; the owner accepts it only inside an
+/// exact-request member-authenticated envelope, never from a header.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlexForwardEnvelope {
+    hop: u8,
+    remaining_ms: u32,
+    #[serde(deserialize_with = "canonical_uuid")]
+    session_id: Uuid,
+    #[serde(deserialize_with = "canonical_uuid")]
+    incarnation_id: Uuid,
+    owner_node_id: String,
+    owner_epoch: i64,
+    viewer: std::net::IpAddr,
+    operation: PlexForwardOperation,
+}
+impl PlexForwardEnvelope {
+    /// The hop for `route`, addressed to its exact owner node and epoch.
+    pub(crate) fn to_owner(
+        route: &plurx_core::domain::MediaSessionRoute,
+        viewer: std::net::IpAddr,
+        operation: PlexForwardOperation,
+        deadline: Instant,
+    ) -> Option<Self> {
+        let canonical = |text: &str| {
+            Uuid::parse_str(text)
+                .ok()
+                .filter(|id| id.get_version_num() == 4 && id.to_string() == text)
+        };
+        let wire = Self {
+            hop: 1,
+            remaining_ms: remaining(deadline).ok()?,
+            session_id: canonical(&route.session_id)?,
+            incarnation_id: canonical(&route.incarnation_id)?,
+            owner_node_id: route.owner_node_id.clone(),
+            owner_epoch: route.owner_epoch,
+            viewer,
+            operation,
+        };
+        wire.valid().then_some(wire)
+    }
+    fn valid(&self) -> bool {
+        self.hop == 1
+            && self.owner_epoch > 0
+            && !self.owner_node_id.is_empty()
+            && self.owner_node_id.len() <= 128
+            && !self.owner_node_id.chars().any(char::is_control)
+            && self.operation.valid()
+    }
+    fn path(&self) -> &'static str {
+        if self.operation.media() {
+            PLEX_FORWARD_PATH
+        } else {
+            PLEX_CONTROL_PATH
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn with_epoch(mut self, owner_epoch: i64) -> Self {
+        self.owner_epoch = owner_epoch;
+        self
+    }
+    #[cfg(test)]
+    pub(crate) fn with_incarnation(mut self, incarnation_id: Uuid) -> Self {
+        self.incarnation_id = incarnation_id;
+        self
+    }
+}
+
+/// The edge side: send one Plex operation to the route's owner and answer
+/// with what it served. `Err` is an owner this node could not reach, or an
+/// answer it cannot vouch for; the caller answers it as unavailable.
+pub(crate) async fn relay_plex(
+    state: &AppState,
+    route: &plurx_core::domain::MediaSessionRoute,
+    viewer: std::net::IpAddr,
+    operation: PlexForwardOperation,
+) -> Result<axum::response::Response, super::super::error::ApiError> {
+    if route.owner_node_id == state.node_id {
+        return Err(unavailable());
+    }
+    let began = Instant::now();
+    let deadline = began + operation.budget();
+    let control = match &operation {
+        PlexForwardOperation::Control { canonical_body } => Some(
+            serde_json::from_str::<crate::playback_control::ControlRequestV1>(canonical_body)
+                .map_err(|_| unavailable())?,
+        ),
+        _ => None,
+    };
+    let wire = PlexForwardEnvelope::to_owner(route, viewer, operation, deadline)
+        .ok_or_else(unavailable)?;
+    let path = wire.path();
+    let body = serde_json::to_vec(&wire).map_err(|_| unavailable())?;
+    if body.len() > MAX_REQUEST {
+        return Err(unavailable());
+    }
+    let deadline = tokio::time::Instant::from_std(deadline);
+    if path == PLEX_FORWARD_PATH {
+        let response = state
+            .media_sessions
+            .receiver_forward_stream(&wire.owner_node_id, path, body, deadline)
+            .await
+            .map_err(|_| unavailable())?;
+        // An owner's refusal or failure is answered here as unavailable,
+        // never passed through as a typed hop error.
+        let status = response.status();
+        if status.is_server_error() || matches!(status.as_u16(), 401 | 403) {
+            return Err(unavailable());
+        }
+        return stream_response(response, Arc::new(()), began);
+    }
+    let response = state
+        .media_sessions
+        .receiver_forward_bounded(&wire.owner_node_id, path, body, deadline)
+        .await
+        .map_err(|_| unavailable())?;
+    if response.status != reqwest::StatusCode::OK {
+        return Err(unavailable());
+    }
+    let relay = control.map(|control| crate::playback_control::ControlRelayRequest {
+        session_id: route.session_id.clone(),
+        generation: route.incarnation_id.clone(),
+        expected_owner_node_id: route.owner_node_id.clone(),
+        expected_owner_epoch: route.owner_epoch,
+        deadline_unix_ms: 0,
+        control,
+    });
+    plex_owner_reply(&response.body, relay.as_ref()).await
+}
+
+/// Unpack the owner's signed bounded answer. A control answer is passed on
+/// only if it is one a control client may receive: a response valid for
+/// this exchange, or an error among `ControlErrorBody`'s status pairs.
+async fn plex_owner_reply(
+    packed: &[u8],
+    relay: Option<&crate::playback_control::ControlRelayRequest>,
+) -> Result<axum::response::Response, super::super::error::ApiError> {
+    let response = unpack_control(packed)?;
+    let Some(relay) = relay else {
+        return Ok(response);
+    };
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, 24 * 1024)
+        .await
+        .map_err(|_| unavailable())?;
+    let valid = if parts.status == StatusCode::OK {
+        serde_json::from_slice::<crate::playback_control::ControlResponseV1>(&bytes)
+            .is_ok_and(|answer| answer.is_valid_for(relay))
+    } else {
+        serde_json::from_slice::<crate::playback_control::ControlErrorBody>(&bytes)
+            .is_ok_and(|error| error.is_valid_for_status(parts.status.as_u16()))
+    };
+    if !valid {
+        return Err(unavailable());
+    }
+    Ok(axum::http::Response::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+}
+
+/// The edge's handling of an owner's control answer, as `relay_plex`
+/// applies it after the signed hop.
+#[cfg(test)]
+pub(crate) async fn plex_control_round_trip(
+    owner: axum::response::Response,
+    route: &plurx_core::domain::MediaSessionRoute,
+    canonical_body: &str,
+) -> Result<axum::response::Response, super::super::error::ApiError> {
+    let control = serde_json::from_str(canonical_body).map_err(|_| unavailable())?;
+    let relay = crate::playback_control::ControlRelayRequest {
+        session_id: route.session_id.clone(),
+        generation: route.incarnation_id.clone(),
+        expected_owner_node_id: route.owner_node_id.clone(),
+        expected_owner_epoch: route.owner_epoch,
+        deadline_unix_ms: 0,
+        control,
+    };
+    let packed = pack_control(owner, Instant::now() + CONTROL_BUDGET).await?;
+    plex_owner_reply(&packed, Some(&relay)).await
+}
+
+async fn receive_plex_media(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    receive_plex(state, headers, body, PLEX_FORWARD_PATH)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+async fn receive_plex_control(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    receive_plex(state, headers, body, PLEX_CONTROL_PATH)
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+/// The owner side: authenticate the calling member over the exact request,
+/// then serve the operation as if it had arrived here directly.
+async fn receive_plex(
+    state: AppState,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    path: &'static str,
+) -> Result<axum::response::Response, super::super::error::ApiError> {
+    let began = Instant::now();
+    if body.len() > MAX_REQUEST {
+        return Err(unavailable());
+    }
+    let wire: PlexForwardEnvelope = serde_json::from_slice(&body).map_err(|_| unavailable())?;
+    if !wire.valid() || wire.owner_node_id != state.node_id || wire.path() != path {
+        return Err(unavailable());
+    }
+    let deadline = received_deadline(wire.remaining_ms, wire.operation.budget())?
+        .min(began + Duration::from_millis(u64::from(wire.remaining_ms - 100)));
+    let auth = authenticate(&state, &headers, path, &body, deadline).await?;
+    let response = answer_plex(&state, wire, deadline).await?;
+    if path == PLEX_FORWARD_PATH {
+        Ok(response)
+    } else {
+        signed(
+            &state,
+            &auth,
+            path,
+            pack_control(response, deadline).await?,
+            deadline,
+        )
+        .await
+    }
+}
+
+/// Serve an authenticated Plex hop through the Plex media layer, with the
+/// carried viewer address and the exact incarnation and epoch it names.
+pub(crate) async fn answer_plex(
+    state: &AppState,
+    wire: PlexForwardEnvelope,
+    deadline: Instant,
+) -> Result<axum::response::Response, super::super::error::ApiError> {
+    if wire.owner_node_id != state.node_id {
+        return Err(unavailable());
+    }
+    let (suffix, method, bytes) = match wire.operation {
+        PlexForwardOperation::Resource { relative } => {
+            (relative, axum::http::Method::GET, Vec::new())
+        }
+        PlexForwardOperation::Status => ("status".to_owned(), axum::http::Method::GET, Vec::new()),
+        PlexForwardOperation::Control { canonical_body } => (
+            "control".to_owned(),
+            axum::http::Method::POST,
+            canonical_body.into_bytes(),
+        ),
+        PlexForwardOperation::End => (String::new(), axum::http::Method::DELETE, Vec::new()),
+    };
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(format!("/api/v1/hls/{}/{}", wire.session_id, suffix))
+        .body(axum::body::Body::from(bytes))
+        .map_err(|_| unavailable())?;
+    let bare_suffix = suffix.split('?').next().unwrap_or(&suffix);
+    tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        crate::plex_source::media::serve_forwarded(
+            state,
+            crate::plex_source::media::ForwardedTo {
+                session_id: wire.session_id,
+                incarnation: wire.incarnation_id,
+                owner_epoch: wire.owner_epoch,
+            },
+            wire.viewer,
+            bare_suffix,
+            request,
+        ),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .ok_or_else(unavailable)
+}
+
 pub(super) fn internal_router() -> axum::Router<AppState> {
     axum::Router::new()
         .route(FORWARD_PATH, axum::routing::post(receive_media))
         .route(CONTROL_PATH, axum::routing::post(receive_control))
         .route(REGISTER_PATH, axum::routing::post(receive_register))
         .route(ACK_PATH, axum::routing::post(receive_ack))
+        .route(PLEX_FORWARD_PATH, axum::routing::post(receive_plex_media))
+        .route(PLEX_CONTROL_PATH, axum::routing::post(receive_plex_control))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST))
 }
 

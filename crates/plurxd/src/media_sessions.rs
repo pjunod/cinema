@@ -5048,13 +5048,21 @@ impl MediaSessionCoordinator {
     }
 
     /// Shared receiver bytes retain the existing authenticated streaming driver.
+    /// Plex playback's resources use the same driver on their own path.
     pub(crate) async fn receiver_forward_stream(
         &self,
         owner_node_id: &str,
+        path: &'static str,
         body: Vec<u8>,
         deadline: tokio::time::Instant,
     ) -> Result<reqwest::Response, PeerTransportError> {
-        if body.len() > 128 * 1024 || tokio::time::Instant::now() >= deadline {
+        if !matches!(
+            path,
+            "/internal/cluster/sharing/receiver/forward"
+                | "/internal/cluster/sharing/receiver/plex/forward"
+        ) || body.len() > 128 * 1024
+            || tokio::time::Instant::now() >= deadline
+        {
             return Err(PeerTransportError::InvalidResponse);
         }
         let base = self.peer_base(owner_node_id, deadline).await?;
@@ -5063,7 +5071,7 @@ impl MediaSessionCoordinator {
                 owner_node_id,
                 &base,
                 reqwest::Method::POST,
-                "/internal/cluster/sharing/receiver/forward",
+                path,
                 body,
                 deadline,
                 PeerAuthMode::ExactRequest,
@@ -5084,6 +5092,7 @@ impl MediaSessionCoordinator {
             "/internal/cluster/sharing/receiver/control"
                 | "/internal/cluster/sharing/receiver/register"
                 | "/internal/cluster/sharing/receiver/ack"
+                | "/internal/cluster/sharing/receiver/plex/control"
         ) || body.len() > 128 * 1024
             || tokio::time::Instant::now() >= deadline
         {

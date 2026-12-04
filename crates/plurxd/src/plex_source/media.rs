@@ -9,10 +9,14 @@
 //! segments its index lists (streamed from Plex, nothing else is asked for),
 //! the Shared status envelope and the control exchange. Every request first
 //! checks the viewer is still where the session admitted it, and that the
-//! session's last renewal still holds its authority. A Plex route this node
-//! does not own is never served: another owner answers 503 until cluster
-//! forwarding exists (T3b-2b), and an ended one answers as an ended session.
+//! session's last renewal still holds its authority.
+//!
+//! A live Plex route another node owns is forwarded to that owner over the
+//! authenticated cluster hop (T3b-2b), carrying the viewer address this node
+//! computed; the owner serves it here, through `serve`, exactly as if it had
+//! arrived directly. An ended route answers as an ended session, with no hop.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +29,9 @@ use plurx_core::domain::MediaSessionRoute;
 use plurx_core::sharing_resources::SharingHlsResourceKind;
 use plurx_plex::PmsError;
 
+use crate::http::error::ApiError;
 use crate::http::hls::control_error;
+use crate::http::shared_receiver_playback::forwarding::{relay_plex, PlexForwardOperation};
 use crate::playback_control::{
     self as pc, ControlAction, ControlRelayRequest, ControlRequestV1, ControlResponseV1,
     PlaybackDemand,
@@ -89,19 +95,17 @@ fn ended(
     plain(StatusCode::NOT_FOUND)
 }
 
-/// A Plex route this node has no session for. It never reaches Local HLS.
-pub(crate) fn not_here(route: &MediaSessionRoute, suffix: &str, request: &Request) -> Response {
-    let epoch = u64::try_from(route.owner_epoch).ok();
-    if route.state != "active" || route.lease_expires_at_ms <= clock_ms() {
-        return ended(suffix, request, Some(route.incarnation_id.clone()), epoch);
-    }
-    if is_control(suffix, request) {
+/// The owner could not be asked: 503 with `Retry-After`, or
+/// `control_unavailable` for control. The sweep settles a lapsed owner's
+/// session.
+fn unavailable(route: &MediaSessionRoute, control: bool) -> Response {
+    if control {
         return control_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "control_unavailable",
             "the shared media owner could not revalidate control authority",
             Some(route.incarnation_id.clone()),
-            epoch,
+            u64::try_from(route.owner_epoch).ok(),
             Some(500),
             None,
         );
@@ -109,20 +113,166 @@ pub(crate) fn not_here(route: &MediaSessionRoute, suffix: &str, request: &Reques
     retry_later()
 }
 
-/// Serve one request for a Plex session this node owns.
-pub(crate) async fn serve(
+/// The viewer address of a public request, computed once by the node that
+/// received it; `None` when forwarding headers arrive from a peer that is
+/// not a trusted proxy, refused as Start refuses them.
+fn public_viewer(state: &AppState, request: &Request) -> Option<IpAddr> {
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    super::address::request_viewer(request.headers(), peer, &state.trusted_proxies).ok()
+}
+
+/// The refusal of a public request whose viewer address is unverified.
+fn unverified(suffix: &str, request: &Request) -> Response {
+    if is_control(suffix, request) {
+        return control_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_control",
+            "the request carries forwarding headers from an untrusted peer",
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    ApiError::typed(
+        StatusCode::CONFLICT,
+        "sharing_plex_viewer_address_unverified",
+        "This server cannot confirm where the viewer is",
+    )
+    .into_response()
+}
+
+/// A public request for a Plex session this node owns.
+pub(crate) async fn serve_public(
     state: &AppState,
     session: Arc<PlexSession>,
     suffix: &str,
     request: Request,
 ) -> Response {
+    match public_viewer(state, &request) {
+        Some(viewer) => serve(state, session, suffix, viewer, request).await,
+        None => unverified(suffix, &request),
+    }
+}
+
+/// A public request for a Plex route this node holds no session for. A live
+/// route another node owns is forwarded to that exact owner and epoch; an
+/// ended one answers as ended. It never reaches Local HLS.
+pub(crate) async fn elsewhere(
+    state: &AppState,
+    route: &MediaSessionRoute,
+    suffix: &str,
+    request: Request,
+) -> Response {
+    let Some(viewer) = public_viewer(state, &request) else {
+        return unverified(suffix, &request);
+    };
+    let epoch = u64::try_from(route.owner_epoch).ok();
+    if route.state != "active" || route.lease_expires_at_ms <= clock_ms() {
+        return ended(suffix, &request, Some(route.incarnation_id.clone()), epoch);
+    }
+    let control = is_control(suffix, &request);
+    // This node owns the route but holds no session for it: nothing here
+    // can serve it, and it never forwards to itself.
+    if route.owner_node_id == state.node_id {
+        return unavailable(route, control);
+    }
+    let operation = match forwarded_operation(suffix, request).await {
+        Ok(operation) => operation,
+        Err(answer) => return answer,
+    };
+    match relay_plex(state, route, viewer, operation).await {
+        Ok(response) => response,
+        Err(_) => unavailable(route, control),
+    }
+}
+
+/// The operation a public request names, refused here as the owner would
+/// refuse it when it names nothing the owner serves.
+async fn forwarded_operation(
+    suffix: &str,
+    request: Request,
+) -> Result<PlexForwardOperation, Response> {
+    if is_delete(suffix, &request) {
+        return Ok(PlexForwardOperation::End);
+    }
+    if is_control(suffix, &request) {
+        let invalid = || {
+            control_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_control",
+                "the control body is not a bounded v1 request",
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024)
+            .await
+            .map_err(|_| invalid())?;
+        let canonical_body = String::from_utf8(bytes.to_vec()).map_err(|_| invalid())?;
+        if serde_json::from_str::<ControlRequestV1>(&canonical_body).is_err() {
+            return Err(invalid());
+        }
+        return Ok(PlexForwardOperation::Control { canonical_body });
+    }
+    if request.method() != Method::GET {
+        return Err(plain(StatusCode::METHOD_NOT_ALLOWED));
+    }
+    if suffix == "status" && request.uri().query().is_none() {
+        return Ok(PlexForwardOperation::Status);
+    }
+    // The viewer's login token stays on this node: the mapping drops it.
+    crate::http::shared_receiver_playback::receiver_hls_resource(suffix, request.uri().query())
+        .map(|resource| PlexForwardOperation::Resource {
+            relative: resource.as_str().to_owned(),
+        })
+        .ok_or_else(|| plain(StatusCode::NOT_FOUND))
+}
+
+/// Which session an authenticated hop names: the exact incarnation and
+/// owner epoch the forwarding node read from the route.
+pub(crate) struct ForwardedTo {
+    pub(crate) session_id: uuid::Uuid,
+    pub(crate) incarnation: uuid::Uuid,
+    pub(crate) owner_epoch: i64,
+}
+
+/// A request another node forwarded for a session this node owns. `None`
+/// when this node holds no such session, or holds it under another
+/// incarnation or owner epoch: the hop is refused.
+pub(crate) async fn serve_forwarded(
+    state: &AppState,
+    to: ForwardedTo,
+    viewer: IpAddr,
+    suffix: &str,
+    request: Request,
+) -> Option<Response> {
+    let session = state.sharing.plex_sessions.get(to.session_id)?;
+    if session.incarnation != to.incarnation || session.owner_epoch != to.owner_epoch {
+        tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
+            reason = "plex_forward_owner_mismatch", "refusing a forwarded Plex request");
+        return None;
+    }
+    Some(serve(state, session, suffix, viewer, request).await)
+}
+
+/// Serve one request for a Plex session this node owns. `viewer` is the
+/// address the receiving node computed: this node's own for a direct
+/// request, the edge's for a forwarded one.
+async fn serve(
+    state: &AppState,
+    session: Arc<PlexSession>,
+    suffix: &str,
+    viewer: IpAddr,
+    request: Request,
+) -> Response {
     let generation = Some(session.incarnation.to_string());
     let epoch = u64::try_from(session.owner_epoch).ok();
-    let peer = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0);
-    let viewer = crate::http::client_ip(request.headers(), peer, &state.trusted_proxies);
     if !session.viewer.still_admits(viewer) {
         tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
             reason = "plex_viewer_left_admitted_subnet", "ending a Plex session");

@@ -43,26 +43,44 @@ fn fixture(name: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
-/// What the fake Plex server was asked, path and query.
+/// What the fake Plex server was asked, path and query, and the viewer
+/// address each request carried in `X-Forwarded-For`.
 #[derive(Clone, Default)]
 struct Pms {
-    seen: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<Asked>>>,
 }
+
+/// One request to the fake: its path and query, and its forwarded viewer.
+type Asked = (String, Option<String>);
 
 impl Pms {
     fn asked(&self, prefix: &str) -> Vec<String> {
+        self.forwarded(prefix)
+            .into_iter()
+            .map(|(uri, _)| uri)
+            .collect()
+    }
+
+    fn forwarded(&self, prefix: &str) -> Vec<Asked> {
         self.seen
             .lock()
             .expect("seen")
             .iter()
-            .filter(|uri| uri.starts_with(prefix))
+            .filter(|(uri, _)| uri.starts_with(prefix))
             .cloned()
             .collect()
     }
 }
 
 fn answer(pms: &Pms, uri: &Uri, h: &HeaderMap, body: impl FnOnce() -> Response) -> Response {
-    pms.seen.lock().expect("seen").push(uri.to_string());
+    let viewer = h
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    pms.seen
+        .lock()
+        .expect("seen")
+        .push((uri.to_string(), viewer));
     if h.get("x-plex-token").is_none_or(|v| v != "server-token") {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -658,4 +676,417 @@ async fn the_sweep_stops_and_settles_a_session_whose_owner_lapsed() {
     let stops = h.pms.asked(STOP);
     assert_eq!(stops.len(), 1);
     assert!(stops[0].contains(&session.incarnation.to_string()));
+}
+
+mod forwarding {
+    //! T3b-2b: a request that reaches a node other than the session's owner
+    //! is forwarded to the owner over the authenticated cluster hop.
+    //!
+    //! A two-node cluster with signed member requests needs the isolated
+    //! Linux namespace Cinema's forwarding fixture runs in, so the hop is
+    //! tested in its two halves on one node: the owner's handler for an
+    //! authenticated envelope (`answer_plex`, which every signed hop reaches)
+    //! and the edge's decision through the public router, with the route
+    //! moved to an owner this node cannot reach. The signature check itself
+    //! is the one Cinema's hop uses; here an unsigned or forged envelope
+    //! posted to the internal path must be refused.
+
+    use std::time::Instant;
+
+    use super::*;
+    use crate::http::peer_transport;
+    use crate::http::shared_receiver_playback::forwarding::{
+        answer_plex, plex_control_round_trip, PlexForwardEnvelope, PlexForwardOperation,
+        PLEX_CONTROL_PATH, PLEX_FORWARD_PATH,
+    };
+    use crate::media_sessions::{read_media_session_route, RouteReadSite};
+    use plurx_core::domain::MediaSessionRoute;
+
+    /// What node B computed for the viewer and carried on the hop.
+    fn viewer() -> std::net::IpAddr {
+        VIEWER.parse().expect("viewer")
+    }
+
+    async fn route(h: &Harness, session: Uuid) -> MediaSessionRoute {
+        read_media_session_route(
+            &*h.state().store,
+            RouteReadSite::Verdict,
+            &session.to_string(),
+        )
+        .await
+        .expect("route read")
+        .expect("route")
+    }
+
+    fn hop(route: &MediaSessionRoute, operation: PlexForwardOperation) -> PlexForwardEnvelope {
+        PlexForwardEnvelope::to_owner(
+            route,
+            viewer(),
+            operation,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .expect("a valid hop")
+    }
+
+    async fn owner(h: &Harness, wire: PlexForwardEnvelope) -> Option<(StatusCode, Vec<u8>)> {
+        let response = answer_plex(h.state(), wire, Instant::now() + Duration::from_secs(5))
+            .await
+            .ok()?;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        Some((status, body.to_vec()))
+    }
+
+    fn resource(relative: &str) -> PlexForwardOperation {
+        PlexForwardOperation::Resource {
+            relative: relative.to_owned(),
+        }
+    }
+
+    fn control_body(answer: &Value, sequence: u64, demand: &str) -> String {
+        json!({
+            "protocol": crate::playback_control::PROTOCOL_V1,
+            "generation": answer["control"]["generation"],
+            "control_epoch": answer["control"]["control_epoch"],
+            "client_instance_id": "5f0c1a52-4d8e-4a43-9b8e-0a6d1c2b3e4f",
+            "sequence": sequence, "demand": demand,
+            "position_ms": 0, "buffered_from_ms": 0, "buffered_through_ms": 4000,
+            "playback_rate": 1.0, "render_state": "rendering", "seek_target_ms": null,
+            "observed_download_bps": null,
+            "selection": {"quality": {"mode": "original"}, "audio_track": null,
+                          "subtitle": {"mode": "off", "track": null}, "audio_offset_ms": 0,
+                          "codec": "auto", "dynamic_range": "auto"},
+            "capabilities": null, "observation": null, "acknowledgement": null,
+            "supported_actions": [], "intent": null
+        })
+        .to_string()
+    }
+
+    /// One control exchange over the hop, as the edge would relay it.
+    async fn relayed_control(
+        h: &Harness,
+        route: &MediaSessionRoute,
+        answer: &Value,
+        sequence: u64,
+    ) -> Option<StatusCode> {
+        let canonical_body = control_body(answer, sequence, "active");
+        let response = answer_plex(
+            h.state(),
+            hop(
+                route,
+                PlexForwardOperation::Control {
+                    canonical_body: canonical_body.clone(),
+                },
+            ),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .ok()?;
+        plex_control_round_trip(response, route, &canonical_body)
+            .await
+            .ok()
+            .map(|relayed| relayed.status())
+    }
+
+    #[tokio::test]
+    async fn the_owner_serves_a_forwarded_session_as_if_it_arrived_directly() {
+        let h = harness().await;
+        let (status, answer, code) = h.start(VIEWER, &start_request("tv-hop")).await;
+        assert_eq!(status, StatusCode::OK, "{code:?}");
+        let session = session_of(&answer);
+        let route = route(&h, session).await;
+
+        let (status, master) = owner(&h, hop(&route, resource("master.m3u8")))
+            .await
+            .expect("master");
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(master)
+            .expect("text")
+            .starts_with("#EXTM3U"));
+        let (status, index) = owner(&h, hop(&route, resource("index.m3u8")))
+            .await
+            .expect("index");
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8(index).expect("text").contains("seg45.ts"));
+        let (status, segment) = owner(&h, hop(&route, resource("seg0.ts")))
+            .await
+            .expect("segment");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(segment.len(), 188 * 4);
+        // Plex sees the viewer, never the forwarding node.
+        let segments = h.pms.forwarded("/video/:/transcode/universal/session/");
+        assert_eq!(segments.len(), 2);
+        assert!(segments
+            .iter()
+            .all(|(_, forwarded)| forwarded.as_deref() == Some(VIEWER)));
+        // The owner's segment bound holds on the hop too: no Plex call.
+        let (status, _) = owner(&h, hop(&route, resource("seg46.ts")))
+            .await
+            .expect("unlisted segment");
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            h.pms.asked("/video/:/transcode/universal/session/").len(),
+            2
+        );
+
+        let (status, body) = owner(&h, hop(&route, PlexForwardOperation::Status))
+            .await
+            .expect("status");
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("status");
+        assert_eq!(body["status"]["final"], json!(true));
+
+        // Control: the owner's answers are ones the edge may pass on.
+        assert_eq!(
+            relayed_control(&h, &route, &answer, 3).await,
+            Some(StatusCode::OK)
+        );
+        // A sequence below the fence: a typed refusal a control client knows.
+        assert_eq!(
+            relayed_control(&h, &route, &answer, 2).await,
+            Some(StatusCode::CONFLICT)
+        );
+        // An owner answer outside the control error pairs is never relayed.
+        let foreign = crate::http::hls::control_error(
+            StatusCode::CONFLICT,
+            "sharing_plex_viewer_address_unverified",
+            "not a control error",
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            plex_control_round_trip(foreign, &route, &control_body(&answer, 4, "active"))
+                .await
+                .is_err()
+        );
+
+        // DELETE ends the session; Plex is stopped once and the row settles.
+        let (status, _) = owner(&h, hop(&route, PlexForwardOperation::End))
+            .await
+            .expect("end");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        h.settled().await;
+        assert_eq!(h.pms.asked(STOP).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hop_for_another_incarnation_or_owner_epoch_is_refused() {
+        let h = harness().await;
+        let (status, answer, code) = h.start(VIEWER, &start_request("tv-epoch")).await;
+        assert_eq!(status, StatusCode::OK, "{code:?}");
+        let route = route(&h, session_of(&answer)).await;
+        let stale = hop(&route, resource("seg0.ts")).with_epoch(route.owner_epoch + 1);
+        assert!(owner(&h, stale).await.is_none());
+        let other = hop(&route, resource("seg0.ts")).with_incarnation(Uuid::new_v4());
+        assert!(owner(&h, other).await.is_none());
+        let end = hop(&route, PlexForwardOperation::End).with_epoch(route.owner_epoch + 1);
+        assert!(owner(&h, end).await.is_none());
+        // Nothing reached Plex, and the session still serves.
+        assert_eq!(
+            h.pms.asked("/video/:/transcode/universal/session/").len(),
+            1
+        );
+        assert!(h
+            .state()
+            .sharing
+            .plex_sessions
+            .get(session_of(&answer))
+            .is_some_and(|s| s.serving(clock_ms())));
+    }
+
+    #[tokio::test]
+    async fn forged_hops_and_forwarding_headers_on_public_requests_are_refused() {
+        let h = harness().await;
+        let (status, answer, code) = h.start(VIEWER, &start_request("tv-forged")).await;
+        assert_eq!(status, StatusCode::OK, "{code:?}");
+        let session = session_of(&answer);
+        let base = format!("/api/v1/hls/{session}");
+        let route = route(&h, session).await;
+
+        // An envelope posted to the internal paths without a member's exact
+        // request signature, or with a forged one, is never served.
+        for (path, operation) in [
+            (PLEX_FORWARD_PATH, resource("seg0.ts")),
+            (PLEX_CONTROL_PATH, PlexForwardOperation::End),
+        ] {
+            let body = serde_json::to_vec(&hop(&route, operation)).expect("envelope");
+            for forged in [false, true] {
+                let mut request = Request::builder().method(Method::POST).uri(path);
+                if forged {
+                    request = request
+                        .header(peer_transport::NODE_HEADER, "node-forged")
+                        .header(peer_transport::TARGET_HEADER, h.state().node_id.as_str())
+                        .header(peer_transport::TIMESTAMP_HEADER, clock_ms().to_string())
+                        .header(peer_transport::NONCE_HEADER, Uuid::new_v4().to_string())
+                        .header(peer_transport::SIGNATURE_HEADER, "0".repeat(128));
+                }
+                let mut request = request.body(Body::from(body.clone())).expect("request");
+                request.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+                    VIEWER.parse().expect("peer"),
+                    40_000,
+                )));
+                let response = crate::http::router(h.state().clone())
+                    .oneshot(request)
+                    .await
+                    .expect("response");
+                assert!(
+                    matches!(
+                        response.status(),
+                        StatusCode::UNAUTHORIZED | StatusCode::SERVICE_UNAVAILABLE
+                    ),
+                    "{path} forged={forged}: {}",
+                    response.status()
+                );
+            }
+        }
+        assert_eq!(
+            h.pms.asked("/video/:/transcode/universal/session/").len(),
+            1
+        );
+        assert!(h.pms.asked(STOP).is_empty());
+
+        // A forwarding header from a peer that is not a trusted proxy is
+        // refused on the owner's public path, as Start refuses it.
+        let (status, _, _, code) = h
+            .call(
+                Method::GET,
+                &format!("{base}/seg0.ts"),
+                VIEWER,
+                &[("x-forwarded-for", REMOTE)],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_address_unverified"));
+        let (status, _, body, _) = h
+            .call(
+                Method::POST,
+                &format!("{base}/control"),
+                VIEWER,
+                &[("forwarded", "for=1.1.1.1")],
+                Some(&serde_json::from_str(&control_body(&answer, 1, "active")).expect("json")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let error: crate::playback_control::ControlErrorBody =
+            serde_json::from_slice(&body).expect("control error");
+        assert!(error.is_valid_for_status(400));
+        assert_eq!(
+            h.pms.asked("/video/:/transcode/universal/session/").len(),
+            1
+        );
+    }
+
+    /// This node becomes the edge: it holds no session for the route, whose
+    /// owner is a node it cannot reach.
+    async fn owned_elsewhere(h: &Harness, session: Uuid, route: &MediaSessionRoute) {
+        h.state().sharing.plex_sessions.remove(session);
+        rusqlite::Connection::open(h.receiver.path())
+            .expect("writer")
+            .execute(
+                "UPDATE media_sessions SET owner_node_id='node-unreachable' WHERE incarnation_id=?1",
+                rusqlite::params![route.incarnation_id],
+            )
+            .expect("move owner");
+    }
+
+    #[tokio::test]
+    async fn the_edge_forwards_only_live_routes_and_answers_an_unreachable_owner_as_unavailable() {
+        let h = harness().await;
+        let (status, answer, code) = h.start(VIEWER, &start_request("tv-edge")).await;
+        assert_eq!(status, StatusCode::OK, "{code:?}");
+        let session = session_of(&answer);
+        let base = format!("/api/v1/hls/{session}");
+        let route = route(&h, session).await;
+        owned_elsewhere(&h, session, &route).await;
+
+        // Refused at the edge before any hop.
+        let (status, _, _, code) = h
+            .call(
+                Method::GET,
+                &format!("{base}/index.m3u8"),
+                VIEWER,
+                &[("x-real-ip", REMOTE)],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_address_unverified"));
+
+        // A live route is forwarded; an owner that cannot be reached is
+        // answered as unavailable, never by Local HLS.
+        let (status, headers, _, _) = h
+            .call(
+                Method::GET,
+                &format!("{base}/index.m3u8"),
+                VIEWER,
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            headers.get(header::RETRY_AFTER).map(|v| v.as_bytes()),
+            Some(&b"1"[..])
+        );
+        let (status, _, body, _) = h
+            .call(
+                Method::POST,
+                &format!("{base}/control"),
+                VIEWER,
+                &[],
+                Some(&serde_json::from_str(&control_body(&answer, 1, "active")).expect("json")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let error: crate::playback_control::ControlErrorBody =
+            serde_json::from_slice(&body).expect("control error");
+        assert_eq!(error.code, "control_unavailable");
+        assert!(error.is_valid_for_status(503));
+        let (status, _, _, _) = h.call(Method::DELETE, &base, VIEWER, &[], None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        // A lapsed owner's route can never renew again (the store requires a
+        // live lease): it answers as ended, with no hop, and the sweep
+        // settles it.
+        rusqlite::Connection::open(h.receiver.path())
+            .expect("writer")
+            .execute(
+                "UPDATE media_sessions SET lease_expires_at_ms=?1 WHERE incarnation_id=?2",
+                rusqlite::params![clock_ms() - 1, route.incarnation_id],
+            )
+            .expect("lapse");
+        let (status, _, _, _) = h
+            .call(
+                Method::GET,
+                &format!("{base}/index.m3u8"),
+                VIEWER,
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _, body, _) = h
+            .call(
+                Method::POST,
+                &format!("{base}/control"),
+                VIEWER,
+                &[],
+                Some(&serde_json::from_str(&control_body(&answer, 1, "active")).expect("json")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::GONE);
+        let error: crate::playback_control::ControlErrorBody =
+            serde_json::from_slice(&body).expect("control error");
+        assert_eq!(error.code, "session_ended");
+        // Plex was asked nothing after Start.
+        assert_eq!(
+            h.pms.asked("/video/:/transcode/universal/session/").len(),
+            1
+        );
+    }
 }
