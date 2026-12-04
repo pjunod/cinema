@@ -25,7 +25,7 @@ function plexAccountCardHtml(state){
   return `<div class="card" id="plexaccountcard">${cardHead("Plex","Your own Plex account. Only you can use it.",pill)}${body}</div>`;
 }
 function plexAccountPanel(state){ return plexAccountCardHtml(state); }
-function cachePlexAccount(value){ if(typeof SETTINGS_DATA==="object"&&SETTINGS_DATA) SETTINGS_DATA.plexAccount=value; return value; }
+function cachePlexAccount(value){ SETTINGS_DATA.plexAccount=value; return value; }
 function paintPlexAccount(){
   const el=document.getElementById("plexaccountcard");
   if(el) el.outerHTML=plexAccountCardHtml(SETTINGS_DATA&&SETTINGS_DATA.plexAccount);
