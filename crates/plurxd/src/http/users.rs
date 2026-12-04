@@ -388,6 +388,9 @@ pub async fn delete(
             "you cannot delete the account you are signed in with".into(),
         ));
     }
+    // Read the Plex link first: it goes with the user, and this server
+    // signs out of that account after a successful delete.
+    let plex_link = state.store.get_plex_account(id).await?;
     // Tokens and watch state go with the user (ON DELETE CASCADE).
     let proof_revocation = ClusterCacheRevocation::begin_user(&state, id).await?;
     if !state
@@ -402,5 +405,7 @@ pub async fn delete(
         return Err(ApiError::Conflict("cannot delete the last admin".into()));
     }
     proof_revocation.finish(&state).await?;
+    let plex_accounts = state.plex_accounts.clone();
+    tokio::spawn(async move { plex_accounts.forget_deleted_user(id, plex_link).await });
     Ok(Json(serde_json::json!({ "ok": true })))
 }

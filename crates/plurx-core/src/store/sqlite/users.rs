@@ -168,6 +168,24 @@ impl SqliteStore {
     }
 }
 
+/// Delete a user; their Plex link goes with them (ON DELETE CASCADE), and
+/// if it was the last one Plex serving turns off in the same transaction.
+fn delete_user_and_settle_plex(
+    conn: &rusqlite::Connection,
+    delete: &str,
+    id: i64,
+) -> Result<bool, StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    let deleted = tx.execute(delete, params![id])? > 0;
+    let now_s = crate::store::sharing::wall_clock_ms()?.div_euclid(1000);
+    tx.execute(
+        crate::store::plex_accounts::PLEX_SWITCH_OFF_IF_UNLINKED,
+        params![now_s],
+    )?;
+    tx.commit()?;
+    Ok(deleted)
+}
+
 #[async_trait]
 impl UserStore for SqliteStore {
     async fn count_users(&self) -> Result<i64, StoreError> {
@@ -256,7 +274,7 @@ impl UserStore for SqliteStore {
 
     async fn delete_user(&self, id: i64) -> Result<bool, StoreError> {
         self.with_conn(move |conn| {
-            Ok(conn.execute("DELETE FROM users WHERE id = ?1", params![id])? > 0)
+            delete_user_and_settle_plex(conn, "DELETE FROM users WHERE id = ?1", id)
         })
         .await
     }
@@ -268,15 +286,16 @@ impl UserStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         require_standalone_claim(claim)?;
         self.with_conn(move |conn| {
-            Ok(conn.execute(
+            delete_user_and_settle_plex(
+                conn,
                 "DELETE FROM users
                  WHERE id = ?1
                    AND (is_admin = 0 OR EXISTS (
                      SELECT 1 FROM users AS other
                      WHERE other.is_admin = 1 AND other.id != ?1
                    ))",
-                params![id],
-            )? > 0)
+                id,
+            )
         })
         .await
     }

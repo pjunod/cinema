@@ -318,6 +318,23 @@ impl PlexAccountManager {
         Ok(())
     }
 
+    /// After a user is deleted (their link went with them), stop any link in
+    /// progress and sign this server out of the account they had linked,
+    /// best effort, using the link read before the delete.
+    pub async fn forget_deleted_user(&self, user_id: i64, removed: Option<PlexAccountLink>) {
+        self.attempts.lock().await.remove(&user_id);
+        let Some(link) = removed else {
+            return;
+        };
+        if let (Ok(client), Ok(token)) = (self.client().await, link.reveal_token(&self.key)) {
+            if let Some(token) = PlexToken::new(token.expose()) {
+                if let Err(error) = client.sign_out(&token).await {
+                    tracing::warn!("plex: sign-out after user deletion failed: {error}");
+                }
+            }
+        }
+    }
+
     pub async fn status(&self, user_id: i64) -> Result<PlexAccountStatus, PlexLinkError> {
         let linked = self
             .store

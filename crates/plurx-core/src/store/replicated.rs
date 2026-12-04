@@ -230,6 +230,15 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BranchOnRowsAffected,
     },
+    // Deleting a user and turning Plex off if their link was the last one
+    // commit together.
+    SqliteTransactionSite {
+        module: "users.rs",
+        method: "delete_user_and_settle_plex",
+        is_async: false,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
     // A Plex account link and the Plex switch turn on together.
     SqliteTransactionSite {
         module: "plex_account.rs",

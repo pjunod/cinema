@@ -38529,6 +38529,46 @@ async fn plex_import_and_switch_contract_runs_through_dyn_store() {
             "backend {backend}"
         );
 
+        // Deleting the last linked user turns it off too, in the same
+        // transaction, and takes the link with them.
+        let leaving = store
+            .create_user("plex-import-contract-leaving", "hash", false)
+            .await
+            .expect("leaving user");
+        let leaving_link = PlexAccountLink {
+            user_id: leaving.id,
+            account_uuid: "acct-leaving".into(),
+            username: "plex-leaving".into(),
+            token: key
+                .seal_plex(
+                    PlexSecret::Account {
+                        user_id: leaving.id,
+                        account_uuid: "acct-leaving",
+                    },
+                    "plex-token",
+                )
+                .expect("seal"),
+            linked_at_ms: 20,
+            last_checked_at_ms: 0,
+            last_error: None,
+        };
+        store.put_plex_account(&leaving_link).await.expect("link");
+        assert_eq!(switch().await.as_deref(), Some("true"), "backend {backend}");
+        assert!(store
+            .delete_user_preserving_admin(leaving.id, None)
+            .await
+            .expect("delete user"));
+        assert!(store
+            .get_plex_account(leaving.id)
+            .await
+            .expect("read")
+            .is_none());
+        assert_eq!(
+            switch().await.as_deref(),
+            Some("false"),
+            "backend {backend}"
+        );
+
         let first = uuid::Uuid::new_v4();
         let created = store
             .create_plex_import(import(first, "server-a"), None)
