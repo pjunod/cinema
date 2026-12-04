@@ -1934,8 +1934,12 @@ class Controller internal constructor(
         playbackIntent.setPlaybackRequested(true)
         stallGuard.invalidateForUserAction()
         playbackControl.clearVerdict()
-        playbackIntent.beginSeek(target, realPosition())
-        sampleTargetPresentationDeadline()
+        // A failed opening still has the startup presentation budget. A new
+        // player can open directly at the saved destination without a seek.
+        if (openingDestinationMs == null || playbackIntent.pendingSeek != null) {
+            playbackIntent.beginSeek(target, realPosition())
+            sampleTargetPresentationDeadline()
+        }
         return target
     }
 
