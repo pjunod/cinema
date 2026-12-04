@@ -1816,9 +1816,11 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
-            // v152: the Plex accounts. The shared rewind drops the table
-            // while it is empty.
+            // v152–v154: the Plex accounts and the Plex import/session
+            // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
+            "CREATE TABLE sharing_plex_imports",
+            "CREATE TABLE sharing_plex_sessions",
         ];
 
         assert!(

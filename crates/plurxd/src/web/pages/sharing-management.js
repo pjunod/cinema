@@ -73,6 +73,9 @@ function sharingImport(row){
   if(!["claiming","pending","active","disabled","revoked"].includes(r.state)||(r.state==="active"&&!r.remote_grant_id))throw new Error("Invalid import state");
   for(const k of ["assignment_generation","lifecycle_generation","endpoint_generation"])sharingInteger(r[k]);
   if(r.observed_endpoint_revision!=null)sharingInteger(r.observed_endpoint_revision,0n);
+  // A Plex import has no Cinema endpoints and was never paired.
+  const kind=r.kind??"cinema";if(kind!=="cinema"&&kind!=="plex")throw new Error("Invalid import kind");
+  if(kind==="plex"){if(!Array.isArray(r.endpoints)||r.endpoints.length!==0||row.pairing_code!==null)throw new Error("Invalid Plex import");return row;}
   sharingEndpoints(r.endpoints);sharingCode(row.pairing_code);return row;
 }
 function sharingExport(row){

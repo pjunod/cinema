@@ -1467,10 +1467,12 @@ depends_on = ["core.media", "server.api", "library.catalog"]
 [[points]]
 id = "sources.plex"
 title = "Plex source connector"
-contract = "Each signed-in user links only their own plex.tv account through a bounded PIN flow; the account token is sealed to its owner and purpose, never returned, logged or carried in a URL, and is read linearizably so an unlink stops its use everywhere; a stale check or unlink cannot overwrite a newer link; Plex's own entitlement refusals are honoured, never routed around (docs/features/PLEX-SOURCE-CONNECTOR-PLAN.md)."
+contract = "Each signed-in user links only their own plex.tv account through a bounded PIN flow; the account token is sealed to its owner and purpose, never returned, logged or carried in a URL, and is read linearizably so an unlink stops its use everywhere; a stale check or unlink cannot overwrite a newer link; a Plex import never reaches Cinema peer code or Cinema's receiver actor, and its writes need every cluster member at the plex_source_v1 floor; Plex's own entitlement refusals are honoured, never routed around (docs/features/PLEX-SOURCE-CONNECTOR-PLAN.md)."
 paths = [
   "crates/plurx-plex/**",
+  "crates/plurx-core/src/plex_source.rs",
   "crates/plurx-core/src/store/plex_accounts.rs",
+  "crates/plurx-core/src/store/cinema_goldens.rs",
   "crates/plurx-core/src/store/hiqlite_plex_accounts.rs",
   "crates/plurx-core/src/store/sqlite/plex_account.rs",
   "crates/plurxd/src/plex_account.rs",

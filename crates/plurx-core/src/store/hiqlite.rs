@@ -7502,6 +7502,8 @@ impl HiqliteAuthStore {
             ),
             ("DELETE FROM sharing_viewers WHERE true".into(), params!()),
             ("DELETE FROM sharing_import_rotations".into(), params!()),
+            ("DELETE FROM sharing_plex_sessions".into(), params!()),
+            ("DELETE FROM sharing_plex_imports".into(), params!()),
             ("DELETE FROM sharing_imports WHERE true".into(), params!()),
             ("DELETE FROM sharing_rotations".into(), params!()),
             (

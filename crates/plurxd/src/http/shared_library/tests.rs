@@ -349,6 +349,7 @@ fn sharing_receiver_file_alias_binds_current_lifecycle_and_complete_lossless_ref
         endpoint_generation: 1,
         observed_endpoint_revision: None,
         endpoints: vec![],
+        kind: plurx_core::sharing::ImportKind::Cinema,
     };
     let reference = SharedReference {
         import_id: summary.id,

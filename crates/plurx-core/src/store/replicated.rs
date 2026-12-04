@@ -230,6 +230,22 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         mechanism: TransactionMechanism::RusqliteTransaction,
         shape: TransactionShape::BranchOnRowsAffected,
     },
+    // A Plex account link and the Plex switch turn on together.
+    SqliteTransactionSite {
+        module: "plex_account.rs",
+        method: "put_plex_account",
+        is_async: true,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
+    // An unlink and the switch-off when no link remains commit together.
+    SqliteTransactionSite {
+        module: "plex_account.rs",
+        method: "delete_and_settle_switch",
+        is_async: false,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::BatchWrite,
+    },
     // Capsule shape and rows must share one read snapshot; no authority is
     // inferred from missing optional objects.
     SqliteTransactionSite {

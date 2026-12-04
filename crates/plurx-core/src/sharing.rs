@@ -400,6 +400,19 @@ pub struct ImportSummary {
     pub endpoint_generation: i64,
     pub observed_endpoint_revision: Option<i64>,
     pub endpoints: Vec<Endpoint>,
+    /// Which source protocol serves this import. Rows written before Plex
+    /// sources existed have no kind and are Cinema imports.
+    #[serde(default)]
+    pub kind: ImportKind,
+}
+/// The source protocol behind an import: another Cinema server, or a Plex
+/// Media Server reached through a linked Plex account (Plex plan §3.4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportKind {
+    #[default]
+    Cinema,
+    Plex,
 }
 /// Durable ciphertext is deliberately separated from the serializable status DTO.
 #[derive(Debug, Clone)]

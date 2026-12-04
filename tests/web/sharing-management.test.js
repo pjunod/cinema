@@ -14,7 +14,7 @@ function harness(fetcher=async()=>reply({updated:true})){
   SETTINGS_DATA:{},SETTINGS_LOADED:new Set(),readAfterRequest:()=>({index:"",generation:1,epoch:0}),observeReadAfter(){},forgetReadAfter(){},clearLocalSession(){c.AUTH_GENERATION++;c.TOKEN=null;},
   esc:v=>String(v).replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll('"',"&quot;"),setHead:()=>"",setCard:v=>v,cardHead:()=>"",document:{getElementById(id){return id==="sharing-connection"?connectionElement:element;}},fetch:async(path,options)=>{requests.push({path,options});return fetcher(path,options,c);}});
  c.window=c;c.self=c;
- vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
+ vm.runInContext(encoder+"\n"+decoder+"\n"+qrSource+"\n"+catalogue+"\n"+source+"\nthis.m={importRow:sharingImport,rename:sharingRenameImport,friendlyName:sharingFriendlyName,parse:sharingJSON,stringify:sharingJSONString,endpoint:sharingEndpoint,endpoints:sharingEndpoints,recovery:sharingRecoveryHTML,mainReload:sharingReload,matrix:sharingMatrix,assignments:sharingAssignments,cancel:sharingCancelInvitation,copyInvitation:sharingCopyInvitation,endpointEdit:sharingEndpointEdit,endpointCount:sharingEndpointCount,request:sharingRequest,read:sharingManagementRead,panel:sharingManagementPanel,capture:sharingCapture,retire:sharingRetire,route:sharingRouteChanged,open:sharingOpen,save:sharingSave,reload:sharingEditorReload,configure:sharingConfigureAddresses,back:sharingCloseEditor,select:sharingSelect,edit:sharingEdit,matrixEdit:sharingMatrixEdit,removeOutside:sharingRemoveOutside,work:sharingWork,paint:sharingPaint,qrMatrix:sharingQRMatrix,qrBegin:sharingQRBegin,qrFinish:sharingQRFinish,qrUpload:sharingQRUpload,qrExport:sharingQRExport,qrScan:sharingQRScan,state:()=>SHARING_MANAGEMENT};",c);
  const data={settings:{sharing_enabled:true},sharingImports:{imports:[imported()]},sharingExports:{exports:[exported()],next:null},sharingInvitations:{invitations:[]},sharingStatus:{listener:"ready",node_id:"node-a"}};
  c.m.panel(data);return {c,m:c.m,requests,element,connectionElement,data};
 }
@@ -914,4 +914,14 @@ test("a refused inline approval shows on its row and leaves no hidden editor tha
  assert.equal(h.requests.filter(r=>r.options.method==="POST").length,0,"a mismatched code is never sent");
  h.m.paint();assert.match(h.element.innerHTML,/role="alert">Pairing code does not match/);
  assert.match(h.element.innerHTML,new RegExp('id="sharing-approve-'+grantId+'"'),"the input is keyed by its grant, not its position");
+});
+test("Plex imports list without Cinema endpoints or a pairing code",()=>{
+ const h=harness(),plex=()=>{const r=imported();r.import.kind="plex";r.import.endpoints=[];r.pairing_code=null;return r;};
+ assert.equal(h.m.importRow(plex()).import.kind,"plex");
+ const cinema=imported();cinema.import.kind="cinema";assert.equal(h.m.importRow(cinema).import.kind,"cinema");
+ assert.ok(h.m.importRow(imported()),"a summary without kind is a Cinema import");
+ const withEndpoints=plex();withEndpoints.import.endpoints=[{...endpoint}];assert.throws(()=>h.m.importRow(withEndpoints),/Invalid Plex import/);
+ const withCode=plex();withCode.pairing_code="0123456789abcdef";assert.throws(()=>h.m.importRow(withCode),/Invalid Plex import/);
+ const other=plex();other.import.kind="jellyfin";assert.throws(()=>h.m.importRow(other),/Invalid import kind/);
+ const cinemaEmpty=imported();cinemaEmpty.import.endpoints=[];assert.throws(()=>h.m.importRow(cinemaEmpty),/one to four/);
 });

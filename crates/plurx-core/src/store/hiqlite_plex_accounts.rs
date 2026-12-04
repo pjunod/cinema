@@ -5,7 +5,7 @@ use hiqlite::macros::params;
 use hiqlite::Row;
 
 use super::hiqlite::{database_error, HiqliteAuthStore};
-use super::plex_accounts::PLEX_ACCOUNT_COLS;
+use super::plex_accounts::{PLEX_ACCOUNT_COLS, PLEX_SWITCH_OFF_IF_UNLINKED, PLEX_SWITCH_ON};
 use super::{persistable_credential, PlexAccountStore};
 use crate::domain::PlexAccountLink;
 use crate::error::StoreError;
@@ -86,8 +86,12 @@ impl PlexAccountStore for HiqliteAuthStore {
     }
 
     async fn put_plex_account(&self, link: &PlexAccountLink) -> Result<(), StoreError> {
-        self.execute(
-            "put_plex_account",
+        let results = self
+            .client()
+            .txn(
+                "put_plex_account",
+                [
+                    (
             "INSERT INTO plex_accounts (user_id, account_uuid, username, token, linked_at_ms, \
                  last_checked_at_ms, last_error) \
              VALUES ($1, $2, $3, $4, $5, $6, $7) \
@@ -106,13 +110,22 @@ impl PlexAccountStore for HiqliteAuthStore {
                 link.last_checked_at_ms,
                 link.last_error.clone()
             ),
-        )
-        .await?;
+                    ),
+                    (
+                        PLEX_SWITCH_ON,
+                        params!(link.linked_at_ms.div_euclid(1000)),
+                    ),
+                ],
+            )
+            .await?;
+        for result in results {
+            result.map_err(database_error)?;
+        }
         Ok(())
     }
 
     async fn delete_plex_account(&self, user_id: i64) -> Result<(), StoreError> {
-        self.execute(
+        self.delete_and_settle_switch(
             "delete_plex_account",
             "DELETE FROM plex_accounts WHERE user_id = $1",
             params!(user_id),
@@ -127,7 +140,7 @@ impl PlexAccountStore for HiqliteAuthStore {
         expected_token: &SealedSecret,
     ) -> Result<bool, StoreError> {
         Ok(self
-            .execute(
+            .delete_and_settle_switch(
                 "delete_plex_account_if_current",
                 "DELETE FROM plex_accounts WHERE user_id = $1 AND token = $2",
                 params!(user_id, expected_token.as_stored().to_owned()),
@@ -157,5 +170,37 @@ impl PlexAccountStore for HiqliteAuthStore {
             )
             .await?
             > 0)
+    }
+}
+
+impl HiqliteAuthStore {
+    /// Delete a link and, in the same transaction, turn Plex serving off if
+    /// it was the last one (Plex plan §11).
+    async fn delete_and_settle_switch(
+        &self,
+        method: &'static str,
+        delete: &'static str,
+        params: hiqlite::Params,
+    ) -> Result<usize, StoreError> {
+        let now_s = crate::store::sharing::wall_clock_ms()?.div_euclid(1000);
+        let mut results = self
+            .client()
+            .txn(
+                method,
+                [
+                    (delete, params),
+                    (PLEX_SWITCH_OFF_IF_UNLINKED, params!(now_s)),
+                ],
+            )
+            .await?
+            .into_iter();
+        let deleted = results
+            .next()
+            .ok_or_else(|| StoreError::Task("incomplete Plex unlink".into()))?
+            .map_err(database_error)?;
+        for result in results {
+            result.map_err(database_error)?;
+        }
+        Ok(deleted)
     }
 }

@@ -314,6 +314,14 @@ pub trait SharingStore: Send + Sync {
         now_ms: i64,
     ) -> Result<bool, StoreError>;
     async fn create_share_import(&self, import: NewImport) -> Result<ImportOutcome, StoreError>;
+    /// Write a Plex import and its adjunct in one transaction, inside the
+    /// shared import capacity and, on a cluster, the `plex_source_v1` floor
+    /// (Plex plan §3.4, §11).
+    async fn create_plex_import(
+        &self,
+        import: crate::plex_source::NewPlexImport,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::PlexImportOutcome, StoreError>;
     /// Rename this recipient's display label without changing sharing authority.
     async fn rename_share_import(
         &self,
@@ -837,12 +845,22 @@ impl<T: Backend> SharingStore for T {
             .to_persist()
             .map_err(|_| invalid())?
             .to_owned();
-        let counts=self.sharing_txn(vec![stmt("INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,
-            credential_envelope,claim_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,
-            state,created_at_ms,updated_at_ms) SELECT $1,$2,$3,$4,$5,$6,$7,$8,1,1,1,'claiming',$9,$9
-            WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32 AND (SELECT count(*) FROM sharing_imports)<64 ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING",
-            vec![i.id.into(),i.source.server_id.into(),i.source.catalogue_epoch.into(),i.source_name.into(),i.claim_id.into(),
-                credential.into(),claim.into(),json(&i.endpoints)?.into(),i.now_ms.into()])]).await?;
+        let counts = self
+            .sharing_txn(vec![stmt(
+                CINEMA_IMPORT_INSERT,
+                vec![
+                    i.id.into(),
+                    i.source.server_id.into(),
+                    i.source.catalogue_epoch.into(),
+                    i.source_name.into(),
+                    i.claim_id.into(),
+                    credential.into(),
+                    claim.into(),
+                    json(&i.endpoints)?.into(),
+                    i.now_ms.into(),
+                ],
+            )])
+            .await?;
         if counts[0] == 1 {
             return Ok(ImportOutcome::Created);
         }
@@ -852,6 +870,86 @@ impl<T: Backend> SharingStore for T {
             Some(row) => Ok(ImportOutcome::AlreadyImported(decode(row)?)),
             None => Ok(ImportOutcome::Capacity),
         }
+    }
+    async fn create_plex_import(
+        &self,
+        i: crate::plex_source::NewPlexImport,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::PlexImportOutcome, StoreError> {
+        use crate::plex_source::{persist, PlexImportOutcome};
+        if !i.valid() {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexImportOutcome::Unsupported);
+        }
+        let credential = persist(&i.credential)?;
+        let token = persist(&i.token)?;
+        let mut values: Vec<Value> = vec![
+            i.id.into(),
+            i.source.server_id.into(),
+            i.source.catalogue_epoch.into(),
+            i.source_name.into(),
+            i.claim_id.into(),
+            i.remote_grant_id.into(),
+            credential.clone().into(),
+            i.now_ms.into(),
+            i.client_identifier.clone().into(),
+        ];
+        let floor = match members {
+            Some(members) => {
+                let Ok((guard, roster, cutoff, observed)) =
+                    members.write_guard(i.now_ms, 10, 11, 12)
+                else {
+                    return Ok(PlexImportOutcome::Unsupported);
+                };
+                values.extend([roster.into(), cutoff.into(), observed.into()]);
+                guard
+            }
+            None => "1".into(),
+        };
+        let row = format!("{PLEX_IMPORT_INSERT} AND NOT EXISTS(SELECT 1 FROM sharing_plex_imports WHERE client_identifier=$9) AND ({floor}) ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING");
+        let adjunct = stmt(
+            PLEX_ADJUNCT_INSERT,
+            vec![
+                i.id.into(),
+                i.client_identifier.clone().into(),
+                i.library_identity.into(),
+                i.owner_kind.as_str().to_owned().into(),
+                i.connections_json.into(),
+                token.into(),
+                i.linked_user_id.into(),
+                i.now_ms.into(),
+                credential.into(),
+            ],
+        );
+        let switch = stmt(PLEX_SWITCH_ON, vec![i.id.into(), (i.now_ms / 1000).into()]);
+        let counts = self
+            .sharing_txn(vec![(row, values), adjunct, switch])
+            .await?;
+        if counts.first() == Some(&1) && counts.get(1) == Some(&1) {
+            return Ok(PlexImportOutcome::Created);
+        }
+        let rows = self
+            .sharing_read(
+                "SELECT json_quote(import_id) AS payload FROM sharing_plex_imports WHERE client_identifier=$1",
+                vec![i.client_identifier.into()],
+            )
+            .await?;
+        if let Some(row) = rows.first() {
+            return Ok(PlexImportOutcome::AlreadyImported(decode(row)?));
+        }
+        let full = self
+            .sharing_read(
+                "SELECT json_quote(1) AS payload WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))>=32 OR (SELECT count(*) FROM sharing_imports)>=64",
+                vec![],
+            )
+            .await?;
+        Ok(if full.is_empty() {
+            PlexImportOutcome::Unsupported
+        } else {
+            PlexImportOutcome::Capacity
+        })
     }
     async fn rename_share_import(
         &self,
@@ -1206,6 +1304,7 @@ impl<T: Backend> SharingStore for T {
     async fn sharing_sealed_census(&self) -> Result<SealedRowCensus, StoreError> {
         let rows = self.sharing_read("SELECT json_object('purpose','credential','values',json_array(credential_envelope,claim_envelope)) AS payload FROM sharing_imports
             UNION ALL SELECT json_object('purpose','rotation','values',json_array(credential_envelope)) AS payload FROM sharing_import_rotations
+            UNION ALL SELECT json_object('purpose','plex-import','values',json_array(token_envelope)) AS payload FROM sharing_plex_imports
             UNION ALL SELECT json_object('purpose','upstream','values',json_array(capability_envelope)) AS payload FROM sharing_relay_upstream WHERE capability_envelope IS NOT NULL
             UNION ALL SELECT json_object('purpose','upstream','values',json_array(dispatch_envelope)) AS payload FROM sharing_relay_upstream WHERE dispatch_envelope IS NOT NULL AND dispatch_envelope<>'none'",vec![]).await?;
         let mut census = SealedRowCensus::default();
@@ -1239,7 +1338,28 @@ impl<T: Backend> SharingStore for T {
 }
 
 const EXPORT_SUMMARY_JSON: &str = "json_object('grant',json_object('id',e.id,'recipient_server_id',e.recipient_server_id,'state',e.state,'scope_generation',e.scope_generation,'credential_generation',e.credential_generation,'catalogue_generation',e.catalogue_generation,'mutation_generation',e.mutation_generation,'pending_expires_at_ms',e.pending_expires_at_ms),'recipient_name',e.recipient_name,'invitation_id',e.invitation_id,'claim_id',i.claim_id,'library_ids',json((SELECT json_group_array(CAST(library_id AS TEXT)) FROM (SELECT library_id FROM sharing_export_libraries WHERE grant_id=e.id ORDER BY library_id))),'source_server_id',s.server_id,'verifier',e.token_hash)";
-const IMPORT_SUMMARY_JSON: &str = "json_object('id',i.id,'source_server_id',i.source_server_id,'catalogue_epoch',i.catalogue_epoch,'source_name',i.source_name,'claim_id',i.claim_id,'remote_grant_id',i.remote_grant_id,'state',i.state,'assignment_generation',i.assignment_generation,'lifecycle_generation',i.lifecycle_generation,'endpoint_generation',i.endpoint_generation,'observed_endpoint_revision',i.observed_endpoint_revision,'endpoints',json(i.endpoints_json))";
+/// The Cinema import insert. Its text is pinned by `store::cinema_goldens`:
+/// Plex imports use their own statement and never edit this one.
+pub(super) const CINEMA_IMPORT_INSERT: &str = "INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,
+            credential_envelope,claim_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,
+            state,created_at_ms,updated_at_ms) SELECT $1,$2,$3,$4,$5,$6,$7,$8,1,1,1,'claiming',$9,$9
+            WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32 AND (SELECT count(*) FROM sharing_imports)<64 ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING";
+/// A Plex import is an ordinary active row with no claim and no endpoints; its
+/// transport lives in the `sharing_plex_imports` adjunct (Plex plan §3.4).
+const PLEX_IMPORT_INSERT: &str = "INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,remote_grant_id,
+            credential_envelope,claim_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,
+            state,created_at_ms,updated_at_ms) SELECT $1,$2,$3,$4,$5,$6,$7,NULL,'[]',1,1,1,'active',$8,$8
+            WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32 AND (SELECT count(*) FROM sharing_imports)<64";
+/// A Plex import create turns Plex serving on, in the same transaction.
+const PLEX_SWITCH_ON: &str =
+    "INSERT INTO settings(key,value,updated_at) SELECT 'plex_source_enabled','true',$2
+            WHERE EXISTS(SELECT 1 FROM sharing_plex_imports WHERE import_id=$1)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
+/// Only beside the row the same transaction just wrote.
+const PLEX_ADJUNCT_INSERT: &str = "INSERT INTO sharing_plex_imports(import_id,client_identifier,library_identity,owner_kind,connections_json,token_envelope,linked_user_id,updated_at_ms)
+            SELECT $1,$2,$3,$4,$5,$6,$7,$8 WHERE EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND credential_envelope=$9 AND claim_envelope IS NULL AND created_at_ms=$8)
+            AND NOT EXISTS(SELECT 1 FROM sharing_plex_imports WHERE import_id=$1)";
+const IMPORT_SUMMARY_JSON: &str = "json_object('id',i.id,'source_server_id',i.source_server_id,'catalogue_epoch',i.catalogue_epoch,'source_name',i.source_name,'claim_id',i.claim_id,'remote_grant_id',i.remote_grant_id,'state',i.state,'assignment_generation',i.assignment_generation,'lifecycle_generation',i.lifecycle_generation,'endpoint_generation',i.endpoint_generation,'observed_endpoint_revision',i.observed_endpoint_revision,'endpoints',json(i.endpoints_json),'kind',CASE WHEN EXISTS(SELECT 1 FROM sharing_plex_imports p WHERE p.import_id=i.id) THEN 'plex' ELSE 'cinema' END)";
 fn export_summary(row: &str) -> Result<ExportSummary, StoreError> {
     #[derive(serde::Deserialize)]
     struct Row {
@@ -1283,6 +1403,8 @@ pub(crate) fn fence_restored_sharing(connection: &rusqlite::Connection) -> Resul
     let tx = connection.unchecked_transaction()?;
     super::sharing_purpose_keys::archive_for_restore(&tx)?;
     tx.execute("INSERT INTO settings(key,value,updated_at) VALUES('sharing_enabled','false',unixepoch()) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[])?;
+    // A restored cluster has Plex off too until an admin turns it back on.
+    tx.execute("INSERT INTO settings(key,value,updated_at) VALUES('plex_source_enabled','false',unixepoch()) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",[])?;
     tx.execute("UPDATE sharing_exports SET state='revoked',scope_generation=scope_generation+1,mutation_generation=mutation_generation+1 WHERE state!='revoked'",[])?;
     tx.execute(
         "UPDATE sharing_invitations SET state='cancelled' WHERE state='open'",

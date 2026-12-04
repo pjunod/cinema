@@ -2776,6 +2776,7 @@ fn verify_backup_key(
             "capability_envelope,dispatch_envelope",
         ),
         ("plex_accounts", "token"),
+        ("sharing_plex_imports", "token_envelope"),
     ] {
         let exists: i64 = connection.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",

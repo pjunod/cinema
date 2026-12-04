@@ -226,6 +226,11 @@ pub const SHARING_PURPOSE_KEYS_CAPABILITY: &str = "sharing_purpose_keys_v1";
 pub const SHARING_INGRESS_CUSTODY_CAPABILITY: &str = "sharing_ingress_custody_v1";
 /// Guarded Local dispatch and snapshot-checked reads are active before publication.
 pub const SHARING_SOURCE_LIVE_DISPATCH_CAPABILITY: &str = "sharing_source_live_dispatch_v1";
+/// Binary support for Plex imports and `plex_source` sessions, published only
+/// while every Plex adjunct table is exact (plan §11). A member without it
+/// would treat a Plex import as a Cinema import and a Plex session as a Local
+/// one, so every such write embeds this floor.
+pub const PLEX_SOURCE_CAPABILITY: &str = "plex_source_v1";
 
 /// Closed, bounded capability requirements. No caller-supplied identifier can
 /// become SQL, and an empty capability set cannot authorize a new writer.
@@ -237,6 +242,7 @@ pub enum SharingMemberFloor {
     PurposeKeys,
     IngressCustody,
     AllSharing,
+    PlexSource,
 }
 
 impl SharingMemberFloor {
@@ -244,6 +250,7 @@ impl SharingMemberFloor {
         match self {
             Self::PurposeKeys => &[SHARING_PURPOSE_KEYS_CAPABILITY],
             Self::IngressCustody => &[SHARING_INGRESS_CUSTODY_CAPABILITY],
+            Self::PlexSource => &[PLEX_SOURCE_CAPABILITY],
             Self::AllSharing => &[
                 SHARING_SESSION_PRINCIPAL_CAPABILITY,
                 SHARING_CATALOGUE_ITEM_IDENTITY_CAPABILITY,
@@ -258,7 +265,7 @@ impl SharingMemberFloor {
         }
     }
 
-    const COUNT: usize = 6;
+    const COUNT: usize = 7;
 
     fn index(self) -> usize {
         match self {
@@ -268,6 +275,7 @@ impl SharingMemberFloor {
             Self::PurposeKeys => 3,
             Self::IngressCustody => 4,
             Self::AllSharing => 5,
+            Self::PlexSource => 6,
         }
     }
 }
@@ -3991,6 +3999,35 @@ impl IngressCustodyMembers {
             observed_at_parameter,
             false,
         )
+    }
+}
+
+/// Opaque current roster for Plex import and Plex session writes. It proves
+/// every member publishes `plex_source_v1`; it never authorizes a Cinema write.
+#[derive(Clone)]
+pub struct PlexSourceMembers {
+    members: SourceAdmissionMembers,
+}
+impl PlexSourceMembers {
+    pub fn write_guard(
+        &self,
+        now_ms: i64,
+        members_parameter: usize,
+        cutoff_parameter: usize,
+        observed_at_parameter: usize,
+    ) -> Result<(String, String, i64, i64), MembershipError> {
+        self.members.write_guard_for(
+            SharingMemberFloor::PlexSource,
+            now_ms,
+            members_parameter,
+            cutoff_parameter,
+            observed_at_parameter,
+            false,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn for_unit_test(members: SourceAdmissionMembers) -> Self {
+        Self { members }
     }
 }
 
@@ -7972,6 +8009,8 @@ impl MembershipManager {
         statements.push(("DELETE FROM cluster_node_capabilities WHERE node_id=$1 AND capability GLOB 'sharing_ingress_boot_v1:*'".into(), params!(inner.identity.node_id.as_str())));
         let ingress_shape = crate::store::sharing_ingress_custody::schema_guard();
         statements.push((format!("INSERT INTO cluster_node_capabilities(node_id,capability,last_seen_at) SELECT $1,$2,$3 WHERE ({ingress_shape}) ON CONFLICT(node_id,capability) DO UPDATE SET last_seen_at=excluded.last_seen_at"),params!(inner.identity.node_id.as_str(),SHARING_INGRESS_CUSTODY_CAPABILITY,now)));
+        let plex_shape = crate::store::plex_accounts::plex_adjunct_guard();
+        statements.push((format!("INSERT INTO cluster_node_capabilities(node_id,capability,last_seen_at) SELECT $1,$2,$3 WHERE ({plex_shape}) ON CONFLICT(node_id,capability) DO UPDATE SET last_seen_at=excluded.last_seen_at"),params!(inner.identity.node_id.as_str(),PLEX_SOURCE_CAPABILITY,now)));
         let ingress_boot = inner
             .ingress_custody_boot
             .lock()
@@ -12913,6 +12952,22 @@ impl MembershipManager {
         )
         .await?
         .map(|members| IngressCustodyMembers { members }))
+    }
+
+    /// Observe every member's Plex source capability for a guarded Plex write.
+    pub async fn observe_plex_source_members(
+        &self,
+    ) -> Result<Option<PlexSourceMembers>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        Ok(sharing_member_floor_observation(
+            &inner.client,
+            inner.identity.raft_id,
+            SharingMemberFloor::PlexSource,
+            true,
+            FloorFreshness::AllMembers,
+        )
+        .await?
+        .map(|members| PlexSourceMembers { members }))
     }
 
     pub async fn observe_source_admission_members(

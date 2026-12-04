@@ -661,7 +661,7 @@ fn values(authority: &ReceiverSessionWriteAuthority) -> Result<Vec<Value>, Store
         authority.last_seen.into(),
     ])
 }
-fn authority_predicate() -> String {
+pub(super) fn authority_predicate() -> String {
     // JSON equality uses both directions: textual object member order is not
     // security identity. No policy change may reuse an older expiry decision.
     format!("EXISTS(SELECT 1 FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND u.id=$2 AND t.last_seen_at>=$5 AND {SCOPE} AND {SWITCH} AND NOT EXISTS(SELECT key,value FROM json_each({}) EXCEPT SELECT key,value FROM json_each($4)) AND NOT EXISTS(SELECT key,value FROM json_each($4) EXCEPT SELECT key,value FROM json_each({})))", policy_json_sql(), policy_json_sql())

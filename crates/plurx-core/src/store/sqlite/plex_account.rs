@@ -7,7 +7,7 @@ use super::SqliteStore;
 use crate::domain::PlexAccountLink;
 use crate::error::StoreError;
 use crate::secrets::{SealedRowCensus, SealedSecret};
-use crate::store::plex_accounts::PLEX_ACCOUNT_COLS;
+use crate::store::plex_accounts::{PLEX_ACCOUNT_COLS, PLEX_SWITCH_OFF_IF_UNLINKED, PLEX_SWITCH_ON};
 use crate::store::{persistable_credential, PlexAccountStore};
 
 fn link_from_row(row: &Row<'_>) -> rusqlite::Result<PlexAccountLink> {
@@ -20,6 +20,21 @@ fn link_from_row(row: &Row<'_>) -> rusqlite::Result<PlexAccountLink> {
         last_checked_at_ms: row.get(5)?,
         last_error: row.get(6)?,
     })
+}
+
+/// Delete a link and, in the same transaction, turn Plex serving off if it
+/// was the last one (Plex plan §11).
+fn delete_and_settle_switch(
+    conn: &rusqlite::Connection,
+    delete: &str,
+    params: impl rusqlite::Params,
+) -> Result<usize, StoreError> {
+    let tx = conn.unchecked_transaction()?;
+    let deleted = tx.execute(delete, params)?;
+    let now_s = crate::store::sharing::wall_clock_ms()?.div_euclid(1000);
+    tx.execute(PLEX_SWITCH_OFF_IF_UNLINKED, params![now_s])?;
+    tx.commit()?;
+    Ok(deleted)
 }
 
 impl SqliteStore {
@@ -73,7 +88,8 @@ impl PlexAccountStore for SqliteStore {
         let token = persistable_credential(&link.token)?;
         let link = link.clone();
         self.with_conn(move |conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
                 "INSERT INTO plex_accounts
                    (user_id, account_uuid, username, token, linked_at_ms,
                     last_checked_at_ms, last_error)
@@ -95,6 +111,8 @@ impl PlexAccountStore for SqliteStore {
                     link.last_error,
                 ],
             )?;
+            tx.execute(PLEX_SWITCH_ON, params![link.linked_at_ms.div_euclid(1000)])?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -102,7 +120,8 @@ impl PlexAccountStore for SqliteStore {
 
     async fn delete_plex_account(&self, user_id: i64) -> Result<(), StoreError> {
         self.with_conn(move |conn| {
-            conn.execute(
+            delete_and_settle_switch(
+                conn,
                 "DELETE FROM plex_accounts WHERE user_id = ?1",
                 params![user_id],
             )?;
@@ -118,7 +137,8 @@ impl PlexAccountStore for SqliteStore {
     ) -> Result<bool, StoreError> {
         let expected = expected_token.as_stored().to_owned();
         self.with_conn(move |conn| {
-            Ok(conn.execute(
+            Ok(delete_and_settle_switch(
+                conn,
                 "DELETE FROM plex_accounts WHERE user_id = ?1 AND token = ?2",
                 params![user_id, expected],
             )? > 0)

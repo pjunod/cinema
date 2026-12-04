@@ -257,8 +257,8 @@ use plurx_core::store::{
 #[cfg(feature = "hiqlite-contract-tests")]
 use plurx_core::store::{
     ApiKeyStore, CoordinationStore, DvConversionStore, FencedPublicationStore, HiqliteAuthStore,
-    MediaSessionStore, OfflinePackageStore, PlaybackTelemetryStore, PlexAccountStore, ReadingStore,
-    SettingsStore, TimelineAnnotationStore, TraktStore, TranscodeCacheStore, UserStore, WatchStore,
+    MediaSessionStore, OfflinePackageStore, PlaybackTelemetryStore, ReadingStore, SettingsStore,
+    TimelineAnnotationStore, TraktStore, TranscodeCacheStore, UserStore, WatchStore,
     AUTH_SCHEMA_BASELINE_VERSION, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
 };
 #[cfg(feature = "cluster-read-cost-validation")]
@@ -20829,6 +20829,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "sharing_imports",
             "sharing_ingress_custody",
             "sharing_invitations",
+            "sharing_plex_imports",
+            "sharing_plex_sessions",
             "sharing_relay_upstream",
             "sharing_rotations",
             "sharing_viewers",
@@ -38437,6 +38439,141 @@ async fn plex_account_contract_runs_through_dyn_store() {
         assert!(
             store.list_plex_accounts().await.expect("list").is_empty(),
             "backend {backend}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plex_import_and_switch_contract_runs_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        use plurx_core::plex_source::{
+            plex_import_credential, NewPlexImport, PlexImportOutcome, PlexOwnerKind,
+        };
+        use plurx_core::secrets::{PlexSecret, SharingSecretPurpose};
+        use plurx_core::sharing::{ImportKind, SharingIdentity};
+        let switch = || async {
+            store
+                .get_setting(plurx_core::store::keys::PLEX_SOURCE_ENABLED)
+                .await
+                .expect("switch")
+        };
+        let user = store
+            .create_user("plex-import-contract", "hash", false)
+            .await
+            .expect("user");
+        let key = CredentialKey::generate();
+        let local = uuid::Uuid::new_v4();
+        let import = |id: uuid::Uuid, client: &str| NewPlexImport {
+            id,
+            source: SharingIdentity {
+                server_id: uuid::Uuid::new_v4(),
+                catalogue_epoch: uuid::Uuid::new_v4(),
+                created_at_ms: 0,
+            },
+            source_name: "Plex Movies".into(),
+            claim_id: uuid::Uuid::new_v4(),
+            remote_grant_id: uuid::Uuid::new_v4(),
+            credential: key
+                .seal_sharing(
+                    SharingSecretPurpose::Credential,
+                    local,
+                    id,
+                    plex_import_credential().expose(),
+                )
+                .expect("seal credential"),
+            client_identifier: client.into(),
+            library_identity: "1".into(),
+            owner_kind: PlexOwnerKind::Owned,
+            connections_json: "[]".into(),
+            token: key
+                .seal_plex(
+                    PlexSecret::ServerToken {
+                        import: id,
+                        client_identifier: client,
+                    },
+                    "server-token",
+                )
+                .expect("seal token"),
+            linked_user_id: user.id,
+            now_ms: 1_000,
+        };
+
+        // Linking turns Plex serving on; the last unlink turns it off.
+        let link = PlexAccountLink {
+            user_id: user.id,
+            account_uuid: "acct".into(),
+            username: "plex-user".into(),
+            token: key
+                .seal_plex(
+                    PlexSecret::Account {
+                        user_id: user.id,
+                        account_uuid: "acct",
+                    },
+                    "plex-token",
+                )
+                .expect("seal"),
+            linked_at_ms: 10,
+            last_checked_at_ms: 0,
+            last_error: None,
+        };
+        store.put_plex_account(&link).await.expect("link");
+        assert_eq!(switch().await.as_deref(), Some("true"), "backend {backend}");
+        assert!(store
+            .delete_plex_account_if_current(user.id, &link.token)
+            .await
+            .expect("unlink"));
+        assert_eq!(
+            switch().await.as_deref(),
+            Some("false"),
+            "backend {backend}"
+        );
+
+        let first = uuid::Uuid::new_v4();
+        let created = store
+            .create_plex_import(import(first, "server-a"), None)
+            .await
+            .expect("create");
+        if backend.starts_with("hiqlite") {
+            // A cluster write needs a member witness that every member runs
+            // a Plex-capable binary.
+            assert_eq!(created, PlexImportOutcome::Unsupported);
+            assert!(store.sharing_imports().await.expect("imports").is_empty());
+            assert_eq!(switch().await.as_deref(), Some("false"));
+            return;
+        }
+        assert_eq!(created, PlexImportOutcome::Created, "backend {backend}");
+        assert_eq!(switch().await.as_deref(), Some("true"), "backend {backend}");
+        assert_eq!(
+            store
+                .create_plex_import(import(uuid::Uuid::new_v4(), "server-a"), None)
+                .await
+                .expect("duplicate"),
+            PlexImportOutcome::AlreadyImported(first),
+            "backend {backend}"
+        );
+        let imports = store.sharing_imports().await.expect("imports");
+        assert_eq!(imports.len(), 1, "backend {backend}");
+        let summary = &imports[0];
+        assert_eq!(
+            (
+                summary.id,
+                summary.kind,
+                summary.state.as_str(),
+                summary.endpoints.len()
+            ),
+            (first, ImportKind::Plex, "active", 0),
+            "backend {backend}"
+        );
+        let stored = store
+            .sharing_import(first)
+            .await
+            .expect("import")
+            .expect("present");
+        assert!(stored.claim.is_none(), "backend {backend}");
+        assert!(
+            store.sharing_sealed_census().await.is_ok(),
+            "the sealed census stays total with a Plex row on {backend}"
         );
     })
     .await;

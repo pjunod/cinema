@@ -882,6 +882,16 @@ struct ImportEndpointsRequest {
     #[serde(default)]
     confirm_new_pins: bool,
 }
+/// Endpoints and re-pairing are the Cinema peer protocol; a Plex import has
+/// neither (Plex plan §3.4).
+fn cinema_import(import: &plurx_core::sharing::ImportSummary) -> Result<(), ApiError> {
+    if import.kind == plurx_core::sharing::ImportKind::Cinema {
+        Ok(())
+    } else {
+        Err(failure(StatusCode::CONFLICT, "sharing_plex_import"))
+    }
+}
+
 async fn import_endpoints(
     _admin: AdminUser,
     State(state): State<AppState>,
@@ -900,6 +910,7 @@ async fn import_endpoints(
         .await
         .map_err(authority)?
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, "sharing_not_found"))?;
+    cinema_import(&import.summary)?;
     if !request.confirm_new_pins
         && request.endpoints.iter().any(|new| {
             !import
@@ -1183,6 +1194,11 @@ async fn import_status(state: &AppState, import_id: Uuid) -> Result<Value, ApiEr
         .await
         .map_err(authority)?
         .ok_or_else(|| failure(StatusCode::NOT_FOUND, "sharing_not_found"))?;
+    // A Plex import was never paired with a Cinema, so it has no pairing
+    // code and no Cinema credential to derive one from.
+    if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
+        return Ok(json!({"import":import.summary,"pairing_code":null}));
+    }
     let local = state
         .store
         .sharing_identity(clock_ms())
@@ -1385,6 +1401,14 @@ async fn re_pair(
         return Err(invalid());
     }
     let import_id = id(&value)?;
+    if let Some(current) = state
+        .store
+        .sharing_import(import_id)
+        .await
+        .map_err(authority)?
+    {
+        cinema_import(&current.summary)?;
+    }
     let import = verified_import(
         &state,
         ImportRequest {
@@ -1552,4 +1576,82 @@ async fn import_connection(
     Ok(Json(
         json!({"import_id":import_id,"node_id":state.node_id,"diagnosis":diagnosis}),
     ))
+}
+
+#[cfg(test)]
+mod plex_kind_tests {
+    use super::*;
+    use axum::response::IntoResponse;
+
+    fn summary(kind: plurx_core::sharing::ImportKind) -> plurx_core::sharing::ImportSummary {
+        plurx_core::sharing::ImportSummary {
+            id: Uuid::new_v4(),
+            source_server_id: Uuid::new_v4(),
+            catalogue_epoch: Uuid::new_v4(),
+            source_name: "Source".into(),
+            claim_id: Uuid::new_v4(),
+            remote_grant_id: Some(Uuid::new_v4()),
+            state: "active".into(),
+            assignment_generation: 1,
+            lifecycle_generation: 1,
+            endpoint_generation: 1,
+            observed_endpoint_revision: None,
+            endpoints: vec![],
+            kind,
+        }
+    }
+
+    #[test]
+    fn cinema_endpoint_and_re_pair_routes_refuse_plex_imports() {
+        assert!(cinema_import(&summary(plurx_core::sharing::ImportKind::Cinema)).is_ok());
+        let response = cinema_import(&summary(plurx_core::sharing::ImportKind::Plex))
+            .expect_err("Plex import has no Cinema endpoints")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<super::super::error::ApiErrorCode>()
+                .map(|code| code.0),
+            Some("sharing_plex_import")
+        );
+    }
+
+    #[tokio::test]
+    async fn imports_list_shows_plex_imports_without_a_pairing_code() {
+        use tower::ServiceExt;
+        let state = super::super::source_actor_test_state();
+        let admin = state
+            .store
+            .create_user("plex-list-admin", "fixture-hash", true)
+            .await
+            .expect("admin");
+        let token = "plex-list-login";
+        state
+            .store
+            .create_token(&plurx_core::auth::hash_token(token), admin.id, None)
+            .await
+            .expect("login");
+        let id = super::super::plex_import_test_fixture(&state, admin.id).await;
+        let request = axum::http::Request::builder()
+            .uri("/api/v1/sharing/imports")
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let response = super::super::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let value: Value = serde_json::from_slice(&body).expect("json");
+        let rows = value["imports"].as_array().expect("imports");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["import"]["id"], json!(id));
+        assert_eq!(rows[0]["import"]["kind"], json!("plex"));
+        assert_eq!(rows[0]["import"]["endpoints"], json!([]));
+        assert!(rows[0]["pairing_code"].is_null());
+    }
 }
