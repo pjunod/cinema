@@ -2835,6 +2835,23 @@ impl<'a> CompletedReconstructedOutputPlan<'a> {
 }
 
 impl ResolvedTranscode {
+    /// The private HDR10 picture splice uses the same proved decode and
+    /// rendition parameters. The incumbent produces its own soundtrack.
+    pub fn into_hdr10_splice_video(mut self) -> Option<Self> {
+        if self.output_contract.output_grade() != OutputGrade::Hdr10
+            || self.output_contract.output_codec() != "hevc"
+            || self.options.subtitle_burn.is_some()
+        {
+            return None;
+        }
+        self.options.input_has_audio = false;
+        self.options.audio = None;
+        self.options.audio_index = None;
+        self.options.audio_offset_ms = 0;
+        self.output_contract.audio_present = Some(false);
+        Some(self)
+    }
+
     /// Requested heap capacity retained by the immutable semantic plan,
     /// excluding the inline `ResolvedTranscode` value.
     pub fn requested_heap_bytes(&self) -> Option<usize> {

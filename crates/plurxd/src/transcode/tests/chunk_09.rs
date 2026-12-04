@@ -3120,6 +3120,7 @@ async fn graph_holding(
         source_frame_probe: None,
         preferences: Default::default(),
         destination: DvDestination::Profile81,
+        hdr10_splice_video: false,
         mode: DvProcessingMode::Fel,
         decode: crate::dv_segment::RendererDecode::Gpu,
         reconstruction_slot: slot,
