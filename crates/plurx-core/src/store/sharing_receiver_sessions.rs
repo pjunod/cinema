@@ -2103,23 +2103,34 @@ mod tests {
                     )])
                     .await
                     .expect("remove fixture");
+                // The SQL Cinema's writer issues is pinned: the writer core
+                // is shared with Plex and Cinema's text must not move.
+                let recorder = crate::store::sharing_receiver_progress::SqlRecorder::new(&store);
                 assert_eq!(
-                    store
+                    recorder
                         .save_receiver_progress(&current, &progress)
                         .await
                         .expect("ordered progress"),
                     ReceiverProgressOutcome::Applied
+                );
+                crate::store::cinema_goldens::assert_receiver_progress_sql(
+                    "applied",
+                    &recorder.take(),
                 );
                 let before = store
                     .sharing_read(history, vec![])
                     .await
                     .expect("accepted private history");
                 assert_eq!(
-                    store
+                    recorder
                         .save_receiver_progress(&current, &progress)
                         .await
                         .expect("duplicate"),
                     ReceiverProgressOutcome::Replay
+                );
+                crate::store::cinema_goldens::assert_receiver_progress_sql(
+                    "replay",
+                    &recorder.take(),
                 );
                 assert_eq!(
                     store

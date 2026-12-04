@@ -1147,7 +1147,7 @@ mod forwarding {
         VIEWER.parse().expect("viewer")
     }
 
-    async fn route(h: &Harness, session: Uuid) -> MediaSessionRoute {
+    pub(super) async fn route(h: &Harness, session: Uuid) -> MediaSessionRoute {
         read_media_session_route(
             &*h.state().store,
             RouteReadSite::Verdict,
@@ -1437,7 +1437,7 @@ mod forwarding {
 
     /// This node becomes the edge: it holds no session for the route, whose
     /// owner is a node it cannot reach.
-    async fn owned_elsewhere(h: &Harness, session: Uuid, route: &MediaSessionRoute) {
+    pub(super) async fn owned_elsewhere(h: &Harness, session: Uuid, route: &MediaSessionRoute) {
         h.state().sharing.plex_sessions.remove(session);
         rusqlite::Connection::open(h.receiver.path())
             .expect("writer")
@@ -2125,5 +2125,320 @@ mod successors {
             held.viewer.forwarded().map(|ip| ip.to_string()).as_deref(),
             Some(VIEWER)
         );
+    }
+}
+
+/// Progress beats and the timeline position (playback §6 "T4a"), through the
+/// public router against the fake Plex server.
+mod progress {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::playback_control::PROTOCOL_V1;
+
+    const CLIENT: &str = "0b7e5c1a-2f3d-4e5f-8a6b-7c8d9e0f1a2b";
+
+    /// A started session: its Start answer and bearer session id.
+    async fn started(h: &Harness, player: &str) -> (Value, Uuid) {
+        let (status, answer, code) = h.start(VIEWER, &start_request(player)).await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+        let session = session_of(&answer);
+        (answer, session)
+    }
+
+    fn progress_uri(h: &Harness, item: &str) -> String {
+        format!("/api/v1/shared/imports/{}/items/{item}/progress", h.import)
+    }
+
+    /// One beat through the public route: status, body and error code.
+    async fn beat(
+        h: &Harness,
+        item: &str,
+        session: Uuid,
+        sequence: i64,
+        position_ms: i64,
+    ) -> (StatusCode, Value, Option<&'static str>) {
+        let body = json!({"session_id": session, "sequence": sequence,
+                          "position_ms": position_ms, "duration_ms": 120_000, "watched": false});
+        let (status, _, bytes, code) = h
+            .call(
+                Method::POST,
+                &progress_uri(h, item),
+                VIEWER,
+                &[(header::CONTENT_TYPE.as_str(), "application/json")],
+                Some(&body),
+            )
+            .await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            code,
+        )
+    }
+
+    /// One control exchange where the client is at `position_ms`, playing at
+    /// `rate` under `demand`.
+    async fn control(
+        h: &Harness,
+        answer: &Value,
+        sequence: u64,
+        position_ms: i64,
+        rate: f64,
+        demand: &str,
+    ) -> StatusCode {
+        let body = json!({
+            "protocol": PROTOCOL_V1,
+            "generation": answer["control"]["generation"],
+            "control_epoch": answer["control"]["control_epoch"],
+            "client_instance_id": CLIENT,
+            "sequence": sequence, "demand": demand,
+            "position_ms": position_ms, "buffered_from_ms": position_ms,
+            "buffered_through_ms": position_ms + 4000,
+            "playback_rate": rate, "render_state": "rendering", "seek_target_ms": null,
+            "observed_download_bps": null,
+            "selection": {"quality": {"mode": "manual", "height": 720}, "audio_track": 1,
+                          "subtitle": {"mode": "off", "track": null}, "audio_offset_ms": 0,
+                          "codec": "auto", "dynamic_range": "auto"},
+            "capabilities": {"platform": "web", "max_height": 2160, "codecs": ["h264"],
+                             "dynamic_ranges": ["sdr"], "dual_player_preparation": false},
+            "observation": null, "acknowledgement": null,
+            "supported_actions": [], "intent": null
+        });
+        let session = session_of(answer);
+        let (status, _, bytes, _) = h
+            .call(
+                Method::POST,
+                &format!("/api/v1/hls/{session}/control"),
+                VIEWER,
+                &[(header::CONTENT_TYPE.as_str(), "application/json")],
+                Some(&body),
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        status
+    }
+
+    /// The timeline reports Plex saw from the `from`th on: state and time.
+    fn timelines_since(h: &Harness, from: usize) -> Vec<(String, i64)> {
+        h.pms.asked("/:/timeline")[from..]
+            .iter()
+            .map(|uri| {
+                let query: HashMap<&str, &str> = uri
+                    .split_once('?')
+                    .map_or("", |(_, q)| q)
+                    .split('&')
+                    .filter_map(|pair| pair.split_once('='))
+                    .collect();
+                (
+                    query
+                        .get("state")
+                        .map(|s| (*s).to_owned())
+                        .unwrap_or_default(),
+                    query.get("time").and_then(|t| t.parse().ok()).unwrap_or(-1),
+                )
+            })
+            .collect()
+    }
+
+    /// One timeline report as of `now`: what Plex was told.
+    async fn report(h: &Harness, session: Uuid, now: Instant) -> (String, i64) {
+        let held = h
+            .state()
+            .sharing
+            .plex_sessions
+            .get(session)
+            .expect("registered");
+        let from = h.pms.asked("/:/timeline").len();
+        held.report_at(now).await;
+        timelines_since(h, from).pop().expect("a timeline report")
+    }
+
+    async fn status_of(h: &Harness, session: Uuid) -> Value {
+        let (status, _, body, _) = h
+            .call(
+                Method::GET,
+                &format!("/api/v1/hls/{session}/status"),
+                VIEWER,
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        serde_json::from_slice(&body).expect("status")
+    }
+
+    #[tokio::test]
+    async fn a_beat_on_a_live_plex_session_is_history_and_the_next_timeline_carries_it() {
+        let h = harness().await;
+        let (_, session) = started(&h, "tv-progress").await;
+        // Before any report, Plex hears the segment estimate, as before.
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("playing".into(), 0)
+        );
+
+        let (status, body, code) = beat(&h, "1", session, 1, 12_000).await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {body}");
+        assert_eq!(body, json!({"sequence": 1}));
+        let user = h
+            .state()
+            .sharing
+            .plex_sessions
+            .get(session)
+            .expect("registered")
+            .user_id();
+        let watch = h
+            .state()
+            .store
+            .remote_watch(
+                h.import,
+                SourceId::parse("1").expect("library"),
+                SourceId::parse("1").expect("item"),
+                user,
+            )
+            .await
+            .expect("history")
+            .expect("written");
+        assert_eq!((watch.sequence, watch.position_ms), (1, 12_000));
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("playing".into(), 12_000)
+        );
+        // The status reports where the viewer is; what it fetched stays the
+        // segment estimate.
+        let status = status_of(&h, session).await;
+        assert_eq!(status["status"]["reported_position_ms"], json!(12_000));
+        assert_eq!(status["status"]["fetched_end_ms"], json!(0));
+
+        // Cinema's ordering: replay, stale and conflict.
+        let (status, _, _) = beat(&h, "1", session, 1, 12_000).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body, _) = beat(&h, "1", session, 0, 11_000).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"code": "sharing_progress_stale", "current_sequence": 1})
+        );
+        let (status, body, _) = beat(&h, "1", session, 1, 13_000).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body,
+            json!({"code": "sharing_progress_conflict", "current_sequence": 1})
+        );
+        // Neither moved the reported position.
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("playing".into(), 12_000)
+        );
+
+        // A beat naming another session, or another item, is not bound.
+        let (status, _, code) = beat(&h, "1", Uuid::new_v4(), 2, 14_000).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, Some("sharing_progress_session_binding_unavailable"));
+        let (status, _, code) = beat(&h, "2", session, 2, 14_000).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, Some("sharing_progress_session_binding_unavailable"));
+        assert_eq!(
+            h.state()
+                .store
+                .remote_watch(
+                    h.import,
+                    SourceId::parse("1").expect("library"),
+                    SourceId::parse("1").expect("item"),
+                    user,
+                )
+                .await
+                .expect("history")
+                .map(|w| w.sequence),
+            Some(1)
+        );
+
+        // End: the stopped timeline leaves Plex at the last reported
+        // position.
+        let (status, _, _) = beat(&h, "1", session, 2, 42_000).await;
+        assert_eq!(status, StatusCode::OK);
+        let from = h.pms.asked("/:/timeline").len();
+        let base = format!("/api/v1/hls/{session}");
+        assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
+        h.settled().await;
+        assert!(
+            timelines_since(&h, from).contains(&("stopped".into(), 42_000)),
+            "{:?}",
+            timelines_since(&h, from)
+        );
+        // An ended session binds no beat.
+        let (status, _, code) = beat(&h, "1", session, 3, 43_000).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, Some("sharing_progress_session_binding_unavailable"));
+    }
+
+    #[tokio::test]
+    async fn a_paused_or_silent_viewer_is_reported_paused_where_it_is() {
+        let h = harness().await;
+        let (answer, session) = started(&h, "tv-paused").await;
+        let now = Instant::now();
+        // Rate 0 (valid only under `hold`): paused at the control position.
+        control(&h, &answer, 1, 5_000, 0.0, "hold").await;
+        assert_eq!(report(&h, session, now).await, ("paused".into(), 5_000));
+        // Playing again.
+        control(&h, &answer, 2, 6_000, 1.0, "active").await;
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("playing".into(), 6_000)
+        );
+        // A hold demand at a nonzero rate is paused too.
+        control(&h, &answer, 3, 7_000, 1.0, "hold").await;
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("paused".into(), 7_000)
+        );
+        // A beat moves the position and keeps the last rate.
+        control(&h, &answer, 4, 8_000, 1.0, "active").await;
+        let (status, _, _) = beat(&h, "1", session, 1, 9_000).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("playing".into(), 9_000)
+        );
+        // A viewer silent for longer than the stale bound is paused there.
+        let later = Instant::now() + REPORT_STALE + Duration::from_secs(1);
+        assert_eq!(report(&h, session, later).await, ("paused".into(), 9_000));
+        let base = format!("/api/v1/hls/{session}");
+        assert_eq!(h.release(&base).await, StatusCode::NO_CONTENT);
+        h.settled().await;
+    }
+
+    #[tokio::test]
+    async fn a_beat_at_a_node_that_does_not_own_the_plex_session_answers_503() {
+        let h = harness().await;
+        let (_, session) = started(&h, "tv-elsewhere").await;
+        let route = super::forwarding::route(&h, session).await;
+        super::forwarding::owned_elsewhere(&h, session, &route).await;
+        let (status, _, code) = beat(&h, "1", session, 1, 1_000).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code, Some("sharing_progress_session_binding_unavailable"));
+        let user = h
+            .state()
+            .store
+            .get_user_by_username("plex-playback-viewer")
+            .await;
+        let user = user.expect("user").expect("present").id;
+        assert!(h
+            .state()
+            .store
+            .remote_watch(
+                h.import,
+                SourceId::parse("1").expect("library"),
+                SourceId::parse("1").expect("item"),
+                user,
+            )
+            .await
+            .expect("history")
+            .is_none());
     }
 }

@@ -2332,32 +2332,32 @@ async fn viewer_progress(
     let beat = super::shared_receiver_playback::ReceiverProgressBeat::parse(&bytes)
         .map_err(|_| invalid())?;
     let session = uuid::Uuid::parse_str(&beat.session_id).map_err(|_| invalid())?;
-    let actor = state
-        .sharing
-        .receiver_starts
-        .by_session(session)
-        .ok_or_else(|| {
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sharing_progress_session_binding_unavailable",
-            )
-        })?;
-    let (outcome, current) = actor
-        .record_progress(
-            &state,
-            user.id,
-            &plurx_core::auth::hash_token(&token),
-            import_id(&import)?,
-            &source_id(&item)?,
-            &beat,
+    let unbound = || {
+        fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sharing_progress_session_binding_unavailable",
         )
-        .await
-        .map_err(|_| {
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "sharing_progress_session_binding_unavailable",
-            )
-        })?;
+    };
+    let login = plurx_core::auth::hash_token(&token);
+    let (import, item) = (import_id(&import)?, source_id(&item)?);
+    // A Plex session this node owns binds its own beats (playback §6
+    // "T4a"); both registries are node-local, so a beat that reaches a
+    // non-owner node answers 503 for either kind.
+    let (outcome, current) = if let Some(plex) = state.sharing.plex_sessions.get(session) {
+        plex.record_progress(&state, user.id, &login, import, &item, &beat)
+            .await
+            .map_err(|()| unbound())?
+    } else {
+        let actor = state
+            .sharing
+            .receiver_starts
+            .by_session(session)
+            .ok_or_else(unbound)?;
+        actor
+            .record_progress(&state, user.id, &login, import, &item, &beat)
+            .await
+            .map_err(|_| unbound())?
+    };
     use plurx_core::sharing_receiver_progress::ReceiverProgressOutcome;
     let (status, value) = match outcome {
         ReceiverProgressOutcome::Applied | ReceiverProgressOutcome::Replay => {

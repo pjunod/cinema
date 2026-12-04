@@ -219,6 +219,27 @@ pub struct PlexSessionOwner {
     pub now_ms: i64,
 }
 
+/// One progress beat on a live Plex session (plan §8, playback §6 "T4a"):
+/// ordered into Cinema's per-viewer `sharing_watch` by the writer Cinema's
+/// receiver sessions use, under the Plex session's own authority.
+#[derive(Clone, Debug)]
+pub struct PlexProgress {
+    /// The exact route owner the beat reached.
+    pub owner: PlexSessionOwner,
+    /// The bearer session id the route serves.
+    pub session_id: Uuid,
+    /// What Plex chose and the published Start answer: the beat lands only
+    /// on that published, `active` session.
+    pub delivery: PlexDelivery,
+    pub response_json: String,
+    /// The Plex item the session plays.
+    pub rating_key: String,
+    pub sequence: i64,
+    pub position_ms: i64,
+    pub duration_ms: Option<i64>,
+    pub watched: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlexSessionRenewal {
     pub owner: PlexSessionOwner,

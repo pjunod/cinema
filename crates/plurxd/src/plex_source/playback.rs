@@ -34,9 +34,10 @@ use plurx_core::playback_principal::PlaybackPrincipal;
 use plurx_core::sharing::{Assignment, StoredImport};
 use plurx_core::sharing_file_locators::FileLocatorReference;
 use plurx_core::sharing_plex_sessions::{
-    PlexDelivery, PlexEndSettled, PlexProducerKind, PlexSessionIntent, PlexSessionOwner,
-    PlexSessionRenewal, PlexSessionRow, PlexSessionWrite, PlexSourceRecipe,
+    PlexDelivery, PlexEndSettled, PlexProducerKind, PlexProgress, PlexSessionIntent,
+    PlexSessionOwner, PlexSessionRenewal, PlexSessionRow, PlexSessionWrite, PlexSourceRecipe,
 };
+use plurx_core::sharing_receiver_progress::ReceiverProgressOutcome;
 use plurx_core::store::sharing_catalogue::ReceiverCatalogueScope;
 use plurx_plex::playback::{
     DecisionOutcome, Delivery, PlaybackParams, SessionWire, SubtitleChoice, TimelineState,
@@ -76,6 +77,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_millis(VOD_LEASE_TIMEOUT_MS as u64
 /// How long a Start waits for the session it supersedes to be stopped and
 /// settled before it asks for its own slot; an unsettled one still counts.
 const SUPERSEDE_WAIT: Duration = Duration::from_secs(10);
+/// A viewer position older than this is reported to Plex as paused there:
+/// the client stopped reporting, so it is not known to be playing, and a
+/// paused timeline still keeps the transcode alive (F14).
+pub(crate) const REPORT_STALE: Duration = Duration::from_secs(30);
 
 fn refusal(status: StatusCode, code: &'static str, message: &'static str) -> ApiError {
     ApiError::typed(status, code, message)
@@ -617,6 +622,7 @@ pub(super) async fn launch(
             ending: None,
             highest_segment: None,
             delivered_bytes: 0,
+            reported: None,
             control: None,
             last_activity: Instant::now(),
             open_bodies: 0,
@@ -671,6 +677,20 @@ pub(crate) struct Served {
     /// The published Start answer: what an offer of this session as a
     /// successor names (session, playlist, control bootstrap).
     pub(crate) start: StartResponse,
+    /// The same answer as stored, and what Plex chose: a progress beat is
+    /// written only under this exact published session.
+    pub(crate) response_json: String,
+    pub(crate) delivery: PlexDelivery,
+}
+
+/// Where the viewer last said it is (playback §6 "T4a"): an accepted
+/// control exchange or an applied beat.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reported {
+    pub(crate) position_ms: i64,
+    /// Playback rate 0 or a `hold` demand.
+    pub(crate) paused: bool,
+    pub(crate) at: Instant,
 }
 
 struct Live {
@@ -681,6 +701,10 @@ struct Live {
     ending: Option<&'static str>,
     highest_segment: Option<u32>,
     delivered_bytes: i64,
+    /// The viewer's own last report; the timeline, the status and End's
+    /// stopped timeline carry it. The segment estimate stands in only
+    /// before the first report.
+    reported: Option<Reported>,
     /// The control fence: the client instance and its highest sequence.
     control: Option<(String, u64)>,
     /// When a request last reached this session, and how many response
@@ -847,6 +871,10 @@ impl PlexSession {
                 return Err(unavailable());
             }
         };
+        let delivery = match decision.delivery {
+            Delivery::DirectPlay => PlexDelivery::Direct,
+            Delivery::DirectStream | Delivery::Transcode => PlexDelivery::Transcode,
+        };
         let served = Served {
             duration_ms: index.duration_ms(),
             index,
@@ -865,10 +893,8 @@ impl PlexSession {
                 dynamic_range: None,
             },
             start,
-        };
-        let delivery = match decision.delivery {
-            Delivery::DirectPlay => PlexDelivery::Direct,
-            Delivery::DirectStream | Delivery::Transcode => PlexDelivery::Transcode,
+            response_json: answer.clone(),
+            delivery,
         };
         // A session asked to end while it started (superseded) is not
         // published: it ends through the ordinary End.
@@ -1096,8 +1122,9 @@ impl PlexSession {
         live.delivered_bytes = live.delivered_bytes.saturating_add(bytes);
     }
 
-    /// The viewer's position, estimated from the segments served.
-    pub(crate) fn position_ms(&self) -> i64 {
+    /// How far the viewer has fetched, estimated from the segments served:
+    /// the status's `fetched_end_ms` and control's `fetched_through_ms`.
+    pub(crate) fn fetched_ms(&self) -> i64 {
         let Some(served) = self.served() else {
             return 0;
         };
@@ -1106,6 +1133,50 @@ impl PlexSession {
         highest.map_or(0, |n| {
             (i64::from(n) * served.duration_ms / segments).min(served.duration_ms)
         })
+    }
+
+    /// The viewer reported `position_ms` at `now`. `paused` is `None` for
+    /// a beat, which says nothing about the rate: the last control's stays.
+    pub(crate) fn report_position(&self, position_ms: i64, paused: Option<bool>, now: Instant) {
+        let mut live = self.live.lock().expect("plex session");
+        let paused = paused.unwrap_or_else(|| live.reported.is_some_and(|r| r.paused));
+        live.reported = Some(Reported {
+            position_ms: position_ms.max(0),
+            paused,
+            at: now,
+        });
+    }
+
+    /// What this session tells Plex at `now`: the last reported position,
+    /// paused when the viewer paused or stopped reporting more than
+    /// [`REPORT_STALE`] ago; before any report, playing at the segment
+    /// estimate.
+    pub(crate) fn own_position(&self, now: Instant) -> (TimelineState, i64) {
+        let duration = self.served().map_or(i64::MAX, |served| served.duration_ms);
+        let reported = self.live.lock().expect("plex session").reported;
+        match reported {
+            Some(r) => (
+                if r.paused || now.saturating_duration_since(r.at) > REPORT_STALE {
+                    TimelineState::Paused
+                } else {
+                    TimelineState::Playing
+                },
+                r.position_ms.min(duration),
+            ),
+            None => (TimelineState::Playing, self.fetched_ms()),
+        }
+    }
+
+    /// What Plex hears from this session at `now`. An uncommitted successor
+    /// is not what the viewer watches: it is paused where its predecessor
+    /// is (`None` once the predecessor is gone).
+    pub(crate) fn plex_position(&self, now: Instant) -> Option<(TimelineState, i64)> {
+        match self.uncommitted_predecessor() {
+            Some(predecessor) => {
+                predecessor.map(|p| (TimelineState::Paused, p.own_position(now).1))
+            }
+            None => Some(self.own_position(now)),
+        }
     }
 
     pub(crate) fn delivered_bytes(&self) -> i64 {
@@ -1196,6 +1267,82 @@ impl PlexSession {
         }
     }
 
+    /// A progress beat (plan §8, playback §6 "T4a"), under exactly the
+    /// conditions Cinema's receiver applies: the beat's login, user, import
+    /// and item are the session's, it names this session, the Start is
+    /// published, the session is still serving and is what the viewer
+    /// watches (not an uncommitted successor). The write goes through
+    /// Cinema's ordered writer under the Plex authority, proven afresh.
+    /// `Err` answers `503 sharing_progress_session_binding_unavailable`; a
+    /// stale or conflicting beat carries the current sequence. A beat is
+    /// no idle activity, as in Cinema.
+    pub(crate) async fn record_progress(
+        &self,
+        state: &AppState,
+        user_id: i64,
+        login_hash: &str,
+        import: Uuid,
+        item: &plurx_core::sharing::SourceId,
+        beat: &crate::http::shared_receiver_playback::ReceiverProgressBeat,
+    ) -> Result<(ReceiverProgressOutcome, Option<i64>), ()> {
+        let reference = &self.intent.recipe.reference;
+        if self.intent.user_id != user_id
+            || self.intent.login_hash != login_hash
+            || reference.import_id != import
+            || &reference.item_id != item
+            || self.awaiting_commit()
+            || self.session_id.to_string() != beat.session_id
+        {
+            return Err(());
+        }
+        let Some(served) = self.served() else {
+            return Err(());
+        };
+        if !self.serving(clock_ms()) {
+            return Err(());
+        }
+        let authority = state
+            .store
+            .prepare_plex_session_authority(self.intent.clone())
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let members = PlexReader::plex_members(state).await.map_err(|_| ())?;
+        let outcome = state
+            .store
+            .save_plex_progress(
+                &authority,
+                &PlexProgress {
+                    owner: self.owner(),
+                    session_id: self.session_id,
+                    delivery: served.delivery,
+                    response_json: served.response_json.clone(),
+                    rating_key: self.rating_key.clone(),
+                    sequence: beat.sequence,
+                    position_ms: beat.position_ms,
+                    duration_ms: beat.duration_ms,
+                    watched: beat.watched,
+                },
+                members.as_ref(),
+            )
+            .await
+            .map_err(|_| ())?;
+        let current = match outcome {
+            ReceiverProgressOutcome::Applied | ReceiverProgressOutcome::Replay => {
+                self.report_position(beat.position_ms, None, Instant::now());
+                None
+            }
+            ReceiverProgressOutcome::Stale | ReceiverProgressOutcome::Conflict => state
+                .store
+                .remote_watch(import, reference.library_id.clone(), item.clone(), user_id)
+                .await
+                .map_err(|_| ())?
+                .map(|watch| watch.sequence),
+            ReceiverProgressOutcome::Refused => None,
+        };
+        Ok((outcome, current))
+    }
+
     /// A renewal that could not be decided: the session goes on until its
     /// lease runs out.
     fn transient(&self) -> Result<(), &'static str> {
@@ -1209,18 +1356,17 @@ impl PlexSession {
     /// The viewer's progress on Plex's timeline, which keeps the transcode
     /// alive (F11). A failed report changes nothing.
     async fn report(&self) {
+        self.report_at(Instant::now()).await;
+    }
+
+    /// The timeline report as of `now` (playback §6 "T4a").
+    pub(crate) async fn report_at(&self, now: Instant) {
         let Some(served) = self.served() else {
             return;
         };
-        // An uncommitted successor is not what the viewer watches: Plex sees
-        // it paused where the predecessor is.
-        let (state, position) = match self.uncommitted_predecessor() {
-            Some(predecessor) => (
-                TimelineState::Paused,
-                predecessor.map_or(0, |p| p.position_ms()),
-            ),
-            None => (TimelineState::Playing, self.position_ms()),
-        };
+        let (state, position) = self
+            .plex_position(now)
+            .unwrap_or((TimelineState::Paused, 0));
         if let Err(error) = self
             .client
             .timeline(
@@ -1263,10 +1409,14 @@ impl PlexSession {
         // A successor the client never committed to ends with it.
         self.withdraw_successor();
         self.retire(state, route_reason(reason)).await;
-        let position = self.served().map(|served| LastPosition {
-            rating_key: self.rating_key.clone(),
-            time_ms: self.position_ms(),
-            duration_ms: served.duration_ms,
+        // The stopped timeline leaves Plex's viewOffset where the viewer
+        // last was.
+        let position = self.served().and_then(|served| {
+            Some(LastPosition {
+                rating_key: self.rating_key.clone(),
+                time_ms: self.plex_position(Instant::now())?.1,
+                duration_ms: served.duration_ms,
+            })
         });
         let lease = self.lease_expires_at_ms();
         let mut attempt = 0;

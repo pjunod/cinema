@@ -18,6 +18,7 @@ T3b measurements changed. The review itself is logged in
 | T3b-2b | Cluster forwarding of Plex media and control to the owner node, carrying the viewer address |
 | T3b-3c | Make-before-break successors for HLS (§5.2). Needs no capture; built first |
 | T3b-3b | Sidecar text subtitles (§5.4). The whole-track route needs capture T0-S1, and native HLS renditions also need T0-S2. SRT→WebVTT conversion and the rendition playlist generator can be built before them |
+| T4a | Progress binding and the timeline position (§6). Needs no capture |
 | T3b-3a | Direct play, a range proxy (§5.3). Needs captures T0-D1 and T0-D2. The capture-independent parts (proposal, decided part key and size, range planner, chunking, the forwarded Direct operation, the split budget, client decoders) may be built first, but every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF) |
 
 ## 2. Measurements (T0 server, 2026-12-04, PMS 1.43.6)
@@ -90,7 +91,7 @@ T3b measurements changed. The review itself is logged in
   - A segment request is served only for `n` below the listed count. Otherwise 404, with no Plex call.
 - **Status.**
   - The six-key envelope carries the Start reference (import, item, file, revision).
-  - Progress comes from segments served, not `/transcode/sessions`.
+  - `fetched_end_ms` comes from segments served, not `/transcode/sessions`; `reported_position_ms` is the viewer's own position (§6).
 - **Control.**
   - `ControlResponseV1` answers `action: none`.
   - Selection changes answer `action: none` with `delivery.preparation: "none"`, the declined-successor answer, so the client makes a fresh Start. A client that can hold a prepared successor is instead staged and offered one, as Cinema offers it (§5.2).
@@ -164,7 +165,7 @@ The wire is Cinema's shared successor wire (`http/shared_receiver_successor.rs`)
 1. Bytes go through `media::serve` (`still_admits`, `serving`) for local and forwarded requests alike. Revocation is bounded by one renew interval plus one 16 MiB chunk.
 2. A Plex 403 mid-body aborts the body. The session ends with a recorded reason, and later requests answer that reason, not a bare 404.
 3. A part 403 gets a neutral final code unless T0-D2 shows a distinguishable body. It never reaches the client as 401 or 403, is never retried, and is never moved to HLS by Cinema.
-4. The timeline's state comes from byte activity, with a fixed position that cannot scrobble; T0-D1 measures its effect on `viewOffset`. The real position comes with T4.
+4. The timeline's state comes from byte activity, with a fixed position that cannot scrobble; T0-D1 measures its effect on `viewOffset`. The real position comes with T4 (§6 gives it to HLS sessions).
 5. The container comes from the catalogue's `Media.container`, and the part key's extension must agree.
 6. A Plex decision that names a different Media or Part is refused (multi-version test).
 7. A direct ask that Plex answers with 1001 (a transcode) answers `422 sharing_plex_direct_unavailable`; clients decide again with `force=transcode`.
@@ -183,3 +184,25 @@ Every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF)
 ### 5.5 Provisional constants
 
 The 16 MiB chunk and the 4 open bodies per session are provisional; revisit them at T6. They are not security bounds.
+
+## 6. T4a: progress binding and the timeline position
+
+Reviewed with the T4 design (Fable, 2026-12-04, amendment 1). Plan §8 holds: Cinema's per-viewer shared history (`sharing_watch`) stays authoritative; nothing Plex holds is read back.
+
+- **Beats.** `POST /shared/imports/{import}/items/{item}/progress` looks a beat's `session_id` up among the Plex sessions this node owns before Cinema's receiver sessions. A Plex session records it under exactly Cinema's conditions, otherwise `503 sharing_progress_session_binding_unavailable`:
+  - the beat's login, user, import and item are the session's (a committed successor's intent carries its triggering login, §5.2), and its `session_id` is the session's own;
+  - the Start is published and the session still serves (not ending, no refused renewal, inside its lease);
+  - the session is what the viewer watches: an uncommitted successor binds nothing, and beats keep naming the predecessor until the commit.
+
+  Answers are Cinema's: 200 `{sequence}` for applied and replayed beats, 409 `sharing_progress_stale` or `sharing_progress_conflict` with `current_sequence`. A beat is no idle activity, as in Cinema.
+- **One writer.** Cinema's `save_receiver_progress` and Plex's `save_plex_progress` are the same ordered writer, parameterised by the session kind's fresh values, live-session predicate, refusing assertion and library. The bounded preimage read, the sequence order, the library-conflict rule, the outcomes and the transaction's before/after proofs are shared. Cinema passes its own strings, and its SQL is pinned byte for byte (`store::cinema_goldens`).
+- **Plex authority.** The Plex write is guarded by the full Plex authority (login, policy, scope, the Plex switch and kind pin), the exact published owner (the route active under its node, epoch and lease; the request resolved with the published answer; the Plex row `active` with Plex's delivery), the bearer session, the job lease fence, the playback pointer, the played item and the `plex_source_v1` floor. A retired route, a moved owner or epoch, a switched-off source or a lapsed authority refuses, and writes nothing.
+- **Non-owner node.** The session registry is node-local, so a beat that reaches another node answers 503, exactly as a Cinema beat does. Forwarding beats for both kinds over the control hop is a shared follow-up.
+- **Timeline position.** Each session keeps the viewer's last report: an accepted control exchange (`seek_target_ms` or else `position_ms`; paused when `playback_rate` is 0 or the demand is `hold`) or an applied or replayed beat (its position; the last control's rate stays). Every 10 s Plex is told:
+  - that position, `playing`, or `paused` when the viewer paused or the report is older than 30 s (a paused timeline still keeps the transcode alive, F14);
+  - before any report, `playing` at the segment estimate, as before.
+
+  The segment estimate used to be sent as `playing` always: it ran ahead of the viewer and could auto-scrobble the playing account early (F8).
+- **Status and End.** The status's `reported_position_ms` and End's stopped timeline (`LastPosition`) carry the same position, so Plex's `viewOffset` is left where the viewer was. `fetched_end_ms` and control's `fetched_through_ms` stay the segment estimate: they say how far the client fetched.
+- **Successors.** An uncommitted successor still reports only `paused` at its predecessor's position, and its stopped timeline carries that position (none once the predecessor is gone). A committed successor starts from its predecessor's last report unless it already has a newer one of its own.
+
