@@ -741,14 +741,79 @@ function activityReceiverProcessedHtml(rows,names){
   if(!rows.length)return '';
   return `<h2 class="section">Shared processing</h2>${rows.map(row=>`<div class="card"><b>${esc(row.title)}</b><div class="muted">${esc(row.reason)}</div><dl class="specs"><dt>Viewer</dt><dd>${esc(row.viewer)}</dd><dt>Source</dt><dd>${esc(row.source_name)} (${esc(row.source_server_id)})</dd><dt>Receiver node</dt><dd>${activityNodeCell(names,row.receiver_node_id)}</dd></dl>${ME?.is_admin?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(row.stop_id))})'>Stop</button>`:''}</div>`).join('')}`;
 }
+// The cluster path one stream took (CLUSTER-FEATURE-VISIBILITY.md, "Activity
+// roles"): the node the viewer talks to, how the work got placed, and the node
+// doing it. A peer older than those fields sends none of them, and its row
+// keeps the single "Serving node" it always had rather than a guessed path.
+const ACTIVITY_VIA_LABELS={local:"local",remote_placement:"remote placement",source_forward:"sharing forward",receiver_forward:"sharing forward",takeover:"taken over"};
+const ACTIVITY_PLACEMENT_OUTCOMES={placed:"placed",admission_refused:"refused",worker_failed:"worker failed",clock_skipped:"skipped, clock out of step",grant_refused:"grant refused"};
+function activityRoute(de){
+  if(!de||typeof de.via!=="string"||!de.worker_node_id)return null;
+  // A takeover successor does not know which node relays it; the path then
+  // starts at the worker and the detail names no viewer's node.
+  return {ingress:de.ingress_node_id||de.worker_node_id,ingressKnown:!!de.ingress_node_id,worker:de.worker_node_id,via:de.via,
+    from:de.predecessor_node_id||null,attempts:Array.isArray(de.placement_attempts)?de.placement_attempts:[]};
+}
+function activityViaLabel(route,names){
+  const label=Object.prototype.hasOwnProperty.call(ACTIVITY_VIA_LABELS,route.via)?ACTIVITY_VIA_LABELS[route.via]:"cluster path";
+  return route.via==="takeover"&&route.from?`${label} from ${nodeLabel(names,route.from)}`:label;
+}
+function activityHopsHtml(de,names){
+  const route=activityRoute(de);
+  if(!route)return "";
+  const node=(id,work)=>`<span class="activity-hop${work?" work":""}">${esc(nodeLabel(names,id))}</span>`;
+  const arrow=`<span class="activity-hop-arrow" aria-hidden="true">→</span>`;
+  const via=`<span class="activity-hop-via">${esc(activityViaLabel(route,names))}</span>`;
+  // One node when the work never left it, or when no viewer's node was
+  // reported (a takeover successor): the path is not guessed.
+  const hops=!route.ingressKnown||route.via==="local"&&route.ingress===route.worker
+    ?`${node(route.worker,true)}${arrow}${via}`
+    :`${node(route.ingress,false)}${arrow}${via}${arrow}${node(route.worker,true)}`;
+  return `<span class="activity-hops">${hops}</span>`;
+}
+function activityAttemptTime(unix){
+  const at=new Date(unix*1000);
+  return `${String(at.getHours()).padStart(2,"0")}:${String(at.getMinutes()).padStart(2,"0")}`;
+}
+function activityPlacementOutcome(outcome){
+  return Object.prototype.hasOwnProperty.call(ACTIVITY_PLACEMENT_OUTCOMES,outcome)
+    ?ACTIVITY_PLACEMENT_OUTCOMES[outcome]:String(outcome||"").replace(/_/g," ");
+}
+function activityAttemptText(attempt,route,names){
+  const outcome=activityPlacementOutcome(attempt.outcome);
+  return `${nodeLabel(names,route.ingress)} asked ${nodeLabel(names,attempt.node_id)}: ${outcome}${attempt.detail?`, ${attempt.detail}`:""}`;
+}
+// Why the coordinator settled on this worker: every node it asked before it,
+// with that node's own answer. Shown only when the attempts are known.
+function activityWhyWorker(route,names){
+  const refused=route.attempts.filter(attempt=>attempt.node_id!==route.worker||attempt.outcome!=="placed");
+  if(!refused.length)return "";
+  return refused.map(attempt=>`${nodeLabel(names,attempt.node_id)}: ${activityPlacementOutcome(attempt.outcome)}${attempt.detail?`, ${attempt.detail}`:""}.`).join(" ");
+}
+function activityRouteSpecsHtml(de,names){
+  const route=activityRoute(de);
+  if(!route)return `<dt>Serving node</dt><dd>${activityNodeCell(names,de.node_id||de.source_processed?.node_id)}</dd>`;
+  const relayed=route.ingress!==route.worker;
+  const via=activityViaLabel(route,names);
+  const why=activityWhyWorker(route,names);
+  return (route.ingressKnown?`<dt>Viewer’s node</dt><dd>${activityNodeCell(names,route.ingress)}<div class="muted">${relayed?"Accepted the request and relays the stream":"Accepted the request and serves it"}</div></dd>`:"")
+    +`<dt>Worker</dt><dd>${activityNodeCell(names,route.worker)}<div class="muted">Does the work (${esc(via)})</div></dd>`
+    +(why?`<dt>Why this worker</dt><dd>${esc(why)}</dd>`:"")
+    +(relayed?`<dt>Control</dt><dd>Quality and seek requests relay ${esc(nodeLabel(names,route.ingress))} → ${esc(nodeLabel(names,route.worker))}</dd>`:"");
+}
+function activityClusterEventsHtml(de,names){
+  const route=activityRoute(de);
+  if(!route||!route.attempts.length)return "";
+  return `<div class="activity-cluster-events"><b>Cluster events for this stream</b>${route.attempts.map(attempt=>`<span><span class="muted">${esc(activityAttemptTime(attempt.unix))}</span> ${esc(activityAttemptText(attempt,route,names))}</span>`).join("")}</div>`;
+}
 function activityWatchingHtml(deliveries,live,names,sessions,opened,localNode){
   const entries=deliveries.map(de=>({key:`delivery:${de.session_id||de.request_id||[de.node_id,de.item_id,de.started_unix].join(':')}`,title:de.title||'Untitled stream',subtitle:de.user||'Viewer unavailable',de}));
   for(const [index,row] of (live||[]).entries())entries.push({key:`live:${row.session_id||row.id||[row.owner_node_id,row.user,row.channel_number,index].join(':')}`,title:row.programme_title||row.channel_name||'Live television',subtitle:[row.user,row.channel_name].filter(Boolean).join(' · '),live:row});
   if(!entries.length)return '<div class="activity-idle">No viewers reported by the responding nodes.</div>';
   const selected=entries.find(e=>e.key===ACTIVITY_VIEWING_ID)||entries[0];ACTIVITY_VIEWING_ID=selected.key;
-  const cards=entries.map(e=>`<button class="activity-viewer ${selected===e?'selected':''}" data-activity-view="${esc(e.key)}" aria-pressed="${selected===e}" onclick='selectActivityViewing(${esc(JSON.stringify(e.key))})'><span class="activity-viewer-mark" aria-hidden="true">▶</span><span><strong>${esc(e.title)}</strong><small>${esc(e.subtitle)}</small></span><span class="activity-viewer-state">${e.live?'Live TV':esc(e.de.method?.replace(/_/g,' ')||'Watching')}</span></button>`).join('');
+  const cards=entries.map(e=>`<button class="activity-viewer ${selected===e?'selected':''}" data-activity-view="${esc(e.key)}" aria-pressed="${selected===e}" onclick='selectActivityViewing(${esc(JSON.stringify(e.key))})'><span class="activity-viewer-mark" aria-hidden="true">▶</span><span><strong>${esc(e.title)}</strong><small>${esc(e.subtitle)}</small></span><span class="activity-viewer-state">${e.live?'Live TV':esc(e.de.method?.replace(/_/g,' ')||'Watching')}${e.de?activityHopsHtml(e.de,names):''}</span></button>`).join('');
   const de=selected.de,row=selected.live;
-  const detail=de?`${de.item_id?`<a class="ghost sm" href="#/item/${de.item_id}">Title details</a>`:''}<dl class="specs"><dt>Viewer</dt><dd>${esc(de.user||'Unavailable')}</dd>${de.source_processed?`<dt>Grant</dt><dd>${esc(de.source_processed.grant)}</dd><dt>Why</dt><dd>${esc(de.source_processed.reason)}</dd>`:''}<dt>Serving node</dt><dd>${activityNodeCell(names,de.node_id||de.source_processed?.node_id)}</dd><dt>Started</dt><dd>${fmtAgo(de.started_unix)}</dd></dl>${activityStreamCell(de,sessions[de.session_id],opened)}${ME&&ME.is_admin&&(de.source_processed?.stop_id||de.session_id&&(!de.node_id||de.node_id===localNode))?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(de.source_processed?.stop_id||de.session_id))})'>Stop playback</button>`:''}`
+  const detail=de?`${de.item_id?`<a class="ghost sm" href="#/item/${de.item_id}">Title details</a>`:''}<dl class="specs"><dt>Viewer</dt><dd>${esc(de.user||'Unavailable')}</dd>${de.source_processed?`<dt>Grant</dt><dd>${esc(de.source_processed.grant)}</dd><dt>Why</dt><dd>${esc(de.source_processed.reason)}</dd>`:''}${activityRouteSpecsHtml(de,names)}<dt>Started</dt><dd>${fmtAgo(de.started_unix)}</dd></dl>${activityClusterEventsHtml(de,names)}${activityStreamCell(de,sessions[de.session_id],opened)}${ME&&ME.is_admin&&(de.source_processed?.stop_id||de.session_id&&(!de.node_id||de.node_id===localNode))?`<button class="ghost sm" onclick='stopSession(${esc(JSON.stringify(de.source_processed?.stop_id||de.session_id))})'>Stop playback</button>`:''}`
     :`<dl class="specs"><dt>Viewer</dt><dd>${esc(row.user||'Unavailable')}</dd><dt>Channel</dt><dd>${esc([row.channel_number,row.channel_name].filter(Boolean).join(' · '))}</dd><dt>Serving node</dt><dd>${activityNodeCell(names,row.owner_node_id)}</dd><dt>State</dt><dd>${esc(row.state||'Unavailable')}</dd><dt>Duration</dt><dd>${esc(Math.round((row.age_seconds||0)/60))} minutes</dd></dl><details><summary>Delivery details</summary><p>${esc(row.encoder||'Encoder unavailable')}${row.output_height?` · ${esc(row.output_height)}p`:''}</p></details><a class="ghost sm" href="#/live-tv">Open Live TV</a>`;
   return `<div class="activity-viewing"><div>${cards}</div><aside class="card activity-viewer-detail"><span class="watch-kicker">Watching</span><h2>${esc(selected.title)}</h2>${detail}</aside></div>`;
 }

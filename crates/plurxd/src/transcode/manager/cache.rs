@@ -1015,6 +1015,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover: None,
             first_slide_logged: AtomicBool::new(false),
         });

@@ -208,6 +208,7 @@ async fn a_session_measures_its_offset_from_the_origin_it_reached() {
         media_sequence: 2_000_000,
         discontinuity_sequence: 1,
         owner_epoch: 2,
+        predecessor_node_id: None,
     };
 
     // Asked to resume at 720.000s absolute — 600s past the row's origin —
@@ -256,6 +257,7 @@ async fn delete_reaches_a_taken_over_session_with_no_request_record() {
         media_sequence: 2_000_000,
         discontinuity_sequence: 1,
         owner_epoch: 2,
+        predecessor_node_id: None,
     });
     mgr.sessions
         .lock()
@@ -303,6 +305,7 @@ async fn delayed_epoch_one_start_abort_cannot_reap_an_epoch_two_successor() {
         media_sequence: 2_000_000,
         discontinuity_sequence: 1,
         owner_epoch: 2,
+        predecessor_node_id: None,
     });
     mgr.sessions
         .lock()
@@ -3071,5 +3074,43 @@ async fn stale_offline_source_admission_yields_without_failing_the_durable_packa
         mgr.dovi_proofs
             .verdict(&TranscodeManager::dovi_proof_key(&file)),
         None
+    );
+}
+
+/// The Activity page's cluster path comes from what the session recorded
+/// when it was created: unset is local, a remote START names its placer,
+/// and a takeover outranks both and names the owner it replaced.
+#[tokio::test]
+async fn session_placement_reports_how_the_session_reached_this_node() {
+    let dir = crate::test_tempdir().expect("tempdir");
+    let mut session = test_session(dir.path().join("session"));
+    assert_eq!(session.placement(), SessionPlacement::default());
+
+    session.placed_by.set("node-a".to_owned()).expect("first set");
+    assert!(
+        session.placed_by.set("node-c".to_owned()).is_err(),
+        "a replayed START cannot rename who placed the session"
+    );
+    assert_eq!(
+        session.placement(),
+        SessionPlacement {
+            placed_by_node_id: Some("node-a".to_owned()),
+            taken_over_from: None,
+        }
+    );
+
+    session.takeover = Some(SessionTakeoverStart {
+        provisional_session_id: "provisional-a".to_owned(),
+        incarnation_id: "incarnation-a".to_owned(),
+        origin_base_ms: 0,
+        frontier_offset_ms: 0,
+        media_sequence: 2_000_000,
+        discontinuity_sequence: 1,
+        owner_epoch: 2,
+        predecessor_node_id: Some("node-b".to_owned()),
+    });
+    assert_eq!(
+        session.placement().taken_over_from,
+        Some(Some("node-b".to_owned()))
     );
 }

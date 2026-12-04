@@ -4286,3 +4286,10 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
   margin: 0;
   accent-color: var(--accent);
 }
+/* Activity: the cluster path of one stream (viewer's node → via → worker). */
+.activity-hops{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:5px;margin-top:6px}
+.activity-hop{padding:1px 7px;border-radius:6px;border:1px solid var(--line);background:var(--panel2);color:var(--text);font-weight:600}
+.activity-hop.work{border-color:var(--accent);color:var(--text)}
+.activity-hop-via{padding:1px 7px;border-radius:999px;border:1px dashed var(--line);color:var(--muted)}
+.activity-hop-arrow{color:var(--muted)}
+.activity-cluster-events{display:flex;flex-direction:column;gap:6px;margin:14px 0;font-size:14px}
