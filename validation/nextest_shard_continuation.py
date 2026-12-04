@@ -151,8 +151,11 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
+# Re-reviewed after the AWS fan-out (#2194) landed on top of the move: the
+# relocated manifest also lists validation/fanout/** as harness, so every crate
+# key covers the fan-out executor, its image and the CI job's driver.
 RUST_INPUTS = 'validation/rust-unit-inputs.toml'
-RELOCATED_RUST_INPUTS_SHA256 = 'a6b61b8dee76d26077b4e3459044e6966214f24279452012125caf5c48e9036f'
+RELOCATED_RUST_INPUTS_SHA256 = 'b79d557ba12656ffd533e60061ee71190f59068eeaa42977946a95baa4218d5a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

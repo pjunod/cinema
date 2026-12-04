@@ -47,7 +47,7 @@ NEXTEST_VERSION = "0.9.151"
 NEXTEST_SHA256 = "1d4ce302b820c41f4b89c5fb9bce45f0f0c94882c1cf08fc360caf08be6e7df4"
 SCCACHE_VERSION = "0.20.1"   # mozilla/sccache release asset, x86_64 musl (Apache-2.0)
 SCCACHE_SHA256 = "c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9"
-# The workflow-wide environment of .github/workflows/rust-units.yml that tests depend on
+# The workflow-wide environment of .forgejo/workflows/rust-units.yml that tests depend on
 # (8 MiB test thread stacks: debug-build plurxd futures overflow the default 2 MiB).
 RUST_MIN_STACK = 8388608
 UBUNTU = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
