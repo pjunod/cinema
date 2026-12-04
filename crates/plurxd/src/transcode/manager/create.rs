@@ -91,7 +91,9 @@ fn may_prefer_browser_hdr10_split(
     snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
 ) -> bool {
     use plurx_core::{
-        playback::candidate::CandidateRoute, transcode::dv_processing::DvDestination,
+        playback::candidate::CandidateRoute,
+        scan::dv_title::{title_el_kind_from_probe, TitleElKind},
+        transcode::dv_processing::DvDestination,
     };
 
     let file = &snapshot.file;
@@ -122,6 +124,7 @@ fn may_prefer_browser_hdr10_split(
         && file.id == request.file_id
         && file.dolby_vision.profile == Some(7)
         && file.dolby_vision.el_present == Some(true)
+        && title_el_kind_from_probe(snapshot.probe_json.as_deref()) == Some(TitleElKind::Fel)
         && request.processed_upgrade_ask().is_some_and(|ask| {
             ask.route == CandidateRoute::Remux
                 && ask.grade == OutputGrade::Hdr10
