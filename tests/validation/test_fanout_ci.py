@@ -109,7 +109,7 @@ class WorkspaceTest(unittest.TestCase):
 
 class HarnessTest(unittest.TestCase):
     def test_the_executor_image_was_baked_from_the_workflow_image(self):
-        workflow = (ROOT / ".github" / "workflows" / "rust-units.yml").read_text()
+        workflow = (ROOT / ".forgejo" / "workflows" / "rust-units.yml").read_text()
         pinned = set(re.findall(r"noirr/plurx-ci@sha256:[0-9a-f]{64}", workflow))
         self.assertEqual(pinned, {driver.CI_IMAGE})
         image = json.loads(driver.IMAGE_FILE.read_text())
@@ -120,7 +120,7 @@ class HarnessTest(unittest.TestCase):
         self.assertIn('"validation/fanout/**"', (ROOT / "validation" / "rust-unit-inputs.toml").read_text())
 
     def test_only_a_plan_of_two_or_more_shards_fans_out(self):
-        workflow = (ROOT / ".github" / "workflows" / "rust-units.yml").read_text()
+        workflow = (ROOT / ".forgejo" / "workflows" / "rust-units.yml").read_text()
         self.assertIn("vars.RUST_UNITS_FANOUT == 'aws'", workflow)
         self.assertIn("python3 -m validation.fanout.ci", workflow)
 
