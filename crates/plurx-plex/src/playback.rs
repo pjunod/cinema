@@ -130,6 +130,32 @@ pub struct PlaybackParams {
 /// HLS shape every Cinema client plays (plan §7.3).
 const TRANSCODE_TARGET: &str = "add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264&audioCodec=aac)";
 
+/// The audio every Plex transcode Start asks for, fixed so a pre-session
+/// decision can state it: always encoded (never copied), AAC, at most these
+/// channels, sample rate and bit rate. Plex chooses the exact encoding
+/// within the limits.
+pub const TRANSCODE_AUDIO_CODEC: &str = "aac";
+pub const TRANSCODE_AUDIO_CHANNELS: u8 = 2;
+pub const TRANSCODE_AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const TRANSCODE_AUDIO_BITRATE_KBPS: u32 = 160;
+
+/// Plex client-profile limitations that hold the encoded audio to the
+/// values above.
+fn audio_limitations() -> String {
+    [
+        ("audio.channels", u32::from(TRANSCODE_AUDIO_CHANNELS)),
+        ("audio.samplingRate", TRANSCODE_AUDIO_SAMPLE_RATE),
+        ("audio.bitrate", TRANSCODE_AUDIO_BITRATE_KBPS),
+    ]
+    .iter()
+    .map(|(name, value)| {
+        format!(
+            "+add-limitation(scope=videoAudioCodec&scopeName={TRANSCODE_AUDIO_CODEC}&type=upperBound&name={name}&value={value})"
+        )
+    })
+    .collect()
+}
+
 impl PlaybackParams {
     fn query(&self, wire: &SessionWire) -> Result<Vec<(&'static str, String)>, PmsError> {
         if !valid_key(&self.rating_key)
@@ -144,6 +170,7 @@ impl PlaybackParams {
             return Err(PmsError::Protocol("invalid playback parameters".into()));
         }
         let mut extra = TRANSCODE_TARGET.to_owned();
+        extra.push_str(&audio_limitations());
         if let Some(profile) = &self.direct_play {
             if !profile.valid() {
                 return Err(PmsError::Protocol("invalid direct-play profile".into()));
@@ -171,7 +198,8 @@ impl PlaybackParams {
             ("fastSeek", "1".into()),
             ("directPlay", flag(self.direct_play.is_some())),
             ("directStream", flag(self.direct_stream)),
-            ("directStreamAudio", "1".into()),
+            // Audio is always encoded to the fixed shape above.
+            ("directStreamAudio", "0".into()),
             (
                 "videoResolution",
                 format!("{}x{}", self.max_width, self.max_height),
@@ -837,6 +865,27 @@ mod tests {
         assert!(q.contains(&("offset", "0".into())));
         assert!(q.contains(&("directPlay", "0".into())));
         assert!(!q.iter().any(|(k, _)| *k == "location"));
+        // The audio a decision states is the audio asked for: always
+        // encoded, AAC, held to the fixed limits.
+        assert!(q.contains(&("directStreamAudio", "0".into())));
+        let extra = &q
+            .iter()
+            .find(|(k, _)| *k == "X-Plex-Client-Profile-Extra")
+            .expect("profile")
+            .1;
+        assert!(extra.contains("audioCodec=aac"));
+        for limit in [
+            "name=audio.channels&value=2)",
+            "name=audio.samplingRate&value=48000)",
+            "name=audio.bitrate&value=160)",
+        ] {
+            assert!(
+                extra.contains(&format!(
+                    "add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&{limit}"
+                )),
+                "{extra}"
+            );
+        }
         p.direct_play = Some(DirectPlayProfile {
             container: "mkv".into(),
             video_codecs: vec!["h264".into()],

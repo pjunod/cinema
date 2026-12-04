@@ -251,6 +251,163 @@ impl DecodedDecision {
     }
 }
 
+/// What a Plex pre-session decision is built from: catalogue facts and the
+/// viewer's selection, never a transcoder (playback §4 "Decision").
+pub(crate) struct PlexTranscodeFacts {
+    /// Plex's part id, the file's canonical id.
+    pub(crate) file_id: i64,
+    pub(crate) file: plurx_core::sharing_catalogue_details::SourcePlayableFile,
+    /// The audio track the viewer asked for, which the Start will ask for.
+    pub(crate) requested_audio: Option<i64>,
+    /// The audio track that plays: the request's, or the file's default.
+    pub(crate) audio_index: Option<i64>,
+    /// The subtitle that plays, burned in.
+    pub(crate) subtitle_index: Option<i64>,
+    /// The rungs the Plex Start accepts as heights.
+    pub(crate) ladder: Vec<crate::transcode::Rung>,
+    /// The viewer asked for the original (`force=original`), which Plex
+    /// does not offer yet: the same transcode answers it.
+    pub(crate) original_requested: bool,
+}
+
+/// ASS/SSA and `mov_text` carry text, but Plex can only burn them; every
+/// other text codec is text a client can be handed.
+fn plex_text_subtitle(codec: &str) -> bool {
+    plurx_core::tracks::is_text_subtitle(codec)
+        && !matches!(
+            codec.to_ascii_lowercase().as_str(),
+            "ass" | "ssa" | "mov_text"
+        )
+}
+
+impl DecodedDecision {
+    /// The Plex decision, built as the closed engine decision and checked
+    /// exactly as a Source's is, so its shape cannot drift from Cinema's.
+    /// Plex transcodes to H.264 and AAC in MPEG-TS, SDR, with every
+    /// selected subtitle burned in: never `remux` (Apple and Android derive
+    /// a copy from any other method), never a native subtitle rendition.
+    pub(super) fn plex_transcode(
+        facts: &PlexTranscodeFacts,
+    ) -> Result<Self, SharingResourceUnsupported> {
+        use plurx_plex::playback::{
+            TRANSCODE_AUDIO_BITRATE_KBPS, TRANSCODE_AUDIO_CHANNELS, TRANSCODE_AUDIO_CODEC,
+            TRANSCODE_AUDIO_SAMPLE_RATE,
+        };
+        let file = &facts.file;
+        let sessions_url = format!("/api/v1/files/{}/hls/sessions", facts.file_id);
+        let decision = EngineDecision {
+            display_aware_auto_protocol: None,
+            quality_candidate_id: None,
+            // The Plex Start takes a height, never a candidate id: it
+            // accepts no candidate, so none is offered.
+            quality_candidates: None,
+            file_id: facts.file_id,
+            vod_indexed: false,
+            method: PlaybackMethod::Transcode,
+            reasons: std::iter::once(
+                "Plex transcodes this title to H.264 and AAC in MPEG-TS; direct play from Plex is not offered yet".to_owned(),
+            )
+            .chain(facts.original_requested.then(|| {
+                "The original is not offered from Plex yet: this plays at the source's height, and Plex copies H.264 video".to_owned()
+            }))
+            .collect(),
+            transcode_audio: true,
+            delivered_audio: AudioDelivery {
+                action: AudioAction::Encode {
+                    codec: TRANSCODE_AUDIO_CODEC.into(),
+                    channels: TRANSCODE_AUDIO_CHANNELS,
+                    layout: None,
+                    bitrate_kbps: TRANSCODE_AUDIO_BITRATE_KBPS,
+                    sample_rate: TRANSCODE_AUDIO_SAMPLE_RATE,
+                },
+                downmix: None,
+                reason: format!(
+                    "Every Plex Start asks Plex to encode the audio as {TRANSCODE_AUDIO_CODEC}, at most {TRANSCODE_AUDIO_CHANNELS} channels, {TRANSCODE_AUDIO_SAMPLE_RATE} Hz and {TRANSCODE_AUDIO_BITRATE_KBPS} kb/s; Plex chooses the exact encoding within those limits"
+                ),
+            },
+            preserve_dolby_vision: false,
+            convert_dolby_vision: false,
+            container: "mpegts".into(),
+            delivered_dynamic_range: "sdr".into(),
+            delivered_dolby_vision_profile: None,
+            play_url: sessions_url.clone(),
+            delivery: DeliveryPlan::Transcode {
+                sessions_url,
+                audio: facts.requested_audio,
+            },
+            source: SourceSummary {
+                container: file.container.clone(),
+                video_codec: file.video_codec.clone(),
+                video_profile: file.video_profile.clone(),
+                width: file.width,
+                height: file.height,
+                bit_depth: file.bit_depth,
+                hdr: file.hdr.clone(),
+                hdr_format: file.hdr_format.clone(),
+                dv_profile: file.dolby_vision.profile,
+                dv_el_present: file.dolby_vision.el_present,
+                bitrate: file.bitrate,
+                duration_ms: file.duration_ms,
+                frame_rate: None,
+            },
+            audio: file
+                .audio_streams
+                .iter()
+                .map(|track| AudioTrackDto {
+                    index: track.index,
+                    codec: track.codec.clone(),
+                    channels: track.channels,
+                    language: track.language.clone(),
+                    title: track.title.clone(),
+                    default: track.default,
+                })
+                .collect(),
+            subtitles: file
+                .subtitle_streams
+                .iter()
+                .map(|track| SubTrackDto {
+                    source: None,
+                    downloaded_subtitle_id: None,
+                    ai: false,
+                    index: track.index,
+                    codec: track.codec.clone(),
+                    language: track.language.clone(),
+                    title: track.title.clone(),
+                    default: track.default,
+                    forced: track.forced,
+                    text: plex_text_subtitle(&track.codec),
+                    native: false,
+                    overlay: None,
+                })
+                .collect(),
+            selection: Some(DecisionSelection {
+                audio_index: facts.audio_index,
+                subtitle_index: facts.subtitle_index,
+                subtitle_requires_burn_in: facts.subtitle_index.is_some(),
+                subtitle_burn_in_blocked_by_hdr: false,
+                subtitle_route: None,
+            }),
+            markers: Vec::new(),
+            // The Plex Start applies no audio offset.
+            audio_offset_ms: 0,
+            declared_offset_ms: None,
+            ladder: facts
+                .ladder
+                .iter()
+                .map(|rung| Rung {
+                    height: rung.height,
+                    total_kbps: rung.total_kbps,
+                    peak_kbps: rung.peak_kbps,
+                })
+                .collect(),
+            prior_kbps: None,
+            prefer_segmented: None,
+        };
+        let payload = serde_json::to_value(&decision).map_err(|_| SharingResourceUnsupported)?;
+        Self::parse(payload, facts.file_id)
+    }
+}
+
 /// Bound JSON heap shape while parsing the peer body, before a generic Value
 /// or the typed mirror can allocate an attacker-sized tree. Duplicate keys
 /// cannot change the accepted engine object through last-key-wins behavior.
@@ -339,6 +496,111 @@ pub(crate) fn bounded_decision_value<'de, D: serde::Deserializer<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plex_decision_is_a_closed_transcode_with_every_subtitle_burned() {
+        use plurx_core::sharing_catalogue_details::{
+            SourceAudioTrack, SourcePlayableFile, SourceSubtitleTrack,
+        };
+        let subtitle = |index, codec: &str| SourceSubtitleTrack {
+            index,
+            codec: codec.into(),
+            language: None,
+            title: None,
+            default: false,
+            forced: false,
+            hearing_impaired: false,
+        };
+        let mut file = SourcePlayableFile {
+            file_id: plurx_core::sharing::SourceId::parse("7").expect("id"),
+            revision: plurx_core::sharing_catalogue_details::FileRevision::parse(&"a".repeat(64))
+                .expect("revision"),
+            size: "1".into(),
+            duration_ms: Some(1000),
+            container: Some("mkv".into()),
+            video_codec: Some("hevc".into()),
+            video_codec_tag: None,
+            video_profile: None,
+            field_order: None,
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(10),
+            hdr: Some("hdr10".into()),
+            hdr_format: Some("HDR10".into()),
+            bitrate: Some(1000),
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            dolby_vision: plurx_core::sharing_catalogue_details::SourceDolbyVision {
+                profile: None,
+                level: None,
+                bl_compat_id: None,
+                el_present: None,
+                rpu_present: None,
+            },
+            audio_offset_ms: 0,
+            probed: true,
+            audio_streams: Vec::new(),
+            subtitle_streams: Vec::new(),
+            chapters: Vec::new(),
+            skip_regions: Vec::new(),
+        };
+        file.audio_streams = vec![SourceAudioTrack {
+            index: 1,
+            codec: "eac3".into(),
+            channels: Some(6),
+            sample_rate: None,
+            language: None,
+            title: None,
+            default: true,
+        }];
+        file.subtitle_streams = vec![
+            subtitle(2, "subrip"),
+            subtitle(3, "ass"),
+            subtitle(4, "mov_text"),
+            subtitle(5, "hdmv_pgs_subtitle"),
+        ];
+        let facts = PlexTranscodeFacts {
+            file_id: 7,
+            file,
+            requested_audio: None,
+            audio_index: Some(1),
+            subtitle_index: Some(3),
+            ladder: crate::transcode::ladder(Some(1080)),
+            original_requested: false,
+        };
+        let decision = DecodedDecision::plex_transcode(&facts)
+            .expect("closed")
+            .into_payload();
+        assert_eq!(decision["method"], "transcode");
+        assert_eq!(decision["play_url"], "/api/v1/files/7/hls/sessions");
+        assert_eq!(decision["delivery"]["sessions_url"], decision["play_url"]);
+        assert!(decision.get("quality_candidates").is_none());
+        let text: Vec<_> = decision["subtitles"]
+            .as_array()
+            .expect("subtitles")
+            .iter()
+            .map(|t| (t["text"].as_bool(), t["native"].as_bool()))
+            .collect();
+        assert_eq!(
+            text,
+            [
+                (Some(true), Some(false)),
+                (Some(false), Some(false)),
+                (Some(false), Some(false)),
+                (Some(false), Some(false)),
+            ]
+        );
+        assert_eq!(decision["selection"]["subtitle_requires_burn_in"], true);
+        assert_eq!(decision["ladder"][0]["height"], 1080);
+        // The file id is the decoder's: another one is refused.
+        let mut other = DecodedDecision::plex_transcode(&facts)
+            .expect("closed")
+            .into_payload();
+        other["file_id"] = serde_json::json!(8);
+        assert!(DecodedDecision::parse(other, 7).is_err());
+    }
     #[derive(Deserialize)]
     struct Envelope {
         #[serde(deserialize_with = "bounded_decision_value")]

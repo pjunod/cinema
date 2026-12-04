@@ -1,0 +1,9 @@
+# No client could start a Plex title: the pre-session decision knew Cinema
+# peers only (E-F9EFF0DDC0, Plex source connector).
+[[fixes]]
+id = "plex.pre-session-decision"
+commits = ["bda764baeb0f9446ef4c11fa0cf6449f8c414b19"]
+source = "crates/plurxd/src/plex_source/decision.rs"
+source_anchor = "pub(crate) async fn facts("
+test = "crates/plurxd/src/plex_source/playback/flow_tests.rs"
+test_anchor = "async fn a_plex_decision_describes_the_plex_transcode_and_its_start_plays()"

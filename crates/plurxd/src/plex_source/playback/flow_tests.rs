@@ -48,6 +48,9 @@ fn fixture(name: &str) -> String {
 #[derive(Clone, Default)]
 struct Pms {
     seen: Arc<Mutex<Vec<Asked>>>,
+    /// Held by a test to keep Plex's decision answer waiting: a Start
+    /// still in flight.
+    decision_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One request to the fake: its path and query, and its forwarded viewer.
@@ -110,6 +113,8 @@ async fn serve() -> (String, Pms) {
         .route(
             "/video/:/transcode/universal/decision",
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                let gate = Arc::clone(&p.decision_gate);
+                let _open = gate.lock().await;
                 let remote = h.get("x-forwarded-for").is_some_and(|v| v == REMOTE);
                 answer(&p, &uri, &h, || {
                     json_body(if remote {
@@ -259,6 +264,20 @@ impl Harness {
     }
 
     /// Wait for every Plex row to settle.
+    /// A client's DELETE: an end still in progress answers 503 with
+    /// `Retry-After`, and the client asks again.
+    async fn release(&self, base: &str) -> StatusCode {
+        for _ in 0..10 {
+            let (status, headers, _, _) = self.call(Method::DELETE, base, VIEWER, &[], None).await;
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                return status;
+            }
+            assert!(headers.contains_key(header::RETRY_AFTER));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        StatusCode::SERVICE_UNAVAILABLE
+    }
+
     async fn settled(&self) {
         for _ in 0..100 {
             if self.unsettled().await == 0 {
@@ -518,7 +537,7 @@ async fn a_plex_start_is_served_by_the_plex_media_layer_and_ends_with_a_plex_sto
 
     // DELETE answers once access has ended; Plex is stopped and told the
     // viewer stopped, and the row settles.
-    let (status, _, _, _) = h.call(Method::DELETE, &base, VIEWER, &[], None).await;
+    let status = h.release(&base).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     h.settled().await;
     assert_eq!(h.pms.asked(STOP).len(), 1);
@@ -627,7 +646,7 @@ async fn a_plex_session_stops_serving_once_its_authority_is_gone() {
         String::from_utf8_lossy(&body)
     );
 
-    let (status, _, _, _) = h.call(Method::DELETE, &base, VIEWER, &[], None).await;
+    let status = h.release(&base).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     h.settled().await;
     assert_eq!(h.pms.asked(STOP).len(), 1);
@@ -676,6 +695,403 @@ async fn the_sweep_stops_and_settles_a_session_whose_owner_lapsed() {
     let stops = h.pms.asked(STOP);
     assert_eq!(stops.len(), 1);
     assert!(stops[0].contains(&session.incarnation.to_string()));
+}
+
+/// A predecessor still starting on this node (Plex has not answered its
+/// decision yet) is registered, so a fresh Start from the same player ends
+/// it through its own End: the predecessor is never published, Plex is
+/// told to stop it, and only the fresh Start holds a session.
+#[tokio::test]
+async fn a_fresh_start_supersedes_a_predecessor_that_is_still_starting() {
+    let h = Arc::new(harness().await);
+    let hold = Arc::clone(&h.pms.decision_gate);
+    let held = hold.lock().await;
+    let first = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.start(VIEWER, &start_request("tv-racing")).await })
+    };
+    // The first Start is waiting on Plex's decision (the fake holds its
+    // answer), and is already registered on this node.
+    let mut first_incarnation = None;
+    for _ in 0..400 {
+        let rows = h
+            .state()
+            .store
+            .unsettled_plex_sessions(16)
+            .await
+            .expect("rows");
+        if let [row] = rows.as_slice() {
+            if h.state().sharing.plex_sessions.owns(row.incarnation_id) {
+                first_incarnation = Some(row.incarnation_id);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let first_incarnation = first_incarnation.expect("registered while starting");
+    assert!(h.pms.asked(STOP).is_empty());
+
+    let second = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.start(VIEWER, &start_request("tv-racing")).await })
+    };
+    // The fresh Start asks the starting one to end; then Plex answers, and
+    // the first, superseded, is abandoned rather than published.
+    let starting = h
+        .state()
+        .sharing
+        .plex_sessions
+        .by_incarnation(first_incarnation)
+        .expect("registered while starting");
+    for _ in 0..400 {
+        if starting.ending.is_cancelled() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(starting.ending.is_cancelled());
+    drop(starting);
+    drop(held);
+    let (status, answer, code) = second.await.expect("second start");
+    assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+    let (status, _, code) = first.await.expect("first start");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{code:?}");
+    assert!(!h.state().sharing.plex_sessions.owns(first_incarnation));
+    assert!(h
+        .pms
+        .asked(STOP)
+        .iter()
+        .any(|stop| stop.contains(&first_incarnation.to_string())));
+    assert_eq!(h.unsettled().await, 1);
+}
+
+/// Gap 1: a selection change tells the client to start afresh from the
+/// same player. That fresh Start supersedes the live session (stopped in
+/// Plex, its route ended) instead of answering 429, and an exact retry of
+/// it still replays its answer.
+#[tokio::test]
+async fn a_fresh_start_from_the_same_player_supersedes_the_live_session() {
+    let h = harness().await;
+    let (status, first, code) = h.start(VIEWER, &start_request("tv-same")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {first}");
+    let first_session = session_of(&first);
+    let first_incarnation = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(first_session)
+        .expect("registered")
+        .incarnation;
+
+    // New request id, same playback id: a fresh Start from the same player.
+    let second_request = start_request("tv-same");
+    let (status, second, code) = h.start(VIEWER, &second_request).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {second}");
+    let second_session = session_of(&second);
+    assert_ne!(second_session, first_session);
+
+    // The first was stopped in Plex before the second started, and is gone.
+    let stops = h.pms.asked(STOP);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert!(stops[0].contains(&first_incarnation.to_string()));
+    assert!(h.state().sharing.plex_sessions.get(first_session).is_none());
+    let (status, _, _, _) = h
+        .call(
+            Method::GET,
+            &format!("/api/v1/hls/{first_session}/index.m3u8"),
+            VIEWER,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let route = crate::media_sessions::read_media_session_route(
+        &*h.state().store,
+        crate::media_sessions::RouteReadSite::Verdict,
+        &first_session.to_string(),
+    )
+    .await
+    .expect("route read")
+    .expect("route");
+    assert_eq!(route.terminal_reason.as_deref(), Some("superseded"));
+    // Only the second still holds the import's budget.
+    assert_eq!(h.unsettled().await, 1);
+
+    // An exact retry of the second replays it; nothing new reaches Plex.
+    let (status, replay, _) = h.start(VIEWER, &second_request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay, second);
+    assert_eq!(
+        h.pms.asked("/video/:/transcode/universal/start.m3u8").len(),
+        2
+    );
+    assert_eq!(h.pms.asked(STOP).len(), 1);
+
+    // Another player of the same viewer is not superseded.
+    let (status, other, _) = h.start(VIEWER, &start_request("tv-other")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(second_session)
+        .is_some());
+    assert!(h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_of(&other))
+        .is_some());
+}
+
+/// Gap 2: the activity clock. A session no request touches ends `expired`
+/// after the VOD lease timeout through the normal End (stop, stopped
+/// timeline, settle); a touched or still-downloading one does not.
+#[tokio::test]
+async fn an_idle_plex_session_ends_and_settles_and_a_touched_one_does_not() {
+    let h = harness().await;
+    let (status, answer, code) = h.start(VIEWER, &start_request("tv-idle")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?}");
+    let session_id = session_of(&answer);
+    let base = format!("/api/v1/hls/{session_id}");
+    let session = h
+        .state()
+        .sharing
+        .plex_sessions
+        .get(session_id)
+        .expect("registered");
+    let second = Duration::from_secs(1);
+    let started = session.last_activity();
+    assert!(!session.idle_at(started + IDLE_TIMEOUT));
+    assert!(session.idle_at(started + IDLE_TIMEOUT + second));
+    // An open body keeps it, however long it stays open.
+    let open = session.open_body();
+    assert!(!session.idle_at(started + IDLE_TIMEOUT * 10));
+    drop(open);
+
+    // A request touches it: the deadline moves with it.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (status, _, _, _) = h
+        .call(Method::GET, &format!("{base}/status"), VIEWER, &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let touched = session.last_activity();
+    assert!(touched > started);
+    assert!(session
+        .tick(h.state(), touched + IDLE_TIMEOUT - second)
+        .await
+        .is_ok());
+    assert!(session.serving(clock_ms()));
+    assert!(h.pms.asked(STOP).is_empty());
+
+    // Untouched past the timeout: it ends through the ordinary End.
+    assert_eq!(
+        session
+            .tick(h.state(), touched + IDLE_TIMEOUT + second)
+            .await,
+        Err("expired")
+    );
+    h.settled().await;
+    assert_eq!(h.pms.asked(STOP).len(), 1);
+    assert!(h
+        .pms
+        .asked("/:/timeline")
+        .iter()
+        .any(|t| t.contains("state=stopped")));
+    assert!(h.state().sharing.plex_sessions.get(session_id).is_none());
+    let (status, _, _, _) = h
+        .call(
+            Method::GET,
+            &format!("{base}/index.m3u8"),
+            VIEWER,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Gap 3: the pre-session decision for a Plex file, through the public
+/// router, then the Start it describes.
+mod decision {
+    use super::*;
+
+    fn decision_uri(h: &Harness, query: &str) -> String {
+        format!(
+            "/api/v1/shared/imports/{}/files/{}/decision{query}",
+            h.import, h.locator
+        )
+    }
+
+    fn caps() -> Value {
+        json!({"caps": start_request("caps")["caps"]})
+    }
+
+    async fn decide(h: &Harness, query: &str) -> (StatusCode, Value, Option<&'static str>) {
+        let (status, _, bytes, code) = h
+            .call(
+                Method::POST,
+                &decision_uri(h, query),
+                VIEWER,
+                &[(header::CONTENT_TYPE.as_str(), "application/json")],
+                Some(&caps()),
+            )
+            .await;
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            code,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_plex_decision_describes_the_plex_transcode_and_its_start_plays() {
+        let h = harness().await;
+        let (status, decision, code) = decide(&h, "?audio=1&subtitle=-1").await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {decision}");
+        let sessions = h.start_uri();
+        assert_eq!(decision["method"], json!("transcode"));
+        assert_eq!(decision["delivery"]["mode"], json!("transcode"));
+        assert_eq!(decision["delivery"]["sessions_url"], json!(sessions));
+        assert_eq!(decision["delivery"]["audio"], json!(1));
+        assert_eq!(decision["play_url"], json!(sessions));
+        assert_eq!(decision["container"], json!("mpegts"));
+        assert_eq!(decision["delivered_dynamic_range"], json!("sdr"));
+        assert_eq!(decision["preserve_dolby_vision"], json!(false));
+        assert_eq!(decision["convert_dolby_vision"], json!(false));
+        assert_eq!(
+            decision["delivered_audio"]["action"],
+            json!({"kind": "encode", "codec": "aac", "channels": 2,
+                   "bitrate_kbps": 160, "sample_rate": 48000})
+        );
+        assert_eq!(decision["markers"], json!([]));
+        assert!(decision.get("quality_candidates").is_none());
+        assert_eq!(decision["selection"]["audio_index"], json!(1));
+        assert_eq!(decision["selection"]["subtitle_index"], Value::Null);
+        assert_eq!(
+            decision["selection"]["subtitle_requires_burn_in"],
+            json!(false)
+        );
+        let ladder = decision["ladder"].as_array().expect("ladder");
+        assert!(!ladder.is_empty());
+        assert!(ladder
+            .iter()
+            .all(|rung| rung["height"].as_i64().is_some_and(|h| h <= 2160)));
+        assert!(decision["subtitles"]
+            .as_array()
+            .expect("subtitles")
+            .iter()
+            .all(|track| track["native"] == json!(false)));
+        // The file and reference are the locator's, and the source the
+        // catalogue's: Plex's own HDR10 HEVC original.
+        assert_eq!(decision["reference"]["file_id"], decision["file_id"]);
+        assert_eq!(decision["source"]["video_codec"], json!("hevc"));
+        assert_eq!(decision["source"]["hdr"], json!("hdr10"));
+        // No transcoder was asked: the decision is catalogue facts only.
+        assert!(h.pms.asked("/video/:/transcode/").is_empty());
+
+        // `force=transcode` is accepted and changes nothing.
+        let (status, forced, _) = decide(&h, "?audio=1&subtitle=-1&force=transcode").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(forced, decision);
+        // A track the Start could not map is refused as the Start refuses it.
+        let (status, _, code) = decide(&h, "?audio=7").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, Some("sharing_invalid_request"));
+
+        // Then the Start the decision describes plays.
+        let (status, answer, code) = h.start(VIEWER, &start_request("tv-decided")).await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+        assert_eq!(answer["vod"], json!(true));
+    }
+
+    /// Every client asks `force=original` when the viewer's saved quality
+    /// is Original. Plex offers no original yet: the same transcode
+    /// answers, saying so, and its Start (no height) plays at the source's
+    /// height.
+    #[tokio::test]
+    async fn an_original_ask_is_answered_with_the_transcode_and_its_start_plays() {
+        let h = harness().await;
+        let (status, plain, code) = decide(&h, "?audio=1&subtitle=-1").await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {plain}");
+        let (status, original, code) = decide(&h, "?audio=1&subtitle=-1&force=original").await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {original}");
+        assert_eq!(original["method"], json!("transcode"));
+        assert_eq!(original["play_url"], json!(h.start_uri()));
+        assert_eq!(original["delivery"], plain["delivery"]);
+        assert_eq!(original["delivered_audio"], plain["delivered_audio"]);
+        let reasons = original["reasons"].as_array().expect("reasons");
+        assert!(reasons.iter().any(|r| r
+            .as_str()
+            .is_some_and(|r| r.contains("original is not offered"))));
+        // The rest of the decision is the plain transcode's.
+        let mut without_reasons = original.clone();
+        without_reasons["reasons"] = plain["reasons"].clone();
+        assert_eq!(without_reasons, plain);
+
+        // An unknown force is refused, as a malformed request.
+        let (status, _, code) = decide(&h, "?force=sideways").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, Some("sharing_invalid_request"));
+
+        // The Start an Original viewer sends carries no height: it plays at
+        // the source's height (the fixture's part is 1080p), not a rung below.
+        let mut request = start_request("tv-original");
+        request["height"] = Value::Null;
+        request["quality_auto"] = json!(false);
+        let (status, answer, code) = h.start(VIEWER, &request).await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+        let asked = h.pms.asked("/video/:/transcode/universal/start.m3u8");
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].contains("videoResolution=1920x1080"),
+            "{}",
+            asked[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_server_viewer_without_a_link_is_refused_typed_before_starting() {
+        let h = harness().await;
+        rusqlite::Connection::open(h.receiver.path())
+            .expect("writer")
+            .execute(
+                "UPDATE sharing_plex_imports SET owner_kind='shared', linked_user_id=linked_user_id+1000 WHERE import_id=?1",
+                rusqlite::params![h.import.to_string()],
+            )
+            .expect("shared server");
+        let (status, _, code) = decide(&h, "").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_link_required"));
+        // The Start answers the same, and Plex is never asked.
+        let (status, _, code) = h.start(VIEWER, &start_request("tv-unlinked")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_link_required"));
+        assert!(h.pms.asked("/video/:/transcode/").is_empty());
+
+        // Forwarding headers from an untrusted peer: the Start's refusal too.
+        rusqlite::Connection::open(h.receiver.path())
+            .expect("writer")
+            .execute(
+                "UPDATE sharing_plex_imports SET owner_kind='owned' WHERE import_id=?1",
+                rusqlite::params![h.import.to_string()],
+            )
+            .expect("owned server");
+        let (status, _, _, code) = h
+            .call(
+                Method::POST,
+                &decision_uri(&h, ""),
+                VIEWER,
+                &[
+                    (header::CONTENT_TYPE.as_str(), "application/json"),
+                    ("x-forwarded-for", REMOTE),
+                ],
+                Some(&caps()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, Some("sharing_plex_viewer_address_unverified"));
+    }
 }
 
 mod forwarding {

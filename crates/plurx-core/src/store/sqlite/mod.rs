@@ -70,6 +70,13 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
+/// The Plex session player key (v156); an older source has none, which the
+/// Hiqlite import projects as NULL.
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 156;
+const _: () = assert!(migration_is(
+    PLEX_PLAYER_KEY_SCHEMA,
+    super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
+));
 const _: () = assert!(migration_is(
     OFFLINE_STORED_SUBTITLE_SCHEMA,
     super::OFFLINE_STORED_SUBTITLE_COLUMN,
@@ -1417,6 +1424,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
     // v155: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
+    // v156: the viewer's player on each Plex session row.
+    super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

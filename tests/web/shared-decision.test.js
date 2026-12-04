@@ -332,6 +332,17 @@ test("Shared Start keeps a bounded typed refusal instead of reporting a decision
 });
 
 
+// The decision a Plex file answers (plurxd plex_source::decision, built as
+// the closed engine decision): transcode only, the Start as its play URL, no
+// candidates, every subtitle burned.
+function plexWire(id="9007199254740993",life="9223372036854775807"){return `{"file_id":"${id}","reference":{"item":${JSON.stringify(ref)},"file_id":"${id}","revision":"${revision}","lifecycle_generation":${life}},"vod_indexed":false,"method":"transcode","reasons":["Plex transcodes this title"],"transcode_audio":true,"delivered_audio":{"action":{"kind":"encode","codec":"aac","channels":2,"bitrate_kbps":160,"sample_rate":48000},"reason":"fixed"},"preserve_dolby_vision":false,"convert_dolby_vision":false,"container":"mpegts","delivered_dynamic_range":"sdr","play_url":"${base}/hls/sessions","delivery":{"mode":"transcode","sessions_url":"${base}/hls/sessions","audio":1},"source":{"container":"mkv","video_codec":"hevc","video_profile":"main 10","width":3840,"height":2160,"bit_depth":10,"hdr":"hdr10","hdr_format":"HDR10","bitrate":12528000,"duration_ms":7200000},"audio":[{"index":1,"codec":"eac3","channels":6,"language":"eng","title":null,"default":true}],"subtitles":[{"index":2,"codec":"subrip","language":"eng","title":null,"default":false,"forced":false,"text":true,"native":false},{"index":3,"codec":"ass","language":"eng","title":null,"default":false,"forced":false,"text":false,"native":false}],"selection":{"audio_index":1,"subtitle_index":2,"subtitle_requires_burn_in":true,"subtitle_burn_in_blocked_by_hdr":false},"markers":[],"audio_offset_ms":0,"declared_offset_ms":null,"ladder":[{"height":1080,"total_kbps":8160,"peak_kbps":12160}]}`;}
+test("a Plex file's transcode decision validates with the Start as its play URL",async()=>{
+ const h=harness((u,o)=>response(o.method==='GET'?detail():plexWire(),u)),c=(await h.details(ref)).files[0].context;
+ for(const force of ['auto','transcode']){const d=await h.decision(c,{force,audio:1,subtitle:2});
+  assert.equal(d.method,'transcode');assert.equal(d.play_url,base+'/hls/sessions');assert.equal(d.delivery.sessions_url,d.play_url);assert.equal(d.container,'mpegts');assert.equal(d.quality_candidates,undefined);assert.ok(d.subtitles.every(t=>t.native===false));assert.equal(d.selection.subtitle_requires_burn_in,true);}
+ // The Start URL is the only non-progressive play URL a decision may name.
+ for(const change of [s=>s.replaceAll(base+'/hls/sessions',base+'/hls/other'),s=>s.replace('"play_url":"'+base+'/hls/sessions"','"play_url":"'+base+'/hls/sessions?x=1"')]){const x=harness((u,o)=>response(o.method==='GET'?detail():change(plexWire()),u)),f=(await x.details(ref)).files[0].context;await assert.rejects(x.decision(f));}
+});
 test("a Plex server's refusal keeps its typed reason and the viewer's authorization",async()=>{
  for(const [code,status,message]of [["sharing_plex_remote_not_allowed",422,"This Plex server does not allow playback away from its home network."],
    ["sharing_plex_viewer_link_required",409,"Link your own Plex account"],["sharing_plex_viewer_address_unverified",409,"cannot confirm where you are watching from"],

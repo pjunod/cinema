@@ -77,6 +77,36 @@ assigning such an import to anyone else is
 
 ## Playback
 
+Before a Start, a client asks `POST …/files/{locator}/decision` (the same
+`caps` body and `audio`, `subtitle`, `audio_offset_ms`, `force` query as for
+any shared file). For a Plex file it is answered from the catalogue, without
+asking Plex's transcoder, in the ordinary decision shape:
+
+- `method: "transcode"`, `delivery: {mode: "transcode", sessions_url, audio}`
+  and `play_url` equal to `sessions_url` (`{file_base}/hls/sessions`): the
+  only delivery is the Start;
+- `container: "mpegts"`, `delivered_dynamic_range: "sdr"`, no Dolby Vision
+  preservation or conversion, `markers: []`;
+- `delivered_audio`: AAC, encoded, at most 2 channels, 48 kHz and 160 kb/s,
+  which is what every Plex Start asks Plex for;
+- `ladder`: the heights a Start accepts, at or below the source; no
+  `quality_candidates`;
+- `source`, `audio` and `subtitles` from the catalogue. Every subtitle is
+  `native: false` and is burned in when selected
+  (`selection.subtitle_requires_burn_in`); ASS/SSA and `mov_text` are also
+  `text: false`.
+
+`force=transcode` is accepted and changes nothing. `force=original`, which
+every client sends when the viewer's saved quality is Original, is answered
+with the same transcode and a `reasons` entry saying the original is not
+offered from Plex yet; its Start carries no height and plays at the source's
+height (Plex copies H.264 video). A refusal the Start would certainly answer
+is answered here with the same code: `409 sharing_plex_viewer_link_required`,
+`409 sharing_plex_viewer_address_unverified`, and `400
+sharing_invalid_request` for an unknown track. Other failures are the usual
+decision failures (`503 sharing_decision_unavailable`, `429
+sharing_decision_busy`).
+
 A Shared Start for a Plex import (`POST …/files/{locator}/hls/sessions` or
 `…/playback`, the same `CreateSession` body) plays through the Plex server's
 own transcoder (playback design §4). The answer is the ordinary Shared Start
@@ -95,7 +125,11 @@ subtitle (`subtitle_burn` or `subtitle`) is burned in. `start` is ignored.
 Direct play (`"presentation":"direct"`) is not offered yet
 (`422 sharing_start_unsupported`). An exact retry of a Start (the same
 `request_id` and body) returns the same answer while the authority still
-holds.
+holds. A fresh Start (a new `request_id`) with the same `playback_id` is the
+same player starting again, as after a selection change: it stops that
+player's live Plex session first and then starts its own, so it never needs a
+second transcode slot. If the old session could not be stopped and the import
+already plays two, the answer is `429 sharing_start_capacity`.
 
 The session's media is `/api/v1/hls/{session}/master.m3u8`, `index.m3u8`,
 `seg<n>.ts` for the segments the index lists (any other number is 404),
@@ -104,6 +138,9 @@ The session's media is `/api/v1/hls/{session}/master.m3u8`, `index.m3u8`,
 `delivery.preparation: "none"`, so the client starts afresh). `DELETE
 /api/v1/hls/{session}` answers 204; `demand: "end"` answers 200 with
 `lease.state: "ended"`, and every later request answers 410 (control) or 404.
+A session that no request has reached for 300 s, with no segment still
+downloading, ends on its own; the control answer's `lease.expires_at_unix_ms`
+is that deadline, and any media, status or control request moves it.
 
 Every request re-proves the viewer's authority through the session's last
 renewal (every 10 s): an unlinked account, a deleted user, an unassigned

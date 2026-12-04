@@ -93,7 +93,7 @@ pub(crate) mod shared_source_playback;
 // Candidate projection helpers remain unregistered until Source/B lifecycle
 // authority and actual delivery binding are qualified.
 pub(crate) mod sharing;
-mod sharing_decision_decode;
+pub(crate) mod sharing_decision_decode;
 pub(crate) use sharing_decision_decode::bounded_decision_value;
 pub(crate) mod sharing_direct_wire;
 #[allow(dead_code)]

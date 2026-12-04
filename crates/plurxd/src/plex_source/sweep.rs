@@ -12,7 +12,9 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use plurx_core::sharing_plex_sessions::{PlexSessionOwner, PlexSessionState, UnsettledPlexSession};
+use plurx_core::sharing_plex_sessions::{
+    PlexSessionOwner, PlexSessionState, PlexSessionWrite, UnsettledPlexSession,
+};
 use plurx_plex::playback::SessionWire;
 use plurx_plex::PmsError;
 use tokio_util::sync::CancellationToken;
@@ -62,7 +64,7 @@ pub(crate) async fn sweep_once(state: &AppState, attempts: &mut Attempts) {
             continue;
         }
         let attempt = attempts.entry(row.incarnation_id).or_insert(0);
-        if let Some(settlement) = end_orphan(state, &row, *attempt).await {
+        if let Some(settlement) = end_orphan(state, &row, "revoked", *attempt).await {
             let members = PlexReader::plex_members(state).await.ok().flatten();
             super::playback::settle(state, row.incarnation_id, settlement, members.as_ref()).await;
             attempts.remove(&row.incarnation_id);
@@ -79,10 +81,24 @@ fn forwarded(row: &UnsettledPlexSession) -> Option<IpAddr> {
     super::address::forwarded_for_recorded(ip)
 }
 
-/// One End attempt for an orphan. `None` retries on a later pass.
+/// End a row no actor on this node holds, now, once: what a superseding
+/// Start does for a session another node owns. Unlike the sweep, this
+/// retires a live owner's route (by its exact owner and epoch). A stop that
+/// fails leaves the row `ending` for the sweep; a refused retire leaves the
+/// row to whoever holds its route now.
+pub(crate) async fn end_now(state: &AppState, row: &UnsettledPlexSession, reason: &'static str) {
+    if let Some(settlement) = end_orphan(state, row, reason, 0).await {
+        let members = PlexReader::plex_members(state).await.ok().flatten();
+        super::playback::settle(state, row.incarnation_id, settlement, members.as_ref()).await;
+    }
+}
+
+/// One End attempt for an orphan, retiring its route as `reason`. `None`
+/// retries on a later pass.
 async fn end_orphan(
     state: &AppState,
     row: &UnsettledPlexSession,
+    reason: &'static str,
     attempt: u32,
 ) -> Option<Settlement> {
     let now = clock_ms();
@@ -91,7 +107,7 @@ async fn end_orphan(
         if let (Some(node), Some(epoch)) = (&row.owner_node_id, row.owner_epoch) {
             let members = PlexReader::plex_members(state).await.ok()?;
             // Retire needs no login authority: it only ends access.
-            state
+            let retired = state
                 .store
                 .retire_plex_session(
                     &PlexSessionOwner {
@@ -100,11 +116,21 @@ async fn end_orphan(
                         owner_epoch: epoch,
                         now_ms: now,
                     },
-                    "revoked",
+                    reason,
                     members.as_ref(),
                 )
                 .await
                 .ok()?;
+            // Refused: the route is not this owner's any more (its epoch
+            // moved under us). Whoever holds it now ends it; Plex is not
+            // told from here.
+            if retired != PlexSessionWrite::Written {
+                if retired == PlexSessionWrite::Refused {
+                    tracing::warn!(target: "plurx::sharing", incarnation = %row.incarnation_id,
+                        reason, "Plex orphan retire refused: the route moved; not stopping it");
+                }
+                return None;
+            }
         }
     }
     // Stopping is impossible once the import or its token is gone: nobody

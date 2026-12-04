@@ -29,6 +29,18 @@ pub(crate) const SHARING_PLEX_IMPORTS_SCHEMA: &str = "CREATE TABLE sharing_plex_
 /// gone (it then settles by expiry).
 pub(crate) const SHARING_PLEX_SESSIONS_SCHEMA: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
 
+/// v156: the viewer's player on each Plex session row, `hash(user,
+/// playback_id)` as 64 hex digits. A fresh Start from the same player
+/// supersedes that player's live session (playback §4 "Supersession").
+/// Nullable because rows written before it name no player.
+pub(crate) const SHARING_PLEX_SESSIONS_PLAYER_KEY: &str = "ALTER TABLE sharing_plex_sessions ADD COLUMN player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64)";
+
+/// The session table as v154 + v156 leave it, byte for byte as SQLite
+/// records it after the `ALTER` (the column lands before the table
+/// constraint). The replicated store provisions this exact text.
+#[cfg(any(feature = "hiqlite-store", test))]
+pub(crate) const SHARING_PLEX_SESSIONS_TABLE: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL, player_key TEXT CHECK(player_key IS NULL OR length(player_key)=64),CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
+
 /// One row per Plex server ever imported (plan §6.1, T0 F10): its durable
 /// catalogue epoch and the section UUIDs seen so far. Independent of any
 /// account or import, so re-importing a server keeps watch history, and a
@@ -43,9 +55,18 @@ pub(crate) const PLEX_ACCOUNT_COLS: &str =
 pub(crate) const PLEX_ADJUNCT_TABLES: &[&str] = &[
     PLEX_ACCOUNTS_SCHEMA,
     SHARING_PLEX_IMPORTS_SCHEMA,
-    SHARING_PLEX_SESSIONS_SCHEMA,
+    SHARING_PLEX_SESSIONS_TABLE,
     PLEX_SERVER_EPOCHS_SCHEMA,
 ];
+
+/// Exact earlier shapes a store may hold, each with the one step that
+/// brings it to the current definition: (current, earlier, step).
+#[cfg(feature = "hiqlite-store")]
+const PLEX_ADJUNCT_UPGRADES: &[(&str, &str, &str)] = &[(
+    SHARING_PLEX_SESSIONS_TABLE,
+    SHARING_PLEX_SESSIONS_SCHEMA,
+    SHARING_PLEX_SESSIONS_PLAYER_KEY,
+)];
 
 #[cfg(feature = "hiqlite-store")]
 fn table_name(statement: &str) -> &str {
@@ -137,15 +158,34 @@ pub(crate) async fn provision_plex_adjunct(
                 )))
             }
         };
-        let exact = client
-            .query_consistent_map::<CountRow, _>(
-                "provision_plex_adjunct",
-                exact_table_shape(statement),
-                hiqlite::params!(),
-            )
-            .await
-            .map_err(|error| StoreError::Database(error.to_string()))?;
-        if !matches!(exact.as_slice(), [row] if row.0 == 1) {
+        let is_exact = |shape: &'static str| async move {
+            client
+                .query_consistent_map::<CountRow, _>(
+                    "provision_plex_adjunct",
+                    exact_table_shape(shape),
+                    hiqlite::params!(),
+                )
+                .await
+                .map(|rows| matches!(rows.as_slice(), [row] if row.0 == 1))
+                .map_err(|error| StoreError::Database(error.to_string()))
+        };
+        let mut exact = is_exact(statement).await?;
+        // A store that holds an exact earlier shape takes its one step
+        // forward; anything else is refused, never repaired.
+        if !exact && creation.is_none() {
+            for (current, earlier, step) in PLEX_ADJUNCT_UPGRADES {
+                if current == statement && is_exact(earlier).await? {
+                    let stepped = client
+                        .execute("provision_plex_adjunct", *step, hiqlite::params!())
+                        .await;
+                    exact = is_exact(statement).await?;
+                    if !exact {
+                        stepped.map_err(|error| StoreError::Database(error.to_string()))?;
+                    }
+                }
+            }
+        }
+        if !exact {
             if let Some(creation) = creation {
                 creation.map_err(|error| StoreError::Database(error.to_string()))?;
             }
@@ -161,3 +201,32 @@ pub(crate) async fn provision_plex_adjunct(
 pub(crate) const PLEX_SWITCH_ON: &str = "INSERT INTO settings(key,value,updated_at) VALUES('plex_source_enabled','true',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
 /// The last unlink turns it off (`$1` is seconds).
 pub(crate) const PLEX_SWITCH_OFF_IF_UNLINKED: &str = "INSERT INTO settings(key,value,updated_at) SELECT 'plex_source_enabled','false',$1 WHERE NOT EXISTS(SELECT 1 FROM plex_accounts) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
+
+#[cfg(all(test, feature = "hiqlite-store"))]
+mod tests {
+    use super::*;
+
+    fn exact(conn: &rusqlite::Connection, statement: &str) -> i64 {
+        conn.query_row(&exact_table_shape(statement), [], |row| row.get(0))
+            .expect("shape")
+    }
+
+    /// A replicated store provisioned by the v154 binary holds the earlier
+    /// session table exactly; the upgrade step brings it to the current
+    /// definition byte for byte, so provisioning then finds it exact.
+    #[test]
+    fn the_v154_session_table_upgrades_to_the_exact_current_shape() {
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        conn.execute_batch(SHARING_PLEX_SESSIONS_SCHEMA)
+            .expect("v154 table");
+        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 0);
+        let [(current, earlier, step)] = PLEX_ADJUNCT_UPGRADES else {
+            panic!("one upgrade step");
+        };
+        assert_eq!(*current, SHARING_PLEX_SESSIONS_TABLE);
+        assert_eq!(exact(&conn, earlier), 1);
+        conn.execute_batch(step).expect("upgrade step");
+        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 1);
+        assert_eq!(exact(&conn, earlier), 0);
+    }
+}

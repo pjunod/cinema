@@ -292,6 +292,9 @@ async fn serve(
     if !session.serving(clock_ms()) {
         return ended(suffix, &request, generation, epoch);
     }
+    // Every request the session serves, local or forwarded, starts its
+    // idle clock again.
+    session.touch();
     if is_control(suffix, &request) {
         return control(state, &session, request).await;
     }
@@ -344,15 +347,18 @@ async fn segment(session: Arc<PlexSession>, number: u32) -> Response {
         }
     };
     let length = body.header("content-length").map(str::to_owned);
-    let stream = futures_util::stream::unfold(Some(body), move |body| {
+    // The session is not idle while this body is open: the guard travels
+    // with the stream and closes when it ends or the viewer goes away.
+    let open = session.open_body();
+    let stream = futures_util::stream::unfold(Some((body, open)), move |body| {
         let session = Arc::clone(&session);
         async move {
-            let mut body = body?;
+            let (mut body, open) = body?;
             match body.next_chunk().await {
                 Ok(Some(chunk)) => {
                     let bytes = i64::try_from(chunk.len()).unwrap_or(i64::MAX);
                     session.served_segment(number, bytes);
-                    Some((Ok::<_, std::io::Error>(chunk), Some(body)))
+                    Some((Ok::<_, std::io::Error>(chunk), Some((body, open))))
                 }
                 Ok(None) => None,
                 Err(error) => Some((Err(std::io::Error::other(error.to_string())), None)),
@@ -543,11 +549,14 @@ async fn control(state: &AppState, session: &PlexSession, request: Request) -> R
         session.request_end("deleted");
     }
     let now = clock_ms();
+    // The control lease is the idle deadline, as Cinema's VOD control
+    // answers it: this exchange touched the session, so it is a full
+    // timeout away.
     let lease_expires = if terminal {
         now
     } else {
         session
-            .lease_expires_at_ms()
+            .idle_deadline_ms(now)
             .clamp(now, now + i64::from(pc::VOD_LEASE_TIMEOUT_MS))
     };
     let position = session.position_ms();

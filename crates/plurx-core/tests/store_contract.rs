@@ -39086,6 +39086,7 @@ async fn plex_session_contract_runs_through_dyn_store() {
             part_key: "/library/parts/7/1/file.mkv".into(),
             proposal: PlexDelivery::Transcode,
             viewer_address: None,
+            player_key: "e".repeat(64),
         };
         for _ in 0..2 {
             assert!(
@@ -39099,6 +39100,20 @@ async fn plex_session_contract_runs_through_dyn_store() {
         }
         let unsettled = store.unsettled_plex_sessions(8).await.expect("unsettled");
         assert_eq!(unsettled.len(), 1, "backend {backend}");
+        // The row names the viewer's player, and the player finds it.
+        assert_eq!(
+            unsettled[0].player_key.as_deref(),
+            Some(row.player_key.as_str()),
+            "backend {backend}"
+        );
+        assert_eq!(
+            store
+                .player_plex_sessions(user.id, &row.player_key)
+                .await
+                .expect("player"),
+            unsettled,
+            "backend {backend}"
+        );
         assert_eq!(
             (
                 unsettled[0].playing_user_id,

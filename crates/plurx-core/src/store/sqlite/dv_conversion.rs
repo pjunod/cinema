@@ -1823,6 +1823,8 @@ mod tests {
             "CREATE TABLE sharing_plex_sessions",
             // v155: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
+            // v156: the Plex session player key, dropped with its table.
+            "ADD COLUMN player_key",
         ];
 
         assert!(

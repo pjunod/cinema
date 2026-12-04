@@ -68,6 +68,30 @@ final class SharedPlaybackModelsTests: XCTestCase {
             XCTAssertThrowsError(try decision { $0["play_url"] = bad }.validated(context))
         }
     }
+    /// A Plex file's decision: always a transcode whose play URL is the Start.
+    func testPlexTranscodeDecisionPlaysThroughTheStart() async throws {
+        Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
+        let context = try await fetch(base)
+        let sessions = base + "/hls/sessions"
+        let plex: (inout [String: Any]) -> Void = { object in
+            object["method"] = "transcode"; object["play_url"] = sessions
+            object["delivery"] = ["mode": "transcode", "sessions_url": sessions, "audio": 1]
+            object["delivered_audio"] = ["codec": "aac", "channels": 2, "action": "encode"]
+            object["convert_dolby_vision"] = false; object["preserve_dolby_vision"] = false
+            object["container"] = "mpegts"; object["delivered_dynamic_range"] = "sdr"; object["markers"] = [Any]()
+            object["subtitles"] = [["index": 2, "codec": "ass", "default": false, "forced": false, "text": false, "native": false]]
+            object["selection"] = ["audio_index": 1, "subtitle_index": 2, "subtitle_requires_burn_in": true]
+        }
+        let result = try decision(plex).validated(context)
+        XCTAssertEqual(result.method, "transcode")
+        XCTAssertEqual(result.playUrl, context.fileBase + "/hls/sessions")
+        XCTAssertEqual(result.presentation.delivery?.sessionsUrl, result.playUrl)
+        XCTAssertEqual(result.presentation.subtitles?.first?.native, false)
+        XCTAssertEqual(result.presentation.selection?.subtitleRequiresBurnIn, true)
+        XCTAssertThrowsError(try decision { object in
+            plex(&object); object["delivery"] = ["mode": "transcode", "sessions_url": "/api/v1/files/7/hls/sessions"]
+        }.validated(context))
+    }
     func testExactReferenceRejectsCollisionAndRetiredAccount() async throws {
         Session.shared.setCredentials(origin: "https://b.test", token: "fixture-bearer")
         let context = try await fetch(base)

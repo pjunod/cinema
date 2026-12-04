@@ -128,6 +128,8 @@ pub struct PlexSessionRow {
     /// Delivery proposed before Plex decides; `active` records the choice.
     pub proposal: PlexDelivery,
     pub viewer_address: Option<String>,
+    /// The viewer's player, `hash(user, playback_id)`: 64 lowercase hex.
+    pub player_key: String,
 }
 
 impl PlexSessionRow {
@@ -147,6 +149,11 @@ impl PlexSessionRow {
                 .viewer_address
                 .as_deref()
                 .is_none_or(|address| text(address, 64))
+            && self.player_key.len() == 64
+            && self
+                .player_key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 }
 
@@ -235,6 +242,8 @@ pub struct UnsettledPlexSession {
     pub part_key: String,
     pub delivery: PlexDelivery,
     pub viewer_address: Option<String>,
+    /// The viewer's player; `None` on rows written before v156.
+    pub player_key: Option<String>,
     pub state: PlexSessionState,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,

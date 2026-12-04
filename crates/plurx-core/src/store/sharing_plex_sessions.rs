@@ -56,7 +56,7 @@ pub(super) fn plex_authority_predicate() -> String {
 
 /// Exact `starting` row for the row JSON parameter `r`.
 fn exact_row(r: &str) -> String {
-    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.state='starting' AND p.end_settled IS NULL")
+    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.player_key=json_extract({r},'$.player_key') AND p.state='starting' AND p.end_settled IS NULL")
 }
 
 /// Activation guard. Parameters: $1-$5 authority, $6 incarnation, $7 recipe,
@@ -139,6 +139,7 @@ pub(crate) fn plex_activation_statements(
         "part_key": row.part_key,
         "delivery": row.proposal.as_str(),
         "viewer_address": row.viewer_address,
+        "player_key": row.player_key,
     })
     .to_string();
     let mut values = authority_values(authority)?;
@@ -164,7 +165,7 @@ pub(crate) fn plex_activation_statements(
     Ok(Some(PlexActivationStatements {
         guard,
         binding: vec![
-            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,viewer_address,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
+            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,viewer_address,player_key,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),json_extract($2,'$.player_key'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
             assert_statement(
                 &format!("EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1 AND {}) AND {ROUTE}", exact_row("$2")),
                 binding_values,
@@ -293,6 +294,14 @@ pub trait PlexSessionStore: Send + Sync {
     async fn unsettled_plex_sessions(
         &self,
         limit: usize,
+    ) -> Result<Vec<UnsettledPlexSession>, StoreError>;
+    /// The unsettled Plex rows of one viewer's player (`user_id`'s routes
+    /// whose row carries `player_key`), oldest first: what a fresh Start
+    /// from that player supersedes.
+    async fn player_plex_sessions(
+        &self,
+        user_id: i64,
+        player_key: &str,
     ) -> Result<Vec<UnsettledPlexSession>, StoreError>;
 }
 
@@ -608,51 +617,89 @@ impl<T: Backend> PlexSessionStore for T {
         if !(1..=256).contains(&limit) {
             return Err(invalid());
         }
-        let rows = self.sharing_read("SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id WHERE p.state<>'ended' ORDER BY p.created_at_ms,p.incarnation_id LIMIT $1", vec![i64::try_from(limit).map_err(|_| invalid())?.into()]).await?;
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Row {
-            incarnation_id: Uuid,
-            import_id: Uuid,
-            plex_session: Uuid,
-            playing_account: String,
-            playing_user_id: Option<i64>,
-            connection: String,
-            rating_key: String,
-            part_key: String,
-            delivery: String,
-            viewer_address: Option<String>,
-            state: String,
-            created_at_ms: i64,
-            updated_at_ms: i64,
-            owner_node_id: Option<String>,
-            owner_epoch: Option<i64>,
-            lease_expires_at_ms: Option<i64>,
-        }
-        rows.iter()
-            .map(|row| {
-                let row: Row = serde_json::from_str(row).map_err(|_| invalid())?;
-                Ok(UnsettledPlexSession {
-                    incarnation_id: row.incarnation_id,
-                    import_id: row.import_id,
-                    plex_session: row.plex_session,
-                    playing_account: row.playing_account,
-                    playing_user_id: row.playing_user_id,
-                    connection: row.connection,
-                    rating_key: row.rating_key,
-                    part_key: row.part_key,
-                    delivery: PlexDelivery::parse(&row.delivery).ok_or_else(invalid)?,
-                    viewer_address: row.viewer_address,
-                    state: PlexSessionState::parse(&row.state).ok_or_else(invalid)?,
-                    created_at_ms: row.created_at_ms,
-                    updated_at_ms: row.updated_at_ms,
-                    owner_node_id: row.owner_node_id,
-                    owner_epoch: row.owner_epoch,
-                    lease_expires_at_ms: row.lease_expires_at_ms,
-                })
-            })
-            .collect()
+        let rows = self
+            .sharing_read(
+                &format!("{UNSETTLED_ROWS} WHERE p.state<>'ended' ORDER BY p.created_at_ms,p.incarnation_id LIMIT $1"),
+                vec![i64::try_from(limit).map_err(|_| invalid())?.into()],
+            )
+            .await?;
+        unsettled_rows(&rows)
     }
+
+    async fn player_plex_sessions(
+        &self,
+        user_id: i64,
+        player_key: &str,
+    ) -> Result<Vec<UnsettledPlexSession>, StoreError> {
+        if user_id <= 0
+            || player_key.len() != 64
+            || !player_key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(invalid());
+        }
+        // One player holds at most the import budget's few rows; the bound
+        // only keeps a corrupt store from answering without limit.
+        let rows = self
+            .sharing_read(
+                &format!("{UNSETTLED_ROWS} WHERE p.state<>'ended' AND p.player_key=$1 AND s.user_id=$2 ORDER BY p.created_at_ms,p.incarnation_id LIMIT 16"),
+                vec![player_key.to_owned().into(), user_id.into()],
+            )
+            .await?;
+        unsettled_rows(&rows)
+    }
+}
+
+/// Unsettled rows with their route owner; callers add the filter.
+const UNSETTLED_ROWS: &str = "SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'player_key',p.player_key,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id";
+
+fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Row {
+        incarnation_id: Uuid,
+        import_id: Uuid,
+        plex_session: Uuid,
+        playing_account: String,
+        playing_user_id: Option<i64>,
+        connection: String,
+        rating_key: String,
+        part_key: String,
+        delivery: String,
+        viewer_address: Option<String>,
+        player_key: Option<String>,
+        state: String,
+        created_at_ms: i64,
+        updated_at_ms: i64,
+        owner_node_id: Option<String>,
+        owner_epoch: Option<i64>,
+        lease_expires_at_ms: Option<i64>,
+    }
+    rows.iter()
+        .map(|row| {
+            let row: Row = serde_json::from_str(row).map_err(|_| invalid())?;
+            Ok(UnsettledPlexSession {
+                incarnation_id: row.incarnation_id,
+                import_id: row.import_id,
+                plex_session: row.plex_session,
+                playing_account: row.playing_account,
+                playing_user_id: row.playing_user_id,
+                connection: row.connection,
+                rating_key: row.rating_key,
+                part_key: row.part_key,
+                delivery: PlexDelivery::parse(&row.delivery).ok_or_else(invalid)?,
+                viewer_address: row.viewer_address,
+                player_key: row.player_key,
+                state: PlexSessionState::parse(&row.state).ok_or_else(invalid)?,
+                created_at_ms: row.created_at_ms,
+                updated_at_ms: row.updated_at_ms,
+                owner_node_id: row.owner_node_id,
+                owner_epoch: row.owner_epoch,
+                lease_expires_at_ms: row.lease_expires_at_ms,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -747,6 +794,7 @@ mod tests {
             part_key: "/library/parts/7/1/file.mkv".into(),
             proposal: PlexDelivery::Transcode,
             viewer_address: Some("203.0.113.9".into()),
+            player_key: "b".repeat(64),
         }
     }
 
@@ -916,6 +964,27 @@ mod tests {
                     Some(1),
                 )
             );
+            // The player's own rows, and no other player's or user's.
+            assert_eq!(
+                f.store
+                    .player_plex_sessions(f.user_id, &"b".repeat(64))
+                    .await
+                    .expect("player"),
+                before
+            );
+            assert!(f
+                .store
+                .player_plex_sessions(f.user_id, &"d".repeat(64))
+                .await
+                .expect("other player")
+                .is_empty());
+            assert!(f
+                .store
+                .player_plex_sessions(f.user_id + 1, &"b".repeat(64))
+                .await
+                .expect("other user")
+                .is_empty());
+            assert!(f.store.player_plex_sessions(f.user_id, "B").await.is_err());
             // Exact replay is read-only; a different row refuses.
             assert!(f
                 .store
@@ -940,6 +1009,26 @@ mod tests {
                 .is_none());
             assert_eq!(census(&f.store).await, "[1,1,1,1]");
         }
+    }
+
+    /// The replicated store provisions the session table from one exact
+    /// text; SQLite reaches it through v154 and v156. Both must agree byte
+    /// for byte, or a cluster member would refuse the table.
+    #[tokio::test]
+    async fn the_migrated_session_table_is_the_replicated_definition() {
+        let f = fixture().await;
+        let sql = f
+            .store
+            .sharing_read(
+                "SELECT sql AS payload FROM sqlite_master WHERE type='table' AND name='sharing_plex_sessions'",
+                vec![],
+            )
+            .await
+            .expect("schema");
+        assert_eq!(
+            sql,
+            [super::super::plex_accounts::SHARING_PLEX_SESSIONS_TABLE.to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -1310,7 +1399,7 @@ mod goldens {
         );
         assert_eq!(
             digest(&super::plex_activation_predicate("1")),
-            "a9538c149ada08d046dc9907500dd62563ad4a7ec5f84603381a095f4c0ee44a",
+            "d04048eefe521b265b6ca687e3d7d4e3d151abadccf41de855866e03e49c385d",
             "Plex activation guard changed; review it, then pin the new digest"
         );
         assert_eq!(
