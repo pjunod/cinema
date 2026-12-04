@@ -388,10 +388,14 @@ impl EnhancementRateEnvelope {
     pub fn buffer_kbits(self) -> u32 {
         self.buffer_kbits
     }
-    pub fn hevc_level(self) -> &'static str {
+    pub fn hevc_level_name(idc: u8) -> Option<&'static str> {
         HEVC.iter()
-            .find(|level| level.idc == self.hevc_level_idc)
-            .map_or("invalid", |level| level.name)
+            .find(|level| level.idc == idc)
+            .map(|level| level.name)
+    }
+
+    pub fn hevc_level(self) -> &'static str {
+        Self::hevc_level_name(self.hevc_level_idc).unwrap_or("invalid")
     }
     pub fn hevc_level_idc(self) -> u8 {
         self.hevc_level_idc

@@ -122,7 +122,9 @@ BUILD_SPECS = {
     # The HDR10+ row and pending-enhancement chip add Node tests.
     # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
     # PR #2179 runs the Google TV feature gate in android and android-release.
-    'Makefile': '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a',
+    # PR #2195 adds only the cluster features test to web-unit-check.
+    # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+    'Makefile': '603cb2795477ddbc39f0ed42ebd3d5fc36bcf915bb3893fb80037029bde86d1b',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

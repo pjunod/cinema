@@ -2812,6 +2812,8 @@ clients will spend a failover attempt on an address they cannot resolve. It is
 never given to an unauthenticated caller: `/api/v1/server`, which clients probe
 without a credential to identify an unknown server, does not carry it.
 
+Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
+
 Inspect the media plane directly on each backend before and during a rollout:
 
 ```bash

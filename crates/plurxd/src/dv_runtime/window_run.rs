@@ -140,18 +140,30 @@ impl RuntimeRecipe {
         let ends = self.window_run.ends();
         let (mut held, run) = self.window_run.take().await;
         if let Some(mut run) = run {
-            let continued = run.continues(
+            let compatible = run.continues(
                 &window,
                 frames,
                 &key,
                 &request.request.admission,
                 &request.request.encoder_args,
-            ) && run
-                .ready(
-                    &request.request.cancel,
-                    request.request.preparation_deadline,
-                )
-                .await?;
+            );
+            let continued = if compatible {
+                match run
+                    .ready(
+                        &request.request.cancel,
+                        request.request.preparation_deadline,
+                    )
+                    .await
+                {
+                    Ok(ready) => ready,
+                    Err(error) => {
+                        run.kill().await;
+                        return Err(error);
+                    }
+                }
+            } else {
+                false
+            };
             if continued {
                 let outcome = run_private_window(
                     request,

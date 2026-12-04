@@ -1552,6 +1552,22 @@ pub fn dv_author_hdr10_window(
     bytes: &[u8],
     metadata: crate::fmp4::Hdr10OutputMetadata,
 ) -> Result<Vec<u8>, DvContractError> {
+    author_hdr10_window(bytes, Some(metadata), false)
+}
+
+/// Author the private HVC1 window used only by a rolling HDR10 picture splice.
+pub fn dv_author_hdr10_splice_window(
+    bytes: &[u8],
+    metadata: Option<crate::fmp4::Hdr10OutputMetadata>,
+) -> Result<Vec<u8>, DvContractError> {
+    author_hdr10_window(bytes, metadata, true)
+}
+
+fn author_hdr10_window(
+    bytes: &[u8],
+    metadata: Option<crate::fmp4::Hdr10OutputMetadata>,
+    picture_splice: bool,
+) -> Result<Vec<u8>, DvContractError> {
     use crate::fmp4::{FragmentReader, Unit};
     let invalid = || DvContractError::Invalid("post-encode targeted HDR10 metadata authoring");
     if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
@@ -1562,8 +1578,10 @@ pub fn dv_author_hdr10_window(
     let Some(Unit::Init(mut init)) = reader.next_unit().map_err(|_| invalid())? else {
         return Err(invalid());
     };
-    metadata.write_init(&mut init).map_err(|_| invalid())?;
-    let mut output = init.bytes.clone();
+    if let Some(metadata) = metadata {
+        metadata.write_init(&mut init).map_err(|_| invalid())?;
+    }
+    let mut output = Vec::new();
     let mut fragments = 0;
     while let Some(unit) = reader.next_unit().map_err(|_| invalid())? {
         let mut fragment = match unit {
@@ -1571,9 +1589,26 @@ pub fn dv_author_hdr10_window(
             Unit::Trailer => continue,
             Unit::Init(_) => return Err(invalid()),
         };
-        metadata
-            .write_fragment(&mut fragment, &init)
-            .map_err(|_| invalid())?;
+        if picture_splice {
+            if fragments != 0 {
+                return Err(DvContractError::Invalid(
+                    "HDR10 splice window has multiple fragments",
+                ));
+            }
+            crate::fmp4::video_splice::normalize_hdr10_splice_configuration(
+                &mut init,
+                &mut fragment,
+            )
+            .map_err(|_| DvContractError::Invalid("post-encode HDR10 splice configuration"))?;
+        }
+        if fragments == 0 {
+            output.extend_from_slice(&init.bytes);
+        }
+        if let Some(metadata) = metadata {
+            metadata
+                .write_fragment(&mut fragment, &init)
+                .map_err(|_| invalid())?;
+        }
         fragments += 1;
         output.extend_from_slice(&fragment.bytes);
         if output.len() > 64 * 1024 * 1024 {

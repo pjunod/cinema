@@ -369,6 +369,7 @@ impl TranscodeManager {
             source_mastering_minimum: source_mastering_minimum(stream),
             source_master_metadata: source_master_metadata(stream),
             destination,
+            hdr10_splice_video: false,
             mode,
             decode,
             // The job owns the preemptible qualification permit externally.

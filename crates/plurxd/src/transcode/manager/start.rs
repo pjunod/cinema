@@ -238,6 +238,11 @@ fn selected_copy_request(
     )
     .map_err(|error| format!("selected copy command: {error}"))?;
     let Metric::Known(cpu_ns_per_second) = capacity.cpu_ns_per_second else {
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            crate::cluster_features::AdmissionDimension::Cpu,
+            true,
+        );
         return Err("selected copy CPU capacity is unknown".into());
     };
     if cpu_ns_per_second == 0 {
@@ -2520,6 +2525,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -3455,6 +3461,13 @@ impl TranscodeManager {
             && start_seconds > 0.0
             && !matches!(expected_layout, Some(RollingHlsLayout::FragmentedMuxedV1));
         #[cfg(target_os = "linux")]
+        let witness_hdr10_resume = native_split
+            && basic_split_requested
+            && !options.preserve_dolby_vision
+            && file.dolby_vision.profile == Some(7)
+            && file.dolby_vision.el_present == Some(true)
+            && hdr10plus_video_index.is_none();
+        #[cfg(target_os = "linux")]
         let native_cra_resume = if resumed_split
             && allow_native_split
             && expected_layout.is_none()
@@ -3980,6 +3993,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -4106,7 +4120,7 @@ impl TranscodeManager {
                         .ok_or("legacy copy arguments are absent")?;
                     #[cfg(target_os = "linux")]
                     let clock_output = resume_video_index
-                        .filter(|_| resumed_split)
+                        .filter(|_| resumed_split || witness_hdr10_resume)
                         .or(hdr10plus_video_index)
                         .and_then(|video_index| {
                             source_input

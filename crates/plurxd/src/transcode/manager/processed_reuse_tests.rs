@@ -1897,6 +1897,7 @@ printf '%s\n' '{}'
         source_frame_probe: None,
         preferences,
         destination,
+        hdr10_splice_video: false,
         mode: DvProcessingMode::Fel,
         decode: crate::dv_segment::RendererDecode::Software,
         reconstruction_slot: None,

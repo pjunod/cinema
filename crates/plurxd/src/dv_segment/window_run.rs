@@ -719,7 +719,7 @@ impl WindowRunSlot {
         }
     }
     /// Wait until every run ended without waiting has released what it held.
-    async fn settle_pending(&self) {
+    pub(crate) async fn settle_pending(&self) {
         let pending = std::mem::take(&mut *self.pending.lock().expect("DV window run settlements"));
         for settlement in pending {
             settlement.wait().await;

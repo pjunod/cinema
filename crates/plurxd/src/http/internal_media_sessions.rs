@@ -692,6 +692,11 @@ pub(crate) async fn start(
 ) -> Result<Response, RemoteStartError> {
     let start_deadline = tokio::time::Instant::now() + START_DEADLINE;
     authorize(&state, &headers, START_PATH, &body).await?;
+    // The authenticated caller is the node that placed this work here; the
+    // Activity page shows it as the viewer's node for the stream.
+    let placed_by = exact_auth_from_headers(&headers)
+        .map(|auth| auth.node_id)
+        .filter(|node_id| *node_id != state.node_id);
     let restart_admission = state
         .cluster
         .try_restart_admission()
@@ -875,6 +880,7 @@ pub(crate) async fn start(
                 &user.username,
                 start_deadline,
                 admitted_serving_generation,
+                placed_by.as_deref(),
                 plan.as_ref(),
             );
             let started = crate::vodserve::INITIAL_HARDWARE_START

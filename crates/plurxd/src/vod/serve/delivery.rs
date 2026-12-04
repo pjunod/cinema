@@ -259,6 +259,7 @@ impl VodServe {
                             delivered_bytes: session.delivery.total_bytes(),
                             delivered_bps: session.delivery.recent_bps().map(|bytes| bytes * 8),
                             delivered_idle_ms: session.delivery.idle_for_ms(),
+                            placed_by_node_id: session.placed_by.get().cloned(),
                         },
                         rendition,
                         policy_identity,
