@@ -916,18 +916,23 @@ impl TranscodeManager {
         retained_audio: Option<&plurx_core::playback::audio::AudioDelivery>,
         retained_claim: Option<&plurx_core::playback::audio::AudioClaim>,
     ) -> ResolvedQualityCatalog {
-        let Ok(Some(snapshot)) = self
+        let snapshot = match self
             .store
             .playback_planning_snapshot(file.id, &QUALITY_PLANNING_KEYS)
             .await
-        else {
-            return ResolvedQualityCatalog {
-                selected_unavailable: None,
-                candidates: Vec::new(),
-                measured_candidate_outputs: Vec::new(),
-                create_receipts: None,
-                omissions: Vec::new(),
-            };
+        {
+            Ok(Some(snapshot)) => snapshot,
+            other => {
+                let detail = match other {
+                    Err(error) => error.to_string(),
+                    _ => "no planning snapshot is stored".to_owned(),
+                };
+                return Self::whole_catalog_omitted(
+                    file.id,
+                    crate::media_pool::CatalogOmissionStage::PlanningSnapshot,
+                    &detail,
+                );
+            }
         };
         let identities = (
             Self::plan_source_identity(file),
@@ -937,13 +942,11 @@ impl TranscodeManager {
             || file.size != snapshot.file.size
             || file.mtime != snapshot.file.mtime
         {
-            return ResolvedQualityCatalog {
-                selected_unavailable: None,
-                candidates: Vec::new(),
-                measured_candidate_outputs: Vec::new(),
-                create_receipts: None,
-                omissions: Vec::new(),
-            };
+            return Self::whole_catalog_omitted(
+                file.id,
+                crate::media_pool::CatalogOmissionStage::SourceChanged,
+                "the file's identity, size or mtime differs from its planning snapshot",
+            );
         }
         self.quality_catalog_from_snapshot_progress(
             &snapshot,
@@ -1354,6 +1357,7 @@ impl TranscodeManager {
                 continue;
             }
             if !normalized_geometry && !legacy_geometry_known {
+                omissions.note(height, hdr_requested, Omit::LegacyGeometryUnknown, None);
                 continue;
             }
             let (encoder, grade) = match self
@@ -1789,6 +1793,17 @@ impl TranscodeManager {
     }
 
     /// An empty catalog that says why, for a refusal before the rung loop.
+    /// A catalog that could not be resolved at all, for one named reason.
+    fn whole_catalog_omitted(
+        file_id: i64,
+        stage: crate::media_pool::CatalogOmissionStage,
+        detail: &str,
+    ) -> ResolvedQualityCatalog {
+        let mut omissions = crate::media_pool::CatalogOmissions::default();
+        omissions.note(0, false, stage, Some(detail));
+        Self::omitted_catalog(file_id, omissions)
+    }
+
     fn omitted_catalog(
         file_id: i64,
         omissions: crate::media_pool::CatalogOmissions,

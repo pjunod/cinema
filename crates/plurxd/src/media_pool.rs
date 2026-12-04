@@ -600,12 +600,18 @@ pub(crate) enum CatalogOmissionStage {
     SourceProbe,
     /// Whole catalog: the device's audio claim was refused.
     AudioClaim,
+    /// Whole catalog: no playback planning snapshot could be read.
+    PlanningSnapshot,
+    /// Whole catalog: the file changed since its planning snapshot.
+    SourceChanged,
     // Excluded: policy left the rung out, as intended for this source/device.
     HdrGradeUnavailable,
     HevcNotNegotiated,
     VideoToolboxHevc,
     Collapsed1440,
     UnnormalizedUncached,
+    /// An unnormalized variant, when the source's legacy geometry is unknown.
+    LegacyGeometryUnknown,
 }
 
 impl CatalogOmissionStage {
@@ -620,11 +626,14 @@ impl CatalogOmissionStage {
             Self::RecipeDigest => "recipe_digest",
             Self::SourceProbe => "source_probe",
             Self::AudioClaim => "audio_claim",
+            Self::PlanningSnapshot => "planning_snapshot",
+            Self::SourceChanged => "source_changed",
             Self::HdrGradeUnavailable => "hdr_grade_unavailable",
             Self::HevcNotNegotiated => "hevc_not_negotiated",
             Self::VideoToolboxHevc => "videotoolbox_hevc",
             Self::Collapsed1440 => "collapsed_1440",
             Self::UnnormalizedUncached => "unnormalized_uncached",
+            Self::LegacyGeometryUnknown => "legacy_geometry_unknown",
         }
     }
 
@@ -640,6 +649,8 @@ impl CatalogOmissionStage {
                 | Self::RecipeDigest
                 | Self::SourceProbe
                 | Self::AudioClaim
+                | Self::PlanningSnapshot
+                | Self::SourceChanged
         )
     }
 }
@@ -745,6 +756,20 @@ mod catalog_omission_tests {
         assert_eq!(
             record.details,
             ["2160p failed movie_plan: CANARY detail stays local"]
+        );
+    }
+
+    #[test]
+    fn a_catalog_that_never_reached_its_rungs_names_a_failed_stage() {
+        for stage in [Stage::PlanningSnapshot, Stage::SourceChanged] {
+            assert!(stage.failed(), "{}", stage.as_str());
+        }
+        assert!(!Stage::LegacyGeometryUnknown.failed());
+        let mut record = CatalogOmissions::default();
+        record.note(0, false, Stage::SourceChanged, Some("mtime moved"));
+        assert_eq!(
+            catalog_omission_summary(&record.omissions),
+            "0p failed source_changed"
         );
     }
 }
