@@ -431,7 +431,7 @@ pub(crate) fn native_fel_windows(
         .checked_add(frames)
         .ok_or("source frame overflow")?;
     let step = u64::from(grid.denominator);
-    // The rolling HDR10 owner already proved this segment's first picture.
+    // The rolling owner already proved this segment's first picture.
     // Begin with a full private window at that cut so the helper can reuse
     // the same frame cap through the segment. The film-head producer uses
     // its original grid boundaries when preparing indexed reusable media.
@@ -3657,7 +3657,7 @@ async fn blocking_reserved_write<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hdr10_private_windows_fill_from_the_proved_rolling_cut() {
+    fn native_fel_private_windows_fill_from_the_proved_rolling_cut() {
         let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
             .expect("exact movie frame grid");
         let local = super::native_fel_windows(13, 144, grid, Some(3_072))
@@ -3686,6 +3686,24 @@ mod tests {
                 .map(|entry| entry.duration_ticks)
                 .collect::<Vec<_>>(),
             [35 * 1_001, 48 * 1_001, 48 * 1_001, 13 * 1_001],
+        );
+    }
+
+    #[test]
+    fn profile81_resume_windows_fit_one_helper_from_the_ordinary_cut() {
+        let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
+            .expect("exact movie frame grid");
+        let first = 1_884 * 48 + 26;
+        let entries = super::native_fel_windows(first, 154, grid, Some(19 * 256))
+            .expect("ordinary Resume segment");
+        assert_eq!(entries[0].start_ticks, first * 1_001);
+        assert_eq!(entries[3].end_ticks(), (first + 154) * 1_001);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.duration_ticks / 1_001)
+                .collect::<Vec<_>>(),
+            [48, 48, 48, 10],
         );
     }
 
