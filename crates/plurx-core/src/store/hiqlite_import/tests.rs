@@ -555,8 +555,9 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // v140), leaving the count unchanged. Progressive subtitle operations,
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
-    // 129 with linked Plex accounts (SQLite v152; sealed `token`).
-    assert_eq!(names.len(), 129, "review every imported durable table");
+    // 129 with linked Plex accounts (SQLite v152; sealed `token`); 131 with
+    // Plex imports (v153; sealed `token_envelope`) and sessions (v154).
+    assert_eq!(names.len(), 131, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

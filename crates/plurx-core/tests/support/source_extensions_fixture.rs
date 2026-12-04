@@ -1291,23 +1291,35 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector's linked accounts (v152). It is newest and
-/// independent of every older extension, so the fixture drops it only when it
-/// is empty.
+/// Rewind the Plex source connector tables (v152 accounts, v153 imports, v154
+/// sessions). They are newest and independent of every older extension, so
+/// the fixture drops them only when they are empty.
 fn rewind_empty_plex_to_v151(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if version != 152 {
+    if !(152..=154).contains(&version) {
         return;
     }
+    let tables = [
+        (154, "sharing_plex_sessions"),
+        (153, "sharing_plex_imports"),
+        (152, "plex_accounts"),
+    ];
     within_fixture_savepoint(conn, || {
-        let rows: i64 = conn
-            .query_row("SELECT count(*) FROM plex_accounts", [], |r| r.get(0))
-            .expect("Plex row count");
-        assert_eq!(rows, 0, "historical fixture must not discard plex_accounts");
-        conn.execute_batch("DROP TABLE plex_accounts; PRAGMA user_version=151;")
-            .expect("drop Plex accounts");
+        for (introduced, table) in tables {
+            if version < introduced {
+                continue;
+            }
+            let rows: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .expect("Plex row count");
+            assert_eq!(rows, 0, "historical fixture must not discard {table}");
+            conn.execute_batch(&format!("DROP TABLE {table};"))
+                .expect("drop Plex table");
+        }
+        conn.pragma_update(None, "user_version", 151)
+            .expect("Plex rewind ordinal");
     });
 }
 
@@ -1545,7 +1557,7 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the Plex accounts (v152)
+    // Rewind appended extensions in reverse order: the Plex tables (v152-v154)
     // are the newest, then the title Prepare request (v151), the AI authority
     // overlay and older ones.
     rewind_empty_plex_to_v151(conn);

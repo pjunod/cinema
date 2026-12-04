@@ -1411,6 +1411,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::dv_title_jobs::MIGRATION_V4,
     // v152: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
+    // v153: Plex imports beside their sharing_imports rows.
+    super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
+    // v154: Plex playback sessions.
+    super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

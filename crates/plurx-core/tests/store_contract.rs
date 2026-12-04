@@ -20829,6 +20829,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "sharing_imports",
             "sharing_ingress_custody",
             "sharing_invitations",
+            "sharing_plex_imports",
+            "sharing_plex_sessions",
             "sharing_relay_upstream",
             "sharing_rotations",
             "sharing_viewers",
