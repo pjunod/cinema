@@ -1264,7 +1264,10 @@ impl TranscodeManager {
                         None
                     }
                 }
-                Err(error) if replacement_deadline.is_none_or(|outer| Instant::now() < outer) => {
+                Err(error)
+                    if replacement_deadline
+                        .is_none_or(|outer| tokio::time::Instant::now() < outer) =>
+                {
                     tracing::info!(
                         target: "plurxd::transcode",
                         file_id = req.file_id,
