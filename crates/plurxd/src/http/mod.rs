@@ -738,6 +738,11 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/cluster/jobs/{id}/prioritize"
         | "/api/v1/cluster/jobs/{id}/cancel"
         | "/api/v1/cluster/jobs/{id}/retry"
+        | "/api/v1/cluster/jobs/overview"
+        | "/api/v1/cluster/jobs/{id}/front"
+        | "/api/v1/cluster/jobs/{id}/run-on"
+        | "/api/v1/cluster/jobs/pause"
+        | "/api/v1/cluster/jobs/retry-cause"
         | "/api/v1/cluster/backups"
         | "/api/v1/cluster/ingress"
         | "/api/v1/cluster/media"
@@ -1804,6 +1809,7 @@ pub fn router(state: AppState) -> Router {
         .route("/cluster/status", get(cluster_operations::aggregate))
         .route("/cluster/features", get(cluster_features::features))
         .route("/cluster/jobs", get(background_jobs::list))
+        .route("/cluster/jobs/overview", get(background_jobs::overview))
         .route(
             "/cluster/work/storage-domains",
             get(background_jobs::storage_domains),
@@ -2161,6 +2167,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/cluster/jobs/{id}/cancel", post(background_jobs::cancel))
         .route("/cluster/jobs/{id}/retry", post(background_jobs::retry))
+        .route("/cluster/jobs/{id}/front", post(background_jobs::front))
+        .route("/cluster/jobs/{id}/run-on", post(background_jobs::run_on))
+        .route("/cluster/jobs/pause", post(background_jobs::pause))
+        .route(
+            "/cluster/jobs/retry-cause",
+            post(background_jobs::retry_cause),
+        )
         .route("/cluster/backups", post(crate::backup::create))
         .route("/cluster/leave", post(cluster::leave))
         .route(

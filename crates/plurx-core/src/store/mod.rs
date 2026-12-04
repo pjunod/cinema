@@ -275,6 +275,8 @@ pub mod background_jobs;
 pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
 mod background_job_turns;
+#[cfg(test)]
+mod background_jobs_activity_tests;
 pub mod background_jobs_artwork;
 mod background_jobs_copy_output;
 mod background_jobs_delivery;
