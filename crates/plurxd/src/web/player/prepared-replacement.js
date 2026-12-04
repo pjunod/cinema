@@ -1187,7 +1187,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let settled=false,priorMediaTime=null,advancingSteps=0;
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
-  let previousLag=null,corrected=false;
+  let previousLag=null,trim=null,corrected=false;
   let videoCallbacks=0,badFrames=0,lastFrameAt=null,lastAdvancingFrameAt=null;
   state.overlapPhase="video";
   const live=()=>PLAYER===p&&preparedState(p)===state
@@ -1207,6 +1207,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       try{ cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId); }catch(e){}
     state.handoffFrameCallbackId=null;
     if(!live()) return;
+    if(trim){
+      try{ spare.playbackRate=trim.rate; }catch(e){}
+    }
     if(voluntary&&(p.waitAt||v.paused||v.seeking||bufferRunway(v)<10
       ||(p.directedChange?.autoMove?.retainIncumbent&&!preparedQualityProofReady(p,state)))){
       failPreparedReplacement(p,state,"quality proof expired or incumbent pressure before voluntary commit");
@@ -1254,7 +1257,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       finish(false,"viewer-intent");
       return true;
     }
-    if(Number(spare.playbackRate)!==Number(v.playbackRate)||!preparedAlignedBuffered(spare)){
+    const rate=Number(v.playbackRate);
+    if(Number(spare.playbackRate)!==(trim?trim.faster:rate)
+      ||(trim&&rate!==trim.rate)||!preparedAlignedBuffered(spare)){
       finish(false,"lost-alignment");
       return true;
     }
@@ -1267,15 +1272,35 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // deadline, instead of comparing only the incumbent's new frame against
     // the successor's preceding frame. Exposure still requires the same
     // decoded one-frame tolerance and fresh evidence from both observers.
-    const rate=Number(v.playbackRate);
+    if(trim){
+      if(targetFrame===trim.successorFrame||incumbentFrame===trim.incumbentFrame) return false;
+      const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.faster);
+      if(!Number.isFinite(frameSeconds)||!(offset>=-frameSeconds/2)) return false;
+      try{ spare.playbackRate=trim.rate; }
+      catch(e){ finish(false,"frame-alignment-rate");return true; }
+      clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
+        message:`prepared ${state.sessionId} restored rate after decoded offset reached ${Math.round(offset*1000)} ms`},playbackContext()));
+      trim=null;
+      if(state.exposeFrameCallbackId!=null)
+        cancelPlaybackVideoFrame(spare,state.exposeFrameCallbackId);
+      if(state.handoffFrameCallbackId!=null)
+        cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId);
+      state.exposeFrameCallbackId=null;
+      state.handoffFrameCallbackId=null;
+      state.overlapPhase="corrected-video";
+      priorFrame=null;targetFrame=null;frameSeconds=null;
+      priorMediaTime=null;advancingSteps=0;lastAdvancingFrameAt=null;
+      incumbentFrame=null;lastIncumbentFrameAt=null;
+      requestFrame();
+      return true;
+    }
     if(preparedFramesMeet(incumbentFrame,targetFrame,frameSeconds,rate)){
       finish(true);
       return true;
     }
     if(!state.hls||corrected||!Number.isFinite(frameSeconds)) return false;
-    // Chrome can match the element clocks while the MSE successor presents
-    // older pictures. Re-aim only on repeated decoded lag, within the same
-    // buffered range. The existing deadline still owns the renewed proof.
+    // Converge the hidden decoder with the incumbent without flushing it.
+    // Wait for repeated lag and restore the viewer's rate before new proof.
     const lag=-preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
     if(!(lag>frameSeconds&&lag*1000<=PREPARED_ALIGN_SLACK_MS)){
       previousLag=null;
@@ -1284,28 +1309,15 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     if(previousLag?.frame===targetFrame) return false;
     const stable=previousLag&&Math.abs(previousLag.seconds-lag)<=frameSeconds/2;
     previousLag={frame:targetFrame,seconds:lag};
-    // A media seek presents the frame containing its target. Aim inside
-    // that decoded frame so timestamp rounding does not select its neighbor.
-    const advance=lag+frameSeconds/2;
-    if(!stable||advance*1000>PREPARED_ALIGN_SLACK_MS||!preparedAlignedBuffered(spare,advance)) return false;
+    const faster=Math.min(4,rate*1.5);
+    if(!stable||!(faster>rate)||!preparedAlignedBuffered(spare,lag)) return false;
     corrected=true;
-    if(state.exposeFrameCallbackId!=null)
-      cancelPlaybackVideoFrame(spare,state.exposeFrameCallbackId);
-    if(state.handoffFrameCallbackId!=null)
-      cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId);
-    state.exposeFrameCallbackId=null;
-    state.handoffFrameCallbackId=null;
-    state.overlapPhase="corrected-video";
-    priorFrame=null;targetFrame=null;frameSeconds=null;
-    priorMediaTime=null;advancingSteps=0;lastAdvancingFrameAt=null;
-    incumbentFrame=null;lastIncumbentFrameAt=null;
-    try{
-      spare.currentTime+=advance;
-    }catch(e){ finish(false,"frame-alignment-seek");return true; }
-    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frames",
-      message:`prepared ${state.sessionId} advanced ${Math.round(advance*1000)} ms for decoded lag of ${Math.round(lag*1000)} ms`},playbackContext()));
-    requestFrame();
-    return true;
+    try{ spare.playbackRate=faster; }
+    catch(e){ finish(false,"frame-alignment-rate");return true; }
+    trim={rate,faster,successorFrame:targetFrame,incumbentFrame};
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
+      message:`prepared ${state.sessionId} trimming decoded lag of ${Math.round(lag*1000)} ms at rate ${faster}`},playbackContext()));
+    return false;
   };
   const requestIncumbentFrame=()=>{
     if(settled) return;
@@ -1331,7 +1343,6 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     state.exposeFrameCallbackId=null;
     if(settled) return;
     if(!live()){ finish(false,"stale-owner"); return; }
-    if(state.overlapPhase==="corrected-video"&&spare.seeking){ requestFrame();return; }
     lastFrameAt=performance.now();
     videoCallbacks++;
     const mediaTime=Number(meta&&meta.mediaTime);
