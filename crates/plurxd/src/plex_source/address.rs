@@ -70,6 +70,34 @@ pub(crate) struct AddressUnverified;
 
 const FORWARDING_HEADERS: [&str; 4] = ["x-forwarded-for", "forwarded", "x-real-ip", "via"];
 
+/// Refuse a public request that carries forwarding headers from a peer that
+/// is not a trusted proxy: it is evidence of an unconfigured proxy.
+fn verified_peer(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted: &[IpNet],
+) -> Result<(), AddressUnverified> {
+    let peer = peer.map(|p| canonical(p.ip())).ok_or(AddressUnverified)?;
+    let proxied = trusted.iter().any(|net| net.contains(&peer));
+    if !proxied && FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        return Err(AddressUnverified);
+    }
+    Ok(())
+}
+
+/// The viewer address of a public request after Start, computed once by the
+/// node that received it (the edge). A forwarded request carries this value
+/// to the owner over the authenticated cluster hop; nothing a client sends
+/// on the hop's behalf is read.
+pub(crate) fn request_viewer(
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    trusted: &[IpNet],
+) -> Result<IpAddr, AddressUnverified> {
+    verified_peer(headers, peer, trusted)?;
+    Ok(canonical(crate::http::client_ip(headers, peer, trusted)))
+}
+
 /// Decide the viewer address at Start.
 pub(crate) fn admit(
     headers: &HeaderMap,
@@ -79,11 +107,7 @@ pub(crate) fn admit(
     dialled: &ServerTarget,
     attached: &[IpNet],
 ) -> Result<ViewerAddress, AddressUnverified> {
-    let peer = peer.map(|p| canonical(p.ip())).ok_or(AddressUnverified)?;
-    let proxied = trusted.iter().any(|net| net.contains(&peer));
-    if !proxied && FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
-        return Err(AddressUnverified);
-    }
+    verified_peer(headers, peer, trusted)?;
     let viewer = canonical(viewer);
     if viewer.is_unspecified()
         || viewer.is_loopback()
@@ -417,6 +441,30 @@ mod tests {
                 &attached
             ),
             Ok(ViewerAddress::Forward("8.8.4.4".parse().expect("fixture")))
+        );
+    }
+
+    #[test]
+    fn a_later_request_is_refused_as_start_refuses_it() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.1.1.1".parse().expect("fixture"));
+        // From an untrusted peer: refused, never read.
+        assert_eq!(
+            request_viewer(&headers, peer("8.8.4.4"), &[]),
+            Err(AddressUnverified)
+        );
+        assert_eq!(
+            request_viewer(&HeaderMap::new(), None, &[]),
+            Err(AddressUnverified)
+        );
+        // Without them, the socket peer; through a trusted proxy, its client.
+        assert_eq!(
+            request_viewer(&HeaderMap::new(), peer("::ffff:8.8.4.4"), &[]),
+            Ok("8.8.4.4".parse().expect("fixture"))
+        );
+        assert_eq!(
+            request_viewer(&headers, peer("10.42.0.9"), &[net("10.42.0.9/32")]),
+            Ok("1.1.1.1".parse().expect("fixture"))
         );
     }
 

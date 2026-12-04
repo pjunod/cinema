@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-04, plurx has 462 routes declared by the ordinary listener's
+As of 2026-12-04, plurx has 464 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 462 routes across the registered routers.
+plurx has 464 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -4506,6 +4506,8 @@ streaming, and refuses a response signed for the wrong node or nonce.
 | POST | `/internal/cluster/sharing/receiver/forward` | 128 KiB | Relays one authorized Shared receiver resource or direct response to its retained physical owner, with exact accepted-ingress custody and bounded streaming. SQL routing metadata cannot adopt an absent actor. |
 | POST | `/internal/cluster/sharing/receiver/control` | 128 KiB | Relays bounded Shared receiver status/control/End through the existing receiver dispatch. End uses retained cleanup authority without registering a new writer; response bound 64 KiB. |
 | POST | `/internal/cluster/sharing/receiver/register`, `/internal/cluster/sharing/receiver/ack` | 128 KiB | Authenticates one exact receiver ingress registration or actual-closure acknowledgement against the current owner fence and custody record. |
+| POST | `/internal/cluster/sharing/receiver/plex/forward` | 128 KiB | Relays one Plex playback resource (master, index or a listed segment) to the session's owner node, streamed with the receiver forwarding body limits. Exact-request member authentication; the envelope names the owner node, incarnation and epoch the edge read from the route, and carries the viewer address the edge computed. The owner refuses a hop whose incarnation or epoch is not its live session's. |
+| POST | `/internal/cluster/sharing/receiver/plex/control` | 128 KiB | Relays Plex playback status, control (canonical body, 64 KiB) and DELETE to the session's owner node, which serves them as a direct request with the carried viewer address. Member-signed reply, response bound 64 KiB; the edge passes on only control answers valid for the exchange or the control error pairs. |
 | POST | `/internal/cluster/media/sessions/quality-control` | 4 KiB | Relays one quality-cancellation exchange to the expected owner (§10) |
 | POST | `/internal/cluster/media/sessions/retain-output` | 1 KiB | Relays `{session_id, expected_owner_node_id}` for `POST /hls/{session}/retain-output`; a different owner is 400 |
 | POST | `/internal/cluster/media/sessions/quality-schedule` | 160 KiB | Relays one quality-schedule exchange `{session_id, expected_owner_node_id, deadline_unix_ms, request}` with an inherited deadline; a different owner is 400 and the public status contract (§9.6) applies |
