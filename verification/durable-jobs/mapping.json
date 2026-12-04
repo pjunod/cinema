@@ -83,7 +83,7 @@
         "table": "proposal \u00a74.1 queue protocol trait",
         "scope": "item",
         "item": "trait BackgroundJobStore",
-        "item_sha256": "020f19ff0e50d2384be3efa89c672b26b1d8b3477ff90159d457b47ca0f13a35"
+        "item_sha256": "44951ea553a07aae831cd6f36dd42ffc07fddd1e5ec0bbb3391345cc7c0ae470"
       },
       {
         "anchor": "pub struct JobToken {",
@@ -99,7 +99,7 @@
         "table": "proposal \u00a74.1 shared queue adapter",
         "scope": "item",
         "item": "impl<T: QueueSql> BackgroundJobStore for T",
-        "item_sha256": "571ddebe5fc651e95df742fef9b6847d10bd5f886b06b46bb8bb2bbccc86520b"
+        "item_sha256": "2bb43d1bd8030e7b7b8dc110937807f3e07c888d4d8aeb11a46b442c945a85f1"
       },
       {
         "anchor": "            || self.now_ms.saturating_sub(self.dispatched_at_ms) >= CLAIM_RESOLUTION_WINDOW_MS",
@@ -131,7 +131,7 @@
         "table": "review \u00a72 citation crates/plurx-core/src/store/background_jobs.rs:532",
         "scope": "item",
         "item": "macro_rules! claim_state",
-        "item_sha256": "1e8c6d95505891ee58c71256ecc74d2487a19e073e2efbf2749c0a03d325bd54"
+        "item_sha256": "959ad94011a15147d4f4e1e76cc835e0b4bdf1e8541010cd2455b528e6ea30ff"
       },
       {
         "anchor": "    AND job.lease_expires_ms > now_ms AND job.state = 'running'",
@@ -699,7 +699,7 @@
         "table": "proposal \u00a74.1 library worker",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       {
         "anchor": "            Request::Bind => {",
@@ -723,7 +723,7 @@
         "table": "review \u00a73 citation crates/plurxd/src/library_work.rs:434",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       {
         "anchor": "    async fn run_targeted(",
@@ -1547,7 +1547,7 @@
         "anchor": "async fn claim_attempt<T: QueueSql + ?Sized>(",
         "scope": "item",
         "item": "fn claim_attempt",
-        "item_sha256": "681c35e7fc597e6f03b8303151c0e7a7f5ec6f6007d448f2e9492ad3a948ca16"
+        "item_sha256": "a8f4a4d823d653d975a9fc27ba8897815750920386f412ada740d3e411d1cbc6"
       },
       {
         "table": "same-file dependency of claim_job: background_jobs.rs fn local_claim_verdict",
