@@ -1042,8 +1042,9 @@ pub enum BlockKeeping {
 /// added to a delivered presentation time to find its source frame; `None`
 /// derives it once, from the source frame whose blocks the first delivered
 /// frame carries (a seek or a remux that restarts the clock), and then holds
-/// every later frame to it. Panics naming the route, frame and block that
-/// differ.
+/// every later frame to it. The delivered frames must be the source's frames
+/// across the span they cover, each exactly once. Panics naming the route,
+/// frame and block that differ.
 /// Returns how many delivered frames were compared, which must be every
 /// delivered frame.
 pub fn assert_dv_blocks_kept(
@@ -1074,6 +1075,22 @@ pub fn assert_dv_blocks_kept(
             });
         from.presentation - first.presentation
     });
+    // Every frame once, and no frame missing: the delivered times are the
+    // source's frames across the span delivered, no more and no fewer. Equal
+    // blocks on a duplicated or skipped frame would otherwise pass.
+    let mut times: Vec<i128> = delivered.iter().map(|f| f.presentation + offset).collect();
+    times.sort_unstable();
+    let (first, last) = (times[0], times[times.len() - 1]);
+    let mut span: Vec<i128> = source
+        .iter()
+        .map(|f| f.presentation)
+        .filter(|t| (first..=last).contains(t))
+        .collect();
+    span.sort_unstable();
+    assert_eq!(
+        times, span,
+        "{route}: delivered frames are not the source's frames {first}..={last}, each once"
+    );
     for (n, frame) in delivered.iter().enumerate() {
         let at = frame.presentation + offset;
         let from = source

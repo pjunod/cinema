@@ -3403,32 +3403,57 @@ fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
     use std::process::Command;
 
     plurx_core::testfixtures::require_ffmpeg();
-    let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
-    let mut reader = FragmentReader::new();
-    reader.push(&source);
-    let Some(Unit::Init(init)) = reader.next_unit().expect("source init") else {
-        panic!("the vector begins with an init");
+    let timescale_of = |stream: &[u8]| {
+        let mut reader = FragmentReader::new();
+        reader.push(stream);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("source init") else {
+            panic!("the vector begins with an init");
+        };
+        init.video().expect("video").timescale
     };
-    let timescale = init.video().expect("video").timescale;
-    let frames = plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
-        .expect("source blocks")
-        .len();
+    // The P8.1 vector has one keyframe, so it proves the remux from the
+    // start. A seek needs keyframes to land on: the clean-CRA film (one every
+    // 42 frames, 12 s) with the same synthetic blocks in every sample.
+    let vector = plurx_core::testfixtures::synthetic_dv_vector("p81");
+    let film = {
+        let mut command = Command::new(plurx_core::testfixtures::ffmpeg());
+        command
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(plurx_core::testfixtures::source("clean-cra"))
+            .args([
+                "-map", "0:v:0", "-an", "-sn", "-c:v", "copy", "-tag:v", "hvc1",
+            ])
+            .args([
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]);
+        plurx_core::testfixtures::with_synthetic_cm4plus_rpus(&plurx_core::testfixtures::run(
+            &mut command,
+        ))
+    };
 
     let base = crate::test_tempdir().expect("progressive scratch");
-    let input = base.path().join("SYNTHETIC-cm4plus-p81.mp4");
-    std::fs::write(&input, &source).expect("write vector");
-    let mut media = hevc_file(Some("dolby_vision"));
-    media.path = input.clone();
-    media.dolby_vision.profile = Some(8);
-    media.dolby_vision.level = Some(6);
-    media.dolby_vision.bl_compat_id = Some(1);
-    media.dolby_vision.el_present = Some(false);
-    media.dolby_vision.rpu_present = Some(true);
-
-    for (route, start) in [
-        ("progressive remux", 0.0),
-        ("progressive remux, seek", 0.05),
+    for (route, source, start) in [
+        ("progressive remux", &vector, 0.0),
+        ("progressive remux, seek", &film, 5.0),
     ] {
+        let timescale = timescale_of(source);
+        let frames = plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(source)
+            .expect("source blocks")
+            .len();
+        let input = base.path().join(format!("SYNTHETIC-cm4plus-{start}.mp4"));
+        std::fs::write(&input, source).expect("write vector");
+        let mut media = hevc_file(Some("dolby_vision"));
+        media.path = input.clone();
+        media.dolby_vision.profile = Some(8);
+        media.dolby_vision.level = Some(6);
+        media.dolby_vision.bl_compat_id = Some(1);
+        media.dolby_vision.el_present = Some(false);
+        media.dolby_vision.rpu_present = Some(true);
+
         let output = base.path().join(format!("progressive-{start}.mp4"));
         let mut command = Command::new(crate::ffmpeg::ffmpeg_bin());
         command
@@ -3456,15 +3481,25 @@ fn progressive_remux_keeps_every_extension_block_from_start_and_seek() {
             String::from_utf8_lossy(&result.stderr)
         );
         let delivered = std::fs::read(&output).expect("progressive output");
+        // The offset is derived from the first delivered frame's blocks, which
+        // carry its source frame index, and every later frame is held to it.
         let compared = plurx_core::testfixtures::assert_dv_blocks_kept(
             route,
-            &source,
+            source,
             &delivered,
             None,
             plurx_core::testfixtures::BlockKeeping::Every,
         );
-        // A copy seek lands on the keyframe at or before the request, and
-        // this vector has one, so both runs deliver every frame.
-        assert_eq!(compared, frames, "{route}");
+        if start == 0.0 {
+            assert_eq!(compared, frames, "{route}: every frame");
+        } else {
+            // A copy seek lands on the keyframe at or before 5 s (frame 84,
+            // 3.5 s) and runs to the end.
+            assert!(
+                compared < frames && compared > 0,
+                "{route}: {compared} of {frames}"
+            );
+            assert_eq!(compared, frames - 84, "{route}: from the keyframe at 3.5 s");
+        }
     }
 }
