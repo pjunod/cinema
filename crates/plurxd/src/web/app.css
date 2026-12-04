@@ -1046,15 +1046,67 @@
   .devcheck-note{padding:12px 14px;margin:12px 0 0;border:1px solid var(--line);border-radius:8px;font-size:12px;line-height:1.6;color:var(--muted)}
   .setdestinations a:focus-visible,.setdetails>summary:focus-visible{outline:2px solid var(--accent);outline-offset:4px;border-radius:6px}
   @media(max-width:360px){.devcheck-head{display:block}.devcheck-status{display:block;margin-top:6px}}
-  .setgrid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;align-items:start}
-  #dv-recovery-guards h3.section{font-size:12px;margin:14px 0 4px;padding:0;border:0;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
-  #dv-recovery-guards>div{font-size:13px}
-  .subsrc-rides{margin:8px 0;padding-left:18px;font-size:13px;line-height:1.6}
-  .subsrc-rides li{margin:2px 0;overflow-wrap:anywhere}
+  /* Settings › Maintenance: a plain settings list, one row per setting
+     (docs/mockups/maintenance-redesign.html). Group lines carry the group's
+     status; only the two check tables open, in place. */
+  .adminwrap.maintwrap{max-width:1240px}
+  .mt-node{font-size:12.5px;color:var(--muted)}
+  .mt-node b{color:var(--text)}
+  .mt-list{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}
+  table.mt{width:100%;border-collapse:collapse;table-layout:fixed}
+  .mt th{text-align:left;padding:9px 16px;border-bottom:1px solid var(--line);color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase;letter-spacing:.06em;background:color-mix(in srgb,var(--panel2) 55%,var(--panel))}
+  .mt>tbody>tr>td{padding:9px 16px;border-bottom:1px solid var(--line);font-size:13px;vertical-align:middle}
+  .mt>tbody>tr:last-child>td{border-bottom:0}
+  .mt .mt-t{font-weight:600;font-size:14px}
+  .mt .mt-d{color:var(--muted);font-size:12.5px}
+  .mt tr.mt-grp>td{background:color-mix(in srgb,var(--panel2) 55%,var(--panel));padding:8px 16px;border-top:1px solid var(--line)}
+  .mt tr.mt-grp b{font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+  .mt .mt-grpright{float:right;font-size:12.5px;color:var(--muted)}
+  .mt .good{color:var(--good)} .mt .bad{color:var(--bad)} .mt .warn{color:var(--warn)}
+  .mt-cache{display:inline-flex;gap:10px;align-items:center}
+  .mt-bar{display:inline-block;width:160px;height:5px;border-radius:3px;background:var(--line);overflow:hidden}
+  .mt-bar i{display:block;height:100%;background:var(--accent)}
+  .mt td.mt-stat{color:var(--muted);overflow-wrap:anywhere}
+  .mt .mt-act{text-align:right}
+  .mt .mt-act button{white-space:nowrap}
+  .mt select.every{min-width:130px;max-width:100%}
+  .mt-save{font-size:11.5px;min-height:0;margin-top:3px}
+  .mt-save:empty{display:none}
+  .mt-save.ok{color:var(--good)} .mt-save.bad{color:var(--bad)}
+  .mt-running{color:var(--accent)}
+  .mt-tgl{display:inline-flex;gap:9px;align-items:center;font-size:13px;cursor:pointer;position:relative;margin:0;color:var(--text)}
+  .mt-tgl input{position:absolute;opacity:0;width:1px;height:1px;margin:0}
+  .mt-tgl i{width:34px;height:20px;border-radius:10px;background:var(--line);position:relative;transition:.15s;flex:none}
+  .mt-tgl i:after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:var(--text);transition:.15s}
+  .mt-tgl input:checked+i{background:var(--accent)}
+  .mt-tgl input:checked+i:after{left:16px;background:#fff}
+  .mt-tgl input:focus-visible+i{outline:2px solid var(--accent);outline-offset:2px}
+  .mt-tgl input:disabled+i{opacity:.5}
+  .mt-lnk{background:transparent;border:0;padding:0;font:inherit;font-weight:500;color:var(--accent);text-decoration:underline;text-underline-offset:3px;font-size:13px;cursor:pointer}
+  .mt tr.mt-drawer>td{padding:2px 16px 14px}
+  .mt-box{border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
+  .mt-boxhead{display:flex;gap:10px;align-items:baseline;padding:8px 14px;background:color-mix(in srgb,var(--panel2) 55%,var(--panel));border-bottom:1px solid var(--line)}
+  .mt-boxhead b{font-size:13px}
+  .mt-boxhead span{font-size:12.5px;color:var(--muted)}
+  .mt-boxnote{padding:8px 14px;font-size:12.5px;color:var(--muted)}
+  table.mt-checks{width:100%;border-collapse:collapse;table-layout:fixed}
+  .mt-checks th{background:transparent;padding:7px 14px 5px;font-size:10.5px;text-align:left;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.06em;border-bottom:1px solid var(--line)}
+  .mt-checks td{padding:7px 14px;font-size:13px;vertical-align:middle;overflow-wrap:anywhere;border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
+  .mt-checks tr:last-child td{border-bottom:0}
+  .mt-st{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:999px;padding:2px 9px;font-size:11.5px;font-weight:650;background:var(--panel2);white-space:nowrap;color:var(--text)}
+  .mt-st.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line))}
+  .mt-st .dot{width:8px;height:8px;border-radius:50%;background:var(--muted);display:inline-block}
+  .mt-st .dot.good{background:var(--good)} .mt-st .dot.warn{background:var(--warn)}
+  @media(max-width:640px){
+    .adminwrap table.mt colgroup,.adminwrap table.mt-checks colgroup{display:none}
+    .adminwrap .mt>tbody>tr{border:0;border-bottom:1px solid var(--line);border-radius:0;margin:0;padding:10px 13px}
+    .adminwrap .mt>tbody>tr>td{padding:3px 0;border:0}
+    .adminwrap .mt .mt-act{text-align:left}
+    .adminwrap .mt-checks tr{padding:6px 10px;margin:0;border-radius:0;border:0;border-bottom:1px solid var(--line)}
+  }
   .chk{display:inline-flex;align-items:center;gap:8px;font-size:13.5px;color:var(--text);margin:0;padding:8px 0}
   .chk input[type=checkbox]{width:18px;min-width:0;height:18px;margin:0;accent-color:var(--accent)}
   @media(min-width:900px){ .adminwrap td.rowactions{white-space:nowrap} .adminwrap td.rowactions>.row{flex-wrap:nowrap!important} }
-  .setgrid2>.card{margin:0;min-width:0}
   .pill.ok{color:var(--good);border-color:color-mix(in srgb,var(--good) 55%,var(--line))}
   .pill.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 55%,var(--line))}
   .pill.bad{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 55%,var(--line))}

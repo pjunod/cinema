@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-03, plurx has 459 routes declared by the ordinary listener's
+As of 2026-12-04, plurx has 461 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 459 routes across the registered routers.
+plurx has 461 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -498,6 +498,8 @@ of never storing it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
+| POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
 | GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
 
