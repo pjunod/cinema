@@ -104,6 +104,8 @@ pub use downloaded_subtitles::{
     valid_downloaded_vtt, MAX_DOWNLOADED_SUBTITLES, MAX_DOWNLOADED_SUBTITLE_BYTES,
 };
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
+pub mod access_tokens;
+pub use access_tokens::AccessTokenStore;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -6967,6 +6969,7 @@ pub trait Store:
     + FileGrantStore
     + PlaybackHandoffStore
     + DelegationStore
+    + AccessTokenStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7031,6 +7034,7 @@ impl<T> Store for T where
         + FileGrantStore
         + PlaybackHandoffStore
         + DelegationStore
+        + AccessTokenStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore

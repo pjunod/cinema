@@ -135,6 +135,8 @@ mod jellyfin_play;
 mod library_schedule;
 #[path = "store_contract/offload.rs"]
 mod offload;
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/planning_capacity.rs"]
 mod planning_capacity;
 #[path = "store_contract/playback_device_caps.rs"]
@@ -20717,6 +20719,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
     assert_eq!(
         imported_tables,
         [
+            "access_tokens_key_expiry",
+            "access_tokens_personal",
             "analysis_attempts",
             "analysis_lifecycle_counters",
             "analysis_requests",
