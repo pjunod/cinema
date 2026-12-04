@@ -24,6 +24,8 @@ pub(crate) struct PlexIndex {
     body: String,
     segments: u32,
     duration_ms: i64,
+    /// Where each segment starts on the title, from its `EXTINF`s.
+    starts_ms: Vec<i64>,
 }
 
 impl PlexIndex {
@@ -37,6 +39,11 @@ impl PlexIndex {
 
     pub(crate) fn duration_ms(&self) -> i64 {
         self.duration_ms
+    }
+
+    /// Where segment `n` starts on the title, if this index lists it.
+    pub(crate) fn segment_start_ms(&self, n: u32) -> Option<i64> {
+        self.starts_ms.get(usize::try_from(n).ok()?).copied()
     }
 
     /// The Plex segment a `seg<n>.ts` request names, if this index lists it.
@@ -65,6 +72,7 @@ pub(crate) fn normalise_index(raw: &str) -> Result<PlexIndex, PlaylistRefused> {
     let mut out = String::from("#EXTM3U\n");
     let mut segments: u32 = 0;
     let mut total_ms: i64 = 0;
+    let mut starts_ms = Vec::new();
     let mut pending: Option<i64> = None;
     let mut ended = false;
     for line in lines {
@@ -117,6 +125,7 @@ pub(crate) fn normalise_index(raw: &str) -> Result<PlexIndex, PlaylistRefused> {
                 "#EXTINF:{:.3},\nseg{number}.ts\n",
                 ms as f64 / 1000.0
             ));
+            starts_ms.push(total_ms);
             segments = segments
                 .checked_add(1)
                 .ok_or(PlaylistRefused("too many segments"))?;
@@ -135,6 +144,7 @@ pub(crate) fn normalise_index(raw: &str) -> Result<PlexIndex, PlaylistRefused> {
         body: out,
         segments,
         duration_ms: total_ms,
+        starts_ms,
     })
 }
 

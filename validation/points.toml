@@ -1473,6 +1473,7 @@ paths = [
   "crates/plurx-core/src/plex_source.rs",
   "crates/plurx-core/src/sharing_plex_sessions.rs",
   "crates/plurx-core/src/store/sharing_plex_sessions.rs",
+  "crates/plurx-core/tests/store_contract/sharing_plex_progress.rs",
   "crates/plurx-core/src/store/plex_accounts.rs",
   "crates/plurx-core/src/store/cinema_goldens.rs",
   "crates/plurx-core/src/store/hiqlite_plex_accounts.rs",

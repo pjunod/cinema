@@ -10,6 +10,7 @@
 //! transaction through a fixed malformed-JSON assertion, as Cinema's do.
 use super::{
     sharing::{Backend, Statement, Value},
+    sharing_receiver_progress::{save_progress, ProgressBeat, ProgressWrite},
     sharing_receiver_sessions::{policy_json_sql, SCOPE},
     SharingCatalogueStore,
 };
@@ -20,10 +21,11 @@ use crate::{
     plex_source::PlexSourceMembers,
     sharing::{invalid, is_hash},
     sharing_plex_sessions::{
-        PlexDelivery, PlexEndSettled, PlexSessionIntent, PlexSessionOwner, PlexSessionRenewal,
-        PlexSessionRow, PlexSessionState, PlexSessionWrite, PlexSessionWriteAuthority,
-        UnsettledPlexSession,
+        PlexDelivery, PlexEndSettled, PlexProgress, PlexSessionIntent, PlexSessionOwner,
+        PlexSessionRenewal, PlexSessionRow, PlexSessionState, PlexSessionWrite,
+        PlexSessionWriteAuthority, UnsettledPlexSession,
     },
+    sharing_receiver_progress::ReceiverProgressOutcome,
 };
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -97,6 +99,62 @@ const PLEX_PUBLISHED: &str = "s.publication_ready_at_ms=0 AND s.response_json=$1
 /// $10 delivery, $11 recipe, $12 fingerprint, $13 response.
 pub(super) fn plex_publication(state: &str) -> String {
     format!("EXISTS(SELECT 1 FROM media_sessions s JOIN media_session_requests r ON r.incarnation_id=s.incarnation_id AND r.user_id=s.user_id JOIN sharing_plex_sessions p ON p.incarnation_id=s.incarnation_id WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.request_fingerprint=$12 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9 AND r.owner_node_id=$7 AND r.request_fingerprint=$12 AND r.playback_id=s.playback_id AND p.import_id=json_extract($3,'$.import_id') AND ({state}))")
+}
+
+/// A progress beat's live session (playback §6 "T4a"): the full Plex
+/// authority, the exact published owner (`plex_publication` with the
+/// `active` row and Plex's delivery), the bearer session, the job lease
+/// fence, the playback pointer, the played item, no removed owner, and the
+/// `plex_source_v1` floor. Parameters: $1-$5 authority, $6 incarnation,
+/// $7 node, $8 epoch, $9 actual clock, $10 delivery, $11 recipe,
+/// $12 fingerprint, $13 response, $14 session, $15 removed-owner key,
+/// $16 rating key, $17-$19 floor. The shared writer adds the beat as $20.
+pub(super) fn plex_progress_current(floor: &str) -> String {
+    format!("{} AND {} AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$15) AND EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id JOIN sharing_plex_sessions p ON p.incarnation_id=s.incarnation_id WHERE s.incarnation_id=$6 AND s.session_id=$14 AND j.owner_node_id=$7 AND j.fence=$8 AND j.expires_at_ms=s.lease_expires_at_ms AND p.rating_key=$16 AND EXISTS(SELECT 1 FROM media_playback_pointers q WHERE q.user_id=s.user_id AND q.playback_id=s.playback_id AND q.current_incarnation_id=s.incarnation_id)) AND ({floor})", plex_authority_predicate(), plex_publication(PLEX_PUBLISHED))
+}
+
+/// The single-node stand-in for the floor's three parameters, so the
+/// writer's `$1..$19` layout is the same on both backends.
+const NO_FLOOR: &str = "$17=0 AND $18=0 AND $19=0";
+
+/// The 19 values for [`plex_progress_current`] at the actual clock, and the
+/// floor guard they bind. `None` when the owner or authority observation is
+/// stale, or the cluster witness is unusable.
+fn plex_progress_values(
+    authority: &PlexSessionWriteAuthority,
+    progress: &PlexProgress,
+    members: Option<&PlexSourceMembers>,
+) -> Result<Option<(Vec<Value>, String)>, StoreError> {
+    let owner = &progress.owner;
+    let actual = super::sharing::wall_clock_ms()?;
+    if !owner_fresh(owner, actual) || !authority_fresh(authority, owner, actual) {
+        return Ok(None);
+    }
+    let recipe = &authority.intent.recipe;
+    let mut values = authority_values(authority)?;
+    values.extend([
+        owner.incarnation_id.into(),
+        owner.owner_node_id.clone().into(),
+        owner.owner_epoch.into(),
+        actual.into(),
+        progress.delivery.as_str().to_owned().into(),
+        serde_json::to_string(recipe).map_err(|_| invalid())?.into(),
+        recipe.request_fingerprint()?.into(),
+        progress.response_json.clone().into(),
+        progress.session_id.into(),
+        crate::cluster::coordination::removed_job_owner_key(&owner.owner_node_id).into(),
+        progress.rating_key.clone().into(),
+    ]);
+    let floor = if members.is_some() {
+        let Some(floor) = floor(members, actual, 17, &mut values) else {
+            return Ok(None);
+        };
+        floor
+    } else {
+        values.extend([Value::Integer(0), Value::Integer(0), Value::Integer(0)]);
+        NO_FLOOR.to_owned()
+    };
+    Ok(Some((values, floor)))
 }
 
 /// Plex adjunct statements for one activation transaction: the guard runs
@@ -308,6 +366,17 @@ pub trait PlexSessionStore: Send + Sync {
         now_ms: i64,
         members: Option<&PlexSourceMembers>,
     ) -> Result<PlexSessionWrite, StoreError>;
+    /// One progress beat into Cinema's per-viewer `sharing_watch`, ordered
+    /// exactly as Cinema's receiver progress (the same writer), under the
+    /// full Plex authority, the exact published owner and the floor.
+    /// `Refused` once the session ended, its owner changed or the authority
+    /// is gone.
+    async fn save_plex_progress(
+        &self,
+        authority: &PlexSessionWriteAuthority,
+        progress: &PlexProgress,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<ReceiverProgressOutcome, StoreError>;
     /// Plex rows not yet `ended`, oldest first, with their route owner.
     async fn unsettled_plex_sessions(
         &self,
@@ -626,6 +695,50 @@ impl<T: Backend> PlexSessionStore for T {
             ),
         ];
         guarded(self, statements, |counts| matches!(counts, [0, 0 | 1, 0])).await
+    }
+
+    async fn save_plex_progress(
+        &self,
+        authority: &PlexSessionWriteAuthority,
+        progress: &PlexProgress,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<ReceiverProgressOutcome, StoreError> {
+        if progress.session_id.is_nil()
+            || !(2..=64 * 1024).contains(&progress.response_json.len())
+            || progress.rating_key.is_empty()
+            || progress.rating_key.len() > 32
+            || !progress.rating_key.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(ReceiverProgressOutcome::Refused);
+        }
+        let Some((_, floor)) = plex_progress_values(authority, progress, members)? else {
+            return Ok(ReceiverProgressOutcome::Refused);
+        };
+        save_progress(
+            self,
+            &ProgressWrite {
+                beat: ProgressBeat {
+                    sequence: progress.sequence,
+                    position_ms: progress.position_ms,
+                    duration_ms: progress.duration_ms,
+                    watched: progress.watched,
+                },
+                library_id: &authority.intent.recipe.reference.library_id,
+                current: plex_progress_current(&floor),
+                assert: |predicate| assert_statement(&predicate, vec![]).0,
+                refused: plex_write_refused,
+            },
+            // A re-captured witness must bind the same guard text.
+            || {
+                Ok(plex_progress_values(authority, progress, members)?
+                    .filter(|(_, again)| *again == floor)
+                    .map(|(values, _)| values))
+            },
+        )
+        .await
     }
 
     async fn unsettled_plex_sessions(
@@ -1471,6 +1584,182 @@ mod tests {
             .is_some());
     }
 
+    /// Plex progress beats go through Cinema's ordered writer under the
+    /// Plex session's own authority (playback §6 "T4a").
+    #[tokio::test]
+    async fn plex_progress_is_ordered_like_cinema_and_refused_without_the_live_session() {
+        use crate::sharing_receiver_progress::ReceiverProgressOutcome as O;
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let authority = f
+            .store
+            .prepare_plex_session_authority(intent(&f))
+            .await
+            .expect("prepare")
+            .expect("authorized");
+        let activation = activation(&f, &authority, "progress").await;
+        f.store
+            .activate_plex_media_session(&authority, &activation, &row(), None)
+            .await
+            .expect("activation")
+            .expect("activated");
+        let current = || async {
+            f.store
+                .prepare_plex_session_authority(intent_of(&authority))
+                .await
+                .expect("prepare")
+                .expect("authorized")
+        };
+        fn intent_of(authority: &PlexSessionWriteAuthority) -> PlexSessionIntent {
+            authority.intent.clone()
+        }
+        let answer = r#"{"session":"progress"}"#;
+        let session = Uuid::parse_str(&activation.session_id).expect("session");
+        let beat = |sequence: i64, position_ms: i64| PlexProgress {
+            owner: owner(&authority, 1),
+            session_id: session,
+            delivery: PlexDelivery::Transcode,
+            response_json: answer.into(),
+            rating_key: "42".into(),
+            sequence,
+            position_ms,
+            duration_ms: Some(60_000),
+            watched: false,
+        };
+        let history = || async {
+            f.store
+                .sharing_read("SELECT json_group_array(json_array(remote_library_id,remote_item_id,user_id,sequence,position_ms)) AS payload FROM sharing_watch", vec![])
+                .await
+                .expect("history")
+                .remove(0)
+        };
+        // Not yet published: the Start answer is part of the authority.
+        assert_eq!(
+            f.store
+                .save_plex_progress(&current().await, &beat(1, 1000), None)
+                .await
+                .expect("unpublished"),
+            O::Refused
+        );
+        assert_eq!(
+            f.store
+                .activate_plex_session(
+                    &current().await,
+                    &owner(&authority, 1),
+                    PlexDelivery::Transcode,
+                    answer,
+                    None
+                )
+                .await
+                .expect("publish"),
+            PlexSessionWrite::Written
+        );
+        // Out-of-range values are invalid, as Cinema's.
+        assert!(f
+            .store
+            .save_plex_progress(&current().await, &beat(-1, 1000), None)
+            .await
+            .is_err());
+        let save = |progress: PlexProgress| {
+            let (f, current) = (&f, &current);
+            async move {
+                f.store
+                    .save_plex_progress(&current().await, &progress, None)
+                    .await
+                    .expect("save")
+            }
+        };
+        assert_eq!(save(beat(5, 1000)).await, O::Applied);
+        let applied = history().await;
+        assert_eq!(applied, format!(r#"[["1","42",{},5,1000]]"#, f.user_id));
+        assert_eq!(save(beat(5, 1000)).await, O::Replay);
+        assert_eq!(save(beat(4, 900)).await, O::Stale);
+        assert_eq!(save(beat(5, 1100)).await, O::Conflict);
+        assert_eq!(history().await, applied);
+        assert_eq!(save(beat(6, 2000)).await, O::Applied);
+        let applied = history().await;
+        // Anything but the exact published, owned session refuses, and
+        // writes nothing.
+        let mut other = beat(7, 3000);
+        other.owner.owner_epoch = 2;
+        assert_eq!(save(other).await, O::Refused);
+        let mut other = beat(7, 3000);
+        other.owner.owner_node_id = "node-b".into();
+        assert_eq!(save(other).await, O::Refused);
+        let mut other = beat(7, 3000);
+        other.session_id = Uuid::new_v4();
+        assert_eq!(save(other).await, O::Refused);
+        let mut other = beat(7, 3000);
+        other.response_json = r#"{"session":"other"}"#.into();
+        assert_eq!(save(other).await, O::Refused);
+        let mut other = beat(7, 3000);
+        other.delivery = PlexDelivery::Direct;
+        assert_eq!(save(other).await, O::Refused);
+        let mut other = beat(7, 3000);
+        other.rating_key = "43".into();
+        assert_eq!(save(other).await, O::Refused);
+        let mut stale = beat(7, 3000);
+        stale.owner.now_ms -= 5001;
+        assert_eq!(save(stale).await, O::Refused);
+        assert_eq!(history().await, applied);
+        // A history row under another library is a conflict, never a move.
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE sharing_watch SET remote_library_id='9'".into(),
+                vec![],
+            )])
+            .await
+            .expect("moved library fixture");
+        assert_eq!(save(beat(7, 3000)).await, O::Conflict);
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE sharing_watch SET remote_library_id='1'".into(),
+                vec![],
+            )])
+            .await
+            .expect("restore library");
+        // The switch is part of the Plex authority.
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE settings SET value='false' WHERE key='plex_source_enabled'".into(),
+                vec![],
+            )])
+            .await
+            .expect("switch off");
+        assert!(f
+            .store
+            .prepare_plex_session_authority(intent_of(&authority))
+            .await
+            .expect("prepare")
+            .is_none());
+        assert_eq!(
+            f.store
+                .save_plex_progress(&authority, &beat(7, 3000), None)
+                .await
+                .expect("switch off"),
+            O::Refused
+        );
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE settings SET value='true' WHERE key='plex_source_enabled'".into(),
+                vec![],
+            )])
+            .await
+            .expect("switch on");
+        assert_eq!(save(beat(7, 3000)).await, O::Applied);
+        let applied = history().await;
+        // Once the session has ended nothing more is written.
+        assert_eq!(
+            f.store
+                .retire_plex_session(&owner(&authority, 1), "deleted", None)
+                .await
+                .expect("retire"),
+            PlexSessionWrite::Written
+        );
+        assert_eq!(save(beat(8, 4000)).await, O::Refused);
+        assert_eq!(history().await, applied);
+    }
+
     #[tokio::test]
     async fn plex_session_settles_a_starting_row_only_once_its_route_is_gone() {
         let _clock = super::super::sharing::LogicalClock::install();
@@ -1549,6 +1838,11 @@ mod goldens {
             ))),
             "377939cfd692f0018301e496b812b56e99d9cd530c3c0131ce2bdbcf3d7aacb4",
             "Plex publication guard changed; review it, then pin the new digest"
+        );
+        assert_eq!(
+            digest(&super::plex_progress_current(super::NO_FLOOR)),
+            "dea2d876dc69a40282db1de6b8fc4d5770dda512cb70d7206973de6312fcbbd4",
+            "Plex progress guard changed; review it, then pin the new digest"
         );
     }
 }

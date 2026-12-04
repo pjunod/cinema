@@ -465,7 +465,11 @@ fn status(session: &PlexSession) -> Response {
         return retry_later();
     };
     let now = clock_ms();
-    let position = session.position_ms();
+    // The viewer's own position; how far it fetched stays the estimate.
+    let reported = session
+        .plex_position(Instant::now())
+        .map(|(_, position)| position);
+    let position = session.fetched_ms();
     let segments = u64::from(served.index.segments());
     let status = SharedVodStatus {
         active_encode_milli_realtime: None,
@@ -482,7 +486,7 @@ fn status(session: &PlexSession) -> Response {
         producer_hold: None,
         producer_decision: None,
         control_demand: None,
-        reported_position_ms: Some(position),
+        reported_position_ms: reported,
         client_runway_ms: None,
         render_state: None,
         server_ready_state: "ready".into(),
@@ -670,6 +674,13 @@ async fn control(
             None,
         );
     }
+    // An accepted exchange says where the viewer is: the timeline, the
+    // status and End's stopped timeline report it (playback §6 "T4a").
+    session.report_position(
+        exchange.seek_target_ms.unwrap_or(exchange.position_ms),
+        Some(exchange.playback_rate == 0.0 || exchange.demand == PlaybackDemand::Hold),
+        Instant::now(),
+    );
     let terminal = exchange.demand == PlaybackDemand::End;
     if terminal {
         session.request_end("deleted");
@@ -685,7 +696,7 @@ async fn control(
             .idle_deadline_ms(now)
             .clamp(now, now + i64::from(pc::VOD_LEASE_TIMEOUT_MS))
     };
-    let position = session.position_ms();
+    let position = session.fetched_ms();
     let anchor = exchange.seek_target_ms.unwrap_or(exchange.position_ms);
     let runway = if exchange.buffered_from_ms.unwrap_or(exchange.position_ms) > anchor {
         0
