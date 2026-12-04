@@ -60,18 +60,18 @@ function busyCluster({unanswered=false,arrive={}}={}){
   function deliveries(now,tick){
     const nowS=S(now);
     const rows=[
-      {method:"transcode",presentation:"hls",user:"Dana",file_id:101,item_id:201,title:"The Long Meridian",session_id:"sess-meridian",
+      {method:"transcode",presentation:"hls",user:"Dana",file_id:101,item_id:201,title:"The Long Meridian",session_id:"sess-meridian",stop_kind:"session",stop_id:"sess-meridian",
         started_unix:nowS-2530,idle_seconds:0,delivered_bytes:2.6e9+tick*3e6,delivered_bps:8200000+tick*300000,node_id:ID.atlas,
         ingress_node_id:ID.atlas,worker_node_id:ID.atlas,via:"local",placement_attempts:[{unix:nowS-2530,node_id:ID.atlas,outcome:"placed"}]},
-      {method:"hls-copy",presentation:"hls",user:"Lee",file_id:103,item_id:203,title:"Paper Moons",session_id:"sess-paper",
+      {method:"hls-copy",presentation:"hls",user:"Lee",file_id:103,item_id:203,title:"Paper Moons",session_id:"sess-paper",stop_kind:"session",stop_id:"sess-paper",
         started_unix:nowS-3753,idle_seconds:0,delivered_bytes:4.1e9,delivered_bps:6100000,node_id:ID.birch,
         ingress_node_id:ID.atlas,worker_node_id:ID.birch,via:"remote_placement",
         placement_attempts:[{unix:nowS-3754,node_id:ID.atlas,outcome:"admission_refused",detail:"no GPU session free"},{unix:nowS-3753,node_id:ID.birch,outcome:"placed"}]},
     ];
-    if(!server.unanswered)rows.splice(1,0,{method:"direct",user:"Sam",file_id:102,item_id:202,title:"Harbor Lights · S2 E4",
+    if(!server.unanswered)rows.splice(1,0,{method:"direct",user:"Sam",file_id:102,item_id:202,title:"Harbor Lights · S2 E4",stop_kind:"direct",stop_id:`direct-${"a".repeat(64)}`,
       started_unix:nowS-712,idle_seconds:0,delivered_bytes:1.9e9,delivered_bps:22400000-tick*100000,node_id:ID.cedar});
     // A new viewer arrives with the first refresh, appended after the others.
-    if(tick>=at.viewer)rows.push({method:"remux",user:"Mia",file_id:109,item_id:209,title:"Copper Coast",session_id:"sess-copper",
+    if(tick>=at.viewer)rows.push({method:"remux",user:"Mia",file_id:109,item_id:209,title:"Copper Coast",session_id:"sess-copper",stop_kind:"session",stop_id:"sess-copper",
       started_unix:nowS-30,idle_seconds:0,delivered_bytes:4e7,delivered_bps:12000000,node_id:ID.birch,
       ingress_node_id:ID.birch,worker_node_id:ID.birch,via:"local",placement_attempts:[{unix:nowS-30,node_id:ID.birch,outcome:"placed"}]});
     return rows;
@@ -134,7 +134,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
       retained_output:[{title:"Harbor Lights S2 E4",state:"retained",bytes:1.5e9,attached:false,nonce:"keep-1"},{title:"Night Ferry",state:"collecting",bytes:0.6e9,attached:true,nonce:"keep-2"}],
       retained_output_node:ID.atlas,
       trakt:{configured:true,linked:{trakt_username:"dana_w",last_sync_at:nowS-7200},syncing:false,note:null},
-      live_tv:[{owner_node_id:ID.atlas,session_id:"live-kxtv",stop_id:"live-kxtv",channel_number:"7.1",channel_name:"KXTV",programme_title:"Evening News",
+      live_tv:[{owner_node_id:ID.atlas,session_id:"live-kxtv",stop_id:`live-${"b".repeat(64)}`,channel_number:"7.1",channel_name:"KXTV",programme_title:"Evening News",
         user:"Ravi",client:"Android TV",age_seconds:720+tick*3,output_height:1080,encoder:"hardware",state:"active",tuner:1,pid:48301,shared_with_recording:true}],
       dvr:{version:1,availability:server.unanswered?"partial":"complete",observation_age_ms:800,active:recordings(now,tick),
         counts:{recording:1,reconnecting:server.unanswered?0:1},next:null},
@@ -145,9 +145,13 @@ function busyCluster({unanswered=false,arrive={}}={}){
       receiver_processed:[],
       analysis:analysis(now,tick),
       processes:procs[ID.atlas],
-      // Planned: each peer's snapshot carries its own processes, kept output,
-      // producer, offline work and scans (build plan, "Activity").
+      local_node_id:ID.atlas,leader_node_id:ID.atlas,
+      // This node and every peer that answered, each with its own processes,
+      // kept output, producer, offline work and scans.
       nodes:{
+        [ID.atlas]:{processes:procs[ID.atlas],retained_output:[{title:"Harbor Lights S2 E4",state:"retained",bytes:1.5e9,attached:false,nonce:"keep-1"},{title:"Night Ferry",state:"collecting",bytes:0.6e9,attached:true,nonce:"keep-2"}],
+          producing:{title:"Harbor Lights · S2 E5",reason:"next up for Sam",index:3,total:8,percent:48+tick,pid:49040,node_id:ID.atlas},
+          offline:[{id:"off-paper",kind:"send",title:"Paper Moons",user:"Lee",device:"iPhone",target_height:720,bytes_sent:1.1e9+tick*18e6,bytes_total:1.7e9,state:"sending",started_unix:nowS-14*60,node_id:ID.atlas}],scans:[]},
         [ID.birch]:{processes:procs[ID.birch],retained_output:[],producing:null,offline:[],scans:[scan4k]},
         ...(server.unanswered?{}:{[ID.cedar]:{processes:procs[ID.cedar],retained_output:[{title:"Quiet Orbit S1 E2",state:"retained",bytes:640e6,attached:false,nonce:"keep-3"}],producing:null,offline:[],scans:[scanTv]}}),
       },
@@ -235,7 +239,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
         {group:"analysis",kind:"fragment_index_build",count:118+tick*2,succeeded:118+tick*2,failed:0,last_ms:now-20000,node_id:null,nodes:3},
       ],
       oldest_queued_ms:{all:now-31*MIN,analysis:now-29*MIN,dv:now-31*MIN},
-      overdue_manual:0,next_check_ms:null};
+      overdue_manual:0};
   }
   function jobDetail(id){
     const now=Date.now(),job=jobs().find(j=>j.id===id);
@@ -369,7 +373,7 @@ function route(server,url,method,h){
   const wrap=v=>v&&v.json!==undefined&&(v.status||v.json)?{status:v.status||200,json:v.json}:ok(v);
   if(p==="/server")return ok({name:"Cinema",setup_required:false});
   if(p==="/me")return ok(admin());
-  if(p==="/libraries")return ok([{id:1,name:"Movies",kind:"movies"},{id:2,name:"TV Shows",kind:"shows"}]);
+  if(p==="/libraries")return ok([{id:1,name:"Movies",kind:"movies",scan_interval_mins:60,last_scan_at:Math.floor(Date.now()/1000)-22*60},{id:2,name:"TV Shows",kind:"shows",scan_interval_mins:0,last_scan_at:null}]);
   if(p==="/dvr/reminders/due")return ok([]);
   if(p==="/features")return ok({});
   if(p==="/activity")return ok([]);

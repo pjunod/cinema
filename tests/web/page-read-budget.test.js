@@ -234,6 +234,8 @@ function activityPillHarness(detail, extra = {}) {
   return new Function(
     "ACTIVITY_DATA", "ACTIVITY_DVR", "liveTvNowSeconds", "PlurxLiveTv", "activityWatchers",
     `${shippedSource("activityNodeFailures")};
+     ${shippedSource("activityLocalNode")};
+     ${shippedSource("activityNodeWork")};
      ${shippedSource("activityPillSummary")};
      return activityPillSummary;`,
   )(

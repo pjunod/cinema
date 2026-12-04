@@ -163,8 +163,19 @@ function activityStopProcess(node,pid,purpose){
 }
 function activityStopRecording(id,title){return liveTvStopRecording(id,title);}
 function activityStopProducer(){return activityAct("producer","Stopping after this title",()=>api("/activity/producer",{method:"DELETE"}));}
-function activitySkipProducer(){return activityAct("producer-skip","Skipped this title",()=>api("/activity/producer/skip",{method:"POST",body:{}}));}
-function activityStopOffline(id){return activityAct(`offline:${id}`,"Offline download stopped",()=>api(`/activity/offline/${encodeURIComponent(id)}`,{method:"DELETE"}));}
+function activitySkipProducer(node){return activityAct("producer-skip:"+(node||""),"Skipped this title",()=>api("/activity/producer/skip",{method:"POST",body:{node_id:node||null}}));}
+// One per-node list (scans, offline, processes…) or value (producing) from every
+// node that answered, each row tagged with its node. Before the detail carries
+// `nodes`, the top-level list is this node's.
+/** @returns {any[]} */
+function activityNodeWork(d,key){
+  const out=[],nodes=d&&d.nodes&&typeof d.nodes==="object"?d.nodes:null;
+  const add=(v,id)=>{for(const r of Array.isArray(v)?v:v?[v]:[])out.push({...r,node_id:r.node_id||id});};
+  if(nodes&&Object.keys(nodes).length)for(const [id,per] of Object.entries(nodes))add(per&&per[key],id);
+  else add(d&&d[key],activityLocalNode());
+  return out;
+}
+function activityStopOffline(node,id){return activityAct(`offline:${id}`,"Offline download stopped",()=>api("/activity/offline/stop",{method:"POST",body:{node_id:node||null,id:String(id)}}));}
 function activityReleaseRetained(node,nonce){return activityAct(`kept:${nonce}`,"Released",()=>api("/activity/retained/release",{method:"POST",body:{node_id:node||null,nonce}}));}
 function activityJobCancel(id){return activityAct(`job:${id}`,"Cancellation requested",()=>api(`/cluster/jobs/${encodeURIComponent(id)}/cancel`,{method:"POST"}));}
 // A retry carries one request id until the server answers, so a response lost

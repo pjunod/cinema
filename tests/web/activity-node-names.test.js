@@ -198,7 +198,7 @@ function streaming(sessionOverrides, deliveryOverrides) {
     sessions: [session],
     deliveries: [Object.assign({
       method: "transcode", presentation: session.presentation, user: "operator", file_id: 1, item_id: 7,
-      title: "Tom Segura: Disgraceful", started_unix: NOW - 120, idle_seconds: 0, session_id: SESSION, node_id: NODE_A,
+      title: "Tom Segura: Disgraceful", started_unix: NOW - 120, idle_seconds: 0, session_id: SESSION, stop_kind: "session", stop_id: SESSION, node_id: NODE_A,
       target_height: session.target_height, encoder: session.encoder, delivered_bytes: session.delivered_bytes,
       delivered_bps: session.delivered_bps,
     }, deliveryOverrides)],
@@ -691,4 +691,19 @@ test("a missing, unavailable or stale reader observation raises no lease warning
     assert.equal(leases(analysis), 0);
   }
   assert.equal(leases(sourceObservation([sourceHolder({work_id: "private-source-owner"})]), {is_admin: false}), 0);
+});
+
+// AC-4: Stop sends the handle the server put on the row (stop_kind, stop_id)
+// to the node that serves it; a row without one offers no Stop rather than
+// one the server would refuse.
+test("direct play stops by its own stop id, and a row with no stop handle has no Stop", () => {
+  const directId = `direct-${"c".repeat(64)}`;
+  const direct = stream({}, { method: "direct", session_id: null, stop_kind: "direct", stop_id: directId, node_id: NODE_A });
+  const stops = [...direct.matchAll(/onclick='activityStopStream\(([^']*)\)'/g)];
+  assert.ok(stops.length >= 1, "direct play offers Stop");
+  for (const [, args] of stops) {
+    assert.match(args, new RegExp(`^&quot;${NODE_A}&quot;,&quot;direct&quot;,&quot;${directId}&quot;`));
+  }
+  const none = stream({}, { method: "direct", session_id: null, stop_kind: null, stop_id: null, node_id: NODE_A });
+  assert.doesNotMatch(none, /activityStopStream\(/, "nothing to stop it by, so no Stop");
 });

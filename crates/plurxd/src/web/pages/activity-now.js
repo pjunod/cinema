@@ -36,7 +36,7 @@ function activityPillSummary(){
     const now=liveTvNowSeconds();
     acts.push({kind:"record",label:`Recording ${row.title}`,detail:PlurxLiveTv.dvrRecordingDetail(row,now),percent:Math.round(PlurxLiveTv.dvrCaptureProgress(row,now)*100)});
   }
-  for(const scan of (d.scans||[])){
+  for(const scan of activityNodeWork(d,"scans")){
     if(!scan.status?.running)continue;
     const phase=scan.status.phase;
     acts.push({label:phase==="queued"?"Library work queued":phase==="enriching"?"Fetching metadata":"Scanning library",detail:scan.library});
@@ -45,8 +45,9 @@ function activityPillSummary(){
   if(w)acts.push({label:`${w} active stream${w===1?"":"s"}`});
   const j=o&&Array.isArray(o.groups)?o.groups.reduce((n,g)=>n+(Number(g.running)||0),0):0;
   if(j)acts.push({label:`${j} background job${j===1?"":"s"} running`});
-  if(d.producing)acts.push({label:"Pre-transcoding",detail:d.producing.title});
-  if((d.offline||[]).length)acts.push({label:`${d.offline.length} offline download${d.offline.length===1?"":"s"}`});
+  for(const p of activityNodeWork(d,"producing"))acts.push({label:"Pre-transcoding",detail:p.title});
+  const offline=activityNodeWork(d,"offline").length;
+  if(offline)acts.push({label:`${offline} offline download${offline===1?"":"s"}`});
   if(d.trakt&&d.trakt.syncing)acts.push({label:"Syncing Trakt"});
   return acts;
 }
@@ -74,7 +75,7 @@ function activityWatchRow(x,d){
   const admin=activityAdmin(),names=activityNames();
   if(x.live){
     const r=x.live,node=r.owner_node_id;
-    const stop=admin&&(r.stop_id||r.session_id||r.id)?`<button class="danger"${activityBusy(`stop:live:${r.stop_id||r.session_id||r.id}`)} onclick='activityStopStream(${esc(JSON.stringify(node||""))},"live",${esc(JSON.stringify(String(r.stop_id||r.session_id||r.id)))},${esc(JSON.stringify(r.channel_name||"this channel"))})'>Stop</button>`:"";
+    const stop=admin&&r.stop_id?`<button class="danger"${activityBusy(`stop:live:${r.stop_id}`)} onclick='activityStopStream(${esc(JSON.stringify(node||""))},"live",${esc(JSON.stringify(String(r.stop_id)))},${esc(JSON.stringify(r.channel_name||"this channel"))})'>Stop</button>`:"";
     return actRow({key:x.key,icon:"tv",t:[[r.channel_number,r.channel_name].filter(Boolean).join(" "),r.programme_title].filter(Boolean).join(" · ")||"Live television",d:[r.user,r.client,"Live TV"].filter(Boolean).join(" · "),
       mid:`<div class="d">Watching for ${esc(actSpan((r.age_seconds||0)*1000))}${r.output_height?` · ${esc(r.output_height)}p`:""}</div>`,
       where:actNode(activityNodeName(node),`Live · ${r.encoder||"encoder unknown"}`),state:actState(r.state&&/fail|error/.test(r.state)?"bad":"good",r.state==="active"||!r.state?"Playing":String(r.state).replace(/_/g," ")),acts:stop,
@@ -95,9 +96,8 @@ function activityWatchRow(x,d){
   // Each kind is stopped by the id its owner hands out: a shared stream by its
   // processed-session stop id, an HLS session by its id, a direct or remux play
   // by the one-way stop id on its delivery row.
-  const kind=de.source_processed||de.receiver_processed?"shared":de.session_id?"session":"direct";
-  const stopId=kind==="shared"?(de.source_processed?.stop_id||de.receiver_processed?.stop_id):kind==="session"?de.session_id:de.stop_id;
-  const stop=admin&&stopId?`<button class="danger"${activityBusy(`stop:${kind}:${stopId}`)} onclick='activityStopStream(${esc(JSON.stringify(worker||de.node_id||""))},${esc(JSON.stringify(kind))},${esc(JSON.stringify(String(stopId)))},${esc(JSON.stringify(de.title||"this stream"))})'>Stop</button>`:"";
+  const {kind,id:stopId,node:stopNode}=activityStopHandle(de,worker);
+  const stop=admin&&stopId?`<button class="danger"${activityBusy(`stop:${kind}:${stopId}`)} onclick='activityStopStream(${esc(JSON.stringify(stopNode))},${esc(JSON.stringify(kind))},${esc(JSON.stringify(String(stopId)))},${esc(JSON.stringify(de.title||"this stream"))})'>Stop</button>`:"";
   return actRow({key:x.key,icon:"play",t:de.title||"Untitled stream",d:sub,mid:meters.length?actMeters(meters):`<div class="d">${esc(how)}</div>`,
     where:actNode(activityNodeName(worker),route&&route.ingressKnown&&route.ingress!==route.worker?`${how} · via ${activityNodeName(route.ingress)}`:how),
     state:actState(tone,label),acts:stop,det:()=>activityStreamDetailHtml(de,se,stop,names)});
@@ -123,6 +123,16 @@ function activityStreamDetailHtml(de,se,stop,names){
   const note=!se&&(de.method==="direct"||de.method==="remux")?"Direct play has no server session, so there are no delivery numbers to show."
     :se&&se.suspended&&se.hold_reason==="time"?`Holding is normal: the server has produced as far ahead as it is allowed to${se.resume_below_seconds!=null?` and resumes below ${se.resume_below_seconds} s`:""}.`:"";
   return actBox(facts+delivery+path+tech+actFoot(note,`${stop.replace(">Stop<",">Stop playback<")}${de.item_id?`<a class="ghost sm" href="#/item/${esc(de.item_id)}">Open title →</a>`:""}`));
+}
+
+// How to stop a delivery row: a shared stream by its processed-session id on
+// the worker, anything else by the stop handle the server put on the row
+// (stop_kind and stop_id), sent to the node that serves it.
+/** @returns {{kind:string,id:string,node:string}} */
+function activityStopHandle(de,worker){
+  const shared=de.source_processed?.stop_id||de.receiver_processed?.stop_id;
+  if(shared)return {kind:"shared",id:String(shared),node:String(worker||de.node_id||"")};
+  return {kind:String(de.stop_kind||""),id:de.stop_kind&&de.stop_id?String(de.stop_id):"",node:String(de.node_id||"")};
 }
 
 // ---- recordings -----------------------------------------------------------------
@@ -175,8 +185,8 @@ function activityAttentionItems(d){
   for(const row of (ACTIVITY_DVR.rows||[])){const p=dvrRowPresentation(row);if(p.tone==="warning")items.push({key:"attn:rec:"+(row.recording_id||row.id),tone:"warn",t:`Recording “${row.title}” is ${p.label.toLowerCase()}`,s:p.detail||"",acts:`<button onclick='activityOpenRow("rec:${esc(row.recording_id||row.id)}")'>Open recording</button>`});}
   for(const raw of (ACTIVITY_DVR.attention||[])){const r=raw.recording||raw;items.push({key:"attn:recdone:"+r.id,tone:"warn",t:`Recording “${r.title}” ${dvrSavedLabel(r).toLowerCase()}`,s:r.state_reason||"",acts:`<a class="ghost sm" href="#/recordings/attention">Review</a>`});}
   if(admin){const holders=activitySourceRecovery(d);if(holders&&holders.length)items.push({key:"attn:leases",tone:"warn",t:`${actPlural(holders.length,"source lease")} not collected`,s:`They expired more than three minutes ago and stopped counting against source capacity, but the store sweep that deletes them is not running. ${holders.slice(0,3).map(h=>`${h.origin_job_kind?String(h.origin_job_kind).replace(/_/g," ")+" ":""}${h.work_id}${h.origin_node_id?` on ${activityNodeName(h.origin_node_id)}`:""}`).join("; ")}${holders.length>3?"; …":""}`,acts:`<button onclick="activityShowWork('all','running')">Show the work</button>`});}
-  for(const sc of (d.scans||[]).filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
-    if(!(o&&(o.blocked||[]).some(j=>j.library_id===sc.library_id)))items.push({key:"attn:scan:"+sc.library_id,tone:"warn",t:`${sc.library} scan is blocked${activityClustered(d)?` on ${activityNodeName(activityLocalNode())||"this node"}`:""}`,s:sc.status.error,acts:admin?'<a class="ghost sm" href="#/settings/libraries">Review library locations</a>':""});
+  for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase==="queued"&&sc.status?.error))
+    if(!(o&&(o.blocked||[]).some(j=>j.library_id===sc.library_id)))items.push({key:`attn:scan:${sc.node_id||""}:${sc.library_id}`,node:sc.node_id||undefined,tone:"warn",t:`${sc.library} scan is blocked${activityClustered(d)?` on ${activityNodeName(sc.node_id)||"this node"}`:""}`,s:sc.status.error,acts:admin?'<a class="ghost sm" href="#/settings/libraries">Review library locations</a>':""});
   return items.filter(i=>!ACTIVITY_UI.scope||!i.node||i.node===ACTIVITY_UI.scope);
 }
 function activityRunOnButtons(j){
@@ -190,24 +200,40 @@ function activityOpenRow(key){ACTIVITY_UI.open.add(key);activityRepaint();const 
 function activityShowCause(group,code){Object.assign(ACTIVITY_UI.work,{group,state:"failed",q:"cause:"+code});activitySetTab("work");}
 function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,state,q:""});activitySetTab("work");}
 
+// When the next scheduled library scan is due: the server starts a library's
+// scan once its interval has passed since the last one (schedule.rs `due`),
+// so this is the earliest last_scan_at + interval over scheduled libraries.
+// Null when no library scans on a schedule or the list has not loaded yet.
+let ACTIVITY_LIBS_ASKED=false;
+function activityNextLibraryScanMs(){
+  if(!LIBS_CACHE){if(!ACTIVITY_LIBS_ASKED){ACTIVITY_LIBS_ASKED=true;libsCached().then(()=>activityRepaint()).catch(()=>{});}return null;}
+  let next=null;
+  for(const l of Array.isArray(LIBS_CACHE)?LIBS_CACHE:[]){
+    const every=Number(l.scan_interval_mins)||0;if(every<=0)continue;
+    const at=l.last_scan_at?l.last_scan_at*1000+every*60000:Date.now();
+    if(next==null||at<next)next=at;
+  }
+  return next;
+}
 // ---- background work ---------------------------------------------------------------
 function activityBackgroundHtml(d){
   const o=ACTIVITY_DATA.overview,admin=activityAdmin(),rows=new Map(ACTIVITY_GROUPS.map(([id])=>[id,[]]));
   for(const j of (o&&o.running||[]))if(activityInScope(j.owner_node_id))(rows.get(j.group)||rows.get("housekeeping")).push(activityJobLaneRow(j));
-  for(const sc of (d.scans||[]).filter(sc=>sc.status?.running&&sc.status?.phase!=="queued"))
-    if(!(o&&(o.running||[]).some(j=>j.library_id===sc.library_id)))rows.get("library").push(actRow({fixedKey:"scan:"+sc.library_id,icon:"work",t:`Scanning ${sc.library}`,d:"Library scan",mid:`<div class="d">${esc(statusText(sc.status))}</div>`,where:"",state:actState("acc","Running")}));
-  const p=d.producing;
-  if(p&&activityInScope(p.node_id))rows.get("prep").push(actRow({key:"prep:producer",icon:"work",t:p.title,d:`Pre-transcode · ${p.reason} · ${p.index} of ${p.total} this pass`,mid:actProgress(p.percent,`${p.percent!=null?p.percent+"% · ":""}gives up the encoder when someone presses play`),where:actNode(activityNodeName(p.node_id||activityLocalNode())),state:actState("acc","Running"),
-    acts:admin?`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button>`:"",
+  for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase!=="queued"&&activityInScope(sc.node_id)))
+    if(!(o&&(o.running||[]).some(j=>j.library_id===sc.library_id)))rows.get("library").push(actRow({fixedKey:`scan:${sc.node_id||""}:${sc.library_id}`,icon:"work",t:`Scanning ${sc.library}`,d:"Library scan",mid:`<div class="d">${esc(statusText(sc.status))}</div>`,where:"",state:actState("acc","Running")}));
+  for(const p of activityNodeWork(d,"producing"))if(activityInScope(p.node_id))rows.get("prep").push(actRow({key:"prep:producer:"+(p.node_id||""),icon:"work",t:p.title,d:`Pre-transcode · ${p.reason} · ${p.index} of ${p.total} this pass`,mid:actProgress(p.percent,`${p.percent!=null?p.percent+"% · ":""}gives up the encoder when someone presses play`),where:actNode(activityNodeName(p.node_id||activityLocalNode())),state:actState("acc","Running"),
+    acts:admin?(p.node_id&&p.node_id!==activityLocalNode()?`<button${activityBusy("producer-skip:"+p.node_id)} onclick='activitySkipProducer(${esc(JSON.stringify(p.node_id))})'>Skip this title</button>`:`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button>`):"",
     det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityNodeName(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot("Stop pass finishes this title, then stops the pass.",admin?`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button><button${activityBusy("producer-skip")} onclick="activitySkipProducer()">Skip this title</button>`:""))}));
-  for(const ow of (d.offline||[]))if(activityInScope(ow.node_id))rows.get("prep").push(activityOfflineRow(ow,admin));
+  for(const ow of activityNodeWork(d,"offline"))if(activityInScope(ow.node_id))rows.get("prep").push(activityOfflineRow(ow,admin));
   const counts=g=>o&&o.groups.find(x=>x.id===g);
   const lanes=[],idle=[];
   for(const [id,label] of ACTIVITY_GROUPS){
     const list=rows.get(id),c=counts(id);
     if(!list.length&&!(c&&c.queued)){idle.push(id==="housekeeping"&&c&&c.last_finished_ms?`${label} (ran ${actAgo(c.last_finished_ms)})`:label);continue;}
-    const n=[`${list.length} running`,c&&c.queued?`${actNum(c.queued)} queued`:"",c&&c.blocked?`${c.blocked} blocked`:"",c?activityPaceText(c):"",id==="prep"&&(d.offline||[]).length?actPlural((d.offline||[]).length,"download"):""].filter(Boolean).join(" · ");
-    const pause=admin&&c?`<button${activityBusy("pause:"+id)} onclick='activityPauseGroup(${esc(JSON.stringify(id))},${!c.paused})'>${c.paused?"Resume":"Pause"}</button>`:"";
+    const n=[`${list.length} running`,c&&c.queued?`${actNum(c.queued)} queued`:"",c&&c.blocked?`${c.blocked} blocked`:"",c?activityPaceText(c):"",id==="prep"&&activityNodeWork(d,"offline").length?actPlural(activityNodeWork(d,"offline").length,"download"):""].filter(Boolean).join(" · ");
+    // Pause stops a group from starting more work, so it is offered where work is
+    // waiting; Resume shows whenever the group is paused.
+    const pause=admin&&c&&(c.paused||c.queued>0)?`<button${activityBusy("pause:"+id)} onclick='activityPauseGroup(${esc(JSON.stringify(id))},${!c.paused})'>${c.paused?"Resume":"Pause"}</button>`:"";
     lanes.push(`<div class="act-sub" data-key="sub:${id}">${esc(label)}<span class="n">${esc(n)}${c&&c.paused?" · paused":""}</span><span class="sp"></span>${pause}</div>${list.join("")||'<div class="act-idle">Nothing running; queued work waits for a free slot.</div>'}`);
   }
   const t=d.trakt||{};
@@ -215,13 +241,13 @@ function activityBackgroundHtml(d){
   if(t.syncing)lanes.push(`<div class="act-sub" data-key="sub:trakt">Trakt<span class="n">syncing</span><span class="sp"></span></div>${actRow({fixedKey:"trakt",icon:"work",t:"Syncing Trakt",d:`as ${t.linked?.trakt_username||"?"}`,mid:'<div class="d">Watched history and ratings</div>',state:actState("acc","Running")})}`);
   if(trakt)idle.push(trakt);
   const o2=ACTIVITY_DATA.overview,running=o2?o2.groups.reduce((n,g)=>n+g.running,0):0,queued=o2?o2.groups.reduce((n,g)=>n+g.queued,0):0;
-  const body=lanes.length?lanes.join("")+(idle.length?`<div class="act-idle">Idle: ${esc(idle.join(" · "))}</div>`:""):`<div class="act-idle">${o2?`Nothing running or queued.${o2.next_check_ms?` Next library check in ${esc(actSpan(o2.next_check_ms-Date.now()))}.`:""}`:"Reading the queue…"}${idle.length&&!lanes.length&&trakt?` ${esc(trakt)}.`:""}</div>`;
+  const body=lanes.length?lanes.join("")+(idle.length?`<div class="act-idle">Idle: ${esc(idle.join(" · "))}</div>`:""):`<div class="act-idle">${o2?`Nothing running or queued.${(()=>{const at=activityNextLibraryScanMs();return at==null?"":at<=Date.now()+60000?" A library scan is due now.":` Next library scan in ${esc(actSpan(at-Date.now()))}.`})()}`:"Reading the queue…"}${idle.length&&!lanes.length&&trakt?` ${esc(trakt)}.`:""}</div>`;
   return actLane("lane:work","Background work",lanes.length?`${running} running · ${actNum(queued)} queued`:"idle",body,admin?`<a href="#/activity" onclick="activitySetTab('work');return false">Open the queue →</a>`:"");
 }
 function activityOfflineRow(ow,admin){
   const send=ow.kind==="send",pct=send&&ow.bytes_total?Math.round(ow.bytes_sent/ow.bytes_total*100):ow.percent;
   const text=send?`Sending · ${fmtBytes(ow.bytes_sent)||"0 B"}${ow.bytes_total?` of ${fmtBytes(ow.bytes_total)}`:""}`:ow.state==="queued"?"Waiting for the encoder":`${(ow.phase||"preparing").replace(/_/g," ")}${ow.percent!=null?` · ${ow.percent}%`:""}`;
-  const stop=admin?`<button${activityBusy("offline:"+ow.id)} onclick='activityStopOffline(${esc(JSON.stringify(ow.id))})'>Stop</button>`:"";
+  const stop=admin?`<button${activityBusy("offline:"+ow.id)} onclick='activityStopOffline(${esc(JSON.stringify(ow.node_id||""))},${esc(JSON.stringify(ow.id))})'>Stop</button>`:"";
   return actRow({key:"offline:"+ow.id,icon:"dl",t:ow.title,d:`Offline download · ${ow.user}${ow.device?`’s ${ow.device}`:""} · ${ow.target_height}p`,mid:actProgress(pct,text),where:actNode(activityNodeName(ow.node_id||activityLocalNode())),state:actState("acc",send?"Sending":ow.state==="queued"?"Queued":"Preparing"),acts:stop,
     det:()=>actBox(actFacts([["Requested by",esc(ow.user)],["Priority","Background"],["Runs on",esc(activityNodeName(ow.node_id||activityLocalNode())||"This server")],["Since requested",esc(fmtAgo(ow.started_unix))],["Profile",esc(`${ow.target_height}p`)]])
       +actSection("Stage",send?"sending":ow.state||"",[["Stage","30%"],["Progress","40%","mono"],["Started","30%","mono"]],[[esc(send?"Sending to device":(ow.phase||"preparing").replace(/_/g," ")),esc(text),esc(ow.started_unix?new Date(ow.started_unix*1000).toLocaleTimeString():"—")]],"")+actFoot("",stop))});
