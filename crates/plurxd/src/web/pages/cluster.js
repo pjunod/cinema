@@ -674,8 +674,8 @@ function toggleClusterFeature(button){
 // into view, without a route change that would reload the tab.
 function revealClusterFeature(id){
   // A warning that names no feature opens the first refusing row.
-  const button=id?document.querySelector(`.clfeatbtn[data-feature="${CSS.escape(id)}"]`)
-    :document.querySelector(".clfeatrow.bad .clfeatbtn");
+  const button=/** @type {HTMLButtonElement|null} */(id?document.querySelector(`.clfeatbtn[data-feature="${CSS.escape(id)}"]`)
+    :document.querySelector(".clfeatrow.bad .clfeatbtn"));
   if(button&&button.getAttribute("aria-expanded")!=="true") toggleClusterFeature(button);
   const target=(button&&button.closest("tr"))||document.getElementById("cluster-features");
   if(target&&target.scrollIntoView) target.scrollIntoView({block:"start"});
