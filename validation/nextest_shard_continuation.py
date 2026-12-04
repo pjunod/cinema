@@ -136,12 +136,18 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # shard that left no receipt. Isolation, test threads, stack, filters, image
 # and resource bounds are unchanged; a complete log still yields exactly its
 # report frames.
+# rust-units.yml, rust_units.py and rust-unit-inputs.toml re-reviewed for the AWS
+# fan-out (docs/ci/RUST-UNIT-FANOUT.md): with RUST_UNITS_FANOUT=aws a plan of two or more
+# shards runs as one shard job that sends its tests to spot VMs (validation/fanout/ci.py) and
+# prints one report frame per batch from the executors' checked results; validation/fanout/**
+# joins every crate's key. Without the variable every command, filter, image and bound is
+# unchanged, and a fan-out log still yields exactly its report frames.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': 'cae05099c65ec6a1062bbd70ea4608d7fc76d66db34c265cd59cf9e43fc15a53',
+ '.github/workflows/rust-units.yml': '27b3ea222d934c88111eacf862ba9e73e16837e1882e451cd388f8426793185c',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
- 'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': '4ded48a51f659eff9d19493238911f1f9cde4d3d56aea515116dd654474765bb'}
+ 'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
+ 'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
 
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
