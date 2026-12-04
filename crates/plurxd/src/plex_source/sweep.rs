@@ -62,7 +62,7 @@ pub(crate) async fn sweep_once(state: &AppState, attempts: &mut Attempts) {
             continue;
         }
         let attempt = attempts.entry(row.incarnation_id).or_insert(0);
-        if let Some(settlement) = end_orphan(state, &row, *attempt).await {
+        if let Some(settlement) = end_orphan(state, &row, "revoked", *attempt).await {
             let members = PlexReader::plex_members(state).await.ok().flatten();
             super::playback::settle(state, row.incarnation_id, settlement, members.as_ref()).await;
             attempts.remove(&row.incarnation_id);
@@ -79,10 +79,22 @@ fn forwarded(row: &UnsettledPlexSession) -> Option<IpAddr> {
     super::address::forwarded_for_recorded(ip)
 }
 
-/// One End attempt for an orphan. `None` retries on a later pass.
+/// End a row no actor on this node holds, now, once: what a superseding
+/// Start does for a session another node owns. A stop that fails leaves the
+/// row `ending` for the sweep.
+pub(crate) async fn end_now(state: &AppState, row: &UnsettledPlexSession, reason: &'static str) {
+    if let Some(settlement) = end_orphan(state, row, reason, 0).await {
+        let members = PlexReader::plex_members(state).await.ok().flatten();
+        super::playback::settle(state, row.incarnation_id, settlement, members.as_ref()).await;
+    }
+}
+
+/// One End attempt for an orphan, retiring its route as `reason`. `None`
+/// retries on a later pass.
 async fn end_orphan(
     state: &AppState,
     row: &UnsettledPlexSession,
+    reason: &'static str,
     attempt: u32,
 ) -> Option<Settlement> {
     let now = clock_ms();
@@ -100,7 +112,7 @@ async fn end_orphan(
                         owner_epoch: epoch,
                         now_ms: now,
                     },
-                    "revoked",
+                    reason,
                     members.as_ref(),
                 )
                 .await

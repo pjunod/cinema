@@ -2230,6 +2230,35 @@ impl SharingManager {
         crate::sharing_client::PeerError,
     > {
         use crate::sharing_client::{PeerConnection, PeerError};
+        let import = self.assigned_import(state, user, reference).await?;
+        let summary = &import.summary;
+        let local = state
+            .store
+            .sharing_identity(clock_ms())
+            .await
+            .map_err(|_| PeerError::Unavailable)?;
+        let credentials = self.peer_credential(local.server_id, &import)?;
+        let expected = plurx_core::sharing::SharingIdentity {
+            server_id: summary.source_server_id,
+            catalogue_epoch: summary.catalogue_epoch,
+            created_at_ms: 0,
+        };
+        let (peer, _) = PeerConnection::verified(self, &summary.endpoints, &expected).await?;
+        self.ensure_current(state, summary).await?;
+        Ok((summary.clone(), credentials, peer))
+    }
+
+    /// The local half of every pre-session file read: the current active
+    /// import the locator names, at its generations, and the viewer's
+    /// assignment to the file's library. Cinema reads then verify their
+    /// Source; a Plex decision opens the Plex server instead.
+    async fn assigned_import(
+        &self,
+        state: &AppState,
+        user: i64,
+        reference: &plurx_core::sharing_file_locators::FileLocatorReference,
+    ) -> Result<plurx_core::sharing::StoredImport, crate::sharing_client::PeerError> {
+        use crate::sharing_client::PeerError;
         if user <= 0 {
             return Err(PeerError::Authentication);
         }
@@ -2261,20 +2290,47 @@ impl SharingManager {
         if !assigned.contains(&reference.item.library_id) {
             return Err(PeerError::Authentication);
         }
-        let local = state
-            .store
-            .sharing_identity(clock_ms())
-            .await
-            .map_err(|_| PeerError::Unavailable)?;
-        let credentials = self.peer_credential(local.server_id, &import)?;
-        let expected = plurx_core::sharing::SharingIdentity {
-            server_id: summary.source_server_id,
-            catalogue_epoch: summary.catalogue_epoch,
-            created_at_ms: 0,
-        };
-        let (peer, _) = PeerConnection::verified(self, &summary.endpoints, &expected).await?;
-        self.ensure_current(state, summary).await?;
-        Ok((summary.clone(), credentials, peer))
+        Ok(import)
+    }
+
+    /// The pre-session decision for a Plex file (playback §4 "Decision"):
+    /// the same local checks as a Cinema file read, under the catalogue
+    /// request budget, then one metadata read of the Plex server. No
+    /// transcoder is asked; the Start's own Plex decision is authoritative.
+    pub(crate) async fn read_plex_decision(
+        &self,
+        state: &AppState,
+        user: i64,
+        reference: &plurx_core::sharing_file_locators::FileLocatorReference,
+        request: &crate::plex_source::decision::DecisionInput<'_>,
+    ) -> Result<
+        (
+            plurx_core::sharing::ImportSummary,
+            crate::http::sharing_decision_decode::PlexTranscodeFacts,
+        ),
+        crate::plex_source::decision::Refusal,
+    > {
+        use crate::plex_source::decision::Refusal;
+        use crate::sharing_client::PeerError;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let _permit = self
+                .catalogue_admission
+                .acquire(reference.item.import_id)
+                .map_err(Refusal::Peer)?;
+            let import = self
+                .assigned_import(state, user, reference)
+                .await
+                .map_err(Refusal::Peer)?;
+            let facts =
+                crate::plex_source::decision::facts(state, &import, user, reference, request)
+                    .await?;
+            self.ensure_current(state, &import.summary)
+                .await
+                .map_err(Refusal::Peer)?;
+            Ok((import.summary, facts))
+        })
+        .await
+        .map_err(|_| Refusal::Peer(PeerError::Unavailable))?
     }
 
     /// Fresh assigned-file preflight through the approved pinned Source only.

@@ -204,14 +204,19 @@ pub(super) fn project_decoded_decision(
         .as_str()
         .ok_or(SharingResourceUnsupported)?
         .to_owned();
-    let kind = if mode == "direct" {
-        SharingFileResourceKind::Direct
-    } else {
-        SharingFileResourceKind::Progressive
-    };
     let url = payload["play_url"]
         .as_str()
         .ok_or(SharingResourceUnsupported)?;
+    // A transcode whose only delivery is the HLS Start (a Plex file) names
+    // that Start as its play URL; every other non-direct play URL is the
+    // progressive one.
+    let kind = if mode == "direct" {
+        SharingFileResourceKind::Direct
+    } else if mode == "transcode" && payload["delivery"]["sessions_url"].as_str() == Some(url) {
+        SharingFileResourceKind::Start
+    } else {
+        SharingFileResourceKind::Progressive
+    };
     payload["play_url"] = json!(file_url(url, file, &base, kind)?);
     match mode.as_str() {
         "direct" => {

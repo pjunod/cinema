@@ -292,12 +292,15 @@ pub(crate) fn viewer_router(state: AppState) -> Router<AppState> {
             shared_library::receiver_content_guard,
         ))
 }
+#[allow(clippy::too_many_arguments)]
 async fn viewer_decision(
     State(state): State<AppState>,
     super::extract::AuthUser(user): super::extract::AuthUser,
     super::extract::RawToken(token): super::extract::RawToken,
     Path((import, locator)): Path<(String, String)>,
     axum::extract::Query(q): axum::extract::Query<stream::Caps>,
+    super::auth::ClientPeer(peer): super::auth::ClientPeer,
+    headers: axum::http::HeaderMap,
     body: Body,
 ) -> Result<Response, ApiError> {
     let import_id = uuid::Uuid::parse_str(&import).map_err(|_| invalid())?;
@@ -343,6 +346,39 @@ async fn viewer_decision(
     if input.caps.v != plurx_core::playback::DeviceCaps::VERSION || input.caps.is_empty() {
         return Err(invalid());
     }
+    // A Plex file is decided here from catalogue facts (playback §4
+    // "Decision"); it goes through the same closed decision and projection
+    // as a Source's.
+    if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
+        use crate::plex_source::decision::{DecisionInput, Refusal};
+        let (summary, facts) = state
+            .sharing
+            .read_plex_decision(
+                &state,
+                user.id,
+                &reference,
+                &DecisionInput {
+                    request: &input,
+                    headers: &headers,
+                    peer,
+                },
+            )
+            .await
+            .map_err(|refusal| match refusal {
+                Refusal::Typed(error) => error,
+                Refusal::Peer(error) => {
+                    tracing::warn!(phase = "plex", %import_id, file_id = reference.file_id.as_str(), code = super::sharing::peer_error_code(&error), ?error, "shared playback decision failed");
+                    decision_upstream_failure(error)
+                }
+            })?;
+        let decoded = super::sharing_decision_decode::DecodedDecision::plex_transcode(&facts)
+            .map_err(|_| {
+                tracing::warn!(phase = "decode", %import_id, file_id = reference.file_id.as_str(), code = "sharing_decision_shape_mismatch", "shared playback decision failed");
+                refused()
+            })?;
+        return project_and_answer(&state, &token, user.id, &summary, &reference, &key, decoded)
+            .await;
+    }
     let (summary, reply) = state
         .sharing
         .read_file_decision(&state, user.id, &reference, &input)
@@ -361,18 +397,31 @@ async fn viewer_decision(
             tracing::warn!(phase = "decode", %import_id, file_id = reference.file_id.as_str(), code = "sharing_decision_shape_mismatch", "shared playback decision failed");
             refused()
         })?;
-    let projected =
-        super::sharing_playback_wire::project_decoded_decision(decoded, &reference, &key)
-            .map_err(|_| {
-                tracing::warn!(phase = "project", %import_id, file_id = reference.file_id.as_str(), code = "sharing_decision_projection_failed", "shared playback decision failed");
-                refused()
-            })?;
+    project_and_answer(&state, &token, user.id, &summary, &reference, &key, decoded).await
+}
+
+/// Project a closed decision onto the viewer's locator namespace and answer
+/// it under the viewer's fresh file authority.
+async fn project_and_answer(
+    state: &AppState,
+    token: &str,
+    user: i64,
+    summary: &plurx_core::sharing::ImportSummary,
+    reference: &plurx_core::sharing_file_locators::FileLocatorReference,
+    key: &plurx_core::sharing_file_locators::FileLocatorKey,
+    decoded: super::sharing_decision_decode::DecodedDecision,
+) -> Result<Response, ApiError> {
+    let projected = super::sharing_playback_wire::project_decoded_decision(decoded, reference, key)
+        .map_err(|_| {
+            tracing::warn!(phase = "project", import_id = %reference.item.import_id, file_id = reference.file_id.as_str(), code = "sharing_decision_projection_failed", "shared playback decision failed");
+            refused()
+        })?;
     shared_library::receiver_file_json(
-        &state,
-        &token,
-        user.id,
-        &summary,
-        &reference,
+        state,
+        token,
+        user,
+        summary,
+        reference,
         serde_json::to_value(projected).map_err(|_| refused())?,
     )
     .await

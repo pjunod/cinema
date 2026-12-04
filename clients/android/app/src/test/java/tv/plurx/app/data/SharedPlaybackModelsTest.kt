@@ -66,6 +66,35 @@ class SharedPlaybackModelsTest {
             assertNotNull(runCatching { decision { JsonObject(it + ("play_url" to JsonPrimitive(bad))) }.validated(context) }.exceptionOrNull())
         }
     }
+    /** A Plex file's decision: always a transcode whose play URL is the Start. */
+    @Test fun plexTranscodeDecisionPlaysThroughTheStart(): Unit = runBlocking {
+        Session.origin = "https://b.test"; Session.token = "fixture-bearer"
+        val context = fetch(base)
+        val sessions = "$base/hls/sessions"
+        val plex: (JsonObject) -> JsonObject = { wire ->
+            JsonObject(wire + buildJsonObject {
+                put("method", "transcode"); put("play_url", sessions)
+                put("delivery", buildJsonObject { put("mode", "transcode"); put("sessions_url", sessions); put("audio", 1) })
+                put("delivered_audio", buildJsonObject { put("codec", "aac"); put("channels", 2); put("action", "encode") })
+                put("convert_dolby_vision", false); put("preserve_dolby_vision", false)
+                put("container", "mpegts"); put("delivered_dynamic_range", "sdr"); put("markers", JsonArray(emptyList()))
+                put("subtitles", JsonArray(listOf(buildJsonObject {
+                    put("index", 2); put("codec", "ass"); put("default", false); put("forced", false); put("text", false); put("native", false)
+                })))
+                put("selection", buildJsonObject { put("audio_index", 1); put("subtitle_index", 2); put("subtitle_requires_burn_in", true) })
+            })
+        }
+        val result = decision(plex).validated(context)
+        assertEquals("transcode", result.method)
+        assertEquals("${context.fileBase}/hls/sessions", result.playUrl)
+        assertEquals(result.playUrl, result.presentation.delivery?.sessions_url)
+        assertEquals(false, result.presentation.subtitles.single().native)
+        assertEquals(false, result.presentation.subtitles.single().text)
+        assertTrue(result.presentation.selection?.subtitle_requires_burn_in == true)
+        assertNotNull(runCatching { decision { wire ->
+            JsonObject(plex(wire) + ("delivery" to buildJsonObject { put("mode", "transcode"); put("sessions_url", "/api/v1/files/7/hls/sessions") }))
+        }.validated(context) }.exceptionOrNull())
+    }
     @Test fun fullReferenceCollisionAndRetiredAccountFailClosed(): Unit = runBlocking {
         Session.origin = "https://b.test"; Session.token = "fixture-bearer"
         val context = fetch(base)

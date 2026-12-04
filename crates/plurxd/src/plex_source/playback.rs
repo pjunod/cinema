@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -64,6 +64,13 @@ const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many timelines the owned-server classification check waits for Plex
 /// to list the session before giving up on it.
 const D2_ATTEMPTS: u32 = 3;
+/// A session no request has touched for this long ends as `expired`: the
+/// VOD control lease, and Cinema's sliding idle TTL for a VOD session
+/// (`vodserve::SESSION_IDLE_TTL`), which a Cinema receiver's Source ends by.
+const IDLE_TIMEOUT: Duration = Duration::from_millis(VOD_LEASE_TIMEOUT_MS as u64);
+/// How long a Start waits for the session it supersedes to be stopped and
+/// settled before it asks for its own slot; an unsettled one still counts.
+const SUPERSEDE_WAIT: Duration = Duration::from_secs(10);
 
 fn refusal(status: StatusCode, code: &'static str, message: &'static str) -> ApiError {
     ApiError::typed(status, code, message)
@@ -77,7 +84,7 @@ fn unavailable() -> ApiError {
     )
 }
 
-fn unsupported() -> ApiError {
+pub(crate) fn unsupported() -> ApiError {
     refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
         "sharing_start_unsupported",
@@ -85,7 +92,7 @@ fn unsupported() -> ApiError {
     )
 }
 
-fn invalid() -> ApiError {
+pub(crate) fn invalid() -> ApiError {
     refusal(
         StatusCode::BAD_REQUEST,
         "sharing_invalid_request",
@@ -106,6 +113,25 @@ fn capacity() -> ApiError {
         StatusCode::TOO_MANY_REQUESTS,
         "sharing_start_capacity",
         "This Plex server is already playing as much as it may",
+    )
+}
+
+/// A shared server, and a viewer who has not linked their own Plex account
+/// (D1): answered by the decision and the Start alike.
+pub(crate) fn viewer_link_required() -> ApiError {
+    refusal(
+        StatusCode::CONFLICT,
+        "sharing_plex_viewer_link_required",
+        "Link your own Plex account to play from this server",
+    )
+}
+
+/// Forwarding headers from a peer that is not a trusted proxy (D2).
+pub(crate) fn viewer_address_unverified() -> ApiError {
+    refusal(
+        StatusCode::CONFLICT,
+        "sharing_plex_viewer_address_unverified",
+        "This server cannot confirm where the viewer is",
     )
 }
 
@@ -207,16 +233,30 @@ fn propose(request: &CreateSession, part: &PlayablePart) -> Result<Proposal, Api
     })
 }
 
-/// A private, stable playback identity for the viewer's player: an exact
-/// Start retry claims under it again, and a new Start from the same player
-/// fences the previous Plex session, never a Local or Cinema one.
-fn plex_playback_id(user_id: i64, playback_id: &str) -> String {
+/// The store playback identity of one Start, as Cinema's
+/// `receiver_playback_id`: unique per Start, so a fresh Start from the same
+/// player never collides with the live session's playback pointer, and
+/// identical on an exact retry, which claims under it again and replays.
+fn plex_playback_id(user_id: i64, playback_id: &str, request_id: &str) -> String {
     let digest = Sha256::new()
-        .chain_update(b"plurx.plex.playback-id.v1\0")
+        .chain_update(b"plurx.plex.playback-id.v2\0")
+        .chain_update(user_id.to_be_bytes())
+        .chain_update((playback_id.len() as u64).to_be_bytes())
+        .chain_update(playback_id.as_bytes())
+        .chain_update(request_id.as_bytes())
+        .finalize();
+    format!("plex-{}", hex::encode(&digest[..16]))
+}
+
+/// The viewer's player, recorded on the Plex row: a fresh Start with the
+/// same key supersedes the player's live session.
+fn plex_player_key(user_id: i64, playback_id: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"plurx.plex.player-key.v1\0")
         .chain_update(user_id.to_be_bytes())
         .chain_update(playback_id.as_bytes())
         .finalize();
-    format!("plex-{}", hex::encode(&digest[..16]))
+    hex::encode(digest)
 }
 
 /// One viewer's Shared Start for a Plex import, as the receiver ingress
@@ -259,11 +299,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     .await
     .map_err(reader_failure)?;
     if !reader.viewer_allowed(input.user_id) {
-        return Err(refusal(
-            StatusCode::CONFLICT,
-            "sharing_plex_viewer_link_required",
-            "Link your own Plex account to play from this server",
-        ));
+        return Err(viewer_link_required());
     }
     let viewer = admit(
         &input.headers,
@@ -273,13 +309,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         reader.target(),
         &attached_networks(),
     )
-    .map_err(|_| {
-        refusal(
-            StatusCode::CONFLICT,
-            "sharing_plex_viewer_address_unverified",
-            "This server cannot confirm where the viewer is",
-        )
-    })?;
+    .map_err(|_| viewer_address_unverified())?;
     let reference = &input.reference;
     let part = reader
         .playable_part(
@@ -320,7 +350,8 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     let principal = PlaybackPrincipal::LocalUser {
         user_id: input.user_id,
     };
-    let playback_id = plex_playback_id(input.user_id, &input.playback_id);
+    let playback_id = plex_playback_id(input.user_id, &input.playback_id, &input.request_id);
+    let player_key = plex_player_key(input.user_id, &input.playback_id);
     let fingerprint = intent.recipe.request_fingerprint().map_err(|_| invalid())?;
     let incarnation = plex_session.to_string();
     let now = clock_ms();
@@ -381,6 +412,32 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     {
         return Err(unavailable());
     }
+    // A fresh Start from the same player replaces the session it is
+    // playing: that one is stopped first, so the import's budget counts
+    // only what is still unsettled.
+    // Its wait can outlast the authority's freshness (the store refuses an
+    // observation older than 5 s), so a Start that superseded proves its
+    // authority again before it activates.
+    let (members, authority) = if supersede(state, input.user_id, &player_key, plex_session).await {
+        let proven = async {
+            let members = PlexReader::plex_members(state).await.ok()?;
+            let authority = state
+                .store
+                .prepare_plex_session_authority(intent.clone())
+                .await
+                .ok()??;
+            Some((members, authority))
+        };
+        match proven.await {
+            Some(proven) => proven,
+            None => {
+                fail_claim().await;
+                return Err(unavailable());
+            }
+        }
+    } else {
+        (members, authority)
+    };
     let record = reader.record();
     let owned_server = record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned;
     let linked_user_id = record.linked_user_id;
@@ -419,6 +476,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         part_key: part.part_key.clone(),
         proposal: PlexDelivery::Transcode,
         viewer_address: Some(viewer.recorded().to_string()),
+        player_key,
     };
     let route = match state
         .store
@@ -464,6 +522,8 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
             highest_segment: None,
             delivered_bytes: 0,
             control: None,
+            last_activity: Instant::now(),
+            open_bodies: 0,
         }),
         served: std::sync::OnceLock::new(),
         ending: CancellationToken::new(),
@@ -504,6 +564,10 @@ struct Live {
     delivered_bytes: i64,
     /// The control fence: the client instance and its highest sequence.
     control: Option<(String, u64)>,
+    /// When a request last reached this session, and how many response
+    /// bodies are still open: the idle clock.
+    last_activity: Instant,
+    open_bodies: u32,
 }
 
 /// One Plex playback on this node, keyed by its bearer session id.
@@ -799,9 +863,69 @@ impl PlexSession {
             .is_ok_and(|r| r.is_ok())
     }
 
+    /// A request reached this session: its idle clock starts again.
+    pub(crate) fn touch(&self) {
+        self.live.lock().expect("plex session").last_activity = Instant::now();
+    }
+
+    /// A response body opens; the session is not idle until it closes.
+    pub(crate) fn open_body(self: &Arc<Self>) -> OpenBody {
+        let mut live = self.live.lock().expect("plex session");
+        live.open_bodies = live.open_bodies.saturating_add(1);
+        live.last_activity = Instant::now();
+        OpenBody(Arc::clone(self))
+    }
+
+    /// When a request last reached this session.
+    pub(crate) fn last_activity(&self) -> Instant {
+        self.live.lock().expect("plex session").last_activity
+    }
+
+    /// Whether the session has been idle past [`IDLE_TIMEOUT`] at `now`:
+    /// no open body, and no request for longer than the timeout (strictly,
+    /// as Cinema's VOD reap).
+    pub(crate) fn idle_at(&self, now: Instant) -> bool {
+        let live = self.live.lock().expect("plex session");
+        live.open_bodies == 0 && now.saturating_duration_since(live.last_activity) > IDLE_TIMEOUT
+    }
+
+    /// Where the control lease ends from `now_ms`: the idle deadline, as
+    /// Cinema's VOD control answers it.
+    pub(crate) fn idle_deadline_ms(&self, now_ms: i64) -> i64 {
+        let elapsed = self.last_activity().elapsed();
+        let remaining = IDLE_TIMEOUT.saturating_sub(elapsed);
+        now_ms.saturating_add(i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// One actor tick at `now`: an idle session ends `expired`, otherwise
+    /// the lease is renewed. `Err` names why the session ends; its end has
+    /// already been requested.
+    pub(crate) async fn tick(&self, state: &AppState, now: Instant) -> Result<(), &'static str> {
+        let result = if self.idle_at(now) {
+            tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
+                reason = "expired", "Plex session idle; ending it");
+            Err("expired")
+        } else {
+            self.renew(state).await
+        };
+        if let Err(reason) = result {
+            self.request_end(reason);
+        }
+        result
+    }
+
+    /// Wait until the session is settled, at most `limit`.
+    async fn settled_within(&self, limit: Duration) -> bool {
+        let mut phase = self.phase.subscribe();
+        tokio::time::timeout(limit, phase.wait_for(|p| *p >= EndPhase::Settled))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
     /// A segment this session served: progress for the timeline and status.
     pub(crate) fn served_segment(&self, number: u32, bytes: i64) {
         let mut live = self.live.lock().expect("plex session");
+        live.last_activity = Instant::now();
         live.highest_segment = Some(live.highest_segment.map_or(number, |h| h.max(number)));
         live.delivered_bytes = live.delivered_bytes.saturating_add(bytes);
     }
@@ -959,7 +1083,9 @@ impl PlexSession {
             .expect("plex session")
             .ending
             .unwrap_or("deleted");
-        self.retire(state, reason).await;
+        tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation, reason,
+            "Plex session ending");
+        self.retire(state, route_reason(reason)).await;
         let position = self.served().map(|served| LastPosition {
             rating_key: self.rating_key.clone(),
             time_ms: self.position_ms(),
@@ -1018,6 +1144,68 @@ impl PlexSession {
     }
 }
 
+/// The route's terminal reason for a session's end reason. A route records
+/// no `expired`: an idle end retires the route as the client's release
+/// (`deleted`), the client having gone; the session logs `expired`.
+fn route_reason(reason: &'static str) -> &'static str {
+    match reason {
+        "expired" => "deleted",
+        other => other,
+    }
+}
+
+/// An open response body of a session; dropping it closes the body and
+/// touches the idle clock.
+pub(crate) struct OpenBody(Arc<PlexSession>);
+
+impl Drop for OpenBody {
+    fn drop(&mut self) {
+        let mut live = self.0.live.lock().expect("plex session");
+        live.open_bodies = live.open_bodies.saturating_sub(1);
+        live.last_activity = Instant::now();
+    }
+}
+
+/// Supersession (playback §4): a Start from a player that is still playing
+/// on this user's account stops that session before it asks for its own
+/// slot. A session this node owns ends through its own actor as
+/// `superseded`; one another node owns, or a lapsed owner's, has its route
+/// retired by exact owner and Plex told here, as the sweep would. The wait
+/// is bounded: a session whose stop failed stays `ending`, still counts
+/// against the import's budget, and a full import then answers 429.
+/// Whether any session was superseded.
+async fn supersede(state: &AppState, user_id: i64, player_key: &str, starting: Uuid) -> bool {
+    let rows = match state.store.player_plex_sessions(user_id, player_key).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "plurx::sharing", %error,
+                "could not read the player's Plex sessions; nothing superseded");
+            return false;
+        }
+    };
+    let mut superseded = false;
+    for row in rows
+        .into_iter()
+        .filter(|row| row.incarnation_id != starting)
+    {
+        superseded = true;
+        if let Some(session) = state
+            .sharing
+            .plex_sessions
+            .by_incarnation(row.incarnation_id)
+        {
+            session.request_end("superseded");
+            if !session.settled_within(SUPERSEDE_WAIT).await {
+                tracing::warn!(target: "plurx::sharing", incarnation = %row.incarnation_id,
+                    "superseded Plex session not settled yet");
+            }
+        } else {
+            super::sweep::end_now(state, &row, "superseded").await;
+        }
+    }
+    superseded
+}
+
 /// Settle a row, retried briefly; the sweep settles what this cannot.
 pub(crate) async fn settle(
     state: &AppState,
@@ -1058,8 +1246,7 @@ async fn run(state: AppState, session: Arc<PlexSession>) {
             () = session.ending.cancelled() => break,
             () = tokio::time::sleep(RENEW_EVERY) => {}
         }
-        if let Err(reason) = session.renew(&state).await {
-            session.request_end(reason);
+        if session.tick(&state, Instant::now()).await.is_err() {
             break;
         }
         session.report().await;
@@ -1100,6 +1287,16 @@ impl PlexSessions {
             .lock()
             .expect("plex sessions")
             .remove(&session_id);
+    }
+
+    /// The live session whose route incarnation is `incarnation`.
+    fn by_incarnation(&self, incarnation: Uuid) -> Option<Arc<PlexSession>> {
+        self.sessions
+            .lock()
+            .expect("plex sessions")
+            .values()
+            .find(|s| s.incarnation == incarnation)
+            .cloned()
     }
 
     pub(crate) fn get(&self, session_id: Uuid) -> Option<Arc<PlexSession>> {
@@ -1233,11 +1430,35 @@ mod tests {
     }
 
     #[test]
-    fn plex_playback_ids_are_private_and_stable() {
-        let a = plex_playback_id(7, "player-1");
-        assert_eq!(a, plex_playback_id(7, "player-1"));
-        assert_ne!(a, plex_playback_id(8, "player-1"));
+    fn plex_playback_ids_are_per_start_and_player_keys_per_player() {
+        let a = plex_playback_id(7, "player-1", "request-1");
+        // An exact retry claims under the same playback.
+        assert_eq!(a, plex_playback_id(7, "player-1", "request-1"));
+        // A fresh Start from the same player is a playback of its own.
+        assert_ne!(a, plex_playback_id(7, "player-1", "request-2"));
+        assert_ne!(a, plex_playback_id(8, "player-1", "request-1"));
+        assert_ne!(
+            plex_playback_id(7, "player-1", "0"),
+            plex_playback_id(7, "player-10", "")
+        );
         assert!(a.starts_with("plex-") && a.len() <= 128);
+
+        let key = plex_player_key(7, "player-1");
+        assert_eq!(key, plex_player_key(7, "player-1"));
+        assert_ne!(key, plex_player_key(7, "player-2"));
+        assert_ne!(key, plex_player_key(8, "player-1"));
+        assert!(key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn an_idle_end_retires_the_route_as_a_release() {
+        assert_eq!(route_reason("expired"), "deleted");
+        for reason in ["deleted", "superseded", "revoked"] {
+            assert_eq!(route_reason(reason), reason);
+            assert!(plurx_core::domain::valid_media_session_terminal_reason(
+                reason
+            ));
+        }
     }
 }
 

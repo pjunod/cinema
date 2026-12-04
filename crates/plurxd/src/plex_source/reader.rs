@@ -737,6 +737,43 @@ impl<'a> PlexReader<'a> {
         file_id: &SourceId,
         revision: &plurx_core::sharing_catalogue_details::FileRevision,
     ) -> Result<PlayablePart, PeerError> {
+        let page = self.item_page(state, reference).await?;
+        Self::part_of(&page, reference, file_id, revision)
+    }
+
+    /// The part a decision describes, checked exactly as a Start checks it,
+    /// with the catalogue's facts for that file from the same read.
+    pub(crate) async fn playable_file(
+        &self,
+        state: &AppState,
+        reference: &plurx_core::sharing_catalogue::SharedReference,
+        file_id: &SourceId,
+        revision: &plurx_core::sharing_catalogue_details::FileRevision,
+    ) -> Result<
+        (
+            PlayablePart,
+            plurx_core::sharing_catalogue_details::SourcePlayableFile,
+        ),
+        PeerError,
+    > {
+        let page = self.item_page(state, reference).await?;
+        let part = Self::part_of(&page, reference, file_id, revision)?;
+        let file = page
+            .items
+            .first()
+            .and_then(|m| catalogue::details(m, &reference.library_id))
+            .and_then(|details| details.files.into_iter().find(|f| &f.file_id == file_id))
+            .filter(|f| &f.revision == revision)
+            .ok_or(PeerError::Unavailable)?;
+        Ok((part, file))
+    }
+
+    /// The item a reference names, read again, in the library it names.
+    async fn item_page(
+        &self,
+        state: &AppState,
+        reference: &plurx_core::sharing_catalogue::SharedReference,
+    ) -> Result<plurx_plex::pms::MetadataPage, PeerError> {
         let page = self
             .client
             .item(&self.token, reference.item_id.as_str())
@@ -752,6 +789,20 @@ impl<'a> PlexReader<'a> {
         if Self::library_of(m, &page).as_ref() != Some(&reference.library_id) {
             return Err(PeerError::Authentication);
         }
+        Ok(page)
+    }
+
+    fn part_of(
+        page: &plurx_plex::pms::MetadataPage,
+        reference: &plurx_core::sharing_catalogue::SharedReference,
+        file_id: &SourceId,
+        revision: &plurx_core::sharing_catalogue_details::FileRevision,
+    ) -> Result<PlayablePart, PeerError> {
+        let m = page
+            .items
+            .first()
+            .filter(|m| m.rating_key == reference.item_id.as_str())
+            .ok_or(PeerError::InvalidResponse)?;
         let (media_index, media, part_index, part) = m
             .media
             .iter()

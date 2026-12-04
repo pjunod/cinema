@@ -4824,7 +4824,12 @@ address cannot be established), `422 sharing_plex_remote_not_allowed` (the
 server refuses playback away from its home network), `422
 sharing_plex_subtitle_unsupported` (a native subtitle track; Plex subtitles are
 burned), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
-sharing_start_capacity` and `503 sharing_start_unavailable`.
+sharing_start_capacity` and `503 sharing_start_unavailable`. Its `/decision`
+is answered from the Plex catalogue without a transcoder call: always
+`method: "transcode"` with `play_url` equal to `delivery.sessions_url`, SDR
+MPEG-TS, AAC stereo audio, every subtitle burned; the viewer refusals above
+are answered there too. A fresh Start from the same `playback_id` replaces
+that player's live Plex session, and a session idle for 300 s ends.
 
 Shared Start reads `x-plurx-startup-remaining-ms`. B forwards it only to peers
 advertising `start_budget_v1`; one ingress clock bounds discovery and answer

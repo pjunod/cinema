@@ -2,12 +2,14 @@
 //!
 //! `catalogue` maps a Plex server's wire items to the catalogue types every
 //! Shared Libraries viewer already reads; `reader` answers the catalogue
-//! reads for a Plex import from its server; `playback` plays its titles
+//! reads for a Plex import from its server; `decision` answers the
+//! pre-session decision for a Plex file; `playback` plays its titles
 //! through Plex's transcoder, `media` serves those sessions' HLS, status and
 //! control, and `sweep` stops and settles what an owner left behind.
 
 pub(crate) mod address;
 pub(crate) mod catalogue;
+pub(crate) mod decision;
 pub(crate) mod end;
 pub(crate) mod hls;
 pub(crate) mod imports;

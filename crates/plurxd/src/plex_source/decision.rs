@@ -1,0 +1,114 @@
+//! The pre-session decision for a Plex file
+//! (docs/features/PLEX-SOURCE-CONNECTOR-PLAYBACK.md §4 "Decision").
+//!
+//! Every client asks `{file_base}/decision` before a Shared Start. For a
+//! Plex import it is answered here from local facts and one catalogue read
+//! of the Plex server, never a transcoder: it describes the Plex transcode
+//! the Start would ask for. Refusals certain from local facts answer with
+//! the Start's own code, so a client learns them before it starts; the
+//! Start's own Plex decision stays authoritative.
+
+use std::net::SocketAddr;
+
+use axum::http::HeaderMap;
+use plurx_core::sharing::StoredImport;
+use plurx_core::sharing_file_locators::FileLocatorReference;
+
+use crate::http::error::ApiError;
+use crate::http::shared_playback::SourceDecisionRequest;
+use crate::http::sharing_decision_decode::PlexTranscodeFacts;
+use crate::sharing_client::PeerError;
+use crate::state::AppState;
+
+use super::address::{admit, attached_networks};
+use super::playback::{invalid, unsupported, viewer_address_unverified, viewer_link_required};
+use super::reader::PlexReader;
+
+/// Why a Plex decision is not answered.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// The import, its server or its budget: answered as any upstream
+    /// decision failure is.
+    Peer(PeerError),
+    /// A refusal the Start would answer, with the Start's own code.
+    Typed(ApiError),
+}
+
+/// The viewer's decision request and where it came from.
+pub(crate) struct DecisionInput<'a> {
+    pub(crate) request: &'a SourceDecisionRequest,
+    pub(crate) headers: &'a HeaderMap,
+    pub(crate) peer: Option<SocketAddr>,
+}
+
+/// The facts of one Plex decision, after the import's local checks.
+pub(crate) async fn facts(
+    state: &AppState,
+    import: &StoredImport,
+    user: i64,
+    reference: &FileLocatorReference,
+    input: &DecisionInput<'_>,
+) -> Result<PlexTranscodeFacts, Refusal> {
+    let request = input.request;
+    // Direct play from Plex is T3b-3: an original-only ask is refused as the
+    // Start refuses a direct presentation. `transcode` is what a Plex file
+    // always is, so it changes nothing.
+    match request.force.as_deref() {
+        None | Some("auto" | "transcode") => {}
+        Some(_) => return Err(Refusal::Typed(unsupported())),
+    }
+    let reader = PlexReader::open(&state.sharing.plex, &state.sharing.key, state, import)
+        .await
+        .map_err(Refusal::Peer)?;
+    if !reader.viewer_allowed(user) {
+        return Err(Refusal::Typed(viewer_link_required()));
+    }
+    admit(
+        input.headers,
+        input.peer,
+        &state.trusted_proxies,
+        crate::http::client_ip(input.headers, input.peer, &state.trusted_proxies),
+        reader.target(),
+        &attached_networks(),
+    )
+    .map_err(|_| Refusal::Typed(viewer_address_unverified()))?;
+    let (part, file) = reader
+        .playable_file(
+            state,
+            &reference.item,
+            &reference.file_id,
+            &reference.revision,
+        )
+        .await
+        .map_err(Refusal::Peer)?;
+    let file_id = reference
+        .file_id
+        .as_str()
+        .parse::<i64>()
+        .map_err(|_| Refusal::Peer(PeerError::InvalidResponse))?;
+    // A track the Start could not map is refused as the Start refuses it.
+    let requested_audio = request.audio.filter(|a| *a >= 0);
+    if requested_audio.is_some_and(|a| !part.audio.contains_key(&a)) {
+        return Err(Refusal::Typed(invalid()));
+    }
+    let subtitle_index = request.subtitle.filter(|s| *s >= 0);
+    if subtitle_index.is_some_and(|s| !part.subtitles.contains_key(&s)) {
+        return Err(Refusal::Typed(invalid()));
+    }
+    // Without a choice, Plex plays the part's default audio.
+    let audio_index = requested_audio.or_else(|| {
+        file.audio_streams
+            .iter()
+            .find(|track| track.default)
+            .or(file.audio_streams.first())
+            .map(|track| track.index)
+    });
+    Ok(PlexTranscodeFacts {
+        file_id,
+        ladder: crate::transcode::ladder(part.source_height),
+        file,
+        requested_audio,
+        audio_index,
+        subtitle_index,
+    })
+}

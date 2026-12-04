@@ -37,10 +37,11 @@ T3b measurements changed. The review itself is logged in
   - It holds no delivery: Plex chooses that after the row is written.
 - **Activation** is one transaction:
   - the `media_sessions` row, request, lease and pointer, through the shared activation function with a Plex hook;
-  - the `sharing_plex_sessions` row in `starting`, with the proposal and viewer address.
+  - the `sharing_plex_sessions` row in `starting`, with the proposal, viewer address and `player_key`.
 
   It is written before the decision request, so a crash still owes a stop.
-- **Budget.** At most 2 unsettled transcodes per import, counted in the activation transaction across the cluster.
+- **Playback identity.** The route's playback id is `hash(user, playback_id, request_id)`, like Cinema's `receiver_playback_id`: unique per Start, so a fresh Start from a player never meets the live session's playback pointer, and identical on an exact retry, which claims under it again and replays the published answer. The row's `player_key` (v156) is `hash(user, playback_id)`: it names the viewer's player for supersession (§4).
+- **Budget.** At most 2 unsettled transcodes per import, counted in the activation transaction across the cluster. An `ending` row still counts until it settles.
 - **Transitions:**
   - `starting → active` records the delivery Plex chose and publishes the Start answer (route ready, request resolved) in one transaction, so an exact Start retry replays it.
   - A refusal retires the session (`media_sessions` row, request and pointer; Plex row to `ending`) and then settles the Plex row as `absent`. These are two transactions. A crash between them leaves an `ending` row, which the sweep settles.
@@ -61,6 +62,15 @@ T3b measurements changed. The review itself is logged in
   - An owned server plays under the viewer's own link when it is the linking account, otherwise under the admin's link.
   - A shared server plays only for the linking account (`409 sharing_plex_viewer_link_required`) until T4.
   - The sealed token is re-resolved on every renewal. Unlink, user delete, assignment removal and import disable end the import's sessions.
+- **Pre-session decision.** `{file_base}/decision` for a Plex file is answered by `plex_source::decision`, never by a transcoder:
+  - The same local checks as a Cinema file read (active import, generations, assignment, `ensure_current`), under the catalogue request budget, then one metadata read of the item. The part and revision are checked as the Start checks them.
+  - Refusals certain from local facts answer with the Start's own code: `409 sharing_plex_viewer_link_required` (a shared server, a viewer without a link), `409 sharing_plex_viewer_address_unverified`, `400 sharing_invalid_request` for a track the Start could not map, and `422 sharing_start_unsupported` for `force=original` (direct play from Plex is T3b-3). `force=transcode` is accepted and changes nothing.
+  - It is built as the closed `EngineDecision` and goes through `project_decoded_decision`, like a Source's. `method: "transcode"` (never `remux`: Apple and Android derive a copy from any other method), `delivery {mode: "transcode", sessions_url, audio}`, and `play_url` equal to `sessions_url`; the projection accepts the Start as a transcode's play URL only when it is the delivery's own `sessions_url`.
+  - `delivered_dynamic_range: "sdr"`, no Dolby Vision, `container: "mpegts"`, `markers: []`. `delivered_audio` states what every Plex Start asks for: AAC, always encoded (`directStreamAudio=0`), held by client-profile limitations to at most 2 channels, 48 kHz and 160 kb/s; Plex chooses the exact encoding within them, and the `reason` says so.
+  - `ladder` lists the rungs the Start maps a height to, at or below the source; `quality_candidates` is absent, because the Plex Start takes a height, never a candidate id.
+  - `source`, `audio` and `subtitles` come from the catalogue. Every subtitle is `native: false`; ASS/SSA and `mov_text` are also `text: false`, because Plex can only burn them. A selected subtitle sets `selection.subtitle_requires_burn_in`.
+  - It is advisory: the Start's own Plex decision is authoritative.
+- **Supersession.** A Start whose `player_key` matches an unsettled session of the same user retires it before its own activation. A session this node owns ends through its actor with reason `superseded` (route retired, `stop`, stopped timeline, settle). One another node owns, or a lapsed owner's, has its route retired by its exact owner and Plex told through the import's verified connection, as the sweep does. The Start waits at most 10 s for the settlement; a session whose stop failed stays `ending`, still counts against the budget, and a full import then answers `429 sharing_start_capacity`. No third transcode is ever started. Because the store refuses an authority observation older than 5 s, a Start that superseded proves its authority again before activating.
 - **Decision.**
   - Only `generalDecisionCode` 2013 is `sharing_plex_remote_not_allowed` (422, final). It is not 403: on the shared wire, 401/403 mean the viewer's authority is gone, and clients retire it (A-C7792419).
   - An HLS start also needs `transcodeDecisionCode` 1001. Anything else is refused and logged.
@@ -85,6 +95,8 @@ T3b measurements changed. The review itself is logged in
   - Seek needs nothing (F2).
   - End: DELETE → 204; `demand: end` → 200 with `lease.state = "ended"`; later requests → 410.
   - Every control and resource request re-proves the authority (§3).
+  - The control lease (`lease.expires_at_unix_ms`) is the idle deadline below.
+- **Idle end.** Each session keeps an activity clock, touched by every media, status and control request it serves (direct or forwarded) and held while a segment body is open. When no body is open and no request has arrived for more than `VOD_LEASE_TIMEOUT_MS` (300 s), the actor's next tick ends the session `expired` through the normal End (`stop`, stopped timeline, settle). This mirrors Cinema's sliding VOD idle TTL (`vodserve::SESSION_IDLE_TTL`, 300 s, strictly greater than, touched by served media and accepted control, with the control lease answered as the idle deadline), which is what ends an abandoned Cinema receiver's Source session. The route records no `expired` terminal reason, so an idle end retires the route as `deleted` (the client's release) and logs `expired`.
 - **End and sweep.**
   - `stop`, then `timeline state=stopped`. 2xx or 404 settles.
   - `token_refused` only on a 401 from `stop` itself. Any other failure retries with backoff, then `expired` at lease expiry plus 5 minutes.

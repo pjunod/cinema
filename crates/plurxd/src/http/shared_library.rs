@@ -1187,7 +1187,12 @@ async fn receiver_art_content_current(
 async fn receiver_content_current(state: &AppState, authority: &ReceiverContentAuthority) -> bool {
     use futures_util::{stream, StreamExt};
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        if !crate::sharing::enabled(state.store.as_ref()).await.ok()? {
+        // Each Source scope proof checks its own import kind's switch, so a
+        // Plex body follows `plex_source_enabled`; a body with no Source scope
+        // (B-private history) follows the Cinema switch.
+        if authority.sources.is_empty()
+            && !crate::sharing::enabled(state.store.as_ref()).await.ok()?
+        {
             return Some(false);
         }
         if !receiver_login_current(state, authority).await? {
