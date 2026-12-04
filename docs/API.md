@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-03, plurx has 459 routes declared by the ordinary listener's
+As of 2026-12-04, plurx has 462 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 459 routes across the registered routers.
+plurx has 462 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -399,6 +399,9 @@ families. No `/api/v1/cluster/*` path matches either.
 | GET | `/api/v1/plex/account` | bearer | The caller's own linked Plex account and any PIN link in progress; never a token ([PLEX-SOURCE-CONNECTOR-API.md](features/PLEX-SOURCE-CONNECTOR-API.md)) |
 | POST | `/api/v1/plex/account/link` | bearer | Starts a plex.tv PIN link for the caller (one at a time, at most eight across the server, 10 s apart per user) |
 | DELETE | `/api/v1/plex/account` | bearer | Signs this server out of the caller's Plex account (best effort) and deletes the link |
+| GET | `/api/v1/sharing/plex/servers` | admin | The Plex servers the admin's linked account reaches, with their import if any ([PLEX-SOURCE-CONNECTOR-API.md](features/PLEX-SOURCE-CONNECTOR-API.md)) |
+| POST | `/api/v1/sharing/imports/plex` | admin | Imports one of those Plex servers as a shared source, or revives its disabled import |
+| POST | `/api/v1/sharing/imports/{id}/plex/refresh` | admin | Re-reads an active Plex import's connections and libraries; only the importing admin |
 | GET | `/api/v1/playback/devices` | bearer, or scoped key `playback:read` | Signed-in devices with the capabilities each last sent on a `POST /files/{id}/decision` that succeeded: `devices[{id (token prefix), user, device, client, last_seen_at, recorded_at (when the abilities last changed), hdr{dolby_vision, dv_profiles, fel, profile5, hdr10, hlg, peak_nits_bucket, hdr10plus}}]`, most recently used first. `peak_nits_bucket` is the HDR10 target bucket of the display's reported peak (null when none was reported); `hdr10plus` is the display's own HDR10+ claim (null when the client cannot ask). A user sees their own (at most 256); the key sees every account's (at most 1024), for Curator's HDR ranking (Curator ADR 0031). The record is a row owned by the native login token (`playback_device_caps_r1`, foreign keys cascading from `tokens` and `users`): logout, `DELETE /me/devices/{prefix}`, a password reset and deleting the user remove it with the token; an idle-expired sign-in is not listed. A handoff token and a Jellyfin login record nothing; volatile fields (client build and user agent, window size, peak provenance, learned-limit wording) are not kept, and a document over 16 KiB is not kept |
 | GET | `/api/v1/users` | admin | Every user; never any password hash |
 | POST | `/api/v1/users` | admin | Creates a user |

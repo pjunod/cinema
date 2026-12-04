@@ -20811,6 +20811,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "playback_handoffs",
             "playback_handoffs_tokens",
             "plex_accounts",
+            "plex_server_epochs",
             "pretranscode_jobs",
             "quality_cancellation_receipts",
             "quality_preparation_owners",
@@ -38529,6 +38530,46 @@ async fn plex_import_and_switch_contract_runs_through_dyn_store() {
             "backend {backend}"
         );
 
+        // Deleting the last linked user turns it off too, in the same
+        // transaction, and takes the link with them.
+        let leaving = store
+            .create_user("plex-import-contract-leaving", "hash", false)
+            .await
+            .expect("leaving user");
+        let leaving_link = PlexAccountLink {
+            user_id: leaving.id,
+            account_uuid: "acct-leaving".into(),
+            username: "plex-leaving".into(),
+            token: key
+                .seal_plex(
+                    PlexSecret::Account {
+                        user_id: leaving.id,
+                        account_uuid: "acct-leaving",
+                    },
+                    "plex-token",
+                )
+                .expect("seal"),
+            linked_at_ms: 20,
+            last_checked_at_ms: 0,
+            last_error: None,
+        };
+        store.put_plex_account(&leaving_link).await.expect("link");
+        assert_eq!(switch().await.as_deref(), Some("true"), "backend {backend}");
+        assert!(store
+            .delete_user_preserving_admin(leaving.id, None)
+            .await
+            .expect("delete user"));
+        assert!(store
+            .get_plex_account(leaving.id)
+            .await
+            .expect("read")
+            .is_none());
+        assert_eq!(
+            switch().await.as_deref(),
+            Some("false"),
+            "backend {backend}"
+        );
+
         let first = uuid::Uuid::new_v4();
         let created = store
             .create_plex_import(import(first, "server-a"), None)
@@ -38571,9 +38612,224 @@ async fn plex_import_and_switch_contract_runs_through_dyn_store() {
             .expect("import")
             .expect("present");
         assert!(stored.claim.is_none(), "backend {backend}");
+        let record = store
+            .plex_import(first)
+            .await
+            .expect("adjunct")
+            .expect("present");
+        assert_eq!(
+            (
+                record.client_identifier.as_str(),
+                record.owner_kind,
+                record.linked_user_id
+            ),
+            ("server-a", PlexOwnerKind::Owned, user.id),
+            "backend {backend}"
+        );
+        assert_eq!(
+            key.open_plex(
+                PlexSecret::ServerToken {
+                    import: first,
+                    client_identifier: "server-a",
+                },
+                &record.token,
+            )
+            .expect("open token")
+            .expose(),
+            "server-token"
+        );
+        assert!(store
+            .plex_import(uuid::Uuid::new_v4())
+            .await
+            .expect("absent")
+            .is_none());
+
+        // Refresh replaces a live import's token, connections and ownership.
+        use plurx_core::plex_source::{PlexImportWrite, RefreshedPlexImport, RevivedPlexImport};
+        let sealed = |token: &str| {
+            key.seal_plex(
+                PlexSecret::ServerToken {
+                    import: first,
+                    client_identifier: "server-a",
+                },
+                token,
+            )
+            .expect("seal")
+        };
+        let refresh = |owner_kind| RefreshedPlexImport {
+            id: first,
+            owner_kind,
+            connections_json: "[]".into(),
+            token: sealed("refreshed-token"),
+            now_ms: 2_000,
+        };
+        assert_eq!(
+            store
+                .refresh_plex_import(refresh(PlexOwnerKind::Shared), None)
+                .await
+                .expect("refresh"),
+            PlexImportWrite::Written,
+            "backend {backend}"
+        );
+        let refreshed = store
+            .plex_import(first)
+            .await
+            .expect("adjunct")
+            .expect("present");
+        assert_eq!(refreshed.owner_kind, PlexOwnerKind::Shared);
+        assert!(refreshed.updated_at_ms > record.updated_at_ms);
+
+        // Revive needs a disabled import; refresh needs a live one.
+        let revive = |epoch: uuid::Uuid| RevivedPlexImport {
+            id: first,
+            client_identifier: "server-a".into(),
+            catalogue_epoch: epoch,
+            source_name: "Plex Movies".into(),
+            remote_grant_id: uuid::Uuid::new_v4(),
+            library_identity: epoch.to_string(),
+            owner_kind: PlexOwnerKind::Owned,
+            connections_json: "[]".into(),
+            token: sealed("revived-token"),
+            linked_user_id: user.id,
+            now_ms: 3_000,
+        };
+        assert_eq!(
+            store
+                .revive_plex_import(revive(uuid::Uuid::new_v4()), None)
+                .await
+                .expect("revive live"),
+            PlexImportWrite::Conflict,
+            "backend {backend}"
+        );
+        store
+            .disable_share_import(first, 2_500)
+            .await
+            .expect("disable");
+        assert_eq!(
+            store
+                .refresh_plex_import(refresh(PlexOwnerKind::Owned), None)
+                .await
+                .expect("refresh disabled"),
+            PlexImportWrite::Conflict,
+            "backend {backend}"
+        );
+        let epoch = uuid::Uuid::new_v4();
+        assert_eq!(
+            store
+                .revive_plex_import(revive(epoch), None)
+                .await
+                .expect("revive"),
+            PlexImportWrite::Written,
+            "backend {backend}"
+        );
+        let revived = store
+            .sharing_import(first)
+            .await
+            .expect("import")
+            .expect("present");
+        assert_eq!(
+            (
+                revived.summary.state.as_str(),
+                revived.summary.catalogue_epoch
+            ),
+            ("active", epoch),
+            "backend {backend}"
+        );
+        assert!(revived.summary.lifecycle_generation > summary.lifecycle_generation);
+        assert!(store
+            .sharing_import_assignments(first)
+            .await
+            .expect("assignments")
+            .is_none_or(|snapshot| snapshot.assignments.is_empty()));
+        let record = store
+            .plex_import(first)
+            .await
+            .expect("adjunct")
+            .expect("present");
+        assert_eq!(
+            (record.owner_kind, record.library_identity),
+            (PlexOwnerKind::Owned, epoch.to_string())
+        );
+        assert_eq!(switch().await.as_deref(), Some("true"), "backend {backend}");
         assert!(
             store.sharing_sealed_census().await.is_ok(),
             "the sealed census stays total with a Plex row on {backend}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plex_server_epoch_contract_runs_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        use plurx_core::plex_source::{EpochWrite, PlexServerEpoch};
+        let epoch = |sections: &[(&str, &str)]| PlexServerEpoch {
+            epoch: uuid::Uuid::new_v4(),
+            sections: sections
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        assert!(store
+            .plex_server_epoch("server-a")
+            .await
+            .expect("read")
+            .is_none());
+        let first = epoch(&[("1", "uuid-1")]);
+        let written = store
+            .record_plex_server_epoch("server-a", None, &first, 1_000, None)
+            .await
+            .expect("record");
+        if backend.starts_with("hiqlite") {
+            // A cluster write needs the Plex member witness.
+            assert_eq!(written, EpochWrite::Unsupported, "backend {backend}");
+            assert!(store
+                .plex_server_epoch("server-a")
+                .await
+                .expect("read")
+                .is_none());
+            return;
+        }
+        assert_eq!(written, EpochWrite::Written, "backend {backend}");
+        assert_eq!(
+            store.plex_server_epoch("server-a").await.expect("read"),
+            Some(first.clone()),
+            "backend {backend}"
+        );
+        // A second first-sighting loses to the record already there.
+        assert_eq!(
+            store
+                .record_plex_server_epoch("server-a", None, &epoch(&[]), 1_001, None)
+                .await
+                .expect("record"),
+            EpochWrite::Conflict,
+            "backend {backend}"
+        );
+        let joined = PlexServerEpoch {
+            epoch: first.epoch,
+            sections: epoch(&[("1", "uuid-1"), ("2", "uuid-2")]).sections,
+        };
+        assert_eq!(
+            store
+                .record_plex_server_epoch("server-a", Some(&first), &joined, 2_000, None)
+                .await
+                .expect("join"),
+            EpochWrite::Written,
+            "backend {backend}"
+        );
+        // A writer holding the stale record loses.
+        assert_eq!(
+            store
+                .record_plex_server_epoch("server-a", Some(&first), &epoch(&[]), 3_000, None)
+                .await
+                .expect("stale"),
+            EpochWrite::Conflict,
+            "backend {backend}"
+        );
+        assert_eq!(
+            store.plex_server_epoch("server-a").await.expect("read"),
+            Some(joined),
+            "backend {backend}"
         );
     })
     .await;

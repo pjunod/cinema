@@ -1,0 +1,69 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Genre": [
+          {
+            "tag": "Comedy"
+          }
+        ],
+        "Image": [
+          {
+            "alt": "Spike",
+            "type": "coverPoster",
+            "url": "/library/metadata/3/thumb/1796340092"
+          }
+        ],
+        "Role": [
+          {
+            "tag": "Daan Hugaert"
+          },
+          {
+            "tag": "Barbara Sarafian"
+          },
+          {
+            "tag": "Antje De Boeck"
+          }
+        ],
+        "UltraBlurColors": {
+          "bottomLeft": "400384",
+          "bottomRight": "440403",
+          "topLeft": "422709",
+          "topRight": "140303"
+        },
+        "addedAt": 1796340091,
+        "childCount": 1,
+        "duration": 1500000,
+        "guid": "plex://show/606f0b40f9c7a4002cfa8861",
+        "index": 1,
+        "key": "/library/metadata/3/children",
+        "leafCount": 2,
+        "originallyAvailableAt": "2000-12-15",
+        "ratingKey": "3",
+        "slug": "spike",
+        "summary": "",
+        "thumb": "/library/metadata/3/thumb/1796340092",
+        "title": "Spike",
+        "type": "show",
+        "updatedAt": 1796340092,
+        "viewedLeafCount": 0,
+        "year": 2000
+      }
+    ],
+    "allowSync": true,
+    "art": "/:/resources/show-fanart.jpg",
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": 2,
+    "librarySectionTitle": "TV Shows",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000002",
+    "nocache": true,
+    "offset": 0,
+    "size": 1,
+    "thumb": "/:/resources/show.png",
+    "title1": "TV Shows",
+    "title2": "All Shows",
+    "totalSize": 1,
+    "viewGroup": "show",
+    "viewMode": 65592
+  }
+}

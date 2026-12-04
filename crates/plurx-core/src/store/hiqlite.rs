@@ -7503,6 +7503,7 @@ impl HiqliteAuthStore {
             ("DELETE FROM sharing_viewers WHERE true".into(), params!()),
             ("DELETE FROM sharing_import_rotations".into(), params!()),
             ("DELETE FROM sharing_plex_sessions".into(), params!()),
+            ("DELETE FROM plex_server_epochs".into(), params!()),
             ("DELETE FROM sharing_plex_imports".into(), params!()),
             ("DELETE FROM sharing_imports WHERE true".into(), params!()),
             ("DELETE FROM sharing_rotations".into(), params!()),
@@ -8789,10 +8790,19 @@ impl UserStore for HiqliteAuthStore {
     }
 
     async fn delete_user(&self, id: i64) -> Result<bool, StoreError> {
+        // The user's Plex link goes with them (ON DELETE CASCADE); if it was
+        // the last one, Plex serving turns off in the same transaction.
+        let now_s = super::sharing::wall_clock_ms()?.div_euclid(1000);
         Ok(self
             .credential_mutation(
                 "delete_user",
-                vec![("DELETE FROM users WHERE id = $1", params!(id))],
+                vec![
+                    ("DELETE FROM users WHERE id = $1", params!(id)),
+                    (
+                        super::plex_accounts::PLEX_SWITCH_OFF_IF_UNLINKED,
+                        params!(now_s),
+                    ),
+                ],
             )
             .await?[0]
             > 0)
@@ -8827,8 +8837,18 @@ impl UserStore for HiqliteAuthStore {
                 params!(id),
             ),
         };
+        let now_s = super::sharing::wall_clock_ms()?.div_euclid(1000);
         let changed = self
-            .credential_mutation("delete_user_preserving_admin", vec![statement])
+            .credential_mutation(
+                "delete_user_preserving_admin",
+                vec![
+                    statement,
+                    (
+                        super::plex_accounts::PLEX_SWITCH_OFF_IF_UNLINKED,
+                        params!(now_s),
+                    ),
+                ],
+            )
             .await?[0];
         Ok(changed > 0)
     }

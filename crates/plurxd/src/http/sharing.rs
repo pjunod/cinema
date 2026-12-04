@@ -122,6 +122,9 @@ pub(crate) fn admin_router(state: AppState) -> Router<AppState> {
         .route("/sharing/imports/{id}/name", put(import_name))
         .route("/sharing/imports/{id}/connection", get(import_connection))
         .route("/sharing/imports/{id}", delete(disconnect))
+        .route("/sharing/plex/servers", get(plex_servers))
+        .route("/sharing/imports/plex", post(plex_import))
+        .route("/sharing/imports/{id}/plex/refresh", post(plex_refresh))
         .merge(super::shared_library::admin_library_router(state))
         .layer(axum::middleware::from_fn(private_response))
 }
@@ -860,12 +863,33 @@ async fn assignments(
                 user_id,
             })
         })
-        .collect();
+        .collect::<Vec<Assignment>>();
+    let import_id = id(&value)?;
+    // A Plex server shared with (not owned by) the importing account is read
+    // only by that account until viewer links exist (PF-21, D-T3a-3), so
+    // assigning it to anyone else would show them nothing.
+    if let Some(record) = state
+        .store
+        .plex_import(import_id)
+        .await
+        .map_err(authority)?
+    {
+        if record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Shared
+            && assignments
+                .iter()
+                .any(|a| a.user_id != record.linked_user_id)
+        {
+            return Err(failure(
+                StatusCode::CONFLICT,
+                "sharing_plex_viewer_link_required",
+            ));
+        }
+    }
     mutation(
         state
             .store
             .assign_share_viewers(
-                id(&value)?,
+                import_id,
                 request.expected_assignment_generation,
                 assignments,
                 clock_ms(),
@@ -881,6 +905,81 @@ struct ImportEndpointsRequest {
     endpoints: Vec<Endpoint>,
     #[serde(default)]
     confirm_new_pins: bool,
+}
+fn plex_import_error(error: crate::plex_source::imports::PlexImportError) -> ApiError {
+    use crate::plex_source::imports::PlexImportError as E;
+    let (status, code) = match &error {
+        E::NotLinked => (StatusCode::CONFLICT, "plex_account_not_linked"),
+        E::Rejected => (StatusCode::CONFLICT, "plex_token_rejected"),
+        E::NotFound => (StatusCode::NOT_FOUND, "plex_server_not_found"),
+        E::NoConnection => (StatusCode::CONFLICT, "plex_no_usable_connection"),
+        E::AlreadyImported(_) => (StatusCode::CONFLICT, "sharing_already_imported"),
+        E::NotImporter => (StatusCode::CONFLICT, "plex_refresh_not_importer"),
+        E::Rebuilt => (StatusCode::CONFLICT, "plex_server_rebuilt"),
+        E::Conflict => (StatusCode::CONFLICT, "sharing_import_inactive"),
+        E::Capacity => (StatusCode::TOO_MANY_REQUESTS, "sharing_capacity"),
+        E::Unreachable | E::Unsupported | E::Store => {
+            let code = match error {
+                E::Unreachable => "plex_server_unreachable",
+                E::Unsupported => "plex_cluster_unsupported",
+                _ => "sharing_unavailable",
+            };
+            return ApiError::TypedRetry {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code,
+                message: error.to_string(),
+                retry_after_seconds: 5,
+            };
+        }
+    };
+    ApiError::typed(status, code, error.to_string())
+}
+/// GET /api/v1/sharing/plex/servers — the Plex servers the calling admin's
+/// linked account can see, each with its import if any.
+async fn plex_servers(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let servers = crate::plex_source::imports::servers(&state, admin.id)
+        .await
+        .map_err(plex_import_error)?;
+    Ok(Json(json!({ "servers": servers })))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlexImportRequest {
+    client_identifier: String,
+}
+/// POST /api/v1/sharing/imports/plex — import (or bring back) a Plex server
+/// the calling admin's account can see.
+async fn plex_import(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    raw: Body,
+) -> Result<Json<Value>, ApiError> {
+    let request: PlexImportRequest = body(raw).await?;
+    if !(1..=128).contains(&request.client_identifier.len())
+        || request.client_identifier.chars().any(char::is_control)
+    {
+        return Err(invalid());
+    }
+    let id = crate::plex_source::imports::import(&state, admin.id, &request.client_identifier)
+        .await
+        .map_err(plex_import_error)?;
+    Ok(Json(import_status(&state, id).await?))
+}
+/// POST /api/v1/sharing/imports/{id}/plex/refresh — new token and
+/// connections from the importing account's current view of the server.
+async fn plex_refresh(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    Path(value): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let import_id = id(&value)?;
+    crate::plex_source::imports::refresh(&state, admin.id, import_id)
+        .await
+        .map_err(plex_import_error)?;
+    Ok(Json(import_status(&state, import_id).await?))
 }
 /// Endpoints and re-pairing are the Cinema peer protocol; a Plex import has
 /// neither (Plex plan §3.4).
@@ -1615,6 +1714,234 @@ mod plex_kind_tests {
                 .map(|code| code.0),
             Some("sharing_plex_import")
         );
+    }
+
+    async fn call(
+        state: &AppState,
+        token: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(match body {
+                Some(body) => axum::body::Body::from(body.to_string()),
+                None => axum::body::Body::empty(),
+            })
+            .expect("request");
+        let response = super::super::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let code = response
+            .extensions()
+            .get::<super::super::error::ApiErrorCode>()
+            .map(|code| code.0);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        if let Some(code) = code {
+            value["__code"] = json!(code);
+        }
+        (status, value)
+    }
+
+    /// A fake plex.tv answering the resources call with the scrubbed T0
+    /// capture; `plain_http` turns every connection into plain HTTP, which
+    /// Cinema never dials.
+    async fn plex_tv(plain_http: bool) -> String {
+        let path = format!(
+            "{}/../plurx-plex/tests/fixtures/tv/resources-owned.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut body = std::fs::read_to_string(&path).expect("fixture");
+        if plain_http {
+            body = body.replace("https", "http");
+        }
+        let app = axum::Router::new().route(
+            "/api/v2/resources",
+            axum::routing::get(move |h: axum::http::HeaderMap| {
+                let body = body.clone();
+                async move {
+                    if h.get("x-plex-token").is_none_or(|v| v != "account-token") {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    ([("content-type", "application/json")], body).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn plex_servers_list_the_admins_servers_and_refuse_unusable_imports() {
+        const SERVER: &str = "0123456789abcdef0123456789abcdef01234567";
+        let mut state = super::super::source_actor_test_state();
+        let admin = state
+            .store
+            .create_user("plex-routes-admin", "fixture-hash", true)
+            .await
+            .expect("admin");
+        let token = "plex-routes-login";
+        state
+            .store
+            .create_token(&plurx_core::auth::hash_token(token), admin.id, None)
+            .await
+            .expect("login");
+        state.plex_accounts = std::sync::Arc::new(crate::plex_account::PlexAccountManager::new(
+            state.store.clone(),
+            state.sharing.key.clone(),
+            plex_tv(false).await,
+        ));
+
+        let (status, body) = call(&state, token, "GET", "/api/v1/sharing/plex/servers", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["__code"], json!("plex_account_not_linked"));
+
+        state
+            .store
+            .put_plex_account(&plurx_core::domain::PlexAccountLink {
+                user_id: admin.id,
+                account_uuid: "acct".into(),
+                username: "plex-admin".into(),
+                token: state
+                    .sharing
+                    .key
+                    .seal_plex(
+                        plurx_core::secrets::PlexSecret::Account {
+                            user_id: admin.id,
+                            account_uuid: "acct",
+                        },
+                        "account-token",
+                    )
+                    .expect("seal"),
+                linked_at_ms: 1,
+                last_checked_at_ms: 0,
+                last_error: None,
+            })
+            .await
+            .expect("link");
+        let (status, body) = call(&state, token, "GET", "/api/v1/sharing/plex/servers", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let servers = body["servers"].as_array().expect("servers");
+        assert_eq!(servers.len(), 1, "players are not servers");
+        assert_eq!(servers[0]["client_identifier"], json!(SERVER));
+        assert_eq!(servers[0]["owned"], json!(true));
+        assert_eq!(servers[0]["connections"], json!(2));
+        assert!(servers[0]["import"].is_null());
+        // Nothing in the answer is a token.
+        assert!(!body.to_string().contains("token"));
+
+        let (status, body) = call(
+            &state,
+            token,
+            "POST",
+            "/api/v1/sharing/imports/plex",
+            Some(json!({"client_identifier": "not-a-server-of-this-account"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["__code"], json!("plex_server_not_found"));
+
+        // A server reachable only over plain HTTP is never imported.
+        state.plex_accounts = std::sync::Arc::new(crate::plex_account::PlexAccountManager::new(
+            state.store.clone(),
+            state.sharing.key.clone(),
+            plex_tv(true).await,
+        ));
+        let (status, body) = call(
+            &state,
+            token,
+            "POST",
+            "/api/v1/sharing/imports/plex",
+            Some(json!({"client_identifier": SERVER})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["__code"], json!("plex_no_usable_connection"));
+        assert!(state
+            .store
+            .plex_imports()
+            .await
+            .expect("imports")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_plex_libraries_are_assigned_only_to_the_linking_account() {
+        let state = super::super::source_actor_test_state();
+        let admin = state
+            .store
+            .create_user("plex-assign-admin", "fixture-hash", true)
+            .await
+            .expect("admin");
+        let viewer = state
+            .store
+            .create_user("plex-assign-viewer", "fixture-hash", false)
+            .await
+            .expect("viewer");
+        let token = "plex-assign-login";
+        state
+            .store
+            .create_token(&plurx_core::auth::hash_token(token), admin.id, None)
+            .await
+            .expect("login");
+        let id = super::super::plex_import_test_fixture(&state, admin.id).await;
+        let record = state
+            .store
+            .plex_import(id)
+            .await
+            .expect("record")
+            .expect("present");
+        assert_eq!(
+            state
+                .store
+                .refresh_plex_import(
+                    plurx_core::plex_source::RefreshedPlexImport {
+                        id,
+                        owner_kind: plurx_core::plex_source::PlexOwnerKind::Shared,
+                        connections_json: "[]".into(),
+                        token: record.token.clone(),
+                        now_ms: 5_000,
+                    },
+                    None,
+                )
+                .await
+                .expect("refresh"),
+            plurx_core::plex_source::PlexImportWrite::Written
+        );
+        let generation = state
+            .store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present")
+            .summary
+            .assignment_generation;
+        let uri = format!("/api/v1/sharing/imports/{id}/assignments");
+        let request = |users: Vec<i64>| {
+            json!({
+                "expected_assignment_generation": generation,
+                "assignments": [{"library_id": "1", "user_ids": users}],
+            })
+        };
+        let (status, body) = call(&state, token, "PUT", &uri, Some(request(vec![viewer.id]))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["__code"], json!("sharing_plex_viewer_link_required"));
+        let (status, body) = call(&state, token, "PUT", &uri, Some(request(vec![admin.id]))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test]

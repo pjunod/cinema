@@ -322,6 +322,42 @@ pub trait SharingStore: Send + Sync {
         import: crate::plex_source::NewPlexImport,
         members: Option<&crate::plex_source::PlexSourceMembers>,
     ) -> Result<crate::plex_source::PlexImportOutcome, StoreError>;
+    /// A Plex server's durable catalogue epoch, if it was ever imported.
+    /// Make a disabled Plex import live again under a new epoch, grant,
+    /// token and connections, with no assignments. Gated like the insert.
+    async fn revive_plex_import(
+        &self,
+        revived: crate::plex_source::RevivedPlexImport,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::PlexImportWrite, StoreError>;
+    /// Replace a live Plex import's token, connections and ownership.
+    async fn refresh_plex_import(
+        &self,
+        refreshed: crate::plex_source::RefreshedPlexImport,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::PlexImportWrite, StoreError>;
+    /// Every Plex import's transport adjunct, disabled imports included.
+    async fn plex_imports(&self) -> Result<Vec<crate::plex_source::PlexImportRecord>, StoreError>;
+    /// A Plex import's transport adjunct; `None` for a Cinema import.
+    async fn plex_import(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::plex_source::PlexImportRecord>, StoreError>;
+    async fn plex_server_epoch(
+        &self,
+        client_identifier: &str,
+    ) -> Result<Option<crate::plex_source::PlexServerEpoch>, StoreError>;
+    /// Compare-and-set a server's epoch record: `expected` is what was read
+    /// (`None` for a server never seen). Gated on `plex_source_v1` like every
+    /// Plex write.
+    async fn record_plex_server_epoch(
+        &self,
+        client_identifier: &str,
+        expected: Option<&crate::plex_source::PlexServerEpoch>,
+        next: &crate::plex_source::PlexServerEpoch,
+        now_ms: i64,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::EpochWrite, StoreError>;
     /// Rename this recipient's display label without changing sharing authority.
     async fn rename_share_import(
         &self,
@@ -949,6 +985,289 @@ impl<T: Backend> SharingStore for T {
             PlexImportOutcome::Unsupported
         } else {
             PlexImportOutcome::Capacity
+        })
+    }
+    async fn revive_plex_import(
+        &self,
+        r: crate::plex_source::RevivedPlexImport,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::PlexImportWrite, StoreError> {
+        use crate::plex_source::{persist, PlexImportWrite};
+        if !r.valid() {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexImportWrite::Unsupported);
+        }
+        let token = persist(&r.token)?;
+        let mut values: Vec<Value> = vec![
+            r.id.into(),
+            r.catalogue_epoch.into(),
+            r.source_name.into(),
+            r.remote_grant_id.into(),
+            r.now_ms.into(),
+            r.client_identifier.clone().into(),
+        ];
+        let floor = match members {
+            Some(members) => {
+                let Ok((guard, roster, cutoff, observed)) = members.write_guard(r.now_ms, 7, 8, 9)
+                else {
+                    return Ok(PlexImportWrite::Unsupported);
+                };
+                values.extend([roster.into(), cutoff.into(), observed.into()]);
+                guard
+            }
+            None => "1".into(),
+        };
+        // The row keeps its id, Source identity and claim; it comes back with
+        // a new epoch and grant, moved generations, and no assignments (they
+        // were deleted when it was disabled).
+        let row = format!("UPDATE sharing_imports SET state='active',catalogue_epoch=$2,source_name=$3,remote_grant_id=$4,
+            lifecycle_generation=lifecycle_generation+1,assignment_generation=assignment_generation+1,updated_at_ms=$5
+            WHERE id=$1 AND state='disabled' AND lifecycle_generation<9223372036854775807 AND assignment_generation<9223372036854775807
+            AND EXISTS(SELECT 1 FROM sharing_plex_imports WHERE import_id=$1 AND client_identifier=$6)
+            AND NOT EXISTS(SELECT 1 FROM sharing_imports o WHERE o.id!=$1 AND o.source_server_id=sharing_imports.source_server_id AND o.catalogue_epoch=$2)
+            AND (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32
+            AND ({floor})");
+        let adjunct = stmt(
+            "UPDATE sharing_plex_imports SET library_identity=$2,owner_kind=$3,connections_json=$4,token_envelope=$5,linked_user_id=$6,updated_at_ms=$7
+            WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='active' AND catalogue_epoch=$8 AND updated_at_ms=$7)",
+            vec![
+                r.id.into(),
+                r.library_identity.into(),
+                r.owner_kind.as_str().to_owned().into(),
+                r.connections_json.into(),
+                token.into(),
+                r.linked_user_id.into(),
+                r.now_ms.into(),
+                r.catalogue_epoch.into(),
+            ],
+        );
+        let switch = stmt(PLEX_SWITCH_ON, vec![r.id.into(), (r.now_ms / 1000).into()]);
+        let counts = self
+            .sharing_txn(vec![(row, values), adjunct, switch])
+            .await?;
+        if counts.first() == Some(&1) && counts.get(1) == Some(&1) {
+            return Ok(PlexImportWrite::Written);
+        }
+        let state = self
+            .sharing_read(
+                "SELECT json_object('state',state,'active',(SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))) AS payload FROM sharing_imports WHERE id=$1",
+                vec![r.id.into()],
+            )
+            .await?;
+        let Some(row) = state.first() else {
+            return Ok(PlexImportWrite::Conflict);
+        };
+        let row: serde_json::Value = serde_json::from_str(row).map_err(|_| invalid())?;
+        Ok(if row["state"] != "disabled" {
+            PlexImportWrite::Conflict
+        } else if row["active"].as_i64().is_some_and(|n| n >= 32) {
+            PlexImportWrite::Capacity
+        } else if members.is_some() {
+            PlexImportWrite::Unsupported
+        } else {
+            PlexImportWrite::Conflict
+        })
+    }
+    async fn refresh_plex_import(
+        &self,
+        r: crate::plex_source::RefreshedPlexImport,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::PlexImportWrite, StoreError> {
+        use crate::plex_source::{persist, PlexImportWrite};
+        if !r.valid() {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexImportWrite::Unsupported);
+        }
+        let mut values: Vec<Value> = vec![
+            r.id.into(),
+            r.owner_kind.as_str().to_owned().into(),
+            r.connections_json.into(),
+            persist(&r.token)?.into(),
+            r.now_ms.into(),
+        ];
+        let floor = match members {
+            Some(members) => {
+                let Ok((guard, roster, cutoff, observed)) = members.write_guard(r.now_ms, 6, 7, 8)
+                else {
+                    return Ok(PlexImportWrite::Unsupported);
+                };
+                values.extend([roster.into(), cutoff.into(), observed.into()]);
+                guard
+            }
+            None => "1".into(),
+        };
+        let counts = self
+            .sharing_txn(vec![(
+                format!("UPDATE sharing_plex_imports SET owner_kind=$2,connections_json=$3,token_envelope=$4,updated_at_ms=max(updated_at_ms+1,$5)
+                WHERE import_id=$1 AND EXISTS(SELECT 1 FROM sharing_imports WHERE id=$1 AND state='active') AND ({floor})"),
+                values,
+            )])
+            .await?;
+        if counts.first() == Some(&1) {
+            return Ok(PlexImportWrite::Written);
+        }
+        // Zero rows: the import is no longer live, or a member is below the
+        // floor. Tell them apart by reading.
+        let live = self
+            .sharing_read(
+                "SELECT json_quote(1) AS payload FROM sharing_imports i JOIN sharing_plex_imports p ON p.import_id=i.id WHERE i.id=$1 AND i.state='active'",
+                vec![r.id.into()],
+            )
+            .await?;
+        Ok(if live.is_empty() || members.is_none() {
+            PlexImportWrite::Conflict
+        } else {
+            PlexImportWrite::Unsupported
+        })
+    }
+    async fn plex_imports(&self) -> Result<Vec<crate::plex_source::PlexImportRecord>, StoreError> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            import_id: Uuid,
+        }
+        let rows = self
+            .sharing_read(
+                "SELECT json_object('import_id',import_id) AS payload FROM sharing_plex_imports ORDER BY import_id LIMIT 64",
+                vec![],
+            )
+            .await?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let row: Row = decode(row)?;
+            if let Some(record) = self.plex_import(row.import_id).await? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+    async fn plex_import(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::plex_source::PlexImportRecord>, StoreError> {
+        use crate::plex_source::{PlexImportRecord, PlexOwnerKind};
+        #[derive(serde::Deserialize)]
+        struct Row {
+            client_identifier: String,
+            library_identity: String,
+            owner_kind: String,
+            connections_json: String,
+            token: String,
+            linked_user_id: i64,
+            updated_at_ms: i64,
+        }
+        let rows = self
+            .sharing_read(
+                "SELECT json_object('client_identifier',client_identifier,'library_identity',library_identity,'owner_kind',owner_kind,'connections_json',connections_json,'token',token_envelope,'linked_user_id',linked_user_id,'updated_at_ms',updated_at_ms) AS payload FROM sharing_plex_imports WHERE import_id=$1",
+                vec![id.into()],
+            )
+            .await?;
+        rows.first()
+            .map(|row| {
+                let row: Row = decode(row)?;
+                Ok(PlexImportRecord {
+                    import_id: id,
+                    client_identifier: row.client_identifier,
+                    library_identity: row.library_identity,
+                    owner_kind: match row.owner_kind.as_str() {
+                        "owned" => PlexOwnerKind::Owned,
+                        "shared" => PlexOwnerKind::Shared,
+                        _ => return Err(invalid()),
+                    },
+                    connections_json: row.connections_json,
+                    token: SealedSecret::from_stored(row.token),
+                    linked_user_id: row.linked_user_id,
+                    updated_at_ms: row.updated_at_ms,
+                })
+            })
+            .transpose()
+    }
+    async fn plex_server_epoch(
+        &self,
+        client_identifier: &str,
+    ) -> Result<Option<crate::plex_source::PlexServerEpoch>, StoreError> {
+        if !(1..=128).contains(&client_identifier.len()) {
+            return Err(invalid());
+        }
+        let rows = self
+            .sharing_read(
+                "SELECT json_object('epoch',epoch,'sections',json(sections_json)) AS payload FROM plex_server_epochs WHERE client_identifier=$1",
+                vec![client_identifier.to_owned().into()],
+            )
+            .await?;
+        rows.first().map(|row| decode(row)).transpose()
+    }
+    async fn record_plex_server_epoch(
+        &self,
+        client_identifier: &str,
+        expected: Option<&crate::plex_source::PlexServerEpoch>,
+        next: &crate::plex_source::PlexServerEpoch,
+        now_ms: i64,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<crate::plex_source::EpochWrite, StoreError> {
+        use crate::plex_source::EpochWrite;
+        if !(1..=128).contains(&client_identifier.len())
+            || client_identifier.chars().any(char::is_control)
+            || !next.valid()
+            || expected.is_some_and(|e| !e.valid())
+            || now_ms < 0
+        {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(EpochWrite::Unsupported);
+        }
+        // BTreeMap serialises in key order, so the stored text is canonical
+        // and the compare below is exact.
+        let sections = json(&next.sections)?;
+        let mut values: Vec<Value> = vec![
+            client_identifier.to_owned().into(),
+            next.epoch.into(),
+            sections.into(),
+            now_ms.into(),
+        ];
+        let floor = |values: &mut Vec<Value>, first: usize| match members {
+            Some(members) => {
+                let Ok((guard, roster, cutoff, observed)) =
+                    members.write_guard(now_ms, first, first + 1, first + 2)
+                else {
+                    return None;
+                };
+                values.extend([roster.into(), cutoff.into(), observed.into()]);
+                Some(guard)
+            }
+            None => Some("1".into()),
+        };
+        let statement = match expected {
+            None => {
+                let Some(guard) = floor(&mut values, 5) else {
+                    return Ok(EpochWrite::Unsupported);
+                };
+                format!("INSERT INTO plex_server_epochs(client_identifier,epoch,sections_json,updated_at_ms) SELECT $1,$2,$3,$4 WHERE ({guard}) ON CONFLICT(client_identifier) DO NOTHING")
+            }
+            Some(expected) => {
+                values.push(expected.epoch.into());
+                values.push(json(&expected.sections)?.into());
+                let Some(guard) = floor(&mut values, 7) else {
+                    return Ok(EpochWrite::Unsupported);
+                };
+                format!("UPDATE plex_server_epochs SET epoch=$2,sections_json=$3,updated_at_ms=$4 WHERE client_identifier=$1 AND epoch=$5 AND sections_json=$6 AND ({guard})")
+            }
+        };
+        let counts = self.sharing_txn(vec![(statement, values)]).await?;
+        if counts.first() == Some(&1) {
+            return Ok(EpochWrite::Written);
+        }
+        // Zero rows: either another writer won, or a member is below the
+        // floor. Tell them apart by reading.
+        let current = self.plex_server_epoch(client_identifier).await?;
+        Ok(if current.as_ref() != expected {
+            EpochWrite::Conflict
+        } else {
+            EpochWrite::Unsupported
         })
     }
     async fn rename_share_import(

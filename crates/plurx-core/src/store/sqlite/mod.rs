@@ -1415,6 +1415,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
     // v154: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
+    // v155: each Plex server's durable catalogue epoch.
+    super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

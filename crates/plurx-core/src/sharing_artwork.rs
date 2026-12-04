@@ -331,6 +331,71 @@ impl CatalogueRevisionKey {
         Ok(reference)
     }
 }
+/// Plex imports (Plex plan §6.3): a Plex server issues no artwork resource,
+/// so this receiver issues the inner one itself, in the Source layout, under
+/// its own locator key and a distinct domain bound to this receiver. The
+/// identity fields carry the import's stored Source identity and grant, so
+/// every existing art check applies unchanged. No Plex path is stored: the
+/// art read fetches the item again and takes its current image.
+impl FileLocatorKey {
+    pub fn issue_plex_art(
+        &self,
+        reference: &SourceArtReference,
+        now_ms: i64,
+    ) -> Result<SourceArtResource, StoreError> {
+        if reference.server_id.is_nil()
+            || reference.catalogue_epoch.is_nil()
+            || reference.grant_id.is_nil()
+        {
+            return Err(invalid());
+        }
+        clock(now_ms, reference.expires_at_ms)?;
+        let mut bytes = Vec::with_capacity(SOURCE_BYTES);
+        bytes.push(1);
+        for value in [
+            reference.server_id,
+            reference.catalogue_epoch,
+            reference.grant_id,
+        ] {
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        for value in [&reference.library_id, &reference.item_id] {
+            bytes.extend_from_slice(&canonical_source_id(value)?.to_be_bytes());
+        }
+        bytes.extend_from_slice(&[reference.kind.byte(), reference.variant.byte()]);
+        bytes.extend_from_slice(&reference.expires_at_ms.to_be_bytes());
+        let signature = self.plex_art_signature(&bytes);
+        bytes.extend_from_slice(signature.as_ref());
+        Ok(SourceArtResource(URL_SAFE_NO_PAD.encode(bytes)))
+    }
+    /// Verify an inner resource this receiver issued for the Plex import
+    /// with this stored Source identity and grant.
+    pub fn verify_plex_art(
+        &self,
+        resource: &SourceArtResource,
+        server: Uuid,
+        epoch: Uuid,
+        grant: Uuid,
+        now_ms: i64,
+    ) -> Result<SourceArtReference, StoreError> {
+        let bytes = decode(resource.as_str(), SOURCE_BYTES)?;
+        if !bool::from(
+            bytes[SOURCE_PAYLOAD..]
+                .ct_eq(self.plex_art_signature(&bytes[..SOURCE_PAYLOAD]).as_ref()),
+        ) {
+            return Err(invalid());
+        }
+        let reference = source_reference(&bytes)?;
+        if reference.server_id != server
+            || reference.catalogue_epoch != epoch
+            || reference.grant_id != grant
+        {
+            return Err(invalid());
+        }
+        clock(now_ms, reference.expires_at_ms)?;
+        Ok(reference)
+    }
+}
 impl FileLocatorKey {
     pub fn issue_art(
         &self,
@@ -407,6 +472,64 @@ impl FileLocatorKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plex_art_resources_verify_only_for_their_receiver_import_and_lifetime() {
+        use crate::secrets::CredentialKey;
+        use crate::sharing::SharingIdentity;
+        let master = CredentialKey::from_bytes([21; 32]);
+        let receiver = SharingIdentity {
+            server_id: Uuid::new_v4(),
+            catalogue_epoch: Uuid::new_v4(),
+            created_at_ms: 1000,
+        };
+        let key = |identity: &SharingIdentity| {
+            let envelope = FileLocatorKey::generate_sealed(&master, identity).expect("key");
+            FileLocatorKey::open(&master, identity, &envelope).expect("open")
+        };
+        let ours = key(&receiver);
+        let other = key(&SharingIdentity {
+            server_id: Uuid::new_v4(),
+            ..receiver.clone()
+        });
+        let now = 1_000_000;
+        let reference = SourceArtReference {
+            server_id: Uuid::new_v4(),
+            catalogue_epoch: Uuid::new_v4(),
+            grant_id: Uuid::new_v4(),
+            library_id: SourceId::parse("1").expect("id"),
+            item_id: SourceId::parse("42").expect("id"),
+            kind: ArtKind::Poster,
+            variant: ArtVariant::W300,
+            expires_at_ms: artwork_expiry(now).expect("expiry"),
+        };
+        let resource = ours.issue_plex_art(&reference, now).expect("issue");
+        let (s, e, g) = (
+            reference.server_id,
+            reference.catalogue_epoch,
+            reference.grant_id,
+        );
+        assert!(ours
+            .verify_plex_art(&resource, s, e, g, now)
+            .is_ok_and(|r| r == reference));
+        // Another receiver, another import identity, or past expiry: refused.
+        assert!(other.verify_plex_art(&resource, s, e, g, now).is_err());
+        assert!(ours
+            .verify_plex_art(&resource, s, e, Uuid::new_v4(), now)
+            .is_err());
+        assert!(ours
+            .verify_plex_art(&resource, s, e, g, reference.expires_at_ms)
+            .is_err());
+        // The same bytes under the receiver-art domain are not a Plex resource.
+        let receiver_signed = {
+            let mut bytes = decode(resource.as_str(), SOURCE_BYTES).expect("bytes");
+            let tag = ours.art_signature(&bytes[..SOURCE_PAYLOAD]);
+            bytes[SOURCE_PAYLOAD..].copy_from_slice(tag.as_ref());
+            SourceArtResource(URL_SAFE_NO_PAD.encode(bytes))
+        };
+        assert!(ours
+            .verify_plex_art(&receiver_signed, s, e, g, now)
+            .is_err());
+    }
     use crate::{secrets::CredentialKey, sharing::SharingIdentity};
     #[test]
     fn sharing_art_resources_bind_full_identity_user_lifecycle_and_expiry_through_rewrap() {

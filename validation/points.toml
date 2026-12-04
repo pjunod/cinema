@@ -1467,7 +1467,7 @@ depends_on = ["core.media", "server.api", "library.catalog"]
 [[points]]
 id = "sources.plex"
 title = "Plex source connector"
-contract = "Each signed-in user links only their own plex.tv account through a bounded PIN flow; the account token is sealed to its owner and purpose, never returned, logged or carried in a URL, and is read linearizably so an unlink stops its use everywhere; a stale check or unlink cannot overwrite a newer link; a Plex import never reaches Cinema peer code or Cinema's receiver actor, and its writes need every cluster member at the plex_source_v1 floor; Plex's own entitlement refusals are honoured, never routed around (docs/features/PLEX-SOURCE-CONNECTOR-PLAN.md)."
+contract = "Each signed-in user links only their own plex.tv account through a bounded PIN flow; the account token is sealed to its owner and purpose, never returned, logged or carried in a URL, and is read linearizably so an unlink stops its use everywhere; a stale check or unlink cannot overwrite a newer link; a Plex import never reaches Cinema peer code or Cinema's receiver actor, and its writes need every cluster member at the plex_source_v1 floor; an import is bound to the server's catalogue epoch and is disabled, never silently remapped, when that server's library database is rebuilt; a server shared with the admin is readable only by the account that linked it; Plex's own entitlement refusals are honoured, never routed around (docs/features/PLEX-SOURCE-CONNECTOR-PLAN.md)."
 paths = [
   "crates/plurx-plex/**",
   "crates/plurx-core/src/plex_source.rs",
@@ -1477,6 +1477,9 @@ paths = [
   "crates/plurx-core/src/store/sqlite/plex_account.rs",
   "crates/plurxd/src/plex_account.rs",
   "crates/plurxd/src/http/plex_account.rs",
+  "crates/plurxd/src/plex_source/**",
+  "crates/plurxd/src/web/pages/plex-settings.js",
+  "tests/web/plex-settings.test.js",
 ]
 checks = ["rust-gate", "rust-gate-ci", "credential-encryption", "web-static"]
 depends_on = ["server.api", "identity.access", "sharing.authority"]

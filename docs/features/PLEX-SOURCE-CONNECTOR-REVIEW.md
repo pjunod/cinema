@@ -87,5 +87,38 @@ questions:
   that calls them, so their API is shaped by its one caller. T2 ships the
   recipe kind's local-session exclusions and a typed refusal at ingress.
 - Known gap for T3a: deleting a user removes their `plex_accounts` row by
-  cascade without settling `plex_source_enabled`. The switch stays on until
-  the next unlink or restore; Plex imports still need their own token.
+  cascade without settling `plex_source_enabled`. Fixed in T3a (014157da6):
+  the user delete settles the switch in the same transaction.
+
+## T3a decisions consult (2026-12-04)
+
+Fable reviewed three decisions taken in T3a while the owner was away
+(code at 6263b0335). All three stay, **pending owner review** (asks below);
+the plan text in §6.1 describes them as implemented, not as settled.
+
+| ID | Decision | Fable | Disposition |
+|---|---|---|---|
+| D-T3a-1 | A rebuilt Plex server (section UUID changed) disables the import instead of suspending assignments until re-confirmed. | Keep. Section keys renumber too, so kept assignments are untrustworthy; an automatic in-place epoch change would let PMS data move a fenced identity. | Kept. The admin import route revives the hidden disabled row under the new epoch, as Cinema re-accept does, so re-import needs no dismiss and rows do not leak. The admin is told why (durable reason). |
+| D-T3a-2 | Plex page cursors are issued by this receiver, bound to the query and a section stamp, and not signed. | Keep unsigned; a cursor grants nothing while it carries only an offset and bindings. Section `updatedAt` likely does not move on scans. | Kept. The stamp now hashes `contentChangedAt` (a change counter in T0 captures), `scannedAt` and `updatedAt`; the sort is hashed as an explicit tag. Any future cursor field with meaning must be a request field or the cursor must be signed. Live-PMS check in T6. |
+| D-T3a-3 | Shared (not owned) servers are read only by the linking account until viewer links (T4). | Keep (the PF-21 intersection is empty without a viewer link), but the scope proof is not gated and admins can assign libraries nobody can read. | Kept. T3a's assignment route refuses shared-import assignments to other users until T4; T3b gates Plex session start on the same rule. |
+
+Code fixes from the same review, in T3a: batch reads always fold the
+sections (they carry no per-item UUID), an answer without a section UUID
+falls back to the section check instead of passing, and failed disable or
+epoch writes are logged.
+
+Requirements recorded for T3b:
+- An import disabled by rotation stops its live Plex sessions (the
+  generations fence them; nothing else stops the Plex transcode).
+- Shared-server rule on session start (D-T3a-3).
+- Sharing purpose keys (the receiver file-locator key, which signs Plex art
+  and locators) are installed only while `sharing_enabled` is on
+  (`coordinate_purpose_keys`). A Plex-only install has none, so its items
+  list no art and could issue no locators. T3b installs them when
+  `plex_source_enabled` is on too.
+- Check that the end outbox skips Plex rows (`disable_share_import` keeps
+  `remote_grant_id`).
+- Plex art (§6.3): the inner resource binds import identity, library, item,
+  kind, variant and expiry. It does not bind the image stamp; the art read
+  fetches the item again and serves its current image, which also re-checks
+  that the item is still in that library.

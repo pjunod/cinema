@@ -1,0 +1,144 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Chapter": [
+          {
+            "endTimeOffset": 180000,
+            "filter": "thumb=4",
+            "id": 4,
+            "index": 1,
+            "startTimeOffset": 0,
+            "tag": "Part One"
+          },
+          {
+            "endTimeOffset": 360000,
+            "filter": "thumb=5",
+            "id": 5,
+            "index": 2,
+            "startTimeOffset": 180000,
+            "tag": "Part Two"
+          }
+        ],
+        "Image": [
+          {
+            "alt": "Spike Test Movie",
+            "type": "coverPoster",
+            "url": "/library/metadata/2/thumb/1796340090"
+          },
+          {
+            "alt": "Spike Test Movie",
+            "type": "background",
+            "url": "/library/metadata/2/art/1796340090"
+          }
+        ],
+        "Media": [
+          {
+            "Part": [
+              {
+                "Stream": [
+                  {
+                    "bitDepth": 8,
+                    "bitrate": 5256,
+                    "chromaLocation": "left",
+                    "chromaSubsampling": "4:2:0",
+                    "codec": "h264",
+                    "codedHeight": 1088,
+                    "codedWidth": 1920,
+                    "colorRange": "tv",
+                    "displayTitle": "1080p",
+                    "extendedDisplayTitle": "1080p (H.264)",
+                    "frameRate": 24.0,
+                    "hasScalingMatrix": false,
+                    "height": 1080,
+                    "id": 3,
+                    "index": 0,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "level": 40,
+                    "profile": "high",
+                    "refFrames": 4,
+                    "scanType": "progressive",
+                    "streamType": 1,
+                    "width": 1920
+                  },
+                  {
+                    "audioChannelLayout": "stereo",
+                    "channels": 2,
+                    "codec": "aac",
+                    "displayTitle": "English (AAC Stereo)",
+                    "extendedDisplayTitle": "English (AAC Stereo)",
+                    "id": 4,
+                    "index": 1,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "profile": "lc",
+                    "samplingRate": 48000,
+                    "selected": true,
+                    "streamType": 2
+                  },
+                  {
+                    "codec": "srt",
+                    "displayTitle": "English",
+                    "extendedDisplayTitle": "English (SRT)",
+                    "id": 5,
+                    "index": 2,
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "streamType": 3
+                  }
+                ],
+                "audioProfile": "lc",
+                "container": "mkv",
+                "duration": 360021,
+                "id": 2,
+                "key": "/library/parts/2/1796338723/file.mkv",
+                "size": 236523074,
+                "videoProfile": "high"
+              }
+            ],
+            "aspectRatio": 1.78,
+            "audioChannels": 2,
+            "audioCodec": "aac",
+            "audioProfile": "lc",
+            "bitrate": 5256,
+            "container": "mkv",
+            "duration": 360021,
+            "height": 1080,
+            "id": 2,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "1080",
+            "width": 1920
+          }
+        ],
+        "addedAt": 1796340089,
+        "art": "/library/metadata/2/art/1796340090",
+        "chapterSource": "media",
+        "duration": 360021,
+        "guid": "local://2",
+        "key": "/library/metadata/2",
+        "librarySectionID": 1,
+        "librarySectionKey": "/library/sections/1",
+        "librarySectionTitle": "Movies",
+        "ratingKey": "2",
+        "summary": "",
+        "thumb": "/library/metadata/2/thumb/1796340090",
+        "title": "Spike Test Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      }
+    ],
+    "allowSync": true,
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": 1,
+    "librarySectionTitle": "Movies",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000001",
+    "size": 1
+  }
+}

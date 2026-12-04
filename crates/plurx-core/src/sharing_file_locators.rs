@@ -99,6 +99,17 @@ impl FileLocatorKey {
         context.update(bytes);
         context.sign()
     }
+    /// Plex art resources this receiver issues itself (Plex plan §6.3): a
+    /// distinct domain, bound to this receiver identity.
+    pub(crate) fn plex_art_signature(&self, bytes: &[u8]) -> ring::hmac::Tag {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &self.key);
+        let mut context = ring::hmac::Context::with_key(&key);
+        context.update(b"plurx.sharing.plex-art.v1\0");
+        context.update(self.receiver.as_bytes());
+        context.update(self.epoch.as_bytes());
+        context.update(bytes);
+        context.sign()
+    }
     pub fn generate_sealed(
         credential: &CredentialKey,
         identity: &SharingIdentity,

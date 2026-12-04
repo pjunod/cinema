@@ -1,0 +1,49 @@
+{
+  "MediaContainer": {
+    "Directory": [
+      {
+        "agent": "tv.plex.agents.movie",
+        "allowSync": true,
+        "content": true,
+        "contentChangedAt": 6,
+        "createdAt": 1796339796,
+        "directory": true,
+        "filters": true,
+        "hidden": 0,
+        "key": "1",
+        "language": "en-US",
+        "metadataAgentProviderGroupId": 1,
+        "refreshing": false,
+        "scannedAt": 1796340090,
+        "scanner": "Plex Movie",
+        "title": "Movies",
+        "type": "movie",
+        "updatedAt": 1796339796,
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      },
+      {
+        "agent": "tv.plex.agents.series",
+        "allowSync": true,
+        "content": true,
+        "contentChangedAt": 19,
+        "createdAt": 1796339902,
+        "directory": true,
+        "filters": true,
+        "hidden": 0,
+        "key": "2",
+        "language": "en-US",
+        "metadataAgentProviderGroupId": 2,
+        "refreshing": false,
+        "scannedAt": 1796340091,
+        "scanner": "Plex TV Series",
+        "title": "TV Shows",
+        "type": "show",
+        "updatedAt": 1796339902,
+        "uuid": "00000000-0000-4000-8000-000000000002"
+      }
+    ],
+    "allowSync": false,
+    "size": 2,
+    "title1": "Plex Library"
+  }
+}

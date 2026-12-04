@@ -1,0 +1,91 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Image": [
+          {
+            "alt": "Episode 1",
+            "type": "coverPoster",
+            "url": "/library/metadata/3/thumb/1796340092"
+          },
+          {
+            "alt": "Episode 1",
+            "type": "snapshot",
+            "url": "/library/metadata/5/thumb/1796340091"
+          }
+        ],
+        "Media": [
+          {
+            "Part": [
+              {
+                "audioProfile": "lc",
+                "container": "mkv",
+                "duration": 180021,
+                "id": 3,
+                "key": "/library/parts/3/1796338889/file.mkv",
+                "size": 54670285,
+                "videoProfile": "high"
+              }
+            ],
+            "aspectRatio": 1.78,
+            "audioChannels": 2,
+            "audioCodec": "aac",
+            "audioProfile": "lc",
+            "bitrate": 2430,
+            "container": "mkv",
+            "duration": 180021,
+            "height": 720,
+            "id": 3,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "720",
+            "width": 1280
+          }
+        ],
+        "addedAt": 1796340091,
+        "duration": 180021,
+        "grandparentGuid": "plex://show/606f0b40f9c7a4002cfa8861",
+        "grandparentKey": "/library/metadata/3",
+        "grandparentRatingKey": "3",
+        "grandparentSlug": "spike",
+        "grandparentThumb": "/library/metadata/3/thumb/1796340092",
+        "grandparentTitle": "Spike",
+        "guid": "local://5",
+        "index": 1,
+        "key": "/library/metadata/5",
+        "parentGuid": "local://4",
+        "parentIndex": 1,
+        "parentKey": "/library/metadata/4",
+        "parentRatingKey": "4",
+        "parentTitle": "Season 1",
+        "ratingKey": "5",
+        "summary": "",
+        "thumb": "/library/metadata/5/thumb/1796340091",
+        "title": "Episode 1",
+        "type": "episode",
+        "updatedAt": 1796340091
+      }
+    ],
+    "allowSync": true,
+    "art": "/:/resources/show-fanart.jpg",
+    "grandparentRatingKey": 3,
+    "grandparentThumb": "/library/metadata/3/thumb/1796340092",
+    "grandparentTitle": "Spike",
+    "identifier": "com.plexapp.plugins.library",
+    "key": "4",
+    "librarySectionID": 2,
+    "librarySectionTitle": "TV Shows",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000002",
+    "nocache": true,
+    "offset": 0,
+    "parentIndex": 1,
+    "parentTitle": "",
+    "size": 1,
+    "title1": "Spike",
+    "title2": "Season 1",
+    "totalSize": 2,
+    "viewGroup": "episode",
+    "viewMode": 65592
+  }
+}

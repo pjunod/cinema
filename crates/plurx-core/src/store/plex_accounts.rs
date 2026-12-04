@@ -29,6 +29,12 @@ pub(crate) const SHARING_PLEX_IMPORTS_SCHEMA: &str = "CREATE TABLE sharing_plex_
 /// gone (it then settles by expiry).
 pub(crate) const SHARING_PLEX_SESSIONS_SCHEMA: &str = "CREATE TABLE sharing_plex_sessions (incarnation_id TEXT PRIMARY KEY CHECK(length(incarnation_id)=36),import_id TEXT NOT NULL CHECK(length(import_id)=36),plex_session TEXT NOT NULL UNIQUE CHECK(length(plex_session)=36),playing_account TEXT NOT NULL CHECK(length(playing_account) BETWEEN 1 AND 128),playing_user_id INTEGER,connection TEXT NOT NULL CHECK(length(connection) BETWEEN 1 AND 512),rating_key TEXT NOT NULL CHECK(length(rating_key) BETWEEN 1 AND 32),part_key TEXT NOT NULL CHECK(length(part_key) BETWEEN 1 AND 512),delivery TEXT NOT NULL CHECK(delivery IN ('transcode','direct')),viewer_address TEXT CHECK(viewer_address IS NULL OR length(viewer_address) BETWEEN 1 AND 64),state TEXT NOT NULL CHECK(state IN ('starting','active','ending','ended')),end_settled TEXT CHECK(end_settled IS NULL OR end_settled IN ('stopped','absent','token_refused','expired')),created_at_ms INTEGER NOT NULL,updated_at_ms INTEGER NOT NULL,CHECK((state='ended')=(end_settled IS NOT NULL))) STRICT";
 
+/// One row per Plex server ever imported (plan §6.1, T0 F10): its durable
+/// catalogue epoch and the section UUIDs seen so far. Independent of any
+/// account or import, so re-importing a server keeps watch history, and a
+/// rebuilt Plex database (a section key with a new UUID) gets a new epoch.
+pub(crate) const PLEX_SERVER_EPOCHS_SCHEMA: &str = "CREATE TABLE plex_server_epochs (client_identifier TEXT PRIMARY KEY CHECK(length(client_identifier) BETWEEN 1 AND 128),epoch TEXT NOT NULL CHECK(length(epoch)=36),sections_json TEXT NOT NULL CHECK(json_valid(sections_json) AND json_type(sections_json)='object' AND length(sections_json)<=131072),updated_at_ms INTEGER NOT NULL) STRICT";
+
 pub(crate) const PLEX_ACCOUNT_COLS: &str =
     "user_id, account_uuid, username, token, linked_at_ms, last_checked_at_ms, last_error";
 
@@ -38,6 +44,7 @@ pub(crate) const PLEX_ADJUNCT_TABLES: &[&str] = &[
     PLEX_ACCOUNTS_SCHEMA,
     SHARING_PLEX_IMPORTS_SCHEMA,
     SHARING_PLEX_SESSIONS_SCHEMA,
+    PLEX_SERVER_EPOCHS_SCHEMA,
 ];
 
 #[cfg(feature = "hiqlite-store")]
