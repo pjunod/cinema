@@ -84,6 +84,8 @@ async function render(){
   // A join token is bearer authority, so leaving Settings drops the only
   // in-memory copy even before a later Settings visit clears it again.
   if(!isSettingsRoute(h)) forgetJoinToken();
+  // A just-made access token secret is bearer authority too.
+  if(!isSettingsRoute(h)&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   // A Settings section switch is not a page load: the aggregate the previous
   // section fetched stays cached. Anything else arriving at Settings starts
   // from a clean read. The bare #/settings and the older #/admin are rewritten
