@@ -6141,6 +6141,15 @@ pub async fn activity_detail(
     // The roster's machine names ride in the same wave rather than following
     // it. This page polls every few seconds; a name read that waits for the
     // peer fan-out to finish would add its latency to every poll for nothing.
+    // Learner worker capacity comes from the Operations peer-status cache,
+    // fresh for only a few seconds. Read it when the request arrives: the
+    // fan-out and admin reads below can outlast that window, and a slow poll
+    // must not drop every learner from the page.
+    let cached_workers = if user.0.is_admin {
+        state.peer_status_cache.worker_observations().await
+    } else {
+        BTreeMap::new()
+    };
     let replicated = state.cluster_advertisement && state.cluster.role().is_clustered();
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
@@ -6323,7 +6332,7 @@ pub async fn activity_detail(
         );
         // Operations observations include learner workers. Keep live Activity
         // observations preferred; worker capacity never grants playback authority.
-        for (node_id, observation) in state.peer_status_cache.worker_observations().await {
+        for (node_id, observation) in cached_workers {
             workers.entry(node_id).or_insert(observation);
         }
         response["worker_observed_nodes"] =
