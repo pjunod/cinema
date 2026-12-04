@@ -2134,4 +2134,238 @@ mod tests {
             assert!(sink.taken().is_empty());
         }
     }
+
+    // ---- extension blocks plurx has no reading for (E-BEBBDADCCA) ----
+
+    /// `film()` with a SYNTHETIC CM4+ RPU in every video sample (stand-in
+    /// L15, L18, extended L11 and level 200, each payload carrying its
+    /// sample's decode index), indexed and identified as a preserving copy
+    /// session's rendition is.
+    async fn synthetic_cm4plus_film() -> Film {
+        testfixtures::require_ffmpeg();
+        film_from(
+            testfixtures::with_synthetic_cm4plus_rpus(&pipe("clean-cra")),
+            testfixtures::with_synthetic_cm4plus_rpus(&index_pipe_bytes("clean-cra")),
+            "fingerprint+cm4plus",
+        )
+        .await
+    }
+
+    /// A film from a production feed and the video-only index pipe that
+    /// describes it.
+    async fn film_from(feed: Vec<u8>, indexed: Vec<u8>, fingerprint: &str) -> Film {
+        let index = match index_stream(
+            std::io::Cursor::new(indexed),
+            SourceIdentity::new(1, 1, fingerprint),
+            None,
+            DolbyVisionPass::Untouched,
+        )
+        .await
+        {
+            IndexOutcome::Built(index) => *index,
+            other => panic!("the film must index: {other:?}"),
+        };
+        let policy = CutPolicy::new(3, 1, 48_000_000, 15, index.timescale);
+        let plan = plurx_core::segplan::plan_copy(
+            &index,
+            &policy,
+            &TrackDurations {
+                video_ms: 12_000,
+                audio_ms: 12_000,
+                audio_bits_per_second: 256_000,
+            },
+        );
+        let mut init = muxer_init(&feed);
+        sanitize_stale_dolby_brand(&mut init);
+        let video_id = init.video().expect("a video track").id;
+        let identity =
+            InitIdentity::establish(&init, index.promotion.clone()).expect("establishing identity");
+        Film {
+            index,
+            plan,
+            identity,
+            policy,
+            video_id,
+            feed,
+        }
+    }
+
+    /// Each materialized entry, read on its own behind the muxer's init, and
+    /// all of them in order: every frame's blocks are its source frame's.
+    fn assert_entries_keep_blocks(route: &str, film: &Film, writes: &[(u32, Vec<u8>)]) -> usize {
+        use plurx_core::testfixtures::{assert_dv_blocks_kept, BlockKeeping};
+        let init = muxer_init(&film.feed).bytes;
+        let mut all = init.clone();
+        let mut frames = 0;
+        for (entry, bytes) in writes {
+            all.extend_from_slice(bytes);
+            let mut alone = init.clone();
+            alone.extend_from_slice(bytes);
+            let video = film
+                .plan
+                .entry(*entry)
+                .is_some_and(|e| e.kind == PlanEntryKind::Video);
+            if video {
+                frames += assert_dv_blocks_kept(
+                    &format!("{route}, entry {entry} alone"),
+                    &film.feed,
+                    &alone,
+                    None,
+                    BlockKeeping::Every,
+                );
+            }
+        }
+        assert_eq!(
+            assert_dv_blocks_kept(route, &film.feed, &all, None, BlockKeeping::Every),
+            frames,
+            "{route}: the entries together are the frames they hold apart"
+        );
+        frames
+    }
+
+    /// VOD generation from startup and from every planned entry — each one a
+    /// segment boundary a seek can land on: every materialized segment
+    /// carries each frame's extension blocks, the unread ones included,
+    /// identical and in order.
+    #[tokio::test]
+    async fn generations_from_startup_and_every_boundary_keep_every_extension_block() {
+        let film = synthetic_cm4plus_film().await;
+        let video_entries: Vec<u32> = film
+            .plan
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == PlanEntryKind::Video)
+            .map(|entry| entry.index)
+            .collect();
+        assert!(video_entries.len() >= 3, "a film worth seeking in");
+        let total = plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&film.feed)
+            .expect("feed blocks")
+            .len();
+        for start_entry in std::iter::once(0).chain(video_entries.iter().copied().skip(1)) {
+            let sink = MemSink::default();
+            let outcome = run(&film.feed[..], generation(&film, start_entry), &sink, "cm4").await;
+            assert!(
+                matches!(outcome, Outcome::Ran { .. }),
+                "{start_entry}: {outcome:?}"
+            );
+            let writes = sink.taken();
+            assert_eq!(writes.first().map(|(e, _)| *e), Some(start_entry));
+            let frames = assert_entries_keep_blocks(
+                &format!("VOD generation from entry {start_entry}"),
+                &film,
+                &writes,
+            );
+            if start_entry == 0 {
+                assert_eq!(frames, total, "startup serves every frame");
+            }
+        }
+    }
+
+    /// A real mid-file seek: ffmpeg's copy pipe repositioned with
+    /// `-noaccurate_seek -ss` between two boundaries, Dolby Vision preserved,
+    /// then landed by the generation — every frame it serves keeps its
+    /// extension blocks.
+    #[tokio::test]
+    async fn a_mid_file_seek_keeps_every_extension_block() {
+        use plurx_core::transcode::{
+            copy_index_pipe_args, copy_pipe_args_with_dolby_vision, CopyVideoOptions,
+        };
+        // The synthetic film as a file on disk, and everything production
+        // derives from it: the index pipe, the startup copy pipe that
+        // establishes the rendition, and the repositioned copy pipe.
+        let synthetic = synthetic_cm4plus_film().await;
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("synthetic-cm4plus.mp4");
+        std::fs::write(&path, &synthetic.feed).expect("write the synthetic film");
+        let mut file = MediaFile {
+            path: path.clone(),
+            hdr: Some("dolby_vision".into()),
+            ..synthetic_media_file()
+        };
+        file.dolby_vision.profile = Some(8);
+        file.dolby_vision.bl_compat_id = Some(1);
+        let video = CopyVideoOptions::new(true, true);
+        let pipe_from = |start: f64| {
+            copy_pipe_args_with_dolby_vision(&file, start, None, true, Pacing::unpaced(), video)
+        };
+        let startup = testfixtures::run(
+            std::process::Command::new(testfixtures::ffmpeg()).args(pipe_from(0.0)),
+        );
+        let indexed = testfixtures::run(
+            std::process::Command::new(testfixtures::ffmpeg())
+                .args(copy_index_pipe_args(&file, video)),
+        );
+        let film = film_from(startup, indexed, "fingerprint+cm4plus-file").await;
+        // The startup pipe itself already carries every source block.
+        plurx_core::testfixtures::assert_dv_blocks_kept(
+            "copy pipe from the start",
+            &synthetic.feed,
+            &film.feed,
+            None,
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+
+        let start_entry = 2u32;
+        let entry = film.plan.entry(start_entry).expect("a mid-film entry");
+        assert_eq!(entry.kind, PlanEntryKind::Video);
+        let target_row = film
+            .index
+            .rows
+            .iter()
+            .position(|row| row.dts == entry.start_ticks)
+            .expect("the entry begins at an index row");
+        assert!(target_row >= 1);
+        let mid_ticks = (film.index.rows[target_row - 1].dts + entry.start_ticks) / 2;
+        let start_seconds = mid_ticks as f64 / f64::from(film.index.timescale);
+
+        let mut child = tokio::process::Command::new(testfixtures::ffmpeg())
+            .args(pipe_from(start_seconds))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawning ffmpeg");
+        let stdout = child.stdout.take().expect("stdout pipe");
+        let sink = MemSink::default();
+        let outcome = run(stdout, generation(&film, start_entry), &sink, "seek").await;
+        let _ = child.wait().await;
+        assert!(matches!(outcome, Outcome::Ran { .. }), "{outcome:?}");
+        let writes = sink.taken();
+        assert_eq!(writes.first().map(|(e, _)| *e), Some(start_entry));
+        assert!(assert_entries_keep_blocks("mid-file seek", &film, &writes) > 0);
+    }
+
+    fn synthetic_media_file() -> MediaFile {
+        MediaFile {
+            downloaded_subtitles: Vec::new(),
+            id: 1,
+            item_id: 1,
+            path: std::path::PathBuf::new(),
+            size: 1,
+            mtime: 1,
+            duration_ms: Some(12_000),
+            container: Some("mp4".into()),
+            video_codec: Some("hevc".into()),
+            video_codec_tag: None,
+            field_order: None,
+            video_profile: Some("Main".into()),
+            width: Some(640),
+            height: Some(360),
+            bit_depth: Some(8),
+            hdr: None,
+            hdr_format: None,
+            max_cll: None,
+            max_fall: None,
+            mastering_max_luminance: None,
+            luminance_source: None,
+            bitrate: Some(1_000_000),
+            audio_streams: vec![],
+            subtitle_streams: vec![],
+            scanned_at: 1,
+            audio_offset_ms: 0,
+            probed: true,
+            dolby_vision: Default::default(),
+        }
+    }
 }
