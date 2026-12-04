@@ -83,7 +83,7 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
 # dv-dependency-recipe-sha256: 05da081f7b7fcb63fa2065dea03b2ab9586677a31a8415f519f09ee7dc410c1c
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:dfeb835a147680db0fb90826f99cb4f0a41467c8c42ce1718786686a10bbe066 AS dv-processing-dependencies
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:d7fb5c7db1cb66ada62f23406a9c270c4bef52c92f606dd10eddf73b50e67a41 AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
@@ -158,7 +158,7 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
 # pin whose dovi_tool came from others. A base published before 2026-11-12
 # still carries a DV helper bundle of its own. The runtime stage below
 # discards it and installs the one built from this context.
-FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9 AS runtime-assets
+FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
 # install on a persistent runner. These two tool images are pinned by index
@@ -265,7 +265,7 @@ RUN rm -rf /usr/lib/plurx/dv-processing \
 # runtime assertions could report a result.
 FROM runtime-assets AS runtime
 ARG PLURX_BUILD_SHA=""
-ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9"
+ARG PLURX_MEDIA_RUNTIME_DIGEST="sha256:ec7e3c8f2b6e9da419687f51ece77f99915ed84a677e4c80667eb33c5b1ed15a"
 ENV PLURX_MEDIA_RUNTIME_DIGEST=${PLURX_MEDIA_RUNTIME_DIGEST}
 # The fleet rollout inspects this label on the pulled image ID before it trusts
 # checkout-owned deployment policy. Redeclare the build arg in this final stage:
