@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use bitvec_helpers::{
     bitstream_io_reader::BsIoSliceReader, bitstream_io_writer::BitstreamIoWriter,
 };
@@ -65,8 +65,10 @@ pub trait WithExtMetadataBlocks {
     fn add_block(&mut self, meta: ExtMetadataBlock) -> Result<()> {
         let level = meta.level();
 
+        // PLURX-PATCH 6: a verbatim block may be added to either DM version.
         ensure!(
-            Self::ALLOWED_BLOCK_LEVELS.contains(&level),
+            matches!(meta, ExtMetadataBlock::Reserved(_))
+                || Self::ALLOWED_BLOCK_LEVELS.contains(&level),
             "Metadata block level {level} is not allowed"
         );
 
@@ -113,6 +115,63 @@ pub trait WithExtMetadataBlocks {
 
         Ok(())
     }
+}
+
+/// PLURX-PATCH 6: reads one extension block under a single rule. The block's
+/// `ext_block_length` payload bytes are read whole; a level this DM version
+/// has a type for is kept typed only when the typed reading accounts for
+/// every payload bit and writes the payload back byte for byte. Anything
+/// else — an unknown level (CM4+ L15–L18 or later), a known level in a
+/// longer or otherwise new shape (an extended L11, an L8 of a new length),
+/// a level that belongs to the other DM version — is kept verbatim as a
+/// `Reserved` block with its level number and payload. Upstream refuses the
+/// whole RPU in each of those cases.
+///
+/// `typed` parses the payload for one level, or answers `None` for a level
+/// this DM version has no type for.
+pub(crate) fn parse_ext_block<T: WithExtMetadataBlocks>(
+    reader: &mut BsIoSliceReader,
+    typed: impl FnOnce(u8, u64, &mut BsIoSliceReader) -> Result<Option<ExtMetadataBlock>>,
+) -> Result<ExtMetadataBlock> {
+    let ext_block_length = reader.read_ue()?;
+    let ext_block_level: u8 = reader.read::<8, u8>()?;
+
+    // Bounded before allocating, as in patch 1.
+    let available_bytes = reader.available()? / 8;
+    ensure!(
+        ext_block_length <= available_bytes,
+        "level {} block length {} exceeds the {} bytes left in the RPU",
+        ext_block_level,
+        ext_block_length,
+        available_bytes
+    );
+    let mut payload = vec![0u8; ext_block_length as usize];
+    reader.read_bytes(&mut payload)?;
+
+    if T::ALLOWED_BLOCK_LEVELS.contains(&ext_block_level) {
+        let mut sub = BsIoSliceReader::from_slice(&payload);
+        let exact = typed(ext_block_level, ext_block_length, &mut sub)
+            .ok()
+            .flatten()
+            .filter(|block| {
+                block
+                    .validate_and_read_remaining::<T>(&mut sub, ext_block_length)
+                    .is_ok()
+                    && sub.available().is_ok_and(|bits| bits == 0)
+                    && block.payload_bytes().is_ok_and(|bytes| bytes == payload)
+            });
+        if let Some(block) = exact {
+            return Ok(block);
+        }
+    }
+
+    Ok(ExtMetadataBlock::Reserved(
+        blocks::ReservedExtMetadataBlock {
+            ext_block_length,
+            ext_block_level,
+            data: payload,
+        },
+    ))
 }
 
 impl DmData {

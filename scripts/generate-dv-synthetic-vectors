@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Generate the SYNTHETIC Dolby Vision CM4+ test vectors (E-DDE96D15D6).
+#
+# Every RPU of two small Dolby Vision clips plurx already owns gets stand-in
+# L15, L18, extended-L11 and level-200 blocks with invented, SYN-tagged
+# payloads, plus a per-frame manifest of every block. These are NOT Dolby
+# Vision 2 and carry no real CM4+ metadata; they test that plurx keeps
+# extension levels it has no reading for.
+#
+# Sources (both fragmented MP4, checked in):
+#   crates/plurx-core/tests/fixtures/dv-runtime/authored.mp4      DV P8.1, 64x64, plurx-authored
+#   crates/plurx-core/tests/fixtures/dv-synthetic/source-p7-fel.mp4 DV P7 FEL, 64x64
+#
+# Output: crates/plurx-core/tests/fixtures/dv-synthetic/SYNTHETIC-cm4plus-*.mp4,
+# their *.manifest.json and SHA256SUMS. Deterministic: the same sources and
+# generator give byte-identical outputs (checked by --check).
+#
+#   scripts/generate-dv-synthetic-vectors            regenerate
+#   scripts/generate-dv-synthetic-vectors --check    regenerate into a temp dir and compare
+#   scripts/generate-dv-synthetic-vectors --refresh-p7-source <P7 FEL mkv>
+#       one-time: remux an owned P7 FEL Matroska clip to the fragmented source
+#       (ffmpeg stream copy; the output depends on the ffmpeg version, which is
+#       why the result is checked in rather than regenerated each time)
+set -euo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dir="$root/crates/plurx-core/tests/fixtures/dv-synthetic"
+p81="$root/crates/plurx-core/tests/fixtures/dv-runtime/authored.mp4"
+p7="$dir/source-p7-fel.mp4"
+
+if [[ "${1:-}" == "--refresh-p7-source" ]]; then
+  src="${2:?usage: --refresh-p7-source <P7 FEL mkv>}"
+  ffmpeg -nostdin -v error -y -i "$src" -map 0:v:0 -c copy -tag:v dvh1 -strict unofficial \
+    -movflags +frag_keyframe+empty_moov+default_base_moof -f mp4 "$p7"
+  echo "wrote $p7 ($(shasum -a 256 "$p7" | cut -d' ' -f1))"
+  exit 0
+fi
+
+out="$dir"
+if [[ "${1:-}" == "--check" ]]; then
+  out="$(mkdir -p "$root/target" && mktemp -d "${TMPDIR:-$root/target}/dv-synthetic-check.XXXXXX")"
+  trap 'rm -rf "$out"' EXIT
+fi
+
+cd "$root"
+cargo build -q -p plurx-core --example dv_synthetic_vectors
+gen="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')/debug/examples/dv_synthetic_vectors"
+
+"$gen" "$p81" "$out/SYNTHETIC-cm4plus-p81.mp4" "$out/SYNTHETIC-cm4plus-p81.manifest.json" \
+  "DV P8.1 64x64 (crates/plurx-core/tests/fixtures/dv-runtime/authored.mp4)"
+"$gen" "$p7" "$out/SYNTHETIC-cm4plus-p7-fel.mp4" "$out/SYNTHETIC-cm4plus-p7-fel.manifest.json" \
+  "DV P7 FEL 64x64 (crates/plurx-core/tests/fixtures/dv-synthetic/source-p7-fel.mp4)"
+
+(cd "$out" && shasum -a 256 SYNTHETIC-cm4plus-*.mp4 SYNTHETIC-cm4plus-*.manifest.json > SHA256SUMS)
+
+if [[ "$out" != "$dir" ]]; then
+  for f in SYNTHETIC-cm4plus-p81.mp4 SYNTHETIC-cm4plus-p81.manifest.json \
+           SYNTHETIC-cm4plus-p7-fel.mp4 SYNTHETIC-cm4plus-p7-fel.manifest.json SHA256SUMS; do
+    cmp -s "$out/$f" "$dir/$f" || { echo "differs: $f" >&2; exit 1; }
+  done
+  echo "synthetic vectors reproduce byte for byte"
+fi
