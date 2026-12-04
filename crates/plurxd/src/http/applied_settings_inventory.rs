@@ -893,6 +893,30 @@ fn argument_list(text: &str, open: usize) -> &str {
     panic!("unterminated argument list");
 }
 
+/// The byte length of a definition's generic parameter list (`<'a, T: Fn() -> U>`)
+/// at the start of `rest`, or 0 when it has none.
+fn generic_parameters(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return 0;
+    }
+    let mut depth = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated generic parameter list");
+}
+
 fn require_fixed_plan_slot(attributes: &[syn::Attribute]) -> syn::Result<()> {
     for attribute in attributes {
         if attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr") {
@@ -995,13 +1019,20 @@ fn every_plan_argument_is_pinned_by_call() {
                 {
                     continue;
                 }
+                let prefix = text[..pos].trim_end();
+                // A definition may declare generics (`fn stage<'a>(`) before
+                // its parameters; a call names the helper bare.
+                let end = if prefix.ends_with("fn") {
+                    end + generic_parameters(&text[end..])
+                } else {
+                    end
+                };
                 let rest = &text[end..];
                 if !rest.trim_start().starts_with('(') {
                     continue;
                 }
                 let open = end + (rest.len() - rest.trim_start().len());
                 let arguments = argument_list(text, open);
-                let prefix = text[..pos].trim_end();
                 if prefix.ends_with("fn") {
                     let parameter = plan_parameter(helper, arguments)
                         .unwrap_or_else(|error| panic!("{path}::{helper}: {error}"));
@@ -1047,6 +1078,14 @@ fn every_plan_argument_is_pinned_by_call() {
             assert!(origin, "{path}::{caller}: {argument}");
         }
     }
+}
+
+#[test]
+fn a_generic_definition_still_declares_its_plan_slot() {
+    assert_eq!(generic_parameters("(&self)"), 0);
+    let rest = "<'a, F: Fn() -> u8>(&'a self, plan: Option<&'a StartPlan>)";
+    let skipped = generic_parameters(rest);
+    assert_eq!(&rest[skipped..], "(&'a self, plan: Option<&'a StartPlan>)");
 }
 
 #[test]
