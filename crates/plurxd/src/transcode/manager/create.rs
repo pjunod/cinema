@@ -491,14 +491,17 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, crate::vodserve::RetainedOutputCapture::New),
+            None,
             plan,
         )
         .await
     }
 
     /// Start a provisional make-before-break worker only from spare capacity.
+    /// `placed_by` is the authenticated peer whose remote START this is;
     /// `plan` is the owner's plan at the ingress's binding (D3b,
     /// `start_plan::owner_plan`).
+    #[allow(clippy::too_many_arguments)] // the start's identity, budget, origin and plan
     pub(crate) async fn create_cluster_session_for_receiver(
         &self,
         request: (&SessionRequest, Option<u8>, Option<&RetainedOutputFacts>),
@@ -506,6 +509,7 @@ impl TranscodeManager {
         user_name: &str,
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let capture = if request.1 == Some(1) {
@@ -525,6 +529,7 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, capture),
+            placed_by,
             plan,
         )
         .await
@@ -553,6 +558,7 @@ impl TranscodeManager {
                 crate::vodserve::RetainedOutputCapture::New,
             ),
             None,
+            None,
         )
         .await
     }
@@ -566,6 +572,7 @@ impl TranscodeManager {
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
         priority: (Priority, crate::vodserve::RetainedOutputCapture),
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let serving_admission = ClusterServingAdmission {
@@ -600,6 +607,24 @@ impl TranscodeManager {
                 plan,
             )
             .await?;
+        // Only the START that created the worker names who placed it; a
+        // replayed START returns the existing session and changes nothing.
+        if let (true, Some(node_id)) = (creation.created, placed_by) {
+            let rolling = self
+                .sessions
+                .lock()
+                .await
+                .get(&creation.info.session_id)
+                .map(|session| session.placed_by.set(node_id.to_owned()))
+                .is_some();
+            // A remote START the VOD presentation serves lives in the VOD
+            // registry, not the rolling map.
+            if !rolling {
+                self.vod
+                    .mark_placed_by(&creation.info.session_id, node_id)
+                    .await;
+            }
+        }
         replacement.publish_fenceable(&creation.info.session_id);
         Ok(ClusterSessionStart {
             info: creation.info,

@@ -225,6 +225,35 @@ pub struct SessionInfo {
     /// after resume so a flapping session cannot look healthy merely because
     /// the activity poll landed between transitions.
     pub suspend_count: u64,
+    /// How this session reached this node, for the Activity page's cluster
+    /// path. Process-private: the public `sessions` array never carries it.
+    #[serde(skip)]
+    pub placement: SessionPlacement,
+}
+
+/// How a session came to run on this node (CLUSTER-FEATURE-VISIBILITY.md,
+/// "Activity roles"). Neither field is set for a session this node accepted
+/// from a viewer and runs itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionPlacement {
+    /// The peer whose authenticated remote START created this session: the
+    /// node that placed the work here, which relays it to the viewer.
+    pub placed_by_node_id: Option<String>,
+    /// Set when this session continues an expired incarnation. The inner
+    /// value names the previous owner when the takeover recorded it.
+    pub taken_over_from: Option<Option<String>>,
+}
+
+impl SessionPlacement {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn requested_heap_bytes(&self) -> usize {
+        self.placed_by_node_id.as_ref().map_or(0, String::capacity)
+            + self
+                .taken_over_from
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or(0, String::capacity)
+    }
 }
 
 /// The two honest shapes returned by `/hls/{session}/status`. Kept untagged so
@@ -268,6 +297,9 @@ pub(crate) struct SessionTakeoverStart {
     pub media_sequence: i64,
     pub discontinuity_sequence: i64,
     pub owner_epoch: i64,
+    /// The owner whose lease expired, when known. Observation only: the
+    /// Activity page says "taken over from" it; nothing fences on it.
+    pub predecessor_node_id: Option<String>,
 }
 
 #[derive(Debug)]

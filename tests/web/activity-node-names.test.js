@@ -60,6 +60,17 @@ const BORROWED = [
   "activityStreamMeters",
   "activityStreamDetails",
   "activityStreamCell",
+  // The cluster path has its own suite (activity-cluster-path.test.js); these
+  // rows carry no path, so the helpers only confirm the serving-node fallback.
+  "activityRoute",
+  "activityViaLabel",
+  "activityHopsHtml",
+  "activityAttemptTime",
+  "activityPlacementOutcome",
+  "activityAttemptText",
+  "activityWhyWorker",
+  "activityRouteSpecsHtml",
+  "activityClusterEventsHtml",
   "activityWatchingHtml",
   "activitySourceProcessedHtml",
   "activityReceiverProcessedHtml",

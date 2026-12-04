@@ -1245,6 +1245,20 @@
     if(!total) return "0 since start";
     return [`${clusterFeatureCount(Number(outcomes[def.success]||0))} ${def.verb}`,...rest].join(" · ");
   }
+  // The report names each node by its node id: the serving node has no
+  // hostname for a peer. The membership report does, and every other card on
+  // the page names a node by it, so the feature report takes the same name.
+  // A copy: the stored report stays what the server sent, so a refresh that
+  // says the same thing still compares equal.
+  function clusterFeaturesNamed(doc,cluster){
+    if(!doc||doc.unavailable||doc.unsupported||!Array.isArray(doc.nodes)) return doc;
+    const members=(cluster&&!cluster.unavailable&&cluster.nodes)||[];
+    return {...doc,nodes:doc.nodes.map(n=>{
+      const member=members.find(m=>m&&m.node_id===n.node_id);
+      const host=member&&typeof member.hostname==="string"&&member.hostname;
+      return host?{...n,name:host}:n;
+    })};
+  }
   function clusterFeatureNodeName(doc,nodeId){
     const node=((doc&&doc.nodes)||[]).find(row=>row.node_id===nodeId);
     return (node&&(node.name||node.node_id))||String(nodeId||"another node");
@@ -1575,6 +1589,7 @@
     clusterReadingAge,
     clusterDatabaseRows,
     clusterHost,
+    clusterFeaturesNamed,
     clusterAnswered,
     clusterWalHealthy,
     clusterBlockerText,

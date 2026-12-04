@@ -661,6 +661,19 @@ impl VodServe {
         self.shared.pool.metrics_handle()
     }
 
+    /// Record the peer whose remote START created this session. Set once:
+    /// a later call (a replayed START) changes nothing. False when no such
+    /// session is registered here.
+    pub(crate) async fn mark_placed_by(&self, session_id: &str, node_id: &str) -> bool {
+        match self.shared.sessions.lock().await.get(session_id) {
+            Some(session) => {
+                let _ = session.placed_by.set(node_id.to_owned());
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Whether this session id is (or ever was) a VOD session here.
     pub async fn owns(&self, session_id: &str) -> bool {
         self.shared.sessions.lock().await.contains_key(session_id)

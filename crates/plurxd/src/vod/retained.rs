@@ -3224,6 +3224,7 @@ mod tests {
             control: StdMutex::new(crate::playback_control::ControlState::default()),
             marker_destinations: Vec::new(),
             control_observed_at: None,
+            placed_by: std::sync::OnceLock::new(),
             last_control_snapshot: None,
             control_end: None,
             control_end_snapshot: None,
