@@ -491,6 +491,7 @@ pub(super) enum CustodyAction {
     Ack { receipt: DriverClosureReceipt },
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 #[serde(rename_all = "snake_case")]
 pub(super) enum CustodyReply {
     Registered,
@@ -814,11 +815,12 @@ async fn custody(
     serde_json::from_slice(&response.body).map_err(|_| unavailable())
 }
 #[cfg(test)]
-pub(super) fn test_ack_after_driver_join(
-    state: &AppState,
+pub(super) fn test_ack_after_driver_join<'a>(
+    state: &'a AppState,
     incarnation: Uuid,
+    ledger: &plurx_core::sharing_ingress_custody::IngressCustodyState,
     deadline: Instant,
-) -> impl std::future::Future<Output = Result<CustodyReply, ApiError>> + '_ {
+) -> impl std::future::Future<Output = Result<CustodyReply, ApiError>> + 'a {
     let held = state
         .transcode
         .source_http_starts
@@ -827,9 +829,15 @@ pub(super) fn test_ack_after_driver_join(
         .lock()
         .expect("actual outer registration")
         .iter()
-        .find(|held| held.authority.incarnation_id == incarnation)
+        .filter(|held| {
+            held.authority.incarnation_id == incarnation && held.registered.load(Ordering::Acquire)
+        })
+        .find(|held| {
+            super::ingress::registration(&held.ingress)
+                .is_ok_and(|registration| ledger.open().any(|slot| slot == &registration))
+        })
         .cloned()
-        .expect("live accepted-driver obligation");
+        .expect("the live driver has an exact registered ledger slot");
     async move {
         let receipt = held.obligation.joined().await;
         custody(state, &held, CustodyAction::Ack { receipt }, deadline).await

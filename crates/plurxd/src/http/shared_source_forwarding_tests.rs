@@ -721,7 +721,8 @@ async fn actual_nonowner_forwarding(
             "the ingress connection is still live"
         );
         let deadline = Instant::now() + Duration::from_secs(30);
-        let ack = forwarding::test_ack_after_driver_join(&ingress, incarnation, deadline);
+        let ack =
+            forwarding::test_ack_after_driver_join(&ingress, incarnation, &initial.state, deadline);
         let can_settle = direct || cfg!(any(target_os = "linux", windows));
         if natural_ack {
             // Closing the actual viewer socket delivers a signed ACK. This
@@ -803,28 +804,26 @@ async fn actual_nonowner_forwarding(
                 .await
                 .expect("Ops peer closes the fenced but live ingress");
         }
-        assert!(matches!(
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ack)
-                .await
-                .expect("driver joins before forwarding its ACK")
-                .expect("authenticated ACK at the replacement owner"),
-            forwarding::CustodyReply::Acknowledged
-        ));
-        if natural_ack {
-            assert_eq!(
-                worker.held_source_bindings().await,
-                0,
-                "the final signed ACK releases the binding without End or a boot scan"
-            );
-        }
-        if same_driver_end {
+        let reply = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), ack)
+            .await
+            .expect("driver joins before forwarding its ACK")
+            .expect("authenticated ACK at the replacement owner");
+        // The monitor and this replay ACK can race. The refused fresh Status
+        // can leave a second closed ordinal that prunes the first closed slot.
+        // Its durable fence still recognizes the exact joined driver's replay.
+        assert!(
+            matches!(reply, forwarding::CustodyReply::Acknowledged)
+                || (natural_ack && matches!(reply, forwarding::CustodyReply::ReconciledClosed)),
+            "unexpected reply for an exact authenticated closure: {reply:?}"
+        );
+        if natural_ack || same_driver_end {
             tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
                 while worker.held_source_bindings().await != 0 {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
-            .expect("the same-driver End drains and releases without another End");
+            .expect("the closed ingress releases the Source binding without another End");
         }
         let mut other = recipe.clone();
         other["control_epoch"] = json!(epoch + 1);

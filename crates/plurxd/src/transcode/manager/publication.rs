@@ -1810,6 +1810,15 @@ impl TranscodeManager {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) async fn committed_native_fel_hevc_level(&self, session_id: &str) -> Option<u8> {
+        let sessions = self.sessions.lock().await;
+        let split = sessions.get(session_id)?.native_split.as_ref()?;
+        split
+            .committed_video_format()
+            .map(|format| format.hevc_level_idc())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn rolling_supports_hdr10_picture_upgrade(&self, session_id: &str) -> bool {
         self.rolling_hdr10_picture_constraints(session_id)
             .await

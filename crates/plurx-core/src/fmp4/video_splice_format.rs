@@ -20,6 +20,7 @@ use super::{
 /// coded video sequence repeats its producer's original parameter sets.
 pub struct SpliceVideoFormat {
     init: Init,
+    hevc_level_idc: u8,
     static_metadata: BTreeMap<u16, Vec<u8>>,
 }
 
@@ -405,16 +406,23 @@ impl SpliceVideoFormat {
         header[13..16].copy_from_slice(&[0xf0, 0, 0xfc]);
         header[19..21].fill(0);
         header[21] &= 0x3f;
+        let hevc_level_idc = header[12];
 
         set_splice_timescale(&mut init, &location, timescale)?;
         Ok(Self {
             init,
+            hevc_level_idc,
             static_metadata,
         })
     }
 
     pub fn init(&self) -> &Init {
         &self.init
+    }
+
+    /// General HEVC level in the initialization the viewer already opened.
+    pub fn hevc_level_idc(&self) -> u8 {
+        self.hevc_level_idc
     }
 
     /// Returning to the ordinary encoder needs an IDR and no leading
