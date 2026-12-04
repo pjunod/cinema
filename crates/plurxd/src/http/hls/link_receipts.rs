@@ -2149,6 +2149,7 @@ mod tests {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             file_id: file.id,
             playback_id: "typed-player".into(),
             request_id: None,

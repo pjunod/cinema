@@ -2812,6 +2812,7 @@ mod tests {
         let bad = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            hdr10plus_header: None,
             enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::OK,
@@ -2825,6 +2826,7 @@ mod tests {
         let good = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            hdr10plus_header: None,
             enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::OK,
@@ -2848,6 +2850,7 @@ mod tests {
         let missing = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            hdr10plus_header: None,
             enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::NOT_FOUND,
@@ -2860,6 +2863,7 @@ mod tests {
         let unavailable = crate::http::peer_transport::PeerResponse {
             dv_processing_header: None,
             processing_skip_header: None,
+            hdr10plus_header: None,
             enhancement_status_header: None,
             clock_timing: None,
             status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
