@@ -272,10 +272,12 @@ pub(super) async fn receiver(
         return Err(missing());
     }
     tokio::time::timeout(std::time::Duration::from_secs(7), async {
-        if !crate::sharing::enabled(state.store.as_ref())
+        // Each import follows its own kind's switch (Plex plan §11). Before
+        // the import is named, refuse only when every switch is off.
+        let switches = crate::sharing::ReceiverSwitches::read(state.store.as_ref())
             .await
-            .map_err(|_| unavailable())?
-        {
+            .map_err(|_| unavailable())?;
+        if !switches.any() {
             return Err(missing());
         }
         let identity = state
@@ -298,6 +300,20 @@ pub(super) async fn receiver(
         let reference = key
             .verify_art(&resource, import_id, user.id, clock_ms())
             .map_err(|_| missing())?;
+        // The named import's own switch, before any authority proof, as the
+        // Cinema switch always was. An import no longer present follows the
+        // Cinema switch, as before; the authority below refuses it.
+        let kind = state
+            .store
+            .sharing_import(import_id)
+            .await
+            .map_err(|_| unavailable())?
+            .map_or(plurx_core::sharing::ImportKind::Cinema, |import| {
+                import.summary.kind
+            });
+        if !switches.on(kind) {
+            return Err(missing());
+        }
         let lease = ArtBodyLease::receiver()?;
         // Authority first, with no peer call: the snapshot below may be served
         // only to a request that passes every check a live read would.
@@ -783,7 +799,7 @@ pub(super) fn source_capacity() -> (usize, usize) {
 }
 
 #[cfg(test)]
-pub(super) static ART_FIXTURES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static ART_FIXTURES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 #[cfg(test)]
 pub(super) fn receiver_capacity() -> (usize, usize) {
     (

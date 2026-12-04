@@ -154,9 +154,3 @@ T3b-3 direct play, sidecar subtitles and successors.
 
 - **Art on SQLite installs.** Plex art resources are signed with the receiver's file-locator key (plan §6.3). SQLite stores read `sharing_file_locator_keys` but never create it; only the hiqlite cluster migration installs purpose keys. A SQLite install with Plex on therefore lists items without art. Receiving Cinema shares is hiqlite-only today, so this matches existing behaviour, but Plex is the first source that a single-node SQLite install could use. To decide at the effort review: install the purpose keys on SQLite when Plex is on, or record SQLite as catalogue-without-art.
 - **Superseding a live remote predecessor.** A fresh Start whose player's previous session is owned by another live node retires that route by its exact owner and stops Plex from the superseding node. The predecessor's own actor never reports a final position, and the sweep never touches a live owner's route. Follow-up: supersede a live remote predecessor with the T3b-2b forwarded DELETE, so it ends through its own actor with a final position.
-- **Plex bodies on a Plex-only receiver.** The fix(plex) start-gaps PR made Source-scoped receiver bodies, such as the Plex decision, follow each import kind's own switch. Three paths still follow only the Cinema switch:
-  - the shared art handler answers 404 when the Cinema switch is off (`http/shared_artwork.rs` ~275);
-  - `receiver_art_content_current` (`http/shared_library.rs` ~1154) checks only the Cinema switch, so Plex art fails on a Plex-only receiver;
-  - bodies with no Source scope (`viewer_continue_groups`, `shared_library.rs` ~1650, and `viewer_assigned_libraries`, ~2399).
-
-  Follow-up: decide each by import kind.
