@@ -138,9 +138,10 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # report frames.
 # Cluster features remain explicit for metadata and archives, and older
 # merge bases select the feature only when the checkout defines it.
+# The receipt reader strips the mirror guard before hashing the Rust workflow.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': '5bc6522daaa0e337a9a6815019e11737de6bd8fed292d9607b99b1f1a45d0756',
+ '.github/workflows/rust-units.yml': '9cc87a7743ccfe9e0919f602189be88efc3047b26a6121bd57dfbfe35d9dc5b5',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
  'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
  'validation/rust_units.py': '4ded48a51f659eff9d19493238911f1f9cde4d3d56aea515116dd654474765bb'}

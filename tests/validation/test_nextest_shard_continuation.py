@@ -2,8 +2,9 @@
 import copy
 import io
 import json
+import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 from validation import nextest_shard_continuation as proof
@@ -12,6 +13,36 @@ from validation import qualification
 
 
 class NextestShardContinuationTests(unittest.TestCase):
+    def test_committed_rust_workflow_matches_normalized_receipt_pin(self):
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, timeout=10,
+        ).strip()
+        binding = {'schema': 2, 'pull_request': 12, 'head_ref': 'fix/receipt-pin', 'base_sha': commit}
+        record = {
+            'version': proof.POLICY, 'repository': 5, 'pr': 12, 'branch': 'fix/receipt-pin',
+            'base_sha': commit, 'source_commit': commit, 'prior': commit, 'run': 34,
+            'plan_artifact': 10, 'crate_artifacts': {}, 'shard_artifacts': {}, 'changes': {},
+            'compatibility': proof.COMPATIBILITY,
+        }
+        api = Mock()
+        api.get.side_effect = RuntimeError('receipt lookup reached')
+        with self.assertRaisesRegex(RuntimeError, 'receipt lookup reached'):
+            proof.authenticate(api, record, binding, commit, 5)
+        api.get.assert_called_once_with('/actions/runs/34')
+
+        path = '.github/workflows/rust-units.yml'
+        read_source = proof.retention.git_bytes
+
+        def changed_workflow(revision, source_path):
+            contents = read_source(revision, source_path)
+            return contents + b'\n# unexpected change\n' if source_path == path else contents
+
+        api.reset_mock()
+        with patch.object(proof.retention, 'git_bytes', side_effect=changed_workflow):
+            with self.assertRaisesRegex(r.ReceiptError, 'Unreviewed nextest compiler/workflow/runtime recipe'):
+                proof.authenticate(api, record, binding, commit, 5)
+        api.get.assert_not_called()
+
     def test_native_empty_domain_requires_exact_reviewed_source_and_complete_current_additions(self):
         path = next(iter(proof.REVIEWED_NATIVE_FEL_EMPTY))
         before, after = b'old native source', b'new native source'
