@@ -43,6 +43,9 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
 /// How often a player reports its position (`POST /items/{id}/progress`),
 /// taken from the slowest client that ships: Android beats every 10s
 /// (`PlayerScreen.kt`, `delay(10_000)`) and Apple every 10s of advanced
@@ -66,6 +69,83 @@ pub const IDLE_TIMEOUT: Duration = idle_timeout(BEACON_INTERVAL, MISSED_BEACONS)
 /// A person has one player per device; reaching this means a client is
 /// rotating playback ids, and an unbounded map is how that becomes a leak.
 const MAX_PER_USER: usize = 8;
+
+/// How long an administrator's Stop keeps refusing the same player. A
+/// stopped player's own retry logic (a browser re-issuing its range request,
+/// a remux re-opened on the same stream id) must not quietly resume what an
+/// operator just ended; a fresh play mints a fresh playback id and is
+/// unaffected. Ten minutes outlasts every client retry ladder that ships.
+pub(crate) const STOP_TOMBSTONE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Bound on remembered stops. Each is one admin click, so reaching this means
+/// something is clicking in a loop; the oldest is forgotten first.
+const MAX_STOP_TOMBSTONES: usize = 256;
+
+/// Stop-id prefix for direct plays; progressive remuxes use `remux`.
+pub(crate) const DIRECT_STOP_PREFIX: &str = "direct";
+
+/// The Activity page's stop handle for a delivery with no session: a one-way
+/// digest of the registry identity, never the playback id itself (a Jellyfin
+/// play id behind it is a capability). `prefix` names the registry so one
+/// `kind: "direct"` stop can find the row in either.
+pub(crate) fn one_way_stop_id(prefix: &str, user_id: i64, id: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(prefix.as_bytes());
+    digest.update([0]);
+    digest.update(user_id.to_le_bytes());
+    digest.update([0]);
+    digest.update(id.as_bytes());
+    format!("{prefix}-{}", hex::encode(digest.finalize()))
+}
+
+/// Whether `id` has the exact shape [`one_way_stop_id`] produces for
+/// `prefix`: a peer row or a request body naming anything else is refused.
+pub(crate) fn valid_stop_id(prefix: &str, id: &str) -> bool {
+    id.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+/// Stops an administrator made, by stop id, until [`STOP_TOMBSTONE_TTL`].
+#[derive(Debug, Default)]
+pub(crate) struct StopTombstones {
+    entries: Mutex<HashMap<String, Instant>>,
+}
+
+impl StopTombstones {
+    pub(crate) fn remember(&self, stop_id: &str) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        entries.retain(|_, expires| *expires > now);
+        if entries.len() >= MAX_STOP_TOMBSTONES && !entries.contains_key(stop_id) {
+            if let Some(oldest) = entries
+                .iter()
+                .min_by_key(|(_, expires)| **expires)
+                .map(|(id, _)| id.clone())
+            {
+                entries.remove(&oldest);
+            }
+        }
+        entries.insert(stop_id.to_owned(), now + STOP_TOMBSTONE_TTL);
+    }
+
+    /// A poisoned lock admits: a stop that cannot be read back must not
+    /// refuse every viewer on the server.
+    pub(crate) fn stopped(&self, stop_id: &str) -> bool {
+        let Ok(entries) = self.entries.lock() else {
+            return false;
+        };
+        entries
+            .get(stop_id)
+            .is_some_and(|expires| *expires > Instant::now())
+    }
+}
 
 /// The timeout a beacon cadence implies. A `const fn` so the number above is
 /// a derivation anyone can check, not a constant somebody once chose.
@@ -181,6 +261,11 @@ impl Key {
         };
         Key { user_id, id }
     }
+
+    /// The one-way Activity stop handle for this player.
+    pub fn stop_id(&self) -> String {
+        one_way_stop_id(DIRECT_STOP_PREFIX, self.user_id, &self.id)
+    }
 }
 
 #[derive(Debug)]
@@ -198,6 +283,8 @@ struct Entry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
     pub registry_id: String,
+    /// One-way stop handle for Activity (`direct-<sha256>`).
+    pub stop_id: String,
     pub user_name: String,
     pub file_id: i64,
     pub item_id: i64,
@@ -210,6 +297,11 @@ pub struct Live {
 pub struct DirectPlays {
     live: Mutex<HashMap<Key, Entry>>,
     seq: std::sync::atomic::AtomicU64,
+    /// One stop token per player while any of its range bodies is in flight.
+    /// Held by the bodies, not by the listing: a long range read can outlive
+    /// the listing's idle expiry, and a Stop must still reach it.
+    bodies: Mutex<HashMap<Key, std::sync::Weak<CancellationToken>>>,
+    stopped: StopTombstones,
 }
 
 impl DirectPlays {
@@ -223,11 +315,86 @@ impl DirectPlays {
     /// and a version of this that inserted afresh each time would restart the
     /// "started" clock on every seek — an hour into a film the page would say
     /// it began four seconds ago.
+    ///
+    /// A player an administrator stopped is not re-listed, whichever request
+    /// of its storm arrives late.
     pub fn record(&self, key: Key, user_name: &str, file_id: i64, item_id: i64) {
         self.record_at(key, user_name, file_id, item_id, Instant::now());
     }
 
+    /// Whether this player may be served. `false` for
+    /// [`STOP_TOMBSTONE_TTL`] after an administrator stopped it.
+    pub fn admits(&self, key: &Key) -> bool {
+        !self.stopped.stopped(&key.stop_id())
+    }
+
+    /// The token one range body of this player ends on. Shared by every body
+    /// of the player in flight; `None` once the player has been stopped.
+    pub fn body_stop(&self, key: &Key) -> Option<Arc<CancellationToken>> {
+        if !self.admits(key) {
+            return None;
+        }
+        let Ok(mut bodies) = self.bodies.lock() else {
+            return Some(Arc::new(CancellationToken::new()));
+        };
+        if let Some(token) = bodies.get(key).and_then(std::sync::Weak::upgrade) {
+            return Some(token);
+        }
+        bodies.retain(|_, token| token.strong_count() > 0);
+        let token = Arc::new(CancellationToken::new());
+        bodies.insert(key.clone(), Arc::downgrade(&token));
+        Some(token)
+    }
+
+    /// An administrator's Stop: end every in-flight body of the player
+    /// `stop_id` names, take it off the page, and refuse its further range
+    /// requests. A direct play has no process to kill; the bytes it is being
+    /// handed are the stream, so ending them is ending playback.
+    pub fn stop(&self, stop_id: &str) -> bool {
+        if !valid_stop_id(DIRECT_STOP_PREFIX, stop_id) {
+            return false;
+        }
+        // Tombstone first, so a request racing this Stop is refused rather
+        // than handed a fresh token after the old one was cancelled.
+        let listed = self
+            .live
+            .lock()
+            .map(|live| live.keys().any(|key| key.stop_id() == stop_id))
+            .unwrap_or(false);
+        let streaming = self
+            .bodies
+            .lock()
+            .map(|bodies| {
+                bodies
+                    .iter()
+                    .any(|(key, token)| token.strong_count() > 0 && key.stop_id() == stop_id)
+            })
+            .unwrap_or(false);
+        if !listed && !streaming {
+            return false;
+        }
+        self.stopped.remember(stop_id);
+        if let Ok(mut live) = self.live.lock() {
+            live.retain(|key, _| key.stop_id() != stop_id);
+        }
+        if let Ok(mut bodies) = self.bodies.lock() {
+            bodies.retain(|key, token| {
+                if key.stop_id() != stop_id {
+                    return true;
+                }
+                if let Some(token) = token.upgrade() {
+                    token.cancel();
+                }
+                false
+            });
+        }
+        true
+    }
+
     fn record_at(&self, key: Key, user_name: &str, file_id: i64, item_id: i64, now: Instant) {
+        if !self.admits(&key) {
+            return;
+        }
         let Ok(mut live) = self.live.lock() else {
             return; // a poisoned lock must not take the stream down with it
         };
@@ -345,6 +512,7 @@ impl DirectPlays {
             .filter_map(|(_, key)| live.get(&key).map(|entry| (key, entry)))
             .map(|(key, entry)| Live {
                 registry_id: format!("{}:{}", key.user_id, key.id),
+                stop_id: key.stop_id(),
                 user_name: entry.user_name.clone(),
                 file_id: entry.file_id,
                 item_id: entry.item_id,
@@ -371,6 +539,7 @@ impl DirectPlays {
             .iter()
             .map(|(key, e)| Live {
                 registry_id: format!("{}:{}", key.user_id, key.id),
+                stop_id: key.stop_id(),
                 user_name: e.user_name.clone(),
                 file_id: e.file_id,
                 item_id: e.item_id,
@@ -582,5 +751,48 @@ mod tests {
             all.iter().filter(|m| m.needs_registry()).count() == 1,
             "only the delivery with no machinery of its own is registered here"
         );
+    }
+
+    #[test]
+    fn an_admin_stop_ends_the_players_bodies_and_refuses_its_retries() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, Some("jellyfin-direct:capability-like"));
+        pb.record(key.clone(), "paul", 42, 5);
+        let listed = pb.list();
+        let stop_id = listed[0].stop_id.clone();
+        assert!(valid_stop_id(DIRECT_STOP_PREFIX, &stop_id), "{stop_id}");
+        assert!(
+            !stop_id.contains("capability-like"),
+            "the stop handle is one-way"
+        );
+        let body = pb.body_stop(&key).expect("an unstopped player is served");
+        let second = pb.body_stop(&key).expect("one token per player");
+        assert!(Arc::ptr_eq(&body, &second));
+
+        assert!(!pb.stop("direct-not-a-digest"));
+        assert!(pb.stop(&stop_id));
+        assert!(body.is_cancelled(), "in-flight bodies end on the stop");
+        assert!(pb.list().is_empty(), "the row leaves the page");
+        assert!(!pb.admits(&key));
+        assert!(pb.body_stop(&key).is_none(), "a retry is refused");
+        pb.record(key.clone(), "paul", 42, 5);
+        assert!(pb.list().is_empty(), "a late request does not re-list it");
+        assert!(
+            pb.admits(&Key::new(7, 42, Some("a-fresh-play"))),
+            "a fresh play is not affected"
+        );
+        assert!(!pb.stop(&stop_id), "nothing left to stop");
+    }
+
+    #[test]
+    fn a_stop_reaches_a_body_that_outlived_its_listing() {
+        let pb = DirectPlays::new();
+        let key = Key::new(7, 42, None);
+        pb.record(key.clone(), "paul", 42, 5);
+        let body = pb.body_stop(&key).expect("served");
+        pb.backdate(IDLE_TIMEOUT);
+        assert!(pb.list().is_empty());
+        assert!(pb.stop(&key.stop_id()));
+        assert!(body.is_cancelled());
     }
 }

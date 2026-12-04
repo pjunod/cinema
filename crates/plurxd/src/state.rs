@@ -2109,6 +2109,11 @@ pub struct JobManager {
     now_producing: Mutex<Option<ProducingNow>>,
     /// Set to ask the running pass to stop after the title it is on.
     stop_producing: std::sync::atomic::AtomicBool,
+    /// The title the pass is working on right now, cancelled by Activity's
+    /// Skip: that title is abandoned and cancelled in the queue, and the pass
+    /// moves on to its next claim. A fresh token per claim, so a Skip can
+    /// never reach past the title it was pressed against.
+    producing_title: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Jobs this node proved it cannot currently read. Claim filtering keeps
     /// the refusal local: a peer with the same absolute path mounted may take
     /// the row immediately, while this process avoids reclaiming and burning
@@ -3343,6 +3348,7 @@ impl Drop for ProducingGuard {
     fn drop(&mut self) {
         self.0.producing.store(false, Ordering::Relaxed);
         self.0.stop_producing.store(false, Ordering::Relaxed);
+        self.0.end_producing_title();
         // The label has to go with the flag. A pass that ends between titles
         // would otherwise leave the activity feed claiming an encode that is
         // not happening — worse than saying nothing, because it is wrong.
@@ -4509,6 +4515,7 @@ impl JobManager {
             finished_analysis_rows: std::sync::Mutex::new(Vec::new()),
             now_producing: Mutex::new(None),
             stop_producing: std::sync::atomic::AtomicBool::new(false),
+            producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
@@ -6430,6 +6437,59 @@ impl JobManager {
         }
         self.stop_producing.store(true, Ordering::Relaxed);
         true
+    }
+
+    /// Activity's Skip: abandon the title the pass is encoding or preparing
+    /// now and go on to the next one. Unlike [`Self::stop_producing`] this
+    /// does not wait for the title: its partial output is discarded and its
+    /// job is cancelled (a later discovery pass or play may queue it again).
+    /// Returns whether a title was in progress to skip.
+    pub async fn skip_producing_title(&self) -> bool {
+        if !self.producing.load(Ordering::Relaxed) || self.now_producing.lock().await.is_none() {
+            return false;
+        }
+        let Ok(title) = self.producing_title.lock() else {
+            return false;
+        };
+        match title.as_ref() {
+            Some(token) if !token.is_cancelled() => {
+                token.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh skip token for the claim the pass is about to make.
+    fn begin_producing_title(&self) -> tokio_util::sync::CancellationToken {
+        let token = tokio_util::sync::CancellationToken::new();
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = Some(token.clone());
+        }
+        token
+    }
+
+    fn end_producing_title(&self) {
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = None;
+        }
+    }
+
+    /// Publish a running title with its skip token, for tests that put the
+    /// server in the state an admin presses Skip in.
+    #[cfg(test)]
+    pub(crate) async fn set_producing_for_test(
+        &self,
+        now: Option<ProducingNow>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.producing.store(now.is_some(), Ordering::Relaxed);
+        self.set_producing(now.clone()).await;
+        if now.is_some() {
+            Some(self.begin_producing_title())
+        } else {
+            self.end_producing_title();
+            None
+        }
     }
 
     /// Snapshot of all libraries' scan statuses, with live progress attached
@@ -14250,6 +14310,8 @@ impl JobManager {
             {
                 break;
             }
+            // Activity's Skip for whatever this iteration claims.
+            let title_skip = self.begin_producing_title();
             if !transcode.pretranscode_worker_idle() {
                 *reasons.entry("foreground_or_offline_busy").or_default() += 1;
                 break;
@@ -14442,6 +14504,7 @@ impl JobManager {
                                 deadline.into(),
                                 || {
                                     !self.stop_producing.load(Ordering::Relaxed)
+                                        && !title_skip.is_cancelled()
                                         && transcode.encoded_preparation_still_idle(observation)
                                 },
                                 operation,
@@ -14457,7 +14520,8 @@ impl JobManager {
                                 fence.loss_token().is_cancelled()
                                     || std::time::Instant::now() >= deadline
                                     || !transcode.encoded_preparation_still_idle(observation),
-                                self.stop_producing.load(Ordering::Relaxed),
+                                self.stop_producing.load(Ordering::Relaxed)
+                                    || title_skip.is_cancelled(),
                             )
                             .await;
                         match reason {
@@ -14560,6 +14624,7 @@ impl JobManager {
                             deadline.into(),
                             || {
                                 !self.stop_producing.load(Ordering::Relaxed)
+                                    && !title_skip.is_cancelled()
                                     && transcode
                                         .copy_preparation_still_idle(&admission, observation)
                             },
@@ -14576,7 +14641,8 @@ impl JobManager {
                             fence.loss_token().is_cancelled()
                                 || std::time::Instant::now() >= deadline
                                 || !transcode.copy_preparation_still_idle(&admission, observation),
-                            self.stop_producing.load(Ordering::Relaxed),
+                            self.stop_producing.load(Ordering::Relaxed)
+                                || title_skip.is_cancelled(),
                         )
                         .await;
                     match reason {
@@ -14697,16 +14763,27 @@ impl JobManager {
                 total: PRODUCE_MAX_PER_PASS,
             }))
             .await;
-            let result = transcode
-                .produce_pretranscode_job(
-                    &file,
-                    job.target_height,
-                    deadline,
-                    &lost,
-                    source_snapshot,
-                    fence.clone(),
-                )
-                .await;
+            // The encode ends on a lost lease or on Activity's Skip; the
+            // producer resumes from published boundaries either way, so the
+            // same cancellation path serves both.
+            let title_cancel = lost.child_token();
+            let produce = transcode.produce_pretranscode_job(
+                &file,
+                job.target_height,
+                deadline,
+                &title_cancel,
+                source_snapshot,
+                fence.clone(),
+            );
+            tokio::pin!(produce);
+            let result = loop {
+                tokio::select! {
+                    result = &mut produce => break result,
+                    () = title_skip.cancelled(), if !title_cancel.is_cancelled() => {
+                        title_cancel.cancel();
+                    }
+                }
+            };
             match result {
                 Ok(PretranscodeProduceOutcome::Ready(made)) => {
                     produced += 1;
@@ -14721,6 +14798,20 @@ impl JobManager {
                         parts = made.parts,
                         "distributed speculative transcode ready"
                     );
+                }
+                // Skipped from Activity: cancelled rather than yielded, so the
+                // queue does not hand the same title straight back. A later
+                // discovery pass may enqueue it again.
+                _ if title_skip.is_cancelled() && !lost.is_cancelled() => {
+                    if let Err(error) = fence
+                        .cancel_job(self.store.as_ref(), "operator_skipped", clock_ms())
+                        .await
+                    {
+                        tracing::warn!(job = job.id, %error, "skipped speculative transcode could not be cancelled");
+                    }
+                    tracing::info!(job = job.id, title = %title, "speculative transcode skipped by an operator");
+                    skipped += 1;
+                    *reasons.entry("operator_skipped").or_default() += 1;
                 }
                 Ok(PretranscodeProduceOutcome::Yielded(_)) if lost.is_cancelled() => {
                     skipped += 1;

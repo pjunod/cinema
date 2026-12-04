@@ -79,6 +79,9 @@ pub struct Stream {
     started_unix: i64,
     /// Registration order, so the per-user cap can evict the oldest.
     seq: i64,
+    /// Cancelled by an administrator's Activity Stop. The remux's process
+    /// owner ends the child and the response body on it.
+    pub(crate) stop: tokio_util::sync::CancellationToken,
 }
 
 /// What the player asks for while its stats overlay is open.
@@ -130,6 +133,14 @@ pub struct Streams {
     live: Mutex<HashMap<String, Arc<Stream>>>,
     recent_marker_ambiguities: Mutex<RecentMarkerAmbiguities>,
     seq: AtomicI64,
+    stopped: crate::delivery::StopTombstones,
+}
+
+/// Stop-id prefix for progressive remuxes (`remux-<sha256>`).
+pub(crate) const REMUX_STOP_PREFIX: &str = "remux";
+
+fn stop_id(user_id: i64, id: &str) -> String {
+    crate::delivery::one_way_stop_id(REMUX_STOP_PREFIX, user_id, id)
 }
 
 impl Streams {
@@ -160,6 +171,7 @@ impl Streams {
             delivery: Meter::for_method("remux"),
             started_unix: now_unix(),
             seq: self.seq.fetch_add(1, Relaxed),
+            stop: tokio_util::sync::CancellationToken::new(),
         });
         {
             let mut live = self.live.lock().expect("streams mutex");
@@ -189,6 +201,37 @@ impl Streams {
             seq: stream.seq,
         };
         (stream, guard)
+    }
+
+    /// Whether `id` may start a remux for this user. `false` for
+    /// [`crate::delivery::STOP_TOMBSTONE_TTL`] after an administrator stopped
+    /// that stream: a seek or retry re-opens under the same id and must not
+    /// quietly resume what an operator ended. A fresh play has a fresh id.
+    pub fn admits(&self, id: &str, user_id: i64) -> bool {
+        !self.stopped.stopped(&stop_id(user_id, id))
+    }
+
+    /// An administrator's Activity Stop for the remux `stop_id` names: its
+    /// process owner kills ffmpeg and ends the response body, which then
+    /// deregisters it exactly as a closed connection would.
+    pub fn stop(&self, stop_id_wanted: &str) -> bool {
+        if !crate::delivery::valid_stop_id(REMUX_STOP_PREFIX, stop_id_wanted) {
+            return false;
+        }
+        let Ok(live) = self.live.lock() else {
+            return false;
+        };
+        let Some(stream) = live
+            .iter()
+            .find(|(id, stream)| stop_id(stream.user_id, id) == stop_id_wanted)
+            .map(|(_, stream)| Arc::clone(stream))
+        else {
+            return false;
+        };
+        drop(live);
+        self.stopped.remember(stop_id_wanted);
+        stream.stop.cancel();
+        true
     }
 
     /// Status for `id`, but only for the user who owns it.
@@ -308,6 +351,7 @@ impl Streams {
             .into_iter()
             .filter_map(|id| live.get(&id).map(|stream| (id, stream)))
             .map(|(id, s)| StreamListing {
+                stop_id: stop_id(s.user_id, &id),
                 id: id.clone(),
                 user_name: s.user_name.clone(),
                 file_id: s.file_id,
@@ -330,6 +374,8 @@ impl Streams {
 #[derive(Debug, Clone)]
 pub struct StreamListing {
     pub id: String,
+    /// One-way Activity stop handle (`remux-<sha256>`); never the stream id.
+    pub stop_id: String,
     pub user_name: String,
     pub file_id: i64,
     pub item_id: i64,
@@ -473,5 +519,24 @@ mod tests {
             streams.contains_delivery(-1, -1),
             "an unrepresented retirement makes every placeholder ambiguous"
         );
+    }
+
+    #[test]
+    fn an_admin_stop_cancels_the_remux_and_refuses_its_reopen() {
+        let streams = Streams::new();
+        let (stream, guard) = streams.register("player-1", 7, "paul", 42, 5, 1.0);
+        let listing = streams.list();
+        let stop_id = listing[0].stop_id.clone();
+        assert!(crate::delivery::valid_stop_id(REMUX_STOP_PREFIX, &stop_id));
+        assert!(!stop_id.contains("player-1"), "the stop handle is one-way");
+        assert!(!streams.stop("remux-0"));
+        assert!(streams.stop(&stop_id));
+        assert!(stream.stop.is_cancelled(), "the process owner ends on it");
+        assert!(!streams.admits("player-1", 7), "a seek cannot reopen it");
+        assert!(streams.admits("player-1", 8), "another user's id is theirs");
+        assert!(streams.admits("player-2", 7), "a fresh play is unaffected");
+        drop(guard);
+        assert!(streams.list().is_empty());
+        assert!(!streams.stop(&stop_id));
     }
 }
