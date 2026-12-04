@@ -190,6 +190,15 @@ impl ApiErrorCode {
             plurx_core::diagnostics::api_error_code(code),
             "typed code `{code}` is missing from crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json"
         );
+        // A debug daemon (integration tests, a developer's server) says so
+        // without turning the refusal into a dropped connection.
+        #[cfg(all(debug_assertions, not(test)))]
+        if !plurx_core::diagnostics::api_error_code(code) {
+            tracing::error!(
+                code,
+                "typed code is missing from diagnostics-codes-v1.json; reports name it `unlisted`"
+            );
+        }
         Self(code)
     }
 

@@ -1,7 +1,8 @@
 {
   "version": "cinema.diagnostics.v1",
   "notes": [
-    "The `code` fact and the `live_tv` route. Run by the Rust and web validators; the Apple and Android validators adopt these when those clients ship diagnostics-codes-v1.json."
+    "The `code` fact and the `live_tv` route. Temporary: run by the Rust and web validators only, until the Apple and Android clients ship diagnostics-codes-v1.json (generated from it, not restated); then these cases fold into diagnostics-events-v1.json, which every client runs.",
+    "Native adoption must come before any native inspector or reader of web-produced events: until then a native validator refuses events carrying these facts."
   ],
   "cases": [
     {
