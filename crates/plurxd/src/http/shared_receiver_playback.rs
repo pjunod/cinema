@@ -18,6 +18,7 @@ use std::{
 use uuid::Uuid;
 #[path = "shared_receiver_control.rs"]
 mod control;
+pub(crate) use control::shared_status_envelope;
 #[path = "shared_receiver_retirement.rs"]
 mod retirement;
 pub(crate) use retirement::receiver_recovery_loop;
@@ -2536,6 +2537,12 @@ pub(crate) async fn receiver_media(
     if session_id.to_string() != session {
         return next.run(request).await;
     }
+    // A Plex session this node owns is answered by its own media layer,
+    // before Cinema's receiver actor and never by Local HLS.
+    if let Some(plex) = state.sharing.plex_sessions.get(session_id) {
+        let suffix = suffix.to_owned();
+        return crate::plex_source::media::serve(&state, plex, &suffix, request).await;
+    }
     let actor = state.sharing.receiver_starts.by_session(session_id);
     if actor.is_none()
         && suffix == "control"
@@ -2575,6 +2582,11 @@ pub(crate) async fn receiver_media(
         )
         .await
         {
+            // A Plex route this node holds no session for: another owner,
+            // or an ended one. It never reaches the Local HLS handlers.
+            Ok(Some(route)) if crate::plex_source::media::is_plex_route(&route) => {
+                return crate::plex_source::media::not_here(&route, suffix, &request);
+            }
             Ok(Some(route)) => {
                 // Only the explicit remote discriminant is inspected here;
                 // neither a row nor its recipe creates a playback authority.
@@ -2609,7 +2621,7 @@ pub(crate) async fn receiver_media(
 /// and drops it, as the shared asset routes do (`shared_receiver_assets`): it
 /// is never parsed as a resource parameter and never crosses to a peer or the
 /// Source. Every other key stays the closed Source grammar.
-pub(super) fn receiver_hls_resource(
+pub(crate) fn receiver_hls_resource(
     suffix: &str,
     query: Option<&str>,
 ) -> Option<plurx_core::sharing_resources::SharingHlsResource> {

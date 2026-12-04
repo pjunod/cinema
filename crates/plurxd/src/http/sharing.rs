@@ -885,18 +885,25 @@ async fn assignments(
             ));
         }
     }
-    mutation(
+    let outcome = state
+        .store
+        .assign_share_viewers(
+            import_id,
+            request.expected_assignment_generation,
+            assignments.clone(),
+            clock_ms(),
+        )
+        .await
+        .map_err(authority)?;
+    if outcome == MutationOutcome::Applied {
+        // A viewer whose library was unassigned stops playing now; their
+        // next renewal would refuse anyway.
         state
-            .store
-            .assign_share_viewers(
-                import_id,
-                request.expected_assignment_generation,
-                assignments,
-                clock_ms(),
-            )
-            .await
-            .map_err(authority)?,
-    )
+            .sharing
+            .plex_sessions
+            .end_unassigned(import_id, &assignments);
+    }
+    mutation(outcome)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1054,6 +1061,8 @@ async fn disconnect(
         .disable_share_import(import_id, clock_ms())
         .await
         .map_err(authority)?;
+    // A disabled import's Plex playback ends now, not at its next renewal.
+    state.sharing.plex_sessions.end_for_import(import_id);
     if let Some(before) = before.filter(|i| i.summary.state != "disabled") {
         if before.summary.state != "revoked" {
             tracing::info!(target: "plurx::sharing", "Deleted the share from {}", before.summary.source_name);

@@ -3937,6 +3937,11 @@ fn spawn_background_loops(
             background_shutdown.clone(),
         ),
     );
+    // Plex playback: stop and settle sessions a lapsed owner left behind.
+    tokio::spawn(crate::plex_source::sweep::run(
+        state.clone(),
+        background_shutdown.clone(),
+    ));
     // Source counterpart: settle incarnations an earlier boot of this node
     // owned, so their bindings and the grant's occupancy release.
     tokio::spawn(

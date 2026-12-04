@@ -14,7 +14,7 @@ pub(crate) mod curation;
 mod enhancement_work;
 pub(crate) mod playback_devices;
 mod preparation;
-pub(crate) use auth::{LoginThrottle, PasswordCapacity};
+pub(crate) use auth::{client_ip, LoginThrottle, PasswordCapacity};
 mod browse;
 pub(crate) use browse::index_refusal_summary;
 pub(crate) mod chapter_thumbs;

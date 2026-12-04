@@ -59,7 +59,7 @@ that only make sense for a Cinema peer refuse it with a typed answer:
 |---|---|
 | `GET /api/v1/sharing/imports` | Listed with `endpoints: []` and `pairing_code: null` |
 | `PUT /api/v1/sharing/imports/{id}/endpoints`, `POST …/re-pair` | `409 sharing_plex_import`: a Plex import has no Cinema endpoints or pairing |
-| Receiver playback start (`…/files/{locator}/hls/sessions`, `…/playback`) | `503 sharing_plex_playback_unavailable` until Plex playback lands (T3b) |
+| Receiver playback start (`…/files/{locator}/hls/sessions`, `…/playback`) | Plays through Plex's transcoder; see [Playback](#playback) |
 
 Catalogue, artwork and scope reads for a Plex import go to the Plex server
 itself, under the importing admin's linked account: the same item, page and
@@ -74,6 +74,65 @@ Plex account) is readable only by the user who linked that account, until
 viewers' own links land (T4). `PUT /api/v1/sharing/imports/{id}/assignments`
 assigning such an import to anyone else is
 `409 sharing_plex_viewer_link_required`.
+
+## Playback
+
+A Shared Start for a Plex import (`POST …/files/{locator}/hls/sessions` or
+`…/playback`, the same `CreateSession` body) plays through the Plex server's
+own transcoder (playback design §4). The answer is the ordinary Shared Start
+envelope:
+
+- `vod: true`, `start_seconds: 0`, `media_origin_ms: 0`: every session plays
+  the whole title from zero, and the client seeks to its resume point;
+- `encoder: "plex"`, a one-rung `ladder` at the height Plex chose;
+- `session_id`, `playlist_url` (`/api/v1/hls/{session}/master.m3u8`) and a
+  `control` bootstrap for this server's own session. Plex never sees the
+  session id.
+
+The request maps onto Plex's: `height` picks the Cinema ladder rung (its
+height, 16:9 width and bitrate), `audio` is a track index, and any selected
+subtitle (`subtitle_burn` or `subtitle`) is burned in. `start` is ignored.
+Direct play (`"presentation":"direct"`) is not offered yet
+(`422 sharing_start_unsupported`). An exact retry of a Start (the same
+`request_id` and body) returns the same answer while the authority still
+holds.
+
+The session's media is `/api/v1/hls/{session}/master.m3u8`, `index.m3u8`,
+`seg<n>.ts` for the segments the index lists (any other number is 404),
+`status` (the Shared status envelope, reporting a finished VOD) and
+`control` (`action: none`; a selection change answers
+`delivery.preparation: "none"`, so the client starts afresh). `DELETE
+/api/v1/hls/{session}` answers 204; `demand: "end"` answers 200 with
+`lease.state: "ended"`, and every later request answers 410 (control) or 404.
+
+Every request re-proves the viewer's authority through the session's last
+renewal (every 10 s): an unlinked account, a deleted user, an unassigned
+library, a disabled import or `plex_source_enabled` turned off ends the
+session. A session is served only by the node that started it; another node
+answers `503` with `Retry-After` (control: `503 control_unavailable`). Plex
+is told to stop every ended session; a node that stopped answering for its
+sessions is cleaned up by any other node within a minute.
+
+The viewer's address is decided at Start. A public address is passed on to
+Plex, which decides by itself whether the viewer is remote. A private address
+plays only when this server reaches Plex on its local network and the viewer
+is on the same subnet as the Plex server; a later request from outside that
+subnet ends the session. A request that carries forwarding headers from a
+peer that is not a configured trusted proxy is refused.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `sharing_plex_viewer_link_required` | 409 | The server is shared with the importing account; only that account plays it |
+| `sharing_plex_viewer_address_unverified` | 409 | The viewer's address cannot be confirmed (loopback, an unconfigured proxy, or a private address Plex could not tell apart from its own network) |
+| `sharing_plex_remote_not_allowed` | 422 | Plex refused remote playback: neither the server owner has Plex Pass nor the viewer a Remote Watch Pass. Final; not 403, which would retire the viewer's authorization |
+| `sharing_plex_subtitle_unsupported` | 422 | A native subtitle track was asked for; this server can only burn Plex subtitles in |
+| `sharing_start_unsupported` | 422 | Plex refused the decision, or the request asked for something Plex playback does not offer |
+| `sharing_start_conflict` | 409 | The same `request_id` is starting, or was used for another request |
+| `sharing_start_capacity` | 429 | The import already plays its two transcodes, or the Plex server is busy |
+| `sharing_start_unavailable` | 503 | The Plex server, the import or the viewer's authority is unavailable; the file changed |
+
+Wire codes on this surface carry the `sharing_plex_` prefix; the unprefixed
+`plex_*` codes below are the admin routes' and log reasons.
 
 ## Admin routes (admin bearer)
 

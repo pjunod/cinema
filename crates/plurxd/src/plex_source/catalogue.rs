@@ -145,7 +145,7 @@ fn dynamic_range(video: Option<&Stream>) -> (Option<String>, Option<String>) {
 }
 
 /// Plex's own file identity: changes whenever the server re-reads the file.
-fn revision(m: &Metadata, media_id: i64, part: &Part) -> Option<FileRevision> {
+pub(crate) fn revision(m: &Metadata, media_id: i64, part: &Part) -> Option<FileRevision> {
     let mut hash = Sha256::new();
     for field in [
         m.rating_key.clone(),

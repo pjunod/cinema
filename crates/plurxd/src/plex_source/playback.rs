@@ -1,0 +1,1245 @@
+//! Single-owner Plex transcode playback (docs/features/PLEX-SOURCE-CONNECTOR-PLAYBACK.md
+//! §4, T3b-2).
+//!
+//! A Shared Start for a Plex import runs here instead of Cinema's receiver
+//! actor. In order: the viewer address is admitted (D2), the request becomes
+//! a Plex proposal, the request is claimed and owned exactly as Cinema's are,
+//! the route and the `starting` Plex row commit before Plex is asked
+//! anything (so a crash still owes a stop), Plex decides, the transcode is
+//! started and its index read once, and the Start answer is published with
+//! the row's move to `active`.
+//!
+//! Each session then has one actor on this node. It renews the route's
+//! lease under a freshly proven authority every few seconds (a refusal ends
+//! the session), reports the viewer's progress on Plex's timeline (which keeps
+//! the transcode alive, F11), and checks once how an owned server classified
+//! a forwarded viewer. Ending retires the route, stops Plex and settles the
+//! row; `sweep` settles what an owner left behind.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use plurx_core::domain::{
+    MediaSessionActivation, MediaSessionRequestClaim, MEDIA_SESSION_PUBLICATION_BLOCKED,
+};
+use plurx_core::playback_principal::PlaybackPrincipal;
+use plurx_core::sharing::{Assignment, StoredImport};
+use plurx_core::sharing_file_locators::FileLocatorReference;
+use plurx_core::sharing_plex_sessions::{
+    PlexDelivery, PlexEndSettled, PlexProducerKind, PlexSessionIntent, PlexSessionOwner,
+    PlexSessionRenewal, PlexSessionRow, PlexSessionWrite, PlexSourceRecipe,
+};
+use plurx_core::store::sharing_catalogue::ReceiverCatalogueScope;
+use plurx_plex::playback::{
+    DecisionOutcome, Delivery, PlaybackParams, SessionWire, SubtitleChoice, TimelineState,
+};
+use plurx_plex::{PlexToken, PmsClient, PmsError};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::http::error::ApiError;
+use crate::http::hls::{CreateSession, StartResponse};
+use crate::playback_control::{EffectiveSelection, VOD_LEASE_TIMEOUT_MS};
+use crate::sharing_client::PeerError;
+use crate::state::{clock_ms, AppState};
+
+use super::address::{admit, attached_networks, ViewerAddress};
+use super::end::{end_once, EndAttempt, LastPosition, Settlement};
+use super::hls::{normalise_index, PlexIndex};
+use super::reader::{PlayablePart, PlexReader};
+
+/// How often a session renews its lease and reports its timeline.
+const RENEW_EVERY: Duration = Duration::from_secs(10);
+/// How far each renewal moves the route's lease (the store allows 30 s).
+const LEASE_MS: i64 = 30_000;
+/// One playback request to Plex: a transcode start answers slower than a
+/// catalogue read.
+const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(30);
+/// How many timelines the owned-server classification check waits for Plex
+/// to list the session before giving up on it.
+const D2_ATTEMPTS: u32 = 3;
+
+fn refusal(status: StatusCode, code: &'static str, message: &'static str) -> ApiError {
+    ApiError::typed(status, code, message)
+}
+
+fn unavailable() -> ApiError {
+    refusal(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "sharing_start_unavailable",
+        "Shared playback is unavailable",
+    )
+}
+
+fn unsupported() -> ApiError {
+    refusal(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "sharing_start_unsupported",
+        "This Plex server cannot play this request",
+    )
+}
+
+fn invalid() -> ApiError {
+    refusal(
+        StatusCode::BAD_REQUEST,
+        "sharing_invalid_request",
+        "Invalid shared start request",
+    )
+}
+
+fn conflict() -> ApiError {
+    refusal(
+        StatusCode::CONFLICT,
+        "sharing_start_conflict",
+        "This shared playback request changed",
+    )
+}
+
+fn capacity() -> ApiError {
+    refusal(
+        StatusCode::TOO_MANY_REQUESTS,
+        "sharing_start_capacity",
+        "This Plex server is already playing as much as it may",
+    )
+}
+
+/// A Plex catalogue read failure, as a Start answers it.
+fn reader_failure(error: PeerError) -> ApiError {
+    match error {
+        PeerError::Busy { .. } => capacity(),
+        _ => unavailable(),
+    }
+}
+
+/// A PMS failure during Start. Tokens never reach logs; the incarnation is
+/// the session's log identity, never the viewer's bearer session.
+fn pms_failure(incarnation: Uuid, stage: &'static str, error: &PmsError) -> ApiError {
+    tracing::warn!(target: "plurx::sharing", %incarnation, stage, %error, "Plex playback start failed");
+    match error {
+        PmsError::Status(429 | 503) => capacity(),
+        PmsError::Protocol(_) => unsupported(),
+        _ => unavailable(),
+    }
+}
+
+/// What a Start asks Plex for, and what the answer reports back.
+struct Proposal {
+    params: PlaybackParams,
+    rung: crate::transcode::Rung,
+    quality_auto: bool,
+    audio_track: Option<i64>,
+    subtitle_burn: Option<i64>,
+}
+
+/// Map a `CreateSession` onto a Plex proposal (playback §4). Every session
+/// starts at zero and the client seeks, so `start` is not sent.
+fn propose(request: &CreateSession, part: &PlayablePart) -> Result<Proposal, ApiError> {
+    if request.presentation.as_deref()
+        == Some(crate::http::sharing_direct_wire::DIRECT_PRESENTATION)
+    {
+        // Direct play from Plex is T3b-3.
+        return Err(unsupported());
+    }
+    // Plex burns every subtitle this slice plays (A-D71FE0BC), and the
+    // Start answer cannot tell a client that asked for a native track that
+    // it was burned instead: refused rather than silently dropped.
+    if request.native_subtitles == Some(true) && request.subtitle.is_some_and(|s| s >= 0) {
+        return Err(refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "sharing_plex_subtitle_unsupported",
+            "Subtitles from this Plex server can only be burned in",
+        ));
+    }
+    let wanted = request.height.or(part.source_height).unwrap_or(1080);
+    let rung = crate::transcode::ladder(Some(wanted))
+        .into_iter()
+        .next()
+        .or_else(|| crate::transcode::ladder(None).pop())
+        .ok_or_else(unsupported)?;
+    let max_height = u32::try_from(rung.height).map_err(|_| unsupported())?;
+    // 16:9 at the rung's height, rounded to an even width.
+    let max_width = (max_height * 16 + 9) / 18 * 2;
+    let audio_track = request.audio.filter(|a| *a >= 0);
+    let audio_stream_id = audio_track
+        .map(|index| part.audio.get(&index).copied().ok_or_else(invalid))
+        .transpose()?;
+    let subtitle_burn = request
+        .subtitle_burn
+        .or(request.subtitle)
+        .filter(|s| *s >= 0);
+    let subtitles = match subtitle_burn {
+        Some(index) => SubtitleChoice::Burn(*part.subtitles.get(&index).ok_or_else(invalid)?),
+        None => SubtitleChoice::None,
+    };
+    let h264 = part
+        .video_codec
+        .as_deref()
+        .is_some_and(|codec| codec.eq_ignore_ascii_case("h264"));
+    let unscaled = part
+        .source_height
+        .is_some_and(|height| height <= rung.height);
+    Ok(Proposal {
+        params: PlaybackParams {
+            rating_key: part.rating_key.clone(),
+            media_index: part.media_index,
+            part_index: part.part_index,
+            direct_play: None,
+            direct_stream: h264 && unscaled,
+            max_width,
+            max_height,
+            max_video_bitrate_kbps: rung
+                .total_kbps
+                .saturating_sub(plurx_core::transcode::AUDIO_BITRATE_KBPS_DEFAULT)
+                .max(64),
+            audio_stream_id,
+            subtitles,
+        },
+        rung,
+        quality_auto: request.quality_auto.unwrap_or(request.height.is_none()),
+        audio_track,
+        subtitle_burn,
+    })
+}
+
+/// A private, stable playback identity for the viewer's player: an exact
+/// Start retry claims under it again, and a new Start from the same player
+/// fences the previous Plex session, never a Local or Cinema one.
+fn plex_playback_id(user_id: i64, playback_id: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"plurx.plex.playback-id.v1\0")
+        .chain_update(user_id.to_be_bytes())
+        .chain_update(playback_id.as_bytes())
+        .finalize();
+    format!("plex-{}", hex::encode(&digest[..16]))
+}
+
+/// One viewer's Shared Start for a Plex import, as the receiver ingress
+/// verified and parsed it.
+pub(crate) struct StartInput {
+    pub(crate) user_id: i64,
+    pub(crate) login_hash: String,
+    pub(crate) import: StoredImport,
+    pub(crate) scope: ReceiverCatalogueScope,
+    pub(crate) reference: FileLocatorReference,
+    pub(crate) request: serde_json::Value,
+    pub(crate) request_id: String,
+    pub(crate) playback_id: String,
+    pub(crate) headers: HeaderMap,
+    pub(crate) peer: Option<SocketAddr>,
+}
+
+fn json_answer(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+/// The Shared Start for a Plex import (playback §4 "Start answer").
+pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Response, ApiError> {
+    let typed: CreateSession =
+        serde_json::from_value(input.request.clone()).map_err(|_| invalid())?;
+    let reader = PlexReader::open(
+        &state.sharing.plex,
+        &state.sharing.key,
+        state,
+        &input.import,
+    )
+    .await
+    .map_err(reader_failure)?;
+    if !reader.viewer_allowed(input.user_id) {
+        return Err(refusal(
+            StatusCode::CONFLICT,
+            "sharing_plex_viewer_link_required",
+            "Link your own Plex account to play from this server",
+        ));
+    }
+    let viewer = admit(
+        &input.headers,
+        input.peer,
+        &state.trusted_proxies,
+        crate::http::client_ip(&input.headers, input.peer, &state.trusted_proxies),
+        reader.target(),
+        &attached_networks(),
+    )
+    .map_err(|_| {
+        refusal(
+            StatusCode::CONFLICT,
+            "sharing_plex_viewer_address_unverified",
+            "This server cannot confirm where the viewer is",
+        )
+    })?;
+    let reference = &input.reference;
+    let part = reader
+        .playable_part(
+            state,
+            &reference.item,
+            &reference.file_id,
+            &reference.revision,
+        )
+        .await
+        .map_err(reader_failure)?;
+    let proposal = propose(&typed, &part)?;
+    let plex_session = Uuid::new_v4();
+    let intent = PlexSessionIntent {
+        scope: input.scope,
+        user_id: input.user_id,
+        login_hash: input.login_hash.clone(),
+        recipe: PlexSourceRecipe {
+            kind: PlexProducerKind::PlexSource,
+            version: 1,
+            reference: reference.item.clone(),
+            lifecycle_generation: reference.lifecycle_generation,
+            file_id: reference.file_id.clone(),
+            file_revision: reference.revision.clone(),
+            plex_session,
+            parent_login_hash: input.login_hash,
+            request_json: input.request.to_string(),
+        },
+    };
+    let members = PlexReader::plex_members(state)
+        .await
+        .map_err(|_| unavailable())?;
+    let authority = state
+        .store
+        .prepare_plex_session_authority(intent.clone())
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let principal = PlaybackPrincipal::LocalUser {
+        user_id: input.user_id,
+    };
+    let playback_id = plex_playback_id(input.user_id, &input.playback_id);
+    let fingerprint = intent.recipe.request_fingerprint().map_err(|_| invalid())?;
+    let incarnation = plex_session.to_string();
+    let now = clock_ms();
+    match state
+        .store
+        .claim_media_session_request(
+            &principal,
+            &input.request_id,
+            &fingerprint,
+            &playback_id,
+            &incarnation,
+            now,
+            now + LEASE_MS,
+        )
+        .await
+        .map_err(|_| unavailable())?
+    {
+        MediaSessionRequestClaim::Acquired { incarnation_id } if incarnation_id == incarnation => {}
+        // An exact retry of a Start already answered: the authority was
+        // proven again above, and the published answer is replayed.
+        MediaSessionRequestClaim::Resolved(route) => {
+            let plex = serde_json::from_str::<serde_json::Value>(&route.recipe_json)
+                .ok()
+                .is_some_and(|recipe| {
+                    recipe.get("kind").and_then(|k| k.as_str()) == Some("plex_source")
+                });
+            if !plex || route.response_json == "{}" {
+                return Err(conflict());
+            }
+            return Ok(json_answer(route.response_json));
+        }
+        MediaSessionRequestClaim::InFlight { .. }
+        | MediaSessionRequestClaim::Conflict
+        | MediaSessionRequestClaim::Overloaded => return Err(conflict()),
+        MediaSessionRequestClaim::Acquired { .. } => return Err(unavailable()),
+    }
+    let fail_claim = || async {
+        if let Err(error) = state
+            .store
+            .fail_media_session_request(&principal, &input.request_id, &incarnation, clock_ms())
+            .await
+        {
+            tracing::warn!(target: "plurx::sharing", %plex_session, %error,
+                "could not release a Plex start claim; it expires on its own");
+        }
+    };
+    if !state
+        .store
+        .assign_media_session_request_owner(
+            &principal,
+            &input.request_id,
+            &incarnation,
+            &state.node_id,
+            clock_ms(),
+        )
+        .await
+        .map_err(|_| unavailable())?
+    {
+        return Err(unavailable());
+    }
+    let record = reader.record();
+    let owned_server = record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned;
+    let linked_user_id = record.linked_user_id;
+    // D3: the viewer's own link when the viewer is the linking account,
+    // otherwise the importing administrator's.
+    let (playing_account, playing_user_id) = if input.user_id == linked_user_id {
+        (format!("user:{linked_user_id}"), Some(linked_user_id))
+    } else {
+        (format!("admin:{linked_user_id}"), None)
+    };
+    let now = clock_ms();
+    let activation = MediaSessionActivation {
+        incarnation_id: incarnation.clone(),
+        session_id: Uuid::new_v4().to_string(),
+        principal: principal.clone(),
+        playback_id,
+        recovery_epoch: Uuid::new_v4().to_string(),
+        expected_predecessor_incarnation_id: None,
+        fence_predecessor: true,
+        request_id: Some(input.request_id.clone()),
+        request_fingerprint: fingerprint,
+        owner_node_id: state.node_id.clone(),
+        recipe_json: serde_json::to_string(&intent.recipe).map_err(|_| invalid())?,
+        response_json: "{}".into(),
+        publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
+        media_origin_ms: 0,
+        now_ms: now,
+        lease_expires_at_ms: now + LEASE_MS,
+        expected_desired_revision: None,
+    };
+    let row = PlexSessionRow {
+        playing_account,
+        playing_user_id,
+        connection: reader.target().base_url.clone(),
+        rating_key: part.rating_key.clone(),
+        part_key: part.part_key.clone(),
+        proposal: PlexDelivery::Transcode,
+        viewer_address: Some(viewer.recorded().to_string()),
+    };
+    let route = match state
+        .store
+        .activate_plex_media_session(&authority, &activation, &row, members.as_ref())
+        .await
+    {
+        Ok(Some(outcome)) => outcome.route,
+        // The import's transcode budget, or an authority that moved.
+        Ok(None) => {
+            fail_claim().await;
+            return Err(capacity());
+        }
+        Err(_) => {
+            fail_claim().await;
+            return Err(unavailable());
+        }
+    };
+    let session_id = Uuid::parse_str(&route.session_id).map_err(|_| unavailable())?;
+    let wire = SessionWire::new(&incarnation, viewer.forwarded()).map_err(|_| unavailable())?;
+    let client = Arc::new(
+        reader
+            .playback_client(PLAYBACK_TIMEOUT)
+            .map_err(reader_failure)?,
+    );
+    let session = Arc::new(PlexSession {
+        session_id,
+        incarnation: plex_session,
+        owner_node_id: state.node_id.clone(),
+        owner_epoch: route.owner_epoch,
+        import_id: input.import.summary.id,
+        linked_user_id,
+        owned_server,
+        intent,
+        viewer,
+        client,
+        token: reader.token().clone(),
+        wire,
+        rating_key: part.rating_key.clone(),
+        live: Mutex::new(Live {
+            lease_expires_at_ms: route.lease_expires_at_ms,
+            refused: false,
+            ending: None,
+            highest_segment: None,
+            delivered_bytes: 0,
+            control: None,
+        }),
+        served: std::sync::OnceLock::new(),
+        ending: CancellationToken::new(),
+        phase: watch::channel(EndPhase::Live).0,
+    });
+    let answer = session.begin(state, &proposal, members.as_ref()).await?;
+    state.sharing.plex_sessions.insert(Arc::clone(&session));
+    tokio::spawn(run(state.clone(), session));
+    Ok(json_answer(answer))
+}
+
+/// Where a session's ending stands; DELETE answers once access has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum EndPhase {
+    Live,
+    /// The route is ended: no request is served any more.
+    Retired,
+    /// Plex was told, or gave up on, and the row is settled.
+    Settled,
+}
+
+/// What the media layer serves, fixed once Start is answered.
+pub(crate) struct Served {
+    pub(crate) index: PlexIndex,
+    pub(crate) master: String,
+    pub(crate) height: i64,
+    pub(crate) duration_ms: i64,
+    pub(crate) effective: EffectiveSelection,
+}
+
+struct Live {
+    lease_expires_at_ms: i64,
+    /// A renewal was refused: the authority is gone.
+    refused: bool,
+    /// Why the session is ending, once it is.
+    ending: Option<&'static str>,
+    highest_segment: Option<u32>,
+    delivered_bytes: i64,
+    /// The control fence: the client instance and its highest sequence.
+    control: Option<(String, u64)>,
+}
+
+/// One Plex playback on this node, keyed by its bearer session id.
+pub(crate) struct PlexSession {
+    pub(crate) session_id: Uuid,
+    /// Plex's `session` and the route's incarnation.
+    pub(crate) incarnation: Uuid,
+    owner_node_id: String,
+    pub(crate) owner_epoch: i64,
+    import_id: Uuid,
+    linked_user_id: i64,
+    owned_server: bool,
+    intent: PlexSessionIntent,
+    pub(crate) viewer: ViewerAddress,
+    pub(crate) client: Arc<PmsClient>,
+    pub(crate) token: PlexToken,
+    pub(crate) wire: SessionWire,
+    rating_key: String,
+    live: Mutex<Live>,
+    served: std::sync::OnceLock<Served>,
+    ending: CancellationToken,
+    phase: watch::Sender<EndPhase>,
+}
+
+impl PlexSession {
+    fn owner(&self) -> PlexSessionOwner {
+        PlexSessionOwner {
+            incarnation_id: self.incarnation,
+            owner_node_id: self.owner_node_id.clone(),
+            owner_epoch: self.owner_epoch,
+            now_ms: clock_ms(),
+        }
+    }
+
+    pub(crate) fn user_id(&self) -> i64 {
+        self.intent.user_id
+    }
+
+    pub(crate) fn intent(&self) -> &PlexSessionIntent {
+        &self.intent
+    }
+
+    pub(crate) fn served(&self) -> Option<&Served> {
+        self.served.get()
+    }
+
+    /// Plex decides, the transcode starts, its index is read once, and the
+    /// Start answer is published. Any failure after the route exists ends
+    /// the session through the ordinary End, so Plex is never left owing.
+    async fn begin(
+        self: &Arc<Self>,
+        state: &AppState,
+        proposal: &Proposal,
+        members: Option<&plurx_core::plex_source::PlexSourceMembers>,
+    ) -> Result<String, ApiError> {
+        let decision = match self
+            .client
+            .decision(&self.token, &self.wire, &proposal.params)
+            .await
+        {
+            Ok(DecisionOutcome::Accepted(decision)) => decision,
+            Ok(refused) => {
+                let error = match &refused {
+                    DecisionOutcome::RemoteNotAllowed => {
+                        tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
+                            reason = "plex_remote_not_allowed", "Plex refused remote playback");
+                        refusal(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "sharing_plex_remote_not_allowed",
+                            "This Plex server does not allow playback away from its home network",
+                        )
+                    }
+                    DecisionOutcome::Refused { code, text } => {
+                        tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
+                            plex_code = code, plex_text = %text, "Plex refused the playback decision");
+                        unsupported()
+                    }
+                    DecisionOutcome::Accepted(_) => unavailable(),
+                };
+                self.refused_start(state, members).await;
+                return Err(error);
+            }
+            Err(error) => {
+                let answer = pms_failure(self.incarnation, "decision", &error);
+                self.abandon(state);
+                return Err(answer);
+            }
+        };
+        if decision.delivery == Delivery::DirectPlay {
+            self.abandon(state);
+            return Err(unsupported());
+        }
+        let started = async {
+            self.client
+                .start_master(&self.token, &self.wire, &proposal.params)
+                .await
+                .map_err(|e| pms_failure(self.incarnation, "start", &e))?;
+            let raw = self
+                .client
+                .session_index(&self.token, &self.wire)
+                .await
+                .map_err(|e| pms_failure(self.incarnation, "index", &e))?;
+            normalise_index(&raw).map_err(|error| {
+                tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
+                    %error, "Plex playback start failed");
+                unsupported()
+            })
+        };
+        let index = match started.await {
+            Ok(index) => index,
+            Err(error) => {
+                self.abandon(state);
+                return Err(error);
+            }
+        };
+        let height = decision
+            .height
+            .filter(|h| (1..=16_384).contains(h))
+            .unwrap_or(proposal.rung.height);
+        let rung = crate::transcode::Rung {
+            height,
+            total_kbps: proposal.rung.total_kbps,
+            peak_kbps: proposal.rung.peak_kbps,
+        };
+        let master = match super::hls::master(
+            u64::from(rung.peak_kbps) * 1000,
+            decision.width,
+            decision.height,
+        ) {
+            Ok(master) => master,
+            Err(_) => {
+                self.abandon(state);
+                return Err(unsupported());
+            }
+        };
+        let answer = match self.answer(&index, height, rung) {
+            Some(answer) => answer,
+            None => {
+                self.abandon(state);
+                return Err(unavailable());
+            }
+        };
+        let served = Served {
+            duration_ms: index.duration_ms(),
+            index,
+            master,
+            height,
+            effective: EffectiveSelection {
+                candidate_id: None,
+                quality_auto: proposal.quality_auto,
+                height,
+                audio_track: proposal.audio_track,
+                audio_alternates: false,
+                // Every selected subtitle is burned (A-D71FE0BC).
+                subtitle_burn: proposal.subtitle_burn,
+                audio_offset_ms: 0,
+                codec: "server_selected".into(),
+                dynamic_range: None,
+            },
+        };
+        let delivery = match decision.delivery {
+            Delivery::DirectPlay => PlexDelivery::Direct,
+            Delivery::DirectStream | Delivery::Transcode => PlexDelivery::Transcode,
+        };
+        // The decision and the transcode start can outlast an authority
+        // observation: publication proves it again.
+        let published = match state
+            .store
+            .prepare_plex_session_authority(self.intent.clone())
+            .await
+        {
+            Ok(Some(authority)) => state
+                .store
+                .activate_plex_session(&authority, &self.owner(), delivery, &answer, members)
+                .await
+                .ok(),
+            _ => None,
+        };
+        if published != Some(PlexSessionWrite::Written) {
+            self.abandon(state);
+            return Err(unavailable());
+        }
+        // Set once, here, before the session is registered.
+        let _ = self.served.set(served);
+        Ok(answer)
+    }
+
+    /// The Start answer, through the same projection checks as Cinema's
+    /// shared Start: a synthetic source session stands in for the Source.
+    fn answer(
+        &self,
+        index: &PlexIndex,
+        height: i64,
+        rung: crate::transcode::Rung,
+    ) -> Option<String> {
+        let source = Uuid::new_v4();
+        let control = crate::playback_control::ControlBootstrap::new(
+            &source.to_string(),
+            &Uuid::new_v4().to_string(),
+            self.owner_epoch,
+            VOD_LEASE_TIMEOUT_MS,
+        )?;
+        let response = StartResponse {
+            processed_upgrade: None,
+            delivered_audio: None,
+            quality_catalog_status: None,
+            display_aware_auto_protocol: None,
+            quality_candidate_id: None,
+            quality_candidates: None,
+            measured_candidate_outputs: None,
+            enhancement: None,
+            hdr10plus: None,
+            effective_processing: None,
+            session_id: source.to_string(),
+            playlist_url: format!("/api/v1/hls/{source}/master.m3u8"),
+            duration_ms: Some(index.duration_ms()),
+            start_seconds: 0.0,
+            media_origin_ms: Some(0),
+            height,
+            encoder: "plex".into(),
+            vod: true,
+            startup_seek_ready_ms: None,
+            ladder: vec![rung],
+            prior_kbps: None,
+            delivered_dynamic_range: None,
+            delivered_dolby_vision_profile: None,
+            control: Some(control),
+            plan_notes: Vec::new(),
+        };
+        let projected = crate::http::sharing_playback_wire::project_shared_start_with_receiver(
+            response,
+            source,
+            self.session_id,
+            self.incarnation,
+            self.owner_epoch,
+            false,
+        )
+        .ok()?;
+        // The stored answer is canonical JSON, as the store requires.
+        let value = serde_json::to_value(&projected).ok()?;
+        serde_json::to_string(&value).ok()
+    }
+
+    /// A refused decision: Plex holds no transcode. The route ends, Plex is
+    /// told anyway, and the row is settled `absent`.
+    async fn refused_start(
+        &self,
+        state: &AppState,
+        members: Option<&plurx_core::plex_source::PlexSourceMembers>,
+    ) {
+        self.request_end("deleted");
+        self.retire(state, "deleted").await;
+        let _ = self.client.stop(&self.token, &self.wire).await;
+        settle(state, self.incarnation, Settlement::Absent, members).await;
+        self.phase.send_replace(EndPhase::Settled);
+    }
+
+    /// A Start that cannot be answered after Plex may have begun: the
+    /// ordinary End, in the background.
+    fn abandon(self: &Arc<Self>, state: &AppState) {
+        self.request_end("deleted");
+        let state = state.clone();
+        let session = Arc::clone(self);
+        tokio::spawn(async move { session.finish(&state).await });
+    }
+
+    /// Ask this session to end. The first reason is kept.
+    pub(crate) fn request_end(&self, reason: &'static str) {
+        let mut live = self.live.lock().expect("plex session");
+        if live.ending.is_none() {
+            live.ending = Some(reason);
+        }
+        drop(live);
+        self.ending.cancel();
+    }
+
+    /// Whether requests are still served: not ending, never refused a
+    /// renewal, and inside the lease the last successful renewal set.
+    pub(crate) fn serving(&self, now_ms: i64) -> bool {
+        let live = self.live.lock().expect("plex session");
+        live.ending.is_none() && !live.refused && live.lease_expires_at_ms > now_ms
+    }
+
+    pub(crate) fn lease_expires_at_ms(&self) -> i64 {
+        self.live.lock().expect("plex session").lease_expires_at_ms
+    }
+
+    /// Wait until the session's access has ended, at most `limit`.
+    pub(crate) async fn retired(&self, limit: Duration) -> bool {
+        let mut phase = self.phase.subscribe();
+        tokio::time::timeout(limit, phase.wait_for(|p| *p >= EndPhase::Retired))
+            .await
+            .is_ok_and(|r| r.is_ok())
+    }
+
+    /// A segment this session served: progress for the timeline and status.
+    pub(crate) fn served_segment(&self, number: u32, bytes: i64) {
+        let mut live = self.live.lock().expect("plex session");
+        live.highest_segment = Some(live.highest_segment.map_or(number, |h| h.max(number)));
+        live.delivered_bytes = live.delivered_bytes.saturating_add(bytes);
+    }
+
+    /// The viewer's position, estimated from the segments served.
+    pub(crate) fn position_ms(&self) -> i64 {
+        let Some(served) = self.served() else {
+            return 0;
+        };
+        let highest = self.live.lock().expect("plex session").highest_segment;
+        let segments = i64::from(served.index.segments().max(1));
+        highest.map_or(0, |n| {
+            (i64::from(n) * served.duration_ms / segments).min(served.duration_ms)
+        })
+    }
+
+    pub(crate) fn delivered_bytes(&self) -> i64 {
+        self.live.lock().expect("plex session").delivered_bytes
+    }
+
+    /// The control fence: a sequence below the one this client instance
+    /// already sent is stale.
+    pub(crate) fn fence(&self, client_instance_id: &str, sequence: u64) -> bool {
+        let mut live = self.live.lock().expect("plex session");
+        if let Some((instance, last)) = &live.control {
+            if instance == client_instance_id && sequence < *last {
+                return false;
+            }
+        }
+        live.control = Some((client_instance_id.to_owned(), sequence));
+        true
+    }
+
+    /// One renewal (playback §3 "Renew"): the import and its link are read
+    /// again, the authority is proven again, and the lease moves only under
+    /// it. `Err` names why the session must end.
+    pub(crate) async fn renew(&self, state: &AppState) -> Result<(), &'static str> {
+        let refused = |live: &Mutex<Live>| {
+            live.lock().expect("plex session").refused = true;
+            Err("revoked")
+        };
+        // The sealed token is re-resolved: an import that is gone, or whose
+        // linking account unlinked, no longer plays.
+        let linked = match state.store.plex_import(self.import_id).await {
+            Ok(Some(record)) => {
+                state
+                    .sharing
+                    .key
+                    .open_plex(
+                        plurx_core::secrets::PlexSecret::ServerToken {
+                            import: self.import_id,
+                            client_identifier: &record.client_identifier,
+                        },
+                        &record.token,
+                    )
+                    .is_ok()
+                    && matches!(
+                        state.store.get_plex_account(self.linked_user_id).await,
+                        Ok(Some(_))
+                    )
+            }
+            Ok(None) => false,
+            Err(_) => return self.transient(),
+        };
+        if !linked {
+            return refused(&self.live);
+        }
+        let authority = match state
+            .store
+            .prepare_plex_session_authority(self.intent.clone())
+            .await
+        {
+            Ok(Some(authority)) => authority,
+            Ok(None) => return refused(&self.live),
+            Err(_) => return self.transient(),
+        };
+        let members = match PlexReader::plex_members(state).await {
+            Ok(members) => members,
+            Err(_) => return self.transient(),
+        };
+        let owner = self.owner();
+        let lease = owner.now_ms + LEASE_MS;
+        match state
+            .store
+            .renew_plex_session(
+                &authority,
+                &PlexSessionRenewal {
+                    owner,
+                    lease_expires_at_ms: lease,
+                },
+                members.as_ref(),
+            )
+            .await
+        {
+            Ok(PlexSessionWrite::Written) => {
+                let mut live = self.live.lock().expect("plex session");
+                live.lease_expires_at_ms = live.lease_expires_at_ms.max(lease);
+                Ok(())
+            }
+            Ok(PlexSessionWrite::Refused) => refused(&self.live),
+            Ok(PlexSessionWrite::Unsupported) | Err(_) => self.transient(),
+        }
+    }
+
+    /// A renewal that could not be decided: the session goes on until its
+    /// lease runs out.
+    fn transient(&self) -> Result<(), &'static str> {
+        if self.lease_expires_at_ms() <= clock_ms() {
+            Err("revoked")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The viewer's progress on Plex's timeline, which keeps the transcode
+    /// alive (F11). A failed report changes nothing.
+    async fn report(&self) {
+        let Some(served) = self.served() else {
+            return;
+        };
+        if let Err(error) = self
+            .client
+            .timeline(
+                &self.token,
+                &self.wire,
+                &self.rating_key,
+                TimelineState::Playing,
+                self.position_ms(),
+                served.duration_ms,
+            )
+            .await
+        {
+            tracing::debug!(target: "plurx::sharing", incarnation = %self.incarnation, %error,
+                "Plex timeline report failed");
+        }
+    }
+
+    /// D2 on an owned server: a forwarded viewer that Plex classified `lan`
+    /// would be playing as local. `None` while Plex has not listed it yet.
+    async fn classified_local(&self) -> Option<bool> {
+        let location = self
+            .client
+            .session_location(&self.token, &self.wire)
+            .await
+            .ok()??;
+        Some(location.location.as_deref() == Some("lan"))
+    }
+
+    /// End: retire the route, stop Plex with backoff until it settles, and
+    /// settle the row (playback §4 "End and sweep").
+    async fn finish(&self, state: &AppState) {
+        let reason = self
+            .live
+            .lock()
+            .expect("plex session")
+            .ending
+            .unwrap_or("deleted");
+        self.retire(state, reason).await;
+        let position = self.served().map(|served| LastPosition {
+            rating_key: self.rating_key.clone(),
+            time_ms: self.position_ms(),
+            duration_ms: served.duration_ms,
+        });
+        let lease = self.lease_expires_at_ms();
+        let mut attempt = 0;
+        let settlement = loop {
+            match end_once(
+                &self.client,
+                &self.token,
+                &self.wire,
+                position.as_ref(),
+                attempt,
+                clock_ms(),
+                lease,
+            )
+            .await
+            {
+                EndAttempt::Settled(settlement) => break settlement,
+                EndAttempt::Retry(after) => {
+                    attempt = attempt.saturating_add(1);
+                    tokio::time::sleep(after).await;
+                }
+            }
+        };
+        let members = PlexReader::plex_members(state).await.ok().flatten();
+        settle(state, self.incarnation, settlement, members.as_ref()).await;
+        self.phase.send_replace(EndPhase::Settled);
+        state.sharing.plex_sessions.remove(self.session_id);
+    }
+
+    /// End the route so nothing more is served. Retried briefly; a route
+    /// another owner now holds is not this session's to end.
+    async fn retire(&self, state: &AppState, reason: &'static str) {
+        for attempt in 0..5u32 {
+            let members = PlexReader::plex_members(state).await.ok().flatten();
+            match state
+                .store
+                .retire_plex_session(&self.owner(), reason, members.as_ref())
+                .await
+            {
+                Ok(PlexSessionWrite::Written | PlexSessionWrite::Refused) => break,
+                Ok(PlexSessionWrite::Unsupported) | Err(_) => {
+                    tokio::time::sleep(super::end::backoff(attempt)).await;
+                }
+            }
+        }
+        self.phase.send_if_modified(|phase| {
+            let moved = *phase < EndPhase::Retired;
+            if moved {
+                *phase = EndPhase::Retired;
+            }
+            moved
+        });
+    }
+}
+
+/// Settle a row, retried briefly; the sweep settles what this cannot.
+pub(crate) async fn settle(
+    state: &AppState,
+    incarnation: Uuid,
+    settlement: Settlement,
+    members: Option<&plurx_core::plex_source::PlexSourceMembers>,
+) {
+    for attempt in 0..3u32 {
+        match state
+            .store
+            .settle_plex_session(
+                incarnation,
+                PlexEndSettled::from(settlement),
+                clock_ms(),
+                members,
+            )
+            .await
+        {
+            Ok(PlexSessionWrite::Written) => {
+                tracing::info!(target: "plurx::sharing", %incarnation,
+                    settled = settlement.as_str(), "Plex session ended");
+                return;
+            }
+            Ok(PlexSessionWrite::Refused) => return,
+            Ok(PlexSessionWrite::Unsupported) | Err(_) => {
+                tokio::time::sleep(super::end::backoff(attempt)).await;
+            }
+        }
+    }
+}
+
+/// The session's actor: renew and report until it ends, then End.
+async fn run(state: AppState, session: Arc<PlexSession>) {
+    let check_d2 = session.owned_server && session.viewer.forwarded().is_some();
+    let mut d2_attempts = 0;
+    loop {
+        tokio::select! {
+            () = session.ending.cancelled() => break,
+            () = tokio::time::sleep(RENEW_EVERY) => {}
+        }
+        if let Err(reason) = session.renew(&state).await {
+            session.request_end(reason);
+            break;
+        }
+        session.report().await;
+        if check_d2 && d2_attempts < D2_ATTEMPTS {
+            d2_attempts += 1;
+            match session.classified_local().await {
+                Some(true) => {
+                    tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
+                        reason = "plex_forwarded_viewer_classified_lan",
+                        "Plex classified a forwarded viewer as local; stopping the session");
+                    session.request_end("revoked");
+                    break;
+                }
+                Some(false) => d2_attempts = D2_ATTEMPTS,
+                None => {}
+            }
+        }
+    }
+    session.finish(&state).await;
+}
+
+/// The Plex sessions this node owns, keyed by their bearer session id.
+#[derive(Default)]
+pub(crate) struct PlexSessions {
+    sessions: Mutex<HashMap<Uuid, Arc<PlexSession>>>,
+}
+
+impl PlexSessions {
+    fn insert(&self, session: Arc<PlexSession>) {
+        self.sessions
+            .lock()
+            .expect("plex sessions")
+            .insert(session.session_id, session);
+    }
+
+    fn remove(&self, session_id: Uuid) {
+        self.sessions
+            .lock()
+            .expect("plex sessions")
+            .remove(&session_id);
+    }
+
+    pub(crate) fn get(&self, session_id: Uuid) -> Option<Arc<PlexSession>> {
+        self.sessions
+            .lock()
+            .expect("plex sessions")
+            .get(&session_id)
+            .cloned()
+    }
+
+    /// Whether a live actor on this node owns `incarnation`.
+    pub(crate) fn owns(&self, incarnation: Uuid) -> bool {
+        self.sessions
+            .lock()
+            .expect("plex sessions")
+            .values()
+            .any(|s| s.incarnation == incarnation)
+    }
+
+    fn end_where(&self, reason: &'static str, which: impl Fn(&PlexSession) -> bool) {
+        let ending: Vec<_> = self
+            .sessions
+            .lock()
+            .expect("plex sessions")
+            .values()
+            .filter(|s| which(s))
+            .cloned()
+            .collect();
+        for session in ending {
+            session.request_end(reason);
+        }
+    }
+
+    /// Unlink or user delete: the user's own playback, and every playback
+    /// of the imports their link made.
+    pub(crate) fn end_for_user(&self, user_id: i64) {
+        self.end_where("revoked", |s| {
+            s.user_id() == user_id || s.linked_user_id == user_id
+        });
+    }
+
+    /// Import disable.
+    pub(crate) fn end_for_import(&self, import_id: Uuid) {
+        self.end_where("revoked", |s| s.import_id == import_id);
+    }
+
+    /// An assignment change: every playback of `import_id` whose viewer is
+    /// no longer assigned its library.
+    pub(crate) fn end_unassigned(&self, import_id: Uuid, assignments: &[Assignment]) {
+        self.end_where("revoked", |s| {
+            s.import_id == import_id
+                && !assignments.iter().any(|a| {
+                    a.user_id == s.user_id() && a.library_id == s.intent.recipe.reference.library_id
+                })
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part() -> PlayablePart {
+        PlayablePart {
+            rating_key: "1".into(),
+            media_index: 0,
+            part_index: 0,
+            part_key: "/library/parts/1/1796338873/file.mkv".into(),
+            source_height: Some(2160),
+            video_codec: Some("hevc".into()),
+            audio: [(1, 2)].into(),
+            subtitles: [(2, 9)].into(),
+        }
+    }
+
+    #[test]
+    fn a_start_request_becomes_a_plex_proposal() {
+        let mut request = CreateSession {
+            height: Some(720),
+            audio: Some(1),
+            ..Default::default()
+        };
+        let p = propose(&request, &part()).expect("proposal");
+        assert_eq!((p.params.max_width, p.params.max_height), (1280, 720));
+        assert_eq!(p.params.max_video_bitrate_kbps, 4_000);
+        assert_eq!(p.params.audio_stream_id, Some(2));
+        assert_eq!(p.params.subtitles, SubtitleChoice::None);
+        assert!(!p.params.direct_stream, "HEVC is transcoded");
+        assert!(!p.quality_auto);
+
+        // Any selected subtitle is burned, from either field.
+        request.subtitle_burn = Some(2);
+        assert_eq!(
+            propose(&request, &part()).expect("burn").params.subtitles,
+            SubtitleChoice::Burn(9)
+        );
+        request.subtitle_burn = None;
+        request.subtitle = Some(2);
+        assert_eq!(
+            propose(&request, &part())
+                .expect("subtitle")
+                .params
+                .subtitles,
+            SubtitleChoice::Burn(9)
+        );
+        // A native track cannot be reported as burned: refused, not dropped.
+        request.native_subtitles = Some(true);
+        assert!(propose(&request, &part()).is_err());
+        request.native_subtitles = None;
+
+        // Unknown tracks are refused.
+        request.audio = Some(7);
+        assert!(propose(&request, &part()).is_err());
+        request.audio = None;
+        request.subtitle = Some(7);
+        assert!(propose(&request, &part()).is_err());
+        request.subtitle = None;
+
+        // H.264 at or below the rung copies its video.
+        let mut h264 = part();
+        h264.video_codec = Some("h264".into());
+        h264.source_height = Some(480);
+        request.height = None;
+        let p = propose(&request, &h264).expect("source height");
+        assert_eq!((p.params.max_width, p.params.max_height), (854, 480));
+        assert!(p.params.direct_stream);
+        assert!(p.quality_auto);
+
+        request.presentation = Some("direct".into());
+        assert!(propose(&request, &part()).is_err(), "direct play is T3b-3");
+    }
+
+    #[test]
+    fn plex_playback_ids_are_private_and_stable() {
+        let a = plex_playback_id(7, "player-1");
+        assert_eq!(a, plex_playback_id(7, "player-1"));
+        assert_ne!(a, plex_playback_id(8, "player-1"));
+        assert!(a.starts_with("plex-") && a.len() <= 128);
+    }
+}
+
+#[cfg(test)]
+mod flow_tests;

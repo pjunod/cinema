@@ -462,7 +462,7 @@ subtitles become WebVTT and image subtitles are burned by Plex.
 
 ## 10. Failures
 
-Typed reasons mapped to the existing availability states plus a `reason`:
+Typed reasons mapped to the existing availability states plus a `reason`. On the shared playback wire a reason is answered as `sharing_<reason>`; the remote refusal is 422, not 403 (PLAYBACK §4):
 
 | Reason | Detected by | Viewer sees |
 |---|---|---|

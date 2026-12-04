@@ -4813,6 +4813,17 @@ authority: decisions validate the current import and exact revision before
 dialling the pinned Source. Missing keys, revoked scope and unavailable
 Sources refuse delivery. Shared Start dispatches through B's receiver owner.
 
+A Start for a Plex import plays through Plex's transcoder instead
+([PLEX-SOURCE-CONNECTOR-API.md](features/PLEX-SOURCE-CONNECTOR-API.md#playback)):
+the same envelope and session routes, HLS only. Its refusals are `409
+sharing_plex_viewer_link_required` (a shared server and a viewer who is not
+the linked account), `409 sharing_plex_viewer_address_unverified` (the viewer's
+address cannot be established), `422 sharing_plex_remote_not_allowed` (the
+server refuses playback away from its home network), `422
+sharing_plex_subtitle_unsupported` (a native subtitle track; Plex subtitles are
+burned), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
+sharing_start_capacity` and `503 sharing_start_unavailable`.
+
 Shared Start reads `x-plurx-startup-remaining-ms`. B forwards it only to peers
 advertising `start_budget_v1`; one ingress clock bounds discovery and answer
 waits. Typed 503 `startup_timeout` or `media_session_overloaded`, with

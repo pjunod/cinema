@@ -83,6 +83,8 @@ pub(crate) struct SharingManager {
     catalogue_cache: Mutex<CatalogueCache>,
     /// Plex transport state: the chosen connection per Plex import.
     pub(crate) plex: crate::plex_source::reader::PlexConnections,
+    /// The Plex playback sessions this node owns.
+    pub(crate) plex_sessions: crate::plex_source::playback::PlexSessions,
     scope_control: Arc<tokio::sync::Semaphore>,
     wake: SharingWake,
     pub(crate) receiver_recovery: Mutex<ReceiverRecoveryStatus>,
@@ -524,6 +526,7 @@ impl SharingManager {
             catalogue_admission: Arc::new(CatalogueAdmission::default()),
             catalogue_cache: Mutex::new(CatalogueCache::default()),
             plex: Default::default(),
+            plex_sessions: Default::default(),
             scope_control: Arc::new(tokio::sync::Semaphore::new(32)),
             wake: SharingWake::default(),
             receiver_recovery: Mutex::new(ReceiverRecoveryStatus::default()),
