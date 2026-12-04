@@ -6574,14 +6574,20 @@ pub async fn stop_producer(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    stop_producer_here(&state).map(Json)
+}
+
+/// Stop this node's pre-transcode pass: the local half of
+/// [`stop_producer`] and of the forwarded Activity control.
+pub(crate) fn stop_producer_here(state: &AppState) -> Result<serde_json::Value, ApiError> {
     if !state.jobs.stop_producing() {
         return Err(ApiError::NotFound("producer"));
     }
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "ok": true,
         "note": "stopping: a pre-transcode finishes its current title first; \
                  an output preparation on this node is cancelled now"
-    })))
+    }))
 }
 
 /// DELETE /api/v1/activity/retained/:nonce (admin) — stop retaining one

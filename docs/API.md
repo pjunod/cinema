@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-04, plurx has 472 routes declared by the ordinary listener's
+As of 2026-12-04, plurx has 473 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 472 routes across the registered routers.
+plurx has 473 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -536,6 +536,7 @@ of never storing it.
 | POST | `/api/v1/activity/retained/release` | admin | Body `{node_id, nonce}`. `DELETE /activity/retained/{nonce}` on the named node |
 | POST | `/api/v1/activity/offline/stop` | admin | Body `{node_id, id}`. `DELETE /activity/offline/{id}` on the named node |
 | POST | `/api/v1/activity/producer/skip` | admin | Optional body `{node_id}`. Abandons the title the pre-transcode pass is on (its job is cancelled) and moves on to the next; 404 when no title is in progress |
+| POST | `/api/v1/activity/producer/stop` | admin | Optional body `{node_id}`. `DELETE /activity/producer` on the named node: its pre-transcode pass stops after the current title and an output preparation it runs is cancelled; 404 when that node's pass is not running |
 
 Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
 
@@ -1044,6 +1045,8 @@ away.
 A copy or encoded output preparation is different: Stop **cancels** the job
 running on the node that answers the request. It does not reach a preparation
 running on a peer, and the next play of that title may queue it again.
+`POST /api/v1/activity/producer/stop` with `{node_id}` does the same on the
+named node, so a peer's pass is stopped where it runs.
 `POST /api/v1/activity/producer/skip` abandons only the current title (an
 encode ends at once and its job is cancelled) and the pass continues.
 
@@ -4529,7 +4532,7 @@ streaming, and refuses a response signed for the wrong node or nonce.
 |---|---|---|---|
 | GET | `/_internal/v1/activity-snapshot` | — (signed exact member read) | Bounded node-local delivery and Source processed-work snapshot. Includes committed learners. The response is signed by the owner; an older node without this exact exchange appears as an unavailable Activity peer during the coordinated upgrade |
 | POST | `/_internal/v1/activity-source-processed-stop` | 256 B (signed exact member request) | Stops one exact Source processed operation or retained B processed successor on the named member and waits for its owner settlement or confirmed Source End. Body binds `node_id` and one-way `stop_id`; signed empty 204 means settled, 404 absent, 503 unresolved. No household credential crosses this route |
-| POST | `/_internal/v1/activity-control` | 1 KiB (signed exact member request) | Runs one admin Activity control on the named member: `{node_id, control: {action: stop_stream|stop_process|release_retained|stop_offline|skip_producer, …}}`. Answers a signed 200 carrying `{status, code, message, body}` so the ingress relays the member's own outcome. No household credential crosses this route |
+| POST | `/_internal/v1/activity-control` | 1 KiB (signed exact member request) | Runs one admin Activity control on the named member: `{node_id, control: {action: stop_stream|stop_process|release_retained|stop_offline|skip_producer|stop_producer, …}}`. Answers a signed 200 carrying `{status, code, message, body}` so the ingress relays the member's own outcome. No household credential crosses this route |
 | POST | `/_internal/v1/activity-intake` | 1 KiB (signed exact member request) | `{node_id, accepting}`: the named member enters or leaves maintenance itself. Same signed answer shape as `activity-control` |
 | POST | `/_internal/v1/activity-starts` | — (signed exact request) | This node's own page of start-attempt rows for the fleet `activity/starts` read; response is signed by the node |
 | GET | `/_internal/v1/clock` | — (empty exact request) | Signed `{node_id, received_unix_ms, sent_unix_ms}` for four-timestamp clock observation. Any exact committed member, including a learner; unchanged 30 s auth window. The prober captures the exact signed request timestamp and bounded-body receipt before verifying the response; 1 KiB response budget and 2 s peer deadline. The route itself only measures; since 2026-10-04 (#793) the observations it supplies feed the cluster clock guard, which refuses takeover, the expired-session scan, membership changes and readiness only while the Developer switch `cluster.clock_guard_enforced` is on (default off; see OPERATIONS.md). |

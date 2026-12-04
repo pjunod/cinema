@@ -6439,6 +6439,12 @@ impl JobManager {
         true
     }
 
+    /// Whether [`Self::stop_producing`] has asked the running pass to stop.
+    #[cfg(test)]
+    pub(crate) fn producer_stop_requested(&self) -> bool {
+        self.stop_producing.load(Ordering::Relaxed)
+    }
+
     /// Activity's Skip: abandon the title the pass is encoding or preparing
     /// now and go on to the next one. Unlike [`Self::stop_producing`] this
     /// does not wait for the title: its partial output is discarded and its

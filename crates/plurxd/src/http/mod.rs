@@ -697,6 +697,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/retained/release"
         | "/api/v1/activity/offline/stop"
         | "/api/v1/activity/producer/skip"
+        | "/api/v1/activity/producer/stop"
         | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
@@ -2191,6 +2192,10 @@ pub fn router(state: AppState) -> Router {
             post(activity_controls::skip_producer),
         )
         .route(
+            "/activity/producer/stop",
+            post(activity_controls::stop_producer),
+        )
+        .route(
             "/cluster/nodes/{node_id}/intake",
             post(activity_controls::set_intake),
         )
@@ -2937,6 +2942,7 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
                 | "/api/v1/activity/retained/release"
                 | "/api/v1/activity/offline/stop"
                 | "/api/v1/activity/producer/skip"
+                | "/api/v1/activity/producer/stop"
         )
     {
         return true;

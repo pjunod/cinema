@@ -1,6 +1,6 @@
 //! Activity controls (activity redesign): stop any row the Activity page
-//! lists on whichever node runs it, change a node's intake, and skip the
-//! title the pre-transcode pass is on.
+//! lists on whichever node runs it, change a node's intake, and stop the
+//! pre-transcode pass or skip the title it is on.
 //!
 //! Every control names the node it acts on. A control for this node runs
 //! here; one for another node is forwarded, signed, to that node, which runs
@@ -61,6 +61,7 @@ pub(crate) enum Control {
     ReleaseRetained { nonce: String },
     StopOffline { id: String },
     SkipProducer,
+    StopProducer,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -141,11 +142,28 @@ pub(crate) struct OfflineStopBody {
     id: String,
 }
 
+/// The optional body of the producer controls (skip, stop).
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ProducerSkipBody {
+pub(crate) struct ProducerBody {
     #[serde(default)]
     node_id: Option<String>,
+}
+
+impl ProducerBody {
+    /// An empty or blank body names this node.
+    fn parse(body: &[u8]) -> Result<Self, ApiError> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self::default());
+        }
+        serde_json::from_slice(body).map_err(|error| {
+            ApiError::typed(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                format!("The request body is not valid: {error}."),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,18 +242,22 @@ pub(crate) async fn skip_producer(
     State(state): State<AppState>,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let body: ProducerSkipBody = if body.iter().all(u8::is_ascii_whitespace) {
-        ProducerSkipBody::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|error| {
-            ApiError::typed(
-                StatusCode::BAD_REQUEST,
-                "bad_request",
-                format!("The request body is not valid: {error}."),
-            )
-        })?
-    };
+    let body = ProducerBody::parse(&body)?;
     run(&state, body.node_id.as_deref(), Control::SkipProducer)
+        .await
+        .map(Json)
+}
+
+/// POST /api/v1/activity/producer/stop (admin). `DELETE /activity/producer`
+/// on the named node: its pre-transcode pass stops after the current title.
+/// The body is optional; an empty one stops this node's pass.
+pub(crate) async fn stop_producer(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let body = ProducerBody::parse(&body)?;
+    run(&state, body.node_id.as_deref(), Control::StopProducer)
         .await
         .map(Json)
 }
@@ -306,6 +328,7 @@ async fn run_here(state: &AppState, control: Control) -> Result<Value, ApiError>
                 Err(ApiError::NotFound("pre-transcode title"))
             }
         }
+        Control::StopProducer => super::system::stop_producer_here(state),
     };
     result.map_err(plain)
 }

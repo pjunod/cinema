@@ -260,6 +260,68 @@ async fn skip_reaches_the_title_in_progress_and_only_that_title() {
 }
 
 #[tokio::test]
+async fn stop_pass_reaches_the_node_that_runs_it() {
+    let (app, state) = crate::http::tests::test_app_with_state();
+    let admin = admin_token(&state).await;
+    let (status, reply) = post(
+        &app,
+        &admin,
+        "/api/v1/activity/producer/stop",
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "nothing to stop: {reply}");
+    assert!(!state.jobs.producer_stop_requested());
+
+    // Another node's pass is that node's to stop: the ingress only carries
+    // the control there, and refuses a node that is not a member.
+    let (status, reply) = post(
+        &app,
+        &admin,
+        "/api/v1/activity/producer/stop",
+        serde_json::json!({"node_id": "no-such-node"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    assert_eq!(reply["code"], "node_not_found");
+
+    let title = state
+        .jobs
+        .set_producing_for_test(Some(crate::state::ProducingNow {
+            title: "A Film".to_owned(),
+            reason: "in_progress".to_owned(),
+            index: 1,
+            total: 12,
+        }))
+        .await
+        .expect("a title token");
+    let (status, reply) = post(
+        &app,
+        &admin,
+        "/api/v1/activity/producer/stop",
+        serde_json::json!({"node_id": state.node_id}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(state.jobs.producer_stop_requested());
+    assert!(
+        !title.is_cancelled(),
+        "a stop lets the current title finish; only skip abandons it"
+    );
+    state.jobs.set_producing_for_test(None).await;
+
+    let wire = serde_json::to_value(ControlRequest {
+        node_id: "node-b".to_owned(),
+        control: Control::StopProducer,
+    })
+    .expect("encode");
+    assert_eq!(
+        wire,
+        serde_json::json!({"node_id": "node-b", "control": {"action": "stop_producer"}})
+    );
+}
+
+#[tokio::test]
 async fn controls_are_admin_only() {
     let (app, state) = crate::http::tests::test_app_with_state();
     let user = state
@@ -291,6 +353,7 @@ async fn controls_are_admin_only() {
             serde_json::json!({"id": "x"}),
         ),
         ("/api/v1/activity/producer/skip", serde_json::json!({})),
+        ("/api/v1/activity/producer/stop", serde_json::json!({})),
         (
             "/api/v1/cluster/nodes/test-node/intake",
             serde_json::json!({"accepting": true}),
