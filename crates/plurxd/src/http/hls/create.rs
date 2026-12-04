@@ -2038,6 +2038,7 @@ impl CreateSession {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -4145,6 +4146,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
     } else {
         None
     };
+    let reported_known_peak = crate::hdr10plus_copy_serving::display_peak_known(body.caps.as_ref());
     let mut request = body.into_request(file_id, height);
     request.audio_claim = audio_claim
         .clone()
@@ -4185,6 +4187,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // retry of the same body recover the same session no matter which binary
     // answers it. Only after it is taken does the server's reconciliation
     // apply to the request that will actually be built.
+    // The public claim follows the reported peak, independent of rescans and
+    // the worker recipe's eventual grade. A changed peak needs a fresh ID.
+    request.hdr10plus_known_peak = reported_known_peak;
     let fingerprint = match muxed_audio_intent.as_ref() {
         Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
             principal,
@@ -4206,6 +4211,21 @@ async fn resolve_plan_for_principal_with_local_evidence(
             Some(plurx_core::transcode::dv_processing::DvDestination::Profile81);
         request.hdr10 = true;
     }
+    request.hdr10plus_known_peak = reported_known_peak
+        && source.is_some_and(crate::hdr10plus_copy_serving::eligible)
+        && request
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .is_none()
+        && match request.kind {
+            crate::transcode::SessionKind::Copy { .. } => {
+                crate::hdr10plus_copy_serving::wants_generated_for(&request.kind, None)
+            }
+            crate::transcode::SessionKind::Transcode { .. } => {
+                request.hdr10 && request.dv_processing_destination.is_none()
+            }
+        };
     // Described after plan review, so the grade and route are the ones this
     // start will actually run.
     if accepted_processed.is_some()
@@ -10202,6 +10222,7 @@ mod funded_origin_response_tests {
                 block_budget_secs: None,
                 transport: None,
                 accepted_processed_ask: None,
+                hdr10plus_known_peak: false,
             },
         }
     }

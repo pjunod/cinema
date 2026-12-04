@@ -4550,6 +4550,7 @@ async fn shipped_shape_primes_an_admitted_candidate() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -6275,6 +6276,55 @@ fn planning_binding_versions_capacity_without_mutating_recipe_or_raw_settings() 
     );
     assert_eq!(snapshot.file.id, staged_source_file().id);
     assert!(snapshot.settings.is_empty());
+}
+
+#[tokio::test]
+async fn original_copy_keeps_the_accepted_hdr10plus_peak_across_worker_handoff() {
+    let source = dolby_vision_p7_file();
+    let state = resolver_state();
+    let mut fingerprints = Vec::new();
+    for peak in [None, Some(1000)] {
+        let mut caps = caps_v2(
+            r#"{"v":2,"video":[{"codec":"hevc","profiles":["main10"],"present":["pq"]}],
+                "audio":["aac","eac3"],"containers":["mp4"],"transports":["hls"],
+                "display":{"hdr":true}}"#,
+        );
+        caps.display.as_mut().expect("display").max_nits = peak;
+        let resolved = resolve_plan(
+            PlanInputs {
+                snapshot: None,
+                state: &state,
+                user_id: 7,
+                file_id: source.id,
+                source: Some(&source),
+                network_prior: None,
+                network_identity: None,
+                incumbent_receipt: None,
+            },
+            None,
+            CreateSession {
+                playback_id: "original-copy-hdr10plus-peak".into(),
+                caps: Some(caps),
+                copy: Some(true),
+                quality_auto: Some(false),
+                ..bare_create()
+            },
+        )
+        .await
+        .expect("Original copy plan");
+        fingerprints.push(resolved.intent_fingerprint);
+        assert!(resolved.request.candidate_context.is_none());
+        let wire = serde_json::to_value(&resolved.request).expect("worker recipe");
+        assert_eq!(wire.get("hdr10plus_known_peak").is_some(), peak.is_some());
+        let worker = serde_json::from_value(wire).expect("worker accepts the recipe");
+        for request in [&resolved.request, &worker] {
+            assert_eq!(
+                crate::hdr10plus_copy_serving::wants_generated(request),
+                peak.is_none()
+            );
+        }
+    }
+    assert_ne!(fingerprints[0], fingerprints[1]);
 }
 
 /// A viewer on Original has no Auto candidate. Its converted Profile 7 copy
