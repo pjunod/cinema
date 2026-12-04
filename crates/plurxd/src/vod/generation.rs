@@ -1897,6 +1897,14 @@ async fn run_generation(
         identity,
         start_entry: at,
         policy: rendition.policy,
+        parser_input_bytes: match (&rendition.index, rendition.recipe.encoding.as_ref()) {
+            (None, Some(encoding)) => plurx_core::vod_generation::encoded_parser_input_bytes(
+                &rendition.plan,
+                encoding.plan.options().video_bitrate_kbps,
+                encoding.plan.options().audio_bitrate_kbps,
+            ),
+            _ => plurx_core::vod_generation::copy_parser_input_bytes(&rendition.plan),
+        },
         // The recipe's own answer, which is also the answer the index this
         // generation is matched against was built with — they share one
         // `CopyVideoOptions`, so they cannot disagree.

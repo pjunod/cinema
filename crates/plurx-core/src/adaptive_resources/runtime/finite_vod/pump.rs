@@ -557,6 +557,8 @@ impl SoftwarePump {
             retain_hevc_parameter_sets: false,
             start_entry: self.plan.start_entry,
             policy: self.plan.policy,
+            // The finite reader is bounded by its explicit partition.
+            parser_input_bytes: self.plan.memory.reader.buffer_bytes,
         };
         // Replay precisely the actual init; the bounded initial reader has not
         // consumed the first fragment. No reopened source or reconstructed init.

@@ -16,6 +16,10 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// Encoded fixtures are unrated lavfi encodes, not VBV recipes; their
+    /// pipes are far below this. Derivation is tested in `parser_input`.
+    const ENCODED_FIXTURE_PARSER_INPUT_BYTES: usize = 16 * 1024 * 1024;
+
     use plurx_core::domain::MediaFile;
     use plurx_core::segplan::{SourceIdentity, TrackDurations};
     use plurx_core::testfixtures::{self, pipe};
@@ -105,6 +109,7 @@ mod tests {
             identity,
             start_entry: 1,
             policy: CutPolicy::new(2, 2, 48_000_000, 15, 24),
+            parser_input_bytes: ENCODED_FIXTURE_PARSER_INPUT_BYTES,
             convert_dolby_vision: false,
             dv_refit: None,
             hdr10plus_copy: None,
@@ -249,6 +254,7 @@ mod tests {
                 .expect("authored identity"),
             start_entry: 0,
             policy: CutPolicy::new(2, 2, 48_000_000, 15, 24000),
+            parser_input_bytes: ENCODED_FIXTURE_PARSER_INPUT_BYTES,
             convert_dolby_vision: false,
             dv_refit: None,
             hdr10plus_copy: None,
@@ -380,6 +386,7 @@ mod tests {
             identity,
             start_entry: 0,
             policy: CutPolicy::new(2, 2, 48_000_000, 15, 24000),
+            parser_input_bytes: ENCODED_FIXTURE_PARSER_INPUT_BYTES,
             convert_dolby_vision: false,
             dv_refit: None,
             hdr10plus_copy: None,
@@ -1334,6 +1341,7 @@ mod tests {
             identity: film.identity.clone(),
             start_entry,
             policy: film.policy,
+            parser_input_bytes: copy_parser_input_bytes(&film.plan),
         }
     }
 
@@ -1826,6 +1834,7 @@ mod tests {
             identity,
             start_entry: 0,
             policy: film.policy,
+            parser_input_bytes: copy_parser_input_bytes(&film.plan),
         };
         let planned = film.plan.len() as u32;
         let sink = MemSink::default();

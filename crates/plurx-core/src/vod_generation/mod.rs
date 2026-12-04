@@ -49,6 +49,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 mod bounded;
 pub mod conversion;
 pub use bounded::GenerationMemoryLimits;
+pub mod parser_input;
+pub use parser_input::{copy_parser_input_bytes, encoded_parser_input_bytes};
 pub mod identity;
 
 /// Stable non-secret correlation for bearer session capabilities.
@@ -361,6 +363,11 @@ pub struct Generation {
     /// at or before this entry's start).
     pub start_entry: u32,
     pub policy: CutPolicy,
+    /// The ordinary parser's input bound: the largest init or `moof`+`mdat`
+    /// this generation's recipe can emit ([`copy_parser_input_bytes`],
+    /// [`encoded_parser_input_bytes`]). A declared unit beyond it is refused
+    /// at its header. A finite generation uses its explicit reader bounds.
+    pub parser_input_bytes: usize,
     /// Carry the source's HDR10+ metadata into this encoded generation's
     /// pictures. `None` for copy generations, which keep it in place.
     pub hdr10plus: Option<Hdr10PlusCarriage>,
@@ -472,7 +479,7 @@ where
     } else {
         (Vec::new(), Vec::new(), vec![0u8; READ_CHUNK])
     };
-    let mut reader = match bounded::Reader::new(memory_limits) {
+    let mut reader = match bounded::Reader::new(memory_limits, generation.parser_input_bytes) {
         Ok(reader) => reader,
         Err(error) => return Outcome::Failed(Failure::Stream(error.to_string())),
     };

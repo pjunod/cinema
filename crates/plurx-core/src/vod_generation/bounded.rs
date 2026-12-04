@@ -47,51 +47,71 @@ impl GenerationMemoryLimits {
         Ok(())
     }
 }
-// Emergency parser input limit on ordinary generation. Owned fragments,
-// serialized output and other producer state have separate lifetimes.
-const LEGACY_PARSER_INPUT_BYTES: usize = super::MEMORY_WARN_BYTES;
-
+/// The ordinary reader is bounded by its generation's derived parser input
+/// ([`super::parser_input`]). Owned fragments, serialized output and other
+/// producer state have separate lifetimes.
 pub(super) enum Reader {
-    Legacy(FragmentReader),
+    Legacy {
+        reader: FragmentReader,
+        input_bytes: usize,
+    },
     Bounded(BoundedFragmentReader),
 }
 impl Reader {
-    pub(super) fn new(limits: Option<GenerationMemoryLimits>) -> Result<Self, Fmp4Error> {
+    pub(super) fn new(
+        limits: Option<GenerationMemoryLimits>,
+        legacy_input_bytes: usize,
+    ) -> Result<Self, Fmp4Error> {
         match limits {
             Some(limits) => {
                 limits.validate()?;
                 Ok(Self::Bounded(BoundedFragmentReader::new(limits.reader)?))
             }
-            None => Ok(Self::Legacy(FragmentReader::new())),
+            None if legacy_input_bytes == 0 => Err(Fmp4Error::Unsupported(
+                "ordinary generation has no parser input bound".into(),
+            )),
+            None => Ok(Self::Legacy {
+                reader: FragmentReader::new(),
+                input_bytes: legacy_input_bytes,
+            }),
         }
     }
     pub(super) fn read_capacity(&self, buffer: usize) -> usize {
         match self {
-            Self::Legacy(r) => buffer.min(r.remaining_input_capacity(LEGACY_PARSER_INPUT_BYTES)),
+            Self::Legacy {
+                reader,
+                input_bytes,
+            } => buffer.min(reader.remaining_input_capacity(*input_bytes)),
             Self::Bounded(r) => buffer.min(r.remaining_capacity()),
         }
     }
     pub(super) fn push(&mut self, data: &[u8]) -> Result<(), Fmp4Error> {
         match self {
-            Self::Legacy(r) => r.try_push_with_input_limit(data, LEGACY_PARSER_INPUT_BYTES),
+            Self::Legacy {
+                reader,
+                input_bytes,
+            } => reader.try_push_with_input_limit(data, *input_bytes),
             Self::Bounded(r) => r.try_push(data),
         }
     }
     pub(super) fn next_unit(&mut self) -> Result<Option<Unit>, Fmp4Error> {
         match self {
-            Self::Legacy(r) => r.next_unit_with_input_limit(LEGACY_PARSER_INPUT_BYTES),
+            Self::Legacy {
+                reader,
+                input_bytes,
+            } => reader.next_unit_with_input_limit(*input_bytes),
             Self::Bounded(r) => r.next_unit(),
         }
     }
     pub(super) fn buffered(&self) -> usize {
         match self {
-            Self::Legacy(r) => r.buffered(),
+            Self::Legacy { reader: r, .. } => r.buffered(),
             Self::Bounded(r) => r.buffered(),
         }
     }
     pub(super) fn saw_trailer(&self) -> bool {
         match self {
-            Self::Legacy(r) => r.saw_trailer(),
+            Self::Legacy { reader: r, .. } => r.saw_trailer(),
             Self::Bounded(r) => r.saw_trailer(),
         }
     }
