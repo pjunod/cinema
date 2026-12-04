@@ -233,6 +233,7 @@ const SHARED_CONSTANT_SOURCES: &[(&str, &str)] = &[
     ("publication.rs", include_str!("publication.rs")),
     ("renditionplan.rs", include_str!("renditionplan.rs")),
     ("telemetry.rs", include_str!("telemetry.rs")),
+    ("tmdb_match.rs", include_str!("tmdb_match.rs")),
     (
         "timeline_annotations.rs",
         include_str!("timeline_annotations.rs"),

@@ -11,6 +11,7 @@ audit_paths = [
   ".ignore",
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   "Cargo.lock",
   "Cargo.toml",
   "Dockerfile",
@@ -517,6 +518,7 @@ paths = [
   "crates/plurx-core/src/content_analysis.rs",
   "crates/plurx-core/src/resource_limits.rs",
   "crates/plurx-core/src/resource_limits/admission.rs",
+  "crates/plurxd/tests/uncapped_node.rs",
   "crates/plurx-core/src/resource_history.rs",
   "crates/plurx-core/src/resource_observation.rs",
   "crates/plurx-core/src/resource_policy.rs",
@@ -996,7 +998,6 @@ paths = [
   "crates/plurxd/src/state/analysis_rate_tests.rs",
   "crates/plurxd/src/state/tests.rs",
   "crates/plurxd/src/admission.rs",
-  "crates/plurxd/src/node_memory.rs",
   "crates/plurxd/src/http/internal_activity.rs",
   "crates/plurxd/src/http/internal_media.rs",
   "crates/plurxd/src/http/transcode_copies.rs",
@@ -1737,7 +1738,7 @@ depends_on = ["server.api", "api.contract", "identity.access", "metadata.enrichm
 id = "android.client"
 title = "Native Android and Google TV clients"
 contract = "The Android clients preserve API models, TV focus, preferences, and Media3 playback policy."
-paths = ["clients/android/**", "scripts/android-profile-report", "tests/contracts/android-release-profile-evidence.schema.json"]
+paths = ["clients/android/**", "scripts/android-profile-report", "scripts/android-tv-feature-gate", "tests/contracts/android-release-profile-evidence.schema.json"]
 checks = ["android-jvm", "android-device", "player-input-fence", "playback-surface-fence", "operations-contract"]
 depends_on = ["server.api", "api.contract", "identity.access", "metadata.enrichment", "playback.pipeline", "offline.viewing"]
 
@@ -1750,6 +1751,7 @@ paths = [
   ".dockerignore",
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   "Dockerfile",
   "Dockerfile.pi",
   "Dockerfile.store-shard",
@@ -1871,6 +1873,7 @@ contract = "Every governed source file maps to a named point, every point maps t
 paths = [
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   ".gitignore",
   ".gitattributes",
   ".ignore",

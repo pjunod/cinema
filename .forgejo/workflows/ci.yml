@@ -1,0 +1,3113 @@
+name: ci
+
+# Full runtime sweep: manual dispatch only. Main pull requests use
+# main-fast-lane.yml after their one review; merging allocates no second
+# sweep and deployment remains explicit. A release tag does not start it:
+# release-tag.yml publishes a tag from the gate its release commit already
+# passed, without retesting it (Paul, 2026-11-25).
+on:
+  workflow_dispatch:
+    inputs:
+      measure_coverage:
+        type: boolean
+        description: Measure Rust coverage during a fresh full promotion qualification
+        required: false
+        default: false
+      coverage_main_sha:
+        type: string
+        description: "Exact landed commit for post-merge coverage on main"
+        required: false
+        default: ""
+      retained_units_sha256:
+        type: string
+        description: "Authenticated digest-addressed retained unit proof; no suite replay"
+        required: false
+        default: ""
+      retained_units_attachment_id:
+        type: string
+        description: "Private promotion PR evidence attachment ID"
+        required: false
+        default: ""
+      retained_units_attachment_uuid:
+        type: string
+        description: "Private promotion PR evidence attachment UUID"
+        required: false
+        default: ""
+      workspace_rust_evidence:
+        type: string
+        description: "Optional authenticated partial workspace test evidence descriptor"
+        required: false
+        default: ""
+      python_unit_evidence:
+        type: string
+        description: "Authenticated prior preflight and reviewed Python source coverage"
+        required: false
+        default: ""
+      predecessor_run:
+        type: string
+        description: "Earlier interrupted source gate identified in the live PR enrollment"
+        required: false
+        default: ""
+      promotion_pr:
+        type: string
+        description: "Optional open same-repo effort/integration promotion PR to main"
+        required: false
+        default: ""
+      promotion_head_sha:
+        type: string
+        description: "Immutable promotion head SHA; dispatch on that head branch"
+        required: false
+        default: ""
+      promotion_base_sha:
+        type: string
+        description: "Immutable current main SHA already merged into the promotion head"
+        required: false
+        default: ""
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  # Forgejo 16 coerces `pull_request.number || github.ref` to the boolean
+  # truth value of the expression, collapsing unrelated PRs into `ci-true`.
+  # `github.ref` is already stable for repeated events of one PR and distinct
+  # across PR, main, and tag refs, so it supplies the intended isolation
+  # without an expression-level fallback.
+  group: ci-${{ github.ref }}
+  # A final promotion candidate must survive a newer event long enough to
+  # retain a diagnostic result. Ordinary PRs and main pushes still supersede
+  # their older work. Workflow concurrency is
+  # evaluated before jobs, so this intentionally uses event context only.
+  cancel-in-progress: >-
+    ${{
+      (github.event_name == 'pull_request' &&
+        !(github.event.pull_request.base.ref == 'main' &&
+          (startsWith(github.event.pull_request.head.ref, 'effort/') ||
+            (startsWith(github.event.pull_request.head.ref, 'integration/') &&
+              endsWith(github.event.pull_request.head.ref, '-into-main') &&
+              github.event.pull_request.head.ref != 'integration/-into-main')))) ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    }}
+
+jobs:
+  # Resolve the PR diff once. Expensive jobs consume these outputs in parallel;
+  # pushes and tags deliberately enable every surface.
+  scope:
+    if: github.server_url != 'https://github.com'
+    name: validation scope
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    # Complete retained-evidence authentication exceeds the old two-minute budget.
+    # Use a literal bound instead of relying on expression-level fallback semantics.
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      apple: ${{ steps.scope.outputs.apple }}
+      desktop_macos: ${{ steps.scope.outputs.desktop_macos }}
+      android_jvm: ${{ steps.scope.outputs.android_jvm }}
+      android_device: ${{ steps.scope.outputs.android_device }}
+      web_layout: ${{ steps.scope.outputs.web_layout }}
+      release_build: ${{ steps.scope.outputs.release_build }}
+      container: ${{ steps.scope.outputs.container }}
+      mobile_version: ${{ steps.scope.outputs.mobile_version }}
+      hiqlite_spike: ${{ steps.scope.outputs.hiqlite_spike }}
+      cluster_auth: ${{ steps.scope.outputs.cluster_auth }}
+      docs_only: ${{ steps.scope.outputs.docs_only }}
+      qualification: ${{ steps.scope.outputs.qualification }}
+      execution_mode: ${{ steps.execution_mode.outputs.mode }}
+      store_shard_timeout: ${{ steps.execution_mode.outputs.store_shard_timeout }}
+      measure_coverage: ${{ steps.coverage.outputs.measure }}
+      rust_matrix: ${{ steps.execution_mode.outputs.rust_matrix }}
+      promotion_binding: ${{ steps.promotion.outputs.promotion_binding }}
+      promotion_pr: ${{ steps.promotion.outputs.promotion_pr }}
+      promotion_base_sha: ${{ steps.promotion.outputs.promotion_base_sha }}
+      retained_units: ${{ steps.retention.outputs.retained_units }}
+      retain_rust: ${{ steps.retention.outputs.retain_rust }}
+      retain_apple: ${{ steps.retention.outputs.retain_apple }}
+      retain_web_preflight: ${{ steps.retention.outputs.retain_web_preflight }}
+      retain_android_jvm: ${{ steps.retention.outputs.retain_android_jvm }}
+      retain_android_device: ${{ steps.retention.outputs.retain_android_device }}
+      retain_validation_units: ${{ steps.retention.outputs.retain_validation_units }}
+      retain_operations_units: ${{ steps.retention.outputs.retain_operations_units }}
+      retain_store_contract_units: ${{ steps.retention.outputs.retain_store_contract_units }}
+      retain_wal_units: ${{ steps.retention.outputs.retain_wal_units }}
+      retain_android_jvm_units: ${{ steps.retention.outputs.retain_android_jvm_units }}
+      retain_topology_units: ${{ steps.retention.outputs.retain_topology_units }}
+      retain_transport_units: ${{ steps.retention.outputs.retain_transport_units }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Bind the manual qualification to its actual promotion PR
+        id: promotion
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          (inputs.promotion_pr != '' || inputs.promotion_head_sha != '' ||
+           inputs.promotion_base_sha != '' || inputs.predecessor_run != '')
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLURX_PROMOTION_PR: ${{ inputs.promotion_pr }}
+          PLURX_PROMOTION_HEAD_SHA: ${{ inputs.promotion_head_sha }}
+          PLURX_PROMOTION_BASE_SHA: ${{ inputs.promotion_base_sha }}
+          PLURX_PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
+        run: python3 -m validation.qualification --bind-manual >> "$GITHUB_OUTPUT"
+      - name: Verify retained unit outcomes against this exact promotion
+        id: retention
+        if: inputs.retained_units_sha256 != '' || inputs.retained_units_attachment_id != '' || inputs.retained_units_attachment_uuid != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RETAINED_DIGEST: ${{ inputs.retained_units_sha256 }}
+          RETAINED_ATTACHMENT_ID: ${{ inputs.retained_units_attachment_id }}
+          RETAINED_ATTACHMENT_UUID: ${{ inputs.retained_units_attachment_uuid }}
+          PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+        run: >-
+          python3 -m validation.promotion_unit_retention
+          --digest "$RETAINED_DIGEST" --binding "$PROMOTION_BINDING"
+          --attachment-id "$RETAINED_ATTACHMENT_ID" --attachment-uuid "$RETAINED_ATTACHMENT_UUID"
+          >> "$GITHUB_OUTPUT"
+      - name: Select affected CI surfaces
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          VALIDATION_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+          PROMOTION_BASE_SHA: ${{ steps.promotion.outputs.promotion_base_sha }}
+        run: |
+          scope_event="$EVENT_NAME"
+          qualification=false
+          if [ -n "$PROMOTION_BINDING" ]; then
+            scope_event=effort_qualification
+            qualification=true
+            VALIDATION_BASE="$PROMOTION_BASE_SHA"
+          fi
+          if [ "$EVENT_NAME" = pull_request ] \
+            && [ "$BASE_REF" = main ]; then
+            case "$HEAD_REF" in
+              effort/*|integration/*-into-main)
+                scope_event=effort_qualification
+                qualification=true
+                ;;
+            esac
+          fi
+          python3 -m validation.ci_scope \
+            --event "$scope_event" --base "$VALIDATION_BASE" >> "$GITHUB_OUTPUT"
+          echo "qualification=$qualification" >> "$GITHUB_OUTPUT"
+      - name: Enroll a fresh full Rust coverage qualification
+        id: coverage
+        env:
+          REQUESTED: ${{ inputs.measure_coverage }}
+          COVERAGE_MAIN_SHA: ${{ inputs.coverage_main_sha }}
+          MAIN_RETAINED_EVIDENCE: ${{ inputs.python_unit_evidence }}${{ inputs.retained_units_attachment_id }}${{ inputs.retained_units_attachment_uuid }}
+          BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+          RETAINED_RUST: ${{ steps.retention.outputs.retain_rust }}
+          RETAINED_UNITS: ${{ inputs.retained_units_sha256 }}
+          WORKSPACE_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
+          PREDECESSOR: ${{ inputs.predecessor_run }}
+          RUST_REQUIRED: ${{ steps.scope.outputs.rust }}
+          CLUSTER_REQUIRED: ${{ steps.scope.outputs.cluster_auth }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUESTED" != true ]; then
+            echo 'measure=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$GITHUB_EVENT_NAME" != workflow_dispatch ] || [ "$RUST_REQUIRED" != true ] ||
+             [ "$CLUSTER_REQUIRED" != true ] ||
+             [ "$RETAINED_RUST" = true ] || [ -n "$RETAINED_UNITS$WORKSPACE_EVIDENCE$PREDECESSOR" ]; then
+            echo 'Coverage needs a fresh full Rust qualification.' >&2
+            exit 1
+          fi
+          if [ -n "$COVERAGE_MAIN_SHA" ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ] || [ "$COVERAGE_MAIN_SHA" != "$GITHUB_SHA" ] ||
+               [ -n "$BINDING$MAIN_RETAINED_EVIDENCE" ]; then
+              echo 'Post-merge coverage needs the exact dispatched main commit without retained evidence or a PR binding.' >&2
+              exit 1
+            fi
+          elif [ "$(jq -r '.schema' <<< "$BINDING")" != 1 ]; then
+            echo 'PR coverage needs an authenticated promotion PR, head and base.' >&2
+            exit 1
+          fi
+          echo 'measure=true' >> "$GITHUB_OUTPUT"
+      - name: Resolve the fail-safe execution rollout mode
+        id: execution_mode
+        env:
+          REQUESTED_MODE: ${{ vars.CI_EXECUTION_MODE || 'legacy' }}
+          RETAIN_STORE_UNITS: ${{ steps.retention.outputs.retain_store_contract_units }}
+          PROMOTION_BINDING: ${{ steps.promotion.outputs.promotion_binding }}
+          PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
+          MEASURE_COVERAGE: ${{ steps.coverage.outputs.measure }}
+          OFFICIAL_IMAGE: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.promotion_pr == '' && inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' && steps.scope.outputs.qualification != 'true' }}
+        run: |
+          set -euo pipefail
+          mode="$(scripts/ci-execution-mode resolve "$REQUESTED_MODE")"
+          if [ "$OFFICIAL_IMAGE" = true ]; then
+            mode=official-image
+          elif [ "$RETAIN_STORE_UNITS" != true ] && [ -z "$PREDECESSOR_RUN" ] &&
+               [ -n "$PROMOTION_BINDING" ]; then
+            binding_schema="$(python3 -c 'import json, os; print(json.loads(os.environ["PROMOTION_BINDING"])["schema"])')"
+            if [ "$binding_schema" = 1 ]; then
+              mode=promotion
+            fi
+          fi
+          if [ "$RETAIN_STORE_UNITS" = true ] && [ "$mode" != legacy ]; then
+            echo "Retained Store units require legacy mode; shards would replay them" >&2
+            exit 1
+          fi
+          # Export the deadline explicitly. Forgejo coerces &&/|| fallbacks
+          # to booleans instead of preserving their numeric values.
+          case "$mode" in
+            official-image|promotion) echo "store_shard_timeout=175" >> "$GITHUB_OUTPUT" ;;
+            *) echo "store_shard_timeout=40" >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+          if [ "$mode" = official-image ] && [ "$MEASURE_COVERAGE" != true ]; then
+            echo 'rust_matrix={"partition":["core","store","daemon"]}' >> "$GITHUB_OUTPUT"
+          else
+            # An empty include creates one job without a generated name suffix.
+            echo 'rust_matrix={"include":[{}]}' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # A broken version declaration must fail the aggregate gate without hiding
+  # the native test result. Run release hygiene beside preflight and the
+  # affected platform jobs rather than making it their prerequisite.
+  mobile_version:
+    name: mobile release version
+    needs: scope
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.mobile_version == 'true')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Build numbers are derived at build time (scripts/build-number), so
+      # there is no counter to compare against a merge target: the check is
+      # the checked-out tree's marketing versions and derived-number wiring.
+      - name: Check mobile release hygiene
+        run: python3 -m validation.mobile_versions
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  # The failure history says policy mistakes are both common and cheap to
+  # detect. Run the structural contracts before provisioning Rust, browsers,
+  # simulators, emulators, cross compilers, or Docker builds, and make every
+  # expensive fan-out job in this workflow depend on this result.
+  preflight:
+    if: github.server_url != 'https://github.com'
+    name: fast policy and contract preflight
+    needs: scope
+    # History and bounded TLC share this job; use high-cpu general workers.
+    runs-on: [self-hosted, Linux, X64, lab, general, high-cpu]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    # Match the fast lane's cold Python/history budget. Run 6887 spent over
+    # four minutes before units and was still progressing at the 10m cutoff.
+    # Keep all validation and receipt publication within a finite 30m limit.
+    timeout-minutes: 30
+    outputs:
+      root_ownership_retained: ${{ steps.python-continuation.outputs.root_ownership_retained }}
+      apple_native_retained: ${{ steps.python-continuation.outputs.apple_native_retained }}
+      apple_current_reader_required: ${{ steps.python-continuation.outputs.apple_current_reader_required }}
+      android_device_retained: ${{ steps.python-continuation.outputs.android_device_retained }}
+      topology_retained: ${{ steps.python-continuation.outputs.topology_retained }}
+      store_retained: ${{ steps.python-continuation.outputs.store_retained }}
+      hdr_rgb_retained: ${{ steps.python-continuation.outputs.hdr_rgb_retained }}
+      android_continuation_image: ${{ steps.python-continuation.outputs.android_continuation_image }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the ci image toolchain
+        run: bash scripts/ci-toolchain-check
+      - name: Audit corrective-history evidence
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLURX_PROMOTION_PR: ${{ inputs.promotion_pr }}
+          PLURX_PROMOTION_HEAD_SHA: ${{ inputs.promotion_head_sha }}
+          PLURX_PROMOTION_BASE_SHA: ${{ inputs.promotion_base_sha }}
+        run: make history-check
+      - name: Prepare authenticated Python test selection
+        id: python-continuation
+        if: inputs.python_unit_evidence != '' || inputs.predecessor_run != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
+          PYTHON_UNIT_EVIDENCE: ${{ inputs.python_unit_evidence }}
+          RETAIN_VALIDATION_UNITS: ${{ needs.scope.outputs.retain_validation_units }}
+          RETAIN_OPERATIONS_UNITS: ${{ needs.scope.outputs.retain_operations_units }}
+          RETAIN_WEB_PREFLIGHT: ${{ needs.scope.outputs.retain_web_preflight }}
+          PLURX_PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
+          PLURX_CONTINUATION_STORE_MODE: ${{ needs.scope.outputs.execution_mode }}
+        run: |
+          if [ -n "$PLURX_PREDECESSOR_RUN" ]; then
+            python3 -m validation.source_gate_repair prepare
+          else
+            python3 -m validation.native_python_execute prepare
+          fi
+      - name: Check validation catalog and contract unit tests
+        if: inputs.predecessor_run == ''
+        env:
+          RETAIN_VALIDATION_UNITS: ${{ needs.scope.outputs.retain_validation_units }}
+          PYTHON_SELECTION_SHA256: ${{ steps.python-continuation.outputs.selection_sha256 }}
+        run: |
+          make validation-lint
+          if [ "$RETAIN_VALIDATION_UNITS" = true ]; then
+            echo "Adopted authenticated complete validation unit discovery"
+          elif [ -n "$PYTHON_SELECTION_SHA256" ]; then
+            python3 -m validation.native_python_execute validation
+          else
+            python3 -m unittest discover -s tests/validation -p 'test_*.py'
+          fi
+      - name: Check formal protocol source mapping
+        id: formal-inputs
+        env:
+          PLURX_FORMAL_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          mkdir -p target/verification/durable-jobs target/verification/operation-progress target/verification/worker-refinement
+          if [ -n "$PLURX_FORMAL_BASE" ]; then
+            python3 scripts/check-formal check-mapping --package durable-jobs --affected-base "$PLURX_FORMAL_BASE" > target/verification/durable-jobs/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package operation-progress --affected-base "$PLURX_FORMAL_BASE" > target/verification/operation-progress/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package worker-refinement --affected-base "$PLURX_FORMAL_BASE" > target/verification/worker-refinement/ci-inputs.json
+          else
+            python3 scripts/check-formal check-mapping --package durable-jobs > target/verification/durable-jobs/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package operation-progress > target/verification/operation-progress/ci-inputs.json
+            python3 scripts/check-formal check-mapping --package worker-refinement > target/verification/worker-refinement/ci-inputs.json
+          fi
+          python3 -c 'import json, os; from pathlib import Path; base=Path("target/verification"); durable=json.loads((base/"durable-jobs/ci-inputs.json").read_text()); progress=json.loads((base/"operation-progress/ci-inputs.json").read_text()); worker=json.loads((base/"worker-refinement/ci-inputs.json").read_text()); assert all(type(item["affected"]) is bool for item in (durable, progress, worker)); out=open(os.environ["GITHUB_OUTPUT"], "a"); print("affected_durable=" + str(durable["affected"]).lower(), file=out); print("affected_progress=" + str(progress["affected"]).lower(), file=out); print("affected_worker_refinement=" + str(worker["affected"]).lower(), file=out); print("affected=" + str(durable["affected"] or progress["affected"] or worker["affected"]).lower(), file=out)'
+      - name: Provision the pinned formal toolchain
+        if: steps.formal-inputs.outputs.affected == 'true' && inputs.predecessor_run == ''
+        run: python3 scripts/bootstrap-formal-toolchain fetch --cache-dir target/formal-toolchain
+      - name: Complete the bounded formal smoke configuration
+        id: formal-smoke
+        if: steps.formal-inputs.outputs.affected_durable == 'true' && inputs.predecessor_run == ''
+        run: python3 scripts/check-formal smoke --package durable-jobs --cache-dir target/formal-toolchain
+      - name: Complete operation-progress formal smoke configurations
+        id: formal-progress-smoke
+        if: steps.formal-inputs.outputs.affected_progress == 'true' && inputs.predecessor_run == ''
+        run: python3 scripts/check-formal smoke --package operation-progress --cache-dir target/formal-toolchain
+      - name: Complete worker-refinement formal smoke configurations
+        id: formal-worker-refinement-smoke
+        if: steps.formal-inputs.outputs.affected_worker_refinement == 'true' && steps.python-continuation.outputs.formal_worker_refinement_retained != 'true'
+        run: python3 scripts/check-formal smoke --package worker-refinement --cache-dir target/formal-toolchain
+      - name: Preserve formal model receipts and counterexamples
+        if: always() && steps.formal-inputs.outcome != 'skipped'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: formal-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/verification/durable-jobs/
+            target/verification/operation-progress/
+            target/verification/worker-refinement/
+          if-no-files-found: error
+          retention-days: 90
+      - name: Provision checksummed public K08 oracle sources
+        run: |
+          set -eu
+          fixture="$RUNNER_TEMP/hiqlite-public-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          timeout 90s python3 scripts/provision-hiqlite-upstream "$fixture"
+          printf 'PLURX_HIQLITE_UPSTREAM_DIR=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Check CI, deploy, and shipping contracts
+        if: inputs.predecessor_run == ''
+        env:
+          RETAIN_OPERATIONS_UNITS: ${{ needs.scope.outputs.retain_operations_units }}
+          PYTHON_SELECTION_SHA256: ${{ steps.python-continuation.outputs.selection_sha256 }}
+        run: |
+          if [ "$RETAIN_OPERATIONS_UNITS" = true ]; then
+            echo "Adopted authenticated complete operations unit discovery"
+          elif [ -n "$PYTHON_SELECTION_SHA256" ]; then
+            python3 -m validation.native_python_execute operations
+          else
+            make operations-check
+          fi
+      - name: Check the shared player input contract
+        if: inputs.predecessor_run == ''
+        env:
+          RETAIN_WEB_PREFLIGHT: ${{ needs.scope.outputs.retain_web_preflight }}
+          NODE_SELECTION: ${{ steps.python-continuation.outputs.node_selection }}
+          PYTHON_SELECTION_SHA256: ${{ steps.python-continuation.outputs.selection_sha256 }}
+        run: |
+          if [ "$RETAIN_WEB_PREFLIGHT" = true ]; then
+            echo "Adopted authenticated complete two-script Node preflight"
+          elif [ "$NODE_SELECTION" = true ]; then
+            python3 -m validation.native_python_execute node
+          else
+            node tests/playback/player-input-contract.test.js
+            node tests/web/player-dom.test.js
+          fi
+      - name: Execute only the authenticated continuation test selection
+        if: inputs.predecessor_run != ''
+        env:
+          SOURCE_GATE_REPAIR_SELECTION_SHA256: ${{ steps.python-continuation.outputs.repair_selection_sha256 }}
+        run: |
+          unset GITHUB_TOKEN FORGEJO_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_RUNTIME_URL ACTIONS_CACHE_URL ACTIONS_RESULTS_URL
+          make validation-lint
+          python3 -m validation.source_gate_repair test
+      - name: Preserve the authenticated Android class and runtime inputs
+        if: inputs.predecessor_run != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: source-gate-repair-inputs-${{ github.run_id }}
+          path: target/validation/source-gate-repair-inputs/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Record the documentation-only lane
+        if: needs.scope.outputs.docs_only == 'true'
+        run: echo "Documentation-only diff; runtime and compiler surfaces are skipped."
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  rust_compile:
+    name: fast Rust gate
+    needs: [scope, preflight]
+    # Give main-bound pull requests an early, independent compiler verdict.
+    # The full unit and SQLite suite continues below; contributors may merge
+    # after this compile gate and policy pass, then watch that suite on main.
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true')
+    # Use the approved fleet image and nonvoter pool from the main fast
+    # lane. Fresh Firecracker workers pull this pinned image from the fleet registry.
+    runs-on: [ci-nonvoter-compile-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-rust-gate@sha256:9bb5c1d51f8b0269a1b58c7d8d2bfa8cab9610707453ff21cd6a2d54324ecac3
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Check out the candidate
+        uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require the gate image built from this tree
+        run: |
+          set -eu
+          want="$(sha256sum Dockerfile.rust-gate | cut -d' ' -f1)"
+          have="$(cat /etc/plurx/rust-gate-input 2>/dev/null || echo none)"
+          if [ "$have" != "$want" ]; then
+            echo "::error::The pinned rust-gate image was built from Dockerfile.rust-gate $have, but this tree's is $want. Run \`scripts/rust-gate-image publish\` and commit the digest with \`scripts/rust-gate-image pin <digest>\` (docs/ci/RUST-GATE-IMAGE.md)."
+            exit 1
+          fi
+          rustc --version | grep -F 'rustc 1.97.1 '
+          cargo clippy --version
+          node --version | grep -Fx 'v22.23.4'
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: rust-compile
+      - name: Compile every Rust target without executing tests
+        run: make effort-rust-check
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        # This lane answers one narrow question: does the app compile? Cache
+        # maintenance still runs and reports pressure, but a shared host
+        # crossing its percentage reserve after a successful build is runner
+        # health, not a failed compiler verdict. The installed janitor owns
+        # recovery of that host-wide condition.
+        continue-on-error: true
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  check:
+    name: Rust unit and SQLite contracts
+    needs: [scope, preflight]
+    # Kotlin and Swift diffs compile nothing under crates/, so the cargo lane
+    # only runs when the diff can reach it; qualification and queue runs force
+    # the complete fan-out.
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.rust == 'true' && needs.scope.outputs.retain_rust != 'true')
+    # The bounded daemon suite joins an IPv4 multicast group. Stock Docker
+    # carriers advertise both roles, while Firecracker advertises one per lease.
+    # Only uninstrumented official-image defines a partition. Guard that
+    # lookup before routing core and Store to the heavy-only runner.
+    runs-on: ${{ fromJSON(needs.scope.outputs.execution_mode == 'official-image' && needs.scope.outputs.measure_coverage != 'true' && (matrix.partition == 'core' || matrix.partition == 'store') && '["ci-nonvoter-heavy-amd64"]' || '["ci-nonvoter-heavy-amd64","ci-nonvoter-compile-amd64"]') }}
+    # Private, smoke-tested CI target; never expose the management credential.
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # Run 5447 failed after 88m50s; the two following serial FFmpeg checks
+    # never ran. Source fixture admission may also queue independent bodies.
+    # Preserve every command with a finite 120m cap. Passing full-gate duration
+    # remains unmeasured; this budget is not a completion guarantee.
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.scope.outputs.rust_matrix) }}
+    env:
+      CARGO_BUILD_JOBS: "1"
+      RUST_TEST_THREADS: "2"
+      # Match rust-units.yml and the Store harness: debug source-actor
+      # futures need 8 MiB test threads (docs/ci/RUST-UNIT-FANOUT.md).
+      RUST_MIN_STACK: "8388608"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Capture mounted runner workspace owner
+        run: |
+          # Forgejo provisions paired random job volumes and deletes
+          # both on cleanup (BindWorkdir=false, ReuseContainers=false).
+          # Persistent host binds still require their actual non-root owner.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" = yes ]; then
+            echo 'PLURX_WORKSPACE_MODE=forgejo-ephemeral' >> "$GITHUB_ENV"
+            echo 'HOST_WORKSPACE_OWNER=' >> "$GITHUB_ENV"
+            echo 'Paired Forgejo job volumes are removed by the provisioner; no host bind to restore'
+            exit 0
+          fi
+          owner="$(stat -c '%u:%g' "$(dirname -- "$GITHUB_WORKSPACE")")"
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          fi
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            echo '::error::No non-root mounted workspace owner; refusing to leave root-owned runner files' >&2
+            exit 1
+          fi
+          echo "HOST_WORKSPACE_OWNER=$owner" >> "$GITHUB_ENV"
+          echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          components: rustfmt, clippy
+      - uses: ./.github/actions/rust-native-deps
+        with:
+          desktop: "true"
+      - uses: ./.github/actions/ffmpeg
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - name: Validate HDR measurement colour conversion
+        if: needs.preflight.outputs.hdr_rgb_retained != 'true' && (!matrix.partition || matrix.partition == 'core')
+        env:
+          PLURX_FFMPEG: /usr/lib/jellyfin-ffmpeg/ffmpeg
+        run: make dv-rgb-conversion-check
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: rust-gate
+      - name: Authenticate historical workspace Rust outcomes
+        id: workspace-continuation
+        if: inputs.workspace_rust_evidence != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
+          WORKSPACE_RUST_EVIDENCE: ${{ inputs.workspace_rust_evidence }}
+        run: python3 -m validation.workspace_rust_continuation
+      - name: Run format, Clippy, unit, and SQLite contracts
+        if: ${{ !matrix.partition && inputs.workspace_rust_evidence == '' && needs.scope.outputs.measure_coverage != 'true' }}
+        run: make ci-rust-gate
+      - name: Run the non-coverage Rust qualification checks
+        if: needs.scope.outputs.measure_coverage == 'true'
+        run: |
+          make fmt-check spike-lock-check lint test-socket-permission-check
+          cargo test --doc --workspace --locked --exclude plurx-cluster-check --no-fail-fast
+      - name: Run an official Rust partition
+        if: matrix.partition
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: python3 -m validation.workspace_rust_partitions --run "$PARTITION"
+      - name: Keep the official Rust partition receipt
+        if: matrix.partition
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: official-rust-${{ matrix.partition }}
+          path: target/validation/official-rust/official-rust-${{ matrix.partition }}.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Compile the full workspace and execute missing Rust outcomes
+        if: inputs.workspace_rust_evidence != ''
+        run: python3 -m validation.workspace_rust_execute
+      - name: Retain the selected Rust source-gate completion
+        if: steps.workspace-continuation.outputs.provider == 'workspace-nextest-shards-v1'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: selected-pr-rust-source-gate-${{ github.run_id }}
+          path: |
+            target/validation/nextest-continuation/receipt.json
+            target/validation/nextest-continuation/listing.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
+            chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
+          fi
+
+  cluster_store_legacy:
+    name: replicated Store contracts (legacy)
+    needs: [scope, preflight]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      needs.scope.outputs.cluster_auth == 'true' &&
+      needs.scope.outputs.execution_mode != 'accelerated' &&
+      needs.scope.outputs.execution_mode != 'official-image' &&
+      needs.scope.outputs.execution_mode != 'promotion' &&
+      needs.preflight.outputs.store_retained != 'true' )
+    runs-on: [ci-nonvoter-store]
+    timeout-minutes: 150
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-store-legacy
+      - name: Run replicated Store contracts
+        id: store_contracts
+        continue-on-error: true
+        shell: bash
+        env:
+          RETAIN_STORE_UNITS: ${{ needs.scope.outputs.retain_store_contract_units }}
+          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          if [ "$RETAIN_STORE_UNITS" = true ]; then
+            echo "command=python3 -m validation.qualification_unit_continuation --compile-units store_contract" >> "$GITHUB_OUTPUT"
+            python3 -m validation.qualification_unit_continuation --compile-units store_contract 2>&1 | tee target/validation/cluster-store.log
+          else
+            echo "command=make cluster-store-check" >> "$GITHUB_OUTPUT"
+            make cluster-store-check 2>&1 | tee target/validation/cluster-store.log
+          fi
+      - name: Record the Store lane result
+        if: always()
+        env:
+          LANE_RESULT: ${{ steps.store_contracts.outcome }}
+          LANE_COMMAND: ${{ steps.store_contracts.outputs.command }}
+        run: >-
+          python3 -m validation.ci_lane_receipt
+          --output target/validation/cluster-store-receipt.json
+          --log target/validation/cluster-store.log
+          --lane cluster-store-legacy
+          --result "$LANE_RESULT"
+          --command "$LANE_COMMAND"
+      - name: Retain the Store lane log and receipt
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-store-legacy-contracts
+          path: |
+            target/validation/cluster-store.log
+            target/validation/cluster-store-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Propagate the Store contract result
+        if: always() && steps.store_contracts.outcome != 'success'
+        run: exit 1
+
+  # Run 9461 hit this Store carrier's three-hour outer deadline. A native
+  # promotion requires the full Store inventory and the separate lineage test.
+  cluster_store_shards:
+    name: required replicated Store shard graph
+    needs: [scope, preflight]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      needs.scope.outputs.cluster_auth == 'true' &&
+      (needs.scope.outputs.execution_mode == 'accelerated' ||
+       needs.scope.outputs.execution_mode == 'official-image' ||
+       needs.scope.outputs.execution_mode == 'promotion') )
+    uses: ./.forgejo/workflows/store-shards.yml
+    with:
+      execution-mode: ${{ needs.scope.outputs.execution_mode }}
+      measure-coverage: ${{ needs.scope.outputs.measure_coverage == 'true' }}
+      shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}
+    secrets:
+      CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+
+  # Shadow evidence is deliberately absent from every required job's `needs`
+  # graph. An offline experimental runner can leave this call queued without
+  # delaying the legacy Store verdict or Main promotion gate.
+  cluster_store_shadow:
+    name: non-blocking replicated Store shard shadow
+    needs: [scope, preflight]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      needs.scope.outputs.cluster_auth == 'true' &&
+      needs.scope.outputs.execution_mode == 'shadow' )
+    uses: ./.forgejo/workflows/store-shards.yml
+    with:
+      execution-mode: shadow
+    secrets:
+      CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+
+  cluster_store:
+    name: replicated Store contracts
+    needs:
+      - scope
+      - preflight
+      - cluster_store_legacy
+      - cluster_store_shards
+    if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true' && needs.preflight.outputs.store_retained != 'true')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - name: Select the required Store graph
+        env:
+          EXECUTION_MODE: ${{ needs.scope.outputs.execution_mode }}
+          LEGACY_RESULT: ${{ needs.cluster_store_legacy.result }}
+          SHARD_RESULT: ${{ needs.cluster_store_shards.result }}
+          OFFICIAL_VERIFIED: ${{ needs.cluster_store_shards.outputs.official_verified }}
+          TESTED_SHA: ${{ needs.cluster_store_shards.outputs.tested_sha }}
+        run: |
+          set -e
+          printf 'Store verdict: mode=%s legacy=%s shards=%s\n' "$EXECUTION_MODE" "$LEGACY_RESULT" "$SHARD_RESULT"
+          case "$EXECUTION_MODE" in
+            legacy|shadow)
+              test "$LEGACY_RESULT" = success
+              # Forgejo reports an unused reusable workflow as success when
+              # all its inner jobs are skipped. Only the non-selected graph
+              # may use either neutral status; the required lane stays strict.
+              case "$SHARD_RESULT" in
+                skipped|success) ;;
+                *) exit 1 ;;
+              esac
+              if [ "$EXECUTION_MODE" = shadow ]; then
+                echo "Store shadow evidence is intentionally outside this gate"
+              fi
+              ;;
+            accelerated|official-image|promotion)
+              test "$LEGACY_RESULT" = skipped
+              test "$SHARD_RESULT" = success
+              if [ "$EXECUTION_MODE" != accelerated ]; then
+                test "$OFFICIAL_VERIFIED" = true
+                test "$TESTED_SHA" = "$GITHUB_SHA"
+              fi
+              ;;
+            *)
+              echo "::error::Unknown resolved execution mode: $EXECUTION_MODE"
+              exit 1
+              ;;
+          esac
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  cluster_topology:
+    name: replicated topology contracts
+    needs: [scope, preflight]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      needs.preflight.outputs.topology_retained != 'true' &&
+      (needs.scope.outputs.cluster_auth == 'true' ||
+       needs.scope.outputs.hiqlite_spike == 'true') )
+    runs-on: [ci-nonvoter-store]
+    # A cold runner builds the command-profile dependency graph before the
+    # three-voter proof. Persistent non-voter caches shorten later runs.
+    timeout-minutes: 40
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        with:
+          components: clippy
+      - name: Resolve pinned Rust executables for the long contract run
+        run: |
+          cargo_bin="$(rustup which --toolchain 1.97.1 cargo)"
+          rustc_bin="$(rustup which --toolchain 1.97.1 rustc)"
+          printf 'CARGO=%s\nRUSTC=%s\n' "$cargo_bin" "$rustc_bin" >> "$GITHUB_ENV"
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-topology
+      - name: Run replicated topology contracts
+        id: topology_contracts
+        continue-on-error: true
+        shell: bash
+        env:
+          RUN_CLUSTER_AUTH: ${{ needs.scope.outputs.cluster_auth }}
+          RUN_HIQLITE_SPIKE: ${{ needs.scope.outputs.hiqlite_spike }}
+          RETAIN_TOPOLOGY_UNITS: ${{ needs.scope.outputs.retain_topology_units }}
+          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          {
+            if [ "$RUN_CLUSTER_AUTH" = true ]; then
+              make hiqlite-vendor-clippy
+              if [ "$RETAIN_TOPOLOGY_UNITS" = true ]; then
+                python3 -m validation.qualification_unit_continuation --compile-units topology
+                make cluster-harness-nonunit-check
+              else
+                make cluster-harness-check
+              fi
+            fi
+            if [ "$RUN_HIQLITE_SPIKE" = true ]; then
+              cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml \
+                --tests --no-deps -- -D warnings
+              make hiqlite-spike
+            fi
+          } 2>&1 | tee target/validation/cluster-topology.log
+      - name: Record the topology lane result
+        if: always()
+        shell: bash
+        env:
+          LANE_RESULT: ${{ steps.topology_contracts.outcome }}
+          RUN_CLUSTER_AUTH: ${{ needs.scope.outputs.cluster_auth }}
+          RUN_HIQLITE_SPIKE: ${{ needs.scope.outputs.hiqlite_spike }}
+          RETAIN_TOPOLOGY_UNITS: ${{ needs.scope.outputs.retain_topology_units }}
+        run: |
+          set -euo pipefail
+          receipt=(
+            python3 -m validation.ci_lane_receipt
+            --output target/validation/cluster-topology-receipt.json
+            --log target/validation/cluster-topology.log
+            --lane cluster-topology
+            --result "$LANE_RESULT"
+          )
+          if [ "$RUN_CLUSTER_AUTH" = true ]; then
+            receipt+=(--command "make hiqlite-vendor-clippy")
+            if [ "$RETAIN_TOPOLOGY_UNITS" = true ]; then
+              receipt+=(--command "python3 -m validation.qualification_unit_continuation --compile-units topology")
+              receipt+=(--command "make cluster-harness-nonunit-check")
+            else
+              receipt+=(--command "make cluster-harness-check")
+            fi
+          fi
+          if [ "$RUN_HIQLITE_SPIKE" = true ]; then
+            receipt+=(
+              --command "cargo clippy --locked --manifest-path spikes/hiqlite-m0/Cargo.toml --tests --no-deps -- -D warnings"
+              --command "make hiqlite-spike"
+            )
+          fi
+          "${receipt[@]}"
+      - name: Retain the topology lane log and receipt
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-topology-contracts
+          path: |
+            target/validation/cluster-topology.log
+            target/validation/cluster-topology-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain deterministic topology evidence
+        if: always() && needs.scope.outputs.cluster_auth == 'true'
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-topology-semantic
+          path: target/validation/cluster-topology-semantic.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Retain deterministic failure-drill evidence
+        if: always() && needs.scope.outputs.cluster_auth == 'true'
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-failure-drills
+          path: target/validation/cluster-failure-drills.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Propagate the topology contract result
+        if: always() && steps.topology_contracts.outcome != 'success'
+        run: exit 1
+
+  cluster_transport_recovery_contracts:
+    name: cluster transport recovery contracts
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
+    runs-on: [ci-nonvoter-store]
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-transport-recovery-contracts
+      - name: Run recovery schemas, validators, and focused regressions
+        id: recovery_contracts
+        continue-on-error: true
+        shell: bash
+        env:
+          RETAIN_TRANSPORT_UNITS: ${{ needs.scope.outputs.retain_transport_units }}
+          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          {
+            test "$(uname -s)" = Linux
+            if [ "$RETAIN_TRANSPORT_UNITS" = true ]; then
+              python3 -m validation.qualification_unit_continuation --compile-units transport
+            else
+              make cluster-transport-recovery-contracts
+            fi
+          } 2>&1 | tee target/validation/cluster-transport-recovery-contracts.log
+      - name: Retain recovery contract logs
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-transport-recovery-contracts
+          path: target/validation/cluster-transport-recovery-contracts.log
+          if-no-files-found: error
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Propagate the recovery contract result
+        if: always() && steps.recovery_contracts.outcome != 'success'
+        run: exit 1
+
+  cluster_transport_recovery_voter:
+    name: cluster transport recovery voter role
+    needs: [scope, preflight, cluster_transport_recovery_contracts]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      needs.scope.outputs.cluster_auth == 'true' &&
+      needs.cluster_transport_recovery_contracts.result == 'success' )
+    runs-on: [ci-nonvoter-store]
+    timeout-minutes: 240
+    steps:
+      - name: Record the role job budget start
+        run: echo "RECOVERY_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-transport-recovery-voter
+      - name: Build the exact voter role runner
+        env:
+          PLURX_BUILD_SHA: ${{ github.sha }}
+        run: cargo build --locked --profile transport-recovery -p plurx-cluster-check
+      - name: Run 20 voter snapshot recovery cycles
+        id: voter_recovery
+        continue-on-error: true
+        shell: bash
+        env:
+          PLURX_BUILD_SHA: ${{ github.sha }}
+          PLURX_RUNNER_LABEL: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          elapsed=$(( $(date +%s) - RECOVERY_JOB_STARTED ))
+          role_budget=$(( 13800 - elapsed ))
+          if [ "$role_budget" -le 0 ]; then
+            echo "No positive voter role budget remains before the ten-minute evidence reserve"
+            exit 1
+          fi
+          make cluster-transport-recovery-voter-check \
+            RECOVERY_EXECUTION_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            RECOVERY_OUTPUT_DIR=target/validation/transport-recovery-voter \
+            RECOVERY_MAX_RUN_SECONDS="$role_budget" \
+            RECOVERY_CARGO_PROFILE=transport-recovery \
+            RECOVERY_BINARY="${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check" \
+            2>&1 | tee target/validation/cluster-transport-recovery-voter.log
+      - name: Retain voter report, diagnostics, and log
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-transport-recovery-voter
+          path: |
+            target/validation/cluster-transport-recovery-voter.log
+            target/validation/transport-recovery-voter/voter-role.json
+            target/validation/transport-recovery-voter/voter-diagnostics
+          if-no-files-found: error
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Propagate the voter role result
+        if: always() && steps.voter_recovery.outcome != 'success'
+        run: exit 1
+
+  cluster_transport_recovery_learner:
+    name: cluster transport recovery learner role
+    needs: [scope, preflight, cluster_transport_recovery_contracts]
+    if: >-
+      github.server_url != 'https://github.com' && (
+      needs.scope.outputs.cluster_auth == 'true' &&
+      needs.cluster_transport_recovery_contracts.result == 'success' )
+    runs-on: [ci-nonvoter-store]
+    timeout-minutes: 240
+    steps:
+      - name: Record the role job budget start
+        run: echo "RECOVERY_JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-transport-recovery-learner
+      - name: Build the exact learner role runner
+        env:
+          PLURX_BUILD_SHA: ${{ github.sha }}
+        run: cargo build --locked --profile transport-recovery -p plurx-cluster-check
+      - name: Run 20 learner snapshot recovery cycles
+        id: learner_recovery
+        continue-on-error: true
+        shell: bash
+        env:
+          PLURX_BUILD_SHA: ${{ github.sha }}
+          PLURX_RUNNER_LABEL: ${{ runner.name }}
+        run: |
+          set -euo pipefail
+          mkdir -p target/validation
+          elapsed=$(( $(date +%s) - RECOVERY_JOB_STARTED ))
+          role_budget=$(( 13800 - elapsed ))
+          if [ "$role_budget" -le 0 ]; then
+            echo "No positive learner role budget remains before the ten-minute evidence reserve"
+            exit 1
+          fi
+          make cluster-transport-recovery-learner-check \
+            RECOVERY_EXECUTION_ID="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            RECOVERY_OUTPUT_DIR=target/validation/transport-recovery-learner \
+            RECOVERY_MAX_RUN_SECONDS="$role_budget" \
+            RECOVERY_CARGO_PROFILE=transport-recovery \
+            RECOVERY_BINARY="${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check" \
+            2>&1 | tee target/validation/cluster-transport-recovery-learner.log
+      - name: Retain learner report, diagnostics, and log
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-transport-recovery-learner
+          path: |
+            target/validation/cluster-transport-recovery-learner.log
+            target/validation/transport-recovery-learner/learner-role.json
+            target/validation/transport-recovery-learner/learner-diagnostics
+          if-no-files-found: error
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Propagate the learner role result
+        if: always() && steps.learner_recovery.outcome != 'success'
+        run: exit 1
+
+  cluster_transport_recovery:
+    name: cluster transport recovery campaign
+    needs:
+      - scope
+      - preflight
+      - cluster_transport_recovery_contracts
+      - cluster_transport_recovery_voter
+      - cluster_transport_recovery_learner
+    if: github.server_url != 'https://github.com' && (always() && needs.scope.outputs.cluster_auth == 'true')
+    runs-on: [ci-nonvoter-store]
+    timeout-minutes: 30
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-transport-recovery-aggregate
+      - name: Build the exact evidence validator
+        id: build_recovery_validator
+        continue-on-error: true
+        env:
+          PLURX_BUILD_SHA: ${{ github.sha }}
+        run: cargo build --locked --profile transport-recovery -p plurx-cluster-check
+      - name: Download this run's voter evidence
+        id: download_voter_recovery
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cluster-transport-recovery-voter
+          path: target/validation/voter-artifact
+      - name: Download this run's learner evidence
+        id: download_learner_recovery
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cluster-transport-recovery-learner
+          path: target/validation/learner-artifact
+      - name: Validate and assemble current-run role evidence
+        id: transport_recovery
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          CONTRACTS_RESULT: ${{ needs.cluster_transport_recovery_contracts.result }}
+          VOTER_RESULT: ${{ needs.cluster_transport_recovery_voter.result }}
+          LEARNER_RESULT: ${{ needs.cluster_transport_recovery_learner.result }}
+          VALIDATOR_RESULT: ${{ steps.build_recovery_validator.outcome }}
+          VOTER_DOWNLOAD_RESULT: ${{ steps.download_voter_recovery.outcome }}
+          LEARNER_DOWNLOAD_RESULT: ${{ steps.download_learner_recovery.outcome }}
+          PLURX_BUILD_SHA: ${{ github.sha }}
+        run: |
+          set -eo pipefail
+          mkdir -p target/validation
+          validator="${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check"
+          {
+            test "$CONTRACTS_RESULT" = success
+            test "$VOTER_RESULT" = success
+            test "$LEARNER_RESULT" = success
+            test "$VALIDATOR_RESULT" = success
+            test "$VOTER_DOWNLOAD_RESULT" = success
+            test "$LEARNER_DOWNLOAD_RESULT" = success
+            "$validator" transport-recovery-assemble \
+              --execution-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+              --voter target/validation/voter-artifact/transport-recovery-voter/voter-role.json \
+              --learner target/validation/learner-artifact/transport-recovery-learner/learner-role.json \
+              --output target/validation/cluster-transport-recovery.json
+            "$validator" validate-transport-recovery-stdin \
+              < target/validation/cluster-transport-recovery.json
+          } 2>&1 | tee target/validation/cluster-transport-recovery.log
+      - name: Record the transport recovery lane result
+        if: always()
+        env:
+          LANE_RESULT: ${{ steps.transport_recovery.outcome }}
+          EVIDENCE_VALIDATOR: ${{ steps.cargo-cache.outputs.target-dir }}/transport-recovery/plurx-cluster-check
+          RETAIN_TRANSPORT_UNITS: ${{ needs.scope.outputs.retain_transport_units }}
+        run: |
+          set -euo pipefail
+          unit_command="make cluster-transport-recovery-contracts"
+          if [ "$RETAIN_TRANSPORT_UNITS" = true ]; then
+            unit_command="python3 -m validation.qualification_unit_continuation --compile-units transport"
+          fi
+          python3 -m validation.ci_lane_receipt \
+            --output target/validation/cluster-transport-recovery-receipt.json \
+            --log target/validation/cluster-transport-recovery.log \
+            --evidence target/validation/cluster-transport-recovery.json \
+            --evidence-validator "$EVIDENCE_VALIDATOR" \
+            --lane cluster-transport-recovery \
+            --result "$LANE_RESULT" \
+            --command "$unit_command" \
+            --command "make cluster-transport-recovery-voter-check" \
+            --command "make cluster-transport-recovery-learner-check" \
+            --command "transport-recovery-assemble"
+      - name: Retain transport recovery log, receipt, and evidence
+        if: always()
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: cluster-transport-recovery
+          path: |
+            target/validation/cluster-transport-recovery.log
+            target/validation/cluster-transport-recovery-receipt.json
+            target/validation/cluster-transport-recovery.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+      - name: Propagate the transport recovery result
+        if: always() && steps.transport_recovery.outcome != 'success'
+        run: exit 1
+
+  cluster_wal:
+    name: replicated WAL recovery contracts
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
+    # Retained outcomes still require compiling the large current native targets.
+    runs-on: [ci-nonvoter-heavy-amd64]
+    # Run 5447 passed 213 commands; the next feature target was still compiling
+    # at 30 minutes. Full completion time remains unmeasured.
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-wal
+      - name: Run exact Hiqlite and WAL recovery regressions
+        env:
+          RETAIN_WAL_UNITS: ${{ needs.scope.outputs.retain_wal_units }}
+          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
+        run: |
+          if [ "$RETAIN_WAL_UNITS" = true ]; then
+            python3 -m validation.qualification_unit_continuation --compile-units wal
+          else
+            make cluster-wal-check
+          fi
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+  cluster_daemon:
+    name: cluster daemon contracts
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.cluster_auth == 'true')
+    runs-on: [ci-nonvoter-compile-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      # Activation runs the real Linux daemon, including source recovery admission.
+      options: >-
+        --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+        --mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly
+        --mount type=bind,src=/proc/sys/kernel/random/boot_id,dst=/run/plurx-host-boot-id,readonly
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # Allow activation and all serial activity cases to finish on a cold runner.
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Capture mounted runner workspace owner
+        run: |
+          # Forgejo provisions paired random job volumes and deletes
+          # both on cleanup (BindWorkdir=false, ReuseContainers=false).
+          # Persistent host binds still require their actual non-root owner.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" = yes ]; then
+            echo 'PLURX_WORKSPACE_MODE=forgejo-ephemeral' >> "$GITHUB_ENV"
+            echo 'HOST_WORKSPACE_OWNER=' >> "$GITHUB_ENV"
+            echo 'Paired Forgejo job volumes are removed by the provisioner; no host bind to restore'
+            exit 0
+          fi
+          owner="$(stat -c '%u:%g' "$(dirname -- "$GITHUB_WORKSPACE")")"
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          fi
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            echo '::error::No non-root mounted workspace owner; refusing to leave root-owned runner files' >&2
+            exit 1
+          fi
+          echo "HOST_WORKSPACE_OWNER=$owner" >> "$GITHUB_ENV"
+          echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: cluster-daemon
+      - uses: ./.github/actions/rust-native-deps
+      - uses: ./.github/actions/ffmpeg
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - name: Verify the cluster fixture generator
+        run: |
+          command -v ffmpeg
+          ffmpeg -version
+      - name: Run real-daemon activation and activity contracts
+        if: needs.scope.outputs.measure_coverage != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The real custody store needs a durable filesystem. The container's
+          # /tmp may be overlay or tmpfs; use a private directory on the job volume.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Daemon fixture filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          # Match the Linux allowlist in resource_custody/storage.rs.
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold the daemon custody fixture"; exit 1 ;;
+          esac
+          TMPDIR="$scratch" make cluster-daemon-check
+      - name: Run real-daemon contracts with coverage
+        if: needs.scope.outputs.measure_coverage == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The instrumented real-daemon fixture has the same custody requirement.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-cluster-daemon.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Daemon fixture filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold the daemon custody fixture"; exit 1 ;;
+          esac
+          export TMPDIR="$scratch"
+          coverage_work="$scratch/coverage"
+          mkdir -- "$coverage_work"
+          make cluster-daemon-check CARGO="python3 -m validation.coverage_profiles capture --work '$coverage_work' --"
+          python3 -m validation.coverage_profiles export --work "$coverage_work" \
+            --output target/validation/daemon-coverage/coverage.lcov
+          python3 -m validation.coverage_report stamp target/validation/daemon-coverage/coverage.lcov daemon
+      - name: Retain coverage from real-daemon contracts
+        if: needs.scope.outputs.measure_coverage == 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-daemon
+          path: |
+            target/validation/daemon-coverage/coverage.lcov
+            target/validation/daemon-coverage/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
+            chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
+          fi
+
+  web_layout:
+    name: web layout and accessibility
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
+    # Pinned for the same reason as `check`: a browser sweep still plays media
+    # through ffmpeg. See .github/actions/ffmpeg.
+    runs-on: [ci-nonvoter-heavy-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    # Cold builds, fixture setup and 104 captures need room for later browser gates.
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Capture mounted runner workspace owner
+        run: |
+          # Forgejo provisions paired random job volumes and deletes
+          # both on cleanup (BindWorkdir=false, ReuseContainers=false).
+          # Persistent host binds still require their actual non-root owner.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" = yes ]; then
+            echo 'PLURX_WORKSPACE_MODE=forgejo-ephemeral' >> "$GITHUB_ENV"
+            echo 'HOST_WORKSPACE_OWNER=' >> "$GITHUB_ENV"
+            echo 'Paired Forgejo job volumes are removed by the provisioner; no host bind to restore'
+            exit 0
+          fi
+          owner="$(stat -c '%u:%g' "$(dirname -- "$GITHUB_WORKSPACE")")"
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          fi
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            echo '::error::No non-root mounted workspace owner; refusing to leave root-owned runner files' >&2
+            exit 1
+          fi
+          echo "HOST_WORKSPACE_OWNER=$owner" >> "$GITHUB_ENV"
+          echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: web-layout
+      # Pinned so the browser-bundle cache key below is meaningful; bump both
+      # together. A cache hit skips the ~150 MB Chromium download every run.
+      - name: Cache Playwright browsers
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.62.0
+      - uses: ./.github/actions/rust-native-deps
+      - uses: ./.github/actions/ffmpeg
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - uses: ./.github/actions/playwright
+        with:
+          version: "1.62.0"
+      - name: Check every affected web layout
+        run: make ui-check
+      # Cheap (one page, no server, no media) and it covers the one thing the
+      # Node web tests structurally cannot: that the shipped reporter actually
+      # runs in a browser.
+      - name: Run the playback-control reporter in a real browser
+        run: make control-browser-check
+      - name: Provision headed Cinema browser dependencies
+        run: |
+          set -eu
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v xauth >/dev/null 2>&1; then
+            timeout 120s apt-get -o Acquire::Retries=2 update
+            timeout 120s apt-get -o Acquire::Retries=2 install -y --no-install-recommends xvfb xauth
+          fi
+          command -v xvfb-run
+          command -v xauth
+      - name: Test Cinema remote browser contracts
+        run: make cinema-remote-browser-check
+      - name: Test cold Curator consent and local login in a real browser
+        run: make curator-login-browser-check
+      - name: Test ebook reader layout in a real browser
+        run: |
+          PLAYWRIGHT_MODULE="$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')" \
+            "$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')" \
+            --test tests/web/reader-layout.browser.cjs
+      - name: Test grouped library rows in a real browser
+        run: make library-rows-browser-check
+      - name: Test Shared library layouts and enriched metadata in a real browser
+        run: make web-shared-library-browser-check
+      - name: Test subtitle model setup and generated-caption completion in a real browser
+        run: make subtitle-generation-browser-check
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
+            chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
+          fi
+
+  vod_web:
+    name: film-addressed VOD browser acceptance
+    # The eligible lab6 runners are separate VMs on one physical host. Running
+    # both Chromium-heavy gates together starved one player to 0.5% speed and
+    # made a settled layout capture see a transient activity-endpoint failure.
+    # A dependency is deliberate: Forgejo 16 accepted the same job-level
+    # concurrency group on both siblings but still executed them together.
+    needs: [scope, preflight, web_layout]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.web_layout == 'true')
+    runs-on: [ci-nonvoter-heavy-amd64]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    timeout-minutes: 25
+    env:
+      CARGO_BUILD_JOBS: "1"
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Capture mounted runner workspace owner
+        run: |
+          # Forgejo provisions paired random job volumes and deletes
+          # both on cleanup (BindWorkdir=false, ReuseContainers=false).
+          # Persistent host binds still require their actual non-root owner.
+          ephemeral="$(python3 - "$GITHUB_WORKSPACE" <<'PYTHON'
+          import os
+          import re
+          import sys
+
+          def ephemeral_workspace(workspace, act_path, mountinfo, env):
+              if env.get("ACT") != "true" or env.get("FORGEJO_ACTIONS") != "true":
+                  return False
+              records = [line.split() for line in mountinfo.splitlines()]
+              def direct(path):
+                  rows = [r for r in records if len(r) >= 10 and r[4] == path]
+                  return rows[0] if len(rows) == 1 else None
+              work, act = direct(workspace), direct(act_path)
+              if work is None or act is None or work[0] == act[0]:
+                  return False
+              # A dedicated Docker filesystem exposes /docker as the mount root.
+              match = re.fullmatch(r"(/(?:var/lib/docker|docker)/volumes/)([0-9a-f]{32})/_data", work[3])
+              if match is None or act[3] != f"{match[1]}{match[2]}-env/_data":
+                  return False
+              try:
+                  wi, ai = work.index("-"), act.index("-")
+                  return (wi >= 6 and ai >= 6 and wi + 3 < len(work) and ai + 3 < len(act)
+                          and work[0].isdigit() and act[0].isdigit() and work[2] == act[2]
+                          and work[wi + 1:wi + 3] == act[ai + 1:ai + 3]
+                          and "rw" in work[5].split(",") and "rw" in act[5].split(","))
+              except (ValueError, IndexError):
+                  return False
+
+          with open("/proc/self/mountinfo", encoding="utf-8") as mounted:
+              ephemeral = ephemeral_workspace(os.path.realpath(sys.argv[1]),
+                  os.path.realpath("/var/run/act"), mounted.read(), os.environ)
+          print("yes" if ephemeral else "no")
+          PYTHON
+          )"
+          if [ "$ephemeral" = yes ]; then
+            echo 'PLURX_WORKSPACE_MODE=forgejo-ephemeral' >> "$GITHUB_ENV"
+            echo 'HOST_WORKSPACE_OWNER=' >> "$GITHUB_ENV"
+            echo 'Paired Forgejo job volumes are removed by the provisioner; no host bind to restore'
+            exit 0
+          fi
+          owner="$(stat -c '%u:%g' "$(dirname -- "$GITHUB_WORKSPACE")")"
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          fi
+          if [ "${owner%%:*}" = 0 ] || [ "${owner##*:}" = 0 ]; then
+            echo '::error::No non-root mounted workspace owner; refusing to leave root-owned runner files' >&2
+            exit 1
+          fi
+          echo "HOST_WORKSPACE_OWNER=$owner" >> "$GITHUB_ENV"
+          echo 'PLURX_WORKSPACE_MODE=persistent-bind' >> "$GITHUB_ENV"
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: https://github.com/dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: vod-web
+          # This lane carries Playwright browsers and an ffmpeg build on top
+          # of the 21G workspace tree, and it is the one that passed the
+          # default check and then filled the disk mid-build.
+          disk-gb: "45"
+      - uses: https://data.forgejo.org/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22.23.4"
+      - name: Cache Playwright browsers
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.62.0
+      - uses: ./.github/actions/rust-native-deps
+      - uses: ./.github/actions/ffmpeg
+        with:
+          major: "8"
+          binary: /usr/lib/jellyfin-ffmpeg/ffmpeg
+      - uses: ./.github/actions/playwright
+        with:
+          version: "1.62.0"
+      - name: Build the exact server under test
+        run: cargo build --locked -p plurxd
+      - name: Run VOD browser acceptance
+        run: |
+          mkdir -p target/playback-lab/acceptance
+          chrome="$(python3 -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          scripts/playback-lab run --suite vod --case suspend-resume --browser chrome \
+            --chrome "$chrome" --json target/playback-lab/acceptance/vod.json
+          # Steady, seek-storm, and stall-recovery are intentionally out of CI.
+          # See docs/streaming/VOD-STEADY-ACCEPTANCE-HANDOFF.md,
+          # docs/streaming/VOD-SEEK-STORM-ACCEPTANCE-HANDOFF.md, and
+          # docs/streaming/VOD-STALL-ACCEPTANCE-HANDOFF.md for restoration prompts.
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          if [ "${PLURX_WORKSPACE_MODE:-}" = persistent-bind ] && [ -n "${HOST_WORKSPACE_OWNER:-}" ]; then
+            chown -R "$HOST_WORKSPACE_OWNER" "$GITHUB_WORKSPACE"
+          fi
+
+  android_jvm:
+    name: Android JVM tests and lint
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_jvm == 'true')
+    runs-on: [self-hosted, Linux, X64, lab, android-kvm]
+    timeout-minutes: 20
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # The toolchain image only changes when its Dockerfile does, yet both
+      # Android jobs used to rebuild it from scratch — cmdline-tools plus four
+      # sdkmanager downloads — on every run. Keyed on the Dockerfile hash, a
+      # pull replaces the rebuild; any failure falls back to the local build.
+      - name: Reuse the pinned Android toolchain image from Forgejo
+        if: inputs.predecessor_run == ''
+        env:
+          REGISTRY_TOKEN: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+        run: |
+          tag="${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/android-build:$(sha256sum clients/android/Dockerfile | cut -c1-16)"
+          echo "$REGISTRY_TOKEN" | docker login ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }} -u fleet --password-stdin || true
+          if docker pull "$tag"; then
+            docker tag "$tag" plurx-android-build
+            echo "PLURX_ANDROID_IMAGE_READY=1" >> "$GITHUB_ENV"
+          else
+            make android-image \
+              && docker tag plurx-android-build "$tag" \
+              && docker push "$tag" || true
+            echo "PLURX_ANDROID_IMAGE_READY=1" >> "$GITHUB_ENV"
+          fi
+      - name: Cache Gradle dependencies
+        if: inputs.predecessor_run == ''
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            clients/android/.gradle-validation/caches
+            clients/android/.gradle-validation/wrapper
+          key: gradle-${{ hashFiles('clients/android/build.gradle.kts', 'clients/android/settings.gradle.kts', 'clients/android/app/build.gradle.kts', 'clients/android/gradle/libs.versions.toml', 'clients/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+      - name: Run unit tests and lint in the pinned Android toolchain
+        if: inputs.predecessor_run == ''
+        env:
+          RETAIN_JVM_LANE: ${{ needs.scope.outputs.retain_android_jvm }}
+          RETAIN_JVM_UNITS: ${{ needs.scope.outputs.retain_android_jvm_units }}
+          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
+        run: |
+          mkdir -p target/validation/buildx
+          if [ "$RETAIN_JVM_LANE" = true ] || [ "$RETAIN_JVM_UNITS" = true ]; then
+            BUILDX_CONFIG=target/validation/buildx make android-unit-compile-lint
+          else
+            BUILDX_CONFIG=target/validation/buildx make android-test
+          fi
+      - uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        if: inputs.predecessor_run != ''
+        with:
+          name: source-gate-repair-inputs-${{ github.run_id }}
+          path: .
+      - name: Authenticate the pinned Android toolchain image
+        if: inputs.predecessor_run != ''
+        env:
+          REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          REGISTRY_TOKEN: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+          ANDROID_IMAGE_DIGEST: ${{ needs.preflight.outputs.android_continuation_image }}
+        run: |
+          set -eu
+          image="$REGISTRY/noirr/android-build@$ANDROID_IMAGE_DIGEST"
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$REGISTRY" -u fleet --password-stdin
+          docker pull "$image"
+          echo "ANDROID_REPAIR_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Check the source-equivalent class roster with Android's runtime
+        if: inputs.predecessor_run != ''
+        run: |
+          set -eu
+          export PLURX_RETAINED_UNITS="$(cat source-gate-android-units.json)"
+          docker run --rm --platform linux/amd64 \
+            -u "$(id -u):$(id -g)" -e GITHUB_SHA -e PLURX_RETAINED_UNITS \
+            -e GRADLE_USER_HOME=/workspace/target/validation/source-gate-gradle \
+            -v "$GITHUB_WORKSPACE":/workspace:ro -w /workspace "$ANDROID_REPAIR_IMAGE" \
+            sh -ec 'test "$(python3 -c "import sys; print(sys.version_info[:2])")" = "(3, 10)"; python3 -B -m validation.jvm_unit_discovery --verify-adopted --source-commit "$GITHUB_SHA"'
+          echo "Android repair unit binding $(sha256sum source-gate-android-units.json | cut -d' ' -f1)"
+  apple:
+    name: Apple iOS + tvOS tests
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && ((needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true') || needs.scope.outputs.desktop_macos == 'true')
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, xcode-27.2]
+    concurrency:
+      group: plurx-apple-silicon-heavy
+      cancel-in-progress: false
+    # Full mobile units precede the same mandatory native suite as the fast lane.
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      # The Apple runner is a launch daemon with a deliberately narrow PATH.
+      # Homebrew owns the host's Node.js runtime, which Forgejo needs before
+      # JavaScript actions such as checkout and cache can even start.
+      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify the pinned Apple toolchain
+        run: |
+          xcode_version="$(xcodebuild -version)"
+          printf '%s\n' "$xcode_version"
+          grep -Fxq "Xcode 27.2" <<< "$xcode_version"
+          grep -Fxq "Build version 27B52" <<< "$xcode_version"
+          xcrun --find swift
+      - name: Build and test native macOS server tray
+        if: needs.scope.outputs.desktop_macos == 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        # Keep desktop XCTest namespaces out of mobile unit receipt parsing.
+        # The complete native output is preserved independently, including failures.
+        run: |
+          mkdir -p target/validation
+          make desktop-macos-check > target/validation/desktop-macos-check.log 2>&1
+          echo "Native macOS server tray build and unit checks passed."
+      - name: Preserve native macOS server tray check output
+        if: always() && needs.scope.outputs.desktop_macos == 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: desktop-macos-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/validation/desktop-macos-check.log
+          if-no-files-found: error
+          retention-days: 14
+      - name: Compile and verify the current iOS reader resource
+        if: needs.preflight.outputs.apple_native_retained == 'true' && needs.preflight.outputs.apple_current_reader_required == 'true'
+        run: python3 -m validation.selected_apple_preflight build-current-ios-reader
+      - name: Verify the pinned mobile Apple toolchain
+        if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        run: |
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = "27.2"
+          test "$(xcrun --sdk appletvos --show-sdk-version)" = "27.2"
+          test "$(xcodegen --version)" = "Version: 2.46.0"
+      # Keep DerivedData local to this checkout across build/test steps.
+      # Its absolute-path build state is not transferred between job roots.
+      - name: Create isolated iPhone, iPad, and Apple TV simulators
+        if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        run: |
+          # A job-level timeout can leave simulators from an earlier attempt
+          # of this run. Keep devices with ambiguous or foreign ownership.
+          set -euo pipefail
+          stale_ids="$(xcrun simctl list devices --json | \
+            python3 -m validation.apple_simulator_ownership \
+              --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")"
+          for stale_id in $stale_ids; do
+            xcrun simctl shutdown "$stale_id" || true
+            xcrun simctl delete "$stale_id" || true
+          done
+          ios_runtime="$(python3 -m validation.apple_simulator_runtime iOS)"
+          tvos_runtime="$(python3 -m validation.apple_simulator_runtime tvOS)"
+          printf 'iOS runtime: %s\ntvOS runtime: %s\n' "$ios_runtime" "$tvos_runtime"
+          suffix="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ios_id=$(xcrun simctl create \
+            "plurx CI iPhone ${suffix}" \
+            com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro \
+            "$ios_runtime")
+          echo "APPLE_IOS_SIM=platform=iOS Simulator,id=$ios_id" >> "$GITHUB_ENV"
+          ipad_id=$(xcrun simctl create \
+            "plurx CI iPad ${suffix}" \
+            com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4-8GB \
+            "$ios_runtime")
+          echo "APPLE_IPAD_SIM=platform=iOS Simulator,id=$ipad_id" >> "$GITHUB_ENV"
+          tvos_id=$(xcrun simctl create \
+            "plurx CI Apple TV ${suffix}" \
+            com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K-3rd-generation-4K \
+            "$tvos_runtime")
+          echo "APPLE_TVOS_SIM=platform=tvOS Simulator,id=$tvos_id" >> "$GITHUB_ENV"
+          # `xcodebuild` can otherwise sit silently waiting for a destination
+          # that CoreSimulator has not finished starting. Boot each concrete
+          # device now and require SpringBoard/backboard readiness before the
+          # shared test target begins.
+          for simulator_id in "$ios_id" "$ipad_id" "$tvos_id"; do
+            xcrun simctl boot "$simulator_id"
+            xcrun simctl bootstatus "$simulator_id" -b
+          done
+      - name: Run the shared XCTest suite on iPhone, iPad, and Apple TV
+        if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        run: make apple-test
+      - name: Require native TV navigation journeys
+        if: needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        env:
+          PLURX_TV_NAVIGATION_OUTPUT: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+        run: make apple-tv-navigation-test
+      - name: Preserve TV navigation evidence including failures
+        if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tv-navigation-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          # About 300 MB per run. Held 90 days, they reached 29 GB on the forge's
+          # disk and kept growing; 14 is the server default every other evidence
+          # artifact uses. Native receipts adopt journeys from the last 14 days.
+          retention-days: 14
+      - name: Delete the run's simulators
+        if: always() && needs.scope.outputs.apple == 'true' && needs.scope.outputs.retain_apple != 'true' && needs.preflight.outputs.apple_native_retained != 'true'
+        run: |
+          for destination in "${APPLE_IOS_SIM:-}" "${APPLE_IPAD_SIM:-}" "${APPLE_TVOS_SIM:-}"; do
+            udid="${destination##*,id=}"
+            if [ -n "$destination" ] && [ "$udid" != "$destination" ]; then
+              xcrun simctl delete "$udid" || true
+            fi
+          done
+
+  android_apks:
+    name: Build Android instrumentation APKs
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.android_device == 'true' && needs.scope.outputs.retain_android_device != 'true' && needs.preflight.outputs.android_device_retained != 'true')
+    runs-on: [self-hosted, Linux, X64, lab, android-kvm]
+    timeout-minutes: 25
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Reuse the pinned Android toolchain image from Forgejo
+        env:
+          REGISTRY_TOKEN: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+        run: |
+          tag="${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/android-build:$(sha256sum clients/android/Dockerfile | cut -c1-16)"
+          echo "$REGISTRY_TOKEN" | docker login ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }} -u fleet --password-stdin || true
+          if docker pull "$tag"; then
+            docker tag "$tag" plurx-android-build
+            echo "PLURX_ANDROID_IMAGE_READY=1" >> "$GITHUB_ENV"
+          else
+            make android-image \
+              && docker tag plurx-android-build "$tag" \
+              && docker push "$tag" || true
+            echo "PLURX_ANDROID_IMAGE_READY=1" >> "$GITHUB_ENV"
+          fi
+      - name: Cache Gradle dependencies
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            clients/android/.gradle-validation/caches
+            clients/android/.gradle-validation/wrapper
+          key: gradle-${{ hashFiles('clients/android/build.gradle.kts', 'clients/android/settings.gradle.kts', 'clients/android/app/build.gradle.kts', 'clients/android/gradle/libs.versions.toml', 'clients/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+      - name: Build app and instrumentation APKs in the pinned toolchain
+        run: make android-instrumentation-build
+      - name: Upload app and test APKs
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: android-tv-instrumentation-apks
+          path: |
+            clients/android/app/build/outputs/apk/debug/app-debug.apk
+            clients/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  android_device:
+    name: Android instrumented UI tests
+    needs: [scope, preflight, android_apks]
+    if: ${{ github.server_url != 'https://github.com' && (!cancelled() && needs.scope.result == 'success' && needs.preflight.result == 'success' && needs.scope.outputs.android_device == 'true' && needs.scope.outputs.retain_android_device != 'true' && needs.preflight.outputs.android_device_retained != 'true') }}
+    runs-on: [self-hosted, macOS, ARM64, lab, apple, primary]
+    concurrency:
+      group: plurx-apple-silicon-heavy
+      cancel-in-progress: false
+    timeout-minutes: 35
+    env:
+      PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+      ANDROID_ADB_SERVER_PORT: "5138"
+    steps:
+      - name: Require the Android APK build to pass
+        env:
+          APK_BUILD_RESULT: ${{ needs.android_apks.result }}
+        run: test "$APK_BUILD_RESULT" = success
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify the M4 host and isolate Android SDK and AVD files
+        id: android_temp
+        run: |
+          test "$(uname -m)" = arm64
+          sysctl -n machdep.cpu.brand_string | grep -Fx 'Apple M4'
+          test "$(sysctl -n kern.hv_support)" = 1
+          echo "ANDROID_HOME=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$RUNNER_TEMP/android-sdk" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/android-home"
+          printf 'home=%s/android-home\n' "$RUNNER_TEMP" >> "$GITHUB_OUTPUT"
+      - name: Provision JDK 25 for the Android SDK
+        uses: https://github.com/actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          settings-path: ${{ steps.android_temp.outputs.home }}
+          overwrite-settings: false
+      - name: Download app and test APKs
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: android-tv-instrumentation-apks
+          path: clients/android/app/build/outputs/apk
+      - name: Verify both APK paths
+        run: |
+          test -s clients/android/app/build/outputs/apk/debug/app-debug.apk
+          test -s clients/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+      - name: Provision the vendored emulator action runtime
+        uses: https://data.forgejo.org/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24.22.1"
+      - name: Install locked emulator action dependencies
+        run: npm ci --prefix .github/actions/android-emulator-ready --ignore-scripts --omit=dev
+      - name: Run the Compose and TV focus suite on a disposable emulator
+        id: android_instrumentation
+        continue-on-error: true
+        uses: ./.github/actions/android-emulator-ready
+        env:
+          HOME: ${{ steps.android_temp.outputs.home }}
+        with:
+          api-level: 36
+          target: android-tv
+          arch: arm64-v8a
+          profile: tv_1080p
+          emulator-port: 5584
+          pre-emulator-launch-script: |
+            "$ANDROID_HOME/platform-tools/adb" start-server
+          force-avd-creation: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            mkdir -p target/validation
+            touch target/validation/android-instrumentation-started
+            test "$(adb -s "emulator-${EMULATOR_PORT}" shell getprop ro.product.cpu.abi | tr -d '\r')" = arm64-v8a
+            PLURX_ANDROID_SERIAL="emulator-${EMULATOR_PORT}" make android-instrumentation-run
+      - name: Freeze whether the first instrumentation script started
+        id: android_instrumentation_first_attempt
+        if: always()
+        run: |
+          if [[ -f target/validation/android-instrumentation-started ]]; then
+            echo "started=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "started=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Retry a pre-test emulator boot failure once
+        if: steps.android_instrumentation.outcome == 'failure' && steps.android_instrumentation_first_attempt.outputs.started == 'false'
+        uses: ./.github/actions/android-emulator-ready
+        env:
+          HOME: ${{ steps.android_temp.outputs.home }}
+        with:
+          # Retry provisioning or boot failure only when our script never
+          # started. Post-boot readiness has its own bounded stage retries;
+          # an instrumentation failure is never retried or hidden.
+          api-level: 36
+          target: android-tv
+          arch: arm64-v8a
+          profile: tv_1080p
+          emulator-port: 5584
+          pre-emulator-launch-script: |
+            "$ANDROID_HOME/platform-tools/adb" start-server
+          force-avd-creation: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            mkdir -p target/validation
+            touch target/validation/android-instrumentation-started
+            test "$(adb -s "emulator-${EMULATOR_PORT}" shell getprop ro.product.cpu.abi | tr -d '\r')" = arm64-v8a
+            PLURX_ANDROID_SERIAL="emulator-${EMULATOR_PORT}" make android-instrumentation-run
+      - name: Propagate an instrumented-test failure without retrying it
+        if: steps.android_instrumentation.outcome == 'failure' && steps.android_instrumentation_first_attempt.outputs.started == 'true'
+        run: exit 1
+      - name: Stop the job's ADB server
+        if: always()
+        run: |
+          if [ -x "$ANDROID_HOME/platform-tools/adb" ]; then
+            "$ANDROID_HOME/platform-tools/adb" kill-server || true
+          fi
+      - name: Upload Android test reports
+        if: always()
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: android-instrumentation-reports
+          path: |
+            clients/android/app/build/reports/androidTests
+            clients/android/app/build/outputs/androidTest-results
+            target/validation/android-instrumentation.txt
+          if-no-files-found: warn
+          retention-days: 1
+
+  package_smoke:
+    name: package and smoke (${{ matrix.arch }})
+    runs-on: ${{ fromJSON(matrix.runs_on) }}
+    concurrency:
+      # Forgejo coerces logical operators to booleans. Format the selected
+      # template directly so ARM64 shares the full Apple and device group.
+      group: ${{ format(matrix.concurrency_group, github.run_id) }}
+      cancel-in-progress: false
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.release_build == 'true' || needs.scope.outputs.container == 'true')
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            concurrency_group: plurx-package-{0}-amd64
+            timeout_minutes: 90
+            ready_timeout_seconds: 60
+            target: x86_64-unknown-linux-gnu
+            kernel_machine: x86_64
+            docker_machine: x86_64
+            runs_on: '["ci-nonvoter-heavy-amd64"]'
+          - arch: arm64
+            concurrency_group: plurx-apple-silicon-heavy
+            timeout_minutes: 150
+            # ARM64 can take over a minute to qualify the packaged FFmpeg probes.
+            ready_timeout_seconds: 120
+            target: aarch64-unknown-linux-gnu
+            kernel_machine: aarch64
+            docker_machine: aarch64
+            runs_on: '["self-hosted","Linux","ARM64","lab","ci-arm64"]'
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        if: matrix.arch == 'amd64'
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Prove the package runner and Docker engine are native
+        env:
+          ARCH: ${{ matrix.arch }}
+          DOCKER_ARCH: ${{ matrix.docker_machine }}
+          KERNEL_ARCH: ${{ matrix.kernel_machine }}
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = "Linux/$KERNEL_ARCH"
+          test "$(docker info --format '{{.OSType}}/{{.Architecture}}')" = "linux/$DOCKER_ARCH"
+      - id: buildx-cache
+        uses: ./.github/actions/buildx-cache
+        with:
+          lane: package-smoke-${{ matrix.arch }}
+      - name: Bound the AMD package builder before compilation
+        if: matrix.arch == 'amd64'
+        env:
+          BUILDER: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILDER" =~ ^plurx-[a-z0-9_.-]+$ ]] || exit 1
+          builder_info="$(docker buildx inspect "$BUILDER" | python3 -c 'import sys; data = sys.stdin.buffer.read(65537); len(data) <= 65536 or sys.exit("Buildx inspection exceeds 64 KiB"); sys.stdout.buffer.write(data)')"
+          printf '%s\n' "$builder_info" | awk -v expected="$BUILDER" '
+            /^Nodes:[[:space:]]*$/ { nodes = 1 }
+            !nodes && /^[[:space:]]*Name[[:space:]]*:/ {
+              names++
+              if ($0 !~ /^Name:[[:space:]]+/) invalid = 1
+              value = $0
+              sub(/^Name:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              if (value != expected) invalid = 1
+            }
+            !nodes && /^[[:space:]]*Driver[[:space:]]*:/ {
+              drivers++
+              if ($0 !~ /^Driver:[[:space:]]+/) invalid = 1
+              value = $0
+              sub(/^Driver:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              if (value != "docker-container") invalid = 1
+            }
+            END { if (names != 1 || drivers != 1 || !nodes || invalid) exit 1 }
+          '
+          container="buildx_buildkit_${BUILDER}0"
+          test "$(docker inspect --format '{{.Name}}' "$container")" = "/$container"
+          # This dedicated nonvoter builder shares the verified 20-GiB budget.
+          # Bound its sibling container independently of the runner service.
+          docker update --memory 20g --memory-swap 20g --pids-limit 4096 --cpuset-cpus 0-3 --cpu-period 100000 --cpu-quota 400000 "$container"
+          test "$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.CpusetCpus}} {{.HostConfig.PidsLimit}}' "$container")" = '21474836480 21474836480 400000 100000 0-3 4096'
+      - name: Derive the binary-only Bookworm build
+        id: binary-build
+        run: |
+          python3 -m validation.release_dockerfile --binary-export \
+            Dockerfile Dockerfile.binaries
+          echo "source_date_epoch=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Preflight package workspace space
+        run: scripts/release-package-candidate --check-space .
+      - name: Compile and export the exact candidate binaries
+        uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          builder: ${{ steps.buildx-cache.outputs.builder-name }}
+          context: .
+          file: Dockerfile.binaries
+          target: release-binaries
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=local,dest=binary-export
+          build-args: |
+            PLURX_BUILD_REF=${{ github.sha }}
+            PLURX_BUILD_SHA=${{ github.sha }}
+            SOURCE_DATE_EPOCH=${{ steps.binary-build.outputs.source_date_epoch }}
+          cache-from: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,scope=package-compile-{0}', matrix.arch) || '' }}
+          cache-to: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,mode=max,scope=package-compile-{0}', matrix.arch) || '' }}
+      - name: Bind the binary set to this candidate tree
+        run: |
+          scripts/release-package-candidate \
+            . . binary-export release-bin \
+            "${{ matrix.target }}" "$GITHUB_SHA" "$GITHUB_SHA"
+          for name in plurxd plurx-cluster-check; do
+            max_glibc=$(readelf --version-info "release-bin/$name" \
+              | sed -n 's/.*Name: GLIBC_\([0-9.]*\).*/\1/p' \
+              | sort -V | tail -1)
+            test -n "$max_glibc"
+            test "$(printf '%s\n' "$max_glibc" 2.36 | sort -V | tail -1)" = 2.36 || {
+              echo "::error::${{ matrix.arch }} $name requires GLIBC_$max_glibc; Bookworm provides 2.36"
+              exit 1
+            }
+          done
+      - name: Retain candidate binaries for push, tag, and qualification runs
+        if: needs.scope.outputs.qualification == 'true'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: package-smoke-binaries-${{ matrix.arch }}
+          path: |
+            release-bin/plurxd
+            release-bin/plurx-cluster-check
+            release-bin/*.dwp
+            release-bin/build-manifest.json
+            release-bin/*.sha256
+          if-no-files-found: error
+          retention-days: 1
+      - name: Retain candidate binaries for non-qualification push and tag runs
+        if: github.event_name == 'push' && needs.scope.outputs.qualification != 'true'
+        continue-on-error: true
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: package-smoke-binaries-${{ matrix.arch }}
+          path: |
+            release-bin/plurxd
+            release-bin/plurx-cluster-check
+            release-bin/*.dwp
+            release-bin/build-manifest.json
+            release-bin/*.sha256
+          if-no-files-found: error
+          retention-days: 1
+      # Dockerfile.release starts FROM the private, digest-pinned media
+      # runtime; its builder needs the same fleet credential the publishers use.
+      - name: Authenticate the runtime build to the private media-runtime registry
+        uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Build the runtime from only the verified binaries
+        uses: https://github.com/docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          builder: ${{ steps.buildx-cache.outputs.builder-name }}
+          context: .
+          file: Dockerfile.release
+          build-args: |
+            PLURX_MEDIA_RUNTIME_REPOSITORY=${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-media-runtime
+          push: false
+          load: true
+          platforms: linux/${{ matrix.arch }}
+          tags: plurx/plurxd:ci-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            tv.plurx.build-ref=${{ github.sha }}
+          cache-from: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,scope=package-runtime-{0}', matrix.arch) || '' }}
+          cache-to: ${{ steps.buildx-cache.outputs.local != 'true' && format('type=gha,mode=min,scope=package-runtime-{0}', matrix.arch) || '' }}
+      - name: Verify architecture, identity, and stop/start runtime
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: plurx/plurxd:ci-${{ matrix.arch }}
+          PLURX_CONTAINER_READY_TIMEOUT_SECONDS: ${{ matrix.ready_timeout_seconds }}
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = "linux/$ARCH"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMAGE")" = "$GITHUB_SHA"
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/p' Cargo.toml \
+            | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          test "$(docker run --rm --platform "linux/$ARCH" "$IMAGE" --version)" = "plurxd $version ($GITHUB_SHA)"
+          test "$(docker run --rm --platform "linux/$ARCH" \
+            --entrypoint /usr/local/bin/plurx-cluster-check \
+            "$IMAGE" build-identity)" = "$GITHUB_SHA"
+          scripts/container-smoke "$IMAGE"
+      - name: Back up the running image and restore it into a fresh container
+        env:
+          IMAGE: plurx/plurxd:ci-${{ matrix.arch }}
+        run: scripts/container-restore-smoke "$IMAGE"
+      - name: Retain the exact package receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: package-smoke-receipt-${{ matrix.arch }}
+          path: |
+            release-bin/build-manifest.json
+            release-bin/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Bound persistent BuildKit state
+        if: always() && steps.buildx-cache.outputs.local == 'true'
+        env:
+          BUILDER_NAME: ${{ steps.buildx-cache.outputs.builder-name }}
+        run: scripts/ci-buildkit-prune "$BUILDER_NAME" 50
+
+  # Only an operator's manual dispatch on main may publish a sha- image.
+  # Merging allocates no runtime sweep or image build (P-01 option (a)); the
+  # dispatch proves that exact main tree before moving the fleet image alias.
+  # Build on one X64 runner because every deployed voter is X64; versioned
+  # release tags keep their separate multi-architecture publisher.
+  publish_main:
+    name: publish merged image (Forgejo registry)
+    needs:
+      - scope
+      - mobile_version
+      - preflight
+      - check
+      - rust_coverage_report
+      - cluster_store
+      - cluster_topology
+      - cluster_transport_recovery
+      - cluster_wal
+      - cluster_daemon
+      - web_layout
+      - vod_web
+      - android_jvm
+      - apple
+      - android_device
+      - package_smoke
+    if: >-
+      github.server_url != 'https://github.com' && (
+      always() && github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && inputs.promotion_pr == '' &&
+      inputs.promotion_head_sha == '' && inputs.promotion_base_sha == '' &&
+      needs.scope.outputs.qualification != 'true' )
+    runs-on: [ci-nonvoter-heavy-amd64]
+    timeout-minutes: 90
+    concurrency:
+      group: publish-main-image
+      cancel-in-progress: false
+    steps:
+      - name: Verify effective nonvoter resource bounds
+        shell: sh
+        run: |
+          set -eu
+          cgroup_membership=/proc/self/cgroup
+          cgroup_mount=/sys/fs/cgroup
+          # Exactly one unified (cgroup v2) line; unrelated v1 hierarchies such as a
+          # VPN's net_cls may precede it on hybrid hosts and are ignored.
+          relative=
+          while IFS=: read -r hierarchy controllers path; do
+            if [ "$hierarchy" = 0 ]; then
+              if [ -n "$relative" ] || [ -n "$controllers" ]; then exit 1; fi
+              relative=$path
+            fi
+          done < "$cgroup_membership"
+          case "$relative" in /*) ;; *) exit 1 ;; esac
+          case "/$relative/" in */../*|*/./*) exit 1 ;; esac
+          cgroup_root="$cgroup_mount$relative"
+          for limit in memory.max=21474836480 memory.swap.max=0 'cpu.max=400000 100000' cpuset.cpus.effective=0-3 pids.max=4096; do
+            name=${limit%%=*}
+            expected=${limit#*=}
+            actual="$(cat "$cgroup_root/$name")"
+            if [ "$actual" != "$expected" ]; then
+              printf '%s\n' "Unexpected effective $name: $actual (required $expected)" >&2
+              exit 1
+            fi
+          done
+      - name: Require the post-merge validation fan-out
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          MOBILE_VERSION_RESULT: ${{ needs.mobile_version.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          MEASURE_COVERAGE: ${{ inputs.measure_coverage }}
+          COVERAGE_TEST_RESULT: ${{ needs.rust_coverage_report.result }}
+          CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
+          CLUSTER_TOPOLOGY_RESULT: ${{ needs.cluster_topology.result }}
+          CLUSTER_TRANSPORT_RECOVERY_RESULT: ${{ needs.cluster_transport_recovery.result }}
+          CLUSTER_WAL_RESULT: ${{ needs.cluster_wal.result }}
+          CLUSTER_DAEMON_RESULT: ${{ needs.cluster_daemon.result }}
+          WEB_LAYOUT_RESULT: ${{ needs.web_layout.result }}
+          VOD_WEB_RESULT: ${{ needs.vod_web.result }}
+          ANDROID_JVM_RESULT: ${{ needs.android_jvm.result }}
+          APPLE_RESULT: ${{ needs.apple.result }}
+          ANDROID_DEVICE_RESULT: ${{ needs.android_device.result }}
+          PACKAGE_SMOKE_RESULT: ${{ needs.package_smoke.result }}
+        run: |
+          if [ "$MEASURE_COVERAGE" = true ] && [ "$COVERAGE_TEST_RESULT" != success ]; then
+            echo 'The complete instrumented Rust qualification did not pass.' >&2
+            exit 1
+          fi
+          if [ "$CLUSTER_STORE_RESULT" != success ] || [ "$CHECK_RESULT" != success ]; then
+            echo "The official image requires successful Store and Rust verdicts" >&2
+            exit 1
+          fi
+          for result in \
+            "$SCOPE_RESULT" "$MOBILE_VERSION_RESULT" \
+            "$PREFLIGHT_RESULT" "$CHECK_RESULT" \
+            "$CLUSTER_STORE_RESULT" "$CLUSTER_TOPOLOGY_RESULT" \
+            "$CLUSTER_TRANSPORT_RECOVERY_RESULT" "$CLUSTER_WAL_RESULT" \
+            "$CLUSTER_DAEMON_RESULT" \
+            "$WEB_LAYOUT_RESULT" "$VOD_WEB_RESULT" \
+            "$ANDROID_JVM_RESULT" "$APPLE_RESULT" "$ANDROID_DEVICE_RESULT" \
+            "$PACKAGE_SMOKE_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "A post-merge validation job ended with: $result"; exit 1 ;;
+            esac
+          done
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Download exact workspace Rust partition receipts
+        if: inputs.measure_coverage != true
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: official-rust-*
+          path: target/validation/publish-rust
+          merge-multiple: true
+      - name: Require all official workspace Rust partitions
+        if: inputs.measure_coverage != true
+        run: python3 -m validation.workspace_rust_partitions --verify target/validation/publish-rust
+      - id: main-builder
+        uses: https://github.com/docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          name: plurx-main-${{ github.run_id }}-${{ github.run_attempt }}
+          driver-opts: default-load=true
+          buildkitd-config-inline: |
+            # The fleet registry is deliberately plain HTTP on the private LAN. A
+            # BuildKit container does not inherit Docker daemon insecure-registry
+            # settings, so the builder needs the same trust decision explicitly.
+            # Only requests to this exact address are affected.
+            [registry."${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}"]
+              http = true
+      - name: Bound the main publisher builder before compilation
+        env:
+          BUILDER: ${{ steps.main-builder.outputs.name }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILDER" =~ ^plurx-[a-z0-9_.-]+$ ]] || exit 1
+          builder_info="$(docker buildx inspect "$BUILDER" | python3 -c 'import sys; data = sys.stdin.buffer.read(65537); len(data) <= 65536 or sys.exit("Buildx inspection exceeds 64 KiB"); sys.stdout.buffer.write(data)')"
+          printf '%s\n' "$builder_info" | awk -v expected="$BUILDER" '
+            /^Nodes:[[:space:]]*$/ { nodes = 1 }
+            !nodes && /^[[:space:]]*Name[[:space:]]*:/ {
+              names++
+              if ($0 !~ /^Name:[[:space:]]+/) invalid = 1
+              value = $0
+              sub(/^Name:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              if (value != expected) invalid = 1
+            }
+            !nodes && /^[[:space:]]*Driver[[:space:]]*:/ {
+              drivers++
+              if ($0 !~ /^Driver:[[:space:]]+/) invalid = 1
+              value = $0
+              sub(/^Driver:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              if (value != "docker-container") invalid = 1
+            }
+            END { if (names != 1 || drivers != 1 || !nodes || invalid) exit 1 }
+          '
+          container="buildx_buildkit_${BUILDER}0"
+          test "$(docker inspect --format '{{.Name}}' "$container")" = "/$container"
+          # This dedicated nonvoter builder shares the verified 20-GiB budget.
+          # Bound its sibling container independently of the runner service.
+          docker update --memory 20g --memory-swap 20g --pids-limit 4096 --cpuset-cpus 0-3 --cpu-period 100000 --cpu-quota 400000 "$container"
+          test "$(docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.CpusetCpus}} {{.HostConfig.PidsLimit}}' "$container")" = '21474836480 21474836480 400000 100000 0-3 4096'
+      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Build once and publish the verified fleet image
+        env:
+          BUILDX_BUILDER: ${{ steps.main-builder.outputs.name }}
+          PLURX_BUILD_REF: ${{ github.sha }}
+          PLURX_BUILD_SHA: ${{ github.sha }}
+          PLURX_REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          PLURX_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: scripts/registry-push
+
+  # Configure this as the single required check for main-bound pull requests
+  # when repository protections become available. Until then it is the
+  # documented "pretty please" promotion verdict.
+  # A conditional job is valid when it either passed or was skipped because
+  # its surface was unaffected.
+  pr_gate:
+    name: Main promotion gate
+    if: >-
+      github.server_url != 'https://github.com' && (
+      always() && (github.event_name == 'pull_request' ||
+        (github.event_name == 'workflow_dispatch' &&
+          (inputs.promotion_pr != '' || inputs.promotion_head_sha != '' || inputs.promotion_base_sha != ''))) )
+    needs:
+      - scope
+      - mobile_version
+      - preflight
+      - check
+      - rust_coverage_report
+      - cluster_store
+      - cluster_topology
+      - cluster_transport_recovery
+      - cluster_wal
+      - cluster_daemon
+      - web_layout
+      - vod_web
+      - android_jvm
+      - apple
+      - android_device
+      - package_smoke
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    # The exact-tree receipt repeats complete live evidence authentication.
+    timeout-minutes: 10
+    steps:
+      - name: Require every selected job to pass
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          MOBILE_VERSION_RESULT: ${{ needs.mobile_version.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          MEASURE_COVERAGE: ${{ needs.scope.outputs.measure_coverage }}
+          COVERAGE_RESULT: ${{ needs.rust_coverage_report.result }}
+          CLUSTER_STORE_RESULT: ${{ needs.cluster_store.result }}
+          CLUSTER_TOPOLOGY_RESULT: ${{ needs.cluster_topology.result }}
+          CLUSTER_TRANSPORT_RECOVERY_RESULT: ${{ needs.cluster_transport_recovery.result }}
+          CLUSTER_WAL_RESULT: ${{ needs.cluster_wal.result }}
+          CLUSTER_DAEMON_RESULT: ${{ needs.cluster_daemon.result }}
+          WEB_LAYOUT_RESULT: ${{ needs.web_layout.result }}
+          VOD_WEB_RESULT: ${{ needs.vod_web.result }}
+          ANDROID_JVM_RESULT: ${{ needs.android_jvm.result }}
+          APPLE_RESULT: ${{ needs.apple.result }}
+          ANDROID_DEVICE_RESULT: ${{ needs.android_device.result }}
+          PACKAGE_SMOKE_RESULT: ${{ needs.package_smoke.result }}
+        run: |
+          if [ "$MEASURE_COVERAGE" = true ] && { [ "$CHECK_RESULT" != success ] || [ "$COVERAGE_RESULT" != success ]; }; then
+            echo "Enrolled Rust qualification did not finish: checks=$CHECK_RESULT coverage=$COVERAGE_RESULT" >&2
+            exit 1
+          fi
+          for result in \
+            "$SCOPE_RESULT" "$MOBILE_VERSION_RESULT" \
+            "$PREFLIGHT_RESULT" "$CHECK_RESULT" \
+            "$CLUSTER_STORE_RESULT" "$CLUSTER_TOPOLOGY_RESULT" \
+            "$CLUSTER_TRANSPORT_RECOVERY_RESULT" "$CLUSTER_WAL_RESULT" \
+            "$CLUSTER_DAEMON_RESULT" \
+            "$WEB_LAYOUT_RESULT" "$VOD_WEB_RESULT" \
+            "$ANDROID_JVM_RESULT" "$APPLE_RESULT" "$ANDROID_DEVICE_RESULT" \
+            "$PACKAGE_SMOKE_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "A selected validation job ended with: $result"; exit 1 ;;
+            esac
+          done
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: needs.scope.outputs.qualification == 'true'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve the current qualification refs
+        if: needs.scope.outputs.qualification == 'true' && github.event_name == 'pull_request'
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch --no-tags --force origin \
+            "+refs/heads/$HEAD_REF:refs/plurx/current-head" \
+            "+refs/heads/$BASE_REF:refs/plurx/current-base"
+          {
+            echo "PLURX_CURRENT_HEAD_SHA=$(git rev-parse --verify 'refs/plurx/current-head^{commit}')"
+            echo "PLURX_CURRENT_BASE_SHA=$(git rev-parse --verify 'refs/plurx/current-base^{commit}')"
+          } >> "$GITHUB_ENV"
+      - name: Check current ordinary-PR source-gate paperwork
+        if: github.event_name == 'workflow_dispatch' && inputs.workspace_rust_evidence != '' && inputs.predecessor_run == ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
+        run: python3 -m validation.source_gate_landing paperwork
+      - name: Write the exact-tree ordinary source-gate continuation record
+        if: inputs.predecessor_run != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PLURX_PREDECESSOR_RUN: ${{ inputs.predecessor_run }}
+        run: python3 -m validation.source_gate_repair finish
+      - name: Retain the authenticated source-gate continuation record
+        if: inputs.predecessor_run != ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: source-gate-repair-${{ github.run_id }}
+          path: target/validation/source-gate-repair/receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Write the exact-tree effort qualification record
+        if: needs.scope.outputs.qualification == 'true' && inputs.predecessor_run == ''
+        env:
+          PLURX_PULL_REQUEST: ${{ github.event.pull_request.number }}
+          PLURX_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PLURX_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+          PLURX_PROMOTION_PR: ${{ inputs.promotion_pr }}
+          PLURX_PROMOTION_HEAD_SHA: ${{ inputs.promotion_head_sha }}
+          PLURX_PROMOTION_BASE_SHA: ${{ inputs.promotion_base_sha }}
+          PLURX_PROMOTION_BINDING: ${{ needs.scope.outputs.promotion_binding }}
+          PLURX_RETAINED_UNITS: ${{ needs.scope.outputs.retained_units }}
+          PLURX_QUALIFICATION_RESULTS: >-
+            {"scope":"${{ needs.scope.result }}","mobile_version":"${{ needs.mobile_version.result }}","preflight":"${{ needs.preflight.result }}","rust":"${{ needs.check.result }}","cluster_store":"${{ needs.cluster_store.result }}","cluster_topology":"${{ needs.cluster_topology.result }}","cluster_transport_recovery":"${{ needs.cluster_transport_recovery.result }}","cluster_wal":"${{ needs.cluster_wal.result }}","cluster_daemon":"${{ needs.cluster_daemon.result }}","web_layout":"${{ needs.web_layout.result }}","vod_web":"${{ needs.vod_web.result }}","android_jvm":"${{ needs.android_jvm.result }}","apple":"${{ needs.apple.result }}","android_device":"${{ needs.android_device.result }}","package_smoke":"${{ needs.package_smoke.result }}"}
+        run: >-
+          python3 -m validation.qualification
+          --output target/validation/qualification-receipt.json
+      - name: Retain the effort qualification record
+        if: needs.scope.outputs.qualification == 'true' && github.event_name == 'pull_request'
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: effort-qualification-${{ github.event.pull_request.number }}
+          path: target/validation/qualification-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Retain the authenticated manual qualification record
+        if: needs.scope.outputs.qualification == 'true' && github.event_name == 'workflow_dispatch' && inputs.predecessor_run == ''
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: effort-qualification-${{ needs.scope.outputs.promotion_pr }}
+          path: target/validation/qualification-receipt.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  rust_coverage:
+    name: Rust workspace coverage evidence
+    needs: [scope, preflight]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
+    runs-on: [ci-nonvoter-heavy-amd64]
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - id: cargo-cache
+        uses: ./.github/actions/cargo-cache
+        with:
+          lane: coverage
+      - name: Pull the same pinned image as the Rust qualification
+        env:
+          REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          IMAGE: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+          PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! docker image inspect "$IMAGE" > /dev/null 2>&1; then
+            export DOCKER_CONFIG
+            DOCKER_CONFIG="$(mktemp -d)"
+            trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
+            printf '%s' "$PULL_TOKEN" | docker login --username noirr --password-stdin "$REGISTRY"
+            docker pull "$IMAGE"
+          fi
+      - name: Run the instrumented workspace, sharing and replicated tests
+        env:
+          IMAGE: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+          CACHE_ROOT: ${{ steps.cargo-cache.outputs.cache-root }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          output="$GITHUB_WORKSPACE/target/qualification-coverage-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          scripts/unit-coverage --qualification --image "$IMAGE" --cache-root "$CACHE_ROOT" --output "$output"
+          python3 -m validation.coverage_report stamp "$output/coverage.lcov" workspace
+      - name: Keep the workspace profile and its receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-coverage-workspace
+          path: |
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/receipt.json
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/coverage.lcov
+            target/qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}/profile.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+      - name: Enforce persistent Cargo bounds
+        if: always() && steps.cargo-cache.outputs.local == 'true'
+        uses: ./.github/actions/cargo-cache-finalize
+        with:
+          cache-root: ${{ steps.cargo-cache.outputs.cache-root }}
+          budget-gb: ${{ steps.cargo-cache.outputs.budget-gb }}
+          last-used: ${{ steps.cargo-cache.outputs.last-used }}
+
+  rust_coverage_report:
+    name: Rust coverage report
+    needs: [scope, rust_coverage, cluster_store, cluster_daemon]
+    if: github.server_url != 'https://github.com' && (needs.scope.outputs.measure_coverage == 'true')
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Download the contributing job profiles
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          pattern: rust-coverage-*
+          path: target/coverage-parts
+      - name: Download this run's verified Store shard census
+        uses: https://data.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4
+        with:
+          name: cluster-store-shard-aggregate
+          path: target/coverage-store
+      - name: Merge line profiles
+        run: >-
+          python3 -m validation.coverage_report target/coverage-parts
+          target/coverage-report target/coverage-store/cluster-store-shard-aggregate.json
+      - name: Keep the complete coverage receipt
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-qualification-coverage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/coverage-report/receipt.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Keep the detailed Rust line coverage report
+        uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
+        with:
+          name: rust-qualification-coverage-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/coverage-report/cov.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"
+
+  badge:
+    name: publish CI badge
+    if: github.server_url != 'https://github.com' && (!cancelled() && github.ref == 'refs/heads/main')
+    needs:
+      - scope
+      - mobile_version
+      - preflight
+      - rust_compile
+      - check
+      - cluster_store
+      - cluster_topology
+      - cluster_transport_recovery
+      - cluster_wal
+      - cluster_daemon
+      - web_layout
+      - vod_web
+      - android_jvm
+      - apple
+      - android_device
+      - package_smoke
+      - publish_main
+      - pr_gate
+    runs-on: [self-hosted, Linux, X64, lab, general]
+    container:
+      image: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}/noirr/plurx-ci@sha256:6a989b4d92f55b29befa9eae08f9cd59940b3067d771629549ebf5ab1f4d433d
+      options: --memory 7g --memory-swap 14g --cpus 3 --pids-limit 4096
+      credentials:
+        username: noirr
+        password: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 10
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Publish the aggregate CI result
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          PREFLIGHT_RESULT: ${{ needs.preflight.result }}
+          RUST_COMPILE_RESULT: ${{ needs.rust_compile.result }}
+          RUST_TEST_RESULT: ${{ needs.check.result }}
+          RESULTS: >-
+            ${{ needs.mobile_version.result }}
+            ${{ needs.cluster_store.result }}
+            ${{ needs.cluster_topology.result }}
+            ${{ needs.cluster_transport_recovery.result }}
+            ${{ needs.cluster_wal.result }} ${{ needs.cluster_daemon.result }}
+            ${{ needs.web_layout.result }} ${{ needs.vod_web.result }}
+            ${{ needs.android_jvm.result }} ${{ needs.apple.result }}
+            ${{ needs.android_device.result }}
+            ${{ needs.package_smoke.result }}
+            ${{ needs.publish_main.result }} ${{ needs.pr_gate.result }}
+        run: |
+          message=passing; fill='#4c1'; color=brightgreen
+          for result in "$SCOPE_RESULT" "$PREFLIGHT_RESULT" "$RUST_COMPILE_RESULT" "$RUST_TEST_RESULT"; do
+            if [ "$result" != success ]; then
+              message=failing; fill='#e05d44'; color=red
+            fi
+          done
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) message=failing; fill='#e05d44'; color=red ;;
+            esac
+          done
+          scripts/publish-badge \
+            --branch badges-ci \
+            --alias codex/badges-ci \
+            --filename ci \
+            --label 'main CI' \
+            --message "$message" \
+            --fill "$fill" \
+            --json-color "$color" \
+            --label-width 50 \
+            --message-width 48
+      - name: Restore persistent runner workspace ownership
+        if: always()
+        run: |
+          owner="$(stat -c '%u:%g' "$GITHUB_WORKSPACE")"
+          chown -R "$owner" "$GITHUB_WORKSPACE"

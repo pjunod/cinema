@@ -129,7 +129,17 @@ impl NodeResourceRuntime {
             if !crate::process::contained_launch::finite_native_startup_available() {
                 return None;
             }
-            let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path).ok()?;
+            let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)
+                .map_err(|error| {
+                    // Containment is off, not refused: finite VOD runs
+                    // uncontained on the serialized path instead.
+                    tracing::info!(
+                        path = %path.display(),
+                        %error,
+                        "no delegated native root; finite producers run uncontained"
+                    );
+                })
+                .ok()?;
             Some(FiniteNativeRoot {
                 path,
                 identity,

@@ -70,7 +70,7 @@ def duplicate_mapping_keys(path: Path) -> list[tuple[int, str]]:
 
 class CiCacheContractCase(unittest.TestCase):
     def test_github_yaml_has_no_duplicate_mapping_keys(self):
-        paths = sorted((ROOT / ".github/workflows").glob("*.y*ml"))
+        paths = sorted((ROOT / ".forgejo/workflows").glob("*.y*ml"))
         paths.extend(sorted((ROOT / ".github/actions").glob("*/action.y*ml")))
         failures = {
             str(path.relative_to(ROOT)): duplicates
@@ -86,7 +86,7 @@ class CiCacheContractCase(unittest.TestCase):
         prepare = (ROOT / "scripts/ci-cargo-cache-prepare").read_text(
             encoding="utf-8"
         )
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
 
         # The bound cannot be conditional on a rollout flag. It was, and the
         # flag was never set, so every job took the unbounded hosted path into
@@ -123,15 +123,15 @@ class CiCacheContractCase(unittest.TestCase):
         )
         self.assertNotIn("persistent-eligible", workflow)
         for caller in (
-            ".github/workflows/ci.yml",
-            ".github/workflows/effort-ci.yml",
-            ".github/workflows/store-shards.yml",
-            ".github/workflows/cluster-store-backstop.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/store-shards.yml",
+            ".forgejo/workflows/cluster-store-backstop.yml",
         ):
             text = (ROOT / caller).read_text(encoding="utf-8")
             self.assertNotIn("persistent-eligible", text)
             self.assertNotIn("          execution-mode:", text)
-        effort = (ROOT / ".github/workflows/effort-ci.yml").read_text(
+        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
         self.assertEqual(
@@ -603,7 +603,7 @@ class CiCacheContractCase(unittest.TestCase):
         action = (ROOT / ".github/actions/buildx-cache/action.yml").read_text(
             encoding="utf-8"
         )
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
 
         self.assertIn("keep-state: true", action)
         self.assertIn('"${RUNNER_ENVIRONMENT:-}" = github-hosted', action)
@@ -969,7 +969,7 @@ class CiCacheContractCase(unittest.TestCase):
                     os.environ["CARGO_TARGET_DIR"] = previous
 
     def test_scope_outputs_are_only_read_by_direct_dependents(self):
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
         matches = list(re.finditer(r"(?m)^  ([A-Za-z0-9_]+):\n", workflow))
         for index, match in enumerate(matches):
             end = matches[index + 1].start() if index + 1 < len(matches) else len(workflow)
@@ -1002,7 +1002,7 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertIn("scripts/ci-cargo-cache-refresh", finalizer)
         self.assertIn('touch -- "$last_used"', refresh)
         self.assertIn("always() && steps.cargo-cache.outputs.local == 'true'", (
-            ROOT / ".github/workflows/ci.yml"
+            ROOT / ".forgejo/workflows/ci.yml"
         ).read_text(encoding="utf-8"))
         self.assertIn('marker="$(dirname -- "$target_dir")/.last-used"', pruner)
         self.assertIn("cache remains over budget", pruner)
@@ -1034,8 +1034,8 @@ class CiCacheContractCase(unittest.TestCase):
         self.assertEqual(invalid.stdout.strip(), "legacy")
         self.assertIn("::warning::Unknown CI_EXECUTION_MODE", invalid.stderr)
 
-        workflow = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        effort = (ROOT / ".github/workflows/effort-ci.yml").read_text(
+        workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text(encoding="utf-8")
+        effort = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text(
             encoding="utf-8"
         )
         for text in (workflow, effort):

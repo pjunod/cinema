@@ -37,9 +37,9 @@ WORKFLOW = "rust-gate-image.yml"
 # Every workflow whose jobs run in the image. A lane missing from this list
 # keeps its old digest on a bump; `check` and tests/operations catch that.
 PINNED = (
-    ".github/workflows/ci.yml",
-    ".github/workflows/main-fast-lane.yml",
-    ".github/workflows/effort-ci.yml",
+    ".forgejo/workflows/ci.yml",
+    ".forgejo/workflows/main-fast-lane.yml",
+    ".forgejo/workflows/effort-ci.yml",
 )
 REFERENCE = re.compile(r"(noirr/plurx-rust-gate@)(sha256:[0-9a-f]{64})")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")

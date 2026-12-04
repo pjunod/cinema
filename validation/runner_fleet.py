@@ -36,7 +36,8 @@ FORGEJO_ROLE_LABELS = frozenset({
 })
 RUST_PARTITION_RUNS_ON = re.compile(
     r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"
-    r" == 'official-image' && \(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
+    r" == 'official-image' && (?:needs\.scope\.outputs\.measure_coverage != 'true' && )?"
+    r"\(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
     r" && '(\[[^'\n]*\])'"
     r" \|\| '(\[[^'\n]*\])'\) \}\}$"
 )
@@ -155,7 +156,7 @@ def parse_workflow(file: str, text: str) -> Workflow:
         key = start.group(1)
         name = re.search(r"(?m)^    name: (.+)$", block)
         condition = re.search(r"(?m)^    if: ?(.*)\n((?:      .*\n)*)", block + "\n")
-        uses = re.search(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)", block)
+        uses = re.search(r"(?m)^    uses: \./\.(?:forgejo|github)/workflows/([^\s@]+)", block)
         workflow.jobs.append(
             WorkflowJob(
                 workflow=file,

@@ -219,7 +219,8 @@ function settlePlaybackControlAcknowledgement(p,request){
         // successor reporter only after that callback has finished.
         setTimeout(()=>{
           if(PLAYER===p&&p.sessionId===pending.sessionId&&playbackOwnsAttachedMedia(p))
-            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap);
+            startPlaybackControl(document.getElementById("video"),p,pending.bootstrap,
+              !!pending.enhancementStatus&&p.enhancementStatus===pending.enhancementStatus);
         },0);
       }
     }
@@ -384,6 +385,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     // The successor's own enhancement claim, parsed as on a create response;
     // absent (an older server) stays null.
     enhancement:typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null,
+    enhancementStatus:null,enhancementIntent:null,
     hdr10plus:action.hdr10plus&&typeof action.hdr10plus==='object'?action.hdr10plus:null,
     deliveredDvProfile:action.effective_selection?.dynamic_range==='dolby_vision'
       ?action.delivered_dolby_vision_profile??null:null,
@@ -402,6 +404,13 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     incumbentHls:null,incumbentLoadPaused:false,incumbentResumeTimer:null,
     frameTimer:null,framePollTimer:null,frameListener:null,startedAt:Date.now()};
   p.prepared=state;
+  if(state.controlBootstrap&&typeof preparedEnhancementPending==="function"&&preparedEnhancementPending(state.enhancement)){
+    state.enhancementStatus={stage:"preparing"};
+    state.enhancementIntent=p.controlIntentGeneration||0;
+    // The current picture can already be enhanced. Its proof cannot settle
+    // the prepared picture, which owns this stage from exposure onward.
+    if(!playerEffectiveProcessing(p)) setPlayerEnhancementStatus(p,state.enhancementStatus);
+  }
   clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"staged",
     message:`preparing ${action.session_id} at film ${Math.round(filmMs/1000)}s `+
       `(origin ${Math.round(offeredOriginMs/1000)}s, ${preparedSelectionText(action.effective_selection)}) `+
@@ -1444,7 +1453,10 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   state.predecessor.controlObservation={element:retired,context};
   // Authoritative before visible, so anything that reads PLAYER.hls during the
   // swap reads the instance that owns the picture.
-  clearEffectiveProcessing(p);
+  const enhancesPicture=!!state.enhancementStatus&&state.enhancementIntent===(p.controlIntentGeneration||0);
+  clearEffectiveProcessing(p,enhancesPicture);
+  if(enhancesPicture&&p.enhancementStatus!==state.enhancementStatus)
+    setPlayerEnhancementStatus(p,state.enhancementStatus);
   // The successor's own enhancement, as its StartResponse reported it (null
   // when the server sent none); the predecessor's is kept for a rollback. The
   // report cleared above still gates any `requires_effective_processing` claim.
@@ -1556,6 +1568,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     p.preparedControlPending={actionId:state.actionId,sessionId:state.sessionId,
       predecessorSessionId:state.predecessor?.sessionId||null,
       bootstrap:state.controlBootstrap,sharedContext:state.sharedContext,
+      enhancementStatus:enhancesPicture?p.enhancementStatus:null,
       controlObservation:state.predecessor?.controlObservation};
     settleDirectedChange(p,p.directedChange,"committed",
       Math.round(performance.now()-((p.directedChange&&p.directedChange.tappedAt)||performance.now())));
@@ -1577,7 +1590,8 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     // to a session showing the viewer nothing.
     state.state="failed";
     if(p.preparedCommitting===state) p.preparedCommitting=null;
-    rollbackPreparedReplacement(p,state,spare);
+    if(rollbackPreparedReplacement(p,state,spare)&&typeof declinePreparedEnhancement==="function")
+      declinePreparedEnhancement(p,state,"The enhanced stream did not display a frame. Playback continued on the original picture.");
     queuePlaybackControlAcknowledgement(p,state.actionId,"failed");
     reportPreparedSeamAfterWindow(p,state,"switched_without_a_frame");
     // Rolled back to the incumbent, which is the quality the viewer was

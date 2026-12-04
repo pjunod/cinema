@@ -139,6 +139,7 @@ fn fits_after_release(
 struct PermitState {
     live_waiting: usize,
     live_capacity_waiting: usize,
+    background_pauses: usize,
     hardware_live: usize,
     hardware_background: usize,
     software_live_permits: usize,
@@ -260,10 +261,21 @@ impl PermitState {
                 .sum::<usize>()
     }
 
-    /// Background work stays parked while any live permit, live waiter or
-    /// handoff reservation exists.
+    fn background_paused(&self) -> bool {
+        self.background_pauses != 0
+    }
+
+    /// Background work stays parked during upgrade preparation and while any
+    /// live permit, live waiter or handoff reservation exists.
     fn background_blocked(&self) -> bool {
-        self.live_waiting > 0 || self.live_active() || self.has_reservation()
+        self.background_paused()
+            || self.live_waiting > 0
+            || self.live_active()
+            || self.has_reservation()
+    }
+
+    fn companion_blocked(&self) -> bool {
+        self.background_paused() || self.live_waiting > 0
     }
 }
 
@@ -395,7 +407,7 @@ impl SwPool {
             Priority::Background if permits.background_blocked() => {
                 return None;
             }
-            Priority::Companion if permits.live_waiting > 0 => return None,
+            Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
                 return None;
             }
@@ -598,6 +610,22 @@ pub struct TranscodePermit {
     software: Option<SwPermit>,
 }
 
+/// Owns one reversible pause of discretionary background work.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) struct BackgroundPause {
+    permits: Arc<Mutex<PermitState>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+impl Drop for BackgroundPause {
+    fn drop(&mut self) {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .background_pauses -= 1;
+    }
+}
+
 /// A cooperatively interruptible read enrolled by its original owner.
 #[derive(Debug, Default)]
 pub(crate) struct DisposableBackground {
@@ -639,9 +667,9 @@ impl TranscodePermit {
         }
         let original = Arc::new(DisposableBackground::default());
         permits.disposable_background = Arc::downgrade(&original);
-        let foreground_blocked = permits.live_capacity_waiting > 0;
+        let must_yield = permits.background_paused() || permits.live_capacity_waiting > 0;
         drop(permits);
-        if foreground_blocked {
+        if must_yield {
             original.cancel.cancel();
         }
         Some(original)
@@ -949,7 +977,7 @@ impl Admissions {
         match priority {
             Priority::Live if permits.background_active() => return None,
             Priority::Background if permits.background_blocked() => return None,
-            Priority::Companion if permits.live_waiting > 0 => return None,
+            Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
                 if (permits.live_waiting > 0 && claim.is_none()) || permits.background_active() =>
             {
@@ -1284,8 +1312,33 @@ impl Admissions {
             > 0
     }
 
-    /// Whether an admitted background worker must yield to foreground demand.
-    /// Its own background reservation is not competing work.
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    pub(crate) fn pause_background_for_upgrade(&self) -> BackgroundPause {
+        let read = {
+            let mut permits = self
+                .permits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            permits.background_pauses += 1;
+            permits.disposable_background.upgrade()
+        };
+        if let Some(read) = read {
+            read.cancel.cancel();
+        }
+        BackgroundPause {
+            permits: Arc::clone(&self.permits),
+        }
+    }
+
+    pub(crate) fn background_paused(&self) -> bool {
+        self.permits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .background_paused()
+    }
+
+    /// Whether an admitted background worker must yield to an upgrade or
+    /// foreground demand. Its own background reservation is not competing work.
     pub fn background_must_yield(&self) -> bool {
         self.permits
             .lock()
@@ -1475,7 +1528,7 @@ impl Admissions {
             Priority::Background if permits.background_blocked() => {
                 return None;
             }
-            Priority::Companion if permits.live_waiting > 0 => return None,
+            Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative if permits.live_waiting > 0 || permits.background_active() => {
                 return None;
             }
@@ -1939,7 +1992,7 @@ pub fn copy_memory_budget() -> (u64, &'static str) {
             ),
         }
     }
-    match crate::node_memory::node_memory_bytes() {
+    match plurx_core::resource_limits::node_memory_bytes() {
         Some(bytes) => (bytes / NODE_SHARE, "node_memory/8"),
         None => (DEFAULT_COPY_MEMORY_BUDGET, "default"),
     }
@@ -1986,7 +2039,7 @@ impl CopyMemoryPool {
     /// A pool of `budget` bytes on this node, whose own memory bounds every
     /// charge.
     pub fn new(budget: u64) -> Arc<Self> {
-        Self::on_node(budget, crate::node_memory::node_memory_bytes())
+        Self::on_node(budget, plurx_core::resource_limits::node_memory_bytes())
     }
 
     /// A pool of `budget` bytes on a node of `node_memory` bytes, if known.
@@ -2093,6 +2146,54 @@ impl CopyMemoryPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_pause_interrupts_background_work_and_reopens_on_drop() {
+        let admissions = Admissions::new();
+        let estimate = TranscodeResourceEstimate {
+            hardware_slot: false,
+            cpu_threads: 1,
+            decoder_threads: None,
+        };
+        let worker = admissions
+            .try_admit_bundle(1, 4, &estimate, Priority::Background)
+            .expect("admitted background work");
+        let read = worker
+            .register_disposable_background()
+            .expect("disposable read");
+        assert!(!read.cancel.is_cancelled());
+
+        let pause = admissions.pause_background_for_upgrade();
+        let overlapping_pause = admissions.pause_background_for_upgrade();
+        assert!(read.cancel.is_cancelled());
+        assert!(admissions.background_must_yield());
+        assert!(admissions.snapshot().background_active);
+        assert_eq!(admissions.snapshot().live_waiting, 0);
+        drop(read);
+        let late_read = worker
+            .register_disposable_background()
+            .expect("read registration races pause");
+        assert!(late_read.cancel.is_cancelled());
+        drop(late_read);
+        drop(worker);
+        assert!(!admissions.snapshot().background_active);
+
+        drop(pause);
+        assert!(admissions.try_acquire(1, Priority::Background).is_none());
+        assert!(admissions
+            .try_admit_software(4, 1, Priority::Background)
+            .is_none());
+        assert!(admissions
+            .try_admit_bundle(1, 4, &estimate, Priority::Companion)
+            .is_none());
+        assert!(admissions.try_acquire(1, Priority::Live).is_some());
+
+        drop(overlapping_pause);
+        assert!(!admissions.background_must_yield());
+        assert!(admissions
+            .try_admit_bundle(1, 4, &estimate, Priority::Background)
+            .is_some());
+    }
 
     #[test]
     fn a_free_live_admission_preserves_preparation_without_losing_fairness() {

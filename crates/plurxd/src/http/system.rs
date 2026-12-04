@@ -396,8 +396,9 @@ impl ResourceOwnershipDto {
 #[derive(Serialize)]
 pub struct SystemDto {
     pub platform: &'static str,
-    /// Measured effective constraints where supported; missing containment
-    /// data is tagged Unknown, never replaced with unconstrained host totals.
+    /// Measured effective constraints where supported. An unset limit is the
+    /// machine's own (MemTotal, fs.nr_open); only containment that cannot be
+    /// read is tagged Unknown.
     pub resource_limits: plurx_core::resource_limits::EffectiveLimits,
     pub resource_graphs: plurx_core::process::observation::ManagedGraphSnapshot,
     pub resource_ownership: ResourceOwnershipDto,

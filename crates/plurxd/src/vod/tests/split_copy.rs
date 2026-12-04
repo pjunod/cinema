@@ -211,6 +211,8 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
         .join(format!(".{segment}.{}.tmp", uuid::Uuid::new_v4()));
     let crash_bytes = [9; 100];
     std::fs::write(&crashed, crash_bytes).expect("bytes that never reached their name");
+    let legacy = rendition.dir.path().join(format!("{segment}.tmp"));
+    std::fs::write(&legacy, crash_bytes).expect("residue from the legacy writer");
 
     {
         let mut manifest = rendition.manifest.lock().await;
@@ -221,6 +223,7 @@ async fn split_copy_video_converges_after_a_crash_before_rename_without_touching
             "a temporary is never adopted"
         );
     }
+    assert!(!legacy.exists(), "adoption reclaims the fixed legacy temporary");
     sink.materialize(1, vec![2; 4096]).await.expect("retry after the crash");
     assert_eq!(
         std::fs::read(&crashed).expect("prior writer's temporary"),

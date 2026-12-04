@@ -8,7 +8,6 @@
 
 mod admission;
 mod availability;
-mod node_memory;
 use plurx_core::process::bounded as bounded_process;
 #[cfg(test)]
 #[path = "../../plurx-core/tests/support/queue_fixture.rs"]
@@ -2491,6 +2490,34 @@ async fn boot(
     .await
 }
 
+/// One startup line naming every capacity dimension this node could not
+/// measure and why. Admission refuses work that needs an Unknown dimension,
+/// so this is where a refused direct play or encode is first explained.
+async fn log_unknown_capacity(state: &AppState) {
+    let Some(runtime) = state.resource_runtime.as_ref() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let observed = match runtime.refresh_admission_capacity(deadline).await {
+        Ok(_) => runtime.accounting(),
+        Err(refusal) => Err(refusal),
+    };
+    match observed {
+        Ok(snapshot) if snapshot.capacity.unknown_measured().is_empty() => {
+            tracing::info!(
+                memory = ?snapshot.capacity.memory_bytes,
+                cpu = ?snapshot.capacity.cpu_ns_per_second,
+                "node capacity is known in every measured dimension"
+            );
+        }
+        Ok(snapshot) => tracing::warn!(
+            unknown = %snapshot.capacity.describe_unknown(),
+            "node capacity is unknown; work that needs these dimensions is refused"
+        ),
+        Err(refusal) => tracing::warn!(?refusal, "node capacity could not be observed"),
+    }
+}
+
 async fn boot_observing(
     mut config: Config,
     parts: Boot,
@@ -2605,6 +2632,7 @@ async fn boot_observing(
     // production rate-control arguments against this boot's real drivers and
     // publish only the effective result before any session can start.
     state.transcode.initialize_rate_control().await?;
+    log_unknown_capacity(&state).await;
     if let Err(error) = state
         .transcode
         .initialize_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))

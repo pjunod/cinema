@@ -764,7 +764,7 @@ impl TranscodeManager {
                 != plurx_core::playback::audio::resolve_audio(
                     selected_audio,
                     &claim.profile(),
-                    plurx_core::playback::audio::AudioRoute::Progressive,
+                    claim.muxed_copy_route(),
                     file.audio_offset_ms,
                 )
         {
@@ -804,6 +804,7 @@ impl TranscodeManager {
             Some(&executable.digest),
             Some(&engine.digest),
             (width, height),
+            Some(&audio_delivery),
         );
         if context.is_some_and(|context| {
             actual != context.recipe_digest
@@ -1012,7 +1013,7 @@ impl TranscodeManager {
         let audio = plurx_core::playback::audio::resolve_audio(
             selected_audio,
             &claim.profile(),
-            plurx_core::playback::audio::AudioRoute::Progressive,
+            claim.muxed_copy_route(),
             intent.audio_offset_ms,
         );
         if audio != intent.audio_delivery {
@@ -1060,6 +1061,7 @@ impl TranscodeManager {
             Some(&executable.digest),
             Some(&engine.digest),
             (intent.width, intent.height),
+            Some(&audio),
         );
         let mut request = SessionRequest {
             split_audio: false,

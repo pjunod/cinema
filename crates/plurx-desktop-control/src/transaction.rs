@@ -11,7 +11,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 pub const JOURNAL_SCHEMA: u32 = 1;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -405,6 +408,35 @@ pub fn clean_receipt_matches(j: &JournalV1, r: &ShutdownReceiptV1) -> bool {
         && r.store_closed
         && r.exit_class == ExitClass::Clean
 }
+/// Older daemons refuse immediately on a busy idle check. Retrying only
+/// that refusal lets a transient job finish without a second install. An
+/// older daemon still owns its shutdown protocol and clean receipt.
+fn prepare_macos_upgrade(daemon: &mut BoundDaemon, j: &JournalV1) -> Result<ShutdownPreparedV1> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let result = daemon.prepare(&j.transaction_id, j.operation, j.target_version.clone());
+        match result {
+            Err(error)
+                if error.code == ErrorCode::UnsafeShutdown
+                    && matches!(
+                        error.message.as_str(),
+                        "playback, recordings or response delivery remain active; wait for idle and try again"
+                            | "playback or recordings remain active; wait for idle and try again"
+                    ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(Error::new(
+                        error.code,
+                        "The installed server could not confirm it was idle. Its version reports playback, recordings and background work together, and cannot pause background work for an upgrade.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+}
+
 pub fn stop_clean(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV1) -> Result<()> {
     let observed = revalidate_policy(i, j)?;
     if !j.initial_running {
@@ -418,14 +450,29 @@ pub fn stop_clean(i: &InstallationV1, store: &TransactionStore, j: &mut JournalV
         return store.save(j);
     }
     let mut daemon = BoundDaemon::connect(i)?;
-    let prepared = daemon.prepare(&j.transaction_id, j.operation, j.target_version.clone())?;
+    let prepared = if i.method == InstallMethod::MacosNative && j.operation == Operation::Upgrade {
+        prepare_macos_upgrade(&mut daemon, j)?
+    } else {
+        daemon.prepare(&j.transaction_id, j.operation, j.target_version.clone())?
+    };
     j.expected_node_id = Some(daemon.identity.node_id.clone());
     j.process = Some(daemon.identity.process.clone());
     j.shutdown_generation = Some(prepared.generation.clone());
     // Write-ahead uncertain commitment: connection loss/controller death cannot make a committed fence look harmless.
     j.transition(Phase::ShutdownCommitted)?;
     store.save(j)?;
-    daemon.commit(prepared)?;
+    if let Err(error) = daemon.commit(&prepared) {
+        // A confirmed cancellation from the same bound process proves the
+        // write-ahead commitment never took effect. An ambiguous failure
+        // still requires the original receipt-based recovery.
+        if daemon.cancel(prepared).is_ok() {
+            // The generic transition cannot abandon an uncertain shutdown.
+            j.phase = Phase::Cancelled;
+            j.detail = Some(error.message.clone());
+            store.save(j)?;
+        }
+        return Err(error);
+    }
     process::wait_gone(daemon.peer(), Duration::from_secs(60))?;
     let receipt: ShutdownReceiptV1 = i
         .receipt_dir()?

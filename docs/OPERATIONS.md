@@ -3374,6 +3374,10 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
+- 2026-12-01: protocol 18 carries the selected source audio claim and
+  delivery for muxed fMP4. Workers in this cohort can mux qualified TrueHD.
+  Keep an eligible owner for each protocol. Drain protocol 17 ingress and
+  its sessions before upgrading the last protocol 17 node.
 - 2026-11-30: protocol 17 — the strict split VOD soundtrack identity can
   bind a prepared TrueHD proof. Keep an eligible owner for each protocol
   during the rollout. Drain protocol 16 ingress and its sessions before

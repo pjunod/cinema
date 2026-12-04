@@ -1,10 +1,10 @@
 # Contributor workflow
 
 The Forgejo repository is private because trusted self-hosted runners execute
-its workflows. The public GitHub mirror has no self-hosted runner registered,
-and every Forgejo job is gated off on github.com. GitHub branch protection is unavailable on the current account
-plan, so every contributor and coding agent must enforce the merge convention
-below.
+its workflows from `.forgejo/workflows`. The public mirror reads `.github/workflows`
+for GitHub releases and public media runtime publication. GitHub branch protection
+is unavailable on the current account plan, so every contributor and coding agent
+must enforce the merge convention below.
 
 ## Working efficiently — read this first
 
@@ -84,11 +84,11 @@ the landing message and reads the landing commit back. It exits 0 when
 landed, 1 when refused or conflicting and 2 on a usage or forge error
 (nothing merged in either case), and exits 3 when the merge happened but the
 landing commit is wrong and needs an errata row.
-`.github/workflows/landing-check.yml` fails on `main` for a landing made any
+`.forgejo/workflows/landing-check.yml` fails on `main` for a landing made any
 other way that lost its lines.
 
 The one exception is the fold's own `chore(fold):` pull request
-(`.github/workflows/fold.yml`). It only moves what is already on `main`:
+(`.forgejo/workflows/fold.yml`). It only moves what is already on `main`:
 client-fix rows from their folder into the ledger, and `status.d/` into
 `STATUS.md`. So it lands on the one check that matters for it, `scripts/fold`'s
 `verify` (only folded pages change and only absorbed fragments go; no row is
@@ -245,7 +245,7 @@ the merge base's. The plan and the slice order are in
 - Base each reviewable task branch on the current effort and open its pull
   request back into that effort.
 - Dispatch `Effort development gate` by hand before merging a task into the
-  effort, and do not merge on a red run. `.github/workflows/effort-ci.yml`
+  effort, and do not merge on a red run. `.forgejo/workflows/effort-ci.yml`
   runs only on `workflow_dispatch`: nothing fires it on a task pull request,
   so it gates a merge only when someone runs it first. It proves policy,
   formatting, static web contracts, and affected Rust/Apple/Android

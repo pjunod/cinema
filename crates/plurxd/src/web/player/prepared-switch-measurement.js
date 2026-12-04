@@ -390,6 +390,8 @@ function failPreparedReplacement(p,state,detail){
   // §3.3 row 18, the same reason as the abandonment above: the successor never
   // took the picture, so nothing the viewer can see has changed.
   raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
+  if(typeof declinePreparedEnhancement==="function")
+    declinePreparedEnhancement(p,state,"The enhanced stream could not complete the switch. Playback continued on the original picture.");
   freePreparedReplacement(p,state);
   // Until now this only acknowledged, logged and freed -- which was right
   // while a preparation was something the server started on its own. A
@@ -417,6 +419,8 @@ function abandonPreparedReplacement(p,ackState,reason){
     // tell them — so the ledger row IS the trace, and the fence keeps it so.
     raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
   }
+  if(state.enhancementStatus&&p.enhancementStatus===state.enhancementStatus)
+    setPlayerEnhancementStatus(p,null);
   freePreparedReplacement(p,state);
   return true;
 }
@@ -492,8 +496,8 @@ async function sendPlaybackControl(url,body,signal,linkReceipt=null){
   }
   return response.json();
 }
-function stopPlaybackControl(p){
-  clearEffectiveProcessing(p);
+function stopPlaybackControl(p,keepEnhancementStatus=false){
+  clearEffectiveProcessing(p,keepEnhancementStatus);
   // Settle first, then flush, then stop — in that order, because each step
   // destroys the means of the one before it. `abandonPreparedReplacement`
   // queues the settlement; `flushPreparedSettlement` is what actually gets it

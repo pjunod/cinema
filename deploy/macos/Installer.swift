@@ -45,7 +45,7 @@ final class Installer: NSObject, NSApplicationDelegate {
     private func install() {
         let progress = NSAlert()
         progress.messageText = "Installing Cinema"
-        progress.informativeText = "Keep this window open while Cinema installs the app and sets up the server."
+        progress.informativeText = "Cinema is preparing the installation. If the server is running, Cinema will wait for active work to finish."
         let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 280, height: 18))
         spinner.style = .bar
         spinner.isIndeterminate = true
@@ -119,8 +119,18 @@ final class Installer: NSObject, NSApplicationDelegate {
             return (nil, "")
         } catch {
             let details = (try? readLogTail(log)) ?? ""
-            return (error.localizedDescription, details)
+            return (controllerError(in: details) ?? error.localizedDescription, details)
         }
+    }
+
+    private static func controllerError(in output: String) -> String? {
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            guard let response = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let error = response["error"] as? [String: Any],
+                  let message = error["message"] as? String, !message.isEmpty else { continue }
+            return message
+        }
+        return nil
     }
 
     private static func readLogTail(_ log: URL) throws -> String {

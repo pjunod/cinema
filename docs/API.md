@@ -685,10 +685,17 @@ actually selected. `hwaccel_requested` is the saved node preference, and
 `memory_ceiling_bytes`, `open_file_ceiling` and `age_ms`. Dimensioned values use
 `{"state":"known","value":123}` or `{"state":"unknown","value":"reason"}`;
 unknown is never zero, idle, or permission to expand. Thread width is not measured
-CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings;
-inaccessible, hidden, unsupported or unbounded containment stays Unknown rather
-than falling back to host RAM/core counts. The read-only snapshot is cached for
-one second and does not change admission or configure the host.
+CPU demand. Linux cgroup-v2 constraints include visible ancestor ceilings.
+A limit that is not set is the machine's: with no `cpu.max` CPU is the
+scheduling width, and with no `memory.max` or `memory.high` on the cgroup path
+`memory_ceiling_bytes` is `MemTotal` (a set limit is taken only below it; swap
+is not counted). An unlimited NOFILE soft limit reports `fs.nr_open`. Each
+level's own `cgroup.controllers` decides which limits it can set; a
+controller's file that is listed but unreadable leaves only that dimension
+Unknown, as do unsupported platforms and an unreadable `/proc/meminfo`. A
+stricter limit above a private cgroup namespace's root is invisible from
+inside it and is not reported. The read-only snapshot is cached for one second
+and does not change admission or configure the host.
 
 `resource_graphs` contains at most 64 current managed graphs plus `truncated`.
 Each row reports its daemon-local `graph`, `managed_children`, sum of member CPU
@@ -1660,6 +1667,32 @@ HEVC decoding or original-progressive MP4 support does not imply this claim.
 The new preference applies to immutable VOD/fMP4; rolling MPEG-TS and Live TV
 retain their existing codec policy. A chosen HEVC recipe keeps its promised
 codec and output grade through recovery.
+
+For a muxed fMP4 HLS copy session, `hls_audio_sample_entries` can admit the
+selected TrueHD or DTS source track. Send unique exact values from this table.
+
+| Claim value | Source audio | HLS `CODECS` value |
+|---|---|---|
+| `mlpa` | Dolby TrueHD | `mlpa` |
+| `mp4a.A9` | DTS family, including DTS core and DTS-HD Master Audio | `mp4a.A9` |
+
+The catalog records the DTS family as `dts`. This entry requires a
+DTS-family decoder claim through `dts` in `audio`. Clients whose decoder
+supports only some DTS profiles omit the `mp4a.A9` claim.
+For TrueHD, declare a `truehd` decoder in `audio` or an
+encoded receiver route through `hls_audio_sinks`. Each receiver entry uses
+the `AudioSink` shape with `passthrough: true`, `max_channels`, and nonempty
+`sample_rates_hz` in source sample rates. Receiver codec names are `truehd`,
+`dts`, and `dts-hd-ma`. The selected TrueHD track must fit the declared
+receiver channel count and sample rate.
+
+Omit these fields or send empty lists to use the existing audio conversion
+policy. Audio timing offsets and MLP use that policy as well. The fields
+apply to a muxed copy session, for example a create body with `copy: true`
+and `split_audio: false`. Split HLS, direct play, progressive remux, and
+encoded VOD use their existing audio contracts. Dolby Vision conversion
+uses its established audio policy because it can select native split output.
+Read the session's `delivered_audio` for the selected track's actual copy or encode decision.
 
 Both wire shapes translate into one `DeviceCaps` and then one `DeviceProfile`,
 so a client upgrading from the query form to the document must get the same

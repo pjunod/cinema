@@ -845,7 +845,8 @@ class JanitorContractCase(unittest.TestCase):
         return "\n".join(
             path.read_text(encoding="utf-8")
             for extension in ("*.yml", "*.yaml")
-            for path in sorted((ROOT / ".github").rglob(extension))
+            for directory in (".forgejo", ".github")
+            for path in sorted((ROOT / directory).rglob(extension))
         )
 
     def test_a_requirement_larger_than_the_disk_is_said_out_loud_not_chased(self):

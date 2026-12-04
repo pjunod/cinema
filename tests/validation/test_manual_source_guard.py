@@ -35,10 +35,10 @@ class ManualSourceGuardTests(unittest.TestCase):
         authenticate.assert_called_once()
 
     def test_projection_removes_only_scope_token_plumbing_not_test_recipe(self):
-        raw = mirror_guard.read_file('.github/workflows/main-fast-lane.yml', binary=True)
+        raw = mirror_guard.read_file('.forgejo/workflows/main-fast-lane.yml', binary=True)
         projected = source.projected_main_workflow(raw)
         self.assertEqual(
-            source.projected_main_workflow(Path('.github/workflows/main-fast-lane.yml').read_bytes()),
+            source.projected_main_workflow(Path('.forgejo/workflows/main-fast-lane.yml').read_bytes()),
             projected,
         )
         self.assertEqual(source.retention.digest(projected), source.HARNESS['.github/workflows/main-fast-lane.yml'])
@@ -51,9 +51,12 @@ class ManualSourceGuardTests(unittest.TestCase):
         # A harness edit without its re-pin refuses every source-gate and
         # nextest continuation on the next PR (b4a5d0517).
         for path, digest in source.HARNESS.items():
-            raw = (mirror_guard.read_file(path, binary=True) if mirror_guard.is_ci_workflow(path)
-                   else Path(path).read_bytes())
-            if path == '.github/workflows/main-fast-lane.yml':
+            current_path = mirror_guard.workflow_path(path, forgejo_layout=True)
+            raw = (mirror_guard.read_file(current_path, binary=True) if mirror_guard.is_ci_workflow(path)
+                   else Path(current_path).read_bytes())
+            if current_path == '.forgejo/workflows/main-fast-lane.yml':
                 raw = source.projected_main_workflow(raw)
-            with self.subTest(path=path):
+            elif path == source.RUST_INPUTS:
+                digest = source.RELOCATED_RUST_INPUTS_SHA256
+            with self.subTest(path=current_path):
                 self.assertEqual(source.retention.digest(raw), digest)

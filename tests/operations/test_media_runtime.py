@@ -182,7 +182,7 @@ class MediaRuntimeTests(unittest.TestCase):
                 self.assertEqual(dockerfile.read_text(), source)
 
     def test_publication_workflow_is_manual_and_pins_published_native_platforms(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("workflow_dispatch:", workflow)
         self.assertNotIn("\n  push:", workflow)
         self.assertNotIn("\n  pull_request:", workflow)
@@ -201,7 +201,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertNotIn("imagetools", workflow)
 
     def test_maintenance_workflow_builds_audited_amd64_by_default(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("audited_amd64:", workflow)
         self.assertIn("default: true", workflow)
         self.assertEqual(workflow.count("if: matrix.arch == 'amd64' && inputs.audited_amd64"), 2)
@@ -218,7 +218,7 @@ class MediaRuntimeTests(unittest.TestCase):
         self.assertEqual(workflow.count("file: Dockerfile.media-runtime"), 3)
 
     def test_maintenance_workflow_publishes_dependencies_and_qualifies_the_application_bundle(self):
-        workflow = (ROOT / ".github/workflows/media-runtime.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/media-runtime.yml").read_text()
         self.assertIn("target: dv-processing-dependencies", workflow)
         # The helper bundle is never built by the maintenance recipe: the
         # application Dockerfile builds it against both candidates.
