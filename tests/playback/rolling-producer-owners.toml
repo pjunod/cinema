@@ -3290,7 +3290,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 "crates/plurxd/src/live_tv/tests.rs" = 31
 "crates/plurxd/src/macos_video.rs" = 4
 # Startup owns the superseded direct-source reconciliation loop.
-"crates/plurxd/src/main.rs" = 69
+# Cluster feature visibility (#2198): one shutdown-cancelled 15 s loop refreshes
+# the admission capacity sample off request paths; it holds no lease.
+"crates/plurxd/src/main.rs" = 70
 "crates/plurxd/src/media_pool.rs" = 6
 "crates/plurxd/src/media_sessions.rs" = 10
 "crates/plurxd/src/media_sessions/route_view_tests.rs" = 4
@@ -5068,6 +5070,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/channel_subjects.rs" = 2
 "crates/plurxd/src/clock_offset.rs" = 21
 "crates/plurxd/src/cluster.rs" = 10
+# Cluster feature visibility (#2198): the 15 s interval of the one
+# shutdown-cancelled admission refresh and counter sampling loop.
+"crates/plurxd/src/cluster_features.rs" = 1
 "crates/plurxd/src/copy_analysis/gap_fill_tests.rs" = 1
 "crates/plurxd/src/copy_analysis/physical.rs" = 3
 # The worker pressure interval cancels and awaits its held-source work before returning.
@@ -5112,6 +5117,9 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/http/auth.rs" = 1
 "crates/plurxd/src/http/browse.rs" = 2
 "crates/plurxd/src/http/chapter_thumbs.rs" = 2
+# Cluster feature visibility (#2198): one 2 s deadline bounds the admin
+# fan-out to peers' local feature reports; a late peer is reported unreachable.
+"crates/plurxd/src/http/cluster_features.rs" = 1
 "crates/plurxd/src/http/cluster_operations.rs" = 15
 "crates/plurxd/src/http/cluster_operations/tests.rs" = 17
 "crates/plurxd/src/http/developer.rs" = 5
@@ -7934,7 +7942,9 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/shared_receiver_playback.rs" = 2
 "crates/plurxd/src/http/shared_source_assets.rs" = 25
 "crates/plurxd/src/http/shared_source_direct_tests.rs" = 17
-"crates/plurxd/src/http/shared_source_forwarding.rs" = 13
+# Cluster feature visibility (#2198): three status() reads classify the owner's
+# answer to a forwarded Start; they launch no process.
+"crates/plurxd/src/http/shared_source_forwarding.rs" = 16
 "crates/plurxd/src/http/shared_source_forwarding_tests.rs" = 13
 "crates/plurxd/src/http/shared_source_ingress.rs" = 1
 "crates/plurxd/src/http/shared_source_playback.rs" = 10
