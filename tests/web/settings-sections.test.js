@@ -701,16 +701,16 @@ function shippedDeclares(name) {
 }
 
 test("Durable retry preserves its UUID after a transport failure and sends an object body", async () => {
-  const writes=[],queue={retries:new Map(),epoch:0};
-  const retry=new Function("DURABLE_ACTIVITY","crypto","api","toast","refreshDurableActivity",
-    `${shippedSource("retryDurableJob")}\nreturn retryDurableJob;`)(queue,{randomUUID:()=>"retry-uuid"},
+  const writes=[],ids=new Map();
+  const retry=new Function("ACTIVITY_RETRY_IDS","crypto","api","activityAct",
+    `${shippedSource("activityRetryId")}\n${shippedSource("activityJobRetry")}\nreturn activityJobRetry;`)(ids,{randomUUID:()=>"retry-uuid"},
     async(path,options)=>{writes.push({path,...options});if(writes.length===1)throw new Error("response lost");return {outcome:"existing"};},
-    ()=>{},async()=>{});
-  const button={disabled:false};
-  await retry("job",button);assert.equal(button.disabled,false);
-  await retry("job",button);
+    async(_id,_label,request)=>{try{return await request();}catch(error){return null;}});
+  await retry("job");
+  await retry("job");
   assert.deepEqual(writes.map(write=>write.body),[{request_id:"retry-uuid"},{request_id:"retry-uuid"}]);
-  assert.equal(queue.retries.size,0);
+  assert.equal(writes[0].path,"/cluster/jobs/job/retry");
+  assert.equal(ids.size,0);
 });
 
 function developerPanels(){

@@ -30,9 +30,8 @@ crates/plurxd/src/web/layouts/library-grids.js	TS2551	2
 crates/plurxd/src/web/layouts/renderers.js	TS2339	4
 crates/plurxd/src/web/layouts/renderers.js	TS2363	1
 crates/plurxd/src/web/layouts/theater.js	TS2769	1
-crates/plurxd/src/web/pages/activity-stream.js	TS2339	8
-crates/plurxd/src/web/pages/analysis.js	TS2339	10
-crates/plurxd/src/web/pages/analysis.js	TS2367	1
+crates/plurxd/src/web/pages/activity-stream.js	TS2339	3
+crates/plurxd/src/web/pages/analysis.js	TS2339	3
 crates/plurxd/src/web/pages/cluster-troubleshooting.js	TS2339	19
 crates/plurxd/src/web/pages/cluster.js	TS2339	6
 crates/plurxd/src/web/pages/home-helpers.js	TS2339	1

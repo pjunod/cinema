@@ -8,7 +8,6 @@ function pagePhaseName(route){
   if(route.startsWith("#/recordings")) return "recordings";
   if(route==="#/library-channels") return "library-channels";
   if(route==="#/activity") return "activity";
-  if(route==="#/analysis") return "analysis";
   if(isSettingsRoute(route)) return "settings";
   return "home";
 }
@@ -117,7 +116,6 @@ async function render(){
     else if(h==="#/live-tv") await viewLiveTv(generation);
     else if(h.startsWith("#/recordings")) await viewRecordings(generation);
     else if(h==="#/library-channels") await viewLibraryChannels(generation);
-    else if(h==="#/analysis") await viewAnalysis(generation);
     else if(isSettingsRoute(h)) await viewSettings(generation,!stayingInSettings);
     else await viewHome(generation);
     // Converted routes restore at the moment their content lands; this catches
