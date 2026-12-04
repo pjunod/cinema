@@ -276,7 +276,14 @@ pub fn router() -> axum::Router<AppState> {
     };
     axum::Router::new()
         .route("/clients", get(clients).post(register))
-        .route("/clients/{id}", delete(disconnect))
+        .route(
+            "/clients/{id}",
+            delete(disconnect).patch(super::access_tokens::rename_app_connection),
+        )
+        .route(
+            "/clients/{id}/secret",
+            post(super::access_tokens::replace_app_connection_secret),
+        )
         .route("/info", get(info))
         .route("/consent", post(consent))
         .route("/exchange", post(exchange))

@@ -53,6 +53,7 @@ pub(crate) use jellyfin::{
     standard_port_app as jellyfin_standard_port_app, StandardPort as JellyfinStandardPort,
     StandardPortStatus as JellyfinStandardPortStatus,
 };
+mod access_tokens;
 mod keys;
 mod libraries;
 pub(crate) mod library_channels;
@@ -406,7 +407,15 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/users/{id}/devices"
         | "/api/v1/users/{id}/devices/{prefix}"
         | "/api/v1/keys"
-        | "/api/v1/keys/{id}" => 0,
+        | "/api/v1/keys/{id}"
+        | "/api/v1/keys/{id}/replace"
+        // Personal access tokens and the one administrator read of every
+        // credential kind (Settings → Integrations → Access tokens).
+        | "/api/v1/access-tokens"
+        | "/api/v1/me/access-tokens"
+        | "/api/v1/me/access-tokens/{fingerprint}"
+        | "/api/v1/me/access-tokens/{fingerprint}/replace"
+        | "/api/v1/users/{id}/access-tokens/{fingerprint}" => 0,
 
         // Home projections.
         "/api/v1/home/previews"
@@ -744,6 +753,7 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/cluster/media/offers"
         | "/api/v1/cluster/artwork/{filename}"
         | "/api/v1/cluster/join-tokens"
+        | "/api/v1/cluster/join-tokens/{fingerprint}"
         | "/api/v1/cluster/learner-join-tokens"
         | "/api/v1/cluster/support-bundle"
         | "/api/v1/cluster/nodes/{node_id}/restart-preparation"
@@ -1821,7 +1831,30 @@ pub fn router(state: AppState) -> Router {
         // API keys (admin) — the machine credential. Managing keys is a
         // user action; USING one is not, and those routes take ScopedKey.
         .route("/keys", get(keys::list).post(keys::create))
-        .route("/keys/{id}", delete(keys::delete))
+        .route(
+            "/keys/{id}",
+            delete(keys::delete).patch(access_tokens::update_key),
+        )
+        .route("/keys/{id}/replace", post(access_tokens::replace_key))
+        // Personal access tokens: a sign-in kind with a name and an end
+        // date, made by its own account (Settings → Integrations).
+        .route("/access-tokens", get(access_tokens::overview))
+        .route(
+            "/me/access-tokens",
+            get(access_tokens::list_mine).post(access_tokens::create),
+        )
+        .route(
+            "/me/access-tokens/{fingerprint}",
+            delete(access_tokens::revoke_mine).patch(access_tokens::update),
+        )
+        .route(
+            "/me/access-tokens/{fingerprint}/replace",
+            post(access_tokens::replace),
+        )
+        .route(
+            "/users/{id}/access-tokens/{fingerprint}",
+            delete(access_tokens::revoke_for_user),
+        )
         // Targeted scan — key-scoped, for other applications. Not under
         // /libraries/{id} on purpose: the caller knows a path, not a plurx
         // library id, and plurx resolving it is one less thing for two
@@ -2129,7 +2162,14 @@ pub fn router(state: AppState) -> Router {
         .route("/trakt/sync", post(trakt::sync_now))
         // Membership control is admin-only. Join tokens remain the narrow
         // credential for role-specific peer admission.
-        .route("/cluster/join-tokens", post(cluster::issue_join_token))
+        .route(
+            "/cluster/join-tokens",
+            get(access_tokens::list_join_tokens).post(cluster::issue_join_token),
+        )
+        .route(
+            "/cluster/join-tokens/{fingerprint}",
+            delete(access_tokens::revoke_join_token),
+        )
         .route(
             "/cluster/learner-join-tokens",
             post(cluster::issue_learner_join_token),

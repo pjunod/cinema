@@ -764,6 +764,15 @@ impl ScopedKey {
             // Revoked is indistinguishable from never-existed, on purpose.
             return Err(ApiError::Unauthorized);
         }
+        // An end date set in Settings → Integrations. The date lives in its
+        // own table, so a node built before key end dates existed never
+        // reads it; the end is enforced once every node runs this build.
+        if let Some(expires_at) = state.store.api_key_expiry(key.id).await? {
+            if unix_seconds().is_none_or(|now| now >= expires_at) {
+                // Like a revoked key: an ended key looks like no key.
+                return Err(ApiError::Unauthorized);
+            }
+        }
         if !scopes.iter().any(|scope| key.allows(scope)) {
             // A real key that lacks every scope: Forbidden, because the
             // credential is valid and the answer is about permission.

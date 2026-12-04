@@ -8,7 +8,7 @@
 use axum::extract::{Path, State};
 use axum::Json;
 use plurx_core::auth;
-use plurx_core::domain::{scopes, ApiKey};
+use plurx_core::domain::ApiKey;
 use serde::{Deserialize, Serialize};
 
 use super::error::ApiError;
@@ -23,6 +23,17 @@ pub struct KeyDto {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub disabled: bool,
+    /// When the key stops working, if an end date was set (Unix seconds).
+    pub expires_at: Option<i64>,
+}
+
+impl KeyDto {
+    pub(crate) fn with_expiry(key: ApiKey, expires_at: Option<i64>) -> Self {
+        KeyDto {
+            expires_at,
+            ..KeyDto::from(key)
+        }
+    }
 }
 
 impl From<ApiKey> for KeyDto {
@@ -37,6 +48,7 @@ impl From<ApiKey> for KeyDto {
             created_at: k.created_at,
             last_used_at: k.last_used_at,
             disabled: k.disabled,
+            expires_at: None,
         }
     }
 }
@@ -70,24 +82,11 @@ pub async fn create(
             "a key needs a name — it is how you will know which one to revoke".to_owned(),
         ));
     }
-    if req.scopes.is_empty() {
-        return Err(ApiError::BadRequest(format!(
-            "a key with no scopes can do nothing; pick from: {}",
-            scopes::ALL.join(", ")
-        )));
-    }
     // Reject unknown scopes rather than storing them. A typo'd scope would
     // otherwise produce a key that looks correct in the UI and authorizes
     // nothing, and the failure would surface as a 403 in another
     // application, hours later.
-    for s in &req.scopes {
-        if !scopes::ALL.contains(&s.as_str()) {
-            return Err(ApiError::BadRequest(format!(
-                "unknown scope {s:?}; valid scopes are: {}",
-                scopes::ALL.join(", ")
-            )));
-        }
-    }
+    super::access_tokens::validate_scopes(&req.scopes)?;
 
     let secret = auth::generate_api_key().map_err(|e| ApiError::Internal(e.to_string()))?;
     let key = state
@@ -111,7 +110,20 @@ pub async fn list(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<KeyDto>>, ApiError> {
     let keys = state.store.list_api_keys().await?;
-    Ok(Json(keys.into_iter().map(KeyDto::from).collect()))
+    let expiries = state
+        .store
+        .api_key_expiries()
+        .await?
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    Ok(Json(
+        keys.into_iter()
+            .map(|key| {
+                let expires_at = expiries.get(&key.id).copied();
+                KeyDto::with_expiry(key, expires_at)
+            })
+            .collect(),
+    ))
 }
 
 /// DELETE /api/v1/keys/{id} (admin)
