@@ -729,19 +729,11 @@ async fn control(
         effective_selection: served.effective.clone(),
         action: ControlAction::None,
     };
-    let mut committed = false;
+    // A commit is applied only once its answer is valid and serialized: its
+    // answer is `none` (the committed slot offers nothing further).
+    let mut commit = None;
     match plan {
-        Some(AckPlan::Commit(action_id)) => {
-            if !session.commit_successor(&action_id) {
-                return refuse(
-                    StatusCode::CONFLICT,
-                    "stale_control",
-                    "the acknowledgement lost its prepared successor",
-                    None,
-                );
-            }
-            committed = true;
-        }
+        Some(AckPlan::Commit(action_id)) => commit = Some(action_id),
         Some(AckPlan::Abort(action_id)) => {
             session.abort_successor(&action_id);
         }
@@ -755,7 +747,7 @@ async fn control(
         }
         None => {}
     }
-    if !terminal {
+    if !terminal && commit.is_none() {
         session.compose_preparation(&mut response, &exchange, Instant::now());
     }
     let acknowledgement = exchange.acknowledgement.is_some();
@@ -781,12 +773,22 @@ async fn control(
     let Ok(body) = serde_json::to_vec(&response) else {
         return retry_later();
     };
+    if let Some(action_id) = &commit {
+        if !session.commit_successor(action_id) {
+            return refuse(
+                StatusCode::CONFLICT,
+                "stale_control",
+                "the acknowledgement lost its prepared successor",
+                None,
+            );
+        }
+    }
     if acknowledgement {
         session.retain_acknowledgement_reply(&exchange, &body);
     }
     // The commit answer is retained first: the predecessor then ends as
     // superseded, and a lost answer still replays.
-    if committed {
+    if commit.is_some() {
         session.request_end("superseded");
     }
     (

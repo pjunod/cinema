@@ -342,6 +342,8 @@ pub(super) enum Kind {
         predecessor: Arc<PlexSession>,
         slot: Uuid,
         deadline: Instant,
+        /// The ask it is staged for: its own digest (playback §5.2).
+        digest: String,
     },
 }
 
@@ -384,9 +386,6 @@ pub(super) async fn launch(
         kind,
     } = launch;
     let typed: CreateSession = serde_json::from_value(request.clone()).map_err(|_| invalid())?;
-    if !reader.viewer_allowed(user_id) {
-        return Err(viewer_link_required());
-    }
     let part = reader
         .playable_part(
             state,
@@ -623,7 +622,10 @@ pub(super) async fn launch(
             open_bodies: 0,
             prepared,
         }),
-        handoff: Mutex::new(successor::Handoff::default()),
+        handoff: Mutex::new(match &kind {
+            Kind::Fresh => successor::Handoff::default(),
+            Kind::Successor { digest, .. } => successor::Handoff::staged_for(digest.clone()),
+        }),
         served: std::sync::OnceLock::new(),
         ending: CancellationToken::new(),
         phase: watch::channel(EndPhase::Live).0,
@@ -633,14 +635,15 @@ pub(super) async fn launch(
     // sweep leaves it to this node. Until the answer is published it serves
     // nothing (`served` is unset); a failed start removes it as it ends.
     state.sharing.plex_sessions.insert(Arc::clone(&session));
-    // A successor whose ask was withdrawn while it started is not published:
-    // it ends through the ordinary End.
+    // A successor whose ask was withdrawn while it started is not published
+    // and Plex is never asked for it: it ends through the ordinary End.
     if let Kind::Successor {
         predecessor, slot, ..
     } = &kind
     {
         if !predecessor.attach_successor(*slot, &session) {
-            session.request_end("replaced");
+            session.abandon(state);
+            return Err(unavailable());
         }
     }
     let answer = session.begin(state, &proposal, members.as_ref()).await?;
@@ -752,6 +755,11 @@ impl PlexSession {
         proposal: &Proposal,
         members: Option<&plurx_core::plex_source::PlexSourceMembers>,
     ) -> Result<String, ApiError> {
+        // Asked to end before Plex was asked anything: Plex owes nothing.
+        if self.ending.is_cancelled() {
+            self.abandon(state);
+            return Err(unavailable());
+        }
         let decision = match self
             .client
             .decision(&self.token, &self.wire, &proposal.params)
@@ -954,21 +962,33 @@ impl PlexSession {
         state: &AppState,
         members: Option<&plurx_core::plex_source::PlexSourceMembers>,
     ) {
-        self.request_end("deleted");
-        self.retire(state, "deleted").await;
+        let reason = self.start_failure_reason();
+        self.request_end(reason);
+        self.retire(state, reason).await;
         let _ = self.client.stop(&self.token, &self.wire).await;
         settle(state, self.incarnation, Settlement::Absent, members).await;
-        self.phase.send_replace(EndPhase::Settled);
+        // Gone from the registry before it reads as settled.
         state.sharing.plex_sessions.remove(self.session_id);
+        self.phase.send_replace(EndPhase::Settled);
     }
 
     /// A Start that cannot be answered after Plex may have begun: the
     /// ordinary End, in the background.
     fn abandon(self: &Arc<Self>, state: &AppState) {
-        self.request_end("deleted");
+        self.request_end(self.start_failure_reason());
         let state = state.clone();
         let session = Arc::clone(self);
         tokio::spawn(async move { session.finish(&state).await });
+    }
+
+    /// Why a Start that could not be answered ends: a successor is
+    /// `replaced` (its predecessor plays on), anything else `deleted`.
+    fn start_failure_reason(&self) -> &'static str {
+        if self.live.lock().expect("plex session").prepared.is_some() {
+            "replaced"
+        } else {
+            "deleted"
+        }
     }
 
     /// Ask this session to end. The first reason is kept.
@@ -1271,8 +1291,9 @@ impl PlexSession {
         };
         let members = PlexReader::plex_members(state).await.ok().flatten();
         settle(state, self.incarnation, settlement, members.as_ref()).await;
-        self.phase.send_replace(EndPhase::Settled);
+        // Gone from the registry before it reads as settled.
         state.sharing.plex_sessions.remove(self.session_id);
+        self.phase.send_replace(EndPhase::Settled);
     }
 
     /// End the route so nothing more is served. Retried briefly; a route
@@ -1471,12 +1492,13 @@ impl PlexSessions {
     }
 
     fn remove(&self, session_id: Uuid) {
-        let removed = self
-            .sessions
-            .lock()
-            .expect("plex sessions")
-            .remove(&session_id);
-        let Some(replies) = removed.map(|session| session.take_replies()) else {
+        // The registry stays locked until the answers are moved, so an
+        // exact replay always finds them in one place or the other.
+        let mut sessions = self.sessions.lock().expect("plex sessions");
+        let Some(replies) = sessions
+            .remove(&session_id)
+            .map(|session| session.take_replies())
+        else {
             return;
         };
         if replies.is_empty() {

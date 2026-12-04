@@ -157,7 +157,7 @@ The wire is Cinema's shared successor wire (`http/shared_receiver_successor.rs`)
   - A newer ask is dispatched only once the withdrawn successor has settled, so that its row no longer names the predecessor.
   - It stages nothing of its own until committed.
 - **Idle end.** Requests to an uncommitted successor count as activity for neither it nor its predecessor; its deadline bounds it. A commit starts its idle clock.
-- **Forwarding.** Successor control exchanges that arrive at a non-owner node go over the T3b-2b hop unchanged; the owner answers them through the same `media::serve`.
+- **Forwarding.** Successor control exchanges that arrive at a non-owner node go over the T3b-2b hop unchanged; the owner answers them through the same `media::serve`. A forwarding node cannot replay a commit answer once the predecessor's route is retired: it answers `410 session_ended` without a hop, so the client reopens, and the fresh Start supersedes the successor by player key.
 
 ### 5.3 Direct play amendments (T3b-3a)
 

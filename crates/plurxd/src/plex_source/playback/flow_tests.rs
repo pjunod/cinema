@@ -34,6 +34,11 @@ const VIEWER: &str = "8.8.4.4";
 /// A viewer the fake server refuses as remote (Plex code 2013).
 const REMOTE: &str = "1.1.1.1";
 const STOP: &str = "/video/:/transcode/universal/stop";
+const DECISION: &str = "/video/:/transcode/universal/decision";
+const START: &str = "/video/:/transcode/universal/start.m3u8";
+/// How long a test waits for a session's end phase before failing; it
+/// only keeps a session that never ends from hanging the test.
+const END_BOUND: Duration = Duration::from_secs(60);
 
 fn fixture(name: &str) -> String {
     let path = format!(
@@ -51,6 +56,9 @@ struct Pms {
     /// Held by a test to keep Plex's decision answer waiting: a Start
     /// still in flight.
     decision_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Held by a test to keep Plex's item read waiting: a Start that has
+    /// not reached Plex's decision yet.
+    metadata_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One request to the fake: its path and query, and its forwarded viewer.
@@ -107,6 +115,8 @@ async fn serve() -> (String, Pms) {
         .route(
             "/library/metadata/1",
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                let gate = Arc::clone(&p.metadata_gate);
+                let _open = gate.lock().await;
                 answer(&p, &uri, &h, || json_body("pms/metadata-movie-1.json"))
             }),
         )
@@ -278,14 +288,28 @@ impl Harness {
         StatusCode::SERVICE_UNAVAILABLE
     }
 
+    /// Wait until every session this node still holds has settled (its
+    /// end phase, not a poll), then every Plex row must be settled. The
+    /// bound only keeps a session that never ends from hanging the test.
     async fn settled(&self) {
-        for _ in 0..200 {
-            if self.unsettled().await == 0 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let held: Vec<_> = self
+            .state()
+            .sharing
+            .plex_sessions
+            .sessions
+            .lock()
+            .expect("plex sessions")
+            .values()
+            .cloned()
+            .collect();
+        for session in held {
+            assert!(
+                session.settled_within(END_BOUND).await,
+                "Plex session {} did not settle",
+                session.session_id
+            );
         }
-        panic!("Plex rows did not settle");
+        assert_eq!(self.unsettled().await, 0, "Plex rows did not settle");
     }
 }
 
@@ -1281,22 +1305,24 @@ mod forwarding {
         );
 
         // DELETE ends the session; Plex is stopped once and the row settles.
-        // An end still being written answers 503 and the client asks again
-        // (`Harness::release`). Once the route has retired the owner refuses
-        // the hop, and the edge answers the ended route's DELETE 204 itself.
-        let (mut status, _) = owner(&h, hop(&route, PlexForwardOperation::End))
+        // The owner answers 204 once access has ended, or 503 with
+        // `Retry-After` while the end is still being written (store writes
+        // on a loaded host can outlast its 4 s wait). A client asks again
+        // after that; the test waits on the session's end phase instead.
+        let session = h
+            .state()
+            .sharing
+            .plex_sessions
+            .get(session_of(&answer))
+            .expect("registered");
+        let (status, _) = owner(&h, hop(&route, PlexForwardOperation::End))
             .await
             .expect("end");
-        for _ in 0..10 {
-            if status != StatusCode::SERVICE_UNAVAILABLE {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            status = owner(&h, hop(&route, PlexForwardOperation::End))
-                .await
-                .map_or(StatusCode::NO_CONTENT, |(status, _)| status);
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            assert!(session.retired(END_BOUND).await);
+        } else {
+            assert_eq!(status, StatusCode::NO_CONTENT);
         }
-        assert_eq!(status, StatusCode::NO_CONTENT);
         h.settled().await;
         assert_eq!(h.pms.asked(STOP).len(), 1);
     }
@@ -1656,24 +1682,25 @@ mod successors {
     }
 
     /// Wait until the session has left the registry and its row settled.
+    /// The session reached its settled phase: it has left the registry and
+    /// its row is settled.
     async fn gone(h: &Harness, session: Uuid, incarnation: Uuid) {
-        for _ in 0..200 {
-            let unsettled = h
-                .state()
-                .store
-                .unsettled_plex_sessions(16)
-                .await
-                .expect("rows");
-            if h.state().sharing.plex_sessions.get(session).is_none()
-                && !unsettled
-                    .iter()
-                    .any(|row| row.incarnation_id == incarnation)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        if let Some(held) = h.state().sharing.plex_sessions.get(session) {
+            assert!(
+                held.settled_within(END_BOUND).await,
+                "session {session} did not end and settle"
+            );
         }
-        panic!("session {session} did not end and settle");
+        assert!(h.state().sharing.plex_sessions.get(session).is_none());
+        let unsettled = h
+            .state()
+            .store
+            .unsettled_plex_sessions(16)
+            .await
+            .expect("rows");
+        assert!(!unsettled
+            .iter()
+            .any(|row| row.incarnation_id == incarnation));
     }
 
     #[tokio::test]
@@ -1801,6 +1828,97 @@ mod successors {
         changed["buffered_through_ms"] = json!(5000);
         let (status, _) = control(&h, predecessor, &changed).await;
         assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    /// The Start answer of a registered session, as its client holds it.
+    fn start_answer(h: &Harness, session: Uuid) -> Value {
+        let held = h
+            .state()
+            .sharing
+            .plex_sessions
+            .get(session)
+            .expect("registered");
+        serde_json::to_value(&held.served().expect("published").start).expect("answer")
+    }
+
+    #[tokio::test]
+    async fn a_committed_successor_stages_its_own_successor_for_a_changed_selection() {
+        let h = harness().await;
+        let (answer, predecessor) = playing(&h, "tv-again").await;
+        let predecessor_incarnation = incarnation(&h, predecessor);
+        let (offer, sequence) = ask_until_settled(&h, &answer, predecessor, 2, 480).await;
+        let (action_id, successor) = offered(&offer);
+        let commit = exchange(
+            &answer,
+            sequence + 1,
+            480,
+            true,
+            Some(ack(&action_id, "committed")),
+        );
+        let (status, body) = control(&h, predecessor, &commit).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        gone(&h, predecessor, predecessor_incarnation).await;
+
+        // The client changed its selection again during the handoff: the
+        // first exchange on the committed successor already asks for 360.
+        // The successor delivers the ask it was staged for (480), so this is
+        // a change, and it stages a successor of its own.
+        let own = start_answer(&h, successor);
+        let (next, _) = ask_until_settled(&h, &own, successor, 1, 360).await;
+        let (_, third) = offered(&next);
+        assert_ne!(third, successor);
+        assert_ne!(third, predecessor);
+        // Back to the ask it delivers: that offer is withdrawn and nothing
+        // stages, since the successor already plays it.
+        let (status, body) = control(&h, successor, &exchange(&own, 200, 480, true, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["delivery"]["preparation"], json!("none"));
+    }
+
+    #[tokio::test]
+    async fn a_successor_withdrawn_before_its_start_never_reaches_plex() {
+        let h = harness().await;
+        let (answer, predecessor) = playing(&h, "tv-withdrawn").await;
+        let decisions = h.pms.asked(DECISION).len();
+        let starts = h.pms.asked(START).len();
+
+        // The successor's Start waits on Plex's item read; a newer ask
+        // withdraws it meanwhile.
+        let hold = Arc::clone(&h.pms.metadata_gate);
+        let held = hold.lock().await;
+        let (status, body) = control(&h, predecessor, &exchange(&answer, 2, 480, true, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["delivery"]["preparation"], json!("staging"));
+        let (status, body) = control(&h, predecessor, &exchange(&answer, 3, 360, true, None)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json_of(&body)["delivery"]["preparation"], json!("none"));
+        drop(held);
+
+        // The newer ask stages only once the withdrawn one has settled; by
+        // then Plex was asked for one decision and one start, the newer
+        // successor's, and none for the withdrawn one.
+        let began = Instant::now();
+        let mut sequence = 4;
+        let offer = loop {
+            let (status, body) = control(
+                &h,
+                predecessor,
+                &exchange(&answer, sequence, 360, true, None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let body = json_of(&body);
+            if body["delivery"]["preparation"] == json!("offered") {
+                break body;
+            }
+            assert!(began.elapsed() < END_BOUND, "the newer ask never staged");
+            sequence += 1;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        offered(&offer);
+        assert_eq!(h.pms.asked(DECISION).len(), decisions + 1);
+        assert_eq!(h.pms.asked(START).len(), starts + 1);
+        assert_eq!(h.unsettled().await, 2);
     }
 
     #[tokio::test]

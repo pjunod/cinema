@@ -116,6 +116,15 @@ impl Slot {
 }
 
 impl Handoff {
+    /// A successor's bookkeeping: its own digest is the ask it was staged
+    /// for, so a changed selection on its first exchange stages again.
+    pub(super) fn staged_for(digest: String) -> Self {
+        Self {
+            own_digest: Some(digest),
+            ..Self::default()
+        }
+    }
+
     /// Take an uncommitted slot out, remembering what still has to settle
     /// before a newer ask may stage.
     fn withdraw(&mut self) -> Option<Arc<PlexSession>> {
@@ -325,7 +334,7 @@ impl PlexSession {
             }
             handoff.slot = Some(Slot {
                 id: slot,
-                digest,
+                digest: digest.clone(),
                 deadline,
                 successor: None,
                 refused: false,
@@ -338,7 +347,7 @@ impl PlexSession {
         let login_hash = login_hash.unwrap_or_else(|| self.intent.login_hash.clone());
         tokio::spawn(async move {
             if let Err(reason) = predecessor
-                .begin_successor(&state, slot, deadline, request_json, login_hash)
+                .begin_successor(&state, slot, deadline, digest, request_json, login_hash)
                 .await
             {
                 tracing::info!(target: "plurx::sharing", incarnation = %predecessor.incarnation,
@@ -356,6 +365,7 @@ impl PlexSession {
         state: &AppState,
         slot: Uuid,
         deadline: Instant,
+        digest: String,
         request_json: String,
         login_hash: String,
     ) -> Result<(), &'static str> {
@@ -379,6 +389,9 @@ impl PlexSession {
         let reader = PlexReader::open(&state.sharing.plex, &state.sharing.key, state, &import)
             .await
             .map_err(|_| "plex_server_unavailable")?;
+        if !reader.viewer_allowed(self.user_id()) {
+            return Err("sharing_plex_viewer_link_required");
+        }
         let request: Value = serde_json::from_str(&request_json).map_err(|_| "invalid_request")?;
         let field = |name: &str| {
             request
@@ -411,6 +424,7 @@ impl PlexSession {
                     predecessor: Arc::clone(self),
                     slot,
                     deadline,
+                    digest,
                 },
             },
         )
