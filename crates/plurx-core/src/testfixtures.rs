@@ -1092,10 +1092,7 @@ pub fn assert_dv_blocks_kept(
         .windows(2)
         .find(|pair| pair[0].presentation == pair[1].presentation)
     {
-        panic!(
-            "{route}: two delivered frames at {}",
-            pair[0].presentation
-        );
+        panic!("{route}: two delivered frames at {}", pair[0].presentation);
     }
     let first = &delivered[0];
     let start = match offset {
