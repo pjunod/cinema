@@ -4140,14 +4140,17 @@ impl TranscodeManager {
 
     /// Probe the held descriptor and verify it against the stored probe, and
     /// attest the timing reporter that read it.
+    ///
+    /// The result borrows only the request's file (`'a`); the source fence is
+    /// borrowed for the stage alone (`'s`), so the caller can still move it.
     #[inline(never)]
-    fn verify_held_vod_source<'a>(
-        &'a self,
+    fn verify_held_vod_source<'a: 's, 's>(
+        &'s self,
         inputs: VodPlannerInputs<'a>,
-        source: &'a crate::fragment_index_cluster::SourceFence,
-        probe: Option<&'a str>,
+        source: &'s crate::fragment_index_cluster::SourceFence,
+        probe: Option<&'s str>,
         legacy_clock_reporter: Option<crate::ffmpeg::EncodedExecutable>,
-    ) -> VodPlannerStage<'a, HeldVodProbe<'a>> {
+    ) -> VodPlannerStage<'s, HeldVodProbe<'a>> {
         Box::pin(async move {
             let VodPlannerInputs {
                 req,
