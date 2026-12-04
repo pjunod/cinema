@@ -2775,13 +2775,15 @@ pattern = "cache_route_if_generation"
 [[module_symbols]]
 id = "m4-predetermined-takeover-worker-id"
 pattern = "provisional_session_id"
+# 3 -> 4 with Activity roles (PR #2203): the session-placement test builds one
+# SessionTakeoverStart to show a takeover names its predecessor. Test-only.
 [module_symbols.occurrences]
 "crates/plurxd/src/media_sessions.rs" = 2
 "crates/plurxd/src/transcode/manager/create.rs" = 1
 "crates/plurxd/src/transcode/manager/start.rs" = 2
 "crates/plurxd/src/transcode/session_request.rs" = 1
 "crates/plurxd/src/transcode/test_support.rs" = 1
-"crates/plurxd/src/transcode/tests/chunk_02.rs" = 3
+"crates/plurxd/src/transcode/tests/chunk_02.rs" = 4
 "crates/plurxd/src/transcode/tests/chunk_03.rs" = 2
 
 [[module_symbols]]
