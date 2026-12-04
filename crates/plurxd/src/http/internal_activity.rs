@@ -1535,12 +1535,14 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
                     delivered_bps: session.delivered_bps,
-                    viewer: DeliveryViewer::default(),
+                    viewer: DeliveryViewer {
+                        client: candidate.client.map(str::to_owned),
+                        ..DeliveryViewer::default()
+                    },
                     route,
                 });
             }
             ActivityCandidate::Vod(session) => {
-                let session = *session;
                 let route = vod_route(
                     &session.id,
                     &crate::transcode::SessionPlacement {
@@ -1550,23 +1552,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     &sharing_sources,
                     &state.node_id,
                 );
-                deliveries.push(ActivityDelivery {
-                    vod_observation: session.observation.clone(),
-                    method: session.method.as_str().to_owned(),
-                    presentation: Some("vod".to_owned()),
-                    user: bounded_text(session.user_name, MAX_USER_BYTES),
-                    file_id: session.file_id,
-                    item_id: session.item_id,
-                    title: bounded_text(session.item_title, MAX_TITLE_BYTES),
-                    session_id: Some(crate::transcode::session_log_id(&session.id)),
-                    stop_id: None,
-                    started_unix: session.started_unix,
-                    idle_seconds: session.idle_seconds,
-                    delivered_bytes: Some(session.delivered_bytes),
-                    delivered_bps: session.delivered_bps,
-                    viewer: DeliveryViewer::default(),
-                    route,
-                });
+                deliveries.push(vod_delivery(*session, route));
             }
             ActivityCandidate::Remux(stream) => {
                 deliveries.push(ActivityDelivery {
@@ -1659,6 +1645,33 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     // Attempts decorate rows; they take only what the rows left.
     attach_placements(&mut snapshot, recent_stream_placements());
     snapshot
+}
+
+/// One HLS/VOD session's Activity row.
+fn vod_delivery(
+    session: crate::vodserve::VodDeliveryInfo,
+    route: ActivityRoute,
+) -> ActivityDelivery {
+    ActivityDelivery {
+        vod_observation: session.observation.clone(),
+        method: session.method.as_str().to_owned(),
+        presentation: Some("vod".to_owned()),
+        user: bounded_text(session.user_name, MAX_USER_BYTES),
+        file_id: session.file_id,
+        item_id: session.item_id,
+        title: bounded_text(session.item_title, MAX_TITLE_BYTES),
+        session_id: Some(crate::transcode::session_log_id(&session.id)),
+        stop_id: None,
+        started_unix: session.started_unix,
+        idle_seconds: session.idle_seconds,
+        delivered_bytes: Some(session.delivered_bytes),
+        delivered_bps: session.delivered_bps,
+        viewer: DeliveryViewer {
+            client: session.client.map(str::to_owned),
+            ..DeliveryViewer::default()
+        },
+        route,
+    }
 }
 
 #[derive(Debug)]
@@ -2754,6 +2767,7 @@ mod tests {
             .map(|index| crate::transcode::DeliveryCandidate {
                 id: format!("transcode-{index:04}"),
                 started_unix: index as i64,
+                client: None,
             })
             .collect();
         let remuxes = (0..MAX_DELIVERIES)
@@ -2796,6 +2810,37 @@ mod tests {
     }
 
     #[test]
+    fn an_hls_vod_delivery_row_names_its_client() {
+        let session = crate::vodserve::VodDeliveryInfo {
+            dolby_vision_refit: None,
+            dv_refit_digest: None,
+            dv_refit_identity_reason: None,
+            observation: None,
+            delivered_bytes: 0,
+            delivered_bps: None,
+            delivered_idle_ms: 0,
+            placed_by_node_id: None,
+            id: "vod-session".to_owned(),
+            method: crate::delivery::Method::Transcode,
+            file_id: 7,
+            item_id: 9,
+            item_title: "VOD title".to_owned(),
+            user_name: "Dana".to_owned(),
+            client: crate::delivery::client_label_for("AppleCoreMedia/1.0 (Apple TV; tvOS 18.0)"),
+            target_height: 1080,
+            started_unix: 20,
+            idle_seconds: 3,
+        };
+        let row = vod_delivery(session, ActivityRoute::local("node-a"));
+        assert_eq!(row.viewer.client.as_deref(), Some("Apple TV"));
+        // A peer's snapshot carries it to the node that renders the page.
+        let wire = serde_json::to_value(&row).expect("activity wire");
+        assert_eq!(wire["client"], "Apple TV");
+        let peer: ActivityDelivery = serde_json::from_value(wire).expect("peer row");
+        assert_eq!(peer.viewer.client.as_deref(), Some("Apple TV"));
+    }
+
+    #[test]
     fn vod_session_participates_in_the_bounded_peer_inventory() {
         let session = crate::vodserve::VodDeliveryInfo {
             dolby_vision_refit: None,
@@ -2814,6 +2859,7 @@ mod tests {
             item_id: 9,
             item_title: "VOD title".to_owned(),
             user_name: "viewer".to_owned(),
+            client: None,
             target_height: 1080,
             started_unix: 20,
             idle_seconds: 3,
@@ -2822,6 +2868,7 @@ mod tests {
             vec![crate::transcode::DeliveryCandidate {
                 id: "historical-live".to_owned(),
                 started_unix: 10,
+                client: None,
             }],
             vec![session],
             Vec::new(),

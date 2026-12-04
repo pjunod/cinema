@@ -365,6 +365,19 @@ impl TranscodeManager {
         deliveries
     }
 
+    /// Name the device of a session this node holds — rolling or VOD — from
+    /// the HTTP create that answered with it, for the Activity row. The first
+    /// label stays. A session another node owns, or one already gone, is left
+    /// alone: the label is process-local and never crosses to a peer's start.
+    pub(crate) async fn note_session_client(&self, session_id: &str, client: &'static str) {
+        let rolling = self.sessions.lock().await.get(session_id).cloned();
+        if let Some(session) = rolling {
+            let _ = session.client.set(client);
+            return;
+        }
+        self.vod.note_client(session_id, client).await;
+    }
+
     /// Top-K session identities without awaiting any per-session telemetry.
     pub async fn delivery_candidates_bounded(&self, limit: usize) -> Vec<DeliveryCandidate> {
         let sessions = self.sessions.lock().await;
@@ -380,6 +393,7 @@ impl TranscodeManager {
                 sessions.get(&id).map(|session| DeliveryCandidate {
                     id,
                     started_unix: session.started_unix,
+                    client: session.client.get().copied(),
                 })
             })
             .collect::<Vec<_>>();
