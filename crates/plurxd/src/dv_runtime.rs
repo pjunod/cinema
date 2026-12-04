@@ -726,60 +726,96 @@ impl RuntimeRecipe {
         ),
         String,
     > {
-        let mut selected = required.cloned();
-        let mut windows = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if cancellation.is_cancelled() || !self.source.unchanged().await {
-                return Err("native splice lost its source or owner".into());
+        struct EndRun<'a>(&'a crate::dv_segment::WindowRunSlot);
+        impl Drop for EndRun<'_> {
+            fn drop(&mut self) {
+                self.0.end();
             }
-            let worker = permit
-                .clone()
-                .try_claim_worker()
-                .ok_or("FEL worker is occupied")?;
-            let input = crate::source_input::SourceInput::open_current_held(
-                &self.source.handle,
-                "native-fel",
-            )
-            .await?
-            .ok_or("native splice has no original source custody")?;
-            let outcome = self
-                .execute_with_source_input(
-                    file,
-                    plan,
-                    options,
-                    grid,
-                    entry,
-                    executable,
-                    crate::dv_segment::SegmentAdmission::Retained(worker),
-                    Arc::new(crate::prodrun::ProducerSlot::new()),
-                    cancellation.child_token(),
-                    None,
-                    input,
-                    None,
-                    None,
-                    None,
-                    &[],
-                )
-                .await?;
-            let WindowOutcome::Completed((window, decision)) = outcome else {
-                return Err("native splice render cancelled".into());
-            };
-            if let Some(frozen) = &selected {
-                if decision.semantic_digest() != frozen.semantic_digest() {
-                    return Err("native splice changed the qualified rendering recipe".into());
+        }
+
+        // A private helper can serve adjacent picture windows within one
+        // proved HDR10 rolling segment. It cannot outlive that candidate.
+        let reuse_helper = self.hdr10_splice_video;
+        let end_run = reuse_helper.then(|| EndRun(&self.window_run));
+        let result = async {
+            let mut selected = required.cloned();
+            let mut windows = Vec::with_capacity(entries.len());
+            for (position, entry) in entries.iter().enumerate() {
+                if cancellation.is_cancelled() || !self.source.unchanged().await {
+                    return Err("native splice lost its source or owner".into());
                 }
-            } else {
-                selected = Some(decision);
+                use crate::dv_segment::SegmentAdmission;
+                let admission = match permit.clone().try_claim_worker() {
+                    Some(worker) => SegmentAdmission::Retained(worker),
+                    None if reuse_helper => {
+                        match self.window_run.claim_for(entry.index, permit).await {
+                            Some(claim) => SegmentAdmission::RunShared(claim),
+                            None => SegmentAdmission::Retained(
+                                permit
+                                    .clone()
+                                    .try_claim_worker()
+                                    .ok_or("FEL worker is occupied")?,
+                            ),
+                        }
+                    }
+                    None => return Err("FEL worker is occupied".into()),
+                };
+                let input = crate::source_input::SourceInput::open_current_held(
+                    &self.source.handle,
+                    "native-fel",
+                )
+                .await?
+                .ok_or("native splice has no original source custody")?;
+                let following = if reuse_helper {
+                    &entries[position + 1..]
+                } else {
+                    &[]
+                };
+                let outcome = self
+                    .execute_with_source_input(
+                        file,
+                        plan,
+                        options,
+                        grid,
+                        entry,
+                        executable,
+                        admission,
+                        Arc::new(crate::prodrun::ProducerSlot::new()),
+                        cancellation.child_token(),
+                        None,
+                        input,
+                        None,
+                        None,
+                        None,
+                        following,
+                    )
+                    .await?;
+                let WindowOutcome::Completed((window, decision)) = outcome else {
+                    return Err("native splice render cancelled".into());
+                };
+                if let Some(frozen) = &selected {
+                    if decision.semantic_digest() != frozen.semantic_digest() {
+                        return Err("native splice changed the qualified rendering recipe".into());
+                    }
+                } else {
+                    selected = Some(decision);
+                }
+                windows.push(window.into_native_fel_window()?);
             }
-            windows.push(window.into_native_fel_window()?);
+            if windows.is_empty() {
+                return Err("native splice produced no windows".into());
+            }
+            Ok((
+                windows,
+                selected.ok_or("native splice has no verified processing plan")?,
+            ))
         }
-        if windows.is_empty() {
-            return Err("native splice produced no windows".into());
+        .await;
+        drop(end_run);
+        if reuse_helper {
+            self.window_run.settle_pending().await;
         }
-        Ok((
-            windows,
-            selected.ok_or("native splice has no verified processing plan")?,
-        ))
+        result
     }
 
     /// The cache key and the window encoder must use the same destination and driver policy.

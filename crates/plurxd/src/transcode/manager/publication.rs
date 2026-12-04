@@ -2036,15 +2036,17 @@ impl TranscodeManager {
                     .map(|pair| pair[0]);
             }
             let Some((index, entry)) = target else {
-                if session
-                    .published_producer_ended_before(
+                tokio::select! {
+                    () = cancellation.cancelled() => return Ok(had_commit),
+                    () = &mut changed => continue,
+                    ended = session.published_producer_ended_before(
                         attempt,
                         Instant::now() + Duration::from_secs(1),
-                    )
-                    .await
-                    .is_some()
-                {
-                    return Ok(had_commit);
+                    ) => {
+                        if ended.is_some() {
+                            return Ok(had_commit);
+                        }
+                    }
                 }
                 tokio::select! {
                     () = cancellation.cancelled() => return Ok(had_commit),
@@ -2098,6 +2100,7 @@ impl TranscodeManager {
                     first_source_frame,
                     entry.samples,
                     encoding.grid,
+                    hdr10.then_some(first_sequence),
                 )?;
                 let (windows, _) = runtime
                     .render_native_fel_windows(
@@ -2166,6 +2169,7 @@ impl TranscodeManager {
                 .map(|init| hex::encode(sha2::Sha256::digest(&init.bytes)));
             if let Some(previous) = published_hdr10_init.as_ref() {
                 if video_init.as_ref() != Some(previous) {
+                    last_committed = None;
                     continue;
                 }
             }

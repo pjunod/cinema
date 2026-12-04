@@ -333,6 +333,7 @@ impl NativeSplitSegment {
             self.first_source_frame,
             self.ordinary.tracks[0].sample_count() as u64,
             grid,
+            None,
         )
     }
 
@@ -419,6 +420,7 @@ pub(crate) fn native_fel_windows(
     first_source_frame: u64,
     frames: u64,
     grid: plurx_core::transcode::VodFrameGrid,
+    rolling_window_base: Option<u32>,
 ) -> Result<Vec<plurx_core::segplan::PlanEntry>, String> {
     use plurx_core::segplan::{PlanCut, PlanEntry, PlanEntryKind};
     let per_window = u64::from(grid.frames_per_segment).min(64);
@@ -429,12 +431,25 @@ pub(crate) fn native_fel_windows(
         .checked_add(frames)
         .ok_or("source frame overflow")?;
     let step = u64::from(grid.denominator);
+    // The rolling HDR10 owner already proved this segment's first picture.
+    // Begin with a full private window at that cut so the helper can reuse
+    // the same frame cap through the segment. The film-head producer uses
+    // its original grid boundaries when preparing indexed reusable media.
+    let origin = rolling_window_base.map_or(0, |_| first_source_frame);
     let mut first = first_source_frame;
     let mut entries = Vec::new();
     while first < last {
-        let count = (per_window - first % per_window).min(last - first);
+        let count = (per_window - (first - origin) % per_window).min(last - first);
+        let index = if let Some(base) = rolling_window_base {
+            u32::try_from(entries.len())
+                .ok()
+                .and_then(|offset| base.checked_add(offset))
+        } else {
+            u32::try_from(first / per_window).ok()
+        }
+        .ok_or("private FEL index overflow")?;
         entries.push(PlanEntry {
-            index: u32::try_from(first / per_window).map_err(|_| "private FEL index overflow")?,
+            index,
             kind: PlanEntryKind::Video,
             start_ticks: first
                 .checked_mul(step)
@@ -3641,6 +3656,39 @@ async fn blocking_reserved_write<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hdr10_private_windows_fill_from_the_proved_rolling_cut() {
+        let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
+            .expect("exact movie frame grid");
+        let local = super::native_fel_windows(13, 144, grid, Some(3_072))
+            .expect("144 pictures at a non-grid rolling cut");
+        assert_eq!(
+            local
+                .iter()
+                .map(|entry| (entry.index, entry.start_ticks, entry.duration_ticks))
+                .collect::<Vec<_>>(),
+            [
+                (3_072, 13 * 1_001, 48 * 1_001),
+                (3_073, 61 * 1_001, 48 * 1_001),
+                (3_074, 109 * 1_001, 48 * 1_001),
+            ],
+        );
+        assert_eq!(
+            local.last().map(|entry| entry.end_ticks()),
+            Some(157 * 1_001)
+        );
+
+        let film_grid = super::native_fel_windows(13, 144, grid, None)
+            .expect("same pictures on the existing film grid");
+        assert_eq!(
+            film_grid
+                .iter()
+                .map(|entry| entry.duration_ticks)
+                .collect::<Vec<_>>(),
+            [35 * 1_001, 48 * 1_001, 48 * 1_001, 13 * 1_001],
+        );
+    }
+
     #[test]
     fn hdr10_discontinuity_sequence_survives_a_sliding_video_window() {
         let mut clock = super::Hdr10Discontinuities::default();
