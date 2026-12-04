@@ -32,6 +32,19 @@ final class SharedDecisionClientTests: XCTestCase {
         XCTAssertEqual(wire["hls_hevc_sample_entries"] as? [String], [])
     }
 
+    func testHlsHevcProbeChecksPlaylistAndFragmentedMp4Separately() {
+        let playlist = "application/vnd.apple.mpegurl"
+        let mp4 = "video/mp4; codecs=\"hvc1."
+
+        XCTAssertEqual(Caps.hlsHevcSampleEntries { type in
+            type == playlist || type.hasPrefix(mp4)
+        }, ["hvc1"])
+        XCTAssertEqual(Caps.hlsHevcSampleEntries { $0.hasPrefix(mp4) }, [])
+        XCTAssertEqual(Caps.hlsHevcSampleEntries { type in
+            type == playlist || (type.hasPrefix(mp4) && !type.contains("2.4.L153"))
+        }, [])
+    }
+
     private let ref = SharedPlaybackReference(importId: "11111111-1111-4111-8111-111111111111", serverId: "22222222-2222-4222-8222-222222222222", catalogueEpoch: "33333333-3333-4333-8333-333333333333", libraryId: "9007199254740993", itemId: "9223372036854775807")
     private var base: String { "/api/v1/shared/imports/\(ref.importId)/files/" + String(repeating: "L", count: 236) }
     private var configuration: URLSessionConfiguration { let value = URLSessionConfiguration.ephemeral; value.protocolClasses = [DecisionHTTP.self]; return value }

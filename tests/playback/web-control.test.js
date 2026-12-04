@@ -4308,7 +4308,9 @@ async function main() {
         "function raisePlaybackSurface(source,fault){surfaceRaised.push({source,fault:fault||{}});return null;}",
         "function playbackSurfaceGeneration(p){return (p&&p.attemptId)||null;}",
         "function tok(url){return url;}",
-        "function preferNativeHls(){return nativeHls;}",
+        options.nativePolicy ? ["function useNativeHls(){return true;}",
+          shippedSource("hlsJsSupported"), shippedSource("streamIsHevc"),
+          shippedSource("preferNativeHls")].join("\n") : "function preferNativeHls(){return nativeHls;}",
         "function bufferTargets(){return {fwd:20,back:10,budgeted:false};}",
         shippedSource("bufferRunway"),
         "function vodClientContract(){return {fragLoadPolicy:{}};}",
@@ -4559,6 +4561,24 @@ async function main() {
     const preparedPlayer=overrides=>({offset:0,vod:true,hls:null,prepared:null,priorKbps:0,
       controlAcknowledgement:null,pendingMediaChange:null,wantsPlayback:true,...overrides});
     return Promise.all([
+    test("Safari chooses prepared HLS transport from the offered delivery",()=>{
+      for(const offered of [
+        {range:"hdr10",codec:"server_selected",native:true},
+        {range:"dolby_vision",codec:"server_selected",native:true},
+        {range:"hdr10",codec:"source",native:true},
+        {range:"sdr",codec:"server_selected",native:false},
+      ]){
+        const h=preparedHarness({nativePolicy:true});
+        h.set(preparedPlayer({method:offered.native?"transcode":"remux",copyHls:!offered.native,
+          source:{video_codec:"hevc"}}));
+        const state=h.handle(prepareAction({effective_selection:{...PREPARE_FIXTURE.effective_selection,
+          codec:offered.codec,dynamic_range:offered.range}}));
+        assert.ok(state);
+        assert.equal(h.instances.length,offered.native?0:1);
+        assert.equal(state.hls===null,offered.native);
+      }
+    }),
+
     test("prepared delivery adopts verified Profile 8.1 over the candidate HDR10 base",()=>{
     for(const catalogPresent of [true,false]){
       const h=preparedHarness();
