@@ -1,6 +1,32 @@
 "use strict";
 // ---- api helpers ----------------------------------------------------------
 function observeDiagnosticRequest(domain,kind,facts){try{window.CinemaDiagnostics?.record(domain,kind,facts);}catch(_){} }
+// Which part of the product a request served, for the diagnostic report. A
+// movie start is `/files/{id}/decision` then `/files/{id}/hls/sessions` (local
+// or shared file base alike), then `/hls/...` for the session itself; none of
+// those may read as `browse`, or a failed start looks like a failed catalogue
+// read. Live TV is its own class: a tuner start is not a file start.
+/** @param {string} path */
+function diagnosticRouteFor(path){
+  const p=String(path).split("?")[0];
+  if(p.startsWith("/auth")||p==="/me") return "auth";
+  if(p.startsWith("/diagnostics")) return "diagnostics";
+  if(p.startsWith("/live-tv/")||p==="/live-tv") return "live_tv";
+  if(p.startsWith("/sessions")||p.startsWith("/stream")||p.startsWith("/hls/")
+    ||/\/files\/[^/]+\/(?:decision|direct|stream\.mp4|hls\/)/.test(p)) return "playback";
+  if(p.startsWith("/settings")) return "settings";
+  return "browse";
+}
+// One answered request. A refusal carries the server's typed `code` through
+// the closed vocabulary (`unlisted`/`untyped` when it cannot be named), since
+// the status alone cannot tell a 409 `vod_reopen_required` from a 409
+// `hevc_configuration_unverified`.
+/** @param {string} route @param {string} method @param {number} status @param {number} started @param {unknown} [code] */
+function observeDiagnosticResponse(route,method,status,started,code){
+  const facts={route,method,status,duration_ms:Math.round(performance.now()-started)};
+  if(status>=400&&typeof CinemaDiagnosticWire!=="undefined") facts.code=CinemaDiagnosticWire.code(code);
+  observeDiagnosticRequest("network","request",facts);
+}
 // Session-scoped watch-write floor. Keep the decimal string intact: Raft
 // indexes may exceed JavaScript's exact Number range. Expiry is monotonic.
 let READ_AFTER={generation:-1,epoch:0,index:"",expires:0};
@@ -57,7 +83,7 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
     throw new TypeError(`api(${path}): pass the body value, not a JSON string; api() serializes it`);
   const authGeneration=AUTH_GENERATION;
   const diagnosticStarted=performance.now();
-  const diagnosticRoute=path.startsWith("/auth")||path==="/me"?"auth":path.startsWith("/diagnostics")?"diagnostics":path.startsWith("/sessions")||path.startsWith("/stream")?"playback":path.startsWith("/settings")?"settings":"browse";
+  const diagnosticRoute=diagnosticRouteFor(path);
   const readAfter=readAfterRequest();
   const headers={};
   if(typeof linkReceipt==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(linkReceipt))
@@ -78,7 +104,8 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
     const error=new Error("stale authorization"); error.status=401; error.staleAuth=true;
     throw error;
   }
-  observeDiagnosticRequest("network","request",{route:diagnosticRoute,method,status:res.status,duration_ms:Math.round(performance.now()-diagnosticStarted)});
+  // A refusal is recorded once its body has named the cause, below.
+  if(res.ok) observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted);
   const commitIndex=res.headers?.get("x-plurx-commit-index")??null;
   // Older peers may acknowledge a write without an indexed receipt.
   if(commitIndex==null&&method!=="GET"&&method!=="HEAD") forgetReadAfter(readAfter);
@@ -108,11 +135,13 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
     // (`session_expired`), and the login screen repeats the server's sentence
     // — "Signed out after 90 days of inactivity" — instead of the generic one.
     // Never throws: an unreadable body is an ordinary session end.
-    let expired=null;
+    let expired=null, refusal=null;
     try{
       const reason=JSON.parse(await res.text());
+      refusal=reason&&reason.code;
       if(reason&&reason.code==="session_expired"&&typeof reason.message==="string"&&reason.message) expired=reason.message;
     }catch(e){ void e; }
+    observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,refusal);
     // Parallel requests from an expired credential may finish after the user
     // has already signed in again. Only the credential generation that sent
     // this request may clear the current session.
@@ -136,6 +165,7 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
       m=b.error||b.message||m;
       code=b.code||null;
     }catch(e){}
+    observeDiagnosticResponse(diagnosticRoute,method,res.status,diagnosticStarted,code);
     const error=new Error(m);
     error.status=res.status;
     // The stable refusal code, when the route sent one. A caller that has a
@@ -221,7 +251,7 @@ function clientLog(ev){
       :PLAYER?.sessionId==null&&PLAYER?.sharedDirect==null&&ownsReportedAttempt);
     // A late failure still reaches the server under its original session,
     // but must not mark the replacement's local diagnostic attachment failed.
-    if(TOKEN&&ME&&ownsReportedSession&&window.CinemaDiagnostics?.owns(PLAYER?.mediaAttachment,AUTH_GENERATION))observeDiagnosticRequest("playback",ev?.level==="error"?"error":"state",{state,mode:PLAYER?.method||"unknown",...(state==="failed"?{failure:"delivery"}:{})});
+    if(TOKEN&&ME&&ownsReportedSession&&window.CinemaDiagnostics?.owns(PLAYER?.mediaAttachment||PLAYER?.diagnosticAttempt,AUTH_GENERATION))observeDiagnosticRequest("playback",ev?.level==="error"?"error":"state",{state,mode:PLAYER?.method||"unknown",...(state==="failed"?{failure:"delivery"}:{})});
     const p=/** @type {Player} */(PLAYER||{}), s=p.source||{};
     const body=Object.assign({
       ua:browserLabel(),

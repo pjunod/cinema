@@ -182,6 +182,11 @@ function newAttempt(reason){
   PLAYER.attemptId=`a${++ATTEMPT_SEQ}`;
   PLAYER.attemptReason=reason||"cold-start";
   PLAYER.attemptAt=performance.now();
+  // The attempt owns its diagnostic events until a media attachment exists.
+  // A start can fail before anything attaches — the session create refused —
+  // and that failure is the one a report most needs.
+  PLAYER.diagnosticAttempt={id:PLAYER.attemptId};
+  try{window.CinemaDiagnostics?.attach(PLAYER.diagnosticAttempt,AUTH_GENERATION);}catch(_){}
 }
 function playbackContext(){
   const v=/** @type {HTMLVideoElement|null} */(document.getElementById("video")), p=/** @type {Player} */(PLAYER||{});

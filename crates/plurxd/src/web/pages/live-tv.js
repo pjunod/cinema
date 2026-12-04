@@ -196,9 +196,22 @@ async function liveTvRequest(path,method,timeout,authenticated=false,keepalive=f
   // browser aborts the only release that could confirm the durable marker, so
   // every ordinary reload while watching cost a 90-second safety wait for a
   // tuner the server had in fact already released.
-  const response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal:AbortSignal.timeout(timeout)});
+  // Recorded through the same observer as api(): a channel that will not
+  // start must show in a diagnostic report as a refused Live TV request with
+  // the server's typed code, not be absent from it.
+  const started=performance.now(), route=diagnosticRouteFor(path), signal=AbortSignal.timeout(timeout);
+  let response;
+  try{
+    response=await fetch(API+path,{method,headers,body:body===null?undefined:JSON.stringify(body),cache:"no-store",keepalive,signal});
+  }catch(error){
+    observeDiagnosticRequest("network","error",{route,method,duration_ms:Math.round(performance.now()-started),
+      failure:signal.aborted?"timeout":"browser_network"});
+    throw error;
+  }
+  if(response.ok) observeDiagnosticResponse(route,method,response.status,started);
   if(!response.ok){
     let payload={}; try{ payload=await response.json(); }catch(e){}
+    observeDiagnosticResponse(route,method,response.status,started,payload&&payload.code);
     const error=new Error(payload.message||payload.error||"Live TV request failed");
     error.status=response.status; error.code=payload.code;
     // The two flat fields every typed Live TV refusal carries, plus the whole

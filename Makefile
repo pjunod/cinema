@@ -56,7 +56,7 @@ unit-core: ## Run plurx-core with replicated-store tests and enforce the count f
 .PHONY: unit-diagnostics
 unit-diagnostics: ## Run focused diagnostics schema/archive and web wire tests
 	$(CARGO) test --locked -p plurx-core --features hiqlite-store --lib diagnostics::
-	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
+	node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js tests/web/diagnostics-requests.test.js
 
 .PHONY: unit-broker
 unit-broker: test-socket-permission-check ## Run focused notification broker security and provider contracts
@@ -1625,7 +1625,7 @@ web-check: web-unit-check ## Test playback policy, embedded JS, and every shippe
 # does apart from the two real-browser scripts.
 web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/playback/frame-drop-recorder.test.js
-	@node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js
+	@node --test tests/web/diagnostics-wire.test.js tests/web/diagnostics-recorder.test.js tests/web/diagnostics-requests.test.js
 	@node --test tests/web/cinema-remote-browser-support.test.js
 	@node --test tests/web/cinema-remote-client.test.js
 	@node --test tests/web/offload.test.js

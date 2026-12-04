@@ -104,6 +104,7 @@
  * @property {string|null} [attemptId]     `a<n>`, one per open attempt (stats and telemetry)
  * @property {string|null} [attemptReason] cold-start | resume | seek | quality | …
  * @property {number} [attemptAt]          performance.now() at the attempt
+ * @property {{id:string}|null} [diagnosticAttempt] the attempt's diagnostic owner until media attaches
  * @property {any} [openToken]             the open attempt's token (PLAY_OPEN_GATE)
  * @property {{began:number,current:function():boolean,owner:any,promise:Promise<any>,page:any}|null} [nextEpisodePreparation] bounded read-only successor metadata
  * @property {any} [pendingOpenAttempt]    the open attempt this player was minted for, until it settles
