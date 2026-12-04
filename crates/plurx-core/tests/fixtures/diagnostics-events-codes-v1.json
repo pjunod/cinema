@@ -1,0 +1,48 @@
+{
+  "version": "cinema.diagnostics.v1",
+  "notes": [
+    "The `code` fact and the `live_tv` route. Run by the Rust and web validators; the Apple and Android validators adopt these when those clients ship diagnostics-codes-v1.json."
+  ],
+  "cases": [
+    {
+      "name": "refused playback request names its typed code",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":409,\"code\":\"hevc_configuration_unverified\"}}"
+    },
+    {
+      "name": "refused Live TV request names its typed code",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"live_tv\",\"method\":\"POST\",\"status\":503,\"code\":\"drm_unsupported\"}}"
+    },
+    {
+      "name": "refusal without a typed code is untyped",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":500,\"code\":\"untyped\"}}"
+    },
+    {
+      "name": "typed code outside the list is unlisted",
+      "valid": true,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":409,\"code\":\"unlisted\"}}"
+    },
+    {
+      "name": "free-text code refused",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":409,\"code\":\"CANARY_SECRET\"}}"
+    },
+    {
+      "name": "code on a successful request refused",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"status\":200,\"code\":\"hevc_configuration_unverified\"}}"
+    },
+    {
+      "name": "code without a status refused",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"network\",\"kind\":\"request\",\"facts\":{\"route\":\"playback\",\"method\":\"POST\",\"code\":\"hevc_configuration_unverified\"}}"
+    },
+    {
+      "name": "code on a playback event refused",
+      "valid": false,
+      "json": "{\"run_id\":\"00000000-0000-4000-8000-000000000001\",\"sequence\":\"0\",\"utc\":\"2026-10-12T16:00:00Z\",\"elapsed_ms\":0,\"domain\":\"playback\",\"kind\":\"error\",\"facts\":{\"state\":\"failed\",\"code\":\"hevc_configuration_unverified\"}}"
+    }
+  ]
+}

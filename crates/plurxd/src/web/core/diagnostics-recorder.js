@@ -15,8 +15,9 @@ function createCinemaDiagnosticRecorder({ now = () => Date.now(), monotonic = ()
     reason: [...CinemaDiagnosticWire.reasons,'network','tls','dns','connect','authentication','http','decode','delivery','process_exit','browser_network'],
     action: ['play','pause','stop','seek','audio','subtitle','quality','navigate','report','reproduce','cancel','check'],
     state: ['unknown','starting','playing','paused','waiting','stalled','recovered','failed','stopped','foreground','background','interrupted','clean_shutdown'],
-    route: ['auth','browse','playback','settings','diagnostics','support','other'], method: ['GET','POST','PUT','DELETE','HEAD'],
+    route: ['auth','browse','playback','live_tv','settings','diagnostics','support','other'], method: ['GET','POST','PUT','DELETE','HEAD'],
     phase: ['dns','connect','tls','auth','readiness','delivery','unavailable'],
+    code: CinemaDiagnosticWire.codes,
   };
   function uuid() {
     const values = new Uint8Array(16);
@@ -53,7 +54,10 @@ function createCinemaDiagnosticRecorder({ now = () => Date.now(), monotonic = ()
     if (!['ui','network','playback','producer','lifecycle','coverage'].includes(domain) || !['action','state','sample','error','terminal','request','availability'].includes(kind)) return false;
     if(reproduction && monotonic()>=reproduction.deadline)stopReproduction();
     if (!enabled && !reproduction) return false;
-    const event = { run_id:run, sequence:String(sequence++), utc:new Date(now()).toISOString().slice(0,19)+'Z', elapsed_ms:Math.min(604800000,Math.max(0,Math.floor(monotonic()-started))), domain, kind, facts:facts(input) };
+    const kept = facts(input);
+    // A code belongs only to a refused request, as the wire requires.
+    if (Object.hasOwn(kept,'code') && !(domain === 'network' && kind === 'request' && kept.status >= 400)) delete kept.code;
+    const event = { run_id:run, sequence:String(sequence++), utc:new Date(now()).toISOString().slice(0,19)+'Z', elapsed_ms:Math.min(604800000,Math.max(0,Math.floor(monotonic()-started))), domain, kind, facts:kept };
     const size = JSON.stringify(event).length + 1;
     if (kind === 'sample' && (rows.length >= 8000 || bytes + size > 1677721)) { if(dropped<18446744073709551615n)dropped++; return false; }
     rows.push({ at:now(), bytes:size, event }); bytes += size; trim();

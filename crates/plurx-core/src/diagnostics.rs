@@ -140,6 +140,36 @@ pub const REASONS: &[&str] = &[
     "not_delivered",
     "node_limit",
 ];
+
+/// The `code` vocabulary: every typed `code` plurxd answers an API request
+/// with, plus two reserved values — `unlisted`, a typed code this list does
+/// not have yet, and `untyped`, a refusal that carried none. One file owns it
+/// so the server and every client's validator agree on it; the web wire
+/// embeds the same list (`scripts/diagnostics-codes --embed`), and plurxd's
+/// tests refuse to answer with a code missing from it.
+pub const API_ERROR_CODES_JSON: &str = include_str!("../tests/fixtures/diagnostics-codes-v1.json");
+#[derive(Deserialize)]
+struct CodeList {
+    reserved: Vec<String>,
+    codes: Vec<String>,
+}
+static CODE_LIST: std::sync::LazyLock<(BTreeSet<String>, BTreeSet<String>)> =
+    std::sync::LazyLock::new(|| {
+        let list: CodeList =
+            serde_json::from_str(API_ERROR_CODES_JSON).expect("diagnostics-codes-v1.json parses");
+        (
+            list.codes.into_iter().collect(),
+            list.reserved.into_iter().collect(),
+        )
+    });
+/// Whether plurxd may answer with this typed error `code`.
+pub fn api_error_code(code: &str) -> bool {
+    CODE_LIST.0.contains(code)
+}
+/// Whether a diagnostic `code` fact may carry this value.
+pub fn code_fact(value: &str) -> bool {
+    api_error_code(value) || CODE_LIST.1.contains(value)
+}
 impl Manifest {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let value = strict_json(bytes, MANIFEST_BYTES)?;
@@ -530,6 +560,7 @@ impl Event {
                         "auth",
                         "browse",
                         "playback",
+                        "live_tv",
                         "settings",
                         "diagnostics",
                         "support",
@@ -553,10 +584,24 @@ impl Event {
                     .contains(&s)
                 }),
                 "observed" => v.is_boolean(),
+                "code" => v.as_str().is_some_and(code_fact),
                 _ => false,
             };
             valid(allowed, "forbidden/invalid fact")?;
         }
+        // A code is what a server answered a refused request with; on any other
+        // event it would be a claim nothing observed.
+        valid(
+            !self.facts.contains_key("code")
+                || (self.domain == "network"
+                    && self.kind == "request"
+                    && self
+                        .facts
+                        .get("status")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n >= 400)),
+            "code outside a refused request",
+        )?;
         valid(
             serde_json::to_vec(self)
                 .map_err(|_| Invalid("event encoding"))?
@@ -851,17 +896,46 @@ pub fn export(
 mod tests {
     use super::*;
     #[test]
+    fn the_code_list_is_sorted_unique_snake_case_and_keeps_its_reserved_values_apart() {
+        let list: Value = serde_json::from_str(API_ERROR_CODES_JSON).unwrap();
+        let codes: Vec<&str> = list["codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap())
+            .collect();
+        assert!(codes.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
+        let snake = |c: &str| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.starts_with(|b: char| b.is_ascii_lowercase())
+                && c.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        assert!(codes.iter().all(|c| snake(c)), "snake_case codes");
+        for reserved in ["unlisted", "untyped"] {
+            assert!(!api_error_code(reserved) && code_fact(reserved));
+        }
+        for code in ["hevc_configuration_unverified", "vod_reopen_required", "drm_unsupported"] {
+            assert!(api_error_code(code), "{code}");
+        }
+        assert!(!code_fact("CANARY_SECRET") && !code_fact("Hevc_configuration_unverified"));
+    }
+    #[test]
     fn shared_event_fixtures_preserve_codec_layers_and_refuse_private_fields() {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/diagnostics-events-v1.json"))
-                .expect("fixture");
-        for case in fixture["cases"].as_array().expect("cases") {
-            assert_eq!(
-                Event::decode(case["json"].as_str().expect("JSON").as_bytes()).is_ok(),
-                case["valid"].as_bool().expect("outcome"),
-                "{}",
-                case["name"]
-            );
+        for text in [
+            include_str!("../tests/fixtures/diagnostics-events-v1.json"),
+            include_str!("../tests/fixtures/diagnostics-events-codes-v1.json"),
+        ] {
+            let fixture: Value = serde_json::from_str(text).expect("fixture");
+            for case in fixture["cases"].as_array().expect("cases") {
+                assert_eq!(
+                    Event::decode(case["json"].as_str().expect("JSON").as_bytes()).is_ok(),
+                    case["valid"].as_bool().expect("outcome"),
+                    "{}",
+                    case["name"]
+                );
+            }
         }
     }
     #[test]

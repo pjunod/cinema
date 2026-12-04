@@ -1,0 +1,44 @@
+#!/usr/bin/env node
+"use strict";
+
+// Copy the diagnostic `code` vocabulary into the web wire.
+//
+//   crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json
+//     → crates/plurxd/src/web/core/diagnostics-wire.js (generated codes block)
+//
+//   scripts/diagnostics-codes           # exit 1 when the wire is out of date
+//   scripts/diagnostics-codes --embed   # rewrite the wire's generated block
+//
+// tests/web/diagnostics-wire.test.js fails when the two disagree, so the JSON
+// file is the only thing anyone edits by hand.
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+const ROOT = path.join(__dirname, "..");
+const LIST = path.join(ROOT, "crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json");
+const WIRE = path.join(ROOT, "crates/plurxd/src/web/core/diagnostics-wire.js");
+const BEGIN = "  // by scripts/diagnostics-codes --embed; do not edit by hand ----\n";
+const END = "  // ---- end generated codes ----";
+
+function render() {
+  const list = JSON.parse(fs.readFileSync(LIST, "utf8"));
+  return `  const codes = ${JSON.stringify(list.codes).replaceAll('"', "'")};\n` +
+    `  const reservedCodes = ${JSON.stringify(list.reserved).replaceAll('"', "'")};\n`;
+}
+
+function embed(source) {
+  const start = source.indexOf(BEGIN), end = source.indexOf(END);
+  if (start < 0 || end < start) throw new Error("diagnostics-wire.js has no generated codes block");
+  return source.slice(0, start + BEGIN.length) + render() + source.slice(end);
+}
+
+if (require.main === module) {
+  const current = fs.readFileSync(WIRE, "utf8"), next = embed(current);
+  if (process.argv.includes("--embed")) fs.writeFileSync(WIRE, next);
+  else if (next !== current) {
+    console.error("diagnostics-wire.js is out of date: run scripts/diagnostics-codes --embed");
+    process.exit(1);
+  }
+}
+module.exports = { embed };
