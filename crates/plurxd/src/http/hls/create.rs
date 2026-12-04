@@ -1273,6 +1273,41 @@ pub(super) async fn cancel_deferred_fel_origin(
         .await;
 }
 
+/// The typed refusal for a [`candidate_refusal_reason`]. The code is the
+/// contract a client and a diagnostic report name the refusal by; a legacy
+/// `{error}` body carried it only as a sentence, so a report could say no more
+/// than "409".
+fn candidate_refusal(reason: &'static str) -> ApiError {
+    let (status, code, message) = match reason {
+        "catalogue_authority_unavailable" => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "quality_candidate_authority_unavailable",
+            "The quality catalogue could not be confirmed with the cluster; try again",
+        ),
+        "identity_absent" => (
+            StatusCode::CONFLICT,
+            "candidate_identity_absent",
+            "The selected quality is no longer offered for this title",
+        ),
+        "decoder_incompatible" => (
+            StatusCode::CONFLICT,
+            "candidate_decoder_incompatible",
+            "This device cannot decode the selected quality",
+        ),
+        "recipe_unavailable" => (
+            StatusCode::CONFLICT,
+            "candidate_recipe_unavailable",
+            "The selected quality cannot be produced right now",
+        ),
+        _ => (
+            StatusCode::CONFLICT,
+            "candidate_encode_route_unavailable",
+            "No encode route can produce this title for this device",
+        ),
+    };
+    ApiError::typed(status, code, message)
+}
+
 /// Classify a refused catalog without changing candidate selection.
 fn candidate_refusal_reason(
     catalog: &[plurx_core::playback::candidate::QualityCandidate],
@@ -4031,13 +4066,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
                     candidate_count = catalog.len().min(256),
                     "quality candidate refused at session creation"
                 );
-                if reason == "catalogue_authority_unavailable" {
-                    ApiError::ServiceUnavailable(
-                        "quality_candidate_authority_unavailable".to_owned(),
-                    )
-                } else {
-                    ApiError::Conflict(format!("candidate_{reason}"))
-                }
+                candidate_refusal(reason)
             })?;
             candidate_route = Some(candidate.route);
             selected_candidate = Some(candidate.clone());
