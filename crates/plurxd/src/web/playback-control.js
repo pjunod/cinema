@@ -396,12 +396,15 @@
         : Math.max(this.bootstrap.next_exchange_ms, this.nextAllowedAt - this.now());
       this.timer = this.setTimer(() => {
         this.timer = null;
-        this.notify();
+        // A retry is the exact request already on the wire, not a new
+        // observation. A stopping or detached reporter has no fresh capture
+        // to offer, and its uncertain request must still be resent.
+        if (!this.notify() && this.retryRequest !== null) this.drain();
       }, delay);
     }
 
     async drain() {
-      if (this.stopped || this.inFlight || !this.pending) return;
+      if (this.stopped || this.inFlight || (!this.pending && this.retryRequest === null)) return;
       const now = this.now();
       const rateAllowedAt = this.lastStartedAt === null
         ? 0 : this.lastStartedAt + MIN_EXCHANGE_MS;
