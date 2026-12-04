@@ -1,4 +1,9 @@
 {
+  "annex_b": {
+    "bytes": 6524,
+    "file": "SYNTHETIC-cm4plus-p81.hevc",
+    "sha256": "a9beec1c8d1be39fd273cec5b13bceb74259fce77fce7f108a1dbb37cfcdfca0"
+  },
   "frames": [
     {
       "blocks": [

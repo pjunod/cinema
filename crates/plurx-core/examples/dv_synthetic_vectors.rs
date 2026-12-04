@@ -40,6 +40,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut reader = FragmentReader::new();
     reader.push(&source);
     let mut out = Vec::with_capacity(source.len() + source.len() / 8);
+    // The same stream as Annex B (parameter sets from `hvcC`, then every
+    // sample's NAL units in decode order), for tools that read elementary
+    // HEVC: dovi_tool and the C helpers' libdovi controls.
+    let mut annex_b = Vec::with_capacity(source.len() + source.len() / 8);
     let mut init = None;
     let mut frames = Vec::new();
     let mut frame: u32 = 0;
@@ -47,6 +51,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         match unit {
             Unit::Init(i) => {
                 out.extend_from_slice(&i.bytes);
+                for nal in hvcc_parameter_sets(&i.bytes)? {
+                    annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                    annex_b.extend_from_slice(nal);
+                }
                 init = Some(i);
             }
             Unit::Fragment(mut fragment) => {
@@ -86,6 +94,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                             let len = nal.len();
                             rewritten.extend_from_slice(&len.to_be_bytes()[8 - width..]);
                             rewritten.extend_from_slice(&nal);
+                            annex_b.extend_from_slice(&[0, 0, 0, 1]);
+                            annex_b.extend_from_slice(&nal);
                         }
                         if rpus != 1 {
                             return Err(Fmp4Error::Malformed(format!(
@@ -107,6 +117,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("no video samples".into());
     }
     std::fs::write(output, &out)?;
+    let annex_b_path = std::path::Path::new(output).with_extension("hevc");
+    std::fs::write(&annex_b_path, &annex_b)?;
 
     let timescale = init.as_ref().and_then(|i| i.video()).map(|v| v.timescale);
     let document = json!({
@@ -122,6 +134,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             "file": std::path::Path::new(output).file_name().map(|n| n.to_string_lossy().into_owned()),
             "sha256": hex(&Sha256::digest(&out)),
             "bytes": out.len(),
+        },
+        "annex_b": {
+            "file": annex_b_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "sha256": hex(&Sha256::digest(&annex_b)),
+            "bytes": annex_b.len(),
         },
         "injected": synthetic::BLOCKS.iter().map(|(level, length)| json!({
             "level": level, "ext_block_length": length,
@@ -154,6 +171,45 @@ fn length_prefixed(sample: &[u8], width: usize) -> Result<Vec<&[u8]>, Fmp4Error>
                 .ok_or_else(|| Fmp4Error::Malformed("NAL past the sample".into()))?,
         );
         at += len;
+    }
+    Ok(nals)
+}
+
+/// The parameter-set NAL units of the first `hvcC` box in an init segment.
+fn hvcc_parameter_sets(init: &[u8]) -> Result<Vec<&[u8]>, Box<dyn Error>> {
+    let at = init
+        .windows(4)
+        .position(|w| w == b"hvcC")
+        .ok_or("init carries no hvcC")?;
+    let size = u32::from_be_bytes(init[at - 4..at].try_into()?) as usize;
+    let record = init
+        .get(at + 4..at - 4 + size)
+        .ok_or("hvcC past the init")?;
+    let mut cursor = 23; // 22 configuration bytes, then numOfArrays
+    let arrays = *record.get(22).ok_or("short hvcC")?;
+    let mut nals = Vec::new();
+    for _ in 0..arrays {
+        let count = u16::from_be_bytes(
+            record
+                .get(cursor + 1..cursor + 3)
+                .ok_or("short hvcC array")?
+                .try_into()?,
+        );
+        cursor += 3;
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes(
+                record
+                    .get(cursor..cursor + 2)
+                    .ok_or("short hvcC NAL length")?
+                    .try_into()?,
+            ));
+            nals.push(
+                record
+                    .get(cursor + 2..cursor + 2 + len)
+                    .ok_or("hvcC NAL past the record")?,
+            );
+            cursor += 2 + len;
+        }
     }
     Ok(nals)
 }

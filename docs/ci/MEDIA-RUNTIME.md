@@ -22,7 +22,9 @@ crates; it does not contact the Debian snapshot service.
 `Dockerfile.media-runtime` owns the Debian snapshot, FFmpeg and driver packages,
 static probe, VMAF scorer, subtitle recognizer, the service account, and the
 DV helper *dependencies*: FFmpeg, libplacebo and libdovi built from pinned
-sources, published with the compiler and headers the helpers need. Changing
+sources, published with the compiler and headers the helpers need. It also
+builds the runtime's `dovi_tool` from the same patched parser source as
+libdovi (`dovi-tool-build`), never an upstream release binary. Changing
 application source never rebuilds these dependencies. Changes to those inputs
 take effect only after publishing and committing a new pin.
 
@@ -47,9 +49,11 @@ The dependency image records the files it was built from
 (`/opt/dv-dependencies/build-inputs.sha256`, printed by
 `tools/dv_processing/dependency-inputs.sh`): the dependency recipe, the decoder
 patch, the Python build requirements, the renderer source fetcher (libplacebo
-7.387 and its Vulkan headers) and the two parser pin files under
-`tools/dv_quality/backends/parsed-rpu`. `Dockerfile` records the same identity beside the
-pin. A change to any of them fails
+7.387 and its Vulkan headers), the parser preparation script and its lock
+(`tools/dv_processing/prepare-dovi-source.sh`, `dovi_tool.Cargo.lock`) and
+every file but the Markdown of the vendored `dolby_vision` and
+`bitvec_helpers` crates libdovi is built from. `Dockerfile` records the same
+identity beside the pin. A change to any of them fails
 `tests/operations/test_dv_helper_ownership.py` in the fast lane and fails the
 image build, until new dependencies are published and pinned. The helper
 sources themselves need no publication: edit, build, ship.

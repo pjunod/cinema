@@ -1,4 +1,9 @@
 {
+  "annex_b": {
+    "bytes": 18397,
+    "file": "SYNTHETIC-cm4plus-p7-fel.hevc",
+    "sha256": "8f89e42399061c8f753afcf9c05693feb36dbb8581b03f92d29d1aec517fbaf4"
+  },
   "frames": [
     {
       "blocks": [

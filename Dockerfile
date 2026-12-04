@@ -89,10 +89,11 @@ FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:dfeb835a147680db0fb90826f99cb4f0a4
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
 ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:9c76fad57add425e5f0311165f8378dba071e8a79df361a8f6016a2f3476c102"
-COPY tools/dv_quality/backends/parsed-rpu/fetch_parser.py tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock /build-inputs/parsed-rpu/
+COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
+COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
 COPY LICENSE NOTICE /build-inputs/project-notices/
-ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices
+ENV PLURX_DV_PROJECT_NOTICES=/build-inputs/project-notices PLURX_DV_VENDOR=/build-inputs/vendor
 # The published prefix records the files it was built from. Refuse it when
 # this tree's decoder patch, source pins or dependency recipe differ: the
 # answer is a new dependency publication, never a bundle that claims sources
@@ -114,6 +115,22 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm \
         -o /build-inputs/test_dm_active_area \
     && LD_LIBRARY_PATH=/opt/dv-bundle/lib /build-inputs/test_dm_active_area
+# libdovi.a is built from plurx's patched parser (vendor/dolby_vision), so
+# every RPU of the SYNTHETIC CM4+ vectors parses and writes back byte for
+# byte, and keeps its unknown extension levels through the conversion
+# author_p81 runs; check_unknown_levels.py judges the result independently.
+COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/
+RUN cc -std=c11 -O2 -Wall -Wextra -Werror -I/opt/dv-dependencies/include \
+        /build-inputs/dv_processing/controls/test_libdovi_unknown_levels.c /opt/dv-dependencies/lib/libdovi.a \
+        -lm -lpthread -ldl -o /build-inputs/test_libdovi_unknown_levels \
+    && for name in p81 p7-fel; do \
+        /build-inputs/test_libdovi_unknown_levels /build-inputs/dv-synthetic/SYNTHETIC-cm4plus-$name.hevc \
+            /build-inputs/libdovi-$name.hevc \
+        && python3 /build-inputs/dv_processing/controls/check_unknown_levels.py \
+            /build-inputs/dv-synthetic/SYNTHETIC-cm4plus-$name.manifest.json /build-inputs/libdovi-$name.hevc \
+        || exit 1; \
+    done \
+    && rm /build-inputs/test_libdovi_unknown_levels /build-inputs/libdovi-*.hevc
 # The title scanner's untagged-Matroska completeness controls run the scanner
 # just built over byte-edited copies of a committed fixture. Demux only, so
 # CPU only: a failing case fails the image.

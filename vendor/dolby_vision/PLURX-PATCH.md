@@ -82,7 +82,8 @@ bailing and leaves L11 fixed at four bytes; its author has declined to merge
 CM4+ information without specifications. Typed L15–L18 would also be
 semantics plurx cannot yet verify on a real source. Keeping unknown blocks
 verbatim needs no semantics, covers every level number, and is small enough
-to offer upstream as is (`/Volumes/Untitled/agent/handoffs/cinema-dv2-20261129/groundwork/dolby_vision-patch6-upstream.diff`).
+to offer upstream as is (`diff -ru` of this directory against the
+crates.io 3.4.0 source below).
 
 Each refusal is an ordinary `anyhow` error, which `dvconvert` reports as
 `DvConvertError::Unreadable` with the whole chain (`{error:#}`), so the
@@ -102,23 +103,33 @@ Source: <https://crates.io/crates/dolby_vision/3.4.0>
 Only `Cargo.toml` and `src/` are load-bearing in Plurx's build. The retained
 license, README, changelog, examples and benches are upstream provenance, not
 an in-place test suite; the workspace excludes this directory deliberately.
+Every file but the Markdown is a DV build dependency input (below), so any
+edit here needs a new dependency publication.
 Remove this vendor when an upstream release bounds these allocations; the
 change is small enough to offer upstream as is.
 
-**Two unpatched copies still ship** (decision recorded under effort
-E-BEBBDADCCA; follow-up effort to fix both from this crate):
+**One parser everywhere.** The two other places that parse RPUs build
+this crate too, never an upstream copy, through
+`tools/dv_processing/prepare-dovi-source.sh`: dovi_tool 2.3.3 at its pinned
+commit, with its in-tree `dolby_vision` replaced by this directory and
+`bitvec_helpers` by the vendored one (`tools/dv_processing/dovi_tool.Cargo.lock`).
 
-- `libdovi.a` in the DV helper bundle (`tools/dv_processing`: the FEL
-  renderer, `refit_mode.h`, `scan_title`) is built from fetched dovi_tool
-  source rev `83e1fdad` (`tools/dv_quality/backends/parsed-rpu/fetch_parser.py`)
-  inside the published media-runtime dependency image, without this patch.
-  The follow-up builds it from this vendored crate (its `capi.rs`) and hashes
-  this directory into `tools/dv_processing/dependency-inputs.sh`.
-- The disk conversion (`crates/plurxd/src/dv_disk.rs`) runs the official
-  dovi_tool 2.3.3 release binary (`Dockerfile.media-runtime`) for
-  `extract-rpu`, `info`, `convert` and `inject-rpu`. Its F+ path calls the
-  patched `refit::author`, but on RPUs that binary extracted. The follow-up
-  builds dovi_tool from pinned source against this crate.
+- `libdovi.a` in the DV helper bundle (the FEL renderer, `refit_mode.h`,
+  `author_p81`, `scan_title`) is this crate's C API (`capi.rs`), built in the
+  media-runtime dependency image by `tools/dv_processing/build-dependencies.sh`.
+  Every file here but the Markdown is in `tools/dv_processing/dependency-inputs.sh`,
+  so the application build refuses a dependency image built from another
+  copy. The helper stage of `Dockerfile` runs
+  `controls/test_libdovi_unknown_levels.c` on the libdovi it links: every RPU
+  of the synthetic CM4+ vectors writes back byte for byte, and keeps its
+  untyped blocks through the conversion `author_p81` runs.
+- The disk conversion (`crates/plurxd/src/dv_disk.rs`) runs a dovi_tool built
+  from that tree (`dovi-tool-build` in `Dockerfile.media-runtime`) for
+  `extract-rpu`, `info`, `convert` and `inject-rpu`, and that stage runs
+  `controls/test_dovi_tool_unknown_levels.sh` before the binary ships.
 
-Both refuse a CM4+ RPU outright, as upstream does; neither drops a block
-silently.
+`controls/check_unknown_levels.py` judges both: it finds each untyped block's
+bits in every RPU with a reader of its own. Stock dovi_tool 2.3.3 (built
+from its tagged source) and an unpatched 3.4.0 libdovi fail those controls:
+both refuse the vectors' first
+RPU ("Block level 11 should have length 4"; "Failed parsing RPU: CM v4.0").

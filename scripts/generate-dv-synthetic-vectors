@@ -12,6 +12,7 @@
 #   crates/plurx-core/tests/fixtures/dv-synthetic/source-p7-fel.mp4 DV P7 FEL, 64x64
 #
 # Output: crates/plurx-core/tests/fixtures/dv-synthetic/SYNTHETIC-cm4plus-*.mp4,
+# the same streams as Annex B (*.hevc, for dovi_tool and libdovi controls),
 # their *.manifest.json and SHA256SUMS. Deterministic: the same sources and
 # generator give byte-identical outputs (checked by --check).
 #
@@ -51,11 +52,12 @@ gen="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys
 "$gen" "$p7" "$out/SYNTHETIC-cm4plus-p7-fel.mp4" "$out/SYNTHETIC-cm4plus-p7-fel.manifest.json" \
   "DV P7 FEL 64x64 (crates/plurx-core/tests/fixtures/dv-synthetic/source-p7-fel.mp4)"
 
-(cd "$out" && shasum -a 256 SYNTHETIC-cm4plus-*.mp4 SYNTHETIC-cm4plus-*.manifest.json > SHA256SUMS)
+(cd "$out" && shasum -a 256 SYNTHETIC-cm4plus-*.mp4 SYNTHETIC-cm4plus-*.hevc SYNTHETIC-cm4plus-*.manifest.json > SHA256SUMS)
 
 if [[ "$out" != "$dir" ]]; then
-  for f in SYNTHETIC-cm4plus-p81.mp4 SYNTHETIC-cm4plus-p81.manifest.json \
-           SYNTHETIC-cm4plus-p7-fel.mp4 SYNTHETIC-cm4plus-p7-fel.manifest.json SHA256SUMS; do
+  for f in SYNTHETIC-cm4plus-p81.mp4 SYNTHETIC-cm4plus-p81.hevc SYNTHETIC-cm4plus-p81.manifest.json \
+           SYNTHETIC-cm4plus-p7-fel.mp4 SYNTHETIC-cm4plus-p7-fel.hevc SYNTHETIC-cm4plus-p7-fel.manifest.json \
+           SHA256SUMS; do
     cmp -s "$out/$f" "$dir/$f" || { echo "differs: $f" >&2; exit 1; }
   done
   echo "synthetic vectors reproduce byte for byte"

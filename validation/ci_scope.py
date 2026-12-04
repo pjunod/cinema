@@ -245,10 +245,13 @@ RELEASE_BUILD_PATHS = (
     "scripts/media-runtime",
     ".github/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
-    # against the pinned dependency image, whose inputs include the last two.
+    # against the pinned dependency image, whose inputs include the vendored
+    # parser crates that libdovi and dovi_tool are built from. Both are
+    # checked against the synthetic CM4+ vectors before they ship.
     "tools/dv_processing/**",
-    "tools/dv_quality/backends/parsed-rpu/fetch_parser.py",
-    "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock",
+    "vendor/dolby_vision/**",
+    "vendor/bitvec_helpers/**",
+    "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "rust-toolchain.toml",
     # Copied into the runtime-assets stage that package-smoke builds.
     "scripts/build-static-ffprobe",
@@ -273,10 +276,13 @@ CONTAINER_PATHS = (
     "scripts/media-runtime",
     ".github/workflows/media-runtime.yml",
     # The image compiles the DV helper bundle from these application sources
-    # against the pinned dependency image, whose inputs include the last two.
+    # against the pinned dependency image, whose inputs include the vendored
+    # parser crates that libdovi and dovi_tool are built from. Both are
+    # checked against the synthetic CM4+ vectors before they ship.
     "tools/dv_processing/**",
-    "tools/dv_quality/backends/parsed-rpu/fetch_parser.py",
-    "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock",
+    "vendor/dolby_vision/**",
+    "vendor/bitvec_helpers/**",
+    "crates/plurx-core/tests/fixtures/dv-synthetic/**",
     "deploy/**",
     "plurx.example.toml",
     "rust-toolchain.toml",

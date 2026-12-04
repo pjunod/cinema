@@ -422,8 +422,18 @@ class MediaRuntimeTests(unittest.TestCase):
             (root / "tools/dv_processing/second.patch").write_text("another patch")
             added = media_runtime.dv_dependency_inputs(root)
             self.assertNotEqual(before, added)
-            (root / "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock").write_text("moved pin")
-            self.assertNotEqual(added, media_runtime.dv_dependency_inputs(root))
+            (root / "tools/dv_processing/dovi_tool.Cargo.lock").write_text("moved pin")
+            moved = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(added, moved)
+            # Every file of a vendored parser crate counts, nested ones included,
+            # but Markdown, which the image build context never sees.
+            nested = root / "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"
+            nested.parent.mkdir(parents=True)
+            nested.write_text("patched")
+            patched = media_runtime.dv_dependency_inputs(root)
+            self.assertNotEqual(moved, patched)
+            (root / "vendor/dolby_vision/PLURX-PATCH.md").write_text("notes")
+            self.assertEqual(patched, media_runtime.dv_dependency_inputs(root))
             (root / "tools/dv_processing/build-requirements.txt").unlink()
             with self.assertRaisesRegex(ValueError, "is missing"):
                 media_runtime.dv_dependency_inputs(root)
