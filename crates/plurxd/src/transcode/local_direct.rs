@@ -316,7 +316,8 @@ impl TranscodeManager {
             (owner, entry)
         };
         let guard = LocalDirectGuard(entry);
-        if owner.open(deadline).await.is_err() {
+        if let Err(error) = owner.open(deadline).await {
+            tracing::debug!(target: "plurxd::transcode", ?error, "local direct source open refused");
             return Err(
                 if owner.known_open_error_kind() == Some(std::io::ErrorKind::NotFound) {
                     LocalDirectFailure::NotFound

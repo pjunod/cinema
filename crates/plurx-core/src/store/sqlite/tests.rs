@@ -883,8 +883,9 @@ async fn v6_rebuild_preserves_everything() {
     // v149 freezes the byte identity of offline stored subtitles.
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
+    // v152 records native storage identity and generation.
     assert_eq!(
-        version, 151,
+        version, 152,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2319,6 +2320,49 @@ fn published_v144_m7_history_survives_the_ai_subtitle_upgrade() {
             |row| row.get::<_, bool>(0),
         )
         .expect("pre-upgrade M7 protocol"));
+}
+
+#[test]
+fn development_native_v145_keeps_its_binding_through_the_published_migrations() {
+    for resumed_after_published_v145 in [false, true] {
+        let db = SqliteStore::open_migrated_through(144).expect("native v145 predecessor");
+        db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+            .expect("install development native schema");
+        let binding = (
+            "instance-a",
+            "node-a",
+            "6ed0a76c-ee57-4eaa-86fe-59b765050da0",
+        );
+        db.execute(
+            "INSERT INTO storage_identity VALUES (1, ?1, ?2, ?3)",
+            params![binding.0, binding.1, binding.2],
+        )
+        .expect("bind development native authority");
+        if resumed_after_published_v145 {
+            SqliteStore::apply_next_migration_for_test(&db).expect("replay published v145");
+        } else {
+            db.pragma_update(None, "user_version", 145)
+                .expect("stamp development native v145");
+        }
+
+        SqliteStore::migrate(&db).expect("upgrade development native schema");
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .expect("upgraded version"),
+            SQLITE_SCHEMA_VERSION
+        );
+        let actual: (String, String, String) = db
+            .query_row(
+                "SELECT instance_id, node_id, generation FROM storage_identity WHERE singleton=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .expect("preserved native binding");
+        assert_eq!(
+            (actual.0.as_str(), actual.1.as_str(), actual.2.as_str()),
+            binding
+        );
+    }
 }
 
 #[test]

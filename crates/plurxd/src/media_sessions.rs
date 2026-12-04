@@ -200,8 +200,7 @@ const MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_000;
 /// How long the route cache holds a fact it observed directly (a row this
 /// process committed, or a quorum read) while this replica is not proven to
 /// contain it: the serving proof's own lease, and no other clock (§4.4).
-const OBSERVED_ROUTE_LEASE: Duration =
-    plurx_core::cluster::migration::status::QUORUM_WATERMARK_LEASE;
+const OBSERVED_ROUTE_LEASE: Duration = plurx_core::cluster::timing::serving::QUORUM_WATERMARK_LEASE;
 const MAX_ROUTE_CACHE_ENTRIES: usize = 4_096;
 const MAX_CONTROL_RATE_ENTRIES: usize = 4_096;
 const CONTROL_RATE_WINDOW: Duration = Duration::from_secs(1);

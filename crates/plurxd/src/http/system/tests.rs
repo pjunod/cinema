@@ -775,8 +775,18 @@ fn prometheus_scrape_has_no_store_operation() {
     assert!(!compact.contains("Client"));
     assert!(!compact.contains("ReplicationMonitor"));
     assert!(!compact.contains("LocalDbRaft"));
-    assert!(compact.contains("prometheus_cluster_activity_authority()"));
+    assert!(compact.contains("state.cluster_observations.replicated_store_prometheus()"));
     assert!(compact.contains("prometheus_cluster_activity()"));
+
+    let passive_store_metrics = include_str!("../../cluster.rs")
+        .split_once("pub(crate) fn replicated_store_prometheus")
+        .expect("passive cluster metrics")
+        .1
+        .split_once("pub(crate) fn timing_prometheus")
+        .expect("next passive observation")
+        .0;
+    assert!(passive_store_metrics.contains("prometheus_cluster_activity_authority()"));
+    assert!(!passive_store_metrics.contains(".store."));
 
     let substate = source
         .split_once("pub(crate) struct MetricsState")
@@ -2111,7 +2121,12 @@ fn writer_abandoned_replies_render_by_request_and_outcome() {
             .count(),
         4,
     );
-    let facade = crate::cluster::Cluster::compose(crate::cluster::ClusterParts::standalone(), None);
+    let facade = crate::cluster::Cluster::new(
+        crate::serving_fence::ServingFence::local(),
+        plurx_core::cluster::membership::MembershipManager::unavailable(),
+        plurx_core::cluster::migration::status::ReplicationMonitor::sqlite(),
+        None,
+    );
     assert_eq!(
         facade.observations().writer_replies().len(),
         11,
@@ -2132,7 +2147,7 @@ fn applied_view_metrics_render_reads_reloads_mark_and_pool_wait() {
         sum_nanos: 1_500_000,
         cumulative_buckets: [1, 2, 2, 3, 3, 3, 3, 3],
     });
-    let rendered = render_applied_view_metrics(&standalone, &wait);
+    let rendered = render_applied_view_metrics(&standalone, Some(&wait));
     for line in [
         "# TYPE plurx_applied_view_reads_total counter\n",
         "plurx_applied_view_reads_total{view=\"settings\",source=\"view\",reason=\"ok\"} 0\n",
@@ -2160,7 +2175,7 @@ fn applied_view_metrics_render_reads_reloads_mark_and_pool_wait() {
     replicated.applied_index = Some(41);
     replicated.failed_replacements = 1;
     replicated.revisions = vec![("settings", 7), ("route", 9)];
-    let rendered = render_applied_view_metrics(&replicated, &wait);
+    let rendered = render_applied_view_metrics(&replicated, Some(&wait));
     for line in [
         "plurx_applied_view_proof{mode=\"replicated\"} 0\n",
         "plurx_applied_view_image_stable 0\n",

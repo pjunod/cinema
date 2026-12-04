@@ -4281,6 +4281,7 @@ pub(super) async fn queue_method<F: std::future::Future>(
 
 /// The label of a queue-bridge statement: the Store method that named one
 /// ([`queue_method`]), else the bridge's own `queue_sql`.
+#[cfg(feature = "hiqlite-store")]
 pub(super) fn queue_label() -> &'static str {
     QUEUE_METHOD
         .try_with(|method| *method)

@@ -306,12 +306,12 @@ resolve_binary() {
         *) say "note: $path_rustc comes before rustup on PATH, so plain cargo and make builds use it rather than Rust $channel (Homebrew: brew uninstall rust)" ;;
       esac
     fi
-    (cd "$root" && run env PATH="$toolchain_bin:$PATH" RUSTC="$toolchain_bin/rustc" cargo build --locked --release -p plurxd)
+    (cd "$root" && run env PATH="$toolchain_bin:$PATH" RUSTC="$toolchain_bin/rustc" cargo build --locked --release -p plurxd --features cluster)
   else
     command -v cargo >/dev/null 2>&1 \
       || die "cargo is not on PATH; install the Rust toolchain from rust-toolchain.toml, or pass --binary <prebuilt plurxd>"
     say "building plurxd (release, --locked) in $root"
-    (cd "$root" && run cargo build --locked --release -p plurxd)
+    (cd "$root" && run cargo build --locked --release -p plurxd --features cluster)
   fi
   binary=${CARGO_TARGET_DIR:-$root/target}/release/plurxd
   [ "$dry_run" = 1 ] || [ -x "$binary" ] || die "build produced no $binary"

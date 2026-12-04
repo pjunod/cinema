@@ -6,6 +6,7 @@ use super::{
 
 // Frozen installed Source family layout remains71; custody is an adjunct.
 pub(crate) const SOURCE_LAYOUT_VERSION: i64 = 71;
+
 pub(crate) const SOURCE_SCHEMA_VERSION: i64 = 82;
 pub(crate) const SOURCE_SCHEMA_PREDECESSOR: i64 = 81;
 /// Additive, wire-compatible dispatch assertion. Never retains successful rows.

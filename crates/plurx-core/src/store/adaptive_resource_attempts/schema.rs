@@ -404,12 +404,25 @@ pub fn session_trigger_names(layout: Layout) -> Vec<String> {
 /// Exact base layout; no optional adjunct table reads, so it is safe before
 /// installation. Unknown additional protected-family objects refuse admission.
 pub fn session_shape_guard(layout: Layout) -> String {
+    session_shape_guard_for(layout, OutageFence::Standalone)
+}
+
+fn session_shape_guard_for(layout: Layout, outage: OutageFence) -> String {
     if layout == Layout::Principal {
         // Source's guard proves tables and required Source objects, but does
         // not reject extra session-family triggers/indexes. Close that shape
         // using the actual frozen rebuild declarations, not an edited baseline.
         let mut allowed = session_trigger_names(layout);
-        let mut exact = vec![crate::store::sharing_source_sessions::schema_guard()];
+        use crate::store::sharing_source_sessions as source;
+        let source_guard = source::schema_guard();
+        let source_guard = match outage {
+            OutageFence::Replicated => source_guard,
+            OutageFence::Standalone => format!(
+                "(({source_guard}) OR ({}))",
+                source::native_adaptive_layout_guard()
+            ),
+        };
+        let mut exact = vec![source_guard];
         for part in crate::store::MEDIA_SESSION_PRINCIPAL_REBUILD_SCHEMA.split("-- next statement")
         {
             let part = part.trim();
@@ -475,7 +488,7 @@ pub fn ready_guard_for(layout: Layout, outage: OutageFence) -> String {
     } else {
         "1".into()
     };
-    format!("({}) AND ({}) AND ({membership}) AND EXISTS(SELECT 1 FROM media_resource_schema WHERE singleton=1 AND version=1 AND layout={} AND revision>=1 AND mutation_claim IS NULL) AND NOT EXISTS(SELECT 1 FROM media_resource_assertions)",objects_guard(objects_for(layout, outage)),session_shape_guard(layout),quote(layout.tag()))
+    format!("({}) AND ({}) AND ({membership}) AND EXISTS(SELECT 1 FROM media_resource_schema WHERE singleton=1 AND version=1 AND layout={} AND revision>=1 AND mutation_claim IS NULL) AND NOT EXISTS(SELECT 1 FROM media_resource_assertions)",objects_guard(objects_for(layout, outage)),session_shape_guard_for(layout, outage),quote(layout.tag()))
 }
 
 pub fn absent_guard() -> &'static str {

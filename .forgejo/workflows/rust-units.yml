@@ -172,17 +172,17 @@ jobs:
           path: target/rust-units
       - name: Check the selector's workspace graph against cargo metadata
         run: |
-          cargo metadata --locked --format-version 1 > target/rust-units/metadata.json
+          cargo metadata --locked --format-version 1 --features plurxd/cluster > target/rust-units/metadata.json
           python3 -m validation.rust_units check-graph --metadata target/rust-units/metadata.json
       # The whole unit workspace is built so feature unification is exactly
-      # `make unit`'s (plurx-core gets hiqlite-store from plurxd); the archive
+      # `make unit`'s (which selects plurxd/cluster); the archive
       # holds only the due crates' test binaries. Unchanged crates are fresh
       # in the persistent target directory, so this costs what changed.
       - name: Build the due crates' tests into one nextest archive
         run: |
           filter="$(python3 -m validation.rust_units archive-filter)"
           echo "archive filterset: $filter"
-          cargo nextest archive --locked --workspace --exclude plurx-cluster-check \
+          cargo nextest archive --locked --workspace --exclude plurx-cluster-check --features plurxd/cluster \
             -E "$filter" --zstd-level 3 --archive-file target/rust-units/archive.tar.zst
           ls -l target/rust-units/archive.tar.zst
       - name: Plan the shards
@@ -579,6 +579,9 @@ jobs:
           output="$RUST_UNITS_TOOLS/merge-base-nextest.log"
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
+          if grep -q '^cluster =' crates/plurxd/Cargo.toml; then
+            args+=(--features plurxd/cluster)
+          fi
           set +e
           cargo nextest run --locked --workspace --exclude plurx-cluster-check \
             --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \

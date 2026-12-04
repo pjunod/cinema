@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use super::hiqlite::{database_error, HiqliteAuthStore};
-use super::{keys, MediaStore, SettingsStore, SQLITE_SCHEMA_VERSION};
+use super::{keys, MediaStore, SettingsStore, SqliteImportTableDigest, SQLITE_SCHEMA_VERSION};
 use crate::cluster::migration::HIQLITE_WAL_USABLE_PAYLOAD_BYTES;
 use crate::error::StoreError;
 use crate::secrets::SealedSecret;
@@ -75,14 +75,6 @@ const IMPORT_CHUNK_ROWS: i64 = 16;
 /// pages are consistent reads that never enter a Raft transaction, so the WAL
 /// payload cap does not apply to them.
 const PARITY_PAGE_ROWS: i64 = 64;
-
-/// Ordered evidence that one durable SQLite table exactly matches Hiqlite.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteImportTableDigest {
-    pub table: String,
-    pub row_count: u64,
-    pub sha256: String,
-}
 
 /// Evidence emitted only after every imported table and derived index passes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

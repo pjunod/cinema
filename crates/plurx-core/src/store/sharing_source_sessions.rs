@@ -18,6 +18,15 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const CANDIDATE_SCHEMA: &str = include_str!("sharing_source_session_bindings_schema.sql");
+pub(crate) const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE sharing_source_local_authority (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),
+    node_id TEXT NOT NULL CHECK(length(node_id) BETWEEN 1 AND 256),
+    boot_id TEXT NOT NULL CHECK(length(boot_id)=36),
+    master_fingerprint TEXT NOT NULL CHECK(length(master_fingerprint)=64),
+    generation TEXT NOT NULL CHECK(length(generation)=36)
+) STRICT";
+pub(crate) const NATIVE_DISPATCH_GUARD_SCHEMA: &str = "CREATE TABLE sharing_source_dispatch_guard (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1),passed INTEGER NOT NULL CONSTRAINT plurx_source_layout_guard_v1 CHECK(passed=1)) STRICT";
+
 const MAX_SOURCE_ROWS: i64 = 4096;
 const MAX_RESPONSE_BYTES: usize = 128 * 1024;
 
@@ -32,16 +41,42 @@ pub fn candidate_statements() -> Vec<String> {
         .collect()
 }
 
-fn source_owner_removal_key(members: &SourceAdmissionMembers, node: &str) -> String {
-    #[cfg(feature = "hiqlite-store")]
-    {
-        let _ = members;
-        crate::cluster::coordination::removed_job_owner_key(node)
+// The native and replicated mutations share a positional contract. Native
+// ownership binds a node and boot where Raft binds an id and a removal key.
+fn owner_inputs(members: &SourceAuthority, _node: &str) -> Result<(Value, Value), StoreError> {
+    match members {
+        SourceAuthority::Local(local) => Ok((local.node_id.clone().into(), local.boot_id.into())),
+        #[cfg(feature = "hiqlite-store")]
+        SourceAuthority::Replicated(members) => Ok((
+            i64::try_from(members.actual_local_raft_id())
+                .map_err(|_| invalid())?
+                .into(),
+            crate::cluster::coordination::removed_job_owner_key(_node).into(),
+        )),
     }
-    #[cfg(not(feature = "hiqlite-store"))]
-    {
-        let _ = node;
-        match *members {}
+}
+
+fn owner_guard(members: &SourceAuthority) -> &'static str {
+    match members {
+        SourceAuthority::Local(_) => "$21=$22 AND EXISTS(SELECT 1 FROM sharing_source_local_authority WHERE singleton=1 AND node_id=$22 AND boot_id=$24)",
+        #[cfg(feature = "hiqlite-store")]
+        SourceAuthority::Replicated(_) => "EXISTS(SELECT 1 FROM cluster_nodes WHERE raft_id=$21 AND node_id=$22 AND removed_at IS NULL) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$24)",
+    }
+}
+
+fn owner_selector(members: &SourceAuthority) -> Result<(&'static str, Value), StoreError> {
+    match members {
+        SourceAuthority::Local(local) => Ok((
+            "JOIN sharing_source_local_authority n ON n.singleton=1 AND n.node_id=$1",
+            local.node_id.clone().into(),
+        )),
+        #[cfg(feature = "hiqlite-store")]
+        SourceAuthority::Replicated(members) => Ok((
+            "JOIN cluster_nodes n ON n.raft_id=$1 AND n.removed_at IS NULL",
+            i64::try_from(members.actual_local_raft_id())
+                .map_err(|_| invalid())?
+                .into(),
+        )),
     }
 }
 
@@ -56,6 +91,20 @@ fn quote(value: &str) -> String {
 /// Every Source write checks the candidate shape again. Missing tables are
 /// observed before preparing application SQL, not repaired on a read path.
 pub(crate) fn schema_guard() -> String {
+    schema_guard_for(false)
+}
+
+fn schema_guard_for(local: bool) -> String {
+    layout_schema_guard(local, true)
+}
+
+/// The adaptive ledger binds the native session layout before Source's
+/// purpose-key factory is allowed to create its catalogue key table.
+pub(crate) fn native_adaptive_layout_guard() -> String {
+    layout_schema_guard(true, false)
+}
+
+fn layout_schema_guard(local: bool, require_catalogue_key: bool) -> String {
     let mut guards = candidate_statements()
         .iter()
         .map(|statement| {
@@ -73,9 +122,10 @@ pub(crate) fn schema_guard() -> String {
     for statement in super::sharing_catalogue_source::candidate_statements()
         .into_iter()
         .chain(super::sharing_catalogue_source::candidate_item_identity_statements())
-        .chain(std::iter::once(
-            super::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA.to_owned(),
-        ))
+        .chain(
+            require_catalogue_key
+                .then(|| super::sharing_catalogue_source::CANDIDATE_REVISION_KEY_SCHEMA.to_owned()),
+        )
     {
         let Some(start) = statement.find("CREATE ") else {
             continue;
@@ -117,29 +167,49 @@ pub(crate) fn schema_guard() -> String {
             quote(&renamed)
         ));
     }
-    let required = [
+    let mut required = vec![
         "settings",
         "sharing_identity",
         "sharing_exports",
         "sharing_export_libraries",
-        "sharing_catalogue_keys",
         "item_identity_watermark",
         "libraries",
         "items",
         "files",
         "job_leases",
         "cache_consumer_pins",
-        "cluster_nodes",
-        "cluster_node_capabilities",
-        "cluster_join_tokens",
-        "cluster_node_join_staging",
-        "cluster_node_removals",
-        "cluster_node_removal_attempts",
-        "cluster_sharing_membership_intents",
-        "cluster_sharing_join_intents",
-        "cluster_sharing_join_declarations",
-        "cluster_sharing_membership_generation",
     ];
+    if require_catalogue_key {
+        required.push("sharing_catalogue_keys");
+    }
+    if local {
+        for (name, ddl) in [
+            ("sharing_source_local_authority", NATIVE_AUTHORITY_SCHEMA),
+            (
+                "sharing_source_dispatch_guard",
+                NATIVE_DISPATCH_GUARD_SCHEMA,
+            ),
+        ] {
+            guards.push(format!(
+                "EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name={} AND sql={})",
+                quote(name),
+                quote(ddl)
+            ));
+        }
+    } else {
+        required.extend([
+            "cluster_nodes",
+            "cluster_node_capabilities",
+            "cluster_join_tokens",
+            "cluster_node_join_staging",
+            "cluster_node_removals",
+            "cluster_node_removal_attempts",
+            "cluster_sharing_membership_intents",
+            "cluster_sharing_join_intents",
+            "cluster_sharing_join_declarations",
+            "cluster_sharing_membership_generation",
+        ]);
+    }
     guards.push(format!(
         "(SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN({}))={}",
         required
@@ -162,12 +232,44 @@ pub(crate) fn schema_guard() -> String {
     guards.join(" AND ")
 }
 
+pub(crate) fn local_scope(local: &LocalSourceAuthority) -> String {
+    format!(
+        "({}) AND ({})",
+        schema_guard_for(true),
+        local.literal_predicate()
+    )
+}
+
+fn store_scope<T: Backend>(backend: &T) -> String {
+    backend
+        .local_source_authority()
+        .map_or_else(schema_guard, local_scope)
+}
+
+fn assignment_scope(assignment: &SourceDispatchAssignment) -> String {
+    assignment
+        .members
+        .local()
+        .map_or_else(schema_guard, local_scope)
+}
+
+fn authority_matches<T: Backend>(backend: &T, members: &SourceAuthority) -> bool {
+    backend.local_source_authority() == members.local()
+}
+
+pub(crate) async fn native_layout_ready<T: Backend>(backend: &T) -> Result<bool, StoreError> {
+    if backend.local_source_authority().is_none() {
+        return Ok(false);
+    }
+    present(backend).await
+}
+
 async fn present<T: Backend>(backend: &T) -> Result<bool, StoreError> {
     let rows = backend
         .sharing_read(
             &format!(
                 "SELECT json_quote(CASE WHEN {} THEN 1 ELSE 0 END) AS payload",
-                schema_guard()
+                store_scope(backend)
             ),
             vec![],
         )
@@ -302,8 +404,8 @@ fn published_lineage(response: Option<&str>) -> Option<(Uuid, i64)> {
     (epoch > 0).then_some((session, epoch))
 }
 /// Dispatched Source incarnations whose custody routes to `owner` under a
-/// registry boot other than `current_boot`, read only while `owner`'s live
-/// membership publishes `current_boot`. Held and released bindings are both
+/// registry boot other than `current_boot`, read only while the native
+/// directory owner or live membership publishes it. Held and released bindings are both
 /// returned: a released one answers an exact End or ACK replay. Without
 /// `incarnation`, held ones after `after` in incarnation order, so a caller
 /// pages past incarnations that cannot settle yet.
@@ -313,7 +415,7 @@ async fn superseded_incarnations<T: Backend>(
     current_boot: Uuid,
     incarnation: Option<Uuid>,
     after: Option<Uuid>,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
     limit: usize,
 ) -> Result<Vec<SupersededSourceIncarnation>, StoreError> {
     if owner.is_empty()
@@ -321,6 +423,10 @@ async fn superseded_incarnations<T: Backend>(
         || current_boot.is_nil()
         || current_boot.get_version_num() != 4
         || !(1..=64).contains(&limit)
+        || !authority_matches(backend, members)
+        || members
+            .local()
+            .is_some_and(|local| local.node_id != owner || local.boot_id != current_boot)
         || !present(backend).await?
     {
         return Ok(Vec::new());
@@ -331,6 +437,15 @@ async fn superseded_incarnations<T: Backend>(
             Some(after) => format!("b.reservation_state='held' AND b.incarnation_id>'{after}'"),
             None => "b.reservation_state='held'".to_owned(),
         },
+    };
+    let boot_guard = if let Some(local) = members.local() {
+        // A restored image retains its historical custody, which cannot be
+        // settled by the fresh sharing identity provisioned at the next boot.
+        format!("({}) AND EXISTS(SELECT 1 FROM sharing_identity s WHERE s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch)", local.literal_predicate())
+    } else {
+        "EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities k ON k.node_id=n.node_id AND k.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND k.capability='sharing_ingress_boot_v1:'||$2)
+         AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities k WHERE k.node_id=$1
+           AND k.capability='sharing_ingress_boot_v1:'||json_extract(c.custody_json,'$.source_routing.registry_boot_id'))".to_owned()
     };
     let rows = backend
         .sharing_read(
@@ -346,9 +461,7 @@ async fn superseded_incarnations<T: Backend>(
          WHERE {only} AND b.dispatch_generation=1 AND r.owner_node_id=$1
            AND json_extract(c.custody_json,'$.source_routing.owner_node_id')=$1
            AND json_extract(c.custody_json,'$.source_routing.registry_boot_id')<>$2
-           AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities k ON k.node_id=n.node_id AND k.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND k.capability='sharing_ingress_boot_v1:'||$2)
-           AND NOT EXISTS(SELECT 1 FROM cluster_node_capabilities k WHERE k.node_id=$1
-             AND k.capability='sharing_ingress_boot_v1:'||json_extract(c.custody_json,'$.source_routing.registry_boot_id'))
+           AND ({boot_guard})
          ORDER BY b.incarnation_id LIMIT {limit}"
             ),
             vec![owner.to_owned().into(), current_boot.to_string().into()],
@@ -384,13 +497,23 @@ async fn superseded_incarnations<T: Backend>(
     Ok(found)
 }
 
-const OCCUPANCY: &str = "WITH obligations(incarnation_id,grant_id) AS (
+fn occupancy(local: bool) -> String {
+    // Restore retains the old identity's bindings and custody. They remain
+    // part of the retained-row bounds but cannot consume this identity's
+    // live slots. The complete binding still witnesses each obligation.
+    let active_identity = if local {
+        "incarnation_id IN (SELECT b.incarnation_id FROM sharing_source_session_bindings b JOIN sharing_identity s ON s.singleton=1 AND s.server_id=b.source_server_id AND s.catalogue_epoch=b.catalogue_epoch)"
+    } else {
+        "1"
+    };
+    format!("WITH obligations(incarnation_id,grant_id) AS (
  SELECT incarnation_id,share_grant_id FROM sharing_source_session_bindings WHERE reservation_state='held'
  UNION SELECT incarnation_id,share_grant_id FROM media_session_requests WHERE principal_kind='sharing' AND state='starting'
  UNION SELECT incarnation_id,share_grant_id FROM media_sessions WHERE principal_kind='sharing' AND state IN('starting','active')
  UNION SELECT staged_incarnation_id,share_grant_id FROM media_session_preparations WHERE principal_kind='sharing'),
- counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations),
- pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL)";
+ counts AS(SELECT count(*) AS source_slots,coalesce(sum(grant_id=$5),0) AS grant_slots FROM obligations WHERE {active_identity}),
+ pending AS(SELECT count(*) AS grant_starts FROM sharing_source_session_bindings WHERE share_grant_id=$5 AND reservation_state='held' AND start_resolved_at_ms IS NULL AND {active_identity})")
+}
 
 fn coherent_bindings() -> &'static str {
     "NOT EXISTS(SELECT 1 FROM media_session_requests r LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=r.incarnation_id WHERE r.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>r.owner_key OR b.share_grant_id<>r.share_grant_id OR b.share_viewer_key<>r.share_viewer_key OR b.request_id<>r.request_id OR b.request_fingerprint<>r.request_fingerprint OR b.playback_id<>r.playback_id))
@@ -398,7 +521,7 @@ fn coherent_bindings() -> &'static str {
  AND NOT EXISTS(SELECT 1 FROM media_session_preparations p LEFT JOIN sharing_source_session_bindings b ON b.incarnation_id=p.staged_incarnation_id WHERE p.principal_kind='sharing' AND (b.incarnation_id IS NULL OR b.owner_key<>p.owner_key OR b.share_grant_id<>p.share_grant_id OR b.share_viewer_key<>p.share_viewer_key OR b.playback_id<>p.playback_id))"
 }
 
-fn authority_guard(member_guard: &str) -> String {
+fn authority_guard(members: &SourceAuthority, member_guard: &str) -> String {
     format!("({member_guard}) AND ({}) AND ({})
  AND EXISTS(SELECT 1 FROM settings WHERE key='sharing_enabled' AND CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=64 THEN lower(trim(value)) IN('1','true','yes','on') ELSE 0 END)
  AND $4='share:'||$5||':'||$6 AND length($7) BETWEEN 1 AND 128
@@ -412,7 +535,7 @@ fn authority_guard(member_guard: &str) -> String {
  AND CAST(i.library_id AS TEXT)=$13 AND CAST(i.id AS TEXT)=$14 AND CAST(f.id AS TEXT)=$15
  AND i.kind IN('movie','episode') AND l.kind IN('movies','shows')
  AND EXISTS(SELECT 1 FROM item_identity_watermark WHERE singleton=1 AND importing=0)
- AND ({})=$18 AND k.revision_envelope=$20)",schema_guard(),coherent_bindings(),file_revision_guarded_projection_sql())
+ AND ({})=$18 AND k.revision_envelope=$20)",schema_guard_for(members.local().is_some()),coherent_bindings(),file_revision_guarded_projection_sql())
 }
 
 fn claim_values(
@@ -496,7 +619,9 @@ fn fresh_statements(
     routing_identity: &str,
     routing_json: &str,
     designated_node: &str,
+    local: bool,
 ) -> Vec<Statement> {
+    let occupancy = occupancy(local);
     let node = quote(designated_node);
     let designation=format!("EXISTS(SELECT 1 FROM copy_source_owner_designations d WHERE d.server_id=$11 AND d.catalogue_epoch=$12 AND d.file_id=$15 AND d.file_revision=$16 AND d.owner_node_id={node})");
     let guarded = format!("({guard}) AND ({designation})");
@@ -507,7 +632,7 @@ fn fresh_statements(
     let exact="b.incarnation_id=$10 AND b.owner_key=$4 AND b.share_grant_id=$5 AND b.share_viewer_key=$6 AND b.request_id=$7 AND b.request_fingerprint=$8 AND b.playback_id=$9 AND b.source_server_id=$11 AND b.catalogue_epoch=$12 AND b.library_id=$13 AND b.item_id=$14 AND b.file_id=$15 AND b.file_revision=$16 AND b.reservation_state='held' AND b.dispatch_generation=0 AND b.start_resolved_at_ms IS NULL";
     vec![
       (format!("INSERT INTO copy_source_owner_designations(server_id,catalogue_epoch,file_id,file_revision,owner_node_id,anchor_owner_key,anchor_request_id,anchor_incarnation_id,designation_epoch) SELECT $11,$12,$15,$16,{node},$4,$7,$10,1 WHERE ({claim_guard}) AND $19>$3 ON CONFLICT(server_id,catalogue_epoch,file_id,file_revision) DO UPDATE SET owner_node_id=excluded.owner_node_id,anchor_owner_key=excluded.anchor_owner_key,anchor_request_id=excluded.anchor_request_id,anchor_incarnation_id=excluded.anchor_incarnation_id,designation_epoch=copy_source_owner_designations.designation_epoch+1 WHERE (copy_source_owner_designations.anchor_owner_key<>$4 OR copy_source_owner_designations.anchor_request_id<>$7) AND ({})",designation_retirable("copy_source_owner_designations")),values.clone()),
-      (format!("{OCCUPANCY} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
+      (format!("{occupancy} INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms)
  SELECT $10,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 FROM counts,pending
  WHERE {guard} AND $19>$3 AND source_slots<8 AND grant_slots<4 AND grant_starts<2
  AND (SELECT count(*) FROM sharing_source_session_bindings)<{MAX_SOURCE_ROWS}
@@ -548,24 +673,23 @@ fn source_index_preparation_condition(
     let Ok((floor, roster, cutoff, observed)) = members.write_guard(now_ms()?, 1, 2, 3) else {
         return Ok(None);
     };
-    let Ok(raft) = i64::try_from(members.actual_local_raft_id()) else {
-        return Ok(None);
-    };
+    let (owner_input, owner_fence) = owner_inputs(members, &authority.assignment.owner_node_id)?;
     let mut values = claim_values(&authority.intent, roster, cutoff, observed);
     values.extend([
-        raft.into(),
+        owner_input,
         authority.assignment.owner_node_id.clone().into(),
         authority.assignment.dispatch_generation.into(),
-        source_owner_removal_key(members, &authority.assignment.owner_node_id).into(),
+        owner_fence,
     ]);
     let guard = format!(
         "({}) AND ({})",
-        authority_guard(&floor),
+        authority_guard(members, &floor),
         designation_fence_guard("b")
     );
     let exact = "b.incarnation_id=$10 AND b.owner_key=$4 AND b.share_grant_id=$5 AND b.share_viewer_key=$6 AND b.request_id=$7 AND b.request_fingerprint=$8 AND b.playback_id=$9 AND b.source_server_id=$11 AND b.catalogue_epoch=$12 AND b.library_id=$13 AND b.item_id=$14 AND b.file_id=$15 AND b.file_revision=$16 AND b.reservation_state='held' AND b.dispatch_generation=$23 AND $23=1 AND b.start_resolved_at_ms IS NULL";
     let request = "r.incarnation_id=b.incarnation_id AND r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key AND r.state='starting' AND r.claim_expires_at_ms=$19 AND r.claim_expires_at_ms>$3 AND r.owner_node_id=$22";
-    let condition = format!("EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON {request} WHERE {exact} AND {guard} AND EXISTS(SELECT 1 FROM cluster_nodes WHERE raft_id=$21 AND node_id=$22 AND removed_at IS NULL) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$24)) AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id=$10) AND NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$10) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$10) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)");
+    let owner = owner_guard(members);
+    let condition = format!("EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON {request} WHERE {exact} AND {guard} AND {owner}) AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id=$10) AND NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$10) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$10) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)");
     Ok(Some((condition, values)))
 }
 
@@ -628,25 +752,23 @@ pub(crate) fn source_activation_guard(
     let Ok((floor, roster, cutoff, observed)) = members.write_guard(now, 1, 2, 3) else {
         return Ok(None);
     };
-    let Ok(raft_id) = i64::try_from(members.actual_local_raft_id()) else {
-        return Ok(None);
-    };
+    let (owner_input, owner_fence) = owner_inputs(members, &authority.assignment.owner_node_id)?;
     let mut values = claim_values(&authority.intent, roster, cutoff, observed);
     values.extend([
-        raft_id.into(),
+        owner_input,
         authority.assignment.owner_node_id.clone().into(),
         authority.assignment.dispatch_generation.into(),
-        source_owner_removal_key(members, &authority.assignment.owner_node_id).into(),
+        owner_fence,
         activation.session_id.clone().into(),
     ]);
     let guard = format!(
         "({}) AND ({})",
-        authority_guard(&floor),
+        authority_guard(members, &floor),
         designation_fence_guard("b")
     );
     let exact = "b.incarnation_id=$10 AND b.owner_key=$4 AND b.share_grant_id=$5 AND b.share_viewer_key=$6 AND b.request_id=$7 AND b.request_fingerprint=$8 AND b.playback_id=$9 AND b.source_server_id=$11 AND b.catalogue_epoch=$12 AND b.library_id=$13 AND b.item_id=$14 AND b.file_id=$15 AND b.file_revision=$16 AND b.reservation_state='held' AND b.dispatch_generation=$23 AND $23=1 AND b.start_resolved_at_ms IS NULL";
     let request = "r.incarnation_id=b.incarnation_id AND r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key AND r.state='starting' AND r.claim_expires_at_ms=$19 AND r.claim_expires_at_ms>$3 AND r.owner_node_id=$22";
-    let local = "EXISTS(SELECT 1 FROM cluster_nodes WHERE raft_id=$21 AND node_id=$22 AND removed_at IS NULL) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$24)";
+    let local = owner_guard(members);
     let route = "s.incarnation_id=$10 AND s.owner_key=$4 AND s.principal_kind='sharing' AND s.user_id IS NULL AND s.share_grant_id=$5 AND s.share_viewer_key=$6 AND s.playback_id=$9 AND s.request_fingerprint=$8 AND s.owner_node_id=$22 AND s.owner_epoch=1 AND s.session_id=$25 AND s.state='active' AND s.lease_expires_at_ms>$3";
     let lineage = format!("NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$10 AND NOT ({route})) AND NOT EXISTS(SELECT 1 FROM job_leases j WHERE j.resource='session:'||$10 AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE {route} AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision>0)) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins p WHERE p.consumer_kind='media_session' AND p.consumer_id=$10 AND NOT EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms WHERE {route})) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)");
     Ok(Some((format!("INSERT INTO sharing_source_session_bindings(incarnation_id,owner_key,share_grant_id,share_viewer_key,request_id,request_fingerprint,playback_id,source_server_id,catalogue_epoch,library_id,item_id,file_id,file_revision,reservation_state,start_resolved_at_ms,dispatch_generation,created_at_ms) SELECT NULL,$4,$5,$6,$7,$8,$9,$11,$12,$13,$14,$15,$16,'held',NULL,0,$3 WHERE NOT EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON {request} WHERE {exact} AND {guard} AND {local} AND ({lineage}))"),values)))
@@ -710,7 +832,7 @@ async fn capacity<T: Backend>(
     backend: &T,
     grant: Uuid,
 ) -> Result<Option<SourceCapacity>, StoreError> {
-    let sql = OCCUPANCY.replace("$5", "$1");
+    let sql = occupancy(backend.local_source_authority().is_some()).replace("$5", "$1");
     let rows=backend.sharing_read(&format!("{sql} SELECT json_object('source_slots',source_slots,'grant_slots',grant_slots,'grant_starts',grant_starts,'bindings',(SELECT count(*) FROM sharing_source_session_bindings),'requests',(SELECT count(*) FROM media_session_requests WHERE principal_kind='sharing')) AS payload FROM counts,pending"),vec![grant.into()]).await?;
     let [row] = rows.as_slice() else {
         return Err(invalid());
@@ -745,19 +867,23 @@ async fn assign_dispatch_prepared<T: Backend>(
     backend: &T,
     binding: &SourceBindingHandle,
     credential: &CredentialKey,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
     assigned_only: bool,
 ) -> Result<DispatchPreparedRead, StoreError> {
-    if binding.released || !present(backend).await? {
+    if binding.released
+        || !authority_matches(backend, members)
+        || members
+            .local()
+            .is_some_and(|local| !local.matches_master(credential))
+        || !present(backend).await?
+    {
         return Ok(DispatchPreparedRead::Unavailable);
     }
     let now = now_ms()?;
     if members.write_guard(now, 1, 2, 3).is_err() {
         return Ok(DispatchPreparedRead::Unavailable);
     }
-    let Ok(raft_id) = i64::try_from(members.actual_local_raft_id()) else {
-        return Ok(DispatchPreparedRead::Unavailable);
-    };
+    let (owner_join, candidate_owner) = owner_selector(members)?;
     let owner = binding.principal.owner_key();
     let Some(row) = binding_row(backend, &owner, &binding.request_id).await? else {
         return Ok(DispatchPreparedRead::Unavailable);
@@ -780,7 +906,7 @@ async fn assign_dispatch_prepared<T: Backend>(
         expires: i64,
         node: String,
     }
-    let rows = backend.sharing_read("SELECT json_object('hash',e.token_hash,'expires',r.claim_expires_at_ms,'node',n.node_id) AS payload FROM media_session_requests r JOIN sharing_exports e ON e.id=r.share_grant_id JOIN cluster_nodes n ON n.raft_id=$1 AND n.removed_at IS NULL WHERE r.owner_key=$2 AND r.request_id=$3 AND r.incarnation_id=$4 AND r.request_fingerprint=$5 AND r.playback_id=$6 AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=$7 AND r.share_viewer_key=$8 AND r.state='starting' AND r.claim_expires_at_ms>$9 AND e.state='active' AND length(e.token_hash)=64 AND length(n.node_id) BETWEEN 1 AND 256 AND (r.owner_node_id IS NULL OR r.owner_node_id=n.node_id)", vec![raft_id.into(),owner.clone().into(),binding.request_id.clone().into(),binding.incarnation_id.into(),binding.request_fingerprint.clone().into(),binding.playback_id.clone().into(),(*grant_id).into(),row.viewer.clone().into(),now.into()]).await?;
+    let rows = backend.sharing_read(&format!("SELECT json_object('hash',e.token_hash,'expires',r.claim_expires_at_ms,'node',n.node_id) AS payload FROM media_session_requests r JOIN sharing_exports e ON e.id=r.share_grant_id {owner_join} WHERE r.owner_key=$2 AND r.request_id=$3 AND r.incarnation_id=$4 AND r.request_fingerprint=$5 AND r.playback_id=$6 AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=$7 AND r.share_viewer_key=$8 AND r.state='starting' AND r.claim_expires_at_ms>$9 AND e.state='active' AND length(e.token_hash)=64 AND length(n.node_id) BETWEEN 1 AND 256 AND (r.owner_node_id IS NULL OR r.owner_node_id=n.node_id)"), vec![candidate_owner,owner.clone().into(),binding.request_id.clone().into(),binding.incarnation_id.into(),binding.request_fingerprint.clone().into(),binding.playback_id.clone().into(),(*grant_id).into(),row.viewer.clone().into(),now.into()]).await?;
     let [request] = rows.as_slice() else {
         return Ok(DispatchPreparedRead::Unavailable);
     };
@@ -825,20 +951,22 @@ async fn assign_dispatch_prepared<T: Backend>(
     };
     let guard = format!(
         "({}) AND ({})",
-        authority_guard(&floor),
+        authority_guard(members, &floor),
         designation_fence_guard("b")
     );
+    let (owner_input, owner_fence) = owner_inputs(members, &current.node)?;
     let mut values = claim_values(&intent, roster, cutoff, observed);
     values.extend([
-        raft_id.into(),
+        owner_input,
         current.node.clone().into(),
         row.dispatch.into(),
-        source_owner_removal_key(members, &current.node).into(),
+        owner_fence,
     ]);
     let exact = "b.incarnation_id=$10 AND b.owner_key=$4 AND b.share_grant_id=$5 AND b.share_viewer_key=$6 AND b.request_id=$7 AND b.request_fingerprint=$8 AND b.playback_id=$9 AND b.source_server_id=$11 AND b.catalogue_epoch=$12 AND b.library_id=$13 AND b.item_id=$14 AND b.file_id=$15 AND b.file_revision=$16 AND b.reservation_state='held' AND b.start_resolved_at_ms IS NULL";
     let request_exact = "r.incarnation_id=b.incarnation_id AND r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.request_fingerprint=b.request_fingerprint AND r.playback_id=b.playback_id AND r.principal_kind='sharing' AND r.user_id IS NULL AND r.share_grant_id=b.share_grant_id AND r.share_viewer_key=b.share_viewer_key AND r.state='starting' AND r.claim_expires_at_ms=$19 AND r.claim_expires_at_ms>$3";
     let owned_route = "s.incarnation_id=$10 AND s.owner_key=$4 AND s.principal_kind='sharing' AND s.user_id IS NULL AND s.share_grant_id=$5 AND s.share_viewer_key=$6 AND s.playback_id=$9 AND s.request_fingerprint=$8 AND s.owner_node_id=$22 AND s.owner_epoch=1 AND s.state='active' AND s.lease_expires_at_ms>$3";
-    let local = format!("EXISTS(SELECT 1 FROM cluster_nodes WHERE raft_id=$21 AND node_id=$22 AND removed_at IS NULL) AND $23 IN(0,1) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$24) AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$10 AND ($23=0 OR NOT ({owned_route}))) AND NOT EXISTS(SELECT 1 FROM job_leases j WHERE j.resource='session:'||$10 AND ($23=0 OR NOT EXISTS(SELECT 1 FROM media_sessions s WHERE {owned_route} AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision>0))) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins p WHERE p.consumer_kind='media_session' AND p.consumer_id=$10 AND ($23=0 OR NOT EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms WHERE {owned_route}))) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)");
+    let owner = owner_guard(members);
+    let local = format!("{owner} AND $23 IN(0,1) AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$10 AND ($23=0 OR NOT ({owned_route}))) AND NOT EXISTS(SELECT 1 FROM job_leases j WHERE j.resource='session:'||$10 AND ($23=0 OR NOT EXISTS(SELECT 1 FROM media_sessions s WHERE {owned_route} AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision>0))) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins p WHERE p.consumer_kind='media_session' AND p.consumer_id=$10 AND ($23=0 OR NOT EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms WHERE {owned_route}))) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$10)");
     let mut statements = vec![
             (format!("UPDATE sharing_source_session_bindings AS b SET dispatch_generation=1 WHERE {exact} AND b.dispatch_generation=0 AND {guard} AND {local} AND EXISTS(SELECT 1 FROM media_session_requests r WHERE {request_exact} AND r.owner_node_id IS NULL)"),values.clone()),
             (format!("UPDATE media_session_requests AS r SET owner_node_id=$22,updated_at_ms=$3 WHERE $23=0 AND r.owner_node_id IS NULL AND EXISTS(SELECT 1 FROM sharing_source_session_bindings b WHERE {exact} AND b.dispatch_generation=1 AND {request_exact} AND {guard} AND {local})"),values.clone()),
@@ -879,7 +1007,7 @@ async fn prepare_media_authority<B: Backend>(
     backend: &B,
     refresh: &mut SourcePreparationRefresh,
     credential: &CredentialKey,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
 ) -> Result<SourcePreparationAuthorityRead, StoreError> {
     if !refresh.begin(members) {
         return Ok(SourcePreparationAuthorityRead::Unavailable);
@@ -957,22 +1085,20 @@ fn route_condition_with_floor(
     let Ok((floor, roster, cutoff, observed)) = floor else {
         return Ok(None);
     };
-    let Ok(raft) = i64::try_from(members.actual_local_raft_id()) else {
-        return Ok(None);
-    };
+    let (owner_input, owner_fence) = owner_inputs(members, &assignment.owner_node_id)?;
     let mut values = claim_values(&authority.intent, roster, cutoff, observed);
     values.extend([
-        raft.into(),
+        owner_input,
         assignment.owner_node_id.clone().into(),
         assignment.dispatch_generation.into(),
-        source_owner_removal_key(members, &assignment.owner_node_id).into(),
+        owner_fence,
         authority.session_id.clone().into(),
         authority.lease_expires_at_ms.into(),
         authority.lease_revision.into(),
     ]);
     let guard = format!(
         "({}) AND ({})",
-        authority_guard(&floor),
+        authority_guard(members, &floor),
         designation_fence_guard("b")
     );
     let mut exact=String::from("b.incarnation_id=$10 AND b.owner_key=$4 AND b.share_grant_id=$5 AND b.share_viewer_key=$6 AND b.request_id=$7 AND b.request_fingerprint=$8 AND b.playback_id=$9 AND b.source_server_id=$11 AND b.catalogue_epoch=$12 AND b.library_id=$13 AND b.item_id=$14 AND b.file_id=$15 AND b.file_revision=$16 AND b.reservation_state='held' AND b.dispatch_generation=$23 AND $23=1 AND b.start_resolved_at_ms IS NOT NULL");
@@ -999,7 +1125,8 @@ fn route_condition_with_floor(
     }
     let pointer="EXISTS(SELECT 1 FROM media_playback_pointers p WHERE p.owner_key=b.owner_key AND p.principal_kind='sharing' AND p.user_id IS NULL AND p.share_grant_id=b.share_grant_id AND p.share_viewer_key=b.share_viewer_key AND p.playback_id=b.playback_id AND p.current_incarnation_id=b.incarnation_id)";
     let lease="j.resource='session:'||b.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision=$27 AND j.revision>0 AND j.revision<9223372036854775807";
-    Ok(Some((format!("EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON {request} JOIN media_sessions s ON {route} JOIN job_leases j ON {lease} WHERE {exact} AND {guard} AND {pointer} AND EXISTS(SELECT 1 FROM cluster_nodes WHERE raft_id=$21 AND node_id=$22 AND removed_at IS NULL) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$24) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=b.incarnation_id))"),values)))
+    let owner = owner_guard(members);
+    Ok(Some((format!("EXISTS(SELECT 1 FROM sharing_source_session_bindings b JOIN media_session_requests r ON {request} JOIN media_sessions s ON {route} JOIN job_leases j ON {lease} WHERE {exact} AND {guard} AND {pointer} AND {owner} AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=b.incarnation_id))"),values)))
 }
 
 pub(crate) fn source_owned_renewal_guard(
@@ -1029,7 +1156,7 @@ async fn prepare_owned_route<T: Backend>(
     backend: &T,
     assignment: &SourceDispatchAssignment,
     credential: &CredentialKey,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
 ) -> Result<SourceOwnedRouteAuthorityRead, StoreError> {
     Ok(
         match prepare_publication_route(backend, assignment, credential, members).await? {
@@ -1053,12 +1180,17 @@ async fn prepare_publication_route<T: Backend>(
     backend: &T,
     assignment: &SourceDispatchAssignment,
     credential: &CredentialKey,
-    members: &SourceAdmissionMembers,
+    members: &SourceAuthority,
 ) -> Result<SourcePublicationAuthorityRead, StoreError> {
     let now = now_ms()?;
     let refused = SourcePublicationAuthorityRead::Unavailable(SourceRouteUnavailable::Refused);
     if assignment.binding.released
         || assignment.dispatch_generation != 1
+        || !authority_matches(backend, members)
+        || !assignment.members.compatible_retained_authority(members)
+        || members
+            .local()
+            .is_some_and(|local| !local.matches_master(credential))
         || !present(backend).await?
     {
         return Ok(refused);
@@ -1068,9 +1200,7 @@ async fn prepare_publication_route<T: Backend>(
             SourceRouteUnavailable::MembershipStale,
         ));
     }
-    let Ok(raft) = i64::try_from(members.actual_local_raft_id()) else {
-        return Ok(refused);
-    };
+    let (owner_join, candidate_owner) = owner_selector(members)?;
     let binding = &assignment.binding;
     #[derive(Deserialize)]
     struct Current {
@@ -1093,7 +1223,7 @@ async fn prepare_publication_route<T: Backend>(
     let mut attempts = 0;
     loop {
         // No active, owned, unexpired route for this binding.
-        let rows=backend.sharing_read("SELECT json_object('hash',e.token_hash,'expires',r.claim_expires_at_ms,'session',s.session_id,'lease',s.lease_expires_at_ms,'revision',j.revision,'epoch',s.owner_epoch,'produced',s.produced_playable_through_ms,'fetched',s.fetched_through_ms,'sequence',s.media_sequence,'pending',CASE WHEN r.state='starting' AND b.start_resolved_at_ms IS NULL AND s.publication_ready_at_ms=9223372036854775807 THEN 1 WHEN r.state='resolved' AND b.start_resolved_at_ms IS NOT NULL AND s.publication_ready_at_ms=0 THEN 0 ELSE -1 END) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id JOIN media_sessions s ON s.incarnation_id=b.incarnation_id JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms JOIN sharing_exports e ON e.id=b.share_grant_id JOIN cluster_nodes n ON n.raft_id=$1 AND n.node_id=s.owner_node_id AND n.removed_at IS NULL WHERE b.incarnation_id=$2 AND b.owner_key=$3 AND s.owner_node_id=$4 AND b.reservation_state='held' AND b.dispatch_generation=1 AND s.state='active' AND s.owner_epoch=1 AND s.lease_expires_at_ms>$5 AND length(s.session_id) BETWEEN 1 AND 256 AND length(e.token_hash)=64 AND j.revision>0 AND j.revision<9223372036854775807",vec![raft.into(),binding.incarnation_id.into(),binding.principal.owner_key().into(),assignment.owner_node_id.clone().into(),now.into()]).await?;
+        let rows=backend.sharing_read(&format!("SELECT json_object('hash',e.token_hash,'expires',r.claim_expires_at_ms,'session',s.session_id,'lease',s.lease_expires_at_ms,'revision',j.revision,'epoch',s.owner_epoch,'produced',s.produced_playable_through_ms,'fetched',s.fetched_through_ms,'sequence',s.media_sequence,'pending',CASE WHEN r.state='starting' AND b.start_resolved_at_ms IS NULL AND s.publication_ready_at_ms=9223372036854775807 THEN 1 WHEN r.state='resolved' AND b.start_resolved_at_ms IS NOT NULL AND s.publication_ready_at_ms=0 THEN 0 ELSE -1 END) AS payload FROM sharing_source_session_bindings b JOIN media_session_requests r ON r.owner_key=b.owner_key AND r.request_id=b.request_id AND r.incarnation_id=b.incarnation_id JOIN media_sessions s ON s.incarnation_id=b.incarnation_id JOIN job_leases j ON j.resource='session:'||s.incarnation_id AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms=s.lease_expires_at_ms JOIN sharing_exports e ON e.id=b.share_grant_id {owner_join} WHERE b.incarnation_id=$2 AND b.owner_key=$3 AND s.owner_node_id=$4 AND n.node_id=s.owner_node_id AND b.reservation_state='held' AND b.dispatch_generation=1 AND s.state='active' AND s.owner_epoch=1 AND s.lease_expires_at_ms>$5 AND length(s.session_id) BETWEEN 1 AND 256 AND length(e.token_hash)=64 AND j.revision>0 AND j.revision<9223372036854775807"),vec![candidate_owner.clone(),binding.incarnation_id.into(),binding.principal.owner_key().into(),assignment.owner_node_id.clone().into(),now.into()]).await?;
         let [row] = rows.as_slice() else {
             return Ok(refused);
         };
@@ -1132,9 +1262,6 @@ async fn prepare_publication_route<T: Backend>(
         if !agrees(binding, &intent) {
             return Ok(refused);
         }
-        // Bare Core has an uninhabited observation; this construction cannot
-        // complete there, even though the shared source body remains type-checked.
-        #[cfg_attr(not(feature = "hiqlite-store"), allow(unused_variables))]
         let authority = SourceOwnedRouteAuthority {
             assignment: SourceDispatchAssignment {
                 binding: binding.clone(),
@@ -1168,12 +1295,12 @@ async fn prepare_publication_route<T: Backend>(
         };
         // The read's timestamp cannot precede the snapshot it verifies. A
         // healthy heartbeat can commit while this consistent query waits.
-        let rows = backend
-            .sharing_read(
-                &format!("SELECT json_object('ready',CASE WHEN {condition} THEN 1 ELSE 0 END,'oldest',MIN(last_seen_at),'newest',MAX(last_seen_at)) AS payload FROM cluster_nodes WHERE removed_at IS NULL"),
-                values,
-            )
-            .await?;
+        let snapshot_sql = if members.local().is_some() {
+            format!("SELECT json_object('ready',CASE WHEN {condition} THEN 1 ELSE 0 END,'oldest',NULL,'newest',NULL) AS payload")
+        } else {
+            format!("SELECT json_object('ready',CASE WHEN {condition} THEN 1 ELSE 0 END,'oldest',MIN(last_seen_at),'newest',MAX(last_seen_at)) AS payload FROM cluster_nodes WHERE removed_at IS NULL")
+        };
+        let rows = backend.sharing_read(&snapshot_sql, values).await?;
         let completed_at_ms = now_ms()?;
         #[derive(Deserialize)]
         struct RouteSnapshot {
@@ -1185,16 +1312,24 @@ async fn prepare_publication_route<T: Backend>(
             return Ok(refused);
         };
         let snapshot: RouteSnapshot = serde_json::from_str(row).map_err(|_| invalid())?;
-        if !snapshot
-            .oldest
-            .zip(snapshot.newest)
-            .is_some_and(|(oldest, newest)| {
-                SourceAdmissionMembers::route_read_heartbeats_current(
-                    oldest,
-                    newest,
-                    completed_at_ms,
-                )
-            })
+        #[cfg(feature = "hiqlite-store")]
+        let heartbeat_current = members.local().is_some()
+            || snapshot
+                .oldest
+                .zip(snapshot.newest)
+                .is_some_and(|(oldest, newest)| {
+                    SourceAdmissionMembers::route_read_heartbeats_current(
+                        oldest,
+                        newest,
+                        completed_at_ms,
+                    )
+                });
+        #[cfg(not(feature = "hiqlite-store"))]
+        let heartbeat_current = {
+            let _ = (snapshot.oldest, snapshot.newest);
+            true
+        };
+        if !heartbeat_current
             || authority
                 .validate_observation_freshness(completed_at_ms)
                 .is_err()
@@ -1285,7 +1420,6 @@ async fn complete_publication<T: Backend + super::MediaSessionStore>(
         statements.push(("UPDATE sharing_source_session_bindings SET start_resolved_at_ms=$3 WHERE incarnation_id=$1 AND owner_key=$2 AND reservation_state='held' AND dispatch_generation=1 AND start_resolved_at_ms IS NULL".into(),vec![binding.incarnation_id.into(),owner.into(),now.into()]));
     }
     if authority.phase == SourcePublicationPhase::Pending {
-        #[cfg_attr(not(feature = "hiqlite-store"), allow(unused_mut, unused_variables))]
         let mut published = authority.owned.clone();
         published.intent.request.claim_expires_at_ms = published.lease_expires_at_ms;
         let Some((condition, values)) =
@@ -1406,7 +1540,7 @@ async fn settle_assigned_without_activation<T: Backend>(
         AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$1)
         AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$1)
         AND NOT EXISTS(SELECT 1 FROM library_channel_session_recipes WHERE incarnation_id=$1)
-        AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id=$1)", schema_guard());
+        AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id=$1)", assignment_scope(assignment));
     let replay = format!("{input}SELECT json_quote(count(*)) AS payload FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND release_fingerprint=$17 AND $16>0 AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state='failed')");
     let replayed = backend.sharing_read(&replay, values.clone()).await?;
     if replayed.first().map(String::as_str) == Some("1") {
@@ -1552,7 +1686,7 @@ async fn settle_terminal_worker<T: Backend>(
     let request="owner_key=$2 AND principal_kind='sharing' AND user_id IS NULL AND share_grant_id=$3 AND share_viewer_key=$4 AND request_id=$5 AND request_fingerprint=$6 AND playback_id=$7 AND incarnation_id=$1 AND owner_node_id=$14";
     let route="incarnation_id=$1 AND owner_key=$2 AND principal_kind='sharing' AND user_id IS NULL AND share_grant_id=$3 AND share_viewer_key=$4 AND playback_id=$7 AND request_fingerprint=$6 AND owner_node_id=$14 AND session_id=$19 AND owner_epoch=$20 AND lease_expires_at_ms=$21 AND updated_at_ms=$22 AND terminal_reason=$23 AND state='ended'";
     let absent="NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$1) AND NOT EXISTS(SELECT 1 FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$1) AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$1) AND NOT EXISTS(SELECT 1 FROM library_channel_session_recipes WHERE incarnation_id=$1) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id=$1)";
-    let shape = schema_guard();
+    let shape = assignment_scope(assignment);
     let replay=format!("{input}SELECT json_quote(count(*)) AS payload FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND release_fingerprint=$17 AND {shape} AND {absent} AND EXISTS(SELECT 1 FROM media_sessions WHERE {route}) AND EXISTS(SELECT 1 FROM media_session_requests WHERE {request} AND state IN('failed','resolved'))");
     if backend
         .sharing_read(&replay, values.clone())
@@ -1611,7 +1745,7 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourcePublicationAuthorityRead, StoreError>;
     /// SQL permission only. The actual worker owns the registered producer
     /// readiness barrier before invoking this coupled publication write.
@@ -1623,7 +1757,7 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceOwnedRouteAuthorityRead, StoreError>;
     /// Same-write permission for admitted, preactivation Source index work.
     /// No route, lease, pin or staged preparation may already exist.
@@ -1657,13 +1791,13 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         refresh: &mut SourcePreparationRefresh,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourcePreparationAuthorityRead, StoreError>;
     async fn prepare_source_activation_authority(
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceWriteAuthorityRead, StoreError>;
     /// Commit this actual local worker's ownership before queueing. This is
     /// not producer admission and does not enable remote scheduling.
@@ -1671,7 +1805,7 @@ pub trait SharingSourceSessionStore: Send + Sync {
         &self,
         binding: &SourceBindingHandle,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<Option<SourceDispatchAssignment>, StoreError>;
     /// Existing identity/key and current grant-authorized witness only.
     async fn prepare_source_session_intent(
@@ -1696,7 +1830,7 @@ pub trait SharingSourceSessionStore: Send + Sync {
     async fn claim_source_media_session(
         &self,
         intent: &SourceSessionIntent,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceClaimOutcome, StoreError>;
     /// Fence only the planned incarnation retained by an actually joined local
     /// pre-factory invocation after an uncertain claim. Absence and historical
@@ -1714,7 +1848,7 @@ pub trait SharingSourceSessionStore: Send + Sync {
         current_boot: Uuid,
         incarnation: Option<Uuid>,
         after: Option<Uuid>,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
         limit: usize,
     ) -> Result<Vec<SupersededSourceIncarnation>, StoreError>;
     /// This callback is limited to the immutable, provably undispatched CAS.
@@ -1739,7 +1873,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         current_boot: Uuid,
         incarnation: Option<Uuid>,
         after: Option<Uuid>,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
         limit: usize,
     ) -> Result<Vec<SupersededSourceIncarnation>, StoreError> {
         superseded_incarnations(
@@ -1763,7 +1897,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourcePublicationAuthorityRead, StoreError> {
         prepare_publication_route(self, assignment, credential, members).await
     }
@@ -1777,7 +1911,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceOwnedRouteAuthorityRead, StoreError> {
         prepare_owned_route(self, assignment, credential, members).await
     }
@@ -1785,7 +1919,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         binding: &SourceBindingHandle,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<Option<SourceDispatchAssignment>, StoreError> {
         Ok(
             match assign_dispatch_prepared(self, binding, credential, members, false).await? {
@@ -1921,7 +2055,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         refresh: &mut SourcePreparationRefresh,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourcePreparationAuthorityRead, StoreError> {
         prepare_media_authority(self, refresh, credential, members).await
     }
@@ -1930,8 +2064,11 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         &self,
         assignment: &SourceDispatchAssignment,
         credential: &CredentialKey,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceWriteAuthorityRead, StoreError> {
+        if !assignment.members.compatible_retained_authority(members) {
+            return Ok(SourceWriteAuthorityRead::Unavailable);
+        }
         match assign_dispatch_prepared(self, &assignment.binding, credential, members, false)
             .await?
         {
@@ -1975,6 +2112,9 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
             .transpose()
     }
     async fn source_copy_coordination_capable(&self, node_id: &str) -> Result<bool, StoreError> {
+        if let Some(local) = self.local_source_authority() {
+            return Ok(local.node_id == node_id && present(self).await?);
+        }
         let rows=self.sharing_read("SELECT json_quote(EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND c.capability=$2)) AS payload",vec![node_id.to_owned().into(),super::analysis_coordination::SOURCE_COPY_COORDINATION_CAPABILITY.to_owned().into()]).await?;
         Ok(rows.first().is_some_and(|row| row == "1"))
     }
@@ -1983,13 +2123,16 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         node_id: &str,
         boot: Uuid,
     ) -> Result<bool, StoreError> {
+        if let Some(local) = self.local_source_authority() {
+            return Ok(local.node_id == node_id && local.boot_id == boot && present(self).await?);
+        }
         let rows = self.sharing_read("SELECT json_quote(EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at JOIN cluster_node_capabilities b ON b.node_id=n.node_id AND b.last_seen_at=n.last_seen_at WHERE n.node_id=$1 AND n.removed_at IS NULL AND c.capability=$2 AND b.capability=$3)) AS payload", vec![node_id.to_owned().into(),super::analysis_coordination::SOURCE_COPY_COORDINATION_CAPABILITY.to_owned().into(),format!("sharing_ingress_boot_v1:{boot}").into()]).await?;
         Ok(rows.first().is_some_and(|row| row == "1"))
     }
     async fn claim_source_media_session(
         &self,
         intent: &SourceSessionIntent,
-        members: &SourceAdmissionMembers,
+        members: &SourceAuthority,
     ) -> Result<SourceClaimOutcome, StoreError> {
         // Every "unavailable" below is the same answer to the caller and the
         // same message to a viewer. Each names its own cause here, once.
@@ -1997,6 +2140,13 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
             tracing::warn!(target: "plurx::sharing", stage, error_class = "unavailable", operation = "start", request_id = %intent.request.request_id, "Source claim refused");
             Ok(SourceClaimOutcome::Unavailable)
         };
+        if !authority_matches(self, members)
+            || members
+                .local()
+                .is_some_and(|local| local.boot_id != intent.request.ingress_registry_boot_id)
+        {
+            return refused("source_claim.boot_authority");
+        }
         if !present(self).await? {
             return refused("source_claim.schema");
         }
@@ -2004,7 +2154,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
         let Ok((floor, roster, cutoff, observed)) = members.write_guard(now, 1, 2, 3) else {
             return refused("source_claim.member_observation");
         };
-        let guard = authority_guard(&floor);
+        let guard = authority_guard(members, &floor);
         let values = claim_values(intent, roster, cutoff, observed);
         let owner = intent.request.principal.owner_key();
         if let Some(row) = binding_row(self, &owner, &intent.request.request_id).await? {
@@ -2014,14 +2164,32 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
             }
             return Ok(outcome);
         }
-        let raft = i64::try_from(members.actual_local_raft_id()).map_err(|_| invalid())?;
         let boot = intent.request.ingress_registry_boot_id;
-        let marker = format!("sharing_ingress_boot_v1:{boot}");
-        let rows=self.sharing_read("SELECT json_quote(n.node_id) AS payload FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.raft_id=$1 AND n.removed_at IS NULL AND c.capability=$2 LIMIT 2",vec![raft.into(),marker.clone().into()]).await?;
-        let [node] = rows.as_slice() else {
-            return refused("source_claim.ingress_boot_marker");
+        let (node, ingress_floor, ingress_owner) = match members {
+            SourceAuthority::Local(local) => (
+                local.node_id.clone(),
+                floor.clone(),
+                local.literal_predicate(),
+            ),
+            #[cfg(feature = "hiqlite-store")]
+            SourceAuthority::Replicated(members) => {
+                let raft = i64::try_from(members.actual_local_raft_id()).map_err(|_| invalid())?;
+                let marker = format!("sharing_ingress_boot_v1:{boot}");
+                let rows=self.sharing_read("SELECT json_quote(n.node_id) AS payload FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.raft_id=$1 AND n.removed_at IS NULL AND c.capability=$2 LIMIT 2",vec![raft.into(),marker.clone().into()]).await?;
+                let [node] = rows.as_slice() else {
+                    return refused("source_claim.ingress_boot_marker");
+                };
+                let node: String = serde_json::from_str(node).map_err(|_| invalid())?;
+                let ingress_floor = crate::cluster::membership::sharing_member_guard_predicate(
+                    crate::cluster::membership::SharingMemberFloor::IngressCustody,
+                    1,
+                    2,
+                    3,
+                );
+                let ingress_owner = format!("EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.raft_id={raft} AND n.node_id={} AND n.removed_at IS NULL AND c.capability={}) AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id={} AND n.removed_at IS NULL AND c.capability={})",quote(&node),quote(&marker),quote(&node),quote(super::analysis_coordination::SOURCE_COPY_COORDINATION_CAPABILITY));
+                (node, ingress_floor, ingress_owner)
+            }
         };
-        let node: String = serde_json::from_str(node).map_err(|_| invalid())?;
         let mut routing = crate::sharing_ingress_custody::IngressCustodyState::default();
         if routing.bind_source_routing(crate::sharing_ingress_custody::SourceIngressRouting {
             owner_node_id: node.clone(),
@@ -2055,16 +2223,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
             intent.witness.file.as_str().to_owned(),
             intent.request.file_revision.as_str().to_owned(),
         ]);
-        #[cfg(feature = "hiqlite-store")]
-        let ingress_floor = crate::cluster::membership::sharing_member_guard_predicate(
-            crate::cluster::membership::SharingMemberFloor::IngressCustody,
-            1,
-            2,
-            3,
-        );
-        #[cfg(not(feature = "hiqlite-store"))]
-        let ingress_floor = "0".to_owned();
-        let guard=format!("({guard}) AND ({ingress_floor}) AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.raft_id={raft} AND n.node_id={} AND n.removed_at IS NULL AND c.capability={}) AND EXISTS(SELECT 1 FROM cluster_nodes n JOIN cluster_node_capabilities c ON c.node_id=n.node_id AND c.last_seen_at=n.last_seen_at WHERE n.node_id={} AND n.removed_at IS NULL AND c.capability={})",quote(&node),quote(&marker),quote(&node),quote(super::analysis_coordination::SOURCE_COPY_COORDINATION_CAPABILITY));
+        let guard = format!("({guard}) AND ({ingress_floor}) AND ({ingress_owner})");
         match self
             .sharing_txn(fresh_statements(
                 &guard,
@@ -2072,6 +2231,7 @@ impl<T: Backend + super::MediaSessionStore> SharingSourceSessionStore for T {
                 &identity,
                 &routing.encode()?,
                 &node,
+                members.local().is_some(),
             ))
             .await
         {
@@ -2219,7 +2379,8 @@ async fn release_never_dispatched<T: Backend>(
         )).unwrap_or_else(|| "1".into());
     let exact = format!("({exact}) AND ({retained_routing})");
     let custody = "EXISTS(SELECT 1 FROM sharing_ingress_custody c WHERE c.principal_kind='source' AND c.incarnation_id=$1 AND json_extract(c.custody_json,'$.source_routing') IS NOT NULL AND json_extract(c.custody_json,'$.sealed')=1 AND NOT EXISTS(SELECT 1 FROM json_each(c.custody_json,'$.slots') slot WHERE json_extract(slot.value,'$.closed_confirmation') IS NULL))";
-    let seal=format!("UPDATE sharing_ingress_custody SET custody_json=json_set(custody_json,'$.sealed',json('true')),revision=revision+1 WHERE principal_kind='source' AND incarnation_id=$1 AND json_extract(custody_json,'$.source_routing') IS NOT NULL AND json_extract(custody_json,'$.sealed')=0 AND json_array_length(custody_json,'$.slots')=0 AND EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='held' AND dispatch_generation=0 AND start_resolved_at_ms IS NULL AND $14>0 AND length($15)=64)");
+    let scope = store_scope(store);
+    let seal=format!("UPDATE sharing_ingress_custody SET custody_json=json_set(custody_json,'$.sealed',json('true')),revision=revision+1 WHERE principal_kind='source' AND incarnation_id=$1 AND json_extract(custody_json,'$.source_routing') IS NOT NULL AND json_extract(custody_json,'$.sealed')=0 AND json_array_length(custody_json,'$.slots')=0 AND EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='held' AND dispatch_generation=0 AND start_resolved_at_ms IS NULL AND $14>0 AND length($15)=64) AND ({scope})");
     let release=format!("UPDATE sharing_source_session_bindings SET reservation_state='released',start_resolved_at_ms=$14,released_at_ms=$14,release_fingerprint=$15 WHERE {exact} AND {custody} AND reservation_state='held' AND dispatch_generation=0 AND start_resolved_at_ms IS NULL AND ({})
  AND NOT EXISTS(SELECT 1 FROM media_sessions WHERE incarnation_id=$1)
  AND NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$1)
@@ -2227,7 +2388,7 @@ async fn release_never_dispatched<T: Backend>(
  AND NOT EXISTS(SELECT 1 FROM media_session_preparations WHERE staged_incarnation_id=$1)
  AND NOT EXISTS(SELECT 1 FROM library_channel_session_recipes WHERE incarnation_id=$1)
  AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id=$1)
- AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE (incarnation_id=$1 OR(owner_key=$2 AND request_id=$5)) AND NOT(owner_key=$2 AND principal_kind='sharing' AND user_id IS NULL AND share_grant_id=$3 AND share_viewer_key=$4 AND request_id=$5 AND request_fingerprint=$6 AND playback_id=$7 AND incarnation_id=$1 AND owner_node_id IS NULL AND state IN('starting','failed')))",schema_guard());
+ AND NOT EXISTS(SELECT 1 FROM media_session_requests WHERE (incarnation_id=$1 OR(owner_key=$2 AND request_id=$5)) AND NOT(owner_key=$2 AND principal_kind='sharing' AND user_id IS NULL AND share_grant_id=$3 AND share_viewer_key=$4 AND request_id=$5 AND request_fingerprint=$6 AND playback_id=$7 AND incarnation_id=$1 AND owner_node_id IS NULL AND state IN('starting','failed')))",scope);
     let settle=format!("UPDATE media_session_requests SET state='failed',updated_at_ms=$14 WHERE owner_key=$2 AND request_id=$5 AND incarnation_id=$1 AND state='starting' AND owner_node_id IS NULL AND EXISTS(SELECT 1 FROM sharing_source_session_bindings WHERE {exact} AND reservation_state='released' AND released_at_ms=$14 AND release_fingerprint=$15)");
     let counts = store
         .sharing_txn(vec![

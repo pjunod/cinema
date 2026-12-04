@@ -269,9 +269,11 @@ pub(crate) const AI_AUTHORITY_MIGRATION: &str = lease_translation_authority!(cur
 pub(crate) const EXPANDED_AI_AUTHORITY_MIGRATION: &str =
     expanded_lease_translation_authority!(current);
 /// SQLite schema version before the expand and after it.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const PRE_LEASE_VERSION: usize = 139;
 pub(crate) const EXPANDED_VERSION: usize = 140;
 /// The SQLite schema that first carries `source_leases` (import plans).
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const SQLITE_INTRODUCED_SCHEMA: i64 = EXPANDED_VERSION as i64;
 
 /// How long past its expiry a lease still holds capacity: absorbs a renewal
@@ -374,6 +376,7 @@ const REWRITTEN_OBJECTS: &[&str] = &[
     "source_io_occupancy",
 ];
 
+#[cfg(feature = "hiqlite-store")]
 pub(crate) fn shape_sql() -> String {
     format!(
         "SELECT name,sql FROM sqlite_master WHERE sql IS NOT NULL
@@ -383,6 +386,7 @@ pub(crate) fn shape_sql() -> String {
 }
 
 /// Statements of an extension text, one per `-- next statement`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn statements(sql: &str) -> Vec<String> {
     sql.split("-- next statement")
         .map(str::trim)

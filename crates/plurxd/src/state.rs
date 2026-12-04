@@ -1190,7 +1190,8 @@ impl AppState {
                 },
                 data_dir: config.storage.data_dir.clone(),
                 credential_key_path: config.cluster.credential_key_path(&config.storage.data_dir),
-                backup_source: selected.local_client().map(crate::cluster::backup_source),
+                backup_source: crate::cluster::backup_source(selected)
+                    .map(crate::backup::BackupSource::Replicated),
             },
             Arc::clone(&selected.store),
             dirs,
@@ -1373,7 +1374,7 @@ impl AppState {
             .then(|| data_dir.join("copy-ranges").join("observations"));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let m7_experiment_dir = (!data_dir.as_os_str().is_empty()).then(|| data_dir.join("dv-m7"));
-        let cluster = crate::cluster::Cluster::compose(cluster_parts, applied.applied_mark());
+        let cluster = crate::cluster::Cluster::compose(cluster_parts, &applied);
         let node_hostname = cluster.own_hostname();
         let clock_observer = crate::clock_offset::ClockObserver::new(cluster.operations().clock());
         let Dirs {
@@ -1421,17 +1422,20 @@ impl AppState {
             .with_cluster(cluster.jobs().clone(), cluster.calls(), cluster.directory())
             .with_peer_activity(peer_activity.clone()),
         );
-        let sharing = Arc::new(crate::sharing::SharingManager::new(
-            Arc::clone(&credential_key),
-            data_dir.join("sharing-tls"),
-            sharing_network,
-        ));
+        let sharing = Arc::new(
+            crate::sharing::SharingManager::new(
+                Arc::clone(&credential_key),
+                data_dir.join("sharing-tls"),
+                sharing_network,
+            )
+            .with_native_source_boot(cluster.native_source_boot()),
+        );
         // A replicated daemon applies the Raft log in this process; that watch
         // is how an idle settings reader (the Live TV observer, the takeover
         // gate, the clock-enforcement follower) learns of a save elsewhere.
         let settings_changes = match backup_source
             .as_ref()
-            .and_then(crate::cluster::BackupSource::applied_changes)
+            .and_then(crate::backup::BackupSource::applied_changes)
         {
             Some(applied) => crate::settings_changes::SettingsChangeSource::Applied(applied),
             None if cluster.jobs().clustered() => {
@@ -1841,7 +1845,7 @@ pub struct AppConfig {
     pub snapshot_recovery_budgets: SnapshotRecoveryBudgets,
     pub data_dir: PathBuf,
     pub credential_key_path: PathBuf,
-    pub(crate) backup_source: Option<crate::cluster::BackupSource>,
+    pub(crate) backup_source: Option<crate::backup::BackupSource>,
 }
 
 /// Status of the most recent (or in-flight) scan for one library.

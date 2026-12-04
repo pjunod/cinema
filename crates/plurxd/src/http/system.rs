@@ -10,8 +10,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use plurx_core::auth;
 #[cfg(test)]
-use plurx_core::cluster::migration::status::DbSnapshotHistogram;
-use plurx_core::cluster::migration::status::{
+use plurx_core::cluster::replication_status::DbSnapshotHistogram;
+use plurx_core::cluster::replication_status::{
     DbSnapshotMetricsSnapshot, DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
 };
 use plurx_core::domain::{PlaybackEvent, PlaybackEventQuery};
@@ -435,7 +435,7 @@ pub struct SystemDto {
     /// proxy collapsed distinct clients onto one throttle address.
     pub login_proxy_advisory: bool,
     /// Backend and watch-state convergence, projected without membership data.
-    pub replication: plurx_core::cluster::migration::status::ReplicationStatus,
+    pub replication: plurx_core::cluster::replication_status::ReplicationStatus,
     /// Hardware encoder slots in use, and the cap
     /// (`transcode.max_hw_sessions`). Reported as a pair because either number
     /// alone is unreadable: a start refused while this says 0 of 2 is a very
@@ -6553,39 +6553,8 @@ impl FromRef<AppState> for MetricsState {
     }
 }
 
-/// Correlatable timing signals, not Raft authority or physical delivery evidence.
-fn render_cluster_timing_metrics(
-    observations: &crate::cluster::Observations,
-    uptime: std::time::Duration,
-) -> String {
-    let append = observations.append_timing();
-    let wake = observations.monitor_wake();
-    let mut out = format!("# HELP plurx_cluster_timing_epoch_info Process-local timing observation epoch.\n# TYPE plurx_cluster_timing_epoch_info gauge\nplurx_cluster_timing_epoch_info{{epoch=\"{:016x}\"}} 1\nplurx_cluster_timing_uptime_seconds {}\nplurx_cluster_append_observation_evictions_total {}\n", append.process_epoch, uptime.as_secs_f64(), append.evictions);
-    for row in append.rows {
-        let labels = format!("group=\"db\",stage=\"{}\",local=\"{}\",remote=\"{}\",source=\"{}\",term=\"{}\",endpoint=\"{:016x}\"", row.stage.label(), row.local_node, row.remote_node, row.source_epoch, row.term, row.endpoint_fingerprint);
-        for (name, value) in [
-            ("samples_total", row.samples as f64),
-            ("heartbeats_total", row.heartbeats as f64),
-            ("errors_total", row.errors as f64),
-            ("gap_samples_total", row.gap_samples as f64),
-            ("gap_seconds_sum", row.gap_sum_seconds),
-            ("gap_seconds_max", row.gap_max_seconds),
-            ("elapsed_seconds_sum", row.elapsed_sum_seconds),
-            ("elapsed_seconds_max", row.elapsed_max_seconds),
-            ("last_sample_age_seconds", row.since_last_seconds),
-        ] {
-            out.push_str(&format!(
-                "plurx_cluster_append_observation_{name}{{{labels}}} {value}\n"
-            ));
-        }
-    }
-    let labels = format!("source=\"{}\"", wake.instance);
-    out.push_str(&format!("plurx_cluster_serving_monitor_wake_samples_total{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_sum{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_max{{{labels}}} {}\nplurx_cluster_serving_monitor_wake_lateness_seconds_last{{{labels}}} {}\n",wake.samples,wake.total.as_secs_f64(),wake.maximum.as_secs_f64(),wake.last.as_secs_f64()));
-    out
-}
-
 fn render_passive_membership_metrics(
-    view: plurx_core::cluster::membership::PassiveMembershipMetricsView,
+    view: plurx_core::cluster::membership_types::PassiveMembershipMetricsView,
 ) -> String {
     let mut out = format!(
         "# HELP plurx_cluster_replicated Whether this process is configured as a replicated cluster node.\n\
@@ -6642,7 +6611,7 @@ fn render_passive_membership_metrics(
 }
 
 fn render_passive_raft_metrics(
-    view: plurx_core::cluster::migration::status::PassiveRaftMetricsView,
+    view: plurx_core::cluster::replication_status::PassiveRaftMetricsView,
 ) -> String {
     let mut out = format!(
         "# HELP plurx_raft_metric_sample_valid Whether the named Raft sample is present and fresh.\n\
@@ -6787,7 +6756,7 @@ fn render_snapshot_metrics(out: &mut String, snapshot: DbSnapshotMetricsSnapshot
 /// Cluster facade B2: peer-directory reads by outcome. Loaded at scrape time
 /// from atomics; no Store read, no timer.
 fn render_cluster_directory_metrics(
-    reads: plurx_core::cluster::membership::directory::DirectoryReadCounts,
+    reads: plurx_core::cluster::membership_types::PeerDirectoryReadCounts,
 ) -> String {
     format!(
         "# HELP plurx_cluster_directory_reads_total Peer-directory reads by outcome: hit answered from the cached roster snapshot, reload a local read that replaced it, uncached a local read that could not be cached (no applied-mark stamp, or the roster moved during the read).\n\
@@ -6803,7 +6772,7 @@ fn render_cluster_directory_metrics(
 /// against. Loaded at scrape time from atomics; no Store read, no timer.
 fn render_applied_view_metrics(
     observation: &plurx_core::store::AppliedViewObservation,
-    wait: &crate::cluster::ReadPoolWait,
+    wait: Option<&crate::cluster::ReadPoolWait>,
 ) -> String {
     let mut out = String::from(
         "# HELP plurx_applied_view_reads_total Applied-view reads by view and by what answered: view is this node's own replica (on SQLite, the only copy), authority a quorum read, with the reason the view could not answer.\n\
@@ -6858,11 +6827,14 @@ fn render_applied_view_metrics(
             observation.failed_replacements,
         ));
     }
+    let Some(wait) = wait else {
+        return out;
+    };
     out.push_str(
         "# HELP plurx_hiqlite_read_pool_wait_seconds Time a local replicated-store query waited for a read-pool connection before it ran.\n\
          # TYPE plurx_hiqlite_read_pool_wait_seconds histogram\n",
     );
-    for (bound, count) in wait.buckets {
+    for &(bound, count) in &wait.buckets {
         out.push_str(&format!(
             "plurx_hiqlite_read_pool_wait_seconds_bucket{{le=\"{}\"}} {count}\n",
             prometheus_seconds_label(bound)
@@ -6885,6 +6857,10 @@ fn render_applied_view_metrics(
 fn render_writer_abandoned_replies(
     rows: impl IntoIterator<Item = crate::cluster::WriterReplyObservation>,
 ) -> String {
+    let mut rows = rows.into_iter().peekable();
+    if rows.peek().is_none() {
+        return String::new();
+    }
     let mut out = String::from(
         "# HELP plurx_hiqlite_writer_abandoned_replies_total Replicated-store writer replies whose requester (a cancelled Raft apply, or a teardown) had stopped waiting, by request and by whether the abandoned result was an error. The write itself committed or rolled back as usual; an error's text is in the node log.\n\
          # TYPE plurx_hiqlite_writer_abandoned_replies_total counter\n",
@@ -7186,34 +7162,30 @@ pub(crate) async fn metrics(
     let raft_metrics = render_passive_raft_metrics(state.cluster_observations.raft())
         + &render_applied_view_metrics(
             &state.applied.observation(),
-            &state.cluster_observations.read_pool_wait(),
+            state.cluster_observations.read_pool_wait().as_ref(),
         )
         + &render_writer_abandoned_replies(state.cluster_observations.writer_replies())
         + &render_cluster_directory_metrics(state.cluster_directory.reads())
-        + &render_cluster_timing_metrics(&state.cluster_observations, state.started_at.elapsed());
+        + &state
+            .cluster_observations
+            .timing_prometheus(state.started_at.elapsed());
     let membership_metrics =
         render_passive_membership_metrics(state.cluster_observations.members());
     let process_metrics = format!(
         "# HELP plurx_cache_protected_entries Cache entries protected from housekeeping by active playback.\n\
          # TYPE plurx_cache_protected_entries gauge\n\
-         plurx_cache_protected_entries{{reason=\"active_playback\"}} {active_cache_entries}\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
+         plurx_cache_protected_entries{{reason=\"active_playback\"}} {active_cache_entries}\n{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
         state.offline.prometheus(),
         crate::watched::prometheus(),
         crate::library_search::prometheus(),
         // Every child by priority class (plan P-02 §3.2): what this node's
         // hardware is being spent on, and whether the kernel honoured it.
         plurx_core::process::priority::prometheus(),
-        plurx_core::store::prometheus_store_operations(),
+        state.cluster_observations.replicated_store_prometheus(),
         plurx_core::store::prometheus_sqlite_health(),
         crate::store_result::prometheus(),
         plurx_core::scan::prometheus_scan_walk(),
         plurx_core::metadata::prometheus_provider_requests(),
-        // Stays at zero on a healthy node and on an unclustered one. It moves
-        // only when this process declined the cluster's singleton work because
-        // it could not read committed membership — a state nothing else in
-        // this exposition would show.
-        plurx_core::cluster::membership::prometheus_cluster_job_authority(),
-        plurx_core::cluster::membership::prometheus_cluster_activity_authority(),
         super::internal_activity::prometheus_cluster_activity(),
         super::prometheus_handler_deadlines(),
         crate::ffmpeg::engine_attestation_prometheus(),

@@ -131,7 +131,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use crate::state::AppState;
-use plurx_core::cluster::membership::LocalServingRole;
+use plurx_core::cluster::membership_types::LocalServingRole;
 use serde::{Deserialize, Serialize};
 
 const JSON_SHORT_DEADLINE: Duration = Duration::from_secs(30);

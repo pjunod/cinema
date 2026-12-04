@@ -13,7 +13,10 @@ at the merge base and at HEAD and refuses anything that loosens it:
   from one file to another is a new reach-around in the second file;
 * an `EXEMPT` path the base did not exempt;
 * a name dropped from `TYPES`, `ROLE` or `ROSTER`, or one added to
-  `NOT_CLUSTER`, either of which stops counting a spelling.
+  `NOT_CLUSTER`, either of which stops counting a spelling;
+* a name dropped from `BACKEND_ONLY`, the cluster mechanisms the facade's
+  standalone backend must not reach (`cluster.rs` names them only under
+  `cfg(feature = "cluster")`).
 
 The base is `PLURX_VALIDATION_BASE` (scripts/paperwork sets it to the pull
 request's base in the fast lane's paperwork job), else the merge base with
@@ -81,7 +84,7 @@ def parse(source: str, strict: bool = True) -> Census:
         exempt=first_strings(block(source, "EXEMPT")),
         names={
             name: first_strings(block(source, name, strict))
-            for name in ("TYPES", "ROLE", "ROSTER", "NOT_CLUSTER")
+            for name in ("TYPES", "ROLE", "ROSTER", "NOT_CLUSTER", "BACKEND_ONLY")
         },
     )
 
@@ -101,7 +104,7 @@ def loosened(base: Census | None, head: Census) -> list[str]:
             found.append(f"{key[0]} [{key[1]}]: pin rose from {before} to {count}")
     for path in sorted(head.exempt - base.exempt):
         found.append(f"EXEMPT gained {path}")
-    for name in ("TYPES", "ROLE", "ROSTER"):
+    for name in ("TYPES", "ROLE", "ROSTER", "BACKEND_ONLY"):
         for dropped in sorted(base.names[name] - head.names[name]):
             found.append(f"{name} dropped {dropped}")
     for added in sorted(head.names["NOT_CLUSTER"] - base.names["NOT_CLUSTER"]):
@@ -147,6 +150,7 @@ const TYPES: &[&str] = &[
     "MembershipManager",
     "ServingFence",
 ];
+const BACKEND_ONLY: &[&str] = &["hiqlite", "MembershipManager"];
 const ROLE: &[&str] = &["is_replicated"];
 const ROSTER: &[&str] = &["activity_peers", "media_peers"];
 const NOT_CLUSTER: &[(&str, &str)] = &[
@@ -185,6 +189,7 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
         head = parse((ROOT / CENSUS).read_text(encoding="utf-8"))
         self.assertEqual(sum(head.pins.values()), head.ceiling)
         self.assertIn("MembershipManager", head.names["TYPES"])
+        self.assertIn("hiqlite", head.names["BACKEND_ONLY"])
 
     def edited(self, old: str, new: str) -> Census:
         self.assertIn(old, SOURCE)
@@ -223,6 +228,10 @@ class ClusterFacadeRatchetTest(unittest.TestCase):
         self.assertEqual(
             loosened(base, self.edited('("status", "every HTTP response has one"),', '("status", "x"),\n    ("heartbeat", "x"),')),
             ["NOT_CLUSTER gained heartbeat"],
+        )
+        self.assertEqual(
+            loosened(base, self.edited('&["hiqlite", "MembershipManager"]', '&["hiqlite"]')),
+            ["BACKEND_ONLY dropped MembershipManager"],
         )
 
     def test_an_unresolvable_base_fails_under_ci_and_skips_locally(self) -> None:

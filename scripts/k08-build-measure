@@ -58,9 +58,9 @@ steady_state() {
   cold "$label-build-cold" cargo build --locked -p plurxd "$@"
   touch crates/plurxd/src/main.rs
   timed "$label-build-touched" cargo build --locked -p plurxd "$@"
-  timed "$label-test-build" cargo test --locked --no-run -p plurxd --bin plurxd "$@"
+  timed "$label-test-build" cargo test --locked --no-run -p plurxd --features cluster --bin plurxd "$@"
   touch crates/plurxd/src/main.rs
-  timed "$label-test-build-touched" cargo test --locked --no-run -p plurxd --bin plurxd "$@"
+  timed "$label-test-build-touched" cargo test --locked --no-run -p plurxd --features cluster --bin plurxd "$@"
   size "$label-build"
 }
 

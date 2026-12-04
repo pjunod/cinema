@@ -16,7 +16,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::ActivityPeer;
+use plurx_core::cluster::membership_types::ActivityPeer;
 use serde::{Deserialize, Serialize};
 
 use super::peer_transport::{deadline_after, PeerAuthMode, PeerTransport, PeerTransportError};
@@ -868,7 +868,7 @@ pub async fn stop_source_processed(
 
 fn signed_activity_response(
     state: &AppState,
-    auth: &plurx_core::cluster::membership::InternalPeerAuth,
+    auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &str,
     status: StatusCode,
     body: Vec<u8>,

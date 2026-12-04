@@ -107,7 +107,7 @@ else
     test=live_tv::caption_probe::live_caption_audit_on_this_node
 fi
 {
-    cargo test --locked -p plurxd --bin plurxd "$test" -- --ignored --exact --nocapture \
+    cargo test --locked -p plurxd --features cluster --bin plurxd "$test" -- --ignored --exact --nocapture \
         || echo "$?" > "$work/cargo-exit"
 } 2>&1 | tee "$work/test-output"
 if [ -f "$work/cargo-exit" ]; then

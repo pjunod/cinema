@@ -63,9 +63,9 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
     --mount=type=cache,id=plurx-target-plurxd-${TARGETARCH},sharing=locked,target=/src/target-plurxd \
     --mount=type=cache,id=plurx-target-cluster-check-${TARGETARCH},sharing=locked,target=/src/target-cluster-check \
     find crates vendor -type f -exec touch {} + \
-    && ! cargo tree --locked -p plurxd -e features \
+    && ! cargo tree --locked -p plurxd -e features --features cluster \
         | grep -q 'cluster-read-cost-validation' \
-    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd \
+    && CARGO_TARGET_DIR=/src/target-plurxd cargo build --locked --release -p plurxd --features cluster \
     && cp target-plurxd/release/plurxd /plurxd \
     && cp target-plurxd/release/plurxd.dwp /plurxd.dwp \
     && CARGO_TARGET_DIR=/src/target-cluster-check cargo build --locked --release -p plurx-cluster-check \

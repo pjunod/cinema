@@ -518,6 +518,7 @@ pub(super) async fn is_coordinator_owner<T: QueueSql>(
 }
 
 /// Shape-check adjunct installation independently of frozen Source v81/v82.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) fn schema_objects() -> Result<Vec<(String, String)>, StoreError> {
     let conn = rusqlite::Connection::open_in_memory()?;
     conn.execute_batch("CREATE TABLE analysis_requests(request_id TEXT PRIMARY KEY,state TEXT,fence INTEGER,pipeline_version TEXT,video_identity TEXT,component TEXT,owner_node_id TEXT,updated_at_ms INTEGER,last_error_code TEXT); CREATE TABLE analysis_source_reservations(request_id TEXT,resource_key TEXT,fence INTEGER,expires_at_ms INTEGER); CREATE TABLE background_job_commands(id TEXT PRIMARY KEY,operation TEXT,request_json TEXT,result_json TEXT);")?;

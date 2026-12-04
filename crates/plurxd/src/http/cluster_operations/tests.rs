@@ -1155,7 +1155,8 @@ async fn mutation_preflight_refreshes_roster_directory_and_bounded_peer_observat
         .split_once("pub(crate) async fn revocation_capable(")
         .expect("fresh administrative target capability end")
         .0;
-    assert!(fresh_targets.contains("self.cluster.access.administrative().targets().await"));
+    assert!(fresh_targets.contains("raft(raft) => raft.access.administrative().targets().await"));
+    assert!(fresh_targets.contains("local(_) => Ok(Vec::new())"));
     let core_capability = include_str!("../../../../plurx-core/src/cluster/membership/access.rs");
     let administrative = core_capability
         .split_once("impl AdministrativeObservation {")
@@ -2378,10 +2379,13 @@ fn election_protocol_wal_and_build_skew_are_classified_conservatively() {
         .snapshot
         .as_mut()
         .expect("healthy fixture WAL")
-        .last_error = Some(plurx_core::cluster::migration::status::BoundedWalError {
-        observed_at_unix_ms: unix_ms(),
-        message: "injected test failure".to_owned(),
-    });
+        .last_error = Some(
+        plurx_core::cluster::migration::status::BoundedWalError {
+            observed_at_unix_ms: unix_ms(),
+            message: "injected test failure".to_owned(),
+        }
+        .into(),
+    );
     assert!(rollout_verdict(&membership, &wal_error)
         .blockers
         .iter()

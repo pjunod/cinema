@@ -7,7 +7,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Response, StatusCode};
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::{
+use plurx_core::cluster::membership_types::{
     ActivityPeer, CacheAdminExclusionAdmission, CacheAdminRevocationCleanupOutcome,
     CacheAdminRevocationLease, MAX_CACHE_ADMIN_REVOCATION_PEERS,
 };
@@ -830,7 +830,9 @@ mod tests {
             .split_once("pub(crate) async fn blockers(")
             .expect("daemon revocation claim roster capability end")
             .0;
-        assert!(facade.contains("self.protocol.claim_roster(claim_id).await"));
+        assert!(facade.contains("raft.access.revocation_exclusion().claim_roster(claim_id).await"));
+        assert!(!facade.contains("operations_peers()"));
+        assert!(!facade.contains("snapshot("));
         let core_capability = include_str!("../../../plurx-core/src/cluster/membership/access.rs")
             .split_once("pub fn claim_roster<'a>(")
             .expect("core revocation claim roster capability")

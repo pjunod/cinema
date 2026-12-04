@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "cluster")]
 use plurx_core::cluster::migration::status::{PassiveRaftMetrics, ServingProof};
 
 const SERVING_FENCE_POLL: Duration = plurx_core::cluster::timing::serving::SERVING_FENCE_POLL;
@@ -238,6 +239,7 @@ impl AuthorityWord {
     /// Set `ready` to `desired`, bumping the generation when that is a loss.
     /// Returns the value now published, or `None` when `ready` already was
     /// `desired`.
+    #[cfg(any(feature = "cluster", test))]
     fn publish(&self, desired: bool) -> Option<AuthorityWordValue> {
         let mut published = None;
         let _ = self
@@ -812,6 +814,7 @@ pub(crate) struct ServingHttpPolicy {
 /// Passive lateness of the existing serving monitor's sleep wake.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MonitorWakeObservation {
+    #[cfg(feature = "cluster")]
     pub instance: u64,
     pub samples: u64,
     pub total: std::time::Duration,
@@ -820,8 +823,10 @@ pub(crate) struct MonitorWakeObservation {
 }
 impl MonitorWakeObservation {
     fn new() -> Self {
+        #[cfg(feature = "cluster")]
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
+            #[cfg(feature = "cluster")]
             instance: NEXT.fetch_add(1, Ordering::Relaxed),
             ..Self::default()
         }
@@ -837,7 +842,8 @@ impl MonitorWakeObservation {
 #[derive(Clone)]
 pub(crate) struct ServingFence {
     monitor_wake: Arc<StdMutex<MonitorWakeObservation>>,
-    metrics: PassiveRaftMetrics,
+    #[cfg(feature = "cluster")]
+    metrics: Option<PassiveRaftMetrics>,
     quorum_managed: Arc<AtomicBool>,
     word: AuthorityWord,
     loss_transitions_pending: Arc<AtomicU64>,
@@ -851,12 +857,29 @@ pub(crate) struct ServingFence {
     /// A `std::sync::Mutex` rather than an atomic because the value is a small
     /// record, and rather than a `tokio` one because the only holder is the
     /// 25 ms poller and nothing awaits inside it.
+    #[cfg(feature = "cluster")]
     retained_proof: Arc<StdMutex<Option<ServingProof>>>,
 }
 
 impl ServingFence {
+    /// A standalone node's fence: no quorum to manage, so authority is held
+    /// from the start and never lapses, while the restart, maintenance and
+    /// desktop drains stay live. This is the fence an unreplicated store's
+    /// metrics produced before the facade had a standalone backend.
+    pub(crate) fn local() -> Self {
+        Self::initial(false)
+    }
+
+    #[cfg(feature = "cluster")]
     pub(crate) fn new(metrics: PassiveRaftMetrics) -> Self {
         let quorum_managed = metrics.snapshot().watermark_source;
+        Self {
+            metrics: Some(metrics),
+            ..Self::initial(quorum_managed)
+        }
+    }
+
+    fn initial(quorum_managed: bool) -> Self {
         let ready = !quorum_managed;
         let initial = ServingState {
             ready,
@@ -865,13 +888,15 @@ impl ServingFence {
         let (state, _) = tokio::sync::watch::channel(initial);
         let transition = Arc::new(tokio::sync::RwLock::new(()));
         Self {
-            metrics,
+            #[cfg(feature = "cluster")]
+            metrics: None,
             quorum_managed: Arc::new(AtomicBool::new(quorum_managed)),
             word: AuthorityWord::new(ready),
             loss_transitions_pending: Arc::new(AtomicU64::new(0)),
             transition,
             state,
             restart_drain: Arc::new(RestartDrain::default()),
+            #[cfg(feature = "cluster")]
             retained_proof: Arc::new(StdMutex::new(None)),
             monitor_wake: Arc::new(StdMutex::new(MonitorWakeObservation::new())),
         }
@@ -892,6 +917,7 @@ impl ServingFence {
     /// The epoch an advisory answer is read under: the loss generation, which
     /// advances on every published loss, while the fence is ready with no
     /// loss pending; `None` otherwise, so nothing read then is kept.
+    #[cfg(feature = "cluster")]
     pub(crate) fn advisory_epoch(&self) -> Option<u64> {
         // The same coherent read the authority projection's `observe` makes.
         loop {
@@ -1436,6 +1462,7 @@ impl ServingFence {
         }
     }
 
+    #[cfg(any(feature = "cluster", test))]
     async fn publish(&self, desired: bool) {
         if self.word.load().ready == desired {
             return;
@@ -1462,6 +1489,7 @@ impl ServingFence {
 }
 
 /// What the poll should do with the proof it is holding.
+#[cfg(any(feature = "cluster", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Retain {
     /// Capture the eligible proof this node is serving under now, replacing
@@ -1473,6 +1501,7 @@ enum Retain {
     Unchanged,
 }
 
+#[cfg(any(feature = "cluster", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AuthorityOutcome {
     ready: bool,
@@ -1505,6 +1534,7 @@ struct AuthorityOutcome {
 /// returning on a retained proof would resume service on grounds this node
 /// had already declared insufficient. Recovery is a live confirmation's job,
 /// and only a live confirmation's.
+#[cfg(any(feature = "cluster", test))]
 fn decide_authority(
     unmanaged: bool,
     authority_is_current: bool,
@@ -1530,6 +1560,7 @@ fn decide_authority(
     }
 }
 
+#[cfg(feature = "cluster")]
 impl ServingFence {
     /// Whether serving may continue on the proof this node already held.
     ///
@@ -1553,7 +1584,7 @@ impl ServingFence {
     /// original expiry, an explicit invalidation, a term or leader or epoch
     /// that no longer matches the generation the proof was issued in, a stale
     /// local sample, a lost leader, a regressed committed index.
-    fn continues_on_the_retained_proof(&self) -> bool {
+    fn continues_on_the_retained_proof(&self, metrics: &PassiveRaftMetrics) -> bool {
         let mut retained = self.retained_proof.lock().unwrap_or_else(|poisoned| {
             // A poisoned lock is a panic somewhere in this poller. Fail closed
             // rather than serve on a proof whose provenance is now in doubt.
@@ -1562,7 +1593,7 @@ impl ServingFence {
         let Some(proof) = *retained else {
             return false;
         };
-        if self.metrics.serving_proof_remains_valid(&proof) {
+        if metrics.serving_proof_remains_valid(&proof) {
             return true;
         }
         // Cleared on the way out, so a proof that has died cannot be revived
@@ -1578,15 +1609,15 @@ impl ServingFence {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = proof;
     }
 
-    async fn refresh(&self) {
-        let snapshot = self.metrics.snapshot();
+    async fn refresh(&self, metrics: &PassiveRaftMetrics) {
+        let snapshot = metrics.snapshot();
         // On a locally bound node, any live confirmation of the current
         // generation that this node has applied is current authority, not
         // only the newest one at zero lag (rule 4, amended). Read once, so
         // the proof captured below is the one that made this poll ready.
         let applied_proof = snapshot
             .watermark_requires_local_binding
-            .then(|| self.metrics.eligible_serving_proof())
+            .then(|| metrics.eligible_serving_proof())
             .flatten();
         let authority_is_current = applied_proof.is_some()
             || (snapshot.watermark_valid
@@ -1605,11 +1636,11 @@ impl ServingFence {
             // Evaluated lazily: the retained proof is only consulted on the
             // one branch that may use it, so an eligible snapshot never pays
             // for it and a lost node never resurrects one by reading it.
-            || self.continues_on_the_retained_proof(),
+            || self.continues_on_the_retained_proof(metrics),
         );
         match outcome.retain {
             Retain::FromCurrentProof => {
-                self.retain(applied_proof.or_else(|| self.metrics.eligible_serving_proof()))
+                self.retain(applied_proof.or_else(|| metrics.eligible_serving_proof()))
             }
             Retain::Clear => self.retain(None),
             Retain::Unchanged => {}
@@ -1618,8 +1649,8 @@ impl ServingFence {
         // Capture at the loss boundary, before media teardown can await. A later
         // sampler timeout joins by sequence and cannot renew this generation.
         if previous && !desired {
-            tracing::warn!(attempt = ?self.metrics.quorum_attempt(),
-                proof = ?self.metrics.snapshot(),
+            tracing::warn!(attempt = ?metrics.quorum_attempt(),
+                proof = ?metrics.snapshot(),
                 loss_generation = self.authority().state().loss_generation.saturating_add(1),
                 "serving authority expiring; in-flight quorum evidence");
         }
@@ -1632,7 +1663,9 @@ impl ServingFence {
             }
         }
     }
+}
 
+impl ServingFence {
     /// Hold the planned-outage state so every `accepting_new_media` read
     /// waits behind it: a deterministic slow admission read for tests.
     #[cfg(test)]
@@ -1646,6 +1679,7 @@ impl ServingFence {
         self.publish(ready).await;
     }
 
+    #[cfg(feature = "cluster")]
     pub(crate) fn monitor_wake_observation(&self) -> MonitorWakeObservation {
         self.monitor_wake
             .lock()
@@ -1655,7 +1689,10 @@ impl ServingFence {
 
     pub(crate) async fn monitor_loop(self, shutdown: tokio_util::sync::CancellationToken) {
         loop {
-            self.refresh().await;
+            #[cfg(feature = "cluster")]
+            if let Some(metrics) = &self.metrics {
+                self.refresh(metrics).await;
+            }
             let sleep = tokio::time::sleep(SERVING_FENCE_POLL);
             let deadline = sleep.deadline();
             tokio::pin!(sleep);
@@ -1715,10 +1752,12 @@ fn unix_ms() -> u64 {
         .unwrap_or_default()
 }
 
+#[cfg(any(feature = "cluster", test))]
 struct PendingLossTransition {
     pending: Arc<AtomicU64>,
 }
 
+#[cfg(any(feature = "cluster", test))]
 impl PendingLossTransition {
     fn new(pending: Arc<AtomicU64>) -> Self {
         pending.fetch_add(1, Ordering::AcqRel);
@@ -1726,6 +1765,7 @@ impl PendingLossTransition {
     }
 }
 
+#[cfg(any(feature = "cluster", test))]
 impl Drop for PendingLossTransition {
     fn drop(&mut self) {
         self.pending.fetch_sub(1, Ordering::AcqRel);
@@ -1739,7 +1779,7 @@ mod tests {
     #[tokio::test]
     async fn original_cleanup_unknown_survives_guard_drop_and_outage_cancel() {
         use plurx_core::process::bounded::OriginalWorkUncertainty;
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         fence.validation_set_ready(true).await;
         let admission = fence
             .try_restart_admission()
@@ -1817,7 +1857,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn native_uncertainty_preserves_unresolved_outage_admission_fence() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         fence.validation_set_ready(true).await;
         let admission = fence
             .try_restart_admission()
@@ -1866,7 +1906,7 @@ mod tests {
 
     #[tokio::test]
     async fn shared_authority_observes_and_guards_the_same_original_outage() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         fence.validation_set_ready(true).await;
         let authority = fence.authority();
         assert!(authority.accepting_new_media().await);
@@ -1891,7 +1931,7 @@ mod tests {
 
     #[tokio::test]
     async fn original_work_snapshot_follows_zero_admissions_and_blocks_on_unknown() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let admission = fence
             .try_restart_admission()
             .await
@@ -1956,7 +1996,7 @@ mod tests {
 
     #[tokio::test]
     async fn inventory_sampling_holds_the_original_admission_mutex() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let sampling = {
@@ -1983,12 +2023,10 @@ mod tests {
         assert!(fence.authority().try_restart_admission_now().is_some());
     }
 
-    use plurx_core::cluster::migration::status::ReplicationMonitor;
-
     #[tokio::test(start_paused = true)]
     async fn monitor_wake_lateness_is_observed_without_changing_standalone_authority() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
-        let fresh = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
+        let fresh = ServingFence::local();
         assert_ne!(
             fence.monitor_wake_observation().instance,
             fresh.monitor_wake_observation().instance
@@ -2124,7 +2162,7 @@ mod tests {
     /// last held, and only a newer, non-pending resolution answers it.
     #[tokio::test(start_paused = true)]
     async fn a_stale_recovered_from_the_previous_loss_does_not_answer_this_one() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         fence.validation_set_ready(false).await;
         fence.validation_set_ready(true).await;
         let authority = fence.authority();
@@ -2185,7 +2223,7 @@ mod tests {
     /// enforces, budget carry-over and fresh budget alike.
     #[tokio::test(start_paused = true)]
     async fn the_published_outage_deadline_is_the_enforced_one() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let mut serving = fence.subscribe();
         let mut grace = SessionGrace::default();
         fence.validation_set_ready(false).await;
@@ -2347,14 +2385,14 @@ mod tests {
 
     #[test]
     fn sqlite_is_ready_without_a_quorum_sampler() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         assert!(fence.is_ready());
         assert!(!fence.is_quorum_managed());
     }
 
     #[tokio::test]
     async fn loss_generation_survives_a_coalesced_recovery() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let mut state = fence.subscribe();
         let admitted = state.borrow_and_update().loss_generation;
         fence.validation_set_ready(false).await;
@@ -2367,7 +2405,7 @@ mod tests {
 
     #[tokio::test]
     async fn authority_state_is_retained_before_the_first_subscriber() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         fence.validation_set_ready(false).await;
         fence.validation_set_ready(true).await;
 
@@ -2379,7 +2417,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_drain_linearizes_against_in_flight_admission() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let admission = fence
             .try_restart_admission()
             .await
@@ -2419,7 +2457,7 @@ mod tests {
     /// for an older drain cannot commit under a later one.
     #[tokio::test]
     async fn planned_outage_identity_is_exact_and_controls_new_placement() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         assert!(fence.accepting_new_media().await);
 
         let first = fence
@@ -2446,7 +2484,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stuck_restart_admission_cannot_outlive_the_exact_fence() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let admission = fence
             .try_restart_admission()
             .await
@@ -2489,7 +2527,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn restart_drain_expires_and_accepts_new_work_again() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         assert!(fence
             .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2502,7 +2540,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_drain_advertises_exactly_the_replicated_bound() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let replicated_expiry = unix_ms().saturating_add(60_000);
         assert!(fence
             .begin_restart_preparation_until(replicated_expiry)
@@ -2518,7 +2556,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unresolved_exact_release_keeps_admissions_fenced_past_the_lease_deadline() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let token = fence
             .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2539,7 +2577,7 @@ mod tests {
 
     #[tokio::test]
     async fn restart_cancellation_cannot_clear_a_maintenance_owned_fence() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let maintenance = fence
             .begin_maintenance_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2569,7 +2607,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_current_restart_cancel_resolves_a_preexisting_exact_latch() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let restart = fence
             .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2587,7 +2625,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn confirmed_current_restart_cancel_resolves_an_expired_exact_latch() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let restart = fence
             .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2607,7 +2645,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn confirmed_maintenance_exit_resolves_an_expired_exact_latch() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let maintenance = fence
             .begin_maintenance_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2624,7 +2662,7 @@ mod tests {
 
     #[tokio::test]
     async fn confirmed_maintenance_exit_preserves_a_restart_owned_latch() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let restart = fence
             .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2641,7 +2679,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_same_owner_cleanup_cannot_clear_a_successor_generation() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let first = fence
             .begin_restart_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2663,7 +2701,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn overlapping_cleanup_tokens_are_resolved_independently() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let maintenance = fence
             .begin_maintenance_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2686,7 +2724,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn confirmed_release_resolves_latch_but_preserves_timed_fence() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let maintenance = fence
             .begin_maintenance_preparation_until(unix_ms().saturating_add(60_000))
             .await
@@ -2701,7 +2739,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_loss_blocks_new_admission_before_existing_commit_finishes() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let authority = fence.authority();
         let admitted = authority.admit().expect("initial authority");
         let commit = authority
@@ -2730,11 +2768,10 @@ mod tests {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod desktop_shutdown_tests {
     use super::*;
-    use plurx_core::cluster::migration::status::ReplicationMonitor;
 
     #[tokio::test]
     async fn desktop_commit_is_nonexpiring_and_cancellation_cannot_reopen_it() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let token = fence
             .begin_desktop_preparation_until(unix_ms() + 100)
             .await
@@ -2762,7 +2799,7 @@ mod desktop_shutdown_tests {
 
     #[tokio::test]
     async fn native_uncertainty_blocks_desktop_commit_but_not_open_intake() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         fence.validation_set_ready(true).await;
         let admission = fence
             .try_restart_admission()
@@ -2809,7 +2846,7 @@ mod desktop_shutdown_tests {
 
     #[tokio::test]
     async fn desktop_commit_refuses_an_intervening_local_authority_loss() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let token = fence
             .begin_desktop_preparation_until(unix_ms() + 10_000)
             .await
@@ -2821,7 +2858,7 @@ mod desktop_shutdown_tests {
 
     #[tokio::test]
     async fn direct_read_and_background_recording_admission_races_block_commit() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let read = fence
             .try_restart_admission()
             .await
@@ -2846,7 +2883,7 @@ mod desktop_shutdown_tests {
 
     #[tokio::test]
     async fn abandoned_preparation_expires_but_delayed_commit_never_succeeds() {
-        let fence = ServingFence::new(ReplicationMonitor::sqlite().metrics_handle());
+        let fence = ServingFence::local();
         let token = fence
             .begin_desktop_preparation_until(unix_ms() + 30)
             .await

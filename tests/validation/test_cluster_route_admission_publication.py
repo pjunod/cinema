@@ -275,8 +275,12 @@ class RequestGatePublicationTest(unittest.TestCase):
         facade = FACADE.read_text(encoding="utf-8")
         access = ACCESS.read_text(encoding="utf-8")
         for source, signature, call in (
-            (facade, "pub(crate) async fn admission_role(", "self.access.local().admission().await"),
-            (facade, "pub(crate) fn maintenance_active(", "self.access.local().maintenance_fence()"),
+            (facade, "pub(crate) async fn admission_role(",
+             "by_backend!(&self.backend, raft(raft) => raft.access.local().admission().await, "
+             "local(_) => Ok(LocalServingRole::Unclustered))"),
+            (facade, "pub(crate) fn maintenance_active(",
+             "by_backend!(&self.backend, raft(raft) => raft.access.local().maintenance_fence(), "
+             "local(_) => false)"),
             (access, "pub fn admission(", "self.manager.local_serving_role()"),
             (access, "pub fn maintenance_fence(", "self.manager.local_maintenance_active()"),
         ):

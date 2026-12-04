@@ -28,8 +28,11 @@ mod jellyfin_login;
 mod jellyfin_play;
 mod library;
 mod library_channels;
+mod lifecycle;
 mod live_tv_resource;
 mod media;
+mod native_backup;
+mod native_source;
 mod offline;
 mod outbox;
 mod playback_handoffs;
@@ -48,7 +51,11 @@ mod watch;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "fixtures")]
+use std::sync::Mutex;
+
+use lifecycle::{ConnectionGuard, ConnectionLifecycle, ConnectionSlot};
 
 use async_trait::async_trait;
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -146,6 +153,13 @@ const _: () = assert!(
     migration_is(QUALITY_LEDGER_SQLITE_SCHEMA, super::quality_ledger::SCHEMA),
     "QUALITY_LEDGER_SQLITE_SCHEMA does not name its migration"
 );
+
+const NATIVE_AUTHORITY_VERSION: i64 = 152;
+const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
+const _: () = assert!(migration_is(
+    NATIVE_AUTHORITY_VERSION,
+    NATIVE_AUTHORITY_SCHEMA
+));
 
 /// Ordered, append-only migration list. `PRAGMA user_version` tracks the last
 /// applied index + 1. Never edit an entry that has shipped — append instead.
@@ -1408,6 +1422,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
     // v151: a viewer's Prepare request on the title's demand row.
     super::dv_title_jobs::MIGRATION_V4,
+    // v152: database identity and generation bound by the native storage manifest.
+    NATIVE_AUTHORITY_SCHEMA,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.
@@ -1592,7 +1608,9 @@ fn user_from_row(row: &Row<'_>) -> rusqlite::Result<User> {
 }
 
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    lifecycle: Arc<ConnectionLifecycle>,
+    source_authority: std::sync::OnceLock<crate::sharing_source_sessions::LocalSourceAuthority>,
+    conn: Arc<RetainedConnection>,
     /// Dedicated read-only connections, for file-backed stores.
     ///
     /// Serializing writes through the one guarded connection is right;
@@ -1620,14 +1638,32 @@ pub struct SqliteStore {
     settings_reads: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
+/// Connection work owns this shared state, including after its async caller
+/// was cancelled. The opaque owner is dropped only after the connection.
+/// Storage runtimes can retain their own lifetime authority without teaching
+/// the SQLite backend anything about a directory, deployment mode or Raft.
+struct RetainedConnection {
+    connection: ConnectionSlot,
+    _lifetime_guard: Option<Arc<dyn Send + Sync>>,
+}
+
+impl std::ops::Deref for RetainedConnection {
+    type Target = ConnectionSlot;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
 pub use housekeeping::prometheus_sqlite_health;
 
 /// A few read-only connections picked round-robin. Opened READ_ONLY so a
 /// routing mistake is a loud error instead of a write sneaking around the
 /// writer's serialization.
 struct ReadPool {
-    conns: Vec<Mutex<Connection>>,
+    conns: Vec<ConnectionSlot>,
     next: AtomicUsize,
+    _lifetime_guard: Option<Arc<dyn Send + Sync>>,
 }
 
 /// Two: enough that a settings read and a metadata read can overlap, few
@@ -1664,19 +1700,44 @@ impl SqliteStore {
         path: &Path,
         read_connections: usize,
     ) -> Result<Self, StoreError> {
+        Self::open_retaining(path, read_connections, None)
+    }
+
+    /// Retain a caller-owned lifetime capability in every writer, reader and
+    /// queued blocking operation. The guard contains no backend policy here.
+    pub(crate) fn open_with_lifetime_guard(
+        path: &Path,
+        guard: Arc<dyn Send + Sync>,
+    ) -> Result<Self, StoreError> {
+        Self::open_retaining(path, READ_CONNS, Some(guard))
+    }
+
+    fn open_retaining(
+        path: &Path,
+        read_connections: usize,
+        guard: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, StoreError> {
+        let lifecycle = Arc::new(ConnectionLifecycle::default());
         let conn = Connection::open(path)?;
-        housekeeping::boot_integrity_check(&conn, path, housekeeping::BOOT_CHECK_BUDGET)?;
-        let mut store = Self::init(conn)?;
+        housekeeping::boot_integrity_check(
+            &conn,
+            path,
+            housekeeping::BOOT_CHECK_BUDGET,
+            guard.as_ref().map(Arc::downgrade),
+            Arc::downgrade(&lifecycle),
+        )?;
+        let mut store = Self::init_retaining(conn, guard.clone(), lifecycle)?;
         store.path = Some(Arc::new(path.to_owned()));
         // After init: the writer has migrated, so the schema the readers see
         // is the one this binary expects.
         let mut conns = Vec::with_capacity(read_connections.max(1));
         for _ in 0..read_connections.max(1) {
-            conns.push(Mutex::new(housekeeping::open_reader(path)?));
+            conns.push(ConnectionSlot::new(housekeeping::open_reader(path)?));
         }
         store.reads = Some(Arc::new(ReadPool {
             conns,
             next: AtomicUsize::new(0),
+            _lifetime_guard: guard,
         }));
         Ok(store)
     }
@@ -1705,6 +1766,14 @@ impl SqliteStore {
     }
 
     fn init(conn: Connection) -> Result<Self, StoreError> {
+        Self::init_retaining(conn, None, Arc::new(ConnectionLifecycle::default()))
+    }
+
+    fn init_retaining(
+        conn: Connection,
+        guard: Option<Arc<dyn Send + Sync>>,
+        lifecycle: Arc<ConnectionLifecycle>,
+    ) -> Result<Self, StoreError> {
         housekeeping::configure_writer(&conn)?;
         Self::migrate(&conn)?;
         // D3t: planning keys outside `playback.*`/`transcode.*` move the
@@ -1719,9 +1788,14 @@ impl SqliteStore {
         super::hdr10plus_generated::install_sqlite(&conn)?;
         Self::backfill_hdr_format(&conn)?;
         Ok(SqliteStore {
-            conn: Arc::new(Mutex::new(conn)),
+            lifecycle,
+            conn: Arc::new(RetainedConnection {
+                connection: ConnectionSlot::new(conn),
+                _lifetime_guard: guard,
+            }),
             reads: None,
             token_activity: Arc::default(),
+            source_authority: std::sync::OnceLock::new(),
             path: None,
             #[cfg(feature = "fixtures")]
             settings_reads: Arc::default(),
@@ -1898,6 +1972,27 @@ impl SqliteStore {
         )?)
     }
 
+    fn native_authority_schema_exists(conn: &Connection) -> Result<bool, StoreError> {
+        let shape: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT type, sql FROM sqlite_schema WHERE name = 'storage_identity' COLLATE NOCASE",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match shape {
+            None => Ok(false),
+            Some((kind, Some(sql)))
+                if kind == "table" && sql == NATIVE_AUTHORITY_SCHEMA.trim_end_matches(';') =>
+            {
+                Ok(true)
+            }
+            Some(_) => Err(StoreError::Migration(
+                "incompatible native storage identity schema".into(),
+            )),
+        }
+    }
+
     /// Apply one migration step and stamp its `user_version` in the same
     /// transaction. Dropping the uncommitted transaction on any error rolls
     /// the DDL and the marker back together. A step whose shape a published
@@ -1960,8 +2055,10 @@ impl SqliteStore {
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
-            tx.execute_batch(sql)
-                .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            if version != NATIVE_AUTHORITY_VERSION || !Self::native_authority_schema_exists(&tx)? {
+                tx.execute_batch(sql)
+                    .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            }
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 tx.execute(
                     super::subtitle_translation_schema::SUPERSEDE_LEGACY_JOBS,
@@ -2002,6 +2099,10 @@ impl SqliteStore {
     }
 
     pub(crate) fn migrate(conn: &Connection) -> Result<(), StoreError> {
+        Self::migrate_schema(conn, true)
+    }
+
+    fn migrate_schema(conn: &Connection, initialize_instance: bool) -> Result<(), StoreError> {
         let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let target = SQLITE_SCHEMA_VERSION;
         if current > target {
@@ -2025,6 +2126,18 @@ impl SqliteStore {
         // table is genuinely there.
         let current = if current == 45 && !Self::fragment_index_outcomes_table_exists(conn)? {
             44
+        } else if current == 145 && Self::native_authority_schema_exists(conn)? {
+            // Native development builds installed the identity table at v145.
+            // Replay the published v145 only while its predecessor viewer is
+            // still installed. A restart after replay sees the published viewer
+            // at the same marker. In either case v152 keeps the original binding.
+            use super::background_job_turns as turns;
+            if turns::accepts_catalog(&turns::catalog(conn)?, turns::LIVE_TITLES)? {
+                144
+            } else {
+                turns::verify_catalog(conn, turns::CURRENT)?;
+                current
+            }
         } else {
             current
         };
@@ -2093,6 +2206,11 @@ impl SqliteStore {
         super::analysis_source_scope::verify_sqlite(conn)?;
         super::dv_m7_attempts::verify_sqlite(conn)?;
         super::dv_m7_outcomes::verify_sqlite(conn)?;
+        if !Self::native_authority_schema_exists(conn)? {
+            return Err(StoreError::Migration(
+                "missing native storage identity schema".into(),
+            ));
+        }
 
         // First startup: mint the permanent instance id.
         let existing: Option<String> = conn
@@ -2102,7 +2220,7 @@ impl SqliteStore {
                 |row| row.get(0),
             )
             .optional()?;
-        if existing.is_none() {
+        if initialize_instance && existing.is_none() {
             let id = uuid::Uuid::new_v4().to_string();
             conn.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)",
@@ -2183,9 +2301,11 @@ impl SqliteStore {
         F: FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
+        let operation = self.lifecycle.admit()?;
         let conn = Arc::clone(&self.conn);
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
+            let _operation = operation;
             let guard = housekeeping::lock_or_recover(
                 &conn,
                 housekeeping::Pool::Writer,
@@ -2195,6 +2315,46 @@ impl SqliteStore {
         })
         .await
         .map_err(|e| StoreError::Task(e.to_string()))?
+    }
+
+    /// Wait for already admitted blocking readers and writers without closing
+    /// SQLite. Callers must first fence and drain any work that can issue the
+    /// operations they need to account for.
+    pub async fn wait_for_pending_operations(&self) {
+        self.lifecycle.wait_idle().await;
+    }
+
+    /// Stop new SQL, drain already admitted blocking readers/writers, and
+    /// explicitly close every SQLite connection. Retained Store handles refuse
+    /// further work. Cancellation of this waiter does not cancel its close
+    /// owner or release the runtime's retained lifetime capability.
+    pub async fn close(&self) -> Result<(), StoreError> {
+        self.lifecycle.begin_close();
+        let lifecycle = Arc::clone(&self.lifecycle);
+        let conn = Arc::clone(&self.conn);
+        let reads = self.reads.clone();
+        // Wait outside the blocking pool. Admitted SQL may still be queued
+        // there; close waiters must not occupy the workers that drain it.
+        tokio::spawn(async move {
+            lifecycle.wait_idle().await;
+            tokio::task::spawn_blocking(move || {
+                let _owner = lifecycle
+                    .close_owner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(reads) = reads {
+                    for reader in &reads.conns {
+                        reader.close()?;
+                    }
+                }
+                conn.connection.close()?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| StoreError::Task(error.to_string()))?
+        })
+        .await
+        .map_err(|error| StoreError::Task(error.to_string()))?
     }
 
     /// Execute a durable job publication only while its exact lease token is
@@ -2320,8 +2480,10 @@ impl SqliteStore {
         let Some(pool) = self.reads.clone() else {
             return self.with_conn(f).await;
         };
+        let operation = self.lifecycle.admit()?;
         let path = self.path.clone();
         tokio::task::spawn_blocking(move || {
+            let _operation = operation;
             let idx = pool.next.fetch_add(1, Ordering::Relaxed) % pool.conns.len();
             let guard = housekeeping::lock_or_recover(
                 &pool.conns[idx],

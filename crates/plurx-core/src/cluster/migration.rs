@@ -13,7 +13,8 @@ use std::time::Duration;
 #[cfg(feature = "hiqlite-store")]
 use std::borrow::Cow;
 #[cfg(feature = "hiqlite-store")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 #[cfg(feature = "hiqlite-store")]
 use std::io::Seek;
 #[cfg(feature = "hiqlite-store")]
@@ -37,8 +38,12 @@ use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 
 use crate::error::StoreError;
-use crate::store::SQLITE_SCHEMA_VERSION;
+use crate::store::{
+    SqliteImportTableDigest, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    SQLITE_SCHEMA_VERSION,
+};
 
+use super::membership_types::ClusterRole;
 #[cfg(feature = "hiqlite-store")]
 use crate::config::{
     Config, DEFAULT_INSTALL_SNAPSHOT_TIMEOUT_SECS, DEFAULT_SNAPSHOT_CHUNK_TIMEOUT_SECS,
@@ -49,22 +54,19 @@ use crate::secrets::{self, CredentialKey, SealedRowCensus};
 #[cfg(feature = "hiqlite-store")]
 use crate::store::{
     AppliedView, CatalogueReader, HiqliteAuthStore, SettingsStore, SharingStore,
-    SqliteImportReport, SqliteImportTableDigest, SqliteStore, Store, TraktStore,
-    AUTH_SCHEMA_BASELINE_VERSION, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    SqliteImportReport, SqliteStore, Store, TraktStore, AUTH_SCHEMA_BASELINE_VERSION,
 };
 #[cfg(feature = "hiqlite-store")]
 use hiqlite::tls::ServerTlsConfig;
 #[cfg(feature = "hiqlite-store")]
 use hiqlite::{Client, LocalSnapshotTransportStatus, Node, NodeConfig};
-#[cfg(feature = "hiqlite-store")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "hiqlite-store")]
 use super::membership::{
     decode_join_token, join_token_digest, local_membership_version,
-    local_membership_version_matches_role, ActivitySigningKey, ClusterPeer, ClusterRole,
-    FinalizeJoinRequest, JoinSecrets, JoinToken, LocalMembership, MembershipManager,
-    RedeemJoinRequest,
+    local_membership_version_matches_role, ActivitySigningKey, ClusterPeer, FinalizeJoinRequest,
+    JoinSecrets, JoinToken, LocalMembership, MembershipManager, RedeemJoinRequest,
 };
 
 pub const SQLITE_FILENAME: &str = "plurx.db";
@@ -193,7 +195,6 @@ const HIQLITE_WAL_SEGMENT_RESERVED_BYTES: usize = 34;
 #[cfg(feature = "hiqlite-store")]
 pub const HIQLITE_WAL_USABLE_PAYLOAD_BYTES: usize =
     HIQLITE_WAL_SIZE_BYTES as usize - HIQLITE_WAL_SEGMENT_RESERVED_BYTES;
-#[cfg(feature = "hiqlite-store")]
 const ACTIVATION_MARKER_VERSION: u32 = 1;
 #[cfg(feature = "hiqlite-store")]
 const ACTIVATION_FAILPOINT_ENV: &str = "PLURX_CLUSTER_ACTIVATION_FAILPOINT";
@@ -218,7 +219,6 @@ pub struct PreparedSqliteImport {
 /// treats the presence of Hiqlite files alone as activation: a missing,
 /// malformed, or identity-mismatched marker is an ambiguous target and fails
 /// closed instead of silently falling back to stale SQLite state.
-#[cfg(feature = "hiqlite-store")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivationMarker {
     pub marker_version: u32,
@@ -260,7 +260,6 @@ struct ReaddressRecord {
 /// would re-import the stale source and silently discard every write since
 /// activation. It is written after the rename that made the target authoritative
 /// and re-asserted on every later boot that opens one.
-#[cfg(feature = "hiqlite-store")]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivatedSourceRecord {
     pub cluster_id: String,
@@ -312,32 +311,16 @@ impl SelectedStore {
             ));
         }
         self.resource_custody_startup_consumed = true;
-        let held = crate::media_io::identity_in_place(&self._daemon_lock).map_err(|_| {
-            StoreError::Migration("resource custody lock identity unavailable".into())
-        })?;
-        let expected = crate::fs_secure::regular_file_identity_nofollow_blocking(
-            &data_dir.join(DAEMON_LOCK_FILENAME),
-        )
-        .map_err(|_| StoreError::Migration("resource custody lock path unavailable".into()))?;
-        if !held.same_inode(expected) {
-            return Err(StoreError::Migration(
-                "resource custody data root does not match retained daemon lock".into(),
-            ));
-        }
-        let file = self._daemon_lock.try_clone().map_err(|_| {
-            StoreError::Migration("resource custody daemon lock retention failed".into())
-        })?;
-        Ok(crate::resource_custody::OpenOptions {
+        crate::resource_custody::OpenOptions::from_daemon_startup(
             data_dir,
             excluded_roots,
             installation,
-            owner: crate::adaptive_resources::runtime::daemon_owner(
+            crate::adaptive_resources::runtime::daemon_owner(
                 self.identity.node_id.clone(),
                 self.identity.cluster_id.clone(),
             ),
-            daemon_lock: crate::resource_custody::DaemonLockGuard::from_held_lock(file),
-            queue_capacity: 64,
-        })
+            &self._daemon_lock,
+        )
     }
 
     /// Read-only watch-state replication projection for the server API.
@@ -678,7 +661,7 @@ pub async fn select_daemon_store_observing(
     config: &Config,
     observer: Option<&dyn StartupClockObserver>,
 ) -> Result<SelectedStore, StoreError> {
-    select_daemon_store_inner(config, observer, None).await
+    select_daemon_store_inner(config, observer, None, None).await
 }
 
 /// Select through the ordinary admission path while retaining exact listener custody.
@@ -691,7 +674,24 @@ pub async fn select_daemon_store_observing_with_listeners(
     observer: Option<&dyn StartupClockObserver>,
     listeners: StartupListeners,
 ) -> Result<SelectedStore, StoreError> {
-    select_daemon_store_inner(config, observer, Some(listeners)).await
+    select_daemon_store_inner(config, observer, Some(listeners), None).await
+}
+
+/// Select after daemon startup has classified the directory under its lease.
+#[cfg(feature = "hiqlite-store")]
+pub async fn select_daemon_store_observing_locked(
+    config: &Config,
+    observer: Option<&dyn StartupClockObserver>,
+    lock: crate::storage::NativeDirectoryLock,
+) -> Result<SelectedStore, StoreError> {
+    let root = std::fs::canonicalize(&config.storage.data_dir)
+        .map_err(|error| migration_io("resolving", &config.storage.data_dir, error))?;
+    if root != lock.data_dir() {
+        return Err(StoreError::Identity(
+            "cluster startup received a different directory's lock".into(),
+        ));
+    }
+    select_daemon_store_inner(config, observer, None, Some(lock.into_locked_file()?)).await
 }
 
 #[cfg(feature = "hiqlite-store")]
@@ -699,7 +699,11 @@ async fn select_daemon_store_inner(
     config: &Config,
     observer: Option<&dyn StartupClockObserver>,
     listeners: Option<StartupListeners>,
+    daemon_lock: Option<File>,
 ) -> Result<SelectedStore, StoreError> {
+    config.validate_cluster_runtime().map_err(|error| {
+        StoreError::Migration(format!("invalid cluster configuration: {error}"))
+    })?;
     const UNSUPPORTED_SINGLETON_LISTENERS: &str =
         "fresh singleton import requires owned Raft and API listeners on loopback; its temporary voter must not serve cleartext on a wildcard or non-loopback interface";
     let owned_non_loopback = listeners.is_some()
@@ -722,7 +726,16 @@ async fn select_daemon_store_inner(
     install_default_crypto_provider();
     std::fs::create_dir_all(&config.storage.data_dir)
         .map_err(|error| migration_io("creating", &config.storage.data_dir, error))?;
-    let daemon_lock = acquire_daemon_lock(&config.storage.data_dir).await?;
+    let daemon_lock = match daemon_lock {
+        Some(lock) => lock,
+        None => acquire_daemon_lock(&config.storage.data_dir).await?,
+    };
+    if crate::storage::native::legacy_retirement_in_progress(data_dir)? {
+        return Err(StoreError::Migration(
+            "legacy private singleton retirement is in progress; finish a standalone startup first"
+                .to_owned(),
+        ));
+    }
     recover_interrupted_readdress(&config.storage.data_dir)?;
 
     if path_exists(&active)? {
@@ -1720,8 +1733,8 @@ async fn activate_fresh_store(
     Ok(selected)
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl ActivationMarker {
+    #[cfg(feature = "hiqlite-store")]
     fn from_report(cluster_id: &str, report: SqliteImportReport) -> Self {
         Self {
             marker_version: ACTIVATION_MARKER_VERSION,
@@ -1735,7 +1748,7 @@ impl ActivationMarker {
         }
     }
 
-    fn validate(&self) -> Result<(), StoreError> {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
         if self.marker_version == 0 || self.marker_version > ACTIVATION_MARKER_VERSION {
             return Err(StoreError::Migration(format!(
                 "unsupported Hiqlite activation marker version {}",
@@ -5575,7 +5588,6 @@ fn require_real_directory(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn is_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -5934,13 +5946,9 @@ pub mod status {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use serde::{Deserialize, Serialize};
-
     pub use hiqlite::{
-        BoundedWalError, DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
-        SnapshotTransportObservation, SnapshotTransportPhase, SnapshotTransportStatus,
-        WalRecoveryObservation, WalRuntimeState, WalStatusSnapshot,
-        DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
+        BoundedWalError, SnapshotTransportObservation, SnapshotTransportPhase,
+        SnapshotTransportStatus, WalRecoveryObservation, WalRuntimeState, WalStatusSnapshot,
     };
     use hiqlite::{
         Client, DbQuorumWatermark, LocalDbRaftMetrics, LocalDbRaftSnapshot, LocalDbSnapshotMetrics,
@@ -5988,52 +5996,12 @@ pub mod status {
     /// eligibility, never grant it.
     const QUORUM_CONFIRMATIONS: usize = 6;
 
-    /// The durable backend serving this daemon process.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ReplicationBackend {
-        Sqlite,
-        Replicated,
-    }
-
-    /// The conclusion an operator should act on, not a raw Raft server state.
-    #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    #[serde(rename_all = "snake_case")]
-    pub enum ReplicationHealth {
-        /// SQLite has no replication peer and must not be labelled "synced".
-        SingleNode,
-        InSync,
-        Degraded,
-    }
-
-    /// Safe, user-visible watch-state replication status.
-    ///
-    /// It carries no node address, media path, account, token, or library data.
-    #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-    pub struct ReplicationStatus {
-        pub backend: ReplicationBackend,
-        pub health: ReplicationHealth,
-        /// More than one voter is present. The membership roster belongs to M3.
-        pub clustered: bool,
-        /// Raft term/index of the last entry applied to this node.
-        pub last_applied_term: Option<u64>,
-        pub last_applied_index: Option<u64>,
-        /// Largest observed gap, or a conservative upper bound for a missing peer.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub behind_by: Option<u64>,
-        /// Unix seconds when this process last positively observed convergence.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pub last_converged_at: Option<i64>,
-        /// Process-local applied-index baseline retained across degraded samples.
-        ///
-        /// This is classifier state, not part of the public JSON contract.
-        #[serde(skip)]
-        last_converged_index: Option<u64>,
-        /// Unix seconds when this projection was sampled.
-        pub checked_at: i64,
-        /// Plain-language interpretation for clients that do not speak Raft.
-        pub explanation: String,
-    }
+    pub use crate::cluster::replication_status::{
+        DbSnapshotHistogram, DbSnapshotLastOutcome, DbSnapshotMetricsSnapshot,
+        PassiveRaftMetricsView, PassiveRaftSample, QuorumWatermarkSample, ReplicationBackend,
+        ReplicationHealth, ReplicationStatus, StateMachineBytes,
+        DB_SNAPSHOT_HISTOGRAM_BOUNDS_NANOS,
+    };
 
     /// Backend-neutral facts needed to classify one replicated-store sample.
     ///
@@ -6053,60 +6021,6 @@ pub mod status {
         /// Leader-known match index for every other voter. `None` means the leader
         /// has not observed that voter at any index yet. Followers have no map.
         pub peer_matched_indexes: Option<Vec<Option<u64>>>,
-    }
-
-    /// One coherent local Raft sample. `last_applied_index` is intentionally
-    /// not described as a commit index: OpenRaft's local watch does not prove a
-    /// quorum watermark on a follower.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PassiveRaftSample {
-        pub node_id: u64,
-        pub current_term: u64,
-        pub leader_id: Option<u64>,
-        pub last_applied_index: Option<u64>,
-        pub leader_known: bool,
-        pub is_leader: bool,
-    }
-
-    /// Privacy-safe projection of the latest quorum-confirmed commit proof.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct QuorumWatermarkSample {
-        pub committed_index: u64,
-        pub apply_lag_entries: Option<u64>,
-    }
-
-    /// Fixed-cardinality sizes sampled from this process's local Hiqlite tree.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct StateMachineBytes {
-        pub db: u64,
-        pub wal: u64,
-        pub snapshots: u64,
-        pub logs: u64,
-    }
-
-    /// Store-free view consumed by the Prometheus handler.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct PassiveRaftMetricsView {
-        pub local_source: bool,
-        pub sample: Option<PassiveRaftSample>,
-        pub age_seconds: Option<u64>,
-        pub valid: bool,
-        pub errors: u64,
-        pub leader_changes: u64,
-        pub watermark_source: bool,
-        /// `true` only when this proof is bound to this process's local Raft
-        /// term, leader observation, epoch, and applied index. A remote
-        /// authority-only proof must never be used for a bounded replica read.
-        pub watermark_requires_local_binding: bool,
-        pub watermark: Option<QuorumWatermarkSample>,
-        pub watermark_age_millis: Option<u64>,
-        pub watermark_valid: bool,
-        /// The current watermark source implements this binary's bounded
-        /// local-read protocol. False keeps rolling upgrades on Authority.
-        pub watermark_local_reads_supported: bool,
-        pub watermark_errors: u64,
-        pub snapshot_metrics: Option<DbSnapshotMetricsSnapshot>,
-        pub state_machine_bytes: Option<StateMachineBytes>,
     }
 
     /// One quorum proof, captured while this node was eligible to serve on it.
@@ -7009,7 +6923,9 @@ pub mod status {
                             && watermark_local_read_protocol_version
                                 == hiqlite::DB_LOCAL_READ_PROTOCOL_VERSION,
                         watermark_errors,
-                        snapshot_metrics: self.snapshot_metrics.map(|metrics| metrics.snapshot()),
+                        snapshot_metrics: self
+                            .snapshot_metrics
+                            .map(|metrics| metrics.snapshot().into()),
                         state_machine_bytes: state_machine_bytes_present.then_some(
                             StateMachineBytes {
                                 db: state_machine_db_bytes,
@@ -7747,19 +7663,7 @@ pub mod status {
         pub async fn status(&self) -> ReplicationStatus {
             let checked_at = unix_seconds();
             if self.backend == ReplicationBackend::Sqlite {
-                return ReplicationStatus {
-                    backend: self.backend,
-                    health: ReplicationHealth::SingleNode,
-                    clustered: false,
-                    last_applied_term: None,
-                    last_applied_index: None,
-                    behind_by: None,
-                    last_converged_at: None,
-                    last_converged_index: None,
-                    checked_at,
-                    explanation: "Watch progress is stored only on this server; this SQLite node is not clustered."
-                        .to_owned(),
-                };
+                return ReplicationStatus::single_node(checked_at);
             }
 
             let read = self.reads.fetch_add(1, Ordering::Relaxed);

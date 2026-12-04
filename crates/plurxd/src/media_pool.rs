@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{stream, StreamExt};
-use plurx_core::cluster::membership::ActivityPeer;
 #[cfg(test)]
 use plurx_core::cluster::membership::MembershipManager;
+use plurx_core::cluster::membership_types::ActivityPeer;
 use plurx_core::domain::MediaFile;
 use plurx_core::store::background_jobs_resources::SourcePlacementPressure;
 use serde::{Deserialize, Serialize};

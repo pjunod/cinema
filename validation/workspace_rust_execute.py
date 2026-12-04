@@ -13,7 +13,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / 'target/validation/workspace-rust'
 SELECTION = OUTPUT.with_name('workspace-rust-selection.json')
-WORKSPACE = ['--workspace', '--locked', '--exclude', 'plurx-cluster-check']
+WORKSPACE = ['--workspace', '--locked', '--exclude', 'plurx-cluster-check', '--features', 'plurxd/cluster']
 RUNNER_VARIABLE = 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER'
 
 

@@ -41,6 +41,10 @@
 //! counts while plurx-core exposes the manager's inherent method of that
 //! name.
 //!
+//! The facade itself has two backends (`Local` and, in a `cluster` build,
+//! `Raft`). [`BACKEND_ONLY`] names the mechanisms only the Raft backend may
+//! reach; a second scan holds `cluster.rs`'s ungated code to that.
+//!
 //! [`REACH_AROUNDS`] is empty and [`CEILING`] is 0 (slice 7d): the census is a
 //! ban. Any site in any production file fails, naming its file and class.
 //! `tests/operations/test_cluster_facade_ratchet.py` fails a change that
@@ -159,6 +163,41 @@ const TYPES: &[&str] = &[
     "PassiveRaftMetrics",
     "PassiveMembershipMetrics",
     "LocalDbRaftMetrics",
+    "ClockProtocol",
+    "RevocationExclusion",
+    "ActiveVoterAuthority",
+    "ServingProof",
+];
+
+/// Cluster mechanisms the facade's standalone backend must never reach: a
+/// build without the `cluster` feature has none of them. In `cluster.rs`
+/// every spelling of one (a path segment for the lowercase module names, any
+/// identifier for a type) sits under `cfg(feature = "cluster")` or
+/// `cfg(test)`, or in the `raft(..)` arm of `by_backend!`
+/// ([`the_standalone_backend_reaches_no_cluster_mechanism`]).
+const BACKEND_ONLY: &[&str] = &[
+    "hiqlite",
+    "membership",
+    "migration",
+    "MembershipManager",
+    "ClusterAccess",
+    "ReplicationMonitor",
+    "PassiveRaftMetrics",
+    "PassiveMembershipMetrics",
+    "LocalDbRaftMetrics",
+    "RosterDirectory",
+    "RosterSnapshot",
+    "ClockProtocol",
+    "RevocationExclusion",
+    "JobControl",
+    "LocalNode",
+    "ClockChanges",
+    "AppliedStanding",
+    "DirectoryReadCounts",
+    "SelectedStore",
+    "SelectedBackend",
+    "AppliedMarkHandle",
+    "AppliedWatch",
 ];
 
 /// The membership manager's local-role answers (build plan §2).
@@ -1769,4 +1808,252 @@ fn every_named_method_is_a_real_manager_method() {
         .iter()
         .any(|method| method == "promote_learner"));
     assert!(!manager_methods().iter().any(|method| method == "status"));
+}
+
+/// Whether a `cfg` predicate holds only in a `cluster` build or under test:
+/// `feature = "cluster"`, `test`, an `all(..)` with one of them among its
+/// terms, or an `any(..)` all of whose terms are. `not(..)` never is.
+fn cfg_is_raft_or_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(pair) => {
+            pair.path.is_ident("feature")
+                && matches!(
+                    &pair.value,
+                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(name), .. })
+                        if name.value() == "cluster"
+                )
+        }
+        syn::Meta::List(list) => {
+            let Ok(terms) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                terms.iter().any(cfg_is_raft_or_test)
+            } else if list.path.is_ident("any") {
+                !terms.is_empty() && terms.iter().all(cfg_is_raft_or_test)
+            } else {
+                false
+            }
+        }
+    }
+}
+
+fn raft_or_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<syn::Meta>()
+                .is_ok_and(|meta| cfg_is_raft_or_test(&meta))
+    })
+}
+
+/// Every [`BACKEND_ONLY`] spelling in `source` that a build without
+/// `cluster` would compile.
+fn backend_reach(source: &str) -> Vec<String> {
+    struct Scan(Vec<String>);
+
+    impl Scan {
+        fn segment(&mut self, name: &str) {
+            if BACKEND_ONLY.contains(&name) {
+                self.0.push(name.to_owned());
+            }
+        }
+
+        /// A type name counts wherever it appears; a module name only beside
+        /// a `::`, so a field called `membership` is not a path.
+        fn tokens(&mut self, tokens: TokenStream) {
+            let tokens = tokens.into_iter().collect::<Vec<_>>();
+            for (index, token) in tokens.iter().enumerate() {
+                match token {
+                    TokenTree::Group(group) => self.tokens(group.stream()),
+                    TokenTree::Ident(ident) => {
+                        let name = ident.to_string();
+                        let lowercase = name.starts_with(|c: char| c.is_ascii_lowercase());
+                        let colons = |at: Option<&TokenTree>| matches!(at, Some(TokenTree::Punct(punct)) if punct.as_char() == ':');
+                        let pathed = colons(tokens.get(index + 1))
+                            || index
+                                .checked_sub(1)
+                                .is_some_and(|before| colons(tokens.get(before)));
+                        if !lowercase || pathed {
+                            self.segment(&name);
+                        }
+                    }
+                    TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+                }
+            }
+        }
+
+        /// `by_backend!(backend, raft(..) => answer, local(..) => answer)`:
+        /// the `raft` arm is compiled only in a `cluster` build.
+        fn by_backend(&mut self, tokens: TokenStream) {
+            let mut arm = TokenStream::new();
+            let mut arms = Vec::new();
+            for token in tokens {
+                if matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+                    arms.push(std::mem::take(&mut arm));
+                } else {
+                    arm.extend([token]);
+                }
+            }
+            arms.push(arm);
+            for arm in arms {
+                let raft = matches!(
+                    arm.clone().into_iter().next(),
+                    Some(TokenTree::Ident(ident)) if ident == "raft"
+                );
+                if !raft {
+                    self.tokens(arm);
+                }
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Scan {
+        fn visit_item(&mut self, item: &'ast syn::Item) {
+            let attrs = match item {
+                syn::Item::Const(item) => &item.attrs,
+                syn::Item::Enum(item) => &item.attrs,
+                syn::Item::Fn(item) => &item.attrs,
+                syn::Item::Impl(item) => &item.attrs,
+                syn::Item::Mod(item) => &item.attrs,
+                syn::Item::Static(item) => &item.attrs,
+                syn::Item::Struct(item) => &item.attrs,
+                syn::Item::Trait(item) => &item.attrs,
+                syn::Item::Type(item) => &item.attrs,
+                syn::Item::Use(item) => &item.attrs,
+                // The macro's own definition is checked where it expands.
+                syn::Item::Macro(item) if item.mac.path.is_ident("macro_rules") => return,
+                syn::Item::Macro(item) => &item.attrs,
+                _ => return syn::visit::visit_item(self, item),
+            };
+            if !raft_or_test(attrs) {
+                syn::visit::visit_item(self, item);
+            }
+        }
+        fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+            let attrs = match item {
+                syn::ImplItem::Const(item) => &item.attrs,
+                syn::ImplItem::Fn(item) => &item.attrs,
+                syn::ImplItem::Type(item) => &item.attrs,
+                syn::ImplItem::Macro(item) => &item.attrs,
+                _ => return syn::visit::visit_impl_item(self, item),
+            };
+            if !raft_or_test(attrs) {
+                syn::visit::visit_impl_item(self, item);
+            }
+        }
+        fn visit_field(&mut self, field: &'ast syn::Field) {
+            if !raft_or_test(&field.attrs) {
+                syn::visit::visit_field(self, field);
+            }
+        }
+        fn visit_variant(&mut self, variant: &'ast syn::Variant) {
+            if !raft_or_test(&variant.attrs) {
+                syn::visit::visit_variant(self, variant);
+            }
+        }
+        fn visit_field_value(&mut self, field: &'ast syn::FieldValue) {
+            if !raft_or_test(&field.attrs) {
+                syn::visit::visit_field_value(self, field);
+            }
+        }
+        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+            if !raft_or_test(&arm.attrs) {
+                syn::visit::visit_arm(self, arm);
+            }
+        }
+        fn visit_local(&mut self, local: &'ast syn::Local) {
+            if !raft_or_test(&local.attrs) {
+                syn::visit::visit_local(self, local);
+            }
+        }
+        fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+            let gated = match stmt {
+                syn::Stmt::Expr(expr, _) => raft_or_test(expr_attrs(expr)),
+                syn::Stmt::Macro(mac) => raft_or_test(&mac.attrs),
+                _ => false,
+            };
+            if !gated {
+                syn::visit::visit_stmt(self, stmt);
+            }
+        }
+        fn visit_path(&mut self, path: &'ast syn::Path) {
+            for segment in &path.segments {
+                self.segment(&segment.ident.to_string());
+            }
+            syn::visit::visit_path(self, path);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            if mac.path.is_ident("by_backend") {
+                self.by_backend(mac.tokens.clone());
+            } else {
+                self.tokens(mac.tokens.clone());
+            }
+        }
+    }
+
+    let file = syn::parse_file(source).expect("the facade parses");
+    let mut scan = Scan(Vec::new());
+    scan.visit_file(&file);
+    scan.0
+}
+
+#[test]
+fn the_standalone_backend_reaches_no_cluster_mechanism() {
+    let source = std::fs::read_to_string(src_root().join("cluster.rs")).expect("read the facade");
+    let found = backend_reach(&source);
+    assert!(
+        found.is_empty(),
+        "cluster.rs names a cluster mechanism outside `cfg(feature = \"cluster\")` and \
+         the `raft(..)` arm of `by_backend!`; a standalone build would not compile it, \
+         and a standalone node must not reach it: {found:?}"
+    );
+}
+
+#[test]
+fn the_backend_scan_sees_what_a_standalone_build_compiles() {
+    assert_eq!(
+        backend_reach("fn f() { let _ = hiqlite::Client::new(); }"),
+        ["hiqlite"]
+    );
+    assert_eq!(
+        backend_reach("struct S { manager: MembershipManager }"),
+        ["MembershipManager"]
+    );
+    assert!(backend_reach(
+        "#[cfg(feature = \"cluster\")] fn f() { let _: MembershipManager; }\n\
+         #[cfg(all(test, feature = \"cluster\"))] mod t { use hiqlite::Client; }\n\
+         struct S { #[cfg(feature = \"cluster\")] inner: Option<RosterDirectory> }"
+    )
+    .is_empty());
+    assert_eq!(
+        backend_reach("#[cfg(not(feature = \"cluster\"))] fn f() { let _: JobControl; }"),
+        ["JobControl"]
+    );
+    assert!(backend_reach(
+        "fn f(c: &C) -> R { by_backend!(&c.backend, \
+         raft(raft) => plurx_core::cluster::membership::Deployment::Replicated, unavailable) }"
+    )
+    .is_empty());
+    assert!(backend_reach(
+        "fn f() -> plurx_core::cluster::membership_types::PeerDirectoryReadCounts { Default::default() }"
+    )
+    .is_empty());
+    assert_eq!(
+        backend_reach(
+            "fn f(c: &C) -> R { by_backend!(&c.backend, raft(raft) => raft.membership.x(), \
+             local(_) => ReplicationMonitor::sqlite()) }"
+        ),
+        ["ReplicationMonitor"]
+    );
+    assert_eq!(
+        backend_reach(
+            "fn f() { tracing::info!(\"{}\", plurx_core::cluster::migration::X); \
+             let membership = 1; let _ = cluster.membership_types; }"
+        ),
+        ["migration"]
+    );
 }

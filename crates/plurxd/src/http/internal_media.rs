@@ -773,10 +773,11 @@ mod tests {
         let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual selected local voter");
-        let runtime = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
-            .await
-            .expect("production custody startup")
-            .expect("Linux custody runtime");
+        let runtime =
+            crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
+                .await
+                .expect("production custody startup")
+                .expect("Linux custody runtime");
         let mut state = crate::http::internal_media_sessions::output_capture_test_state();
         state.resource_runtime = Some(std::sync::Arc::clone(&runtime));
         let local = local_snapshot(&state)

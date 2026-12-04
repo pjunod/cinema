@@ -46,7 +46,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--command",
         help=(
             "test command to run in the clone; {filter} is replaced with the quoted "
-            "test filter (default: cargo test --workspace {filter})"
+            "test filter (default: cargo test --workspace --features plurxd/cluster {filter})"
         ),
     )
     parser.add_argument(
@@ -63,7 +63,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def command_for(arguments: argparse.Namespace) -> list[str]:
     test_filter = "" if arguments.test_filter == "-" else arguments.test_filter
-    template = arguments.command or "cargo test --workspace {filter}"
+    template = arguments.command or "cargo test --workspace --features plurxd/cluster {filter}"
     if "{filter}" in template:
         template = template.replace("{filter}", shlex.quote(test_filter))
     elif test_filter:

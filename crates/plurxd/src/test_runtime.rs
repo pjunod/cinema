@@ -13,6 +13,7 @@ use anyhow::Context;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
 
 use crate::playback_cache::PlaybackCacheBudget;
+use crate::startup_store::StartupStore;
 
 pub(crate) struct RealRuntime {
     runtime: Arc<NodeResourceRuntime>,
@@ -21,7 +22,7 @@ pub(crate) struct RealRuntime {
     playback_budgets: Mutex<Vec<Arc<PlaybackCacheBudget>>>,
     // Field order is drop order: custody goes before the lock that owns it,
     // and the lock before the directory that holds both.
-    _selected: plurx_core::cluster::migration::SelectedStore,
+    _selected: StartupStore,
     _root: tempfile::TempDir,
 }
 
@@ -31,9 +32,10 @@ impl RealRuntime {
         let (mut config, _http) = crate::owned_loopback_config(&root.path().join("database"));
         crate::canonicalize_storage_roots(&mut config)
             .expect("production non-destructive storage preflight before Store ownership");
-        let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
+        let selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual selected local voter");
+        let mut selected = StartupStore::Clustered(Box::new(selected));
         let custody = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
             .await
             .and_then(|runtime| runtime.context("custody runtime unavailable"));

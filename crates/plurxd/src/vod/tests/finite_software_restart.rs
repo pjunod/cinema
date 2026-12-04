@@ -687,7 +687,7 @@ async fn finite_restart_open(
             plurx_core::adaptive_resources::runtime::NodeResourceRuntime::open_with_rendition_root(options, dirs.renditions))
             .await.expect("original unserved runtime startup task joined").expect("actual imported Files and original queued adoption"))
     } else {
-        crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+        crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected, &config)
             .await
             .expect("production custody startup")
             .expect("Linux finite custody runtime")

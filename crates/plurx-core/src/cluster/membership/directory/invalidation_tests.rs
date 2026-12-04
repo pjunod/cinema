@@ -11,6 +11,7 @@ use std::borrow::Cow;
 
 use super::super::*;
 use super::*;
+use crate::store::CacheAdminMutationClaim;
 
 #[test]
 fn the_directory_answers_the_next_read_after_every_roster_change_and_holds_otherwise() {

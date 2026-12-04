@@ -708,6 +708,7 @@ pub(crate) async fn snapshot(
 
 /// One existing exact-request authorizer, shared by pending observation and
 /// normal service. This context deliberately owns no application services.
+#[cfg(feature = "cluster")]
 #[derive(Clone)]
 pub(crate) struct ObservationContext {
     pub(crate) clock: crate::cluster::ClockOperations,
@@ -715,6 +716,7 @@ pub(crate) struct ObservationContext {
     pub(crate) observer: crate::clock_offset::ClockObserver,
 }
 
+#[cfg(feature = "cluster")]
 pub(crate) async fn observation_snapshot(
     State(state): State<ObservationContext>,
     request: Request<Body>,

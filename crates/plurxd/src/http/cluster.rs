@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use plurx_core::cluster::membership::{
+use plurx_core::cluster::membership_types::{
     FinalizeJoinRequest, IssuedJoinToken, MembershipError, MembershipStatus,
     PeerAuthAdmissionRefusal, ProtocolChange, RedeemJoinRequest,
 };

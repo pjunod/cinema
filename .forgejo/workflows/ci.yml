@@ -738,7 +738,7 @@ jobs:
         if: needs.scope.outputs.measure_coverage == 'true'
         run: |
           make fmt-check spike-lock-check lint test-socket-permission-check
-          cargo test --doc --workspace --locked --exclude plurx-cluster-check --no-fail-fast
+          cargo test --doc --workspace --locked --exclude plurx-cluster-check --features plurxd/cluster --no-fail-fast
       - name: Run an official Rust partition
         if: matrix.partition
         env:

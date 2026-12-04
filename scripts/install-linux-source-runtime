@@ -282,7 +282,7 @@ def prepare(stage, args, packager):
     run([cargo, "build", "--locked", "--release", "-p", "plurx-desktop-control", "--bins"], cwd=ROOT, env=env)
     binary = args.binary.absolute() if args.binary else controls / "plurxd"
     if not args.binary:
-        run([cargo, "build", "--locked", "--release", "-p", "plurxd"], cwd=ROOT, env=env)
+        run([cargo, "build", "--locked", "--release", "-p", "plurxd", "--features", "cluster"], cwd=ROOT, env=env)
     if binary.is_symlink() or not binary.is_file() or output([binary, "--source-commit"]) != commit:
         raise ValueError("daemon source identity differs from this checkout; rebuild before installing")
     if not Path(str(binary) + ".dwp").is_file():

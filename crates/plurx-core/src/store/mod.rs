@@ -57,7 +57,6 @@ pub mod sharing_receiver_retirement;
 pub use sharing_receiver_retirement::SharingReceiverRetirementStore;
 pub mod sharing_receiver_sessions;
 pub use sharing_receiver_progress::SharingReceiverProgressStore;
-#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) mod sharing_source_layout;
 #[cfg(feature = "hiqlite-store")]
 pub(crate) mod sharing_source_schema;
@@ -643,7 +642,6 @@ pub enum DeleteTokenByPrefixOutcome {
     ClaimLost,
 }
 
-#[cfg(feature = "hiqlite-store")]
 impl CacheAdminMutationClaim {
     pub(crate) fn new(claim_id: String) -> Self {
         Self(claim_id)
@@ -666,6 +664,7 @@ impl CacheAdminMutationClaim {
 /// Nullable with no default on purpose: a row that predates the backfill and a
 /// record that genuinely reported zero have to stay distinguishable, or the
 /// fallback to parsing the display label can never know when to stop.
+#[cfg(any(test, feature = "hiqlite-store"))]
 const FILES_DOLBY_VISION_COLUMNS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN dv_profile INTEGER",
     "ALTER TABLE files ADD COLUMN dv_level INTEGER",
@@ -702,6 +701,7 @@ const FILES_FIELD_ORDER_COLUMN: &str = "ALTER TABLE files ADD COLUMN field_order
 /// Source luminance facts used by the CPU tone-map recipe. Nullable values
 /// distinguish unknown rows from a completed probe whose `luminance_source`
 /// is `none`.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(crate) const FILES_LUMINANCE_COLUMNS: &[&str] = &[
     "ALTER TABLE files ADD COLUMN max_cll INTEGER",
     "ALTER TABLE files ADD COLUMN max_fall INTEGER",
@@ -749,7 +749,6 @@ fn session_dependency_triggers() -> impl Iterator<Item = (&'static str, &'static
         )))
 }
 
-#[cfg(feature = "hiqlite-store")]
 fn session_dependency_guard() -> String {
     session_dependency_triggers().map(|(name, table, sql)| {
         let declaration = sql.trim_end_matches(';').replacen("CREATE TRIGGER IF NOT EXISTS", "CREATE TRIGGER", 1).replace('\'', "''");
@@ -825,6 +824,10 @@ pub(crate) const MEDIA_SESSION_MAX_MEDIA_MILLIS: i64 = 366 * 24 * 60 * 60 * 1_00
 pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_sessions
         ADD COLUMN recovery_epoch TEXT NOT NULL DEFAULT '';";
 
+/// Byte identity of the saved subtitle selected for an offline package.
+pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
+    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
+
 /// Claim fencing and crash-durable one-shot recovery for offline packages.
 ///
 /// `claim_generation` is incremented by the queue claim itself. Recovery is a
@@ -832,21 +835,23 @@ pub(crate) const MEDIA_SESSION_RECOVERY_EPOCH_SCHEMA: &str = "ALTER TABLE media_
 /// `recovery_pending`, then the current owner freezes its alternate. Re-homing
 /// either consumed state moves to `rehome_pending` and clears both node-local
 /// recipe references, but can never return the budget to `primary`.
-pub(crate) const OFFLINE_STORED_SUBTITLE_COLUMN: &str =
-    "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity TEXT;";
-
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_CLAIM_GENERATION_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0
         CHECK (claim_generation >= 0)";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_RECOVERY_STATE_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN decoder_recovery_state TEXT NOT NULL DEFAULT 'primary'
         CHECK (decoder_recovery_state IN
             ('primary', 'recovery_pending', 'rehome_pending', 'alternate'))";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_ALTERNATE_RECIPE_SCHEMA: &str = "ALTER TABLE offline_packages
         ADD COLUMN alternate_recipe_hash TEXT";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const CACHE_PUBLICATION_GENERATION_SCHEMA: &str = "ALTER TABLE transcode_cache_locations
         ADD COLUMN publication_generation INTEGER NOT NULL DEFAULT 0
         CHECK (publication_generation >= 0)";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const CACHE_PUBLICATION_GENERATION_GUARD_SCHEMA: &str =
     "CREATE TRIGGER cache_publication_generation_guard
     BEFORE UPDATE OF complete, bytes, manifest_digest, relative_dir, storage_id,
@@ -862,6 +867,7 @@ pub(crate) const CACHE_PUBLICATION_GENERATION_GUARD_SCHEMA: &str =
     BEGIN
         SELECT RAISE(ABORT, 'cache publication requires a current-generation writer');
     END";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_CLAIM_LIFECYCLE_GUARD_SCHEMA: &str =
     "CREATE TRIGGER offline_claim_lifecycle_guard
     BEFORE UPDATE OF state, claim_generation ON offline_packages
@@ -878,6 +884,7 @@ pub(crate) const OFFLINE_CLAIM_LIFECYCLE_GUARD_SCHEMA: &str =
     BEGIN
         SELECT RAISE(ABORT, 'invalid offline claim lifecycle transition');
     END";
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const OFFLINE_RECOVERY_GUARD_SCHEMA: &str = "CREATE TRIGGER offline_recovery_guard
     BEFORE UPDATE OF recipe_hash, decoder_recovery_state, alternate_recipe_hash
     ON offline_packages
@@ -1246,14 +1253,17 @@ pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_SCHEMA: &str = concat!(
 );
 
 /// The column on its own, for the replicated migration's first statement.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_REVISION_COLUMN: &str =
     pointer_desired_revision_column!();
 
 /// The insert-path trigger on its own.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_INSERT_TRIGGER: &str =
     pointer_desired_fence_insert_trigger!();
 
 /// The update-path trigger on its own.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_PLAYBACK_POINTER_DESIRED_FENCE_UPDATE_TRIGGER: &str =
     pointer_desired_fence_update_trigger!();
 
@@ -1333,9 +1343,11 @@ macro_rules! media_session_drain_ownership_fence_trigger {
 }
 
 /// The drain deadline column, for the replicated migration's first statement.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_SESSION_DRAIN_DEADLINE_COLUMN: &str = media_session_drain_deadline_column!();
 
 /// The ownership fence on its own, for the replicated migration and install.
+#[cfg(feature = "hiqlite-store")]
 pub(crate) const MEDIA_SESSION_DRAIN_OWNERSHIP_FENCE_TRIGGER: &str =
     media_session_drain_ownership_fence_trigger!();
 
@@ -1385,12 +1397,46 @@ const MEDIA_SESSION_PUBLICATION_CLAIM_TRIGGER_SCHEMA: &str =
 mod counted_client;
 #[cfg(feature = "hiqlite-store")]
 pub use self::counted_client::{CountedClient, DbRaftMetrics};
+// Session routing and shared-cache identity are additive durable state and use
+// the existing Hiqlite transport contract. Protocol 4 stays supported so a
+// healthy v9/v10 cluster can authorize the daemon that advances its schema.
+//
+// P6 turns the single protocol number into a supported *range*. This binary
+// implements every protocol in `AUTH_PROTOCOL_MIN..=AUTH_PROTOCOL_MAX`, while
+// the cluster records the range its features actually depend on in
+// `cluster_meta.protocol_min..=protocol_max`. Installing this binary therefore
+// changes nothing by itself: the range widens on the binary side only, and
+// only an explicit activation narrows a cluster onto protocol 5.
+/// Oldest replicated protocol this binary can still participate in.
+pub const AUTH_PROTOCOL_MIN: i64 = 4;
+/// Newest replicated protocol this binary implements. Protocol 5 is the
+/// non-voting learner admission protocol; it stays inert until activated.
+pub const AUTH_PROTOCOL_MAX: i64 = 5;
+/// The single protocol scalar this binary still puts on the v1 join wire.
+///
+/// A peer that predates the range compares this field for exact equality, so
+/// it must keep naming the oldest protocol we support; otherwise every
+/// mixed-version join breaks before either side reads a range field.
+pub const AUTH_PROTOCOL_VERSION: i64 = AUTH_PROTOCOL_MIN;
+
+/// Oldest deployed replicated schema with a complete forward migration chain.
+pub const AUTH_SCHEMA_MIGRATION_SOURCE: i64 = 5;
+/// Latest schema supported by the replicated store and its activation record.
+pub const AUTH_SCHEMA_VERSION: i64 = 82;
+
+/// Ordered evidence that one durable SQLite table exactly matches Hiqlite.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SqliteImportTableDigest {
+    pub table: String,
+    pub row_count: u64,
+    pub sha256: String,
+}
+
 #[cfg(feature = "hiqlite-store")]
 pub use self::hiqlite::{
     background_store_operations_by_method, cluster_membership_operations_by_method,
     prometheus_store_operations, ClusterCompatibility, HiqliteAuthStore, AUTH_LEARNER_PROTOCOL,
-    AUTH_PROTOCOL_MAX, AUTH_PROTOCOL_MIN, AUTH_PROTOCOL_VERSION, AUTH_SCHEMA_BASELINE_VERSION,
-    AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
+    AUTH_SCHEMA_BASELINE_VERSION,
 };
 #[cfg(feature = "cluster-read-cost-validation")]
 pub use self::hiqlite::{
@@ -1399,7 +1445,7 @@ pub use self::hiqlite::{
     HiqliteOperationCounts,
 };
 #[cfg(feature = "hiqlite-store")]
-pub use self::hiqlite_import::{SqliteImportReport, SqliteImportTableDigest};
+pub use self::hiqlite_import::SqliteImportReport;
 pub use fragment_index_cluster::{
     analysis_backoff_ms, bounded_analysis_backoff_base_secs, bounded_analysis_backoff_max_secs,
     bounded_analysis_lease_secs, bounded_analysis_max_attempts, bounded_subtitle_window_seconds,
@@ -7168,6 +7214,7 @@ struct MethodOperationCounts {
     by_method: std::collections::BTreeMap<&'static str, [u64; 3]>,
 }
 
+#[cfg(any(test, feature = "hiqlite-store"))]
 impl MethodOperationCounts {
     fn record(&mut self, method: &'static str, class_index: usize) {
         // A request keeps its first MAX_METHODS_PER_REQUEST methods and the
@@ -7298,6 +7345,7 @@ impl HttpStoreOperationCounts {
         std::time::Duration::from_nanos(self.store_nanos.load(std::sync::atomic::Ordering::Relaxed))
     }
 
+    #[cfg(any(test, feature = "hiqlite-store"))]
     fn record(&self, class_index: usize, method: &'static str, elapsed: std::time::Duration) {
         use std::sync::atomic::Ordering;
 
@@ -7369,6 +7417,7 @@ where
 /// Count one replicated operation into the current request. Returns whether
 /// a request scope took it: an operation outside any scope is the caller's to
 /// attribute as background work.
+#[cfg(any(test, feature = "hiqlite-store"))]
 pub(super) fn record_http_store_operation(
     class_index: usize,
     method: &'static str,

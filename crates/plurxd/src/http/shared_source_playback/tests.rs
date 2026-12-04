@@ -3164,7 +3164,7 @@ async fn sharing_source_bound_invocation_projects_the_complete_start_response() 
         .state
         .cluster
         .test_membership()
-        .observe_source_admission_members()
+        .observe_source_authority()
         .await
         .expect("member observation")
         .expect("member floor");
@@ -3612,7 +3612,7 @@ async fn actual_source_resource_delivery(mode: SourceFixtureMode) {
                         .state
                         .cluster
                         .test_membership()
-                        .observe_source_admission_members(),
+                        .observe_source_authority(),
                 )
                 .await;
                 panic!("actual Source resource {resource} h2={h2} refused: {status}; body={}; retained={retained:?}; current_member_floor={:?}",

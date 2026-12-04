@@ -71,7 +71,7 @@ async fn automatic_static_application_fixture(survivor: StaticApplicationSurvivo
             .await
             .expect("source schema")
     );
-    let runtime = crate::resource_runtime::open_before_cleanup(&mut selected_store, &config)
+    let runtime = crate::resource_runtime::open_cluster_fixture_before_cleanup(&mut selected_store, &config)
         .await
         .expect("actual startup custody")
         .expect("Linux runtime");
