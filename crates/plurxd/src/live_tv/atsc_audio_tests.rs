@@ -247,6 +247,7 @@ async fn atsc_audio_failures_retain_a_sanitized_cause_across_stderr_chunks() {
             Arc::new(AtomicI64::new(0)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(std::sync::Mutex::new(None)),
+            LiveInputAudio::Ordinal(0),
         );
         let write = async {
             writer
@@ -715,4 +716,200 @@ fn atsc_encoded_channel_layouts_follow_the_ceiling() {
             "{ceiling}"
         );
     }
+}
+
+/// The input description a real HDHomeRun ATSC 3.0 channel produced in the
+/// live FFmpeg that Cinema starts (captured 2026-12-04, channel 103.1). Its
+/// main audio is AC-4 7.1.4 on PID 0x32; a Spanish stereo track follows on
+/// PID 0x33, after a data stream.
+const ATSC3_103_1_BANNER: &[u8] = br#"Input #0, mpegts, from 'pipe:0':
+  Duration: N/A, start: 63934.907422, bitrate: N/A
+  Program 3 
+  Stream #0:0[0x31]: Video: hevc (Main 10) ([36][0][0][0] / 0x0024), yuv420p10le(tv, bt709), 1920x1080 [SAR 1:1 DAR 16:9], 59.94 fps, 59.94 tbr, 90k tbn, start 63934.924111
+  Stream #0:1[0x32](eng): Audio: ac4 (AC-4 / 0x342D4341), 46034 Hz, 7.1.4, fltp, start 63934.907422
+  Stream #0:2[0x39](eng): Data: bin_data (STPP / 0x50505453), start 63934.907422
+  Stream #0:3[0x33](spa): Audio: ac4 (AC-4 / 0x342D4341), 46034 Hz, stereo, fltp, start 63934.907422
+Stream mapping:
+  Stream #0:0 -> #0:0 (copy)
+  Stream #0:1 -> #0:1 (ac4 (native) -> aac (native))
+"#;
+
+fn atsc3_103_1_track(
+    index: u8,
+    id: u32,
+    channels: u8,
+    layout: &str,
+    language: &str,
+) -> LiveSourceAudioTrack {
+    LiveSourceAudioTrack {
+        index,
+        id: Some(id),
+        codec: Some("ac4".into()),
+        sample_rate: Some(48000),
+        channels: Some(channels),
+        layout: Some(layout.into()),
+        language: Some(language.into()),
+        described: false,
+    }
+}
+
+/// The plan Cinema made for 103.1: HEVC copied, the English AC-4 track
+/// (PID 0x32, 12 channels) selected.
+fn atsc3_103_1_plan(audio_action: LiveTrackAction) -> LiveDeliveryPlan {
+    LiveDeliveryPlan {
+        source: LiveSourceFacts {
+            video_codec: Some("hevc".into()),
+            video_profile: Some("main10".into()),
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(10),
+            field_order: Some("progressive".into()),
+            audio_codec: Some("ac4".into()),
+            audio_sample_rate: Some(48000),
+            audio_channels: Some(12),
+            audio_layout: Some("7.1.4".into()),
+            audio_tracks: vec![
+                atsc3_103_1_track(0, 0x32, 12, "7.1.4", "eng"),
+                atsc3_103_1_track(1, 0x33, 2, "stereo", "spa"),
+            ],
+            ..LiveSourceFacts::default()
+        },
+        output: crate::live_tv_delivery::LiveDeliveryOutput {
+            container: "fmp4".into(),
+            video_codec: "hevc".into(),
+            audio_codec: "aac".into(),
+            width: 1920,
+            height: 1080,
+            bit_depth: Some(10),
+            frame_rate: None,
+            hdr: None,
+            audio_channels: 2,
+        },
+        video_action: LiveTrackAction::Copy,
+        audio_action,
+        audio_track: 0,
+        packaging: LivePackaging::Fmp4,
+        reasons: vec![crate::live_tv_delivery::LiveDeliveryReason {
+            code: "test_fixture".into(),
+            explanation: "the ATSC 3.0 103.1 plan".into(),
+        }],
+        deinterlace: false,
+        deinterlace_output: None,
+        max_bitrate_bps: None,
+    }
+}
+
+#[test]
+fn channel_layouts_with_three_parts_or_names_parse_to_their_channel_count() {
+    for (layout, channels) in [
+        ("mono", 1),
+        ("stereo", 2),
+        ("downmix", 2),
+        ("2.1", 3),
+        ("quad", 4),
+        ("5.1", 6),
+        ("hexagonal", 6),
+        ("7.1", 8),
+        ("5.1.2", 8),
+        ("octagonal", 8),
+        ("cube", 8),
+        ("5.1.4", 10),
+        ("7.1.4", 12),
+        ("7.2.3", 12),
+        ("hexadecagonal", 16),
+        ("9.1.6", 16),
+        ("22.2", 24),
+    ] {
+        assert_eq!(audio_layout_channels(layout), Some(channels), "{layout}");
+    }
+    for unknown in ["", "7", "7.1.x", "surround", "0.0", "200.200"] {
+        assert_eq!(audio_layout_channels(unknown), None, "{unknown}");
+    }
+    assert_eq!(
+        parse_source_audio("Stream #0:1[0x32](eng): Audio: ac4, 48000 Hz, 7.1.4, fltp"),
+        (Some(12), Some("7.1.4".to_owned()))
+    );
+    assert_eq!(
+        parse_source_audio("Stream #0:1: Audio: eac3, 48000 Hz, 5.1(side), fltp"),
+        (Some(6), Some("5.1".to_owned()))
+    );
+    assert_eq!(
+        parse_source_audio("Stream #0:1: Audio: pcm_s16le, 48000 Hz, quad(side), s16"),
+        (Some(4), Some("quad".to_owned()))
+    );
+    assert_eq!(
+        parse_source_audio(
+            "Stream #0:1: Audio: pcm_s16le, 48000 Hz, 6 channels (FL+FR+FC+LFE+BL+BR), s16"
+        ),
+        (Some(6), None)
+    );
+    assert_eq!(
+        parse_source_audio("Stream #0:1: Audio: ac4, 48000 Hz, 7.1.x, fltp"),
+        (None, None)
+    );
+}
+
+#[test]
+fn atsc3_input_description_reads_the_mapped_audio_track_only() {
+    let english = parse_live_source_format(ATSC3_103_1_BANNER, 0, LiveInputAudio::Pid(0x32))
+        .expect("103.1 input facts");
+    assert_eq!(english.video_width, Some(1920));
+    assert_eq!(english.video_height, Some(1080));
+    assert_eq!(english.audio_channels, Some(12));
+    assert_eq!(english.audio_layout.as_deref(), Some("7.1.4"));
+
+    let spanish = parse_live_source_format(ATSC3_103_1_BANNER, 0, LiveInputAudio::Pid(0x33))
+        .expect("103.1 input facts");
+    assert_eq!(spanish.audio_channels, Some(2));
+    // Ordinal addressing counts audio streams only, skipping the data stream.
+    let second = parse_live_source_format(ATSC3_103_1_BANNER, 0, LiveInputAudio::Ordinal(1))
+        .expect("103.1 input facts");
+    assert_eq!(second.audio_channels, Some(2));
+
+    // A mapped stream the description does not list is unknown.
+    let absent = parse_live_source_format(ATSC3_103_1_BANNER, 0, LiveInputAudio::Pid(0x99))
+        .expect("103.1 video facts");
+    assert_eq!(absent.audio_channels, None);
+    assert_eq!(absent.audio_layout, None);
+
+    // An unreadable layout on the mapped stream stays unknown: the next
+    // audio stream's stereo must not stand in for it. Before this fix the
+    // Spanish track's 2 channels were compared with the English plan's 12.
+    let unreadable = String::from_utf8_lossy(ATSC3_103_1_BANNER).replace(", 7.1.4,", ", 7.1.x,");
+    let unreadable = parse_live_source_format(unreadable.as_bytes(), 0, LiveInputAudio::Pid(0x32))
+        .expect("103.1 input facts");
+    assert_eq!(unreadable.audio_channels, None);
+
+    // The same holds for video: only the first video stream is read.
+    let banner = b"Input #0, mpegts, from 'pipe:0':
+  Stream #0:0[0x31]: Video: hevc (Main 10), yuv420p10le(tv, bt709)
+  Stream #0:1[0x41]: Video: h264 (High), yuv420p, 1280x720, 59.94 fps
+  Stream #0:2[0x32]: Audio: ac3, 48000 Hz, stereo, fltp
+Stream mapping:
+";
+    let video = parse_live_source_format(banner, 0, LiveInputAudio::Pid(0x32)).expect("facts");
+    assert_eq!((video.video_width, video.video_height), (None, None));
+    assert_eq!(video.audio_channels, Some(2));
+}
+
+#[test]
+fn atsc3_103_1_plan_is_not_contradicted_by_its_own_input() {
+    for action in [LiveTrackAction::Encode, LiveTrackAction::Copy] {
+        let plan = atsc3_103_1_plan(action);
+        let audio = LiveInputAudio::for_delivery(&plan);
+        assert_eq!(audio, LiveInputAudio::Pid(0x32));
+        let input =
+            parse_live_source_format(ATSC3_103_1_BANNER, 0, audio).expect("103.1 input facts");
+        assert_eq!(input_contradiction(&plan, &input), None, "{action:?}");
+    }
+    // A real disagreement on a copied track still refuses the start, and
+    // names what disagreed.
+    let plan = atsc3_103_1_plan(LiveTrackAction::Copy);
+    let input = parse_live_source_format(ATSC3_103_1_BANNER, 0, LiveInputAudio::Pid(0x33))
+        .expect("103.1 input facts");
+    let contradiction = input_contradiction(&plan, &input).expect("contradiction");
+    assert_eq!(
+        contradiction.to_string(),
+        "audio_channels planned 12, observed 2"
+    );
 }
