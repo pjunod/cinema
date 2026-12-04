@@ -1,7 +1,7 @@
 # The Rust gate's image, pool and parallelism
 
 **Status:** built · Added 2026-11-12 (PR #1550) · Owner: `Dockerfile.rust-gate`,
-`.github/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
+`.forgejo/workflows/rust-gate-image.yml`, `scripts/rust-gate-image`
 
 The main fast lane, the full CI workflow, and the effort compile lane
 use this image. Fresh Firecracker workers pull the digest from the fleet

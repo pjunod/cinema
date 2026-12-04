@@ -23,7 +23,7 @@ from validation.release_dockerfile import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ROOT / ".github/workflows/publish-release.yml"
+WORKFLOW = ROOT / ".forgejo/workflows/publish-release.yml"
 ELF_MACHINES = {
     "x86_64-unknown-linux-gnu": 62,
     "aarch64-unknown-linux-gnu": 183,
@@ -1070,7 +1070,7 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
 
     def test_normal_package_ci_reuses_media_base_and_legacy_publication_remains_supported(self):
         publication = WORKFLOW.read_text()
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci = (ROOT / ".forgejo/workflows/ci.yml").read_text()
         # The source recipe no longer contains these targets, so ordinary CI
         # must not try to export and reinstall an SDK before packaging it.
         self.assertNotIn("target: linux-dolby-package-export", ci)

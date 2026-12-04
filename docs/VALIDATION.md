@@ -63,24 +63,17 @@ pushes every ref, verbatim, to the public GitHub mirror (`pjunod/cinema`);
 GitHub does not send source, credentials, or jobs back into the local
 pipeline.
 
-**The mirror carries every workflow file, so no lab runner may ever be
-registered to it.** A mirror cannot filter paths, and Forgejo's
-`workflow-shadow-guard` requires that Forgejo execute the reviewed
-`.github/workflows` tree (a `.forgejo/workflows` directory is refused), so the
-files cannot live somewhere GitHub ignores. On GitHub a pull request from a
-fork runs the workflow file *in the pull request*, so a guard inside a file is
-never a boundary against outside code; only the absence of a self-hosted
-runner on the mirror is. That rule is operational and no test can see it:
-re-registering a runner on `pjunod/cinema` reopens the hole. As defence in
-depth every job of every Forgejo workflow starts with
-`github.server_url != 'https://github.com'`, so a new or renamed workflow does
-not arrive on GitHub willing to start a job
-(`test_every_forgejo_job_is_skipped_on_the_public_github_mirror`), and the
-three GitHub-run workflows carry the opposite gate.
+Forgejo discovers CI, mobile beta, and internal publication workflows in
+`.forgejo/workflows/`. GitHub discovers the public release, its reusable
+macOS qualification, and the public runtime publisher in `.github/workflows/`.
+The mirror still carries the entire repository. Keep the Forgejo job-level
+server conditions for old refs that use the shared workflow directory.
 
-The workflow files remain under `.github/workflows/` because Forgejo uses that
-directory when `.forgejo/workflows/` is absent. There is deliberately one
-workflow source rather than a local copy and a mirror copy that can drift.
+The server-side `workflow-shadow-guard` protects the effective workflow tree
+outside the pushed repository. Preserve the existing reviewed workflow paths
+when changing the guard or CI Fleet's exact-path trust policies. The public
+mirror must remain isolated from trusted Forgejo runners because a public GitHub
+pull request can supply its own workflow and change its job conditions.
 First-party actions are qualified to `data.forgejo.org`; third-party actions
 use explicit upstream URLs so resolution never depends on an instance default.
 
@@ -234,7 +227,7 @@ affect their contracts. Ready pull requests run the unit suite in the fast Rust
 lane. After the current-head and base gate passes, it publishes the PR gate
 badge; the PR lint badge updates when that PR also ran the Rust lane. Coverage
 comes from an explicitly enrolled full Forgejo promotion. Set
-`measure_coverage=true` when dispatching [ci.yml](../.github/workflows/ci.yml)
+`measure_coverage=true` when dispatching [ci.yml](../.forgejo/workflows/ci.yml)
 on the promotion head with its PR, head and base fields. The bounded coverage
 job replaces the usual workspace unit invocation and VOD restart tests in
 that run and covers the ignored sharing and remaining augmented suites. The
@@ -244,7 +237,7 @@ reports. Formatting, Clippy, doctests and ordinary requested PR tests keep
 their normal build flags.
 
 The coverage job retains its line report and receipt as Forgejo artifacts.
-After merge, [coverage.yml](../.github/workflows/coverage.yml) checks the
+After merge, [coverage.yml](../.forgejo/workflows/coverage.yml) checks the
 qualification run, the artifact's originating job and the landed Git tree.
 Only a complete matching report updates Forgejo's dated badge. Both READMEs
 use the mirrored GitHub SVG. A merge without matching evidence keeps the

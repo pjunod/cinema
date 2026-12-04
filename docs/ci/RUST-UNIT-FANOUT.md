@@ -3,7 +3,7 @@
 **Status:** open — Rust built; Android JVM and Apple unit stages planned (§9) ·
 **Decision:** Paul, 2026-11-12 ("all I care about is the code getting the
 relevant unit tests run on it") · **Workflow:**
-[`rust-units.yml`](../../.github/workflows/rust-units.yml) ·
+[`rust-units.yml`](../../.forgejo/workflows/rust-units.yml) ·
 **Code:** [`validation/rust_units.py`](../../validation/rust_units.py) ·
 **Inputs:** [`validation/rust-unit-inputs.toml`](../../validation/rust-unit-inputs.toml)
 
