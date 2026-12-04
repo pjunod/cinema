@@ -113,7 +113,7 @@ pub(crate) struct Facts {
     pub text_engine: bool,
     /// Free bytes under the model store.
     pub free_disk_bytes: Option<u64>,
-    /// This node's memory ([`crate::node_memory::node_memory_bytes`]).
+    /// This node's memory ([`plurx_core::resource_limits::node_memory_bytes`]).
     pub memory_bytes: Option<u64>,
     pub may_execute_speech: bool,
     pub may_execute_text: bool,
@@ -131,7 +131,7 @@ impl Facts {
             speech_engine,
             text_engine: cfg!(unix),
             free_disk_bytes: free_disk_bytes(&state.subtitle_models.root).await,
-            memory_bytes: crate::node_memory::node_memory_bytes(),
+            memory_bytes: plurx_core::resource_limits::node_memory_bytes(),
             may_execute_speech: authority
                 .may_execute_job(JobKind::SubtitleModelOperation)
                 .await,

@@ -1993,6 +1993,8 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
         video,
         audio,
         audio_sinks,
+        hls_audio_sample_entries,
+        hls_audio_sinks,
         containers,
         transports,
         progressive_hevc_sample_entries,
@@ -2019,6 +2021,7 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
     if let Some(display) = display {
         let plurx_core::playback::caps::DisplayCaps {
             hdr: _,
+            hdr10plus: _,
             dolby_vision: _,
             max_nits: _,
             peak_source: _,
@@ -2045,17 +2048,20 @@ pub(crate) fn selected_finite_device_caps_heap_bytes(
     }
     bytes = bytes
         .checked_add(requested_string_vec_bytes(audio)?)?
-        .checked_add(requested_vec_bytes(audio_sinks)?)?;
-    for sink in audio_sinks {
-        let plurx_core::playback::AudioSink {
-            codec,
-            max_channels: _,
-            passthrough: _,
-            sample_rates_hz,
-        } = sink;
-        bytes = bytes
-            .checked_add(codec.capacity())?
-            .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        .checked_add(requested_string_vec_bytes(hls_audio_sample_entries)?)?;
+    for sinks in [audio_sinks, hls_audio_sinks] {
+        bytes = bytes.checked_add(requested_vec_bytes(sinks)?)?;
+        for sink in sinks {
+            let plurx_core::playback::AudioSink {
+                codec,
+                max_channels: _,
+                passthrough: _,
+                sample_rates_hz,
+            } = sink;
+            bytes = bytes
+                .checked_add(codec.capacity())?
+                .checked_add(requested_vec_bytes(sample_rates_hz)?)?;
+        }
     }
     for values in [containers, transports, subtitle_overlays] {
         bytes = bytes.checked_add(requested_string_vec_bytes(values)?)?;
@@ -2418,6 +2424,15 @@ pub(crate) struct RemoteStartResponse {
     /// to the owner's effective-processing report for the indicator.
     #[serde(skip)]
     pub processed_fel: Option<bool>,
+    /// Whether the encoding carries the source's HDR10+ messages. Local to
+    /// the node that holds the encoding, like `processed_fel`; `None` at an
+    /// ingress for a remote owner, which then shows no HDR10+ row for a
+    /// re-encode rather than a guessed one.
+    #[serde(skip)]
+    pub hdr10plus_carried: Option<bool>,
+    /// Whether that HDR10+ is generated; local like `hdr10plus_carried`.
+    #[serde(skip)]
+    pub hdr10plus_generated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_output: Option<crate::transcode::RetainedOutputFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3129,6 +3144,8 @@ impl From<StartInfo> for RemoteStartResponse {
             rolling_hls_layout: info.rolling_hls_layout,
             processed_dv_profile: info.processed_dv_profile,
             processed_fel: info.processed_fel,
+            hdr10plus_carried: Some(info.hdr10plus_carried),
+            hdr10plus_generated: Some(info.hdr10plus_generated),
             retained_output: info.retained_output,
             audio_delivery: info.audio_delivery,
             session_id: info.session_id,

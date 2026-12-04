@@ -731,6 +731,98 @@ impl VodServe {
         })
     }
 
+    /// Check a half-open film interval against the exact private scalar VOD
+    /// attachment. This is a snapshot of locally readable output. Durable
+    /// activation and client buffering are separate steps owned by the caller.
+    pub(crate) async fn prepared_interval_is_ready(
+        &self,
+        session_id: &str,
+        owner: &ResponseOwner,
+        incarnation: &str,
+        interval_ms: std::ops::Range<i64>,
+    ) -> bool {
+        if interval_ms.start < 0
+            || interval_ms.is_empty()
+            || !owner.is_scalar_playlist()
+            || owner.retained_output.is_some()
+        {
+            return false;
+        }
+        let Some(rendition) = owner.rendition.as_ref() else {
+            return false;
+        };
+        let Some(_attachment) = self
+            .lock_preparation_owner(session_id, owner, incarnation)
+            .await
+        else {
+            return false;
+        };
+        let delivery = {
+            let sessions = self.shared.sessions.lock().await;
+            let Some(session) = sessions.get(session_id).filter(|session| {
+                session
+                    .live_rendition()
+                    .is_some_and(|current| Arc::ptr_eq(current, rendition))
+            }) else {
+                return false;
+            };
+            Arc::clone(&session.delivery)
+        };
+        let first = media_entry_containing_ms(&rendition.plan, interval_ms.start);
+        let to_tick_product = |ms: i64| (ms as u128) * u128::from(rendition.plan.timescale);
+        let mut covered_through = to_tick_product(interval_ms.start);
+        let required_end = to_tick_product(interval_ms.end);
+        #[cfg(unix)]
+        let finite_init = match rendition.dir.finite_output() {
+            Some(output) => {
+                let len = output
+                    .file_len(plurx_core::adaptive_resources::runtime::finite_vod::FiniteFile::Init)
+                    .await;
+                Some(
+                    len.is_ok_and(|len| len.is_some_and(|len| len > 0))
+                        && rendition.identity.lock().await.identity.is_some(),
+                )
+            }
+            None => None,
+        };
+        #[cfg(not(unix))]
+        let finite_init: Option<bool> = None;
+        let init_ready = match finite_init {
+            Some(ready) => ready,
+            None => match tokio::fs::File::open(rendition.dir.path().join(INIT_NAME)).await {
+                Ok(file) => file
+                    .metadata()
+                    .await
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0),
+                Err(_) => false,
+            },
+        };
+        if !init_ready {
+            return false;
+        }
+        for index in first..rendition.plan.len() as u32 {
+            let Some(entry) = rendition.plan.entry(index) else {
+                return false;
+            };
+            let start = u128::from(entry.start_ticks) * 1_000;
+            let end = u128::from(entry.end_ticks()) * 1_000;
+            if start > covered_through
+                || end <= covered_through
+                || !self
+                    .open_materialized(rendition, index, &delivery)
+                    .await
+                    .is_ok_and(|segment| segment.is_some_and(|segment| segment.len > 0))
+            {
+                return false;
+            }
+            covered_through = end;
+            if covered_through >= required_end {
+                return true;
+            }
+        }
+        false
+    }
+
     /// VOD-native health for the web diagnostics. Like the live session
     /// status read, this does not touch the session TTL: looking at a panel is
     /// not an authorized media GET and must not keep an abandoned handle alive.

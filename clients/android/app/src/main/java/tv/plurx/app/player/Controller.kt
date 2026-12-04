@@ -73,6 +73,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import tv.plurx.app.data.PlaybackFileContext
 import tv.plurx.app.data.Caps
 import tv.plurx.app.data.HlsStart
@@ -736,6 +737,9 @@ class Controller internal constructor(
     var enhancement: tv.plurx.app.data.PlaybackEnhancement?
         get() = baseEnhancement?.explainingSkip(processingSkip, effectiveProcessingGeneration)
         private set(value) { baseEnhancement = value; processingSkip = null }
+    /** This session's HDR10+ metadata row; null for any other title, and between sessions. */
+    var hdr10plus: tv.plurx.app.data.Hdr10PlusTexts? by mutableStateOf(null)
+        private set
 
     var deliveredRange: String? by mutableStateOf(plan.deliveredDynamicRange)
         private set
@@ -2424,6 +2428,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         if (!playbackControlBootstrapFence.isActive()) return
         playbackTelemetry.cancelPending()
         playbackControlBootstrapFence.release()
@@ -3434,6 +3439,7 @@ class Controller internal constructor(
         // Both halves, for the same reason they are adopted together.
         effectiveProcessing = null
         effectiveProcessingGeneration = null
+        hdr10plus = null
         enhancement = if (restoreDirectEnhancement) {
             directPlaybackEnhancement(plan.mode, plan.deliveredDynamicRange, plan.enhancement)
         } else null
@@ -3640,6 +3646,7 @@ class Controller internal constructor(
         // not consider controllable; a processed delivery's badges stay hidden
         // there anyway because no effective-processing report can arrive.
         enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(hls.enhancement)
+        hdr10plus = tv.plurx.app.data.Hdr10PlusTexts.fromJson(hls.hdr10plus)
         val bootstrap = hls.control
         if (bootstrap == null || !bootstrap.isValid) {
             return
@@ -3725,6 +3732,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         playbackControlBootstrapFence.invalidate()
         pendingPreparedControlHandoff = null
         pendingPreparedControlPlayer = null
@@ -4978,6 +4986,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = null
+        hdr10plus = null
         playbackTelemetry.cancelPending()
         val attached = mediaMutationEpoch
         if (refusal != null && refusal.source == SurfaceSources.MEDIA_OWNER_LOST_410) {
@@ -5382,6 +5391,7 @@ class Controller internal constructor(
         val deliveredRange: String?,
         val deliveredDolbyVisionProfile: Int?,
         val enhancement: tv.plurx.app.data.PlaybackEnhancement?,
+        val hdr10plus: tv.plurx.app.data.Hdr10PlusTexts?,
         val encoder: String?,
         val sessionStatus: PlaybackSessionStatus?,
         val sessionStatusObservedAtMs: Long?,
@@ -5557,7 +5567,20 @@ class Controller internal constructor(
         preparedOrigin = built.progressiveMediaOrigin
         val successorListener = object : Player.Listener {
             override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+                val unresolved = preparedAcquisition == null
                 resolvePreparedAcquisition(built.player, action)
+                if (unresolved && preparedAcquisition?.kind == PreparedAcquisitionKind.Hint &&
+                    shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)) {
+                    scope.launch {
+                        // Run outside Media3's listener dispatch. The owner may
+                        // have changed while the seek was queued.
+                        yield()
+                        if (currentPreparedTimelineOwner(built.player, action) != null &&
+                            shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)) {
+                            parkPreparedSuccessor(built.player, action)
+                        }
+                    }
+                }
                 autoStagedObservation?.takeIf { it.player === built.player }?.let(::captureAutoStagedVodPlaylist)
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -5695,23 +5718,38 @@ class Controller internal constructor(
             abandonPreparedReplacement(failed = true, reason = PreparedFailureReason.READINESS_OVERLAP)
             return
         }
-        preparedLedger.action?.let { resolvePreparedAcquisition(successor, it) }
-        if (preparedAcquisition == null || successor.playbackState != Player.STATE_READY) return
-        // Tracks known is what separates "playable" from "prepared": a player
-        // at STATE_READY with no published tracks has nothing to switch to.
-        if (successor.currentTracks.groups.isEmpty()) return
-        publishAcknowledgement(preparedLedger.metadataReady())
-        val originMs = preparedLedger.action?.mediaOriginMs ?: return
-        if (rendezvous != null) return
-        // From here the rendezvous owns this preparation. This tick keeps the
-        // readiness bound and the terminal failures; it is far too coarse for
-        // anything measured against a 250 ms window.
-        val hold = RendezvousHold(floorFilmMs = preparedAcquisition?.floorFilmMs ?: originMs)
+        val action = preparedLedger.action ?: return
+        resolvePreparedAcquisition(successor, action)
+        parkPreparedSuccessor(successor, action)
+    }
+
+    private fun parkPreparedSuccessor(successor: ExoPlayer, action: ControlAction) {
+        val originMs = action.mediaOriginMs ?: return
+        val acquisition = preparedAcquisition ?: return
+        if (rendezvous != null || monotonicNowMs() - preparedStartedAtMs >= PREPARED_OVERLAP_BOUND_MS) return
+        val optionalEnhancement = shouldWaitForPreparedRetryRunway(action, autoPreparing, directedChange)
+        val privateVod = optionalEnhancement && acquisition.kind == PreparedAcquisitionKind.Hint
+        if (privateVod && currentPreparedTimelineOwner(successor, action) == null) return
+        // The owned VOD manifest names a verified entry. Seek to the first
+        // meeting point while Media3 is loading, before it spends its byte
+        // budget on the entry behind the incumbent. Wait for real tracks,
+        // runway and a decoded frame at the meeting point before committing.
+        if (!privateVod && !acknowledgePreparedMetadata(successor)) return
+        // From here the rendezvous owns the sub-frame observation cadence.
+        val hold = RendezvousHold(floorFilmMs = acquisition.floorFilmMs)
         rendezvous = hold
         // The incumbent is *not* touched here, and that is the change. It keeps
         // playing all the way to the meeting point.
-        parkSuccessor(hold.park(monotonicNowMs(), realPosition(), player.playbackParameters.speed.toDouble()), originMs, successor)
-        beginRendezvous(hold, originMs)
+        val lead = if (privateVod) PROCESSED_VOD_INITIAL_LEAD_MS else RENDEZVOUS_LEAD_MS
+        parkSuccessor(hold.park(monotonicNowMs(), realPosition(),
+            player.playbackParameters.speed.toDouble(), initialLeadMs = lead), originMs, successor)
+        beginRendezvous(hold, originMs, optionalEnhancement)
+    }
+
+    private fun acknowledgePreparedMetadata(successor: ExoPlayer): Boolean {
+        if (successor.playbackState != Player.STATE_READY || successor.currentTracks.groups.isEmpty()) return false
+        publishAcknowledgement(preparedLedger.metadataReady())
+        return true
     }
 
     /** Native seek settlement is separate from the later three-second runway proof. */
@@ -5760,9 +5798,10 @@ class Controller internal constructor(
      * rendezvous does not move, the successor stays parked on it, and the wait
      * resumes from wherever the playhead is when play does.
      */
-    private fun beginRendezvous(hold: RendezvousHold, originMs: Long) {
+    private fun beginRendezvous(hold: RendezvousHold, originMs: Long, optionalEnhancement: Boolean) {
         rendezvousJob?.cancel()
         rendezvousJob = scope.launch {
+            var nextPollDelayMs: Long? = null
             while (true) {
                 if (rendezvous !== hold) return@launch
                 val successor = preparedPlayer ?: return@launch
@@ -5775,7 +5814,9 @@ class Controller internal constructor(
                 preparedLedger.action?.let { notePreparedSeekReady(successor, it) }
                 if (!hold.isReady) {
                     delay(RENDEZVOUS_READY_POLL_MS)
+                    if (rendezvous !== hold || preparedPlayer !== successor || !preparedLedger.isLive) return@launch
                     val target = hold.rendezvousFilmMs ?: return@launch
+                    if (!acknowledgePreparedMetadata(successor)) continue
                     // Two separate requirements, both measured at the
                     // rendezvous rather than at the moving playhead: the seek
                     // has landed there, and there is contiguous runway through
@@ -5796,7 +5837,10 @@ class Controller internal constructor(
                     publishAcknowledgement(preparedLedger.bufferReady(bufferedThrough))
                     continue
                 }
-                delay(hold.delayMs(realPosition(), player.playbackParameters.speed.toDouble()))
+                val pollDelayMs = nextPollDelayMs
+                    ?: hold.delayMs(realPosition(), player.playbackParameters.speed.toDouble())
+                nextPollDelayMs = null
+                delay(pollDelayMs)
                 if (rendezvous !== hold || preparedPlayer !== successor) return@launch
                 if (!preparedLedger.isLive) return@launch
                 val step = hold.fire(
@@ -5807,6 +5851,9 @@ class Controller internal constructor(
                     speed = player.playbackParameters.speed.toDouble(),
                     alignmentWindowMs = preparedVideoSurfaces?.alignmentWindowMs(successor)
                         ?: PREPARED_ALIGNMENT_SLACK_MS.toDouble(),
+                    bufferedThroughForRetryMs = if (optionalEnhancement) {
+                        successorFilmPositionMs(originMs, successor.bufferedPosition)
+                    } else null,
                 )
                 when (step) {
                     is RendezvousHold.Step.Commit -> {
@@ -5820,9 +5867,9 @@ class Controller internal constructor(
                         // the preparation without a rendezvous coroutine.
                         delay(8)
                     }
-                    // Short of the meeting point — still on its way, or paused.
-                    // The loop recomputes the delay from the new reading.
-                    is RendezvousHold.Step.Wait -> Unit
+                    // Either the incumbent is short of the meeting point or
+                    // the optional successor still needs media for the retry.
+                    is RendezvousHold.Step.Wait -> nextPollDelayMs = step.delayMs
                     // Past it: a seek that outran its lead, a forward seek, or a
                     // rate above one. Pick a later point, park again, and wait
                     // for it to land there.
@@ -5977,6 +6024,7 @@ class Controller internal constructor(
             deliveredRange = deliveredRange,
             deliveredDolbyVisionProfile = deliveredDolbyVisionProfile,
             enhancement = enhancement,
+            hdr10plus = hdr10plus,
             encoder = encoder,
             sessionStatus = sessionStatus,
             sessionStatusObservedAtMs = sessionStatusObservedAtMs,
@@ -6055,6 +6103,8 @@ class Controller internal constructor(
             // null when the server sent none. Still gated by `shown`, so a
             // processed delivery's pills wait for a current report.
             enhancement = tv.plurx.app.data.PlaybackEnhancement.fromJson(action.enhancement)
+            // A prepare action carries no HDR10+ row; the predecessor's is not this one's.
+            hdr10plus = null
             deliveredRange = it.range
             deliveredDolbyVisionProfile = it.dolbyVisionProfile
         }
@@ -6212,6 +6262,7 @@ class Controller internal constructor(
         effectiveProcessing = null
         effectiveProcessingGeneration = null
         enhancement = predecessor.enhancement
+        hdr10plus = predecessor.hdr10plus
         deliveredRange = predecessor.deliveredRange
         deliveredDolbyVisionProfile = predecessor.deliveredDolbyVisionProfile
         encoder = predecessor.encoder

@@ -45,6 +45,7 @@ pub(super) struct ActivePreparedSuccessor {
     pub(super) preparation: plurx_core::domain::MediaSessionPreparation,
     pub(super) purpose: PreparationPurpose,
     pub(super) deferred_fel: bool,
+    pub(super) verified_fel_upgrade: bool,
     pub(super) owner_epoch: i64,
     // Issued only after local retained-output seal and successful prime.
     cached_recovery_owner: Option<CachedRecoveryOwner>,
@@ -455,6 +456,7 @@ pub(super) fn register_test_preparation(
         preparation,
         purpose,
         deferred_fel: false,
+        verified_fel_upgrade: false,
         owner_epoch: 1,
         cached_recovery_owner: None,
         cached_accepted_wait: None,
@@ -565,9 +567,16 @@ impl ActivePreparedSuccessor {
     /// The actor must independently complete Prime and activate this slot
     /// before it can announce the peer or accept a viewer commit.
     pub(super) fn matches_deferred_fel_stage(&self, route: &MediaSessionRoute) -> bool {
+        self.deferred_fel && self.matches_staged_route(route)
+    }
+
+    pub(super) fn matches_verified_fel_upgrade(&self, route: &MediaSessionRoute) -> bool {
+        self.verified_fel_upgrade && self.matches_staged_route(route)
+    }
+
+    fn matches_staged_route(&self, route: &MediaSessionRoute) -> bool {
         let preparation = &self.preparation;
-        self.deferred_fel
-            && !self.cancelled.is_cancelled()
+        !self.cancelled.is_cancelled()
             && preparation.deadline_ms > unix_ms()
             && preparation.incarnation_id == route.incarnation_id
             && preparation.session_id == route.session_id
@@ -1344,6 +1353,36 @@ pub(super) struct PreparationCandidateInputs {
     pub(super) accepted_film_time_ms: i64,
 }
 
+/// Refresh only ordinary decoder evidence, preserving the selected muxed
+/// decoder from the accepted full caps on a same-track successor.
+pub(super) fn retain_prepared_audio_caps(
+    caps: &mut plurx_core::playback::DeviceCaps,
+    predecessor: &crate::transcode::SessionRequest,
+    claim: &plurx_core::playback::audio::AudioClaim,
+    audio_index: Option<i64>,
+    audio_offset_ms: i64,
+) {
+    let muxed_decoder = (claim.muxed_copy.is_some()
+        && !predecessor.split_audio
+        && audio_index == predecessor.audio_index
+        && audio_offset_ms == predecessor.audio_offset_ms)
+        .then(|| {
+            predecessor
+                .audio_delivery
+                .as_ref()
+                .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        })
+        .flatten()
+        .filter(|codec| {
+            caps.audio
+                .iter()
+                .any(|n| n.trim().eq_ignore_ascii_case(codec))
+        });
+    caps.audio = claim.decoders.clone();
+    caps.audio.extend(muxed_decoder.map(str::to_owned));
+    caps.audio_sinks = claim.sinks.clone();
+}
+
 /// Re-run the same capability-aware planning used by ordinary create.
 ///
 /// A prepared successor is a new playable recipe, not an edit to the current
@@ -1357,18 +1396,31 @@ pub(super) fn preserve_prepared_audio(
     candidate: &mut crate::transcode::SessionRequest,
     source: &MediaFile,
 ) -> Result<(), ApiError> {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioRoute};
+    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioClaim, AudioRoute};
     // Preserve the negotiated transport across a finite VOD successor.
     candidate.split_audio = predecessor.split_audio;
     candidate.prepare_vod_copy_layout();
-    let same_track_and_route = candidate.audio_index == predecessor.audio_index
-        && candidate.audio_claim == predecessor.audio_claim
-        && candidate.audio_offset_ms == predecessor.audio_offset_ms;
     let full_encode = matches!(
         candidate.kind,
         crate::transcode::SessionKind::Transcode { .. }
     ) && candidate.presentation == crate::transcode::Presentation::Vod;
-    if same_track_and_route && !full_encode {
+    let keeps_muxed_copy = matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. })
+        && !candidate.split_audio;
+    if !keeps_muxed_copy {
+        candidate.audio_claim = candidate
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+    }
+    let same_track_and_route = candidate.audio_index == predecessor.audio_index
+        && candidate.audio_claim == predecessor.audio_claim
+        && candidate.audio_offset_ms == predecessor.audio_offset_ms;
+    let predecessor_muxed_copy = predecessor
+        .audio_delivery
+        .as_ref()
+        .and_then(plurx_core::playback::audio::AudioDelivery::muxed_fmp4_copy_codec)
+        .is_some();
+    if same_track_and_route && !full_encode && (!predecessor_muxed_copy || keeps_muxed_copy) {
         candidate.audio_delivery = predecessor.audio_delivery.clone();
     } else if let Some(claim) = &candidate.audio_claim {
         let selected = candidate
@@ -1385,6 +1437,8 @@ pub(super) fn preserve_prepared_audio(
             &claim.profile(),
             if full_encode {
                 AudioRoute::EncodedVod
+            } else if keeps_muxed_copy {
+                claim.muxed_copy_route()
             } else if matches!(candidate.kind, crate::transcode::SessionKind::Copy { .. }) {
                 AudioRoute::Progressive
             } else {
@@ -1682,8 +1736,13 @@ async fn plan_preparation_with_candidate(
             .as_mut()
             .filter(|caps| caps.v == plurx_core::playback::DeviceCaps::VERSION && !caps.is_empty())
         {
-            caps.audio = claim.decoders.clone();
-            caps.audio_sinks = claim.sinks.clone();
+            retain_prepared_audio_caps(
+                caps,
+                &predecessor.request,
+                claim,
+                selection.audio_track,
+                selection.audio_offset_ms,
+            );
         }
     }
     let planning_caps = planning_caps.as_ref();
@@ -2816,6 +2875,7 @@ pub(super) enum PreparationStageRefusal {
     ReservationSettlementDeadline,
     PrimeFailed,
     PrimeNotReady,
+    AndroidFelRunwayUnavailable,
     ActivationRefused,
     ActivationError,
     ActivationTaskClosed,
@@ -2860,6 +2920,7 @@ impl PreparationStageOutcome {
 pub(super) struct StagedProcessingDelivery {
     pub(super) dolby_vision_profile: Option<u8>,
     pub(super) fel: Option<bool>,
+    pub(super) may_wait_for_private_runway: bool,
 }
 
 /// [`stage_prepared_successor_with_prime`] under identities the caller minted.
@@ -3272,7 +3333,25 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
     } else {
         playlist_url
     };
+    // A staged copy keeps the file's HDR10+; a staged re-encode's encoding is
+    // not built yet, so whether it carries it is unknown and it has no row.
+    let hdr10plus = grade.and_then(|grade| {
+        super::create::session_hdr10plus_rows(
+            Some(source),
+            &staged_request.kind,
+            grade,
+            None,
+            None,
+            staged_request
+                .candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref())
+                .and_then(|caps| caps.display.as_ref())
+                .and_then(|display| display.hdr10plus),
+        )
+    });
     let response = StartResponse {
+        hdr10plus,
         processed_upgrade: None,
         enhancement,
         effective_processing: None,
@@ -3530,6 +3609,9 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
             preparation: preparation.clone(),
             purpose,
             deferred_fel: deferred_fel.is_some(),
+            verified_fel_upgrade: processing.is_some_and(|delivery| {
+                delivery.fel == Some(true) && delivery.dolby_vision_profile == Some(8)
+            }),
             owner_epoch: successor_owner_epoch,
             cached_recovery_owner: None,
             cached_accepted_wait: None,
@@ -3693,6 +3775,51 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                 session_id,
                 PreparationStageRefusal::PrimeNotReady,
             );
+        }
+        if successor_owner == state.node_id
+            && single_variant
+            && processing.is_some_and(|delivery| delivery.may_wait_for_private_runway)
+        {
+            let runway = async {
+                loop {
+                    if let Some(viewer_ms) = state
+                        .transcode
+                        .session_playhead_estimate_ms(session_id)
+                        .await
+                    {
+                        if viewer_ms
+                            > resume_ms.saturating_add(
+                                super::processed_upgrade::SUCCESSOR_MAX_HEAD_START_MS,
+                            )
+                        {
+                            return false;
+                        }
+                        if let Some(interval) = super::processed_upgrade::android_fel_offer_interval(
+                            viewer_ms, resume_ms,
+                        ) {
+                            if state
+                                .transcode
+                                .prepared_vod_interval_is_ready(&preparation, interval)
+                                .await
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            let ready = tokio::select! {
+                biased;
+                () = active.cancelled.cancelled() => return PreparationStageOutcome::cancelled(session_id, PreparationStageCancellation::PrimeReadiness),
+                ready = tokio::time::timeout_at(prime_deadline.into(), runway) => ready.unwrap_or(false),
+            };
+            if !ready {
+                return PreparationStageOutcome::refused(
+                    session_id,
+                    PreparationStageRefusal::AndroidFelRunwayUnavailable,
+                );
+            }
         }
         if let PreparationPurpose::PlannedRelocation(fence) = purpose {
             if !state.cluster.operations().outage_is_current(fence).await {

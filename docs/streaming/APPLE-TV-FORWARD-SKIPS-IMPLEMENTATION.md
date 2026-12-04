@@ -496,7 +496,7 @@ permission to split it into a multi-task project.
 The correction at the top of
 [DEVELOPMENT_PIPELINE.md](../DEVELOPMENT_PIPELINE.md) supersedes that document's
 older automatic full-promotion instructions. The checked-in
-[main-fast-lane.yml](../../.github/workflows/main-fast-lane.yml) confirms:
+[main-fast-lane.yml](../../.forgejo/workflows/main-fast-lane.yml) confirms:
 
 1. Compile locally and obtain the old-fails/new-passes focused evidence.
 2. Open a draft PR. Draft PRs allocate no lane jobs.

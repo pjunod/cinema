@@ -654,6 +654,31 @@ impl UpgradeRun {
         }
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    fn finish_native_splice(
+        &self,
+        result: Result<bool, String>,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> &'static str {
+        // Native splice winds down and returns whether it published anything.
+        // Losing only the preparation slot must leave an active incumbent able
+        // to try again, even if it already received some enhanced segments.
+        if cancellation.is_cancelled() {
+            return "cancelled";
+        }
+        match result {
+            Ok(true) => "native_splice_staged",
+            Ok(false) => {
+                self.skipped("the native stream could not publish a verified FEL segment");
+                "declined"
+            }
+            Err(reason) => {
+                self.skipped(&reason);
+                "declined"
+            }
+        }
+    }
+
     /// Put the upgrade back to wait for the session's next rendering exchange,
     /// if the entry is still this run's.
     fn wait_again(&self, intent: Box<UpgradeIntent>) {
@@ -888,6 +913,10 @@ pub(super) fn finish_upgrade_run(
     if run.displaced(outcome) {
         outcome = "displaced";
         run.wait_again(intent);
+    } else if outcome == "not_applicable" {
+        // Report the end of this trial while its claim still owns the exact
+        // session. A moved or cancelled claim cannot publish a refusal.
+        run.skipped("the current play did not produce an eligible enhancement stream");
     }
     crate::playback_control::record_processed_upgrade(outcome);
     drop(run);
@@ -1020,7 +1049,20 @@ pub(in crate::http) fn projected_processed_candidate(
 /// its overlap's commit lead (`PreparedCommitRendezvous.planLoaded`, at most
 /// 8 s and less as priming spends the overlap), and Android within its 12 s
 /// overlap bound. Four seconds at staging leaves both room after priming.
-const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
+pub(super) const SUCCESSOR_MAX_HEAD_START_MS: i64 = 4_000;
+
+/// Delay the offer until the private Android rendition covers acquisition
+/// and a full switch runway. Keep the floor from the exact trial so the
+/// worker fills a fixed interval even before the viewer is close to it.
+pub(super) fn android_fel_offer_interval(
+    viewer_ms: i64,
+    floor_ms: i64,
+) -> Option<std::ops::Range<i64>> {
+    const ANDROID_SWITCH_RUNWAY_MS: i64 = 3_000;
+    let target = viewer_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS);
+    (floor_ms <= target && viewer_ms <= floor_ms.saturating_add(SUCCESSOR_MAX_HEAD_START_MS))
+        .then(|| floor_ms..target.saturating_add(ANDROID_SWITCH_RUNWAY_MS))
+}
 
 /// A future prepared entry is met at its actual start. If it is still too
 /// far ahead, schedule staging later, before the client's overlap starts;
@@ -1174,14 +1216,23 @@ where
     let Ok(predecessor) = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json) else {
         return "not_applicable";
     };
-    if state
+    let Some(gate) = state
         .transcode
         .session_preparation_gate(&intent.session_id)
         .await
-        .is_none()
-    {
+    else {
         return "not_applicable";
-    }
+    };
+    let platform = tokio::time::timeout(
+        super::preparation::PREPARATION_STORE_BUDGET,
+        gate.accepted_client_platform(route.incarnation_id.clone(), route.owner_epoch),
+    )
+    .await
+    .ok()
+    .flatten();
+    let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
+        && intent.request.presentation == crate::transcode::Presentation::Vod
+        && state.hls_route_hooks.get().primes_prepared_successor();
     let Ok(Some(source)) = state.store.get_file(intent.request.file_id).await else {
         return "not_applicable";
     };
@@ -1238,10 +1289,24 @@ where
     let trial_budget_ms =
         i64::try_from(crate::transcode::PROCESSED_UPGRADE_TRIAL_BUDGET.as_millis())
             .unwrap_or(i64::MAX);
+    // The Android client starts its decoder overlap on the offer. Start
+    // rendering a future entry early, while it is still ineligible to offer.
+    let known_fel = android_vod
+        && super::create::session_title_scan(state, Some(&source))
+            .await
+            .is_some_and(|title| {
+                title.el_kind == Some(plurx_core::scan::dv_title::TitleElKind::Fel)
+            });
+    let prime_lead = if known_fel {
+        SUCCESSOR_MAX_HEAD_START_MS
+    } else {
+        0
+    };
     let verified_ms = bounded_film_ms(
         viewer_film_time_ms(state, intent, run)
             .await
-            .saturating_add(trial_budget_ms),
+            .saturating_add(trial_budget_ms)
+            .saturating_add(prime_lead),
         source.duration_ms,
     );
     #[cfg(target_os = "linux")]
@@ -1431,50 +1496,61 @@ where
                 return "admission_refused";
             }
         }
-        return match state
+        let cancellation = pending.cancellation_token();
+        let result = state
             .transcode
             .run_native_fel_splice(
                 &intent.session_id,
                 &intent.incarnation_id,
                 &source,
                 &root,
-                pending.cancellation_token(),
+                cancellation.clone(),
             )
-            .await
-        {
-            Ok(true) => "native_splice_staged",
-            Ok(false) => "declined",
-            Err(reason) => {
-                run.skipped(&reason);
-                "declined"
+            .await;
+        let outcome = run.finish_native_splice(result, &cancellation);
+        tracing::info!(target: "plurxd::http::hls", %session, outcome,
+            "native FEL splice settled");
+        return outcome;
+    }
+    // A suspended incumbent has only the runway its permit claim preserves.
+    // Its bounded hand-back path cannot wait for the larger private prime.
+    // The first accepted control exchange can arrive during the trial.
+    // Staging binds the actual platform to the owner; the earlier read is
+    // only used to schedule an earlier private start when Android is known.
+    let may_wait_for_private_runway =
+        incumbent_claim.is_none() && root.encoding.processed_fel() == Some(true);
+    let early_android_window = prepared_window
+        .as_ref()
+        .filter(|_| android_vod && may_wait_for_private_runway);
+    let (film_time_ms, waited) = if let Some(window) = early_android_window {
+        (window.start, false)
+    } else {
+        // A parked incumbent keeps only its published runway. When that no
+        // longer covers a failed hand-back (or the viewer seeks past it), the
+        // claim closes and this upgrade gives back what it took, now.
+        let claim_closed = async {
+            match incumbent_claim.as_ref() {
+                Some(claim) => claim.claim().closed().await,
+                None => std::future::pending().await,
             }
         };
-    }
-    // A parked incumbent keeps only its published runway. When that no
-    // longer covers a failed hand-back (or the viewer seeks past it), the
-    // claim closes and this upgrade gives back what it took, now.
-    let claim_closed = async {
-        match incumbent_claim.as_ref() {
-            Some(claim) => claim.claim().closed().await,
-            None => std::future::pending().await,
+        match tokio::select! {
+            waited = await_successor_start(
+                state,
+                intent,
+                run,
+                &pending,
+                prepared_window.as_ref(),
+                source.duration_ms,
+            ) => waited,
+            () = claim_closed => {
+                run.skipped(INCUMBENT_RUNWAY_SPENT);
+                return "declined";
+            }
+        } {
+            Ok(position) => position,
+            Err(outcome) => return outcome,
         }
-    };
-    let (film_time_ms, waited) = match tokio::select! {
-        waited = await_successor_start(
-            state,
-            intent,
-            run,
-            &pending,
-            prepared_window.as_ref(),
-            source.duration_ms,
-        ) => waited,
-        () = claim_closed => {
-            run.skipped(INCUMBENT_RUNWAY_SPENT);
-            return "declined";
-        }
-    } {
-        Ok(position) => position,
-        Err(outcome) => return outcome,
     };
     // The recipe the trial actually froze is admitted unless it is exactly
     // the one admitted before the trial: same digest, same bitrate.
@@ -1551,6 +1627,7 @@ where
     let delivery = super::preparation::StagedProcessingDelivery {
         dolby_vision_profile: root.encoding.preserves_processed_dv().then_some(8),
         fel: root.encoding.processed_fel(),
+        may_wait_for_private_runway,
     };
     // Held until staging returns: the successor's first preparation takes it
     // by its incarnation, and whatever it did not take is freed on drop.
@@ -1576,7 +1653,7 @@ where
         super::preparation::PreparationPurpose::SelectionChange,
         super::preparation::AcceptedAsk {
             prepared_proof: None,
-            platform: None,
+            platform,
             film_time_ms,
             desired_digest: None,
             planning_cancellation: Some(pending.cancellation_token()),
@@ -2010,6 +2087,7 @@ async fn stage_verified_remote_fel(
         Some(super::preparation::StagedProcessingDelivery {
             dolby_vision_profile: Some(8),
             fel: Some(true),
+            may_wait_for_private_runway: false,
         }),
         Some(&deferred),
     )

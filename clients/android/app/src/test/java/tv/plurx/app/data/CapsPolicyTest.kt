@@ -316,7 +316,15 @@ class CapsPolicyTest {
             decoderDolbyVisionProfiles = listOf(7, 8),
             client = client,
         )
-        assertEquals(DisplayCaps(hdr = true, dolby_vision = false), hdr10Only.display)
+        assertEquals(DisplayCaps(hdr = true, dolby_vision = false, hdr10plus = false), hdr10Only.display)
+        val hdr10plus = capsDocument(
+            video = video,
+            audio = listOf("aac"),
+            hdrTypes = setOf(HdrType.HDR10, HdrType.HDR10_PLUS),
+            decoderDolbyVisionProfiles = emptyList(),
+            client = client,
+        )
+        assertEquals(true, hdr10plus.display?.hdr10plus)
         assertTrue(hdr10Only.video.all { it.present.toSet() == setOf("sdr", "pq", "hlg") })
         assertTrue(hdr10Only.video.all { it.dv_profiles == null })
         assertEquals(1080, hdr10Only.video.single { it.codec == "av1" }.max_height)
@@ -331,7 +339,7 @@ class CapsPolicyTest {
         assertEquals(listOf(7, 8), dolbyVision.video.single { it.codec == "hevc" }.dv_profiles)
         assertTrue(dolbyVision.display.dolby_vision)
         assertNull(dolbyVision.video.single { it.codec == "h264" }.dv_profiles)
-        assertEquals(listOf("progressive", "hls", "hls-bounded-range-v1"), dolbyVision.transports)
+        assertEquals(listOf("progressive", "hls", "hls-bounded-range-v1", "hls-split-av-v1"), dolbyVision.transports)
         assertFalse(dolbyVision.transports.any { it.startsWith("plurx-internal-relay-") })
         assertEquals(DIRECT_PLAY_CONTAINERS.split(','), dolbyVision.containers)
 

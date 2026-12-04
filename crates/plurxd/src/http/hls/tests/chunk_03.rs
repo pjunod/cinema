@@ -279,7 +279,7 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
         .expect("staged recipe");
     assert_eq!(playlist_url, &start.playlist_url);
     assert_eq!(
-        effective_selection,
+        effective_selection.as_ref(),
         &crate::playback_control::EffectiveSelection::from_recipe(
             &recipe,
             start.height,
@@ -347,6 +347,7 @@ async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
     staged_request.file_id = fixture.file_id();
     staged_request.request_id = Some(staged_incarnation_id.clone());
     let response = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,

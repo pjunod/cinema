@@ -353,6 +353,7 @@ fn preparation_row(
         ..staged_candidate_request()
     };
     let response = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,
@@ -511,6 +512,7 @@ async fn activate_superseding_route(
         request: request.clone(),
     };
     let start = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,
@@ -2642,6 +2644,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
     let mut predecessor = staged_candidate_request();
     predecessor.audio_index = Some(0);
     predecessor.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2717,6 +2720,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
     predecessor.presentation = crate::transcode::Presentation::Vod;
     predecessor.audio_index = Some(0);
     predecessor.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2803,6 +2807,7 @@ async fn the_ingress_control_gate_answers_a_lost_owner_gone() {
             .replace("\"typeless_playlist\":true", "\"typeless_playlist\":false")
             .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id)),
             response_json: serde_json::to_string(&StartResponse {
+                hdr10plus: None,
                 processed_upgrade: None,
                 enhancement: None,
                 effective_processing: None,

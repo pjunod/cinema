@@ -1,9 +1,8 @@
 """The public-mirror gate every Forgejo workflow job carries, and how to read past it.
 
-The GitHub mirror is a verbatim push of every ref, so each workflow also exists
-on github.com. Every job of a Forgejo workflow therefore starts its job-level
-`if` with `github.server_url != 'https://github.com'`; Forgejo's server URL is
-never github.com, so on Forgejo the gate is true and nothing changes.
+The GitHub mirror receives the same tree as Forgejo. Forgejo and GitHub now
+read separate workflow directories. Forgejo jobs also retain their job-level
+server guard, and historical commits placed those jobs in .github/workflows.
 
 Receipts and reviewed digests pin the bytes of a workflow's recipe. The gate is
 not part of that recipe, so every read of a CI workflow for a digest, a
@@ -13,11 +12,19 @@ existed passes through unchanged, so one reviewed digest names the same recipe
 on both sides of the change.
 """
 
+from functools import lru_cache
 import re
+import subprocess
 
 GATE = b"github.server_url != 'https://github.com'"
 GITHUB_RUN = frozenset({"github-release.yml", "desktop-qualification.yml", "media-runtime-public.yml"})
-PREFIX = ".github/workflows/"
+LEGACY_PREFIX = ".github/workflows/"
+FORGEJO_PREFIX = ".forgejo/workflows/"
+PREFIXES = (FORGEJO_PREFIX, LEGACY_PREFIX)
+_MOVED_CALL = re.compile(
+    rb"(?m)^(    uses: \./)\.forgejo/workflows/(publish-release|rust-units|store-shards)(\.yml)$"
+)
+_MOVED_SELECTOR = b"              .forgejo/workflows/main-fast-lane.yml)\n"
 
 # `    if: <gate>` alone; `    if: <gate> && (<x>)`; `    if: ${{ <gate> && (<x>) }}`;
 # and a folded block `if: >-` whose first line is `<gate> && (` and whose last ends ` )`.
@@ -30,10 +37,42 @@ _FOLDED = re.compile(
 
 
 def is_ci_workflow(path):
-    if not isinstance(path, str) or not path.startswith(PREFIX):
+    if not isinstance(path, str):
         return False
-    name = path[len(PREFIX):]
-    return bool(name) and "/" not in name and name not in GITHUB_RUN
+    for prefix in PREFIXES:
+        if path.startswith(prefix):
+            name = path[len(prefix):]
+            return name.endswith((".yml", ".yaml")) and "/" not in name and name not in GITHUB_RUN
+    return False
+
+
+def workflow_path(path, *, forgejo_layout):
+    """Resolve the Forgejo workflow path using the source tree's layout."""
+    if not is_ci_workflow(path):
+        return path
+    prefix = FORGEJO_PREFIX if forgejo_layout else LEGACY_PREFIX
+    return prefix + path.rsplit("/", 1)[-1]
+
+
+@lru_cache(maxsize=256)
+def has_forgejo_layout(commit, repository="."):
+    layout = subprocess.run(
+        ["git", "cat-file", "-t", f"{commit}:{FORGEJO_PREFIX.rstrip('/')}"],
+        cwd=repository, capture_output=True, timeout=10,
+    )
+    return layout.returncode == 0 and layout.stdout == b"tree\n"
+
+
+def git_workflow_path(commit, path, repository="."):
+    if not is_ci_workflow(path):
+        return path
+    return workflow_path(path, forgejo_layout=has_forgejo_layout(commit, repository))
+
+
+def historical_recipe(content):
+    """Project the relocated call and scope lines onto their reviewed spelling."""
+    content = _MOVED_CALL.sub(rb"\1.github/workflows/\2\3", strip(content))
+    return content.replace(_MOVED_SELECTOR, _MOVED_SELECTOR.replace(b".forgejo/", b".github/"))
 
 
 def strip(content):

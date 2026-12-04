@@ -126,12 +126,33 @@ RUNTIME_INPUTS = {'clients/android/app/build.gradle.kts',
 # Adaptive fixtures retain the bound static FFprobe and checkout-backed
 # scratch directory from the previous recipe. JUnit outcomes and positive
 # coverage still use the reviewed current-main continuation contract.
+# rust-units.yml and rust_units.py re-reviewed for shards of about 700 tests:
+# the shard cap, the gate's bound on the shard matrix and the selector's
+# request budget change; every compile and test command, filter, image and
+# resource bound is unchanged.
+# rust-units.yml and rust_units.py re-reviewed for per-test checkpoints
+# (docs/ci/RUST-UNIT-FANOUT.md §5a): nextest also writes its event stream, the
+# partition is sliced instead of hashed, and the verdict reads the log of a
+# shard that left no receipt. Isolation, test threads, stack, filters, image
+# and resource bounds are unchanged; a complete log still yields exactly its
+# report frames.
+# rust-units.yml, rust_units.py and rust-unit-inputs.toml re-reviewed for the AWS
+# fan-out (docs/ci/RUST-UNIT-FANOUT.md): with RUST_UNITS_FANOUT=aws a plan of two or more
+# shards runs as one shard job that sends its tests to spot VMs (validation/fanout/ci.py) and
+# prints one report frame per batch from the executors' checked results; validation/fanout/**
+# joins every crate's key. Without the variable every command, filter, image and bound is
+# unchanged, and a fan-out log still yields exactly its report frames.
 HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db19592d33d7dcc45b6afa9',
  '.github/workflows/main-fast-lane.yml': 'e6c97245e41fa7d080283ebd393e1a2f439559fd326cfe9c7a48707f021f0986',
- '.github/workflows/rust-units.yml': '82fd109fd1d782e42afbda7464b142e4fc27cbb34218aff24e3cb05ca5cc195f',
+ '.github/workflows/rust-units.yml': '27b3ea222d934c88111eacf862ba9e73e16837e1882e451cd388f8426793185c',
  'rust-toolchain.toml': '03cbfb27fcdc8253524b3e4c71c832457a504f7e9b1da5e6220178404b77f4e4',
- 'validation/rust-unit-inputs.toml': 'c446565bde747fe56b51d00395d30ff150d467002c6fef457fa014ba54d7825d',
- 'validation/rust_units.py': '7d2eba726a0c6d90b19c47500a65b70f715c5f64836dcca676693349d5de8fb6'}
+ 'validation/rust-unit-inputs.toml': 'b57893bca3eb8440cc7458eaa0524bbd32f0482c5017d91c6548c0310241f1af',
+ 'validation/rust_units.py': '152106dc48ae64e8fa362ae52e3856416ddb9ddae78c20b8a7c8cdb8cecc02a5'}
+
+# The relocated manifest names the same two harness workflows at their new
+# paths. Different manifest bytes still require fresh evidence across the move.
+RUST_INPUTS = 'validation/rust-unit-inputs.toml'
+RELOCATED_RUST_INPUTS_SHA256 = 'a6b61b8dee76d26077b4e3459044e6966214f24279452012125caf5c48e9036f'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'
@@ -140,7 +161,7 @@ MANUAL_SCOPE_ENV = '        env:\n          GITHUB_TOKEN: ${{ github.token }}\n 
 
 def projected_main_workflow(raw):
     r.require(isinstance(raw, bytes), 'Missing main-lane workflow source')
-    raw = mirror_guard.strip(raw)
+    raw = mirror_guard.historical_recipe(raw)
     projected = raw.replace(MANUAL_SCOPE_ENV.encode(), MAIN_SCOPE_ENV.encode()) if raw.count(MANUAL_SCOPE_ENV.encode()) == 1 else raw
     plumbing = b"          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}\n          PLURX_PAPERWORK_CONTINUATION: preliminary\n"
     if b'PLURX_PAPERWORK_CONTINUATION' in projected:
@@ -164,7 +185,7 @@ def source_selection(candidate, base, repository='.'):
     trees, keys, witness = [], [], {}
     for label, revision in (('head', candidate), ('base', base)):
         tree = units.Tree(revision, repository)
-        path = '.github/workflows/main-fast-lane.yml'
+        path = mirror_guard.git_workflow_path(tree.commit, '.forgejo/workflows/main-fast-lane.yml', repository)
         actual = tree.text(path).encode()
         projected = projected_main_workflow(actual)
         mode, _ = tree.entries[path]
@@ -472,8 +493,9 @@ def reviewed_changes(record, candidate, universe):
               'Every nextest source change needs a reviewed witness')
     invalidated = set()
     for path, witness in changes.items():
-        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or path in retention.PROTOCOL_PATHS)
-                  and (not path.startswith('.github/') or path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
+        policy_path = mirror_guard.workflow_path(path, forgejo_layout=False)
+        r.require((path in TEST_INPUTS or path in RUNTIME_INPUTS or policy_path in retention.PROTOCOL_PATHS)
+                  and (not path.startswith(('.github/', '.forgejo/')) or policy_path in {'.github/workflows/ci.yml', '.github/workflows/main-fast-lane.yml'}),
                   'Changed protected or unreviewed nextest input')
         r.require(isinstance(witness, dict)
                   and set(witness) in ({'before', 'after', 'affected', 'reason'},
@@ -485,11 +507,11 @@ def reviewed_changes(record, candidate, universe):
         r.require(witness['before'] == (retention.digest(before) if before is not None else None)
                   and witness['after'] == (retention.digest(after) if after is not None else None),
                   'Nextest applicability bytes differ')
-        if path == '.github/workflows/ci.yml':
+        if policy_path == '.github/workflows/ci.yml':
             from validation.workspace_rust_continuation import source_gate_workflow_compatible
             r.require(before is not None and after is not None and source_gate_workflow_compatible(before, after),
                       'Changed protected workflow outside the exact source-gate projection')
-        if path == '.github/workflows/main-fast-lane.yml':
+        if policy_path == '.github/workflows/main-fast-lane.yml':
             r.require(projected_main_workflow(before) == projected_main_workflow(after),
                       'Unreviewed automatic source-gate routing workflow')
         affected = witness['affected']
@@ -530,6 +552,8 @@ def authenticate(api, record, binding, candidate, repository, *, current_run=Non
         old, new = retention.git_bytes(prior, path), retention.git_bytes(candidate, path)
         if path == '.github/workflows/main-fast-lane.yml':
             old, new = projected_main_workflow(old), projected_main_workflow(new)
+        if path == RUST_INPUTS and mirror_guard.has_forgejo_layout(prior):
+            digest = RELOCATED_RUST_INPUTS_SHA256
         r.require(old is not None and retention.digest(old) == digest and old == new,
                   'Unreviewed nextest compiler/workflow/runtime recipe')
     run = api.get(f'/actions/runs/{run_id}')

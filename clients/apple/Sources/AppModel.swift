@@ -75,6 +75,7 @@ final class AppModel: ObservableObject {
     private var transientAuthentication = false
     #if DEBUG
     var testAcceptanceLaunch: PlaybackAcceptanceLaunch?
+    var testAcceptanceEnvironment: [String: String]?
     #endif
     private var api: PlurxAPI?
     private var homeLoadTask: Task<Void, Never>?
@@ -173,13 +174,26 @@ final class AppModel: ObservableObject {
         let acceptance = testAcceptanceLaunch ?? PlaybackAcceptanceLaunch.current()
         transientAuthentication = acceptance != nil
         let savedOrigin = acceptance?.requestedOrigin ?? settings.origin
+        let savedToken: String?
+        let expectedInstance: String?
+        if acceptance != nil {
+            guard let credentials = settings.acceptanceBootstrapCredentials(
+                environment: testAcceptanceEnvironment ?? ProcessInfo.processInfo.environment
+            ) else {
+                authError = "Acceptance launch requires both the lab bearer and server identity."
+                phase = .reconnectFailed
+                return
+            }
+            savedToken = credentials.token
+            expectedInstance = credentials.instanceId
+        } else {
+            savedToken = settings.token
+            expectedInstance = settings.instanceId
+        }
         #else
         let savedOrigin = settings.origin
-        #endif
-        #if DEBUG
-        let savedToken = settings.acceptanceBootstrapToken(active: acceptance != nil)
-        #else
         let savedToken = settings.token
+        let expectedInstance = settings.instanceId
         #endif
         guard !savedOrigin.isEmpty else {
             #if DEBUG
@@ -204,7 +218,7 @@ final class AppModel: ObservableObject {
                 let server = try await makeAPI(savedOrigin).serverInfo()
                 guard generation == authenticationGeneration else { return }
                 guard let actual = server.instanceId,
-                      let expected = settings.instanceId,
+                      let expected = expectedInstance,
                       !expected.isEmpty,
                       actual.caseInsensitiveCompare(expected) == .orderedSame
                 else {
@@ -253,7 +267,7 @@ final class AppModel: ObservableObject {
             Session.shared.setCredentials(origin: resolved, token: nil)
             // A saved address can now name another server. Prove the saved
             // instance without credentials before sending its bearer there.
-            if let expected = settings.instanceId, !expected.isEmpty {
+            if let expected = expectedInstance, !expected.isEmpty {
                 let server = try await requireAPI().serverInfo()
                 guard generation == authenticationGeneration else { return }
                 guard server.instanceId?.caseInsensitiveCompare(expected) == .orderedSame else {
@@ -1248,9 +1262,10 @@ final class AppModel: ObservableObject {
         quality: PlaybackQuality = .auto,
         audioOffsetMs: Int = 0,
         fileContext: PlaybackFileContext? = nil,
-        speculative: Bool = false
+        speculative: Bool = false,
+        initialCapabilities: CapabilitySnapshot? = nil
     ) async throws -> (decision: Decision, caps: DeviceCaps) {
-        let snapshot = Caps.snapshot(displayPeak: hdrDisplayPeak)
+        let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)
         var document = snapshot.document
         document.display.presentationTarget = displayAwareAuto ? Caps.PresentationContext.target : nil
         // A re-decision of a playing title keeps the peak it was admitted with.

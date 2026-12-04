@@ -494,36 +494,61 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         handle: Arc<std::fs::File>,
     ) -> Result<Option<crate::decode_facts::FreshSourceProbe>, String> {
-        let Some(probe) = self.decode_probe_identity.as_ref() else {
-            return Ok(None);
-        };
-        let catalog = DecodeCatalogMetadata::from_media_file(file)
-            .map_err(|error| vod_refusal_error("vod_source_rescan_required", error.to_string()))?;
-        let source = self.hooks.get().decode_fact_source(
-            BoundPlanCaller::Vod
-                .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1)))
-                .with_source_scope(
-                    self.planning_source_request(file),
-                    crate::background_jobs::source_budget(),
-                ),
-        );
-        self.decode_facts
-            .probe_source_document(
-                probe,
-                source,
-                Some(&catalog),
-                crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
-                Duration::from_secs(5),
-                None,
-            )
+        self.probe_vod_source_with_budget(file, handle, Duration::from_secs(5), false)
             .await
-            .map(Some)
-            .map_err(|error| {
-                vod_refusal_error(
-                    "vod_source_rescan_required",
-                    format!("the held source could not be verified against its scan: {error}"),
+    }
+
+    pub(super) fn probe_vod_source_with_budget(
+        &self,
+        file: &plurx_core::domain::MediaFile,
+        handle: Arc<std::fs::File>,
+        budget: Duration,
+        join_collection: bool,
+    ) -> impl std::future::Future<
+        Output = Result<Option<crate::decode_facts::FreshSourceProbe>, String>,
+    > + Send
+           + 'static {
+        let inputs = self.decode_probe_identity.clone().map(|probe| {
+            let catalog = DecodeCatalogMetadata::from_media_file(file).map_err(|error| {
+                vod_refusal_error("vod_source_rescan_required", error.to_string())
+            })?;
+            let source = self
+                .hooks
+                .get()
+                .decode_fact_source(
+                    BoundPlanCaller::Vod
+                        .decode_fact_source(handle, Arc::new(tokio::sync::Semaphore::new(1)))
+                        .with_source_scope(
+                            self.planning_source_request(file),
+                            crate::background_jobs::source_budget(),
+                        ),
                 )
-            })
+                .with_joined_collection(join_collection);
+            Ok::<_, String>((probe, source, catalog))
+        });
+        let facts = Arc::clone(&self.decode_facts);
+        async move {
+            let Some((probe, source, catalog)) = inputs.transpose()? else {
+                return Ok(None);
+            };
+            facts
+                .probe_source_document(
+                    &probe,
+                    source,
+                    Some(&catalog),
+                    crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
+                    budget,
+                    None,
+                )
+                .await
+                .map(Some)
+                .map_err(|error| {
+                    vod_refusal_error(
+                        "vod_source_rescan_required",
+                        format!("the held source could not be verified against its scan: {error}"),
+                    )
+                })
+        }
     }
 
     #[cfg(target_os = "linux")]

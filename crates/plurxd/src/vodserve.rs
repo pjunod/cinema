@@ -564,6 +564,8 @@ pub struct VodHlsFacts {
     /// copy produces — `hvc1` plus `SUPPLEMENTAL-CODECS: dvh1.08.LL` — and
     /// the source's own Dolby Vision record says profile 7.
     pub convert_dolby_vision: bool,
+    /// Whether this session's stripped copy carries generated HDR10+.
+    pub hdr10plus_generated_copy: bool,
     pub(crate) encoding: Option<Arc<crate::vodencode::Encoding>>,
     pub(crate) response_owner: ResponseOwner,
 }

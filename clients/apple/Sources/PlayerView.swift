@@ -736,6 +736,7 @@ struct PlayerView: View {
     /// remote-control quality change against the initial session open.
     var initialHeight: Int? = nil
     var diagnosticProbesEnabled = false
+    var initialCapabilities: CapabilitySnapshot? = nil
     var returnToChannel: (() -> Void)? = nil
     var onPlayNext: ((PlayContext) -> Void)?
     /// Hands the owning detail screen the last on-screen position immediately.
@@ -997,7 +998,8 @@ struct PlayerView: View {
                 title: title,
                 selection: selection,
                 initialHeight: initialHeight,
-                diagnosticProbesEnabled: diagnosticProbesEnabled
+                diagnosticProbesEnabled: diagnosticProbesEnabled,
+                initialCapabilities: initialCapabilities
             )
             #endif
             #if os(tvOS)
@@ -3690,6 +3692,8 @@ let applePlaybackInfoFields: [ApplePlaybackInfoField] = [
           subRows: ["In the file", "Applied by Cinema", "Left for the display"]),
     .init("display_target", "Display target", "NOW DECODING", [.details, .debug], placement: .notes,
           subRows: ["Reported peak", "Mapped for", "Title peak"]),
+    .init("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", [.details, .debug], placement: .notes,
+          subRows: ["Delivered", "For the display"]),
     .init("dv_refit", "F+ curves", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("decode_audio", "Stream audio track", "NOW DECODING", [.standard, .details, .debug], placement: .notes),
     .init("player_state", "Player state", "NOW DECODING", [.mini, .standard, .details, .debug]),
@@ -3903,6 +3907,11 @@ struct PlaybackStatsView: View {
                 activeGeneration: controller.effectiveProcessingGeneration,
                 delivered: controller.deliveredRange)
             guard let row = id == "dv_metadata" ? rows.metadata : rows.target else { return nil }
+            return ContractFieldValue(value: row.value, note: row.note)
+        case "hdr10plus_metadata":
+            guard let rows = controller.hdr10PlusRows,
+                  let row = PlayerView.dvRow("hdr10plus_metadata", value: rows.delivered?.text, texts: rows.texts)
+            else { return nil }
             return ContractFieldValue(value: row.value, note: row.note)
         case "dv_refit":
             guard let status, status.id == controller.currentSessionId else { return nil }

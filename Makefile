@@ -1678,6 +1678,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# HDR10-E appears only for an accepted current-generation processing report.
 	@node --test tests/web/dv-processing-badge.test.js
 	@node --test tests/web/dv-provenance-rows.test.js
+	# The HDR10+ metadata row shows the server's two sub-rows, or nothing.
+	@node --test tests/web/hdr10plus-row.test.js
 	@node --test tests/web/hdr-display-peak.test.js
 	# The HDR display claim follows (dynamic-range: high) after boot (Linux Chrome, monitor moves).
 	@node --test tests/web/hdr-display-change.test.js
@@ -2119,6 +2121,11 @@ android-instrumentation-run: ## Install and run instrumented tests (set PLURX_AN
 .PHONY: android-instrumentation
 android-instrumentation: android-instrumentation-build android-instrumentation-run ## Run UI tests on an explicitly selected disposable device
 
+# The debug build also runs the Google TV feature gate: its merged manifest is
+# the release one plus `debugImplementation` test manifests, so a library that
+# would make Play hide the app from Google TVs fails here, in the lane's fast
+# Android compile, before a release build exists. android-release gates the
+# shipped APK again.
 .PHONY: android
 android: android-image ## Build the Android debug APK for local use (NOT what ships)
 	docker run --rm \
@@ -2126,7 +2133,7 @@ android: android-image ## Build the Android debug APK for local use (NOT what sh
 	  -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	  -e GRADLE_USER_HOME=/workspace/clients/android/.gradle-docker \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
-	  $(ANDROID_IMAGE) ./gradlew --no-daemon :app:assembleDebug
+	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleDebug && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/debug/app-debug.apk'
 	@echo "→ clients/android/app/build/outputs/apk/debug/app-debug.apk"
 
 .PHONY: apk
@@ -2179,7 +2186,7 @@ android-release: android-image ## Build the lineage-signed Android release APK (
 	  -v "$$oldkeystore":/signing/old.jks:ro \
 	  -v "$$lineage":/signing/lineage.bin:ro \
 	  -v "$(CURDIR)":/workspace -w /workspace/clients/android \
-	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleRelease && python3 /workspace/scripts/sign-android-release'
+	  $(ANDROID_IMAGE) sh -ec './gradlew --no-daemon :app:assembleRelease && python3 /workspace/scripts/sign-android-release && python3 /workspace/scripts/android-tv-feature-gate app/build/outputs/apk/release/app-release.apk'
 	@echo "→ clients/android/app/build/outputs/apk/release/app-release.apk"
 
 # Publishing keeps the R8 mapping of every build it serves (plan

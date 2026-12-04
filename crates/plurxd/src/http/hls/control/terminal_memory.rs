@@ -161,6 +161,8 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         video: _,
         audio: _,
         audio_sinks: _,
+        hls_audio_sample_entries: _,
+        hls_audio_sinks: _,
         containers: _,
         transports: _,
         progressive_hevc_sample_entries: _,
@@ -207,10 +209,13 @@ fn device_caps(v: &plurx_core::playback::DeviceCaps) -> Option<usize> {
         n = add(n, vec_bytes(&entry.dv_profiles)?)?;
     }
     n = add(n, strings(&v.audio)?)?;
-    n = add(n, vec_bytes(&v.audio_sinks)?)?;
-    for sink in &v.audio_sinks {
-        n = add(n, sink.codec.capacity())?;
-        n = add(n, vec_bytes(&sink.sample_rates_hz)?)?;
+    n = add(n, strings(&v.hls_audio_sample_entries)?)?;
+    for sinks in [&v.audio_sinks, &v.hls_audio_sinks] {
+        n = add(n, vec_bytes(sinks)?)?;
+        for sink in sinks {
+            n = add(n, sink.codec.capacity())?;
+            n = add(n, vec_bytes(&sink.sample_rates_hz)?)?;
+        }
     }
     for values in [&v.containers, &v.transports, &v.subtitle_overlays] {
         n = add(n, strings(values)?)?;
@@ -269,6 +274,7 @@ fn start_response(v: &StartResponse) -> Option<usize> {
         delivered_dolby_vision_profile: _,
         control: _,
         plan_notes: _,
+        hdr10plus: _,
     } = v;
     // These are process-only sidecars skipped by durable response decoding.
     // The selected finite control handler parsed its StartResponse from the
@@ -282,6 +288,10 @@ fn start_response(v: &StartResponse) -> Option<usize> {
     let mut n = 0usize;
     if let Some(audio) = &v.delivered_audio {
         n = add(n, audio.requested_heap_bytes()?)?;
+    }
+    if let Some(rows) = &v.hdr10plus {
+        n = add(n, rows.delivered.text.capacity())?;
+        n = add(n, rows.for_display.text.capacity())?;
     }
     if let Some(value) = &v.quality_catalog_status {
         n = add(n, json_value(value)?)?;

@@ -422,8 +422,17 @@ impl SourceViewerActor {
                                 preserve_dolby_vision,
                                 convert_dolby_vision,
                                 dual_layer_as_copied,
+                                hdr10plus_generated: false,
                             },
                             probe.as_deref(),
+                        );
+                        let codecs = super::super::ladder::audio_delivery_hls_codecs(
+                            codecs,
+                            backing
+                                .request
+                                .audio_delivery
+                                .as_ref()
+                                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
                         );
                         let context = HlsContext {
                             codec_facts: Some(super::super::response::FrozenHlsCodecFacts::audio(
@@ -655,6 +664,35 @@ impl TranscodeManager {
             preserve_dolby_vision,
             convert_dolby_vision,
         );
+        // Generated HDR10+ for a stripped copy whose viewer reported no peak:
+        // the recipe names the scan, so this range is never the plain copy's.
+        *stage = "growing.hdr10plus";
+        let (video, hdr10plus) = if prepared.wants_generated_hdr10plus() {
+            match crate::hdr10plus_copy_serving::rendition_generated(
+                self.store.as_ref(),
+                prepared.file(),
+                video,
+                true,
+            )
+            .await
+            {
+                // The scan must count the source stream's own ticks, or no pair
+                // could be timed: such a scan is never attached.
+                Ok((carrying, Some(generation)))
+                    if source_video_time_base(probe.as_deref()) == Some(generation.time_base) =>
+                {
+                    (carrying, Some(generation))
+                }
+                Ok(_) => (video.with_hdr10plus_generated(None), None),
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::hdr10plus", %error,
+                        "reading the generated HDR10+ scan for a Source copy");
+                    (video.with_hdr10plus_generated(None), None)
+                }
+            }
+        } else {
+            (video, None)
+        };
         // The copy's memory is admitted first, before it takes a copy slot or
         // reads its head: a start waiting for memory holds nothing another
         // copy needs and discards no work. A node whose copies hold their
@@ -891,6 +929,10 @@ impl TranscodeManager {
             memory,
         )
         .map_err(refused_because(reason, SourceWorkerError::Unsupported))?;
+        let mux = match hdr10plus {
+            Some(generation) => mux.with_hdr10plus(generation),
+            None => mux,
+        };
         *stage = "growing.copy_args";
         let args = recipe
             .args(&file, prepared.request().start_seconds)
@@ -1101,7 +1143,12 @@ impl TranscodeManager {
                 })?;
             let split = actual.production.files.lock().await.seal_split();
             startup_stage = "growing.source_height";
+            // A recipe naming a scan writes it into every relayed pair (a
+            // pair that cannot be timed fails the copy), so it is carried.
+            let generated_hdr10plus = actual.recipe.video.hdr10plus_generated().is_some();
             let facts = StartInfo {
+                hdr10plus_carried: generated_hdr10plus,
+                hdr10plus_generated: generated_hdr10plus,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
                 processed_dv_profile: None,
@@ -1308,6 +1355,10 @@ impl TranscodeManager {
                         .zip(files.canonical_init())
                         .map(|(checkpoint, init)| (init, checkpoint))
                 };
+                // A range carrying generated HDR10+ is not the bytes an
+                // Analysis fill of the plain copy would seal.
+                let candidate =
+                    candidate.filter(|_| backing.recipe.video.hdr10plus_generated().is_none());
                 if let Some((init, checkpoint)) = candidate {
                     // Advisory only: a failed authority read skips this
                     // notification; authority loss is the renewal tick's call.
@@ -1357,6 +1408,19 @@ impl TranscodeManager {
         )
         .await;
     }
+}
+
+/// The first video stream's time base in a probe, as `(num, den)`.
+fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
+    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
+    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
+    let (num, den) = document["streams"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
 }
 
 #[cfg(test)]

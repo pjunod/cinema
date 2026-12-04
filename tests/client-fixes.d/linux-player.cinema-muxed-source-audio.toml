@@ -1,0 +1,7 @@
+[[fixes]]
+id = "linux-player.cinema-muxed-source-audio"
+commits = ["26e131d5e34588ae41dfea66d3c37f62638a9e46"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def muxed_source_audio_codec(self):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_muxed_hls_requests_copy_for_the_selected_soundtrack(self):"

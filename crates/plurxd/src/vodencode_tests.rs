@@ -291,6 +291,8 @@ async fn encoded_fixture(base: &Path) -> (MediaFile, Arc<crate::vodencode::Encod
         &crate::admission::Workload::of(&file, options.target_height),
     );
     let encoding = Arc::new(crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         #[cfg(target_os = "linux")]
         planning_metadata: None,
         #[cfg(target_os = "linux")]
@@ -2587,6 +2589,8 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
         .expect_err("a captured old source cannot attach a new object");
     assert!(refused.contains("source changed"), "{refused}");
     let fresh = Arc::new(crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         #[cfg(target_os = "linux")]
         planning_metadata: None,
         #[cfg(target_os = "linux")]

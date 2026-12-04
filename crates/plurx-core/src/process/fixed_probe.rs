@@ -141,6 +141,8 @@ pub(crate) fn fixed_probe_native_profile() -> FixedProbeNativeProfile {
 // v5 adds independently collected HEVC progressive/frame-only PTL evidence.
 const PROBE_SCHEMA_VERSION: u32 = 5;
 const IDENTITY_DEADLINE: Duration = Duration::from_secs(10);
+#[cfg(target_os = "macos")]
+const COLD_PARSER_COMPILE_DEADLINE: Duration = Duration::from_secs(30);
 /// How long a bound probe identity is trusted on its `fstat` tuples alone
 /// (DECODE-FACTS-GATE-AND-FALLBACK §3.3, M3).
 ///
@@ -586,6 +588,14 @@ pub enum ProbeStreamSelection {
     Absolute(u32),
 }
 
+/// Determines whether an admitted source needs decoder facts beyond its
+/// verified probe document. Stream copy does not decode the selected video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmittedProbePurpose {
+    Decoder,
+    StreamCopy,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeLaunchMode {
     Production,
@@ -889,6 +899,8 @@ pub struct DecodeFactSource {
     /// The observation delays; see [`DecodeFactSourceHooks`]. Shared by
     /// clones, since a clone is the same source.
     hooks: Arc<dyn DecodeFactSourceHooks>,
+    /// The caller owns an admission that must outlive the collector.
+    join_collection: bool,
 }
 
 impl DecodeFactSource {
@@ -906,6 +918,7 @@ impl DecodeFactSource {
             expected_frame_key: None,
             source_service: None,
             hooks: Arc::new(NoopDecodeFactSourceHooks),
+            join_collection: false,
         }
     }
 
@@ -915,6 +928,21 @@ impl DecodeFactSource {
     ) -> Self {
         self.source_service = service;
         self
+    }
+
+    /// Join the cancelled collector before reporting a collection deadline.
+    /// Use this when the caller owns admission and can bound its own waiter.
+    pub fn with_joined_collection(mut self, join: bool) -> Self {
+        self.join_collection = join;
+        self
+    }
+
+    fn joins_collection(&self) -> bool {
+        self.join_collection
+            || self
+                .source_service
+                .as_ref()
+                .is_some_and(|service| service.must_join())
     }
 
     #[cfg(test)]
@@ -1707,8 +1735,8 @@ impl AdmittedProbeCompletion {
 
 #[cfg(target_os = "linux")]
 impl AdmittedProbeImage {
-    /// The original P task retains the image through both fresh document and
-    /// decoder refinement. No identity or native File is exported afterward.
+    /// The original P task retains the image through the fresh document and
+    /// any decoder refinement. No identity or native File is exported afterward.
     #[expect(
         clippy::too_many_arguments,
         reason = "The admitted source, expected identity and prearmed close ID must reach the same original collector without a separately allocated request."
@@ -1719,6 +1747,7 @@ impl AdmittedProbeImage {
         source: DecodeFactSource,
         catalog: &DecodeCatalogMetadata,
         selected_stream: ProbeStreamSelection,
+        purpose: AdmittedProbePurpose,
         budget: Duration,
         expected_source_object_version: &str,
         document_close_operation_id: uuid::Uuid,
@@ -1753,6 +1782,7 @@ impl AdmittedProbeImage {
                 source,
                 catalog,
                 selected_stream,
+                purpose,
                 budget,
                 document_close_operation_id,
             )
@@ -1825,9 +1855,7 @@ impl AdmittedProbeImage {
 struct ExecutableSnapshot {
     file: std::fs::File,
     #[cfg(target_os = "macos")]
-    parser: Option<Arc<macos_wasm::Parser>>,
-    #[cfg(target_os = "macos")]
-    parser_image_digest: Option<String>,
+    parser: OnceLock<Arc<macos_wasm::Parser>>,
     // Non-Linux fixtures execute an owned temporary path. macOS production
     // instead uses the compiled immutable parser above, never this pathname.
     #[cfg(not(target_os = "linux"))]
@@ -2128,18 +2156,22 @@ impl DecodeProbeIdentity {
             None,
         )
         .await?;
-        #[cfg(target_os = "macos")]
-        if launch_mode.is_production()
-            && executable_snapshot.parser_image_digest.as_deref()
-                != Some(before.content_digest.as_str())
-        {
-            return Err(DecodeFactError::ProbeChanged);
-        }
         if snapshot_file.content_digest != before.content_digest {
             return Err(DecodeFactError::ProbeChanged);
         }
         if launch_mode.is_production() {
             require_direct_probe_executable(executable_snapshot.as_file())?;
+            #[cfg(target_os = "macos")]
+            {
+                let snapshot = Arc::clone(&executable_snapshot);
+                let expected_digest = before.content_digest.clone();
+                let compile_custody = admitted_custody.clone();
+                run_bounded_identity_task(COLD_PARSER_COMPILE_DEADLINE, None, move || {
+                    check_admitted_continuous_deadline(compile_custody.as_ref())?;
+                    compile_macos_parser(&snapshot, &expected_digest)
+                })
+                .await?;
+            }
         }
         let version = probe_version_recording(
             &executable_snapshot,
@@ -4860,9 +4892,7 @@ fn snapshot_executable_in(
         file,
         _path: path,
         #[cfg(target_os = "macos")]
-        parser: None,
-        #[cfg(target_os = "macos")]
-        parser_image_digest: None,
+        parser: OnceLock::new(),
     };
     #[cfg(target_os = "macos")]
     {
@@ -4876,34 +4906,45 @@ fn snapshot_executable_in(
     }
     snapshot.file = std::fs::File::open(snapshot.path())
         .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::FileExt;
-
-        let size = snapshot
-            .file
-            .metadata()
-            .map_err(|e| DecodeFactError::ProbeIdentity(e.to_string()))?
-            .len();
-        let mut magic = [0; 8];
-        if snapshot.file.read_exact_at(&mut magic, 0).is_ok() && magic == *b"\0asm\x01\0\0\0" {
-            if size > 32 * 1024 * 1024 {
-                return Err(DecodeFactError::ProbeIdentity(
-                    "source parser exceeds image bound".into(),
-                ));
-            }
-            let mut bytes = vec![0; size as usize];
-            snapshot
-                .file
-                .read_exact_at(&mut bytes, 0)
-                .map_err(|e| DecodeFactError::ProbeIdentity(e.to_string()))?;
-            snapshot.parser_image_digest = Some(hex::encode(Sha256::digest(&bytes)));
-            snapshot.parser = Some(Arc::new(
-                macos_wasm::Parser::new(&bytes).map_err(DecodeFactError::ProbeIdentity)?,
-            ));
-        }
-    }
     Ok(snapshot)
+}
+
+#[cfg(target_os = "macos")]
+fn compile_macos_parser(
+    snapshot: &ExecutableSnapshot,
+    expected_digest: &str,
+) -> Result<(), DecodeFactError> {
+    use std::os::unix::fs::FileExt;
+
+    let started = std::time::Instant::now();
+    let size = snapshot
+        .file
+        .metadata()
+        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?
+        .len();
+    if size > 32 * 1024 * 1024 {
+        return Err(DecodeFactError::ProbeIdentity(
+            "source parser exceeds image bound".into(),
+        ));
+    }
+    let mut bytes = vec![0; size as usize];
+    snapshot
+        .file
+        .read_exact_at(&mut bytes, 0)
+        .map_err(|error| DecodeFactError::ProbeIdentity(error.to_string()))?;
+    if hex::encode(Sha256::digest(&bytes)) != expected_digest {
+        return Err(DecodeFactError::ProbeChanged);
+    }
+    let parser = macos_wasm::Parser::new(&bytes).map_err(DecodeFactError::ProbeIdentity)?;
+    snapshot
+        .parser
+        .set(Arc::new(parser))
+        .map_err(|_| DecodeFactError::CacheInvariant)?;
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis(),
+        "compiled the pinned macOS source parser"
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -6016,12 +6057,17 @@ impl DecodeFactCache {
             reason = "The original admitted planning collector is selected only on Linux; retain this shared native-owner contract without pretending other platforms have close authority."
         )
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The admitted document collector receives its purpose beside the exact source and prearmed close operation."
+    )]
     pub(crate) async fn admitted_source_document_and_refine(
         &self,
         probe: &DecodeProbeIdentity,
         source: DecodeFactSource,
         catalog: &DecodeCatalogMetadata,
         selected_stream: ProbeStreamSelection,
+        purpose: AdmittedProbePurpose,
         budget: Duration,
         document_close_operation_id: uuid::Uuid,
     ) -> Result<
@@ -6059,6 +6105,9 @@ impl DecodeFactCache {
             let Some(document) = collected.document else {
                 return Ok((Err(DecodeFactError::CacheInvariant), document_root));
             };
+            if purpose == AdmittedProbePurpose::StreamCopy {
+                return Ok((Ok((document, facts)), document_root));
+            }
             let Some(key) = collected.key else {
                 return Ok((Err(DecodeFactError::CacheInvariant), document_root));
             };
@@ -6303,10 +6352,7 @@ impl DecodeFactCache {
         #[cfg(target_os = "linux")]
         let owned_control = session_control.clone();
         let owned_metrics = Arc::clone(&self.metrics);
-        let must_join_source = source
-            .source_service
-            .as_ref()
-            .is_some_and(|service| service.must_join());
+        let must_join_source = source.joins_collection();
         // The task owns both the source descriptor and the singleflight
         // permit. Dropping or aborting this waiter cannot abandon a live child
         // or restore the shared source offset before kill/reap completes.
@@ -6876,7 +6922,7 @@ async fn run_macos_parser(
     deadline: std::time::Instant,
     cancelled: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<macos_wasm::Output, DecodeFactError> {
-    let parser = snapshot.parser.as_ref().cloned().ok_or_else(|| {
+    let parser = snapshot.parser.get().cloned().ok_or_else(|| {
         DecodeFactError::ProbeIdentity("packaged source parser was not compiled".into())
     })?;
     let read_cancel = tokio_util::sync::CancellationToken::new();

@@ -1120,6 +1120,11 @@ pub(super) struct CopySessionOptions {
     pub(super) convert_dolby_vision: bool,
     /// See `SessionKind::Copy::dual_layer_as_copied`.
     pub(super) dual_layer_as_copied: bool,
+    /// The stripped copy should carry the title's generated HDR10+: the
+    /// request's display reported no peak to target
+    /// (`hdr10plus_copy_serving::wants_generated`). The start still needs a
+    /// current scan and a proved clock before it carries it.
+    pub(super) hdr10plus_generated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1182,6 +1187,36 @@ impl SessionRequest {
         } else {
             None
         };
+    }
+
+    /// Freeze the rolling worker's actual layout, route, and audio for recovery.
+    pub(crate) fn seal_rolling_delivery(
+        &mut self,
+        layout: RollingHlsLayout,
+        kind: SessionKind,
+        audio: Option<plurx_core::playback::audio::AudioDelivery>,
+    ) {
+        self.rolling_hls_layout = Some(layout);
+        self.vod_only = false;
+        self.kind = kind;
+        self.audio_delivery = audio;
+        if matches!(kind, SessionKind::Transcode { .. }) {
+            self.discard_muxed_audio();
+        }
+    }
+
+    pub(crate) fn discard_muxed_audio(&mut self) {
+        self.audio_claim = self
+            .audio_claim
+            .take()
+            .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
+        if self
+            .audio_delivery
+            .as_ref()
+            .is_some_and(|audio| audio.muxed_fmp4_copy_codec().is_some())
+        {
+            self.audio_delivery = None;
+        }
     }
 
     pub(crate) fn vod_copy_layout_valid(&self) -> bool {
@@ -1321,7 +1356,11 @@ impl SessionRequest {
     /// For an Auto transcode the numeric height is excluded on purpose: a
     /// network-prior refresh between transport attempts may recompute it, but
     /// the same `request_id` must still recover the first persisted answer.
-    pub(super) fn intent_fingerprint_with_user_scope(&self, user_name: Option<&str>) -> String {
+    fn intent_fingerprint_with_user_scope(
+        &self,
+        user_name: Option<&str>,
+        audio_index: Option<i64>,
+    ) -> String {
         let kind = match self.kind {
             SessionKind::Transcode { height: _ }
                 if self.automatic && self.continuous_media.is_none() =>
@@ -1430,7 +1469,7 @@ impl SessionRequest {
             u8::from(self.automatic),
             kind,
             format!("{:.3}", self.start_seconds),
-            self.audio_index,
+            audio_index,
             self.subtitle_burn,
             self.audio_offset_ms,
             self.previous_session_id,
@@ -1444,7 +1483,7 @@ impl SessionRequest {
     }
 
     pub(super) fn intent_fingerprint(&self, user_name: &str) -> String {
-        self.intent_fingerprint_with_user_scope(Some(user_name))
+        self.intent_fingerprint_with_user_scope(Some(user_name), self.audio_index)
     }
 
     /// Fixed-width durable identity used by the replicated session claim.
@@ -1457,7 +1496,30 @@ impl SessionRequest {
         &self,
         principal: &plurx_core::playback_principal::PlaybackPrincipal,
     ) -> String {
-        let intent = self.intent_fingerprint_with_user_scope(None);
+        self.hash_durable_intent(
+            principal,
+            self.intent_fingerprint_with_user_scope(None, self.audio_index),
+        )
+    }
+
+    pub(crate) fn durable_intent_fingerprint_with_muxed_audio(
+        &self,
+        principal: &plurx_core::playback_principal::PlaybackPrincipal,
+        requested_audio: Option<i64>,
+        authority: &serde_json::Value,
+    ) -> String {
+        let intent = self.intent_fingerprint_with_user_scope(None, requested_audio);
+        self.hash_durable_intent(
+            principal,
+            serde_json::json!([intent, "muxed-hls-audio-v1", authority]).to_string(),
+        )
+    }
+
+    fn hash_durable_intent(
+        &self,
+        principal: &plurx_core::playback_principal::PlaybackPrincipal,
+        intent: String,
+    ) -> String {
         // Keep local hashes byte-for-byte stable across the ownership upgrade.
         let durable = match principal {
             plurx_core::playback_principal::PlaybackPrincipal::LocalUser { user_id } => {
@@ -1532,6 +1594,13 @@ pub struct StartInfo {
     /// (`Some(true)`) or only the base reshaping (`Some(false)`); `None` when
     /// no processing plan was selected or this node does not hold it.
     pub(crate) processed_fel: Option<bool>,
+    /// The delivered encoding writes the source's HDR10+ messages into its
+    /// pictures (`vodencode::Encoding::hdr10plus`). False for every copy and
+    /// every encoding that does not.
+    pub(crate) hdr10plus_carried: bool,
+    /// The delivered encoding writes HDR10+ plurx generated from the title's
+    /// Dolby Vision scan (`vodencode::Encoding::hdr10plus_generated`).
+    pub(crate) hdr10plus_generated: bool,
     /// The request was dispatched with a processed Auto candidate that could
     /// not be consumed, and this session serves the ordinary request it
     /// enhanced instead; the reason, for the create's plan notes.
