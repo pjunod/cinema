@@ -82,13 +82,13 @@ RUN --mount=type=cache,id=plurx-cargo-registry,sharing=locked,target=/usr/local/
 # The line below identifies the dependency stage of Dockerfile.media-runtime
 # (its base, Debian snapshot and package list included) that this image was
 # published from. A contract fails when that recipe changes without a pin.
-# dv-dependency-recipe-sha256: a96a1717d7c66025e783e12e1e8c384d954d77a3fe4bdbb6352f93d8ff04bb4c
+# dv-dependency-recipe-sha256: 05da081f7b7fcb63fa2065dea03b2ab9586677a31a8415f519f09ee7dc410c1c
 FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:dfeb835a147680db0fb90826f99cb4f0a41467c8c42ce1718786686a10bbe066 AS dv-processing-dependencies
 
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:9c76fad57add425e5f0311165f8378dba071e8a79df361a8f6016a2f3476c102"
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:016defb745c710f5526a9e35e826f683dc34224b137b3d8134c301eb1ac759c1"
 COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
 COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
