@@ -25,12 +25,15 @@ async function main(){
     });
     browser=await chromium.launch({headless:true,...(browserPath?{executablePath:browserPath}:{})});
     const cases=[
-      {fixture:'macos',theme:'classic',appearance:'dark',width:1150},
-      {fixture:'macos',theme:'classic',appearance:'light',width:800},
-      {fixture:'linux',theme:'classic',appearance:'dark',width:1150},
-      {fixture:'linux',theme:'classic',appearance:'light',width:390},
-      {fixture:'macos',theme:'noirr',appearance:'dark',width:390},
-      {fixture:'unavailable',theme:'classic',appearance:'dark',width:390},
+      {fixture:'macos',variant:'quiet',theme:'classic',appearance:'dark',width:1150},
+      {fixture:'macos',variant:'busy',theme:'classic',appearance:'light',width:800},
+      {fixture:'linux',variant:'quiet',theme:'classic',appearance:'dark',width:1150},
+      {fixture:'linux',variant:'busy',theme:'classic',appearance:'light',width:1150},
+      {fixture:'linux',variant:'blocked',theme:'classic',appearance:'dark',width:1150},
+      {fixture:'linux',variant:'busy',theme:'classic',appearance:'light',width:390},
+      {fixture:'linux',variant:'blocked',theme:'classic',appearance:'dark',width:390},
+      {fixture:'macos',variant:'quiet',theme:'noirr',appearance:'dark',width:390},
+      {fixture:'unavailable',variant:'quiet',theme:'classic',appearance:'dark',width:390},
     ];
     const evidence=[];
     for(const item of cases){
@@ -38,17 +41,38 @@ async function main(){
       const page=await context.newPage(), errors=[],requests=[];
       page.on('pageerror',error=>errors.push(error.message));
       page.on('request',request=>{if(request.url().includes('/api/v1/'))requests.push(request.url());});
-      await page.goto(`${url}/?fixture=${item.fixture}&theme=${item.theme}&appearance=${item.appearance}#/settings/system`);
+      await page.goto(`${url}/?fixture=${item.fixture}&variant=${item.variant}&theme=${item.theme}&appearance=${item.appearance}#/settings/system`);
       await page.waitForSelector('#system-versions');
       await page.waitForFunction(()=>document.getElementById('main').dataset.phase==='settled');
       assert.deepEqual(errors,[]);
       assert.equal(await page.locator('.system-capability[data-capability]').count(),6);
-      assert.equal(await page.locator('#system-storage').evaluate(node=>node.open),false);
+      // Storage is a flat line unless it has a table to show, and then it starts collapsed.
+      if(await page.locator('#system-storage').count())assert.equal(await page.locator('#system-storage').evaluate(node=>node.open),false);
+      else assert.equal(await page.locator('#system-storage-card .system-flatrow .system-linkbtn').count(),1);
+      // Card order: Transcoding and Additional media support adjacent, Resources after them.
+      const order=await page.evaluate(()=>[...document.querySelectorAll('.system-settings .system-card')].map(card=>card.id||card.querySelector('h2')?.textContent||''));
+      assert.ok(order.indexOf('transcoder-card')+1===order.indexOf('Additional media support'),JSON.stringify(order));
+      assert.deepEqual(order.slice(order.indexOf('Additional media support')+1),['system-resources','system-performance','system-storage-card','system-https','']);
+      assert.equal(await page.locator('#system-resources [data-capacity-row]').count(),2,'the limits arrive in their mount');
+      assert.equal(await page.locator('text=Source launch verification').count(),0);
+      const verdict=await page.locator('#system-resources-verdict').innerText();
+      if(item.variant==='blocked')assert.match(verdict,/Cannot admit/);
+      if(item.fixture==='linux'&&item.variant!=='blocked')assert.match(verdict,/Admitting/);
+      // HTTPS while off is the name and its switch; Save shows only for a change.
+      assert.equal(await page.locator('.system-https-save').isVisible(),false);
+      if(item.variant==='quiet'){
+        assert.equal(await page.locator('#system-https.system-compact .system-https-config').isVisible(),false);
+        await page.locator('#https-enabled').check();
+        assert.equal(await page.locator('.system-https-config').isVisible(),true);
+        assert.equal(await page.locator('.system-https-save').isVisible(),true);
+        await page.locator('#https-enabled').uncheck();
+        assert.equal(await page.locator('.system-https-save').isVisible(),false);
+      }
       assert.equal(await page.locator('#system-logs').evaluate(node=>node.open),false);
       assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>window.innerWidth),false,'page overflows '+JSON.stringify(item));
       await page.waitForTimeout(2200);
       assert.equal(requests.some(request=>/system\/(?:logs|playback-events)/.test(request)),false,'collapsed System fetches invisible data');
-      const file=`${item.fixture}-${item.theme}-${item.appearance}-${item.width}.png`;
+      const file=`${item.fixture}-${item.variant}-${item.theme}-${item.appearance}-${item.width}.png`;
       await page.screenshot({path:path.join(out,file),fullPage:true});
       if(item.fixture==='macos'&&item.width===1150){
         await page.locator('[data-capability="hardware_decoding"] > summary').focus();
@@ -59,6 +83,17 @@ async function main(){
         assert.equal(await page.locator('#node-hwaccel').inputValue(),'software');
         assert.equal(await page.locator('[data-capability="hardware_decoding"]').evaluate(node=>node.open),true);
         assert.match(await page.locator('#node-hwaccel-status').innerText(),/Unsaved preference/);
+      }
+      if(item.fixture==='linux'&&item.variant==='busy'&&item.width===1150){
+        // The cluster's answer repaints the verdict and facts, never the limits being edited.
+        await page.locator('[data-capacity-row="hardware_sessions"] select').selectOption('automatic');
+        await page.locator('[data-admission-dimension="memory"] > summary').click();
+        await page.evaluate(()=>loadAdmissionCluster(PAGE_RENDER_GENERATION,SETTINGS_DATA.sys));
+        assert.equal(await page.locator('[data-capacity-row="hardware_sessions"] select').inputValue(),'automatic');
+        assert.equal(await page.locator('[data-admission-dimension="memory"]').evaluate(node=>node.open),true);
+        assert.match(await page.locator('#system-capacity-status').innerText(),/Unsaved resource choice/);
+      }
+      if(item.fixture==='macos'&&item.width===1150){
         await page.locator('#system-logs > summary').click();
         await page.waitForFunction(()=>document.getElementById('logbox').innerText.includes('Illustrative log entry'));
         await page.locator('#system-logs > summary').click();
@@ -69,7 +104,7 @@ async function main(){
       evidence.push({...item,screenshot:file,page_errors:errors,requests});
       await context.close();
     }
-    fs.writeFileSync(path.join(out,'receipt.json'),JSON.stringify({kind:'shipping-source-api-fixtures',source_files:['crates/plurxd/src/web/index.html','crates/plurxd/src/web/app.css','crates/plurxd/src/web/pages/settings-system.js'].map(file=>({path:file,sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')})),cases:evidence},null,2)+'\n');
+    fs.writeFileSync(path.join(out,'receipt.json'),JSON.stringify({kind:'shipping-source-api-fixtures',source_files:['crates/plurxd/src/web/index.html','crates/plurxd/src/web/app.css','crates/plurxd/src/web/pages/settings-system.js','crates/plurxd/src/web/pages/settings.js'].map(file=>({path:file,sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')})),cases:evidence},null,2)+'\n');
     console.log(`System browser checks passed · ${cases.length} renders · ${out}`);
   }finally{
     if(browser)await browser.close();
