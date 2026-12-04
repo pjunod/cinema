@@ -1126,18 +1126,10 @@ impl RemotePlacementOutcome {
 static REMOTE_PLACEMENTS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
-/// Count one remote placement outcome on this coordinator, in
-/// `plurx_adaptive_remote_placements_total` and as a `remote_placement`
-/// cluster-feature outcome naming the peer and why.
-#[cfg_attr(
-    not(target_os = "linux"),
-    allow(dead_code, reason = "Remote adaptive placement is Linux-only.")
-)]
 /// Remote placement outcomes recorded inside a scope, for a caller that
 /// reports them per stream (Activity): `(reason, peer_node_id, detail)`.
-pub(crate) type RemotePlacementNotes = std::sync::Arc<
-    std::sync::Mutex<Vec<(crate::cluster_features::Reason, String, String)>>,
->;
+pub(crate) type RemotePlacementNotes =
+    std::sync::Arc<std::sync::Mutex<Vec<(crate::cluster_features::Reason, String, String)>>>;
 
 tokio::task_local! {
     /// Set by a caller that wants this task's placement outcomes; unset, a
@@ -1145,6 +1137,13 @@ tokio::task_local! {
     pub(crate) static REMOTE_PLACEMENT_NOTES: RemotePlacementNotes;
 }
 
+/// Count one remote placement outcome on this coordinator, in
+/// `plurx_adaptive_remote_placements_total` and as a `remote_placement`
+/// cluster-feature outcome naming the peer and why.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "Remote adaptive placement is Linux-only.")
+)]
 pub(crate) fn record_remote_placement(
     outcome: RemotePlacementOutcome,
     peer_node_id: &str,

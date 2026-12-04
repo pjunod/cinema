@@ -1621,11 +1621,7 @@ async fn route(
                 deadline,
             );
             let answered = if clocked {
-                clock
-                    .answer(response)
-                    .await
-                    .map_err(ApiError::from)
-                    .and_then(|inner| inner)
+                clock.answer(response).await.and_then(|inner| inner)
             } else {
                 response.await
             };

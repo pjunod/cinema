@@ -248,10 +248,6 @@ fn admission_refusals_window_counts_the_last_hour_with_first_and_last_times() {
             last_unix: Some(T0)
         }
     );
-    // A bucket reused an hour later forgets its earlier minute.
-    window.record_at(T0 + 3600);
-    assert_eq!(window.summary(T0 + 3600).count, 1);
-
     let mut capacity = plurx_core::adaptive_resources::ResourceCapacity::from(
         plurx_core::process::observation::Metric::Known(
             plurx_core::adaptive_resources::ResourceVector::default(),
@@ -267,6 +263,10 @@ fn admission_refusals_window_counts_the_last_hour_with_first_and_last_times() {
     assert_eq!(json["last_refusal_unix"], T0);
     let bare = serde_json::to_value(NodeAdmission::from_capacity(&capacity)).expect("bare");
     assert!(bare.get("refusals_window").is_none());
+
+    // A bucket reused an hour later forgets its earlier minute.
+    window.record_at(T0 + 3600);
+    assert_eq!(window.summary(T0 + 3600).count, 1);
 }
 
 #[test]
