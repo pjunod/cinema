@@ -4369,7 +4369,8 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
-        shippedSource("preparedFramesMeet"), shippedSource("exposePreparedReplacementAtFrame"),
+        shippedSource("preparedFrameOffsetSeconds"), shippedSource("preparedFramesMeet"),
+        shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
         shippedSource("exposePreparedReplacement"),
         // D1: the seam's outcome, reported (beacon only).
@@ -4737,6 +4738,40 @@ async function main() {
     h.provePrepared();
     assert.equal(p.hls, h.instances[0], "the successor becomes authoritative after both frame proofs");
   }
+
+  await test("prepared MSE corrects stable decoded lag before exposing fresh frames",()=>{
+    const h=preparedHarness();
+    h.live.currentTime=20;
+    h.live.ranges=[[18,29]];
+    const incumbent={destroy(){}};
+    const p=h.set(preparedPlayer({hls:incumbent}));
+    h.handle(prepareAction());
+    const spare=h.spare;
+    spare.frameCallback();
+    h.instances[0].events.manifest();
+    spare.currentTime=20;
+    spare.ranges=[[19,30]];
+    h.instances[0].events.append();
+    h.live.paused=false;
+
+    const present=(node,tick,filmTick)=>node.frameCallback(tick*1000/30,{
+      mediaTime:20+filmTick/30,expectedDisplayTime:tick*1000/30,presentedFrames:tick+1,
+    });
+    for(let tick=0;tick<=3;tick++) present(spare,tick,tick-2);
+    present(h.live,3,3);
+    assert.equal(spare.currentTime,20,"one frame pair does not justify a seek");
+    present(spare,4,2);
+    assert.ok(Math.abs(spare.currentTime-(20+2/30))<1e-9);
+    assert.equal(p.hls,incumbent,"the correction itself cannot commit");
+    assert.equal(spare.id,"video-prepared");
+    spare.seeking=true;
+    present(spare,5,3);
+    spare.seeking=false;
+    for(let tick=6;tick<=9;tick++) present(spare,tick,tick);
+    assert.equal(p.hls,incumbent,"successor frames alone cannot commit");
+    present(h.live,9,9);
+    assert.equal(p.hls,h.instances[0],"fresh aligned frames authorize the handoff");
+  });
 
   // Preparing a second HLS pipeline temporarily gives it the shaped link.
   // Every abort and the bounded pause must restore incumbent loading.
@@ -7843,7 +7878,8 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 });
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
-  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFramesMeet"),
+  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFrameOffsetSeconds"),
+    shippedSource("preparedFramesMeet"),
     "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
   const {cadence,meet}=scope();
   const interval=cadence({mediaTime:8,presentedFrames:10},{mediaTime:8.125,presentedFrames:13});

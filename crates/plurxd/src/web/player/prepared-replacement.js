@@ -1132,12 +1132,13 @@ function preparedAlignSeek(spare,wanted){
 // half the ordinary lead in front of it. Half, not the whole lead: this is a
 // re-check after a seek the preparation already earned its runway for, and
 // demanding the full lead again would fail a successor that is fine.
-function preparedAlignedBuffered(spare){
+function preparedAlignedBuffered(spare,advance=0){
   try{
     if(!(Number(spare.readyState)>=3)) return false;
-    const at=spare.currentTime||0, need=at+PREPARED_BUFFER_LEAD_MS/2000;
+    const at=spare.currentTime||0, need=at+advance+PREPARED_BUFFER_LEAD_MS/2000;
+    const start=at+(advance>0?0:0.25);
     for(let i=0;i<spare.buffered.length;i++){
-      if(spare.buffered.start(i)<=at+0.25&&spare.buffered.end(i)>=need) return true;
+      if(spare.buffered.start(i)<=start&&spare.buffered.end(i)>=need) return true;
     }
   }catch(e){}
   return false;
@@ -1156,13 +1157,16 @@ function preparedFrameCadence(previous,current){
   return Number.isInteger(frames)&&frames>0&&Number.isFinite(interval)
     &&interval>0&&interval<=1?interval:null;
 }
-function preparedFramesMeet(incumbent,target,frameSeconds,rate){
-  if(!incumbent||!target||!Number.isFinite(frameSeconds)||frameSeconds<=0
-    ||!Number.isFinite(rate)||rate<=0) return false;
+function preparedFrameOffsetSeconds(incumbent,target,rate){
+  if(!incumbent||!target||!Number.isFinite(rate)||rate<=0) return NaN;
   const values=[incumbent.filmSeconds,target.filmSeconds,incumbent.displayMs,target.displayMs];
-  if(!values.every(Number.isFinite)) return false;
+  if(!values.every(Number.isFinite)) return NaN;
   const projected=target.filmSeconds+(incumbent.displayMs-target.displayMs)*rate/1000;
-  return Math.abs(projected-incumbent.filmSeconds)<=frameSeconds+1e-9;
+  return projected-incumbent.filmSeconds;
+}
+function preparedFramesMeet(incumbent,target,frameSeconds,rate){
+  return Number.isFinite(frameSeconds)&&frameSeconds>0
+    &&Math.abs(preparedFrameOffsetSeconds(incumbent,target,rate))<=frameSeconds+1e-9;
 }
 function exposePreparedReplacementAtFrame(p,state,v,spare){
   const voluntary=!!(p.directedChange&&(p.directedChange.retainIncumbent||p.directedChange.autoMove?.retainIncumbent));
@@ -1183,6 +1187,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let settled=false,priorMediaTime=null,advancingSteps=0;
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
+  let previousLag=null,corrected=false;
   let videoCallbacks=0,badFrames=0,lastFrameAt=null,lastAdvancingFrameAt=null;
   state.overlapPhase="video";
   const live=()=>PLAYER===p&&preparedState(p)===state
@@ -1262,8 +1267,41 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // deadline, instead of comparing only the incumbent's new frame against
     // the successor's preceding frame. Exposure still requires the same
     // decoded one-frame tolerance and fresh evidence from both observers.
-    if(!preparedFramesMeet(incumbentFrame,targetFrame,frameSeconds,Number(v.playbackRate))) return false;
-    finish(true);
+    const rate=Number(v.playbackRate);
+    if(preparedFramesMeet(incumbentFrame,targetFrame,frameSeconds,rate)){
+      finish(true);
+      return true;
+    }
+    if(!state.hls||corrected||!Number.isFinite(frameSeconds)) return false;
+    // Chrome can match the element clocks while the MSE successor presents
+    // older pictures. Re-aim only on repeated decoded lag, within the same
+    // buffered range. The existing deadline still owns the renewed proof.
+    const lag=-preparedFrameOffsetSeconds(incumbentFrame,targetFrame,rate);
+    if(!(lag>frameSeconds&&lag*1000<=PREPARED_ALIGN_SLACK_MS)){
+      previousLag=null;
+      return false;
+    }
+    if(previousLag?.frame===targetFrame) return false;
+    const stable=previousLag&&Math.abs(previousLag.seconds-lag)<=frameSeconds/2;
+    previousLag={frame:targetFrame,seconds:lag};
+    if(!stable||!preparedAlignedBuffered(spare,lag)) return false;
+    corrected=true;
+    if(state.exposeFrameCallbackId!=null)
+      cancelPlaybackVideoFrame(spare,state.exposeFrameCallbackId);
+    if(state.handoffFrameCallbackId!=null)
+      cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId);
+    state.exposeFrameCallbackId=null;
+    state.handoffFrameCallbackId=null;
+    state.overlapPhase="corrected-video";
+    priorFrame=null;targetFrame=null;frameSeconds=null;
+    priorMediaTime=null;advancingSteps=0;lastAdvancingFrameAt=null;
+    incumbentFrame=null;lastIncumbentFrameAt=null;
+    try{
+      spare.currentTime+=lag;
+    }catch(e){ finish(false,"frame-alignment-seek");return true; }
+    clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frames",
+      message:`prepared ${state.sessionId} corrected decoded lag of ${Math.round(lag*1000)} ms`},playbackContext()));
+    requestFrame();
     return true;
   };
   const requestIncumbentFrame=()=>{
@@ -1290,6 +1328,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     state.exposeFrameCallbackId=null;
     if(settled) return;
     if(!live()){ finish(false,"stale-owner"); return; }
+    if(state.overlapPhase==="corrected-video"&&spare.seeking){ requestFrame();return; }
     lastFrameAt=performance.now();
     videoCallbacks++;
     const mediaTime=Number(meta&&meta.mediaTime);
