@@ -528,11 +528,13 @@ test("cockpit Settings makes the active tab and long System values distinct", as
   );
 
   // System's values are prose and paths, not cockpit labels. Keep the label
-  // treatment on dt, restore natural case/wrapping on dd, and give storage's
-  // potentially huge root list the shrinking column rather than max-content.
+  // treatment on dt, restore natural case/wrapping on dd, and let storage's
+  // potentially huge root list wrap in its own column rather than push the
+  // rates off the card.
   assert.match(SHIPPED_UI, /\.kvgrid dd\{[\s\S]*?text-transform:none;word-break:normal/);
-  assert.match(SHIPPED_UI, /\.storage-table\{grid-template-columns:minmax\(0,1fr\) max-content/);
-  assert.match(shippedSource("storageHtml"), /class="stgtable storage-table"/);
+  assert.match(SHIPPED_UI, /\.system-storage-body td:first-child\{overflow-wrap:anywhere\}/);
+  assert.match(SHIPPED_UI, /\.system-performance th:first-child,\.system-performance td:first-child\{[^}]*white-space:normal/);
+  assert.match(shippedSource("systemStorageCard"), /class="card system-card system-compact system-performance" id="system-storage-card"/);
   assert.match(shippedSource("systemVersionsCard"), /system-kv/);
   assert.match(SHIPPED_UI, /\.system-kv>\*\{min-width:0\}/);
   // Watch-state durability is reported once, on the Cluster tab, and nowhere
@@ -937,7 +939,7 @@ test("Settings loads only the active tab manifest", () => {
     maintenance: { required: ["settings", "dvConversions"], secondary: ["developerReadiness"] },
     users: { required: ["settings", "users"], secondary: [] },
     // Resource limits (saved capacity choices) come only from /settings.
-    system: { required: ["sys"], secondary: ["https", "sourceLaunch", "settings"] },
+    system: { required: ["sys"], secondary: ["https", "settings"] },
     // The feature report fans out like the status, so it never holds the board.
     cluster: { required: ["cluster"], secondary: ["clusterOps", "clusterFeatures", "developerReadiness", "settings"] },
     // Settings → Sharing lists pending invitations (approved redesign, 2026-11-28).
@@ -1767,9 +1769,9 @@ test("Settings executes exact required and secondary waves for every tab", async
     analysis:{required:["/settings","/analysis/summary"],secondary:["/developer/readiness"]},
     maintenance:{required:["/settings","/dv-conversions"],secondary:["/developer/readiness"]},
     users:{required:["/settings","/users"],secondary:[]},
-    // The Resource limits card paints from the saved capacity choices, which only
-    // /settings carries; it fills its own mount, so the System page never waits for it.
-    system:{required:["/system"],secondary:["/system/https","/developer/source-launch","/settings"]},
+    // The Resources card's limits paint from the saved capacity choices, which only
+    // /settings carries; they fill their own mount, so the System page never waits for it.
+    system:{required:["/system"],secondary:["/system/https","/settings"]},
     // The cluster settings cards fill their own mount when /settings lands; the
     // health board never waits for it.
     cluster:{required:["/cluster/nodes"],secondary:["/cluster/status","/cluster/features","/developer/readiness","/settings","cluster-log"]},
@@ -1792,9 +1794,9 @@ test("Settings executes exact required and secondary waves for every tab", async
     const harness=new Function(
       "location","SETTINGS_ENDPOINTS","SETTINGS_MANIFEST","settingsTab","renderSettings",
       "patchSettingsSecondary","patchSettingsSecondaryError","refreshLogs","refreshClusterLogs",
-      "setPageFailure","setPagePhase","document","applySourceLaunch",
+      "setPageFailure","setPagePhase","document",
       `let PAGE_RENDER_GENERATION=1,SETTINGS=null,TRAKT=null,CLUSTER_LOADED=false,
-         SETTINGS_HTTPS_EPOCH=0,SETTINGS_SOURCE_LAUNCH_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map(),
+         SETTINGS_HTTPS_EPOCH=0,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map(),
          DV_SETTINGS_POLL_AT=0; const DV_PROGRESS_POLL_MS=10000;
        const SERVER={cluster_enabled:${expected.legacy?"undefined":expected.clustered!==false}};
        ${shippedSource("settingsClusterEnabled")};
@@ -1804,7 +1806,6 @@ test("Settings executes exact required and secondary waves for every tab", async
        ${shippedSource("cacheSettings")};
        ${shippedSource("cacheTrakt")};
        ${shippedSource("loadSettingsKey")};
-       ${shippedSource("loadSourceLaunchCard")};
        ${shippedSource("loadSettingsTab")};
        return {load:()=>loadSettingsTab(1,${JSON.stringify(tab)})};`,
     )(
@@ -1812,7 +1813,7 @@ test("Settings executes exact required and secondary waves for every tab", async
       ()=>phases.push("secondary-patch"),()=>phases.push("secondary-error"),
       ()=>new Promise(resolve=>logReleases.push({kind:"system-log",resolve})),
       ()=>new Promise(resolve=>logReleases.push({kind:"cluster-log",resolve})),
-      ()=>{},(_,__,phase)=>phases.push(phase),{getElementById:()=>null},()=>phases.push("secondary-patch"),
+      ()=>{},(_,__,phase)=>phases.push(phase),{getElementById:()=>null},
     );
     const load=harness.load(); await nextTurn();
     assert.deepEqual(requests.map(request=>request.url),expected.required,`${tab} required wave`);
