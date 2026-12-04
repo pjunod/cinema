@@ -1292,14 +1292,15 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
 /// Rewind the Plex source connector tables (v152 accounts, v153 imports, v154
-/// sessions, v155 server epochs, v156 the session player key, which goes
-/// with its table). They are newest and independent of every older
-/// extension, so the fixture drops them only when they are empty.
+/// sessions, v155 server epochs, v156 the session player key and v157 the
+/// session predecessor, which go with their table). They are newest and
+/// independent of every older extension, so the fixture drops them only when
+/// they are empty.
 fn rewind_empty_plex_to_v151(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(152..=156).contains(&version) {
+    if !(152..=157).contains(&version) {
         return;
     }
     let tables = [

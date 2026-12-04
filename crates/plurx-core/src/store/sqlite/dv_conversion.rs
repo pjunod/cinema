@@ -1825,6 +1825,8 @@ mod tests {
             "CREATE TABLE plex_server_epochs",
             // v156: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
+            // v157: the Plex session predecessor, dropped with its table.
+            "ADD COLUMN predecessor",
         ];
 
         assert!(

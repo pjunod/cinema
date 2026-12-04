@@ -77,6 +77,13 @@ const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
+/// The Plex session predecessor (v157); an older source has none, which the
+/// Hiqlite import projects as NULL.
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 157;
+const _: () = assert!(migration_is(
+    PLEX_PREDECESSOR_SCHEMA,
+    super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
+));
 const _: () = assert!(migration_is(
     OFFLINE_STORED_SUBTITLE_SCHEMA,
     super::OFFLINE_STORED_SUBTITLE_COLUMN,
@@ -1426,6 +1433,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
     // v156: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
+    // v157: the predecessor a make-before-break Plex successor names.
+    super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

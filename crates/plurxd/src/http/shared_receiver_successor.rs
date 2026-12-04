@@ -39,7 +39,7 @@ const MAX_ACK_REPLIES: usize = 8;
 /// `prepare_replacement` alone is the Local promise: a client that has not
 /// also declared the Shared one would keep beating progress on the session it
 /// left, so it is answered `none` and reopens (P0).
-pub(super) fn accepts_shared_successor(request: &ControlRequestV1) -> bool {
+pub(crate) fn accepts_shared_successor(request: &ControlRequestV1) -> bool {
     request.accepts(PREPARE_REPLACEMENT_ACTION)
         && request.accepts(SHARED_PREPARE_REPLACEMENT_ACTION)
 }
@@ -140,15 +140,15 @@ struct AckReply {
 /// exchanges, bounded. They move to the registry tombstone when the retired
 /// session is pruned, so a lost commit answer still replays.
 #[derive(Default)]
-pub(super) struct AckReplies(std::collections::VecDeque<AckReply>);
+pub(crate) struct AckReplies(std::collections::VecDeque<AckReply>);
 
 impl AckReplies {
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
     /// The earlier answer to this exchange (same client instance and
     /// sequence): exact for the same request, `Changed` for another one.
-    pub(super) fn replay(&self, request: &ControlRequestV1) -> Option<AckReplay> {
+    pub(crate) fn replay(&self, request: &ControlRequestV1) -> Option<AckReplay> {
         request.acknowledgement.as_ref()?;
         let fingerprint = request.fingerprint()?;
         let reply = self.0.iter().find(|reply| {
@@ -161,7 +161,7 @@ impl AckReplies {
             AckReplay::Changed
         })
     }
-    fn retain(&mut self, request: &ControlRequestV1, body: &[u8]) {
+    pub(crate) fn retain(&mut self, request: &ControlRequestV1, body: &[u8]) {
         let Some(fingerprint) = request.fingerprint() else {
             return;
         };
@@ -240,14 +240,14 @@ impl Drop for CommitAnswerWriter {
 
 /// What an acknowledgement asks of the current slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum AckPlan {
+pub(crate) enum AckPlan {
     Commit(String),
     Abort(String),
     Report,
 }
 
 /// An exact earlier acknowledgement answer, or a refusal of a changed one.
-pub(super) enum AckReplay {
+pub(crate) enum AckReplay {
     Exact(Vec<u8>),
     Changed,
 }
@@ -311,7 +311,7 @@ impl ReceiverStartInner {
 ///
 /// Fields are removed rather than nulled, because the Source closes every
 /// provided field against the typed create body.
-pub(super) fn successor_request(
+pub(crate) fn successor_request(
     original: &str,
     selection: &ClientSelection,
     start_ms: i64,

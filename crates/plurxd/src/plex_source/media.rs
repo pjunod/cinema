@@ -11,6 +11,12 @@
 //! checks the viewer is still where the session admitted it, and that the
 //! session's last renewal still holds its authority.
 //!
+//! The control exchange also carries make-before-break successors (§5.2) on
+//! Cinema's wire: a qualifying ask stages a successor Plex Start, the answer
+//! offers it as `prepare` once it publishes, and the client's acknowledgement
+//! commits or withdraws it. Acknowledgement answers are replayed exactly,
+//! also after the predecessor settled.
+//!
 //! A live Plex route another node owns is forwarded to that owner over the
 //! authenticated cluster hop (T3b-2b), carrying the viewer address this node
 //! computed; the owner serves it here, through `serve`, exactly as if it had
@@ -18,7 +24,7 @@
 
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -32,6 +38,7 @@ use plurx_plex::PmsError;
 use crate::http::error::ApiError;
 use crate::http::hls::control_error;
 use crate::http::shared_receiver_playback::forwarding::{relay_plex, PlexForwardOperation};
+use crate::http::shared_receiver_playback::successor::{AckPlan, AckReplay};
 use crate::playback_control::{
     self as pc, ControlAction, ControlRelayRequest, ControlRequestV1, ControlResponseV1,
     PlaybackDemand,
@@ -145,6 +152,19 @@ fn unverified(suffix: &str, request: &Request) -> Response {
     .into_response()
 }
 
+/// The login a public request presented as its bearer, hashed as the store
+/// keeps it. The session id in the path is the capability; a login is what
+/// a successor proves its authority with (playback §5.2 "Start").
+fn presented_login(request: &Request) -> Option<String> {
+    let value = request
+        .headers()
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    let token = value.strip_prefix("Bearer ")?.trim();
+    (!token.is_empty()).then(|| plurx_core::auth::hash_token(token))
+}
+
 /// A public request for a Plex session this node owns.
 pub(crate) async fn serve_public(
     state: &AppState,
@@ -153,7 +173,10 @@ pub(crate) async fn serve_public(
     request: Request,
 ) -> Response {
     match public_viewer(state, &request) {
-        Some(viewer) => serve(state, session, suffix, viewer, request).await,
+        Some(viewer) => {
+            let login = presented_login(&request);
+            serve(state, session, suffix, viewer, login, request).await
+        }
         None => unverified(suffix, &request),
     }
 }
@@ -165,12 +188,38 @@ pub(crate) async fn elsewhere(
     state: &AppState,
     route: &MediaSessionRoute,
     suffix: &str,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let Some(viewer) = public_viewer(state, &request) else {
         return unverified(suffix, &request);
     };
     let epoch = u64::try_from(route.owner_epoch).ok();
+    // A commit retires the session it was sent to: its lost answer still
+    // replays from what this node retained when the session left.
+    if is_control(suffix, &request) {
+        if let Some(session) = uuid::Uuid::parse_str(&route.session_id)
+            .ok()
+            .filter(|session| state.sharing.plex_sessions.has_settled_replies(*session))
+        {
+            let (parts, body) = request.into_parts();
+            let Ok(bytes) = axum::body::to_bytes(body, pc::MAX_REQUEST_BYTES).await else {
+                return invalid_control();
+            };
+            if let Some(replay) = serde_json::from_slice::<ControlRequestV1>(&bytes)
+                .ok()
+                .and_then(|exchange| {
+                    state
+                        .sharing
+                        .plex_sessions
+                        .settled_replay(session, &exchange)
+                        .map(|replay| replay_response(replay, &exchange))
+                })
+            {
+                return replay;
+            }
+            request = Request::from_parts(parts, Body::from(bytes));
+        }
+    }
     if route.state != "active" || route.lease_expires_at_ms <= clock_ms() {
         return ended(suffix, &request, Some(route.incarnation_id.clone()), epoch);
     }
@@ -258,18 +307,22 @@ pub(crate) async fn serve_forwarded(
             reason = "plex_forward_owner_mismatch", "refusing a forwarded Plex request");
         return None;
     }
-    Some(serve(state, session, suffix, viewer, request).await)
+    // The hop carries no client header, so no login: a successor staged by a
+    // forwarded exchange proves the predecessor's own login afresh.
+    Some(serve(state, session, suffix, viewer, None, request).await)
 }
 
 /// Serve one request for a Plex session this node owns. `viewer` is the
 /// address the receiving node computed: this node's own for a direct
-/// request, the edge's for a forwarded one.
+/// request, the edge's for a forwarded one. `login` is the login a direct
+/// request presented.
 async fn serve(
     state: &AppState,
     session: Arc<PlexSession>,
     suffix: &str,
     viewer: IpAddr,
-    request: Request,
+    login: Option<String>,
+    mut request: Request,
 ) -> Response {
     let generation = Some(session.incarnation.to_string());
     let epoch = u64::try_from(session.owner_epoch).ok();
@@ -277,6 +330,27 @@ async fn serve(
         tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
             reason = "plex_viewer_left_admitted_subnet", "ending a Plex session");
         session.request_end("revoked");
+    }
+    // A lost acknowledgement answer replays exactly, even after the commit
+    // it carried began ending this session; it writes and sends nothing.
+    let mut control_body = None;
+    if is_control(suffix, &request) {
+        let Ok(bytes) =
+            axum::body::to_bytes(std::mem::take(request.body_mut()), pc::MAX_REQUEST_BYTES).await
+        else {
+            return invalid_control();
+        };
+        if let Some(replay) = serde_json::from_slice::<ControlRequestV1>(&bytes)
+            .ok()
+            .and_then(|exchange| {
+                session
+                    .acknowledgement_replay(&exchange)
+                    .map(|replay| replay_response(replay, &exchange))
+            })
+        {
+            return replay;
+        }
+        control_body = Some(bytes);
     }
     if is_delete(suffix, &request) {
         session.request_end("deleted");
@@ -293,10 +367,10 @@ async fn serve(
         return ended(suffix, &request, generation, epoch);
     }
     // Every request the session serves, local or forwarded, starts its
-    // idle clock again.
+    // idle clock again (an uncommitted successor's excepted).
     session.touch();
-    if is_control(suffix, &request) {
-        return control(state, &session, request).await;
+    if let Some(bytes) = control_body {
+        return control(state, &session, &bytes, login).await;
     }
     if request.method() != Method::GET {
         return plain(StatusCode::METHOD_NOT_ALLOWED);
@@ -465,11 +539,69 @@ fn status(session: &PlexSession) -> Response {
         .into_response()
 }
 
+/// The body of a control request is not a bounded v1 request.
+fn invalid_control() -> Response {
+    control_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_control",
+        "the control body is not a bounded v1 request",
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+/// An earlier acknowledgement answer, or the refusal of a changed one.
+fn replay_response(replay: AckReplay, exchange: &ControlRequestV1) -> Response {
+    match replay {
+        AckReplay::Exact(body) => (
+            StatusCode::OK,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            body,
+        )
+            .into_response(),
+        AckReplay::Changed => control_error(
+            StatusCode::CONFLICT,
+            "stale_control",
+            "the generation, client instance, or sequence fence is stale",
+            Some(exchange.generation.clone()),
+            Some(exchange.control_epoch),
+            None,
+            None,
+        ),
+    }
+}
+
+/// Whether the operator allows prepared handoffs: the switch Cinema's
+/// prepared successor honours, on by default.
+async fn prepared_handoff_enabled(state: &AppState) -> bool {
+    match state
+        .store
+        .get_setting(plurx_core::store::keys::PREPARED_QUALITY_HANDOFF)
+        .await
+    {
+        Ok(value) => plurx_core::store::stored_switch(value.as_deref(), true),
+        Err(_) => false,
+    }
+}
+
 /// The control exchange: validated as Cinema validates it, answered with
-/// `action: none`. Plex never prepares a successor, so every exchange
-/// declines one (`preparation: none`) and a selection change makes the
-/// client start afresh. `demand: end` ends the session.
-async fn control(state: &AppState, session: &PlexSession, request: Request) -> Response {
+/// `action: none` and Plex's own preparation answer (playback §5.2). A
+/// client that can hold a prepared successor is staged and offered one for
+/// a changed ask; any other selection change is declined
+/// (`preparation: none`) and the client starts afresh. An acknowledgement
+/// commits or withdraws the offered successor. `demand: end` ends the
+/// session.
+async fn control(
+    state: &AppState,
+    session: &Arc<PlexSession>,
+    bytes: &[u8],
+    login: Option<String>,
+) -> Response {
     let generation = session.incarnation.to_string();
     let Some(epoch) = u64::try_from(session.owner_epoch).ok() else {
         return retry_later();
@@ -485,27 +617,8 @@ async fn control(state: &AppState, session: &PlexSession, request: Request) -> R
             field,
         )
     };
-    let Ok(bytes) = axum::body::to_bytes(request.into_body(), pc::MAX_REQUEST_BYTES).await else {
-        return control_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_control",
-            "the control body is not a bounded v1 request",
-            None,
-            None,
-            None,
-            None,
-        );
-    };
-    let Ok(exchange) = serde_json::from_slice::<ControlRequestV1>(&bytes) else {
-        return control_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_control",
-            "the control body is not a bounded v1 request",
-            None,
-            None,
-            None,
-            None,
-        );
+    let Ok(exchange) = serde_json::from_slice::<ControlRequestV1>(bytes) else {
+        return invalid_control();
     };
     let Some(served) = session.served() else {
         return retry_later();
@@ -534,9 +647,22 @@ async fn control(state: &AppState, session: &PlexSession, request: Request) -> R
             None,
         );
     }
-    if exchange.acknowledgement.is_some()
-        || !session.fence(&exchange.client_instance_id, exchange.sequence)
-    {
+    // An acknowledgement settles this session's own successor slot.
+    let plan = match exchange.acknowledgement.as_ref() {
+        None => None,
+        Some(_) => match session.plan_acknowledgement(&exchange, Instant::now()) {
+            Ok(plan) => Some(plan),
+            Err(()) => {
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "stale_control",
+                    "the acknowledgement names no current prepared successor",
+                    None,
+                )
+            }
+        },
+    };
+    if !session.fence(&exchange.client_instance_id, exchange.sequence) {
         return refuse(
             StatusCode::CONFLICT,
             "stale_control",
@@ -566,7 +692,7 @@ async fn control(state: &AppState, session: &PlexSession, request: Request) -> R
     } else {
         exchange.buffered_through_ms.saturating_sub(anchor).max(0)
     };
-    let response = ControlResponseV1 {
+    let mut response = ControlResponseV1 {
         protocol: pc::PROTOCOL_V1.to_owned(),
         generation: generation.clone(),
         control_epoch: epoch,
@@ -603,13 +729,35 @@ async fn control(state: &AppState, session: &PlexSession, request: Request) -> R
         effective_selection: served.effective.clone(),
         action: ControlAction::None,
     };
+    // A commit is applied only once its answer is valid and serialized: its
+    // answer is `none` (the committed slot offers nothing further).
+    let mut commit = None;
+    match plan {
+        Some(AckPlan::Commit(action_id)) => commit = Some(action_id),
+        Some(AckPlan::Abort(action_id)) => {
+            session.abort_successor(&action_id);
+        }
+        Some(AckPlan::Report) => {}
+        None if !terminal => {
+            if let Some(digest) =
+                session.observe_ask(&exchange, prepared_handoff_enabled(state).await)
+            {
+                session.stage_successor(state, &exchange, login, digest, Instant::now());
+            }
+        }
+        None => {}
+    }
+    if !terminal && commit.is_none() {
+        session.compose_preparation(&mut response, &exchange, Instant::now());
+    }
+    let acknowledgement = exchange.acknowledgement.is_some();
     let valid = response.is_valid_for(&ControlRelayRequest {
         session_id: session.session_id.to_string(),
         generation: generation.clone(),
         expected_owner_node_id: state.node_id.clone(),
         expected_owner_epoch: session.owner_epoch,
         deadline_unix_ms: 0,
-        control: exchange,
+        control: exchange.clone(),
     });
     if !valid {
         return control_error(
@@ -622,10 +770,34 @@ async fn control(state: &AppState, session: &PlexSession, request: Request) -> R
             None,
         );
     }
+    let Ok(body) = serde_json::to_vec(&response) else {
+        return retry_later();
+    };
+    if let Some(action_id) = &commit {
+        if !session.commit_successor(action_id) {
+            return refuse(
+                StatusCode::CONFLICT,
+                "stale_control",
+                "the acknowledgement lost its prepared successor",
+                None,
+            );
+        }
+    }
+    if acknowledgement {
+        session.retain_acknowledgement_reply(&exchange, &body);
+    }
+    // The commit answer is retained first: the predecessor then ends as
+    // superseded, and a lost answer still replays.
+    if commit.is_some() {
+        session.request_end("superseded");
+    }
     (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(response),
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
     )
         .into_response()
 }

@@ -36,6 +36,9 @@ const PLEX_KIND: &str =
     "EXISTS(SELECT 1 FROM sharing_plex_imports pi WHERE pi.import_id=json_extract($3,'$.import_id'))";
 /// Unsettled Plex sessions per import, counted across the cluster.
 const PLEX_SESSION_BUDGET: i64 = 2;
+/// The import's ceiling while a make-before-break successor prepares its
+/// replacement beside the predecessor it names (playback §5.1, A-17288344).
+const PLEX_SUCCESSOR_CEILING: i64 = 3;
 /// Fixed assertion: its malformed JSON is evaluated only when the predicate
 /// refuses, aborting the whole transaction.
 const REFUSED: &str = "INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,connection,rating_key,part_key,delivery,state,created_at_ms,updated_at_ms) SELECT json_extract('plex_session_authority_refused','$'),'','','','','','','transcode','starting',0,0 WHERE NOT ";
@@ -56,14 +59,28 @@ pub(super) fn plex_authority_predicate() -> String {
 
 /// Exact `starting` row for the row JSON parameter `r`.
 fn exact_row(r: &str) -> String {
-    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.player_key=json_extract({r},'$.player_key') AND p.state='starting' AND p.end_settled IS NULL")
+    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.player_key=json_extract({r},'$.player_key') AND p.predecessor IS json_extract({r},'$.predecessor') AND p.state='starting' AND p.end_settled IS NULL")
+}
+
+/// The import's transcode budget (playback §5.1). Parameters: $2 user,
+/// $3 scope, $6 incarnation, $9 row JSON.
+///
+/// An ordinary Start is admitted while fewer than 2 other rows of the import
+/// are unsettled. A successor names its predecessor P: P must be the same
+/// import's, user's and player's live session, and no other unsettled row
+/// may name P. It is admitted while fewer than 2 rows other than P are
+/// unsettled and the import stays at or below 3 with it, so two players
+/// switching at once can never reach 4.
+fn plex_budget() -> String {
+    let unsettled = "SELECT count(*) FROM sharing_plex_sessions p WHERE p.import_id=json_extract($3,'$.import_id') AND p.state<>'ended' AND p.incarnation_id<>$6";
+    format!("CASE WHEN json_extract($9,'$.predecessor') IS NULL THEN ({unsettled})<{PLEX_SESSION_BUDGET} ELSE json_extract($9,'$.predecessor')<>$6 AND EXISTS(SELECT 1 FROM sharing_plex_sessions q JOIN media_sessions s ON s.incarnation_id=q.incarnation_id WHERE q.incarnation_id=json_extract($9,'$.predecessor') AND q.import_id=json_extract($3,'$.import_id') AND q.player_key=json_extract($9,'$.player_key') AND q.state='active' AND s.user_id=$2 AND s.state='active') AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions q WHERE q.predecessor=json_extract($9,'$.predecessor') AND q.state<>'ended' AND q.incarnation_id<>$6) AND ({unsettled} AND p.incarnation_id<>json_extract($9,'$.predecessor'))<{PLEX_SESSION_BUDGET} AND ({unsettled})<{PLEX_SUCCESSOR_CEILING} END")
 }
 
 /// Activation guard. Parameters: $1-$5 authority, $6 incarnation, $7 recipe,
 /// $8 session, $9 row JSON; `floor` may use $10-$12.
 pub(super) fn plex_activation_predicate(floor: &str) -> String {
     let exact = exact_row("$9");
-    format!("{} AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND NOT (s.user_id=$2 AND s.recipe_json=$7 AND s.session_id=$8 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=s.incarnation_id AND {exact}))) AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE (p.incarnation_id=$6 OR p.plex_session=$6) AND NOT (p.incarnation_id=$6 AND {exact} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6))) AND (SELECT count(*) FROM sharing_plex_sessions p WHERE p.import_id=json_extract($3,'$.import_id') AND p.state<>'ended' AND p.incarnation_id<>$6)<{PLEX_SESSION_BUDGET} AND ({floor})", plex_authority_predicate())
+    format!("{} AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND NOT (s.user_id=$2 AND s.recipe_json=$7 AND s.session_id=$8 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=s.incarnation_id AND {exact}))) AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE (p.incarnation_id=$6 OR p.plex_session=$6) AND NOT (p.incarnation_id=$6 AND {exact} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6))) AND ({}) AND ({floor})", plex_authority_predicate(), plex_budget())
 }
 
 /// The live blocked route and its pointer. Parameters: $1 incarnation,
@@ -140,6 +157,7 @@ pub(crate) fn plex_activation_statements(
         "delivery": row.proposal.as_str(),
         "viewer_address": row.viewer_address,
         "player_key": row.player_key,
+        "predecessor": row.predecessor,
     })
     .to_string();
     let mut values = authority_values(authority)?;
@@ -165,7 +183,7 @@ pub(crate) fn plex_activation_statements(
     Ok(Some(PlexActivationStatements {
         guard,
         binding: vec![
-            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,viewer_address,player_key,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),json_extract($2,'$.player_key'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
+            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,viewer_address,player_key,predecessor,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),json_extract($2,'$.player_key'),json_extract($2,'$.predecessor'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
             assert_statement(
                 &format!("EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1 AND {}) AND {ROUTE}", exact_row("$2")),
                 binding_values,
@@ -652,7 +670,7 @@ impl<T: Backend> PlexSessionStore for T {
 }
 
 /// Unsettled rows with their route owner; callers add the filter.
-const UNSETTLED_ROWS: &str = "SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'player_key',p.player_key,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id";
+const UNSETTLED_ROWS: &str = "SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'player_key',p.player_key,'predecessor',p.predecessor,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id";
 
 fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreError> {
     #[derive(Deserialize)]
@@ -669,6 +687,7 @@ fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreErr
         delivery: String,
         viewer_address: Option<String>,
         player_key: Option<String>,
+        predecessor: Option<Uuid>,
         state: String,
         created_at_ms: i64,
         updated_at_ms: i64,
@@ -691,6 +710,7 @@ fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreErr
                 delivery: PlexDelivery::parse(&row.delivery).ok_or_else(invalid)?,
                 viewer_address: row.viewer_address,
                 player_key: row.player_key,
+                predecessor: row.predecessor,
                 state: PlexSessionState::parse(&row.state).ok_or_else(invalid)?,
                 created_at_ms: row.created_at_ms,
                 updated_at_ms: row.updated_at_ms,
@@ -795,6 +815,7 @@ mod tests {
             proposal: PlexDelivery::Transcode,
             viewer_address: Some("203.0.113.9".into()),
             player_key: "b".repeat(64),
+            predecessor: None,
         }
     }
 
@@ -1029,6 +1050,124 @@ mod tests {
             sql,
             [super::super::plex_accounts::SHARING_PLEX_SESSIONS_TABLE.to_owned()]
         );
+    }
+
+    /// The successor budget (playback §5.1, A-17288344): a third transcode
+    /// only as the successor of an active session of the same player, at
+    /// most one per predecessor, never a fourth, and two players switching
+    /// at once cannot both be admitted.
+    #[tokio::test]
+    async fn a_successor_may_be_the_third_transcode_and_nothing_is_the_fourth() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let player = |key: char| key.to_string().repeat(64);
+        // Activate one Start; publish it (`active`) when asked to.
+        let start = |playback: &'static str, key: char, predecessor: Option<Uuid>| {
+            let f = &f;
+            async move {
+                let authority = f
+                    .store
+                    .prepare_plex_session_authority(intent(f))
+                    .await
+                    .expect("prepare")
+                    .expect("authorized");
+                let activation = activation(f, &authority, playback).await;
+                let mut row = row();
+                row.player_key = player(key);
+                row.predecessor = predecessor;
+                let admitted = f
+                    .store
+                    .activate_plex_media_session(&authority, &activation, &row, None)
+                    .await
+                    .expect("activation")
+                    .is_some();
+                (authority, admitted)
+            }
+        };
+        let publish = |authority: &PlexSessionWriteAuthority| {
+            let f = &f;
+            let intent = authority.intent.clone();
+            async move {
+                let current = f
+                    .store
+                    .prepare_plex_session_authority(intent)
+                    .await
+                    .expect("prepare")
+                    .expect("authorized");
+                assert_eq!(
+                    f.store
+                        .activate_plex_session(
+                            &current,
+                            &owner(&current, 1),
+                            PlexDelivery::Transcode,
+                            r#"{"session":"published"}"#,
+                            None
+                        )
+                        .await
+                        .expect("publish"),
+                    PlexSessionWrite::Written
+                );
+            }
+        };
+        let session = |authority: &PlexSessionWriteAuthority| authority.intent.recipe.plex_session;
+
+        let (a1, admitted) = start("a1", 'a', None).await;
+        assert!(admitted);
+        // A successor of a session still starting is refused: only an
+        // active predecessor admits one.
+        assert!(!start("a-early", 'a', Some(session(&a1))).await.1);
+        publish(&a1).await;
+        let (b1, admitted) = start("b1", 'b', None).await;
+        assert!(admitted);
+        publish(&b1).await;
+        // A fresh third Start is refused: the flat budget is 2.
+        assert!(!start("c1", 'c', None).await.1);
+        // A successor must be the same player's, of a live session.
+        assert!(!start("a-for-b", 'a', Some(session(&b1))).await.1);
+        assert!(!start("a-for-none", 'a', Some(Uuid::new_v4())).await.1);
+        // Player A switches: its successor is the third transcode.
+        let (a2, admitted) = start("a2", 'a', Some(session(&a1))).await;
+        assert!(admitted);
+        assert_eq!(census(&f.store).await, "[3,3,3,3]");
+        let rows = f.store.unsettled_plex_sessions(8).await.expect("rows");
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.incarnation_id == session(&a2))
+                .and_then(|r| r.predecessor),
+            Some(session(&a1))
+        );
+        // One successor per predecessor, and never a fourth transcode.
+        assert!(!start("a3", 'a', Some(session(&a1))).await.1);
+        // Player B switching at the same time finds A's two besides its own.
+        assert!(!start("b2", 'b', Some(session(&b1))).await.1);
+        assert_eq!(census(&f.store).await, "[3,3,3,3]");
+
+        // A commits: its predecessor ends and settles, and B's switch fits.
+        assert_eq!(
+            f.store
+                .retire_plex_session(&owner(&a1, 1), "superseded", None)
+                .await
+                .expect("retire"),
+            PlexSessionWrite::Written
+        );
+        assert_eq!(
+            f.store
+                .settle_plex_session(
+                    session(&a1),
+                    PlexEndSettled::Stopped,
+                    super::super::sharing::wall_clock_ms().expect("clock"),
+                    None
+                )
+                .await
+                .expect("settle"),
+            PlexSessionWrite::Written
+        );
+        let (_b2, admitted) = start("b2-again", 'b', Some(session(&b1))).await;
+        assert!(admitted);
+        // Full again at 3: nothing more, fresh or successor.
+        assert!(!start("c2", 'c', None).await.1);
+        publish(&a2).await;
+        assert!(!start("a4", 'a', Some(session(&a2))).await.1);
     }
 
     #[tokio::test]
@@ -1399,7 +1538,7 @@ mod goldens {
         );
         assert_eq!(
             digest(&super::plex_activation_predicate("1")),
-            "d04048eefe521b265b6ca687e3d7d4e3d151abadccf41de855866e03e49c385d",
+            "e5d9353f7f85ed52e484699fc352020db7fb74145581daaec9537d2780be2023",
             "Plex activation guard changed; review it, then pin the new digest"
         );
         assert_eq!(

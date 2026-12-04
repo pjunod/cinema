@@ -39087,6 +39087,7 @@ async fn plex_session_contract_runs_through_dyn_store() {
             proposal: PlexDelivery::Transcode,
             viewer_address: None,
             player_key: "e".repeat(64),
+            predecessor: None,
         };
         for _ in 0..2 {
             assert!(
@@ -39106,6 +39107,8 @@ async fn plex_session_contract_runs_through_dyn_store() {
             Some(row.player_key.as_str()),
             "backend {backend}"
         );
+        // An ordinary Start names no predecessor.
+        assert_eq!(unsettled[0].predecessor, None, "backend {backend}");
         assert_eq!(
             store
                 .player_plex_sessions(user.id, &row.player_key)

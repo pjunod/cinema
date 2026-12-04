@@ -29,7 +29,7 @@ pub(crate) mod forwarding;
 #[path = "shared_receiver_ingress_custody.rs"]
 mod ingress_custody;
 #[path = "shared_receiver_successor.rs"]
-mod successor;
+pub(crate) mod successor;
 use direct::receiver_direct_actor;
 use ingress_custody::{
     ack_owner, receiver_forward_admit, receiver_forward_cleanup_tuple,

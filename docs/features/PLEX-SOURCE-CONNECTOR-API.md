@@ -134,8 +134,18 @@ already plays two, the answer is `429 sharing_start_capacity`.
 The session's media is `/api/v1/hls/{session}/master.m3u8`, `index.m3u8`,
 `seg<n>.ts` for the segments the index lists (any other number is 404),
 `status` (the Shared status envelope, reporting a finished VOD) and
-`control` (`action: none`; a selection change answers
-`delivery.preparation: "none"`, so the client starts afresh). `DELETE
+`control` (`action: none`). A selection change that alters the Plex
+transcode (quality, audio track, burned subtitle) from a client that accepts
+`prepare_replacement` and `shared_prepare_replacement` and declares
+`dual_player_preparation` stages a make-before-break successor on Cinema's
+wire: `delivery.preparation` is `staging`, then `offered` with a `prepare`
+action (the same `action_id` on every repeat), or `none` when the import's
+budget (a successor may be the third Plex transcode, never the fourth), Plex
+or the Start refuses. The client's `committed` acknowledgement ends this
+session as `superseded`; `aborted` or `failed` withdraws the successor, which
+is also withdrawn after 60 s unacknowledged, when this session ends, or when
+a newer ask replaces it. Any other client gets `preparation: "none"` and
+starts afresh. `DELETE
 /api/v1/hls/{session}` answers 204; `demand: "end"` answers 200 with
 `lease.state: "ended"`, and every later request answers 410 (control) or 404.
 A session that no request has reached for 300 s, with no segment still

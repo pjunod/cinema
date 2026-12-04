@@ -163,6 +163,29 @@ fn parse_request(bytes: &[u8]) -> Result<RetainedRequest, ApiError> {
 }
 /// Initial play/resume only until the B-to-Source control translation is qualified.
 /// Null is preserved as supplied; non-null controls are refused, never erased.
+/// The catalogue scope one shared Start proves its authority over: the
+/// import's current generations and the one library the file is in. `None`
+/// for an import without a remote grant.
+pub(crate) fn receiver_scope(
+    import: &plurx_core::sharing::StoredImport,
+    library: &plurx_core::sharing::SourceId,
+) -> Option<plurx_core::store::sharing_catalogue::ReceiverCatalogueScope> {
+    let summary = &import.summary;
+    Some(
+        plurx_core::store::sharing_catalogue::ReceiverCatalogueScope {
+            import_id: summary.id,
+            source_server_id: summary.source_server_id,
+            catalogue_epoch: summary.catalogue_epoch,
+            lifecycle_generation: summary.lifecycle_generation,
+            assignment_generation: summary.assignment_generation,
+            endpoint_generation: summary.endpoint_generation,
+            claim_id: summary.claim_id,
+            remote_grant_id: summary.remote_grant_id?,
+            libraries: vec![library.clone()],
+        },
+    )
+}
+
 fn initial_request(request: &RetainedRequest) -> Result<(), ApiError> {
     if [
         "previous_session_id",
@@ -259,18 +282,7 @@ async fn start(
         .map_err(|_| invalid())?
         .map_err(|_| invalid())?;
     let request = parse_request(&bytes)?;
-    let summary = &import.summary;
-    let scope = plurx_core::store::sharing_catalogue::ReceiverCatalogueScope {
-        import_id: summary.id,
-        source_server_id: summary.source_server_id,
-        catalogue_epoch: summary.catalogue_epoch,
-        lifecycle_generation: summary.lifecycle_generation,
-        assignment_generation: summary.assignment_generation,
-        endpoint_generation: summary.endpoint_generation,
-        claim_id: summary.claim_id,
-        remote_grant_id: summary.remote_grant_id.ok_or_else(unavailable)?,
-        libraries: vec![reference.item.library_id.clone()],
-    };
+    let scope = receiver_scope(&import, &reference.item.library_id).ok_or_else(unavailable)?;
     // Plex imports play through the `plex_source` producer, never through
     // Cinema's receiver actor (Plex plan §7, playback §4); the locator,
     // request and scope above are the same.
