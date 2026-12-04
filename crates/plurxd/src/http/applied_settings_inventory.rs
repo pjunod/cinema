@@ -40,7 +40,7 @@ const VIEW_READS: &[(&str, &str, usize, bool)] = &[
     ("media_pool.rs", "diagnostics", 2, true),
     // The cluster features report (`docs/cluster/CLUSTER-FEATURE-VISIBILITY.md`):
     // display only; no admission or placement decision reads it.
-    ("cluster_features.rs", "feature_toggles", 1, true),
+    ("cluster_features.rs", "feature_toggles", 2, true),
     // The playback request path: preference reads.
     ("http/chapter_thumbs.rs", "enabled", 1, true),
     (

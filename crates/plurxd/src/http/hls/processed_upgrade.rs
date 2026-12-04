@@ -943,7 +943,7 @@ async fn run_upgrade(
         intent,
         run,
         pending,
-        |request, recovery| async move {
+        |request, recovery, hdr10_pictures_only| async move {
             state
                 .transcode
                 .prepare_processed_upgrade(
@@ -951,6 +951,7 @@ async fn run_upgrade(
                     &request,
                     &recovery,
                     intent.hdr10_intent,
+                    hdr10_pictures_only,
                 )
                 .await
         },
@@ -1125,7 +1126,7 @@ pub(in crate::http) async fn run_upgrade_with<F, Fut>(
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
-    run_trial: F,
+    mut run_trial: F,
 ) -> &'static str
 where
     F: FnMut(crate::transcode::SessionRequest, crate::transcode::SessionRecoveryIdentity) -> Fut,
@@ -1136,7 +1137,7 @@ where
         intent,
         run,
         None,
-        run_trial,
+        |request, recovery, _| run_trial(request, recovery),
         |incarnation, needed| async move {
             state
                 .transcode
@@ -1154,7 +1155,7 @@ pub(in crate::http) async fn run_upgrade_with_incumbent<F, Fut, C, CFut>(
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
-    run_trial: F,
+    mut run_trial: F,
     claim_incumbent: C,
 ) -> &'static str
 where
@@ -1163,7 +1164,15 @@ where
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
 {
-    run_upgrade_with_claim(state, intent, run, None, run_trial, claim_incumbent).await
+    run_upgrade_with_claim(
+        state,
+        intent,
+        run,
+        None,
+        |request, recovery, _| run_trial(request, recovery),
+        claim_incumbent,
+    )
+    .await
 }
 
 async fn run_upgrade_with_claim<F, Fut, C, CFut>(
@@ -1175,7 +1184,11 @@ async fn run_upgrade_with_claim<F, Fut, C, CFut>(
     claim_incumbent: C,
 ) -> &'static str
 where
-    F: FnMut(crate::transcode::SessionRequest, crate::transcode::SessionRecoveryIdentity) -> Fut,
+    F: FnMut(
+        crate::transcode::SessionRequest,
+        crate::transcode::SessionRecoveryIdentity,
+        bool,
+    ) -> Fut,
     Fut: std::future::Future<Output = TrialOutcome>,
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
@@ -1276,6 +1289,27 @@ where
         .transcode
         .native_split_owns_fel(&intent.session_id)
         .await;
+    #[cfg(target_os = "linux")]
+    let hdr10_pictures_only = android_vod
+        && state
+            .transcode
+            .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
+            .await;
+    #[cfg(not(target_os = "linux"))]
+    let hdr10_pictures_only = false;
+    #[cfg(target_os = "linux")]
+    if hdr10_pictures_only
+        && !state
+            .transcode
+            .rolling_split_has_picture_anchor(&intent.session_id)
+            .await
+    {
+        // The advertised split still has valid media. Replacing it with a
+        // full muxed successor would restart the running soundtrack.
+        run.skipped("the current HDR10 split has no verified source picture anchor");
+        return "not_applicable";
+    }
+    let native_split = native_split || hdr10_pictures_only;
     let ids = super::preparation::StagedSuccessorIds::mint();
     let recovery = crate::transcode::SessionRecoveryIdentity {
         principal: route.principal.clone(),
@@ -1321,7 +1355,7 @@ where
     let trial = tokio::select! {
         () = superseded.cancelled() => return "cancelled",
         trial = crate::vodencode::PROCESSED_TRIAL_ADMISSION
-            .scope(Arc::clone(&admission), run_trial(trial_request, recovery.clone())) => trial,
+            .scope(Arc::clone(&admission), run_trial(trial_request, recovery.clone(), hdr10_pictures_only)) => trial,
     };
     // Refused for capacity this viewer's own incumbent holds: claim that
     // permit through the predecessor-yield handoff, and only once it is in
@@ -1351,7 +1385,7 @@ where
                         );
                         let mut retry = intent.request.clone();
                         retry.start_seconds = verified_ms as f64 / 1_000.0;
-                        let trial = run_trial(retry, recovery.clone());
+                        let trial = run_trial(retry, recovery.clone(), hdr10_pictures_only);
                         #[cfg(any(target_os = "linux", test))]
                         let trial = crate::vodencode::PROCESSED_TRIAL_ADMISSION.scope(
                             Arc::new(crate::vodencode::ProcessedTrialAdmission::with_claim(

@@ -6965,7 +6965,13 @@ async fn ordinary_copy_catalog_audio_matches_reconciled_execution() {
                     };
                     let failure = state
                         .transcode
-                        .prepare_processed_upgrade("copy-audio-failure", &request, &recovery, false)
+                        .prepare_processed_upgrade(
+                            "copy-audio-failure",
+                            &request,
+                            &recovery,
+                            false,
+                            false,
+                        )
                         .await
                         .err()
                         .expect("missing bound source must refuse preparation");

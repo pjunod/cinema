@@ -106,7 +106,8 @@ replacement = "retained process-replacement serialization projection; actor deci
 [symbols.occurrences]
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
-"crates/plurxd/src/transcode/manager/publication.rs" = 4
+# The early HDR10 renderer checks the active replacement before accepting its return segment.
+"crates/plurxd/src/transcode/manager/publication.rs" = 5
 "crates/plurxd/src/transcode/manager/rolling_retained.rs" = 1
 "crates/plurxd/src/transcode/manager/start.rs" = 3
 "crates/plurxd/src/transcode/response.rs" = 1
@@ -762,7 +763,8 @@ replacement = "every new sleep requires classification; actor-managed producer v
 "crates/plurxd/src/transcode/manager/construct.rs" = 1
 "crates/plurxd/src/transcode/manager/create.rs" = 1
 "crates/plurxd/src/transcode/manager/produce.rs" = 4
-"crates/plurxd/src/transcode/manager/publication.rs" = 5
+# The early HDR10 renderer rechecks the active attempt while its return segment is pending.
+"crates/plurxd/src/transcode/manager/publication.rs" = 6
 "crates/plurxd/src/transcode/manager/start.rs" = 4
 "crates/plurxd/src/transcode/producer/prepublication_executor.rs" = 1
 "crates/plurxd/src/transcode/rolling/retirement.rs" = 10
@@ -1001,7 +1003,8 @@ pattern = "replacing_child"
 [module_symbols.occurrences]
 "crates/plurxd/src/transcode/manager/cache.rs" = 1
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
-"crates/plurxd/src/transcode/manager/publication.rs" = 4
+# This is the same active replacement check counted under replacement-mask-flag.
+"crates/plurxd/src/transcode/manager/publication.rs" = 5
 "crates/plurxd/src/transcode/manager/rolling_retained.rs" = 1
 "crates/plurxd/src/transcode/manager/start.rs" = 3
 "crates/plurxd/src/transcode/response.rs" = 1
@@ -5336,7 +5339,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/transcode/manager/native_fel.rs" = 1
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd/src/transcode/manager/produce.rs" = 7
-"crates/plurxd/src/transcode/manager/publication.rs" = 38
+# This is the same bounded return-segment poll counted under all-async-sleeps.
+"crates/plurxd/src/transcode/manager/publication.rs" = 39
 "crates/plurxd/src/transcode/manager/start.rs" = 11
 "crates/plurxd/src/transcode/media_origin.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child/settlement_tests.rs" = 1
@@ -8890,7 +8894,8 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd/src/dv_disk.rs" = 4
 "crates/plurxd/src/dv_disk/tests.rs" = 1
 "crates/plurxd/src/dv_runtime.rs" = 15
-"crates/plurxd/src/dv_runtime/window_run.rs" = 3
+# A readiness error kills and joins the window helper before the owner can retry.
+"crates/plurxd/src/dv_runtime/window_run.rs" = 4
 "crates/plurxd/src/dv_segment.rs" = 4
 "crates/plurxd/src/dv_segment/window_run.rs" = 8
 "crates/plurxd/src/ffmpeg.rs" = 16

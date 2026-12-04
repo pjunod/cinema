@@ -1664,6 +1664,9 @@ impl Session {
             available_at,
         });
         if let Some(split) = &self.native_split {
+            if let Ok(first) = u64::try_from(served_first) {
+                split.advance_hdr10_discontinuities(first);
+            }
             split.changed.notify_waiters();
         }
         // The newly committed prefix can establish steady reserve even when
