@@ -549,11 +549,46 @@ pub struct ActivityDelivery {
     pub idle_seconds: u64,
     pub delivered_bytes: Option<i64>,
     pub delivered_bps: Option<i64>,
+    /// Which device and where in the title; absent from a peer that
+    /// predates it.
+    #[serde(flatten)]
+    pub viewer: DeliveryViewer,
     /// The cluster path this stream took (CLUSTER-FEATURE-VISIBILITY.md,
     /// "Activity roles"). Absent from a peer that predates it; the page then
     /// falls back to the single serving node it always showed.
     #[serde(flatten)]
     pub route: ActivityRoute,
+}
+
+/// What a sessionless delivery (direct play, progressive remux) knows about
+/// its viewer beyond the account: the device, and the position its player
+/// last reported. Every field is optional on the wire.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryViewer {
+    /// A short device label from [`crate::delivery::client_label`]'s closed
+    /// vocabulary ("Apple TV", "Web", ...). A peer's value outside that
+    /// vocabulary is dropped rather than shown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_client_label"
+    )]
+    pub client: Option<String>,
+    /// The last progress-beat position, ms into the title, when that beat is
+    /// at most [`crate::delivery::POSITION_FRESHNESS`] old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<i64>,
+    /// How old that beat was when this row was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_age_ms: Option<i64>,
+}
+
+fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.and_then(|label| crate::delivery::known_client_label(&label).map(str::to_owned)))
 }
 
 /// How one delivery crossed the cluster: the node the viewer talks to, the
@@ -1500,6 +1535,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
                     delivered_bps: session.delivered_bps,
+                    viewer: DeliveryViewer::default(),
                     route,
                 });
             }
@@ -1528,6 +1564,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
                     delivered_bps: session.delivered_bps,
+                    viewer: DeliveryViewer::default(),
                     route,
                 });
             }
@@ -1549,6 +1586,11 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     idle_seconds: (stream.delivered_idle_ms.max(0) / 1_000) as u64,
                     delivered_bytes: Some(stream.delivered_bytes),
                     delivered_bps: stream.delivered_bps,
+                    viewer: DeliveryViewer {
+                        client: stream.client.map(str::to_owned),
+                        position_ms: stream.position_ms,
+                        position_age_ms: stream.position_age_ms,
+                    },
                     route: ActivityRoute::local(&state.node_id),
                 });
             }
@@ -1570,6 +1612,11 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     idle_seconds: play.idle_seconds,
                     delivered_bytes: None,
                     delivered_bps: None,
+                    viewer: DeliveryViewer {
+                        client: play.client.map(str::to_owned),
+                        position_ms: play.position_ms,
+                        position_age_ms: play.position_age_ms,
+                    },
                     route: ActivityRoute::local(&state.node_id),
                 });
             }
@@ -1936,8 +1983,12 @@ mod tests {
     async fn node_work_and_stop_handles_cross_the_peer_wire_bounded() {
         let (_, state) = crate::http::tests::test_app_with_state();
         let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
-        state.direct_plays.record(player.clone(), "paul", 42, 5);
-        let (_stream, _guard) = state.streams.register("remux-1", 7, "paul", 43, 6, 1.0);
+        state
+            .direct_plays
+            .record(player.clone(), "paul", None, 42, 5);
+        let (_stream, _guard) = state
+            .streams
+            .register("remux-1", 7, ("paul", None), 43, 6, 1.0);
         let mut command = tokio::process::Command::new("sleep");
         command.arg("60").kill_on_drop(true);
         let (_child, _job) = crate::process_control::spawn_job_owned(
@@ -2415,6 +2466,7 @@ mod tests {
             idle_seconds: u64::MAX,
             delivered_bytes: Some(i64::MAX),
             delivered_bps: Some(i64::MAX),
+            viewer: DeliveryViewer::default(),
             route: ActivityRoute::default(),
         };
         let snapshot = bounded_snapshot(
@@ -2464,6 +2516,7 @@ mod tests {
             idle_seconds: 0,
             delivered_bytes: None,
             delivered_bps: None,
+            viewer: DeliveryViewer::default(),
             route: ActivityRoute::default(),
         };
         let mut snapshot = empty_snapshot(node_id.clone());
@@ -2519,6 +2572,7 @@ mod tests {
             idle_seconds: u64::MAX,
             delivered_bytes: Some(i64::MAX),
             delivered_bps: Some(i64::MAX),
+            viewer: DeliveryViewer::default(),
             route: ActivityRoute::default(),
         };
         let progress =
@@ -2666,6 +2720,7 @@ mod tests {
                     idle_seconds: u64::MAX,
                     delivered_bytes: Some(i64::MAX),
                     delivered_bps: Some(i64::MAX),
+                    viewer: DeliveryViewer::default(),
                     route: ActivityRoute::default(),
                 };
                 MAX_DELIVERIES
@@ -2706,6 +2761,9 @@ mod tests {
                 stop_id: String::new(),
                 id: format!("remux-{index:04}"),
                 user_name: "viewer".to_owned(),
+                client: None,
+                position_ms: None,
+                position_age_ms: None,
                 file_id: index as i64,
                 item_id: index as i64,
                 started_unix: MAX_DELIVERIES as i64 + index as i64,
@@ -2723,6 +2781,9 @@ mod tests {
                 item_id: index as i64,
                 started_unix: (MAX_DELIVERIES * 2) as i64 + index as i64,
                 idle_seconds: 0,
+                client: None,
+                position_ms: None,
+                position_age_ms: None,
             })
             .collect();
 
@@ -2786,6 +2847,9 @@ mod tests {
                     item_id: index as i64,
                     started_unix: index as i64,
                     idle_seconds: 0,
+                    client: None,
+                    position_ms: None,
+                    position_age_ms: None,
                 })
             })
             .collect::<Vec<_>>();

@@ -544,3 +544,67 @@ async fn blocked_rows_are_repeated_node_local_refusals() {
     let observation = store.job_overview(now).await.expect("overview");
     assert_eq!(observation.kinds[0].blocked, 1);
 }
+
+/// A yield's code is the attempt's recorded reason: the jobs page shows it
+/// on each yielded attempt, and two identical refusals from one node block
+/// the job while two transient yields (cache maintenance) do not.
+#[tokio::test]
+async fn a_yield_reason_is_recorded_on_its_attempt() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store = SqliteStore::open(&directory.path().join("yield.db")).expect("store");
+    let now = 10 * 60 * MINUTE;
+    let mut ids = Vec::new();
+    for code in ["node_local_refusal", "cache_maintenance"] {
+        let request = fragment_job(now);
+        let id = request.id.clone();
+        store.enqueue_job(request).await.expect("enqueue");
+        for round in 0..2 {
+            let at = now + round * MINUTE;
+            let job = store.background_job(&id).await.expect("read").expect("job");
+            let ClaimOutcome::Claimed { job } = store
+                .claim_job(claim(&job, "node-a", at))
+                .await
+                .expect("claim")
+            else {
+                panic!("claimable");
+            };
+            assert!(store
+                .settle_job(SettleJob {
+                    token: job.token.expect("running"),
+                    now_ms: at,
+                    settlement: JobSettlement::Yield {
+                        error_code: Some(code.to_owned()),
+                        checkpoint: None,
+                        not_before_ms: at,
+                    },
+                })
+                .await
+                .expect("settle"));
+        }
+        let attempts = store.job_attempts(&id).await.expect("attempts");
+        assert_eq!(attempts.len(), 2);
+        for attempt in attempts {
+            assert_eq!(attempt.outcome.as_deref(), Some("yielded"));
+            assert_eq!(attempt.error_code.as_deref(), Some(code));
+        }
+        ids.push(id);
+    }
+    let page = store
+        .list_job_rows(JobListQuery {
+            state: Some(JobListState::Blocked),
+            limit: 10,
+            now_ms: now + 2 * MINUTE,
+            ..Default::default()
+        })
+        .await
+        .expect("blocked");
+    assert_eq!(page.total, 1, "cache maintenance is transient");
+    assert_eq!(page.rows[0].job.id, ids[0]);
+    assert_eq!(
+        page.rows[0]
+            .blocked
+            .as_ref()
+            .and_then(|facts| facts.detail.as_deref()),
+        Some("node_local_refusal")
+    );
+}

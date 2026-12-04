@@ -63,7 +63,7 @@ async fn yield_unadmitted_subtitle(active: ActiveBackgroundJob) {
     if let Err(error) = active
         .fence()
         .settle(JobSettlement::Yield {
-            error_code: None,
+            error_code: Some("subtitle_admission_busy".into()),
             checkpoint: None,
             not_before_ms: clock_ms().saturating_add(5_000),
         })
@@ -410,10 +410,10 @@ impl JobManager {
                 )),
             }),
             Err(AnalysisResolutionError::Retry {
+                code,
                 charge_attempt: false,
-                ..
             }) => Some(JobSettlement::Yield {
-                error_code: None,
+                error_code: Some(code.into()),
                 checkpoint: None,
                 not_before_ms: clock_ms().saturating_add(5_000),
             }),

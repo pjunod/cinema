@@ -3535,6 +3535,7 @@ pub async fn direct(
                 crate::delivery::Method::Direct,
                 q.stream.as_deref(),
                 crate::playstart::request_client_build(&headers),
+                crate::delivery::client_label(&headers),
             )
         }
         // HEAD and rejected ranges carry no media and are not playback.
@@ -3816,7 +3817,15 @@ pub async fn stream_mp4(
 ) -> Result<Response, ApiError> {
     let (user_id, start_attempts) = (auth.0.id, std::sync::Arc::clone(&state.start_attempts));
     let client_build = crate::playstart::request_client_build(&headers);
-    let served = serve_stream_mp4(auth, State(state), AxPath(id), query, client_build).await;
+    let client = crate::delivery::client_label(&headers);
+    let served = serve_stream_mp4(
+        auth,
+        State(state),
+        AxPath(id),
+        query,
+        (client_build, client),
+    )
+    .await;
     // A start request the server refused (C-08 M5 row 4).
     if let Err(error) = &served {
         start_attempts.refused(
@@ -3835,7 +3844,7 @@ async fn serve_stream_mp4(
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
     Query(q): Query<StreamQuery>,
-    client_build: String,
+    (client_build, client): (String, Option<&'static str>),
 ) -> Result<Response, ApiError> {
     let mut file = load_file(&state, id).await?;
     file.audio_offset_ms = if file.audio_streams.is_empty() {
@@ -3931,6 +3940,7 @@ async fn serve_stream_mp4(
         crate::delivery::Method::Remux,
         q.stream.as_deref(),
         client_build,
+        client,
     );
     let readrate = readrate_setting(&state).await;
     // A remux copies the video untouched, so the wire and the source read both
@@ -3963,12 +3973,14 @@ async fn serve_stream_mp4(
     if !state.streams.admits(&sid, user.id) {
         return Err(playback_stopped_error());
     }
-    let tracked =
-        Some(
-            state
-                .streams
-                .register(&sid, user.id, &user.username, id, file.item_id, readrate),
-        );
+    let tracked = Some(state.streams.register(
+        &sid,
+        user.id,
+        (&user.username, client),
+        id,
+        file.item_id,
+        readrate,
+    ));
     #[cfg(windows)]
     let source = crate::fragment_index_cluster::open_source_fence(&file, None)
         .await

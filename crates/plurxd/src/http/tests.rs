@@ -19758,9 +19758,10 @@ async fn a_progressive_streams_status_is_private_to_its_owner() {
 
     // The id is the client's own playback id rather than a capability, so
     // it is guessable by construction — ownership is what protects it.
-    let (_stream, _guard) = state
-        .streams
-        .register("pb-1-s1", 9999, "someone-else", 42, 5, 4.0);
+    let (_stream, _guard) =
+        state
+            .streams
+            .register("pb-1-s1", 9999, ("someone-else", None), 42, 5, 4.0);
     assert_eq!(
         call(&app, get("/api/v1/stream/pb-1-s1/status", Some(&admin)))
             .await

@@ -715,7 +715,9 @@ impl JobManager {
         settle_library(
             fence,
             JobSettlement::Yield {
-                error_code: None,
+                // Eight rounds of new requests: let other work run and
+                // come back. Transient, so it never reads as a refusal.
+                error_code: Some("library_turn_limit".into()),
                 checkpoint: None,
                 not_before_ms: clock_ms(),
             },

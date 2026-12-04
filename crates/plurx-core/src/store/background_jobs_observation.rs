@@ -650,7 +650,9 @@ macro_rules! transient_yield_sql {
         concat!(
             "(", $code, " LIKE '%interrupted' OR ", $code, " LIKE '%preempted' OR ",
             $code, " LIKE '%busy' OR ", $code,
-            " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity'))"
+            " IN ('lease_lost','pass_deadline','worker_retired','retention_capacity','waiting_for_playback_capacity',",
+            "'awaiting_artifact_repair','cache_maintenance','source_changed','source_attestation_timeout',",
+            "'library_turn_limit'))"
         )
     };
 }

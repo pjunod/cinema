@@ -152,7 +152,9 @@ async fn a_direct_play_stop_from_activity_ends_its_body_here() {
     let (app, state) = crate::http::tests::test_app_with_state();
     let admin = admin_token(&state).await;
     let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
-    state.direct_plays.record(player.clone(), "paul", 42, 5);
+    state
+        .direct_plays
+        .record(player.clone(), "paul", None, 42, 5);
     let body = state.direct_plays.body_stop(&player).expect("served");
     let stop_id = state.direct_plays.list()[0].stop_id.clone();
 

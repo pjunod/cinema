@@ -1094,6 +1094,13 @@ and 64 KiB together.
 jobs running"}` when the durable queue has running jobs anywhere in the
 cluster.
 
+Direct and remux `deliveries[]` rows also carry `client` (the player's
+device from its User-Agent, one of `Apple TV`, `iPhone`, `iPad`, `Mac`,
+`Android TV`, `Android`, `Web`; absent when unknown), and `position_ms` with
+`position_age_ms` (the last progress beat's absolute position and how old it
+is; absent before a beat and once the beat is over 60 s old). HLS rows report
+position through their session instead.
+
 ---
 
 ## 6. Libraries, scanning and browsing

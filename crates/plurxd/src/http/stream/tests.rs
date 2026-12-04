@@ -14,7 +14,7 @@ async fn remux_owner_ends_the_stream_on_an_admin_stop() {
             loss_generation: 0,
         });
     let streams = crate::progressive::Streams::new();
-    let (stream, registry_guard) = streams.register("player", 7, "paul", 42, 5, 1.0);
+    let (stream, registry_guard) = streams.register("player", 7, ("paul", None), 42, 5, 1.0);
     let (_guard, fenced, owner) = spawn_remux_process_owner_with_source(
         child,
         child_job,
@@ -43,7 +43,7 @@ async fn a_direct_play_body_ends_on_an_admin_stop() {
     use http_body_util::BodyExt;
     let plays = crate::delivery::DirectPlays::new();
     let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
-    plays.record(player.clone(), "paul", 42, 5);
+    plays.record(player.clone(), "paul", None, 42, 5);
     let stop = plays.body_stop(&player).expect("served");
     let endless = futures_util::stream::repeat_with(|| {
         Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"frame"))

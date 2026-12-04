@@ -230,6 +230,7 @@ fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
         session_id: Some(format!("session-{started_unix}")),
         delivered_bytes: Some(4_096),
         delivered_bps: Some(8_000),
+        viewer: Default::default(),
         route: Default::default(),
     }
 }
@@ -283,7 +284,7 @@ fn shipped_marker_prewarm_placeholder_is_correlatable_without_a_session_id() {
     );
 
     let streams = crate::progressive::Streams::new();
-    let (_stream, guard) = streams.register("progressive", 11, "paul", 7, 70, 1.0);
+    let (_stream, guard) = streams.register("progressive", 11, ("paul", None), 7, 70, 1.0);
     assert!(
         streams.contains_delivery(11, 7),
         "a concurrent progressive remux blocks sessionless VOD attribution"
@@ -321,6 +322,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             idle_seconds: 1,
                             delivered_bytes: None,
                             delivered_bps: None,
+                            viewer: Default::default(),
                             route: Default::default(),
                         }],
                         source_processed: Vec::new(),

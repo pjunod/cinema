@@ -5209,6 +5209,8 @@ struct ClusterDelivery {
     delivered_bytes: Option<i64>,
     delivered_bps: Option<i64>,
     node_id: String,
+    #[serde(flatten)]
+    viewer: super::internal_activity::DeliveryViewer,
     /// Viewer's node, worker and path; empty from a peer that predates them.
     #[serde(flatten)]
     route: super::internal_activity::ActivityRoute,
@@ -5232,6 +5234,7 @@ impl ClusterDelivery {
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id: node_id.to_owned(),
+            viewer: delivery.viewer,
             route: delivery.route,
         }
     }
@@ -5261,6 +5264,7 @@ impl ClusterDelivery {
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id,
+            viewer: delivery.viewer,
             route: delivery.route,
         }
     }
@@ -6124,6 +6128,10 @@ pub struct Delivery {
     /// the bytes leave, and metering it would mean wrapping every 206 body.
     pub delivered_bytes: Option<i64>,
     pub delivered_bps: Option<i64>,
+    /// `client` (device label), `position_ms` and `position_age_ms` for a
+    /// direct play or remux; absent where the server does not know them.
+    #[serde(flatten)]
+    pub viewer: super::internal_activity::DeliveryViewer,
     /// Viewer's node, worker and how the work got there
     /// (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
     #[serde(flatten)]
@@ -6158,6 +6166,7 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             stop_id: Some(crate::transcode::session_log_id(&s.id)),
             delivered_bytes: Some(s.delivered_bytes),
             delivered_bps: s.delivered_bps,
+            viewer: Default::default(),
             route: if sharing_sources.contains(&s.id) {
                 super::internal_activity::vod_route(
                     &s.id,
@@ -6193,6 +6202,11 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             stop_id: Some(stream.stop_id),
             delivered_bytes: Some(stream.delivered_bytes),
             delivered_bps: stream.delivered_bps,
+            viewer: super::internal_activity::DeliveryViewer {
+                client: stream.client.map(str::to_owned),
+                position_ms: stream.position_ms,
+                position_age_ms: stream.position_age_ms,
+            },
             route: super::internal_activity::ActivityRoute::local(&state.node_id),
         });
     }
@@ -6212,6 +6226,11 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             stop_id: Some(play.stop_id),
             delivered_bytes: None,
             delivered_bps: None,
+            viewer: super::internal_activity::DeliveryViewer {
+                client: play.client.map(str::to_owned),
+                position_ms: play.position_ms,
+                position_age_ms: play.position_age_ms,
+            },
             route: super::internal_activity::ActivityRoute::local(&state.node_id),
         });
     }

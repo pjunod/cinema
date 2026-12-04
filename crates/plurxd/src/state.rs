@@ -12984,7 +12984,9 @@ impl JobManager {
     ) -> bool {
         let result = fence
             .settle(plurx_core::store::background_jobs::JobSettlement::Yield {
-                error_code: None,
+                // The attempt keeps the code (`background_job_attempts.error_code`),
+                // which is how the jobs page says why this attempt yielded.
+                error_code: Some(code.to_owned()),
                 checkpoint: None,
                 not_before_ms: retry_at_ms,
             })
@@ -13364,10 +13366,8 @@ impl JobManager {
                     self.yield_fragment_index_job(
                         &fence,
                         &job,
-                        // A yield writes no durable code, but the lost-write
-                        // log is the one place this distinction can still be
-                        // read, and it is the distinction the code above
-                        // exists to make.
+                        // The yielded attempt records this code, so the jobs
+                        // page can tell a refusal from a timed-out mount.
                         code,
                         if timed_out {
                             now.saturating_add(retry_ms)
