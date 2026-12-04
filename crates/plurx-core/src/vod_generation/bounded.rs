@@ -47,6 +47,10 @@ impl GenerationMemoryLimits {
         Ok(())
     }
 }
+// Emergency parser input limit on ordinary generation. Owned fragments,
+// serialized output and other producer state have separate lifetimes.
+const LEGACY_PARSER_INPUT_BYTES: usize = super::MEMORY_WARN_BYTES;
+
 pub(super) enum Reader {
     Legacy(FragmentReader),
     Bounded(BoundedFragmentReader),
@@ -63,22 +67,19 @@ impl Reader {
     }
     pub(super) fn read_capacity(&self, buffer: usize) -> usize {
         match self {
-            Self::Legacy(_) => buffer,
+            Self::Legacy(r) => buffer.min(r.remaining_input_capacity(LEGACY_PARSER_INPUT_BYTES)),
             Self::Bounded(r) => buffer.min(r.remaining_capacity()),
         }
     }
     pub(super) fn push(&mut self, data: &[u8]) -> Result<(), Fmp4Error> {
         match self {
-            Self::Legacy(r) => {
-                r.push(data);
-                Ok(())
-            }
+            Self::Legacy(r) => r.try_push_with_input_limit(data, LEGACY_PARSER_INPUT_BYTES),
             Self::Bounded(r) => r.try_push(data),
         }
     }
     pub(super) fn next_unit(&mut self) -> Result<Option<Unit>, Fmp4Error> {
         match self {
-            Self::Legacy(r) => r.next_unit(),
+            Self::Legacy(r) => r.next_unit_with_input_limit(LEGACY_PARSER_INPUT_BYTES),
             Self::Bounded(r) => r.next_unit(),
         }
     }

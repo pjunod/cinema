@@ -517,7 +517,7 @@ where
         let capacity = reader.read_capacity(buf.len());
         if capacity == 0 {
             return Outcome::Failed(Failure::Stream(
-                "finite parser input partition exhausted".into(),
+                "fMP4 parser input partition exhausted".into(),
             ));
         }
         let n = match src.read(&mut buf[..capacity]).await {
