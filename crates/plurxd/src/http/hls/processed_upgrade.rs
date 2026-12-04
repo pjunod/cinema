@@ -1290,7 +1290,9 @@ where
         .native_split_owns_fel(&intent.session_id)
         .await;
     #[cfg(target_os = "linux")]
-    let hdr10_pictures_only = android_vod
+    let hdr10_pictures_only = (android_vod
+        || (platform == Some(crate::playback_control::ClientPlatform::Web)
+            && intent.request.hlsjs_hdr10_split_capable()))
         && state
             .transcode
             .rolling_supports_hdr10_picture_upgrade(&intent.session_id)

@@ -83,6 +83,53 @@ fn native_fel_can_try_vod(error: &str, deadline: Option<tokio::time::Instant>) -
         && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
 }
 
+/// Prefer the existing rolling HDR10 splice for a fresh browser remux
+/// that would use it. A finite HEVC copy cannot carry the split soundtrack.
+#[cfg(target_os = "linux")]
+fn may_prefer_browser_hdr10_split(
+    request: &SessionRequest,
+    snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+) -> bool {
+    use plurx_core::playback::candidate::CandidateRoute;
+
+    let file = &snapshot.file;
+    let preferences = TranscodeManager::vod_dv_preferences_from_snapshot(snapshot);
+    request.hlsjs_hdr10_split_capable()
+        && request.presentation == Presentation::Vod
+        && !request.vod_only
+        && !request.passive_vod
+        && request.rolling_hls_layout.is_none()
+        && request.start_seconds.is_finite()
+        && request.start_seconds >= 0.0
+        && request.audio_offset_ms == 0
+        && request.previous_session_id.is_none()
+        && request.reopen_reason.is_none()
+        && request.control_sequence.is_none()
+        && request.continuous_media.is_none()
+        && request.subtitle_burn.is_none()
+        && request.dv_processing_destination.is_none()
+        && matches!(
+            request.kind,
+            SessionKind::Copy {
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+                ..
+            }
+        )
+        && file.id == request.file_id
+        && file.dolby_vision.profile == Some(7)
+        && file.dolby_vision.el_present == Some(true)
+        && preferences.hdr_processing
+        && preferences.fel_reencode
+        && preferences.conversion_permitted
+        && request.processed_upgrade_ask().is_some_and(|ask| {
+            ask.route == CandidateRoute::Remux
+                && ask.grade == OutputGrade::Hdr10
+                && !ask.names_processed
+        })
+}
+
 #[derive(Clone, Copy)]
 enum LegacyVodPlaylist {
     Unknown,
@@ -1157,6 +1204,79 @@ impl TranscodeManager {
         };
         #[cfg(not(target_os = "linux"))]
         let prepared_start: Option<StartInfo> = None;
+
+        #[cfg(target_os = "linux")]
+        let prepared_start = if prepared_start.is_none()
+            && takeover.is_none()
+            && matches!(priority, Priority::Live)
+            && recovery.is_some_and(|identity| identity.principal.local_user_id().is_some())
+            && matches!(
+                retained_capture,
+                crate::vodserve::RetainedOutputCapture::New
+            )
+            && vod_policy
+                .as_ref()
+                .is_some_and(|(_, settings, live)| settings.is_some() && *live)
+            && planned_source.is_some_and(|snapshot| may_prefer_browser_hdr10_split(req, snapshot))
+        {
+            let maximum = Duration::from_secs(6);
+            let deadline = crate::media_pool::create_stage_deadline(maximum);
+            let deadline = replacement_deadline.map_or(deadline, |outer| {
+                deadline.min(crate::media_pool::advisory_share(outer, maximum))
+            });
+            match self
+                .start_live_recovery_session(
+                    req,
+                    user_name,
+                    supersession_user,
+                    recovery,
+                    Some(deadline),
+                    None,
+                    priority,
+                    plan,
+                    false,
+                    None,
+                )
+                .await
+            {
+                Ok(started) => {
+                    if self
+                        .rolling_supports_hdr10_picture_upgrade(&started.session_id)
+                        .await
+                        && self
+                            .rolling_split_has_picture_anchor(&started.session_id)
+                            .await
+                    {
+                        crate::media_pool::mark_create_phase("rolling");
+                        Some(started)
+                    } else {
+                        // Nothing was issued. Release the provisional copy
+                        // before opening the indexed fallback.
+                        if !self
+                            .stop_session(&started.session_id, "browser_split_start_unqualified")
+                            .await
+                        {
+                            return Err(
+                                "could not retire the unissued rolling split attempt".into()
+                            );
+                        }
+                        None
+                    }
+                }
+                Err(error) if replacement_deadline.is_none_or(|outer| Instant::now() < outer) => {
+                    tracing::info!(
+                        target: "plurxd::transcode",
+                        file_id = req.file_id,
+                        %error,
+                        "preferred browser HDR10 split declined; trying ordinary VOD"
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            prepared_start
+        };
 
         let info = if let Some(started) = prepared_start {
             started
