@@ -63,7 +63,7 @@ impl ReceiverSessionWriteAuthority {
     }
 }
 
-fn delivery_deadline(
+pub(crate) fn delivery_deadline(
     observed_ms: i64,
     owner_lease_ms: i64,
     login_expiry_s: Option<i64>,

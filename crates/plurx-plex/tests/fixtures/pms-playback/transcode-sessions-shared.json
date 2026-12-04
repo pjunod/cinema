@@ -1,0 +1,33 @@
+{
+  "MediaContainer": {
+    "TranscodeSession": [
+      {
+        "audioChannels": 2,
+        "audioCodec": "mp3",
+        "audioDecision": "transcode",
+        "complete": false,
+        "container": "mpegts",
+        "context": "streaming",
+        "duration": 360021,
+        "error": false,
+        "key": "00000000-0000-4000-8000-000000000006",
+        "maxOffsetAvailable": 8.0,
+        "minOffsetAvailable": 0.0,
+        "progress": 2.200000047683716,
+        "protocol": "hls",
+        "remaining": 45,
+        "size": -1,
+        "sourceAudioCodec": "aac",
+        "sourceVideoCodec": "h264",
+        "speed": 8.399999618530273,
+        "subtitleDecision": "transcode",
+        "throttled": false,
+        "timeStamp": 1796364916.7137623,
+        "transcodeHwRequested": false,
+        "videoCodec": "h264",
+        "videoDecision": "transcode"
+      }
+    ],
+    "size": 1
+  }
+}

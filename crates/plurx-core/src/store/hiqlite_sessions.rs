@@ -85,6 +85,7 @@ impl attempts::Backend for HiqliteAuthStore {
             &plan.input.activation,
             None,
             None,
+            None,
             Some(plan),
         )
         .await
@@ -2790,10 +2791,18 @@ async fn activate_with_authority(
     activation: &MediaSessionActivation,
     authority: Option<&crate::sharing_source_sessions::SourceSessionWriteAuthority>,
     receiver: Option<&crate::sharing_receiver_sessions::ReceiverSessionWriteAuthority>,
+    plex: Option<&super::sharing_plex_sessions::PlexActivationStatements>,
     adaptive: Option<&crate::store::adaptive_resource_attempts::transactions::AdoptionPlan>,
 ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+    if receiver.is_some() && plex.is_some() {
+        return Err(crate::sharing::invalid());
+    }
     if let Some(plan) = adaptive {
-        if authority.is_some() || receiver.is_some() || activation != &plan.input.activation {
+        if authority.is_some()
+            || receiver.is_some()
+            || plex.is_some()
+            || activation != &plan.input.activation
+        {
             return Err(StoreError::Task(
                 "conflicting adaptive activation authority".into(),
             ));
@@ -2929,6 +2938,18 @@ async fn activate_with_authority(
                 Ok(counts) if counts.as_slice() == [0, 0, 0] => {}
                 Ok(_) => return Err(crate::sharing::invalid()),
                 Err(error) if super::sharing_receiver_sessions::receiver_write_refused(&error) => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(plex) = plex {
+            let mut statements = vec![plex.guard.clone()];
+            statements.extend(plex.binding.iter().cloned());
+            match super::sharing::Backend::sharing_txn(store, statements).await {
+                Ok(counts) if counts.as_slice() == [0, 0, 0] => {}
+                Ok(_) => return Err(crate::sharing::invalid()),
+                Err(error) if super::sharing_plex_sessions::plex_write_refused(&error) => {
                     return Ok(None);
                 }
                 Err(error) => return Err(error),
@@ -3293,6 +3314,16 @@ async fn activate_with_authority(
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
+    if let Some(plex) = plex {
+        statements.insert(0, source_statement(plex.guard.clone())?);
+        statements.extend(
+            plex.binding
+                .iter()
+                .cloned()
+                .map(source_statement)
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
     if let Some(user_id) = activation.principal.local_user_id() {
         statements.push((
             super::jellyfin_play::SUPERSEDE_AT_NATIVE_POINTER.to_owned(),
@@ -3319,7 +3350,8 @@ async fn activate_with_authority(
             if (authority.is_some()
                 && super::sharing_source_sessions::source_write_refused(&error))
                 || (receiver.is_some()
-                    && super::sharing_receiver_sessions::receiver_write_refused(&error)) =>
+                    && super::sharing_receiver_sessions::receiver_write_refused(&error))
+                || (plex.is_some() && super::sharing_plex_sessions::plex_write_refused(&error)) =>
         {
             return Ok(None);
         }
@@ -3335,19 +3367,23 @@ async fn activate_with_authority(
             if (authority.is_some()
                 && super::sharing_source_sessions::source_write_refused(&error))
                 || (receiver.is_some()
-                    && super::sharing_receiver_sessions::receiver_write_refused(&error)) =>
+                    && super::sharing_receiver_sessions::receiver_write_refused(&error))
+                || (plex.is_some() && super::sharing_plex_sessions::plex_write_refused(&error)) =>
         {
             return Ok(None);
         }
         Err(error) => return Err(error),
     };
-    if authority.is_some() || receiver.is_some() {
+    // A Plex hook has the receiver's shape: one leading guard and a
+    // two-statement binding.
+    let adjunct = receiver.is_some() || plex.is_some();
+    if authority.is_some() || adjunct {
         if changed.first().copied() != Some(0) {
             return Err(crate::sharing::invalid());
         }
         changed.remove(0);
     }
-    if receiver.is_some() {
+    if adjunct {
         if changed.len() < 2
             || changed.last().copied() != Some(0)
             || !matches!(changed.get(changed.len() - 2), Some(0 | 1))
@@ -3357,7 +3393,7 @@ async fn activate_with_authority(
         changed.truncate(changed.len() - 2);
     }
     let statement_count =
-        statement_count - usize::from(authority.is_some()) - if receiver.is_some() { 3 } else { 0 };
+        statement_count - usize::from(authority.is_some()) - if adjunct { 3 } else { 0 };
     let fresh_activation = changed.first().copied() == Some(1)
         && changed.get(1).copied() == Some(1)
         && changed.get(pointer_result).copied() == Some(1)
@@ -3727,7 +3763,16 @@ impl MediaSessionStore for HiqliteAuthStore {
         activation: &MediaSessionActivation,
     ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
         validate_activation(activation)?;
-        activate_with_authority("activate_media_session", self, activation, None, None, None).await
+        activate_with_authority(
+            "activate_media_session",
+            self,
+            activation,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn activate_receiver_media_session(
@@ -3750,6 +3795,45 @@ impl MediaSessionStore for HiqliteAuthStore {
             None,
             Some(authority),
             None,
+            None,
+        )
+        .await
+    }
+
+    async fn activate_plex_media_session(
+        &self,
+        authority: &crate::sharing_plex_sessions::PlexSessionWriteAuthority,
+        activation: &MediaSessionActivation,
+        row: &crate::sharing_plex_sessions::PlexSessionRow,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+        validate_activation_shape(activation)?;
+        if !activation
+            .principal
+            .local_user_id()
+            .is_some_and(|id| id > 0)
+        {
+            return Err(crate::sharing::invalid());
+        }
+        let Some(plex) = super::sharing_plex_sessions::plex_activation_statements(
+            super::sharing::Backend::sharing_is_replicated(self),
+            authority,
+            activation,
+            row,
+            members,
+            super::sharing::wall_clock_ms()?,
+        )?
+        else {
+            return Ok(None);
+        };
+        activate_with_authority(
+            "activate_plex_media_session",
+            self,
+            activation,
+            None,
+            None,
+            Some(&plex),
+            None,
         )
         .await
     }
@@ -3771,6 +3855,7 @@ impl MediaSessionStore for HiqliteAuthStore {
             self,
             activation,
             Some(authority),
+            None,
             None,
             None,
         )

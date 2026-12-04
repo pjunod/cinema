@@ -122,3 +122,34 @@ Requirements recorded for T3b:
   kind, variant and expiry. It does not bind the image stamp; the art read
   fetches the item again and serves its current image, which also re-checks
   that the item is still in that library.
+
+## T3b design review (2026-12-04)
+
+Fable reviewed the T3b implementation design against the code, the client
+validators and the T0 captures. Verdict: approve-with-changes. Every finding
+was accepted, and the design was rewritten as
+[PLEX-SOURCE-CONNECTOR-PLAYBACK.md](PLEX-SOURCE-CONNECTOR-PLAYBACK.md).
+
+| # | Severity | Finding | Disposition |
+|---|---|---|---|
+| 1 | blocker | `Terminal` for selection changes stops the web player with a blocking surface. | `action: none` with `preparation: none`, the declined-successor answer every client turns into a fresh Start. End answers match Cinema's (204, 200 `ended`, then 410). |
+| 2 | blocker | `start_seconds` carrying the resume point misplaces web positions. | `start_seconds` 0 and `media_origin_ms` 0; clients seek. Plan §7.3 corrected. |
+| 3 | blocker | Nothing re-proves authority after Start. | Renew and retire carry login, scope, Plex switch, floor, owner and epoch in SQL. Control and resource requests re-prove. |
+| 4 | blocker | Orphan settlement used `/transcode/sessions` unmeasured for shared tokens. | Measured (F16). `token_refused` only on a 401 from `stop`. Progress comes from segments served. |
+| 5 | blocker | The private-address rule trusts an unconfigured proxy. | Same-subnet rule with the dialled Local PMS address; forwarding headers from an untrusted peer refuse; later requests from outside end the session. |
+| 6 | should-fix | Delivery in the recipe before the decision; refusal must retire the route too. | The proposal goes in the row; the final delivery is set by CAS; refusal retires everything in one transaction. |
+| 7 | should-fix | The sweep's ownership and expiry; dialling stored text. | Ownership is the session lease; expiry is lease plus 5 minutes; re-select through the verified selection. |
+| 8 | should-fix | Segment numbers let a client drive arbitrary transcoder seeks. | The index is cached before Start; only listed numbers are served. |
+| 9 | should-fix | Subtitle and audio selection missing. | Explicit `subtitles` and stream ids (F17); refuse a decision that leaves a separate subtitle stream. |
+| 10 | should-fix | The playing token outlives an unlink. | Re-resolved on renewal; unlink, delete and assignment removal end sessions. |
+| 11 | should-fix | D2's "refuse if Plex ignores the address" has no mechanism. | Owned: `/status/sessions` check (F18). Shared: not checkable, ask A-3AC020F3. |
+| 12 | should-fix | The per-node budget. | Counted in the activation transaction across the cluster. |
+| 13 | should-fix | Decision mapping. | Only 2013 is remote-not-allowed; HLS also needs `transcodeDecisionCode` 1001. |
+| 14–16 | nit | Playlist cap, index fixture, layer order. | 1 MiB; fixtures cover the exact tags; the Plex layer runs before `receiver_media`. |
+
+Slicing: T3b-1 foundations, T3b-2 single-owner transcode, T3b-2b forwarding,
+T3b-3 direct play, sidecar subtitles and successors.
+
+## Open items for the effort review
+
+- **Art on SQLite installs.** Plex art resources are signed with the receiver's file-locator key (plan §6.3). SQLite stores read `sharing_file_locator_keys` but never create it; only the hiqlite cluster migration installs purpose keys. A SQLite install with Plex on therefore lists items without art. Receiving Cinema shares is hiqlite-only today, so this matches existing behaviour, but Plex is the first source that a single-node SQLite install could use. To decide at the effort review: install the purpose keys on SQLite when Plex is on, or record SQLite as catalogue-without-art.

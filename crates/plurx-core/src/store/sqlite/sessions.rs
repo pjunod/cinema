@@ -70,7 +70,7 @@ impl attempts::Backend for SqliteStore {
         &self,
         plan: &attempts::AdoptionPlan,
     ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
-        activate_with_authority(self, &plan.input.activation, None, None, Some(plan)).await
+        activate_with_authority(self, &plan.input.activation, None, None, None, Some(plan)).await
     }
 }
 
@@ -1089,10 +1089,18 @@ async fn activate_with_authority(
     activation: &MediaSessionActivation,
     authority: Option<&crate::sharing_source_sessions::SourceSessionWriteAuthority>,
     receiver: Option<&crate::sharing_receiver_sessions::ReceiverSessionWriteAuthority>,
+    plex: Option<&crate::store::sharing_plex_sessions::PlexActivationStatements>,
     adaptive: Option<&crate::store::adaptive_resource_attempts::transactions::AdoptionPlan>,
 ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+    if receiver.is_some() && plex.is_some() {
+        return Err(crate::sharing::invalid());
+    }
     if let Some(plan) = adaptive {
-        if authority.is_some() || receiver.is_some() || activation != &plan.input.activation {
+        if authority.is_some()
+            || receiver.is_some()
+            || plex.is_some()
+            || activation != &plan.input.activation
+        {
             return Err(StoreError::Task(
                 "conflicting adaptive activation authority".into(),
             ));
@@ -1106,12 +1114,16 @@ async fn activate_with_authority(
     let activation = activation.clone();
     let authority = authority.cloned();
     let receiver = receiver.cloned();
+    let plex = plex.cloned();
     let now = crate::store::sharing::wall_clock_ms()?;
     store.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
             if let Some(receiver) = receiver.as_ref() {
                 let Some(guard) = crate::store::sharing_receiver_sessions::receiver_activation_guard(receiver, &activation, now)? else { return Ok(None); };
                 if !apply_receiver_statements(&tx, vec![guard])? { return Ok(None); }
+            }
+            if let Some(plex) = plex.as_ref() {
+                if !apply_receiver_statements(&tx, vec![plex.guard.clone()])? { return Ok(None); }
             }
             let rebuilt=route_projection(&tx)?==PRINCIPAL_ROUTE_COLS;
             let source=authority.is_some();
@@ -1216,6 +1228,9 @@ async fn activate_with_authority(
                 };
                 if let Some(receiver) = receiver.as_ref() {
                     if !apply_receiver_statements(&tx, crate::store::sharing_receiver_sessions::receiver_activation_binding(receiver, &activation)?)? { return Ok(None); }
+                }
+                if let Some(plex) = plex.as_ref() {
+                    if !apply_receiver_statements(&tx, plex.binding.clone())? { return Ok(None); }
                 }
                 tx.commit()?;
                 return Ok(Some(MediaSessionActivationOutcome { route, predecessor }));
@@ -1541,6 +1556,9 @@ async fn activate_with_authority(
             };
             if let Some(receiver) = receiver.as_ref() {
                 if !apply_receiver_statements(&tx, crate::store::sharing_receiver_sessions::receiver_activation_binding(receiver, &activation)?)? { return Ok(None); }
+            }
+            if let Some(plex) = plex.as_ref() {
+                if !apply_receiver_statements(&tx, plex.binding.clone())? { return Ok(None); }
             }
             tx.commit()?;
             Ok(Some(MediaSessionActivationOutcome { route, predecessor }))
@@ -1989,7 +2007,7 @@ impl MediaSessionStore for SqliteStore {
         activation: &MediaSessionActivation,
     ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
         validate_activation(activation)?;
-        activate_with_authority(self, activation, None, None, None).await
+        activate_with_authority(self, activation, None, None, None, None).await
     }
 
     async fn activate_receiver_media_session(
@@ -2005,7 +2023,7 @@ impl MediaSessionStore for SqliteStore {
         {
             return Err(crate::sharing::invalid());
         }
-        activate_with_authority(self, activation, None, Some(authority), None).await
+        activate_with_authority(self, activation, None, Some(authority), None, None).await
     }
 
     async fn activate_source_media_session(
@@ -2020,7 +2038,36 @@ impl MediaSessionStore for SqliteStore {
         ) {
             return Err(crate::sharing::invalid());
         }
-        activate_with_authority(self, activation, Some(authority), None, None).await
+        activate_with_authority(self, activation, Some(authority), None, None, None).await
+    }
+
+    async fn activate_plex_media_session(
+        &self,
+        authority: &crate::sharing_plex_sessions::PlexSessionWriteAuthority,
+        activation: &MediaSessionActivation,
+        row: &crate::sharing_plex_sessions::PlexSessionRow,
+        members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+        validate_activation_shape(activation)?;
+        if !activation
+            .principal
+            .local_user_id()
+            .is_some_and(|id| id > 0)
+        {
+            return Err(crate::sharing::invalid());
+        }
+        let Some(plex) = crate::store::sharing_plex_sessions::plex_activation_statements(
+            crate::store::sharing::Backend::sharing_is_replicated(self),
+            authority,
+            activation,
+            row,
+            members,
+            crate::store::sharing::wall_clock_ms()?,
+        )?
+        else {
+            return Ok(None);
+        };
+        activate_with_authority(self, activation, None, None, Some(&plex), None).await
     }
 
     async fn settle_media_session_activation(

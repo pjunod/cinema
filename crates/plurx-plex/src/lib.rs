@@ -10,6 +10,7 @@
 //! sent only in the `X-Plex-Token` header.
 
 pub mod net;
+pub mod playback;
 pub mod pms;
 pub mod token;
 pub mod tv;

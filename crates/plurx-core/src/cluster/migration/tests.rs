@@ -5959,9 +5959,49 @@ async fn an_idle_offline_probe_pass_asks_the_authority_nothing() {
     selected.shutdown().await.expect("stop the voter");
 }
 
+/// Plex imports need the file-locator key as Cinema sharing does: with
+/// sharing off and Plex on, the coordinator installs the pair.
+#[cfg(feature = "hiqlite-store")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plex_alone_installs_the_purpose_keys() {
+    use crate::store::sharing_purpose_keys::PurposeKeyInstallation;
+    install_default_crypto_provider();
+    let directory = tempfile::tempdir().expect("purpose coordinator data");
+    let config = membership_test_config(directory.path());
+    drop(SqliteStore::open(&directory.path().join(SQLITE_FILENAME)).expect("source SQLite"));
+    let selected = startup_observer::select_applied_singleton(&config)
+        .await
+        .expect("actual one voter selection");
+    let key = Arc::clone(&selected.credential_key);
+    selected
+        .membership
+        .prepare_purpose_master(Arc::clone(&key))
+        .await
+        .expect("actual selected master proof");
+    selected
+        .store
+        .put_setting("plex_source_enabled", "true")
+        .await
+        .expect("Plex on");
+    selected
+        .membership
+        .coordinate_purpose_keys()
+        .await
+        .expect("coordinator");
+    assert_eq!(
+        selected
+            .store
+            .verify_sharing_purpose_material(&key)
+            .await
+            .expect("installed keys open"),
+        PurposeKeyInstallation::Ready
+    );
+    selected.shutdown().await.expect("stop the voter");
+}
+
 /// A4: the heartbeat's sharing purpose factory runs every ten seconds on
-/// every node. With sharing off it asks the authority nothing; with sharing
-/// on it still takes the factory's authoritative read of the switch.
+/// every node. With sharing and Plex off it asks the authority nothing; with
+/// either on it still takes the factory's authoritative read of the switch.
 #[cfg(feature = "hiqlite-store")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_heartbeat_purpose_factory_reads_no_authority_while_sharing_is_off() {
@@ -5990,6 +6030,25 @@ async fn the_heartbeat_purpose_factory_reads_no_authority_while_sharing_is_off()
             "sharing {saved:?}: the heartbeat must not read the authority"
         );
     }
+
+    // Plex imports receive shared files too: their switch alone wants the
+    // keys (plan §11), with Cinema sharing still off.
+    selected
+        .store
+        .put_setting("plex_source_enabled", "1")
+        .await
+        .expect("Plex on");
+    let (result, authority) = authority_reads_of(membership.heartbeat_purpose_keys()).await;
+    result.expect("no master yet: the factory waits");
+    assert!(
+        authority.iter().any(|(method, _)| *method == "get_setting"),
+        "Plex on takes the factory's authoritative read: {authority:?}"
+    );
+    selected
+        .store
+        .put_setting("plex_source_enabled", "0")
+        .await
+        .expect("Plex off");
 
     selected
         .store

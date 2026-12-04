@@ -284,9 +284,9 @@ pub struct MetadataPage {
 }
 
 #[derive(Deserialize)]
-struct Envelope<T> {
+pub(crate) struct Envelope<T> {
     #[serde(rename = "MediaContainer")]
-    container: T,
+    pub(crate) container: T,
 }
 
 #[derive(Deserialize)]
@@ -381,10 +381,19 @@ impl PmsClient {
         &self.target
     }
 
-    fn request(&self, path: &str, token: Option<&PlexToken>) -> reqwest::RequestBuilder {
+    pub(crate) fn request(&self, path: &str, token: Option<&PlexToken>) -> reqwest::RequestBuilder {
+        self.request_method(reqwest::Method::GET, path, token)
+    }
+
+    pub(crate) fn request_method(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        token: Option<&PlexToken>,
+    ) -> reqwest::RequestBuilder {
         let req = self
             .http
-            .get(format!("{}{}", self.base, path))
+            .request(method, format!("{}{}", self.base, path))
             .header("Accept", "application/json")
             .header("X-Plex-Client-Identifier", &self.info.client_identifier)
             .header("X-Plex-Product", &self.info.product)
@@ -397,7 +406,7 @@ impl PmsClient {
         }
     }
 
-    async fn body(
+    pub(crate) async fn body(
         req: reqwest::RequestBuilder,
         limit: usize,
     ) -> Result<(Vec<u8>, Option<String>), PmsError> {
@@ -433,7 +442,7 @@ impl PmsClient {
         Ok((out, content_type))
     }
 
-    async fn json<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn json<T: serde::de::DeserializeOwned>(
         req: reqwest::RequestBuilder,
     ) -> Result<T, PmsError> {
         let (body, _) = Self::body(req, MAX_JSON_BYTES).await?;

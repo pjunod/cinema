@@ -1,0 +1,12 @@
+{
+  "MediaContainer": {
+    "allowSync": "1",
+    "generalDecisionCode": 2013,
+    "generalDecisionText": "Remote playback requires a Remote Watch Pass or Plex Pass. Visit plex.tv/plans to purchase one.",
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": "1",
+    "librarySectionTitle": "Movies",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000001",
+    "size": 0
+  }
+}

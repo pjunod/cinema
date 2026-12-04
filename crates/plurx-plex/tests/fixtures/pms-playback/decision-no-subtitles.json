@@ -1,0 +1,119 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Media": [
+          {
+            "Part": [
+              {
+                "Stream": [
+                  {
+                    "bitDepth": 8,
+                    "bitrate": 1818,
+                    "codec": "h264",
+                    "decision": "transcode",
+                    "displayTitle": "1080p",
+                    "extendedDisplayTitle": "1080p (H.264)",
+                    "frameRate": 24.0,
+                    "height": 404,
+                    "id": "3",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-av",
+                    "streamType": 1,
+                    "width": 720
+                  },
+                  {
+                    "bitrate": 232,
+                    "bitrateMode": "vbr",
+                    "channels": 2,
+                    "codec": "mp3",
+                    "decision": "transcode",
+                    "displayTitle": "English (AAC Stereo)",
+                    "extendedDisplayTitle": "English (AAC Stereo)",
+                    "id": "4",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-av",
+                    "selected": true,
+                    "streamType": 2
+                  },
+                  {
+                    "codec": "srt",
+                    "decision": "ignore",
+                    "displayTitle": "English",
+                    "extendedDisplayTitle": "English (SRT)",
+                    "id": "5",
+                    "ignore": "1",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "sidecar-subs",
+                    "selected": true,
+                    "streamType": 3
+                  }
+                ],
+                "audioProfile": "lc",
+                "bitrate": 2050,
+                "container": "mpegts",
+                "decision": "transcode",
+                "duration": 360021,
+                "height": 404,
+                "id": "2",
+                "protocol": "hls",
+                "selected": true,
+                "videoProfile": "high",
+                "width": 720
+              }
+            ],
+            "audioChannels": 2,
+            "audioCodec": "mp3",
+            "audioProfile": "lc",
+            "bitrate": 2050,
+            "container": "mpegts",
+            "duration": 360021,
+            "height": 404,
+            "id": "2",
+            "protocol": "hls",
+            "selected": true,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "SD",
+            "width": 720
+          }
+        ],
+        "addedAt": 1796340089,
+        "art": "/library/metadata/2/art/1796340090",
+        "chapterSource": "media",
+        "duration": 360021,
+        "guid": "local://2",
+        "key": "/library/metadata/2",
+        "librarySectionID": "1",
+        "librarySectionKey": "/library/sections/1",
+        "librarySectionTitle": "Movies",
+        "ratingKey": "2",
+        "thumb": "/library/metadata/2/thumb/1796340090",
+        "title": "Spike Test Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "year": 2026
+      }
+    ],
+    "allowSync": "1",
+    "directPlayDecisionCode": 3000,
+    "directPlayDecisionText": "App cannot direct play this item. Direct play is disabled.",
+    "generalDecisionCode": 1001,
+    "generalDecisionText": "Direct play not available; Conversion OK.",
+    "identifier": "com.plexapp.plugins.library",
+    "librarySectionID": "1",
+    "librarySectionTitle": "Movies",
+    "librarySectionUUID": "00000000-0000-4000-8000-000000000001",
+    "resourceSession": "00000000-0000-4000-8000-000000000008",
+    "size": 1,
+    "transcodeDecisionCode": 1001,
+    "transcodeDecisionText": "Direct play not available; Conversion OK."
+  }
+}
