@@ -15,6 +15,10 @@
 //! the transcode alive, F11), and checks once how an owned server classified
 //! a forwarded viewer. Ending retires the route, stops Plex and settles the
 //! row; `sweep` settles what an owner left behind.
+//!
+//! A successor (§5.2, `successor`) is launched through the same path as a
+//! fresh Start, naming its predecessor; until the client commits it, it
+//! reports only paused timelines and is no activity for either idle clock.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -45,7 +49,8 @@ use uuid::Uuid;
 
 use crate::http::error::ApiError;
 use crate::http::hls::{CreateSession, StartResponse};
-use crate::playback_control::{EffectiveSelection, VOD_LEASE_TIMEOUT_MS};
+use crate::http::shared_receiver_playback::successor::{AckReplay, AckReplies};
+use crate::playback_control::{ControlRequestV1, EffectiveSelection, VOD_LEASE_TIMEOUT_MS};
 use crate::sharing_client::PeerError;
 use crate::state::{clock_ms, AppState};
 
@@ -288,8 +293,6 @@ fn json_answer(body: String) -> Response {
 
 /// The Shared Start for a Plex import (playback §4 "Start answer").
 pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Response, ApiError> {
-    let typed: CreateSession =
-        serde_json::from_value(input.request.clone()).map_err(|_| invalid())?;
     let reader = PlexReader::open(
         &state.sharing.plex,
         &state.sharing.key,
@@ -310,7 +313,80 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         &attached_networks(),
     )
     .map_err(|_| viewer_address_unverified())?;
-    let reference = &input.reference;
+    let (answer, _) = launch(
+        state,
+        Launch {
+            user_id: input.user_id,
+            login_hash: input.login_hash,
+            import: input.import,
+            scope: input.scope,
+            reference: input.reference,
+            request: input.request,
+            request_id: input.request_id,
+            playback_id: input.playback_id,
+            viewer,
+            reader,
+            kind: Kind::Fresh,
+        },
+    )
+    .await?;
+    Ok(json_answer(answer))
+}
+
+/// What a Start is: a viewer's own, which supersedes its player's older
+/// sessions, or a prepared successor, which supersedes nothing until the
+/// client commits to it (playback §5.2).
+pub(super) enum Kind {
+    Fresh,
+    Successor {
+        predecessor: Arc<PlexSession>,
+        slot: Uuid,
+        deadline: Instant,
+    },
+}
+
+/// One Start, once the viewer is admitted, through the internal path every
+/// Plex Start takes.
+pub(super) struct Launch<'a> {
+    pub(super) user_id: i64,
+    pub(super) login_hash: String,
+    pub(super) import: StoredImport,
+    pub(super) scope: ReceiverCatalogueScope,
+    pub(super) reference: FileLocatorReference,
+    pub(super) request: serde_json::Value,
+    pub(super) request_id: String,
+    pub(super) playback_id: String,
+    pub(super) viewer: ViewerAddress,
+    pub(super) reader: PlexReader<'a>,
+    pub(super) kind: Kind,
+}
+
+/// The internal Plex Start: propose, claim and own the request, activate
+/// the route and the `starting` row, register the session, and publish its
+/// answer once Plex has started the transcode. Returns the published answer
+/// and the session, whose actor is running; an exact retry replays the
+/// answer and starts nothing.
+pub(super) async fn launch(
+    state: &AppState,
+    launch: Launch<'_>,
+) -> Result<(String, Option<Arc<PlexSession>>), ApiError> {
+    let Launch {
+        user_id,
+        login_hash,
+        import,
+        scope,
+        reference,
+        request,
+        request_id,
+        playback_id: player_playback,
+        viewer,
+        reader,
+        kind,
+    } = launch;
+    let typed: CreateSession = serde_json::from_value(request.clone()).map_err(|_| invalid())?;
+    if !reader.viewer_allowed(user_id) {
+        return Err(viewer_link_required());
+    }
     let part = reader
         .playable_part(
             state,
@@ -323,9 +399,9 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     let proposal = propose(&typed, &part)?;
     let plex_session = Uuid::new_v4();
     let intent = PlexSessionIntent {
-        scope: input.scope,
-        user_id: input.user_id,
-        login_hash: input.login_hash.clone(),
+        scope,
+        user_id,
+        login_hash: login_hash.clone(),
         recipe: PlexSourceRecipe {
             kind: PlexProducerKind::PlexSource,
             version: 1,
@@ -334,8 +410,8 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
             file_id: reference.file_id.clone(),
             file_revision: reference.revision.clone(),
             plex_session,
-            parent_login_hash: input.login_hash,
-            request_json: input.request.to_string(),
+            parent_login_hash: login_hash,
+            request_json: request.to_string(),
         },
     };
     let members = PlexReader::plex_members(state)
@@ -347,11 +423,9 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         .await
         .map_err(|_| unavailable())?
         .ok_or_else(unavailable)?;
-    let principal = PlaybackPrincipal::LocalUser {
-        user_id: input.user_id,
-    };
-    let playback_id = plex_playback_id(input.user_id, &input.playback_id, &input.request_id);
-    let player_key = plex_player_key(input.user_id, &input.playback_id);
+    let principal = PlaybackPrincipal::LocalUser { user_id };
+    let playback_id = plex_playback_id(user_id, &player_playback, &request_id);
+    let player_key = plex_player_key(user_id, &player_playback);
     let fingerprint = intent.recipe.request_fingerprint().map_err(|_| invalid())?;
     let incarnation = plex_session.to_string();
     let now = clock_ms();
@@ -359,7 +433,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         .store
         .claim_media_session_request(
             &principal,
-            &input.request_id,
+            &request_id,
             &fingerprint,
             &playback_id,
             &incarnation,
@@ -371,8 +445,9 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     {
         MediaSessionRequestClaim::Acquired { incarnation_id } if incarnation_id == incarnation => {}
         // An exact retry of a Start already answered: the authority was
-        // proven again above, and the published answer is replayed.
-        MediaSessionRequestClaim::Resolved(route) => {
+        // proven again above, and the published answer is replayed. A
+        // successor's request id is fresh, so it never replays.
+        MediaSessionRequestClaim::Resolved(route) if matches!(kind, Kind::Fresh) => {
             let plex = serde_json::from_str::<serde_json::Value>(&route.recipe_json)
                 .ok()
                 .is_some_and(|recipe| {
@@ -381,9 +456,10 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
             if !plex || route.response_json == "{}" {
                 return Err(conflict());
             }
-            return Ok(json_answer(route.response_json));
+            return Ok((route.response_json, None));
         }
-        MediaSessionRequestClaim::InFlight { .. }
+        MediaSessionRequestClaim::Resolved(_)
+        | MediaSessionRequestClaim::InFlight { .. }
         | MediaSessionRequestClaim::Conflict
         | MediaSessionRequestClaim::Overloaded => return Err(conflict()),
         MediaSessionRequestClaim::Acquired { .. } => return Err(unavailable()),
@@ -391,7 +467,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     let fail_claim = || async {
         if let Err(error) = state
             .store
-            .fail_media_session_request(&principal, &input.request_id, &incarnation, clock_ms())
+            .fail_media_session_request(&principal, &request_id, &incarnation, clock_ms())
             .await
         {
             tracing::warn!(target: "plurx::sharing", %plex_session, %error,
@@ -402,7 +478,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         .store
         .assign_media_session_request_owner(
             &principal,
-            &input.request_id,
+            &request_id,
             &incarnation,
             &state.node_id,
             clock_ms(),
@@ -414,11 +490,16 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     }
     // A fresh Start from the same player replaces the session it is
     // playing: that one is stopped first, so the import's budget counts
-    // only what is still unsettled.
-    // Its wait can outlast the authority's freshness (the store refuses an
+    // only what is still unsettled. A successor supersedes nothing: its
+    // predecessor plays on until the client commits.
+    // The wait can outlast the authority's freshness (the store refuses an
     // observation older than 5 s), so a Start that superseded proves its
     // authority again before it activates.
-    let (members, authority) = if supersede(state, input.user_id, &player_key, plex_session).await {
+    let superseded = match &kind {
+        Kind::Fresh => supersede(state, user_id, &player_key, plex_session).await,
+        Kind::Successor { .. } => false,
+    };
+    let (members, authority) = if superseded {
         let proven = async {
             let members = PlexReader::plex_members(state).await.ok()?;
             let authority = state
@@ -443,7 +524,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     let linked_user_id = record.linked_user_id;
     // D3: the viewer's own link when the viewer is the linking account,
     // otherwise the importing administrator's.
-    let (playing_account, playing_user_id) = if input.user_id == linked_user_id {
+    let (playing_account, playing_user_id) = if user_id == linked_user_id {
         (format!("user:{linked_user_id}"), Some(linked_user_id))
     } else {
         (format!("admin:{linked_user_id}"), None)
@@ -457,7 +538,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         recovery_epoch: Uuid::new_v4().to_string(),
         expected_predecessor_incarnation_id: None,
         fence_predecessor: true,
-        request_id: Some(input.request_id.clone()),
+        request_id: Some(request_id.clone()),
         request_fingerprint: fingerprint,
         owner_node_id: state.node_id.clone(),
         recipe_json: serde_json::to_string(&intent.recipe).map_err(|_| invalid())?,
@@ -477,6 +558,10 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         proposal: PlexDelivery::Transcode,
         viewer_address: Some(viewer.recorded().to_string()),
         player_key,
+        predecessor: match &kind {
+            Kind::Fresh => None,
+            Kind::Successor { predecessor, .. } => Some(predecessor.incarnation),
+        },
     };
     let route = match state
         .store
@@ -501,12 +586,24 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
             .playback_client(PLAYBACK_TIMEOUT)
             .map_err(reader_failure)?,
     );
+    let prepared = match &kind {
+        Kind::Fresh => None,
+        Kind::Successor {
+            predecessor,
+            deadline,
+            ..
+        } => Some(Prepared {
+            predecessor: Arc::downgrade(predecessor),
+            deadline: *deadline,
+            committed: false,
+        }),
+    };
     let session = Arc::new(PlexSession {
         session_id,
         incarnation: plex_session,
         owner_node_id: state.node_id.clone(),
         owner_epoch: route.owner_epoch,
-        import_id: input.import.summary.id,
+        import_id: import.summary.id,
         linked_user_id,
         owned_server,
         intent,
@@ -524,7 +621,9 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
             control: None,
             last_activity: Instant::now(),
             open_bodies: 0,
+            prepared,
         }),
+        handoff: Mutex::new(successor::Handoff::default()),
         served: std::sync::OnceLock::new(),
         ending: CancellationToken::new(),
         phase: watch::channel(EndPhase::Live).0,
@@ -534,9 +633,19 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
     // sweep leaves it to this node. Until the answer is published it serves
     // nothing (`served` is unset); a failed start removes it as it ends.
     state.sharing.plex_sessions.insert(Arc::clone(&session));
+    // A successor whose ask was withdrawn while it started is not published:
+    // it ends through the ordinary End.
+    if let Kind::Successor {
+        predecessor, slot, ..
+    } = &kind
+    {
+        if !predecessor.attach_successor(*slot, &session) {
+            session.request_end("replaced");
+        }
+    }
     let answer = session.begin(state, &proposal, members.as_ref()).await?;
-    tokio::spawn(run(state.clone(), session));
-    Ok(json_answer(answer))
+    tokio::spawn(run(state.clone(), Arc::clone(&session)));
+    Ok((answer, Some(session)))
 }
 
 /// Where a session's ending stands; DELETE answers once access has ended.
@@ -556,6 +665,9 @@ pub(crate) struct Served {
     pub(crate) height: i64,
     pub(crate) duration_ms: i64,
     pub(crate) effective: EffectiveSelection,
+    /// The published Start answer: what an offer of this session as a
+    /// successor names (session, playlist, control bootstrap).
+    pub(crate) start: StartResponse,
 }
 
 struct Live {
@@ -572,6 +684,17 @@ struct Live {
     /// bodies are still open: the idle clock.
     last_activity: Instant,
     open_bodies: u32,
+    /// Set on a prepared successor (playback §5.2).
+    prepared: Option<Prepared>,
+}
+
+/// A session started as a prepared successor. Until the client commits it
+/// is not what the viewer watches: it reports only paused timelines at its
+/// predecessor's position, is no activity, and is withdrawn at `deadline`.
+struct Prepared {
+    predecessor: std::sync::Weak<PlexSession>,
+    deadline: Instant,
+    committed: bool,
 }
 
 /// One Plex playback on this node, keyed by its bearer session id.
@@ -591,6 +714,8 @@ pub(crate) struct PlexSession {
     pub(crate) wire: SessionWire,
     rating_key: String,
     live: Mutex<Live>,
+    /// The make-before-break bookkeeping of the session the viewer watches.
+    handoff: Mutex<successor::Handoff>,
     served: std::sync::OnceLock<Served>,
     ending: CancellationToken,
     phase: watch::Sender<EndPhase>,
@@ -707,7 +832,7 @@ impl PlexSession {
                 return Err(unsupported());
             }
         };
-        let answer = match self.answer(&index, height, rung) {
+        let (answer, start) = match self.answer(&index, height, rung) {
             Some(answer) => answer,
             None => {
                 self.abandon(state);
@@ -731,6 +856,7 @@ impl PlexSession {
                 codec: "server_selected".into(),
                 dynamic_range: None,
             },
+            start,
         };
         let delivery = match decision.delivery {
             Delivery::DirectPlay => PlexDelivery::Direct,
@@ -772,7 +898,7 @@ impl PlexSession {
         index: &PlexIndex,
         height: i64,
         rung: crate::transcode::Rung,
-    ) -> Option<String> {
+    ) -> Option<(String, StartResponse)> {
         let source = Uuid::new_v4();
         let control = crate::playback_control::ControlBootstrap::new(
             &source.to_string(),
@@ -818,7 +944,7 @@ impl PlexSession {
         .ok()?;
         // The stored answer is canonical JSON, as the store requires.
         let value = serde_json::to_value(&projected).ok()?;
-        serde_json::to_string(&value).ok()
+        Some((serde_json::to_string(&value).ok()?, projected))
     }
 
     /// A refused decision: Plex holds no transcode. The route ends, Plex is
@@ -874,16 +1000,20 @@ impl PlexSession {
             .is_ok_and(|r| r.is_ok())
     }
 
-    /// A request reached this session: its idle clock starts again.
+    /// A request reached this session: its idle clock starts again. An
+    /// uncommitted successor is no activity (playback §5.2 "Idle end").
     pub(crate) fn touch(&self) {
-        self.live.lock().expect("plex session").last_activity = Instant::now();
+        self.live
+            .lock()
+            .expect("plex session")
+            .active(Instant::now());
     }
 
     /// A response body opens; the session is not idle until it closes.
     pub(crate) fn open_body(self: &Arc<Self>) -> OpenBody {
         let mut live = self.live.lock().expect("plex session");
         live.open_bodies = live.open_bodies.saturating_add(1);
-        live.last_activity = Instant::now();
+        live.active(Instant::now());
         OpenBody(Arc::clone(self))
     }
 
@@ -908,11 +1038,16 @@ impl PlexSession {
         now_ms.saturating_add(i64::try_from(remaining.as_millis()).unwrap_or(i64::MAX))
     }
 
-    /// One actor tick at `now`: an idle session ends `expired`, otherwise
+    /// One actor tick at `now`: an uncommitted successor past its deadline
+    /// is withdrawn (`replaced`), an idle session ends `expired`, otherwise
     /// the lease is renewed. `Err` names why the session ends; its end has
     /// already been requested.
     pub(crate) async fn tick(&self, state: &AppState, now: Instant) -> Result<(), &'static str> {
-        let result = if self.idle_at(now) {
+        let result = if self.prepared_expired(now) {
+            tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
+                reason = "replaced", "uncommitted Plex successor past its deadline; withdrawing it");
+            Err("replaced")
+        } else if self.idle_at(now) {
             tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
                 reason = "expired", "Plex session idle; ending it");
             Err("expired")
@@ -936,7 +1071,7 @@ impl PlexSession {
     /// A segment this session served: progress for the timeline and status.
     pub(crate) fn served_segment(&self, number: u32, bytes: i64) {
         let mut live = self.live.lock().expect("plex session");
-        live.last_activity = Instant::now();
+        live.active(Instant::now());
         live.highest_segment = Some(live.highest_segment.map_or(number, |h| h.max(number)));
         live.delivered_bytes = live.delivered_bytes.saturating_add(bytes);
     }
@@ -1057,14 +1192,23 @@ impl PlexSession {
         let Some(served) = self.served() else {
             return;
         };
+        // An uncommitted successor is not what the viewer watches: Plex sees
+        // it paused where the predecessor is.
+        let (state, position) = match self.uncommitted_predecessor() {
+            Some(predecessor) => (
+                TimelineState::Paused,
+                predecessor.map_or(0, |p| p.position_ms()),
+            ),
+            None => (TimelineState::Playing, self.position_ms()),
+        };
         if let Err(error) = self
             .client
             .timeline(
                 &self.token,
                 &self.wire,
                 &self.rating_key,
-                TimelineState::Playing,
-                self.position_ms(),
+                state,
+                position,
                 served.duration_ms,
             )
             .await
@@ -1096,6 +1240,8 @@ impl PlexSession {
             .unwrap_or("deleted");
         tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation, reason,
             "Plex session ending");
+        // A successor the client never committed to ends with it.
+        self.withdraw_successor();
         self.retire(state, route_reason(reason)).await;
         let position = self.served().map(|served| LastPosition {
             rating_key: self.rating_key.clone(),
@@ -1182,7 +1328,17 @@ impl Drop for OpenBody {
     fn drop(&mut self) {
         let mut live = self.0.live.lock().expect("plex session");
         live.open_bodies = live.open_bodies.saturating_sub(1);
-        live.last_activity = Instant::now();
+        live.active(Instant::now());
+    }
+}
+
+impl Live {
+    /// Activity at `now` moves the idle clock, except on an uncommitted
+    /// successor, which is not what the viewer watches.
+    fn active(&mut self, now: Instant) {
+        if !self.prepared.as_ref().is_some_and(|p| !p.committed) {
+            self.last_activity = now;
+        }
     }
 }
 
@@ -1297,7 +1453,14 @@ async fn run(state: AppState, session: Arc<PlexSession>) {
 #[derive(Default)]
 pub(crate) struct PlexSessions {
     sessions: Mutex<HashMap<Uuid, Arc<PlexSession>>>,
+    /// Acknowledgement answers of sessions that left the registry, so a
+    /// commit whose answer was lost still replays after it retired the
+    /// session it was sent to. Bounded, oldest first out.
+    settled_replies: Mutex<std::collections::VecDeque<(Uuid, AckReplies)>>,
 }
+
+/// How many ended sessions' acknowledgement answers are kept.
+const SETTLED_REPLIES: usize = 64;
 
 impl PlexSessions {
     fn insert(&self, session: Arc<PlexSession>) {
@@ -1308,10 +1471,45 @@ impl PlexSessions {
     }
 
     fn remove(&self, session_id: Uuid) {
-        self.sessions
+        let removed = self
+            .sessions
             .lock()
             .expect("plex sessions")
             .remove(&session_id);
+        let Some(replies) = removed.map(|session| session.take_replies()) else {
+            return;
+        };
+        if replies.is_empty() {
+            return;
+        }
+        let mut settled = self.settled_replies.lock().expect("plex settled replies");
+        if settled.len() == SETTLED_REPLIES {
+            settled.pop_front();
+        }
+        settled.push_back((session_id, replies));
+    }
+
+    /// Whether an ended session left acknowledgement answers here.
+    pub(crate) fn has_settled_replies(&self, session_id: Uuid) -> bool {
+        self.settled_replies
+            .lock()
+            .expect("plex settled replies")
+            .iter()
+            .any(|(id, _)| *id == session_id)
+    }
+
+    /// The exact earlier answer an ended session gave this acknowledgement.
+    pub(crate) fn settled_replay(
+        &self,
+        session_id: Uuid,
+        request: &ControlRequestV1,
+    ) -> Option<AckReplay> {
+        self.settled_replies
+            .lock()
+            .expect("plex settled replies")
+            .iter()
+            .filter(|(id, _)| *id == session_id)
+            .find_map(|(_, replies)| replies.replay(request))
     }
 
     /// The live session whose route incarnation is `incarnation`.
@@ -1486,6 +1684,8 @@ mod tests {
         }
     }
 }
+
+pub(crate) mod successor;
 
 #[cfg(test)]
 mod flow_tests;

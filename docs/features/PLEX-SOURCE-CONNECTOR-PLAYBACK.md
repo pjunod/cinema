@@ -16,7 +16,9 @@ T3b measurements changed. The review itself is logged in
 | T3b-1 | Foundations: the PMS playback client and its fixtures; purpose keys while Plex is on; the end-outbox defence; the Plex session store (authority, activation, renew, retire, settle) |
 | T3b-2 | Single-owner transcode playback end to end |
 | T3b-2b | Cluster forwarding of Plex media and control to the owner node, carrying the viewer address |
-| T3b-3 | Direct play (range proxy), sidecar text subtitles, make-before-break successors |
+| T3b-3c | Make-before-break successors for HLS (§5.2). Needs no capture; built first |
+| T3b-3b | Sidecar text subtitles (§5.4). The whole-track route needs capture T0-S1, and native HLS renditions also need T0-S2. SRT→WebVTT conversion and the rendition playlist generator can be built before them |
+| T3b-3a | Direct play, a range proxy (§5.3). Needs captures T0-D1 and T0-D2. The capture-independent parts (proposal, decided part key and size, range planner, chunking, the forwarded Direct operation, the split budget, client decoders) may be built first, but every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF) |
 
 ## 2. Measurements (T0 server, 2026-12-04, PMS 1.43.6)
 
@@ -41,7 +43,7 @@ T3b measurements changed. The review itself is logged in
 
   It is written before the decision request, so a crash still owes a stop.
 - **Playback identity.** The route's playback id is `hash(user, playback_id, request_id)`, like Cinema's `receiver_playback_id`: unique per Start, so a fresh Start from a player never meets the live session's playback pointer, and identical on an exact retry, which claims under it again and replays the published answer. The row's `player_key` (v156) is `hash(user, playback_id)`: it names the viewer's player for supersession (§4).
-- **Budget.** At most 2 unsettled transcodes per import, counted in the activation transaction across the cluster. An `ending` row still counts until it settles.
+- **Budget.** At most 2 unsettled transcodes per import, counted in the activation transaction across the cluster. An `ending` row still counts until it settles. The one exception is a make-before-break successor, which may briefly make it 3 (§5.1, A-17288344).
 - **Transitions:**
   - `starting → active` records the delivery Plex chose and publishes the Start answer (route ready, request resolved) in one transaction, so an exact Start retry replays it.
   - A refusal retires the session (`media_sessions` row, request and pointer; Plex row to `ending`) and then settles the Plex row as `absent`. These are two transactions. A crash between them leaves an `ending` row, which the sweep settles.
@@ -91,7 +93,7 @@ T3b measurements changed. The review itself is logged in
   - Progress comes from segments served, not `/transcode/sessions`.
 - **Control.**
   - `ControlResponseV1` answers `action: none`.
-  - Selection changes answer `action: none` with `delivery.preparation: "none"`, the declined-successor answer, so every client makes a fresh Start.
+  - Selection changes answer `action: none` with `delivery.preparation: "none"`, the declined-successor answer, so the client makes a fresh Start. A client that can hold a prepared successor is instead staged and offered one, as Cinema offers it (§5.2).
   - Seek needs nothing (F2).
   - End: DELETE → 204; `demand: end` → 200 with `lease.state = "ended"`; later requests → 410.
   - Every control and resource request re-proves the authority (§3).
@@ -112,3 +114,72 @@ T3b measurements changed. The review itself is logged in
   - A relaying node passes a control answer on only if it is a `ControlResponseV1` valid for the exchange or an error among `ControlErrorBody`'s status pairs; otherwise it answers `control_unavailable`.
   - An unreachable owner answers 503 with `Retry-After` for resources and DELETE, and `control_unavailable` for control. A lapsed lease can never renew again (renewal requires a live lease), so its route answers as ended, with no hop, like an ended route; the sweep settles it. A Plex session never falls through to Local HLS.
   - Node drain and removal do not wait for Plex sessions. They use no local encoder, and a session never moves to another owner. A lapsed owner's sessions are stopped and settled by any node's sweep, and the viewer's client starts again (A-44B9A942).
+
+## 5. T3b-3: successors, direct play and sidecar subtitles
+
+Reviewed by Fable on 2026-12-04 (asks A-17288344 and A-A6BC6BCF). These rules amend the T3b-3 draft; where they disagree with the plan, they win.
+
+### 5.1 Budget (A-17288344)
+
+- **Superseding fresh Start.** Stop first, then start: at most 2 unsettled transcodes per import, flat (§4 "Supersession").
+- **Successor.** A successor names an active predecessor P: the same import, user and `player_key`, and no other unsettled row names P. It passes when the import's unsettled rows other than P number fewer than 2, and the import's total, the successor included, stays at or below 3. So one player's switch can briefly run a third transcode, but two players switching at once cannot reach 4: the second successor finds 2 rows besides its own predecessor.
+  - The row records `predecessor` (SQLite v157; the replicated store takes an exact upgrade step, like v156's). The activation transaction checks the rule, so it holds across the cluster.
+  - An unacknowledged successor is withdrawn after about 60 s (§5.2).
+- **Direct proxies** are counted separately: fewer than 4 per import (T3b-3a).
+
+### 5.2 Make-before-break successors (T3b-3c, HLS only)
+
+The wire is Cinema's shared successor wire (`http/shared_receiver_successor.rs`), unchanged: clients already speak it.
+
+- **Trigger.** A control exchange that meets all of these:
+  - the client accepts `prepare_replacement` and `shared_prepare_replacement` (Cinema's promise to consume a shared successor), and its latest capabilities declare `dual_player_preparation`;
+  - the Plex digest of its selection differs from the session's. The Plex digest covers what a Plex Start can change: the quality, the audio track and the burned subtitle track. The session's own digest is that of its first accepted exchange (Cinema's and Local's rule); a successor's is the ask it was staged for;
+  - the session has no successor slot in use.
+
+  Each ask is dispatched once. The operator switch that Cinema's prepared handoff honours (`prepared_quality_handoff`) applies here too.
+- **Start.** The successor request is Cinema's `successor_request` of the predecessor's retained request, with a fresh request id, anchored at 0 (a Plex session always starts at zero). It runs through the same internal Start as any Plex Start, with these differences:
+  - The viewer address is the predecessor's admission. A forwarded address stays the original public address; a local admission has just passed `still_admits` on the triggering control.
+  - The authority is proven afresh for the login that the triggering control request presented (its bearer), not for the predecessor's stored parent hash. A request that presented none proves the predecessor's own login afresh: a capability-only client, or an exchange forwarded over the T3b-2b hop, which carries no client header.
+  - The playing account is the predecessor's (D3 gives the same answer), and so is the player (`player_key`).
+  - It supersedes nothing: the predecessor plays on until the client commits.
+- **Answers.** `delivery.preparation` is:
+  - `staging` until the successor's Start is published;
+  - then `offered`, with `ControlAction::Prepare` naming the successor's session, playlist, control bootstrap, `media_origin_ms: 0` and effective selection. Every repeat of the offer carries the same `action_id`;
+  - `none` when the budget, Plex's decision or the Start refuses. A refused ask is never retried with other parameters, and the client reopens.
+- **Acknowledgement**, sent to the predecessor's control:
+  - `committed` with `committed_media_origin_ms: 0` and the same digest commits. The successor becomes an ordinary session, and the predecessor ends as `superseded` (stop, stopped timeline, settle).
+  - `aborted` or `failed` withdraws the successor.
+  - An `action_id` this slot never offered, or one past the deadline, answers `409 stale_control`.
+  - Acknowledgement answers are retained and replayed byte for byte for an exact repeat, also after the commit retired the predecessor on this node. A changed body under an answered sequence is `stale_control`.
+- **Uncommitted successor.**
+  - It reports only `paused` timelines, at the predecessor's position.
+  - It is withdrawn when its predecessor ends, about 60 s after it was dispatched without a commit, when a newer ask arrives, or on `aborted`/`failed`. Withdrawal is the ordinary End with route reason `replaced`: stop, stopped timeline, settle.
+  - A newer ask is dispatched only once the withdrawn successor has settled, so that its row no longer names the predecessor.
+  - It stages nothing of its own until committed.
+- **Idle end.** Requests to an uncommitted successor count as activity for neither it nor its predecessor; its deadline bounds it. A commit starts its idle clock.
+- **Forwarding.** Successor control exchanges that arrive at a non-owner node go over the T3b-2b hop unchanged; the owner answers them through the same `media::serve`.
+
+### 5.3 Direct play amendments (T3b-3a)
+
+1. Bytes go through `media::serve` (`still_admits`, `serving`) for local and forwarded requests alike. Revocation is bounded by one renew interval plus one 16 MiB chunk.
+2. A Plex 403 mid-body aborts the body. The session ends with a recorded reason, and later requests answer that reason, not a bare 404.
+3. A part 403 gets a neutral final code unless T0-D2 shows a distinguishable body. It never reaches the client as 401 or 403, is never retried, and is never moved to HLS by Cinema.
+4. The timeline's state comes from byte activity, with a fixed position that cannot scrobble; T0-D1 measures its effect on `viewOffset`. The real position comes with T4.
+5. The container comes from the catalogue's `Media.container`, and the part key's extension must agree.
+6. A Plex decision that names a different Media or Part is refused (multi-version test).
+7. A direct ask that Plex answers with 1001 (a transcode) answers `422 sharing_plex_direct_unavailable`; clients decide again with `force=transcode`.
+8. An owned-server direct session that Plex does not list is ended (fail closed). Direct play is not enabled on owned servers until T0-D1 is measured.
+9. A paused direct session has no activity: Cinema's direct idle rule is mirrored.
+10. An ended direct route answers `404 sharing_delivery_unavailable` only when no reason was recorded.
+
+Every direct Start stays refused until T0-D1 and T0-D2 are measured (A-A6BC6BCF).
+
+### 5.4 Sidecar subtitle amendments (T3b-3b)
+
+- An over-size or unparseable subtitle is a typed refusal, not a missing track.
+- The whole-track route is bound to a live session. This is a deliberate difference from Cinema's pre-session asset route (plan §7.2 point 4).
+- External sidecar files (`Stream.key`) are out of scope.
+
+### 5.5 Provisional constants
+
+The 16 MiB chunk and the 4 open bodies per session are provisional; revisit them at T6. They are not security bounds.

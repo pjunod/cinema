@@ -130,6 +130,10 @@ pub struct PlexSessionRow {
     pub viewer_address: Option<String>,
     /// The viewer's player, `hash(user, playback_id)`: 64 lowercase hex.
     pub player_key: String,
+    /// The route incarnation a make-before-break successor replaces once the
+    /// client commits; `None` for every ordinary Start. The activation
+    /// budget admits a successor beside its predecessor (playback §5.1).
+    pub predecessor: Option<Uuid>,
 }
 
 impl PlexSessionRow {
@@ -154,6 +158,9 @@ impl PlexSessionRow {
                 .player_key
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && self
+                .predecessor
+                .is_none_or(|predecessor| predecessor.get_version_num() == 4)
     }
 }
 
@@ -244,6 +251,9 @@ pub struct UnsettledPlexSession {
     pub viewer_address: Option<String>,
     /// The viewer's player; `None` on rows written before v156.
     pub player_key: Option<String>,
+    /// The predecessor a successor names; `None` for an ordinary Start and
+    /// on rows written before v157.
+    pub predecessor: Option<Uuid>,
     pub state: PlexSessionState,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
