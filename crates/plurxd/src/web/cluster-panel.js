@@ -1189,7 +1189,7 @@
     refusing_some:{label:"Refusing some",tone:"warn"},
     falling_back:{label:"Falling back",tone:"warn"},
     off:{label:"Off",tone:"off"},
-    not_applicable:{label:"Not applicable",tone:"off"},
+    not_applicable:{label:"Not used",tone:"off"},
     not_reporting:{label:"Not reporting",tone:"off"},
   };
   function clusterFeatureState(featureId,cell){
@@ -1224,7 +1224,9 @@
   // Activity aggregation reads as the age of its last report instead.
   function clusterFeatureCounts(featureId,cell,generatedUnix){
     if(!cell||cell.state==="not_reporting") return "—";
-    if(featureId==="livetv_ownership"&&cell.state==="not_applicable") return "—";
+    // A feature that does not apply here (no tuner, or a SQLite deployment
+    // with no replica) has nothing to count.
+    if(cell.state==="not_applicable") return "—";
     if(featureId==="activity_aggregation"&&cell.last_success_unix&&generatedUnix)
       return clusterOperationAge(Math.max(0,generatedUnix-cell.last_success_unix)*1000);
     const def=clusterFeatureDefinition(featureId);

@@ -129,6 +129,16 @@ test("a cell words the server's state and counts, and a node that did not answer
   assert.equal(row("clock_guard").cells[0].counts, "0 refused");
   assert.deepEqual(row("livetv_ownership").cells.slice(0, 3).map((c) => [c.label, c.counts]),
     [["Owner of 2", "2 streams"], ["No tuner", "—"], ["No tuner", "—"]]);
+  // A feature that does not apply on a node (SQLite has no replica to read)
+  // is the dashed off pill with nothing to count, and never reaches the banner.
+  const sqlite = report();
+  sqlite.features = [{ id: "replica_reads", setting: { kind: "setting", enabled: true },
+    nodes: ["node-a", "node-b", "node-c"].map((id) => cell(id, "not_applicable", { local: 0 })) }];
+  const sqliteRow = PANEL.clusterFeatureRows(sqlite)[0];
+  assert.deepEqual(sqliteRow.cells.slice(0, 3).map((c) => [c.label, c.tone, c.counts]),
+    [["Not used", "off", "—"], ["Not used", "off", "—"], ["Not used", "off", "—"]]);
+  assert.ok(!sqliteRow.bad);
+  assert.equal(PANEL.clusterFeatureBanner(sqlite), null);
   // A feature this build does not know is drawn under its id, not dropped,
   // and an unknown state is its own words, uncoloured.
   const future = row("a_future_feature");

@@ -650,7 +650,7 @@ function clusterFeaturesSection(doc){
     <p class="clfeatintro">Every feature that uses more than one node. Each cell is that node’s state now and its outcomes since the node started. Select a feature for reasons and recent refusals.</p>
     <div class="clfeatscroll"><table class="clfeattable"><thead><tr><th scope="col">Feature</th><th scope="col">Setting</th>${
       nodes.map(n=>`<th scope="col">${esc(n.name||n.node_id)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>
-    <p class="clfeatlegend"><span class="clfpill bad">Red</span> on, refusals and no successes in ${esc(PlurxClusterPanel.clusterFeatureWindowText(doc.window_seconds))}. <span class="clfpill warn">Amber</span> some refusals, or falling back. <span class="clfpill idle">Idle</span> on and ready, not used since start. <span class="clfpill off">Not reporting</span> the node did not answer.</p></section>`;
+    <p class="clfeatlegend"><span class="clfpill bad">Red</span> on, refusals and no successes in ${esc(PlurxClusterPanel.clusterFeatureWindowText(doc.window_seconds))}. <span class="clfpill warn">Amber</span> some refusals, or falling back. <span class="clfpill idle">Idle</span> on and ready, not used since start. <span class="clfpill off">Not reporting</span> the node did not answer. <span class="clfpill off">Not used</span> the feature does not apply on that node.</p></section>`;
 }
 // Opening a row is state, not a repaint: the detail is drawn in place from the
 // document already held, and the next repaint draws it open again.
