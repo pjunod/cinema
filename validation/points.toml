@@ -1142,6 +1142,9 @@ paths = [
   "crates/plurxd/src/http/{analysis,analysis_reconcile,developer,dto,enhancement_work,error,extract,index_coverage,mod,network,picture,preparation,publication,reading,system}.rs",
   "crates/plurxd/src/http/scan_identity.rs",
   "crates/plurxd/src/http/dv_disk.rs",
+  # Settings › Maintenance: each job's last-run record and Run now.
+  "crates/plurxd/src/maintenance_runs.rs",
+  "crates/plurxd/src/http/{maintenance,maintenance_tests}.rs",
   # On-request chapter thumbnails: one bounded ffmpeg per chapter, node-local
   # cache, counted for the Developer card. Runtime work with no producer.
   "crates/plurxd/src/http/chapter_thumbs.rs",

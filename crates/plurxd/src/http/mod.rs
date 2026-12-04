@@ -59,6 +59,7 @@ mod keys;
 mod libraries;
 pub(crate) mod library_channels;
 pub(crate) mod live_tv;
+pub(crate) mod maintenance;
 mod network;
 mod offline;
 pub(crate) mod peer_transport;
@@ -1762,6 +1763,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/features", get(system::features))
         .route("/settings", get(system::get_settings))
+        .route("/maintenance", get(maintenance::status))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
         .route("/subtitle-provider", get(subtitle_downloads::settings))
@@ -2123,6 +2125,7 @@ pub fn router(state: AppState) -> Router {
             get(crate::subtitle_models::api::job),
         )
         .route("/settings", put(system::update_settings))
+        .route("/maintenance/jobs/{job}/run", post(maintenance::run_now))
         .route(
             "/settings/transcode-capacity",
             put(system::update_resource_capacity),

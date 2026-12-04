@@ -69,15 +69,6 @@ async function saveLiveHlsRecovery(btn){
     toast("Live HLS recovery setting saved"); if(btn) setCardSaved(btn);
   }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
 }
-async function saveWindowsCompatibility(btn){
-  const err=document.getElementById("winerr"); err.textContent="";
-  if(btn) btn.disabled=true;
-  try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      dolby_vision_convert:document.getElementById("dvwin").checked}}));
-    toast("Windows compatibility setting saved"); if(btn) setCardSaved(btn);
-  }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
-}
 // The DVR fields go on their own, never mixed with the Live TV tuple: that
 // tuple's write is a generation CAS, and a request carrying both would let one
 // commit while the other reported 409. The server refuses the mixture with a
