@@ -61,7 +61,59 @@ that only make sense for a Cinema peer refuse it with a typed answer:
 | `PUT /api/v1/sharing/imports/{id}/endpoints`, `POST …/re-pair` | `409 sharing_plex_import`: a Plex import has no Cinema endpoints or pairing |
 | Receiver playback start (`…/files/{locator}/hls/sessions`, `…/playback`) | `503 sharing_plex_playback_unavailable` until Plex playback lands (T3b) |
 
-Catalogue, artwork and scope reads for a Plex import answer
-`protocol_unsupported` until the Plex catalogue lands (T3a). Plex imports are
-on only while `plex_source_enabled` is true: linking an account turns it on,
-removing the last link turns it off, and a restored backup starts with it off.
+Catalogue, artwork and scope reads for a Plex import go to the Plex server
+itself, under the importing admin's linked account: the same item, page and
+artwork shapes a Cinema peer returns. Page cursors are opaque and expire with
+`410 sharing_cursor_expired` when the section changes underneath them. Plex
+imports are on only while `plex_source_enabled` is true: linking an account
+turns it on, removing the last link turns it off, and a restored backup starts
+with it off.
+
+**Shared servers.** A server shared with the admin (not owned by the admin's
+Plex account) is readable only by the user who linked that account, until
+viewers' own links land (T4). `PUT /api/v1/sharing/imports/{id}/assignments`
+assigning such an import to anyone else is
+`409 sharing_plex_viewer_link_required`.
+
+## Admin routes (admin bearer)
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/api/v1/sharing/plex/servers` | The Plex servers the admin's own linked account can reach, and their import if any |
+| POST | `/api/v1/sharing/imports/plex` | Import one of those servers: body `{"client_identifier": "…"}` |
+| POST | `/api/v1/sharing/imports/{id}/plex/refresh` | Re-read the server's connections and libraries for an active Plex import |
+
+**Listing.** `GET /sharing/plex/servers` answers
+`{"servers": [{client_identifier, name, owned, online, connections, import}]}`.
+`connections` counts the HTTPS connections Cinema may try (plain HTTP is never
+used). `import` is `null` or `{id, state, rebuilt}`; `rebuilt: true` means the
+import was disabled because the server's library database was rebuilt.
+
+**Importing.** The server must be one the admin's account reaches and must
+answer on one of its listed HTTPS connections as itself (its `/identity`
+matches the client identifier). The import's id is derived from the client
+identifier, so importing the same server again revives its disabled row
+rather than making a second one; a revived import starts with no viewer
+assignments. The answer is the import summary, as in
+`GET /sharing/imports`. Only the admin whose Plex account was used may
+refresh the import.
+
+**Rebuilt servers.** Every read checks each library's identity. If the
+server's database was rebuilt (a library's UUID changed), the import is
+disabled, watch history stays attached to the old catalogue, and refresh is
+`409 plex_server_rebuilt`; importing again starts a fresh catalogue.
+
+| Code | Status | Meaning |
+|---|---|---|
+| `plex_account_not_linked` | 409 | The admin has no linked Plex account |
+| `plex_token_rejected` | 409 | plex.tv or the server refused the linked account; link again |
+| `plex_server_not_found` | 404 | The account does not reach that server |
+| `plex_no_usable_connection` | 409 | None of the server's HTTPS connections answered as that server |
+| `sharing_already_imported` | 409 | The server is already imported and active |
+| `plex_refresh_not_importer` | 409 | Only the admin who imported it may refresh |
+| `plex_server_rebuilt` | 409 | The server's database was rebuilt; import it again |
+| `sharing_import_inactive` | 409 | The import is not active |
+| `sharing_capacity` | 429 | At most 32 imports may be active |
+| `plex_server_unreachable` | 503 | plex.tv or the server did not answer; retry |
+| `plex_cluster_unsupported` | 503 | A cluster member is too old for Plex imports; retry after upgrade |
+| `sharing_unavailable` | 503 | The store is unavailable; retry |

@@ -76,9 +76,7 @@ impl NewPlexImport {
             && text(&self.library_identity, 128)
             && text(&self.source_name, 128)
             && !self.source_name.chars().any(char::is_control)
-            && self.connections_json.len() <= 16384
-            && serde_json::from_str::<serde_json::Value>(&self.connections_json)
-                .is_ok_and(|v| v.is_array())
+            && connections_valid(&self.connections_json)
             && self.now_ms >= 0
             && self.linked_user_id > 0
     }
@@ -90,6 +88,87 @@ pub enum PlexImportOutcome {
     /// This Plex server is already imported, under this import id.
     AlreadyImported(Uuid),
     /// Cinema and Plex imports together are at the import limit.
+    Capacity,
+    /// A cluster member does not yet support Plex sources.
+    Unsupported,
+}
+
+/// The stable Source identity of a Plex server (plan §6.1): the same for
+/// every import of the server, whichever account imports it, so viewer
+/// history (keyed by server, epoch and item) survives a re-import.
+pub fn plex_server_id(client_identifier: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(b"plurx.plex.server-id.v1\0")
+        .chain_update(client_identifier.as_bytes())
+        .finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// A disabled Plex import made live again (plan §6.1, T3a): an import the
+/// admin deleted, or one disabled because its server's database was rebuilt.
+/// The row keeps its id and Source identity; the epoch, grant, token and
+/// connections are new, and no viewer assignment comes back.
+#[derive(Debug, Clone)]
+pub struct RevivedPlexImport {
+    pub id: Uuid,
+    pub client_identifier: String,
+    pub catalogue_epoch: Uuid,
+    pub source_name: String,
+    pub remote_grant_id: Uuid,
+    pub library_identity: String,
+    pub owner_kind: PlexOwnerKind,
+    pub connections_json: String,
+    /// The importing account's server token, sealed for this import.
+    pub token: SealedSecret,
+    pub linked_user_id: i64,
+    pub now_ms: i64,
+}
+
+/// New transport for a live Plex import (the admin's *Refresh*).
+#[derive(Debug, Clone)]
+pub struct RefreshedPlexImport {
+    pub id: Uuid,
+    pub owner_kind: PlexOwnerKind,
+    pub connections_json: String,
+    pub token: SealedSecret,
+    pub now_ms: i64,
+}
+
+fn connections_valid(json: &str) -> bool {
+    json.len() <= 16384
+        && serde_json::from_str::<serde_json::Value>(json).is_ok_and(|v| v.is_array())
+}
+impl RevivedPlexImport {
+    pub(crate) fn valid(&self) -> bool {
+        let text = |s: &str, max: usize| !s.is_empty() && s.len() <= max;
+        text(&self.client_identifier, 128)
+            && text(&self.library_identity, 128)
+            && text(&self.source_name, 128)
+            && !self.source_name.chars().any(char::is_control)
+            && !self.catalogue_epoch.is_nil()
+            && !self.remote_grant_id.is_nil()
+            && connections_valid(&self.connections_json)
+            && self.now_ms >= 0
+            && self.linked_user_id > 0
+    }
+}
+impl RefreshedPlexImport {
+    pub(crate) fn valid(&self) -> bool {
+        connections_valid(&self.connections_json) && self.now_ms >= 0
+    }
+}
+
+/// The outcome of reviving or refreshing a Plex import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlexImportWrite {
+    Written,
+    /// The import is not in the state the write needs (revive: disabled;
+    /// refresh: active), or another import holds that server and epoch.
+    Conflict,
+    /// Cinema and Plex imports together are at the active-import limit.
     Capacity,
     /// A cluster member does not yet support Plex sources.
     Unsupported,
@@ -213,6 +292,17 @@ pub enum EpochWrite {
     Conflict,
     /// A cluster member cannot see Plex tables yet (`plex_source_v1`).
     Unsupported,
+}
+
+#[cfg(test)]
+mod server_id_tests {
+    #[test]
+    fn a_plex_server_keeps_one_source_identity() {
+        let a = super::plex_server_id("0123456789abcdef");
+        assert_eq!(a, super::plex_server_id("0123456789abcdef"));
+        assert_ne!(a, super::plex_server_id("0123456789abcdeg"));
+        assert!(!a.is_nil());
+    }
 }
 
 #[cfg(test)]

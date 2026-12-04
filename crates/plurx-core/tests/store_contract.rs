@@ -38643,6 +38643,114 @@ async fn plex_import_and_switch_contract_runs_through_dyn_store() {
             .await
             .expect("absent")
             .is_none());
+
+        // Refresh replaces a live import's token, connections and ownership.
+        use plurx_core::plex_source::{PlexImportWrite, RefreshedPlexImport, RevivedPlexImport};
+        let sealed = |token: &str| {
+            key.seal_plex(
+                PlexSecret::ServerToken {
+                    import: first,
+                    client_identifier: "server-a",
+                },
+                token,
+            )
+            .expect("seal")
+        };
+        let refresh = |owner_kind| RefreshedPlexImport {
+            id: first,
+            owner_kind,
+            connections_json: "[]".into(),
+            token: sealed("refreshed-token"),
+            now_ms: 2_000,
+        };
+        assert_eq!(
+            store
+                .refresh_plex_import(refresh(PlexOwnerKind::Shared), None)
+                .await
+                .expect("refresh"),
+            PlexImportWrite::Written,
+            "backend {backend}"
+        );
+        let refreshed = store
+            .plex_import(first)
+            .await
+            .expect("adjunct")
+            .expect("present");
+        assert_eq!(refreshed.owner_kind, PlexOwnerKind::Shared);
+        assert!(refreshed.updated_at_ms > record.updated_at_ms);
+
+        // Revive needs a disabled import; refresh needs a live one.
+        let revive = |epoch: uuid::Uuid| RevivedPlexImport {
+            id: first,
+            client_identifier: "server-a".into(),
+            catalogue_epoch: epoch,
+            source_name: "Plex Movies".into(),
+            remote_grant_id: uuid::Uuid::new_v4(),
+            library_identity: epoch.to_string(),
+            owner_kind: PlexOwnerKind::Owned,
+            connections_json: "[]".into(),
+            token: sealed("revived-token"),
+            linked_user_id: user.id,
+            now_ms: 3_000,
+        };
+        assert_eq!(
+            store
+                .revive_plex_import(revive(uuid::Uuid::new_v4()), None)
+                .await
+                .expect("revive live"),
+            PlexImportWrite::Conflict,
+            "backend {backend}"
+        );
+        store
+            .disable_share_import(first, 2_500)
+            .await
+            .expect("disable");
+        assert_eq!(
+            store
+                .refresh_plex_import(refresh(PlexOwnerKind::Owned), None)
+                .await
+                .expect("refresh disabled"),
+            PlexImportWrite::Conflict,
+            "backend {backend}"
+        );
+        let epoch = uuid::Uuid::new_v4();
+        assert_eq!(
+            store
+                .revive_plex_import(revive(epoch), None)
+                .await
+                .expect("revive"),
+            PlexImportWrite::Written,
+            "backend {backend}"
+        );
+        let revived = store
+            .sharing_import(first)
+            .await
+            .expect("import")
+            .expect("present");
+        assert_eq!(
+            (
+                revived.summary.state.as_str(),
+                revived.summary.catalogue_epoch
+            ),
+            ("active", epoch),
+            "backend {backend}"
+        );
+        assert!(revived.summary.lifecycle_generation > summary.lifecycle_generation);
+        assert!(store
+            .sharing_import_assignments(first)
+            .await
+            .expect("assignments")
+            .is_none_or(|snapshot| snapshot.assignments.is_empty()));
+        let record = store
+            .plex_import(first)
+            .await
+            .expect("adjunct")
+            .expect("present");
+        assert_eq!(
+            (record.owner_kind, record.library_identity),
+            (PlexOwnerKind::Owned, epoch.to_string())
+        );
+        assert_eq!(switch().await.as_deref(), Some("true"), "backend {backend}");
         assert!(
             store.sharing_sealed_census().await.is_ok(),
             "the sealed census stays total with a Plex row on {backend}"

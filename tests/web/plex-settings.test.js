@@ -40,3 +40,31 @@ test('link and unlink call only the caller\'s own routes and repaint',async()=>{
   assert.deepEqual(calls[1],['/plex/account','DELETE']);
   assert.equal(ctx.plexAccountPending(),false);
 });
+
+test('admins see their Plex servers with the action each state allows',()=>{
+  const ctx=context({ME:{is_admin:true}});
+  ctx.SETTINGS_DATA.plexServers={servers:[
+    {client_identifier:'aaa',name:'Home <b>',owned:true,online:true,connections:2,import:null},
+    {client_identifier:'bbb',name:'Friend',owned:false,online:true,connections:1,import:{id:'11111111-1111-1111-1111-111111111111',state:'active',rebuilt:false}},
+    {client_identifier:'ccc',name:'Old',owned:true,online:false,connections:1,import:{id:'22222222-2222-2222-2222-222222222222',state:'disabled',rebuilt:true}},
+    {client_identifier:'ddd',name:'Plain',owned:true,online:true,connections:0,import:null}]};
+  const html=ctx.plexAccountPanel({linked:true,username:'p'});
+  assert.match(html,/Your Plex servers/);assert.match(html,/Home &#60;b&#62;/);
+  assert.match(html,/plexServerImport\(this,'aaa'\)">Import</);
+  assert.match(html,/imported/);assert.match(html,/plexServerRefresh\(this,'11111111/);
+  assert.match(html,/server was rebuilt/);assert.match(html,/Import again/);
+  assert.match(html,/no secure connection/);assert.match(html,/shared with you/);
+  assert.doesNotMatch(context({ME:{is_admin:false}}).plexAccountPanel({linked:true}),/Your Plex servers/);
+});
+
+test('import posts the client identifier and reloads the list; an unlinked admin is told to link',async()=>{
+  const calls=[];const el={outerHTML:''};
+  const ctx=context({ME:{is_admin:true},document:{getElementById:id=>id==='plexserverscard'?el:null},
+    api:async(url,req)=>{calls.push([url,req&&req.method,req&&req.body]);
+      if(url==='/sharing/plex/servers'){const e=new Error('link first');e.code='plex_account_not_linked';throw e;}
+      return {};}});
+  await ctx.plexServerImport({disabled:false},'aaa');
+  assert.equal(JSON.stringify(calls[0]),JSON.stringify(['/sharing/imports/plex','POST',{client_identifier:'aaa'}]));
+  assert.equal(calls[1][0],'/sharing/plex/servers');
+  assert.match(el.outerHTML,/Link your Plex account above/);
+});

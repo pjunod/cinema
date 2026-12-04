@@ -109,6 +109,7 @@ function renderSettings(){
   restoreSettingsMounts(keep);
   revealSettingsAnchor(tab);
   if(tab==="remotes")cinemaRemoteLoadManagement();
+  if(tab==="account"&&ME?.is_admin)plexServersLoad();
   if(tab==="cluster"&&settingsClusterEnabled()) return refreshClusterLogs();
 }
 function settingsPanel(tab,d){

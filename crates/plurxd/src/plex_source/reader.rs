@@ -58,7 +58,7 @@ pub(crate) struct PlexConnections {
 }
 
 impl PlexConnections {
-    async fn info(&self, state: &AppState) -> Result<ClientInfo, PeerError> {
+    pub(crate) async fn client_info(&self, state: &AppState) -> Result<ClientInfo, PeerError> {
         self.info
             .get_or_try_init(|| async {
                 let instance = state
@@ -99,29 +99,32 @@ impl PlexConnections {
         );
     }
 
-    /// Forget a connection that failed, so the next read probes again.
-    fn forget(&self, import: uuid::Uuid) {
+    /// Forget a connection that failed, or one an import's refresh replaced,
+    /// so the next read probes again.
+    pub(crate) fn forget_selection(&self, import: uuid::Uuid) {
         self.selected
             .lock()
             .expect("plex connections")
             .remove(&import);
     }
 
-    /// Test seam: use `target` for `import` without probing (the fake PMS
-    /// listens on plain HTTP loopback, which no stored connection may name).
-    #[cfg(test)]
-    pub(crate) fn pin_for_test(
+    /// Use `target` for `import` without probing again: the import route
+    /// just proved it answers as the server. `updated_at_ms` is the
+    /// adjunct's, so a later refresh invalidates it. Tests also use it to
+    /// point an import at a fake server on plain HTTP loopback, which no
+    /// stored connection may name.
+    pub(crate) fn pin_selection(
         &self,
         import: uuid::Uuid,
-        updated_at_ms: i64,
         target: ServerTarget,
+        updated_at_ms: i64,
     ) {
         self.selected.lock().expect("plex connections").insert(
             import,
             Selected {
                 target,
                 updated_at_ms,
-                until: Instant::now() + Duration::from_secs(3600),
+                until: Instant::now() + SELECTION_TTL,
             },
         );
     }
@@ -237,7 +240,7 @@ impl<'a> PlexReader<'a> {
             )
             .map_err(|_| PeerError::Unavailable)?;
         let token = PlexToken::new(token.expose()).ok_or(PeerError::Unavailable)?;
-        let info = connections.info(state).await?;
+        let info = connections.client_info(state).await?;
         let target = match connections.cached(&record) {
             Some(target) => target,
             None => {
@@ -412,7 +415,7 @@ impl<'a> PlexReader<'a> {
 
     fn fail(&self, error: PmsError) -> PeerError {
         if matches!(error, PmsError::Transport(_) | PmsError::WrongServer) {
-            self.connections.forget(self.record.import_id);
+            self.connections.forget_selection(self.record.import_id);
         }
         peer(self.record.import_id, error)
     }
@@ -961,14 +964,14 @@ mod tests {
             .expect("record")
             .expect("present");
         let (base, fake) = serve().await;
-        state.sharing.plex.pin_for_test(
+        state.sharing.plex.pin_selection(
             id,
-            record.updated_at_ms,
             ServerTarget {
                 base_url: base,
                 resolve: None,
                 class: plurx_plex::net::ConnectionClass::Local,
             },
+            record.updated_at_ms,
         );
         let read = |request| state.sharing.read_catalogue(&state, id, viewer.id, request);
 

@@ -5,4 +5,5 @@
 //! reads for a Plex import from its server.
 
 pub(crate) mod catalogue;
+pub(crate) mod imports;
 pub(crate) mod reader;
