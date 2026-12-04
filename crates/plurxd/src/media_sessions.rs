@@ -2331,6 +2331,18 @@ fn takeover_recipe_is_valid(request: &RemoteStartRequest) -> bool {
             || request.request.rolling_hls_layout.is_some())
 }
 
+/// A staged prepared successor's durable recipe, as the incumbent's control
+/// exchange reads it before offering the successor.
+///
+/// A VOD successor carries the worker-ingress contract. A rolling successor
+/// (a recovery incumbent's, which stays on the rolling engine) is primed on
+/// this node and never crosses worker ingress; it carries the durable rolling
+/// contract takeover already reads. The caller confines the rolling arm to a
+/// local owner, as staging does.
+pub(crate) fn staged_successor_recipe_is_valid(request: &RemoteStartRequest, local: bool) -> bool {
+    request.is_valid() || (local && takeover_recipe_is_valid(request))
+}
+
 /// The request contract shared by public ingress and private worker ingress.
 ///
 /// The cluster envelope separately binds the internal request id to its

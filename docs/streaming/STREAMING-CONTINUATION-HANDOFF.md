@@ -275,8 +275,19 @@ presentation instead, so every recovery incumbent primed a VOD successor that
 met the same refused prerequisite and ended `PrimeFailed`, silently, while the
 fixtures passed. A rolling successor is `Presentation::Live`, primes on this
 node only (worker ingress admits immutable VOD) and answers to
-`playback.vod_live_recovery` the way takeover does. Use the recovery shape,
-not the literal stamp, in any new rolling test.
+`playback.vod_live_recovery` the way takeover does. Its durable recipe is
+the rolling contract takeover reads (`Presentation::Live`, unsealed), not the
+worker-ingress one, so the incumbent's control checks a staged successor with
+`staged_successor_recipe_is_valid`. Checking it with
+`RemoteStartRequest::is_valid` refused every rolling offer as 503 until the
+client gave up and reopened. Use the recovery shape, not the literal stamp,
+in any new rolling test; `a_rolling_successor_is_offered_and_committed`
+drives a rolling successor from offer to commit.
+
+A staged successor that fails its identity checks still answers 503
+`control_unavailable` on every exchange until the client's offer wait runs
+out, rather than declining at once. That is a gap in its own right, separate
+from the validator.
 
 ### 5.7 Known flake
 

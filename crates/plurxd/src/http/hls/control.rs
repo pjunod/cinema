@@ -3412,7 +3412,10 @@ async fn staged_successor_action(
                 "staged media-session recipe is unreadable"
             );
         })?;
-    if !recipe.is_valid()
+    // A rolling successor is primed only on this node (`RollingRemoteOwner`),
+    // and a deferred FEL stage is VOD, so only a local owner may carry one.
+    let local = successor.owner_node_id == state.node_id && !remote_fel;
+    if !crate::media_sessions::staged_successor_recipe_is_valid(&recipe, local)
         || recipe.incarnation_id != successor.incarnation_id
         || successor.principal != recipe.principal
         || recipe.request.playback_id != successor.playback_id

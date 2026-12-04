@@ -1816,12 +1816,31 @@ async fn acknowledge_rolling_preparation(
     state: crate::playback_control::AcknowledgementState,
     transient_failures: usize,
 ) -> (serde_json::Value, String) {
+    acknowledge_rolling_preparation_of(
+        fixture,
+        session_id,
+        route,
+        &staged_candidate_request(),
+        state,
+        transient_failures,
+    )
+    .await
+}
+
+async fn acknowledge_rolling_preparation_of(
+    fixture: &HlsDeliveryFixture,
+    session_id: &str,
+    route: &MediaSessionRoute,
+    candidate: &crate::transcode::SessionRequest,
+    state: crate::playback_control::AcknowledgementState,
+    transient_failures: usize,
+) -> (serde_json::Value, String) {
     stage_prepared_successor(
         &fixture.state,
         session_id,
         route,
         &staged_predecessor_recipe(route),
-        &staged_candidate_request(),
+        candidate,
         Some(&staged_source_file()),
         AcceptedAsk {
             platform: None,
@@ -2102,6 +2121,50 @@ async fn a_rolling_preparation_commit_reaches_the_store() {
         .staged_media_session_for_playback(&route.principal, &route.playback_id)
         .await
         .expect("ledger after rolling commit")
+        .is_none());
+}
+
+/// A recovery incumbent's successor stays on the rolling engine
+/// (`delivery_presentation`), so its durable recipe is the rolling contract,
+/// not the worker-ingress one. The incumbent's control must still offer it,
+/// at the accepted film time, and its commit must land; checking it against
+/// the worker contract answered 503 until the client gave up and reopened.
+#[tokio::test]
+async fn a_rolling_successor_is_offered_and_committed() {
+    let dir = crate::test_tempdir().expect("state dir");
+    let (fixture, session_id, route) = staging_fixture(dir.path()).await;
+    let mut candidate = staged_candidate_request();
+    candidate.presentation = crate::transcode::Presentation::Live;
+    let (_, staged_incarnation_id) = acknowledge_rolling_preparation_of(
+        &fixture,
+        &session_id,
+        &route,
+        &candidate,
+        crate::playback_control::AcknowledgementState::Committed,
+        0,
+    )
+    .await;
+    let current = fixture
+        .state
+        .store
+        .media_session_route_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("current route")
+        .expect("the rolling successor is current");
+    assert_eq!(current.incarnation_id, staged_incarnation_id);
+    assert_eq!(current.media_origin_ms, STAGED_ACCEPTED_FILM_TIME_MS);
+    let recipe: crate::media_sessions::RemoteStartRequest =
+        serde_json::from_str(&current.recipe_json).expect("committed recipe");
+    assert_eq!(
+        recipe.request.presentation,
+        crate::transcode::Presentation::Live
+    );
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger after rolling successor commit")
         .is_none());
 }
 
