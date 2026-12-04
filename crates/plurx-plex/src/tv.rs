@@ -242,7 +242,11 @@ impl PlexTvClient {
     /// Sign this installation out of the account (best effort on unlink).
     pub async fn sign_out(&self, token: &PlexToken) -> Result<(), TvError> {
         let res = self
-            .request(reqwest::Method::DELETE, "/api/v2/users/signout", Some(token))
+            .request(
+                reqwest::Method::DELETE,
+                "/api/v2/users/signout",
+                Some(token),
+            )
             .send()
             .await
             .map_err(|e| TvError::Transport(e.without_url().to_string()))?;

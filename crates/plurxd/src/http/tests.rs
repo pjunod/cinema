@@ -25694,3 +25694,25 @@ async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
         assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
     }
 }
+
+#[tokio::test]
+async fn plex_account_routes_are_signed_in_and_self_only() {
+    let app = test_app();
+    let admin = setup_admin(&app).await;
+    for req in [
+        get("/api/v1/plex/account", None),
+        post("/api/v1/plex/account/link", None, json!({})),
+        delete("/api/v1/plex/account", None),
+    ] {
+        assert_eq!(status_of(&app, req).await, StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) = call(&app, get("/api/v1/plex/account", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["linked"], json!(false));
+    assert_eq!(body["pending"], Value::Null);
+    assert!(body.get("token").is_none(), "no token field, ever");
+    // Unlinking with nothing linked is a no-op and never calls plex.tv.
+    let (status, body) = call(&app, delete("/api/v1/plex/account", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["linked"], json!(false));
+}

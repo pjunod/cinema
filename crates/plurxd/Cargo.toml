@@ -57,6 +57,7 @@ plurx-worker-control = { path = "../plurx-worker-control" }
 hiqlite = { workspace = true }
 hiqlite-wal = { workspace = true }
 plurx-compat-plex = { path = "../plurx-compat-plex" }
+plurx-plex = { path = "../plurx-plex" }
 plurx-compat-jellyfin = { path = "../plurx-compat-jellyfin" }
 serde_urlencoded = { workspace = true }
 plurx-pgs = { path = "../plurx-pgs" }

@@ -225,9 +225,9 @@ use plurx_core::domain::{
     MediaSessionRequestClaim, MediaSessionRoute, MediaSessionTakeover, MediaSessionTakeoverCursor,
     MediaSessionTerminalAck, MetadataPatch, NetworkPriorObservation, NewItem, NewLibrary,
     NewOfflinePackage, NewPretranscodeJob, OfflineCreateOutcome, OfflineLeaseOutcome,
-    PlaybackEvent, PlaybackEventQuery, PretranscodeRequirements, PretranscodeWorkerCapabilities,
-    ProbeResult, ReadingStateWrite, TraktAuth, MEDIA_SESSION_HANDOFF_SAFETY_WINDOW_MS,
-    MEDIA_SESSION_PUBLICATION_BLOCKED,
+    PlaybackEvent, PlaybackEventQuery, PlexAccountLink, PretranscodeRequirements,
+    PretranscodeWorkerCapabilities, ProbeResult, ReadingStateWrite, TraktAuth,
+    MEDIA_SESSION_HANDOFF_SAFETY_WINDOW_MS, MEDIA_SESSION_PUBLICATION_BLOCKED,
 };
 use plurx_core::dvr::{
     DvrInsertOutcome, DvrOrigin, DvrRecording, DvrReminder, DvrReminderState, DvrState,
@@ -257,8 +257,8 @@ use plurx_core::store::{
 #[cfg(feature = "hiqlite-contract-tests")]
 use plurx_core::store::{
     ApiKeyStore, CoordinationStore, DvConversionStore, FencedPublicationStore, HiqliteAuthStore,
-    MediaSessionStore, OfflinePackageStore, PlaybackTelemetryStore, ReadingStore, SettingsStore,
-    TimelineAnnotationStore, TraktStore, TranscodeCacheStore, UserStore, WatchStore,
+    MediaSessionStore, OfflinePackageStore, PlaybackTelemetryStore, PlexAccountStore, ReadingStore,
+    SettingsStore, TimelineAnnotationStore, TraktStore, TranscodeCacheStore, UserStore, WatchStore,
     AUTH_SCHEMA_BASELINE_VERSION, AUTH_SCHEMA_MIGRATION_SOURCE, AUTH_SCHEMA_VERSION,
 };
 #[cfg(feature = "cluster-read-cost-validation")]
@@ -703,6 +703,14 @@ const TRAKT_METHODS: &[&str] = &[
     "update_trakt_tokens",
     "set_trakt_sync",
     "trakt_sync_candidates",
+];
+const PLEX_ACCOUNT_METHODS: &[&str] = &[
+    "get_plex_account",
+    "list_plex_accounts",
+    "put_plex_account",
+    "delete_plex_account",
+    "delete_plex_account_if_current",
+    "set_plex_account_check",
 ];
 const API_KEY_METHODS: &[&str] = &[
     "create_api_key",
@@ -20802,6 +20810,7 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
             "playback_analysis_suspensions",
             "playback_handoffs",
             "playback_handoffs_tokens",
+            "plex_accounts",
             "pretranscode_jobs",
             "quality_cancellation_receipts",
             "quality_preparation_owners",
@@ -22784,6 +22793,7 @@ fn contract_inventory_matches_every_store_method() {
         ANNOTATION_METHODS,
         CURATION_METHODS,
         TRAKT_METHODS,
+        PLEX_ACCOUNT_METHODS,
         API_KEY_METHODS,
         OUTBOX_METHODS,
         CACHE_METHODS,
@@ -23070,7 +23080,11 @@ fn contract_inventory_matches_every_store_method() {
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
     // 676 -> 677: Fix Match replaces the provider identity and clears stale
     // metadata under the scan fence. The SQLite regression covers a stale ID.
-    assert_eq!(declared.len(), 677, "review the Store method count");
+    // 677 -> 683: the new `PlexAccountStore` supertrait (Plex source
+    // connector): get, list, put, delete, compare-and-set delete and the
+    // compare-and-set check stamp. Named in PLEX_ACCOUNT_METHODS and covered
+    // on both backends by plex_account_contract_runs_through_dyn_store.
+    assert_eq!(declared.len(), 683, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -38315,6 +38329,113 @@ async fn watch_contract_runs_through_dyn_store() {
                 .map(|item| item.item.id)
                 .collect::<Vec<_>>(),
             vec![episodes[1]],
+            "backend {backend}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plex_account_contract_runs_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        use plurx_core::secrets::PlexSecret;
+        let user = store
+            .create_user("plex-contract", "hash", false)
+            .await
+            .expect("user");
+        let key = CredentialKey::generate();
+        let owner = |account_uuid| PlexSecret::Account {
+            user_id: user.id,
+            account_uuid,
+        };
+        assert!(store
+            .get_plex_account(user.id)
+            .await
+            .expect("get")
+            .is_none());
+
+        // Only `CredentialKey` can mint a `SealedSecret` outside the crate, so
+        // a cleartext token cannot even be expressed here.
+        let first = PlexAccountLink {
+            user_id: user.id,
+            account_uuid: "acct-1".into(),
+            username: "plex-user".into(),
+            token: key
+                .seal_plex(owner("acct-1"), "plex-token-1")
+                .expect("seal"),
+            linked_at_ms: 10,
+            last_checked_at_ms: 0,
+            last_error: None,
+        };
+        store.put_plex_account(&first).await.expect("link");
+        let stored = store
+            .get_plex_account(user.id)
+            .await
+            .expect("get")
+            .expect("linked");
+        assert_eq!(stored, first, "backend {backend}");
+        assert!(!stored.token.as_stored().contains("plex-token-1"));
+        assert_eq!(
+            stored.reveal_token(&key).expect("open").expose(),
+            "plex-token-1"
+        );
+        assert_eq!(
+            store.list_plex_accounts().await.expect("list"),
+            vec![first.clone()]
+        );
+
+        // Re-link to another Plex account: checks and unlinks aimed at the old
+        // token no longer apply.
+        let second = PlexAccountLink {
+            account_uuid: "acct-2".into(),
+            token: key
+                .seal_plex(owner("acct-2"), "plex-token-2")
+                .expect("seal"),
+            linked_at_ms: 20,
+            ..first.clone()
+        };
+        store.put_plex_account(&second).await.expect("re-link");
+        assert!(!store
+            .set_plex_account_check(user.id, &first.token, 30, Some("revoked"))
+            .await
+            .expect("stale check"));
+        assert!(!store
+            .delete_plex_account_if_current(user.id, &first.token)
+            .await
+            .expect("stale unlink"));
+        assert!(store
+            .set_plex_account_check(user.id, &second.token, 40, Some("plex.tv unreachable"))
+            .await
+            .expect("check"));
+        let checked = store
+            .get_plex_account(user.id)
+            .await
+            .expect("get")
+            .expect("linked");
+        assert_eq!(
+            (
+                checked.account_uuid.as_str(),
+                checked.last_checked_at_ms,
+                checked.last_error.as_deref()
+            ),
+            ("acct-2", 40, Some("plex.tv unreachable")),
+            "backend {backend}"
+        );
+        assert!(store
+            .delete_plex_account_if_current(user.id, &second.token)
+            .await
+            .expect("unlink"));
+        assert!(store
+            .get_plex_account(user.id)
+            .await
+            .expect("get")
+            .is_none());
+
+        // The link goes with the user.
+        store.put_plex_account(&second).await.expect("re-link");
+        store.delete_user(user.id).await.expect("delete user");
+        assert!(
+            store.list_plex_accounts().await.expect("list").is_empty(),
             "backend {backend}"
         );
     })

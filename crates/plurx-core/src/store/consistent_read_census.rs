@@ -109,6 +109,8 @@ const CONSISTENT_READ_SITES: &[(&str, usize)] = &[
     // and the token scope each read committed authority; see the
     // `authority:` reasons at the sites.
     ("hiqlite_playback_handoffs.rs", 4),
+    // A linked Plex token's lookup and the startup sealed-row census.
+    ("hiqlite_plex_accounts.rs", 2),
     ("hiqlite_pretranscode.rs", 2),
     ("hiqlite_publication.rs", 7),
     ("hiqlite_reading.rs", 2),

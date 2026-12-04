@@ -355,12 +355,13 @@ test("moved cards render in their new panels with the same ids and saves, and no
 
 test("every section is a route, grouped in the rail's order", () => {
   const r = routing(memoryStorage(), "#/settings/playback");
-  assert.deepEqual(r.SET_GROUPS.map(([group]) => group), ["Content", "Playback", "Server", "Outside", "Developer"]);
+  assert.deepEqual(r.SET_GROUPS.map(([group]) => group), ["You", "Content", "Playback", "Server", "Outside", "Developer"]);
   assert.deepEqual(r.SET_TABS.map(([id]) => id), [
-    "libraries", "metadata", "livetv", "playback", "subtitles", "analysis",
+    "account", "libraries", "metadata", "livetv", "playback", "subtitles", "analysis",
     "maintenance", "users", "system", "cluster", "integrations", "sharing", "remotes", "developer",
   ]);
   const dispatch = {
+    account: "plexAccountPanel(d.plexAccount)",
     metadata: "metadataPanel(d.settings,d.developerReadiness)",
     playback: "playbackPanel(d.settings,d.developerReadiness)",
     subtitles: "aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles)",
@@ -450,7 +451,7 @@ test("the rail marks the active section, shows counts it already has, and never 
   );
   const data = { libs: [{ kind: "movies" }, { kind: "home" }], users: [{}, {}, {}], settings: { tmdb_configured: false } };
   const html = rail(data, esc, { clusterStateView: () => ({ tone: "good" }) }, {}, { is_admin: true })("users");
-  assert.equal((html.match(/class="setgroup"/g) || []).length, 5);
+  assert.equal((html.match(/class="setgroup"/g) || []).length, 6);
   assert.match(html, /class="settab active" role="link" aria-current="page" onclick="setSettingsTab\('users'\)">Users<span class="setn">3<\/span>/);
   assert.match(html, /onclick="setSettingsTab\('libraries'\)">Libraries<span class="setn">2<\/span>/);
   assert.match(html, /Metadata<span class="setdot"/, "a missing TMDB key with a provider library is flagged before the section is opened");

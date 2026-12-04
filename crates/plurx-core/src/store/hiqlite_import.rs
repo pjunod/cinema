@@ -1132,6 +1132,23 @@ const TABLES: &[TablePlan] = &[
         parent_first: false,
     },
     TablePlan {
+        name: "plex_accounts",
+        columns: &[
+            "user_id",
+            "account_uuid",
+            "username",
+            "token",
+            "linked_at_ms",
+            "last_checked_at_ms",
+            "last_error",
+        ],
+        order_by: "user_id",
+        minimum_schema: 152,
+        import_filter: None,
+        sealed_columns: &["token"],
+        parent_first: false,
+    },
+    TablePlan {
         name: "watched_outbox",
         columns: &[
             "id",

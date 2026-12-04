@@ -384,7 +384,13 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
   const owner={generation,authGeneration:AUTH_GENERATION};
   SETTINGS_TICKING=owner;
   try{
-    if(tab==="libraries"){
+    if(tab==="account"){
+      if(typeof plexAccountPending==="function"&&plexAccountPending()){
+        const value=await api("/plex/account");
+        if(!settingsCurrent(generation,tab)) return;
+        cachePlexAccount(value); paintPlexAccount();
+      }
+    }else if(tab==="libraries"){
       const status=await api("/scan/status");
       if(!settingsCurrent(generation,tab)) return;
       SETTINGS_DATA.status=status; SETTINGS_LOADED.add("status");

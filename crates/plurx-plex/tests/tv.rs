@@ -11,7 +11,10 @@ use plurx_plex::net::{candidates, ConnectionClass};
 use plurx_plex::{ClientInfo, PinState, PlexToken, PlexTvClient, TvError};
 
 fn fixture(name: &str) -> String {
-    let path = format!("{}/tests/fixtures/tv/{name}.json", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/tests/fixtures/tv/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
 }
 
@@ -20,7 +23,12 @@ struct Seen(Arc<Mutex<Vec<(String, HeaderMap)>>>);
 
 impl Seen {
     fn last(&self) -> (String, HeaderMap) {
-        self.0.lock().expect("lock").last().cloned().expect("a request")
+        self.0
+            .lock()
+            .expect("lock")
+            .last()
+            .cloned()
+            .expect("a request")
     }
 }
 
@@ -37,7 +45,11 @@ fn json(body: String) -> Response {
 }
 
 async fn record(fake: &Fake, uri: &Uri, headers: &HeaderMap) {
-    fake.seen.0.lock().expect("lock").push((uri.to_string(), headers.clone()));
+    fake.seen
+        .0
+        .lock()
+        .expect("lock")
+        .push((uri.to_string(), headers.clone()));
 }
 
 async fn create_pin(State(f): State<Fake>, uri: Uri, h: HeaderMap) -> Response {
@@ -51,7 +63,11 @@ async fn poll_pin(State(f): State<Fake>, Path(id): Path<i64>, uri: Uri, h: Heade
         return StatusCode::NOT_FOUND.into_response();
     }
     let linked = *f.pin_linked.lock().expect("lock");
-    json(fixture(if linked { "pin-poll-linked" } else { "pin-poll-pending" }))
+    json(fixture(if linked {
+        "pin-poll-linked"
+    } else {
+        "pin-poll-pending"
+    }))
 }
 
 async fn authed(f: &Fake, uri: &Uri, h: &HeaderMap, body: &str) -> Response {
@@ -91,7 +107,9 @@ async fn start(resources_fixture: &'static str) -> (PlexTvClient, Fake) {
         .route("/api/v2/resources", get(resources))
         .route("/api/v2/users/signout", delete(signout))
         .with_state(fake.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -121,11 +139,20 @@ async fn pin_lifecycle_pending_then_linked() {
     assert_eq!((pin.id, pin.code.as_str()), (424242, "ABCD"));
     let (uri, headers) = fake.seen.last();
     assert!(uri.contains("strong=false"));
-    assert_eq!(headers.get("x-plex-client-identifier").expect("cid"), "install-1");
+    assert_eq!(
+        headers.get("x-plex-client-identifier").expect("cid"),
+        "install-1"
+    );
     assert_eq!(headers.get("x-plex-product").expect("product"), "Cinema");
-    assert!(headers.get("x-plex-token").is_none(), "no token before linking");
+    assert!(
+        headers.get("x-plex-token").is_none(),
+        "no token before linking"
+    );
 
-    assert!(matches!(client.poll_pin(pin.id).await.expect("poll"), PinState::Pending));
+    assert!(matches!(
+        client.poll_pin(pin.id).await.expect("poll"),
+        PinState::Pending
+    ));
     *fake.pin_linked.lock().expect("lock") = true;
     match client.poll_pin(pin.id).await.expect("poll") {
         PinState::Linked(t) => assert_eq!(t.expose(), "fixture-account-token-redacted"),
@@ -143,10 +170,16 @@ async fn account_and_token_only_in_header() {
     let (uri, headers) = fake.seen.last();
     assert!(!uri.contains("account-token"), "token never in the URL");
     assert_eq!(headers.get("x-plex-token").expect("token"), "account-token");
-    assert!(!format!("{account:?}").contains("fixture-account-token"), "account keeps no token");
+    assert!(
+        !format!("{account:?}").contains("fixture-account-token"),
+        "account keeps no token"
+    );
 
     *fake.token_ok.lock().expect("lock") = false;
-    assert!(matches!(client.account(&token()).await, Err(TvError::Unauthorized)));
+    assert!(matches!(
+        client.account(&token()).await,
+        Err(TvError::Unauthorized)
+    ));
 }
 
 #[tokio::test]
@@ -157,7 +190,10 @@ async fn owned_server_discovery_filters_non_servers() {
     let s = &servers[0];
     assert!(s.owned);
     assert!(s.dns_rebinding_protection);
-    assert_eq!(s.access_token.as_ref().expect("server token").expose(), "fixture-server-token-owner");
+    assert_eq!(
+        s.access_token.as_ref().expect("server token").expose(),
+        "fixture-server-token-owner"
+    );
     assert!(!format!("{s:?}").contains("fixture-server-token"));
     let cands = candidates(s);
     assert!(!cands.is_empty());
@@ -172,13 +208,21 @@ async fn shared_server_is_marked_not_owned() {
     let s = &servers[0];
     assert!(!s.owned);
     assert!(s.public_address_matches, "captured on the same LAN");
-    assert_eq!(s.access_token.as_ref().expect("token").expose(), "fixture-server-token-shared");
+    assert_eq!(
+        s.access_token.as_ref().expect("token").expose(),
+        "fixture-server-token-shared"
+    );
 }
 
 #[tokio::test]
 async fn unknown_shapes_are_protocol_errors() {
-    let app = Router::new().route("/api/v2/pins", post(|| async { json("{\"unexpected\":true}".into()) }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let app = Router::new().route(
+        "/api/v2/pins",
+        post(|| async { json("{\"unexpected\":true}".into()) }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -194,7 +238,10 @@ async fn unknown_shapes_are_protocol_errors() {
         &format!("http://{addr}"),
     )
     .expect("client");
-    assert!(matches!(client.create_pin().await, Err(TvError::Protocol(_))));
+    assert!(matches!(
+        client.create_pin().await,
+        Err(TvError::Protocol(_))
+    ));
 }
 
 #[tokio::test]

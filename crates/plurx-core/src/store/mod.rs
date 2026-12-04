@@ -130,6 +130,7 @@ mod fragment_index_cluster;
 mod fragment_prune_tests;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_classification;
+mod plex_accounts;
 mod quality_cancellation;
 mod quality_ledger;
 pub use continuous_family::{
@@ -248,6 +249,8 @@ mod hiqlite_publication;
 #[cfg(feature = "hiqlite-contract-tests")]
 #[doc(hidden)]
 pub use hiqlite_publication::conformance as publication_conformance;
+#[cfg(feature = "hiqlite-store")]
+mod hiqlite_plex_accounts;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_reading;
 #[cfg(feature = "hiqlite-store")]
@@ -1444,8 +1447,8 @@ use crate::domain::{
     NetworkPriorObservation, NewItem, NewLibrary, NewOfflinePackage, OfflineActivityPackage,
     OfflineCreateOutcome, OfflineLeaseOutcome, OfflinePackage, OfflinePackageStats,
     OfflineRemovalPlanEntry, OfflineRemovalReport, OwnedMediaSessionLease, PlaybackEvent,
-    PlaybackEventQuery, PretranscodeJob, ProbeResult, ReadingState, ReadingStateWrite, RecentItem,
-    SharedCacheGeneration, TraktAuth, User, WatchRollup, WatchState,
+    PlaybackEventQuery, PlexAccountLink, PretranscodeJob, ProbeResult, ReadingState,
+    ReadingStateWrite, RecentItem, SharedCacheGeneration, TraktAuth, User, WatchRollup, WatchState,
 };
 // RecentItem is reused for next-up (episode + show title).
 use crate::error::StoreError;
@@ -4878,6 +4881,32 @@ pub trait TraktStore: Send + Sync + 'static {
     ) -> Result<Vec<crate::trakt::SyncCandidate>, StoreError>;
 }
 
+/// Linked Plex accounts (Plex source connector, plan §4.2). One per user; the
+/// row goes with the user (`ON DELETE CASCADE`).
+#[async_trait]
+pub trait PlexAccountStore: Send + Sync + 'static {
+    async fn get_plex_account(&self, user_id: i64) -> Result<Option<PlexAccountLink>, StoreError>;
+    async fn list_plex_accounts(&self) -> Result<Vec<PlexAccountLink>, StoreError>;
+    /// Link or re-link. Refuses a token that is not sealed.
+    async fn put_plex_account(&self, link: &PlexAccountLink) -> Result<(), StoreError>;
+    async fn delete_plex_account(&self, user_id: i64) -> Result<(), StoreError>;
+    /// Unlink only if the stored token is still `expected_token`, so a check
+    /// that found an old token revoked cannot remove a newer link.
+    async fn delete_plex_account_if_current(
+        &self,
+        user_id: i64,
+        expected_token: &SealedSecret,
+    ) -> Result<bool, StoreError>;
+    /// Record a token check, only against the link it checked.
+    async fn set_plex_account_check(
+        &self,
+        user_id: i64,
+        expected_token: &SealedSecret,
+        checked_at_ms: i64,
+        last_error: Option<&str>,
+    ) -> Result<bool, StoreError>;
+}
+
 /// Scoped API keys — the machine credential, kept deliberately separate
 /// from [`UserStore`] because a key is not a user and must never be able to
 /// become one.
@@ -6959,6 +6988,7 @@ pub trait Store:
     + AnnotationStore
     + CurationStore
     + TraktStore
+    + PlexAccountStore
     + WatchedOutboxStore
     + TranscodeCacheStore
     + SharedCacheStore
@@ -7023,6 +7053,7 @@ impl<T> Store for T where
         + AnnotationStore
         + CurationStore
         + TraktStore
+        + PlexAccountStore
         + WatchedOutboxStore
         + TranscodeCacheStore
         + SharedCacheStore

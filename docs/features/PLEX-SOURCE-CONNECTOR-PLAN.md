@@ -485,9 +485,14 @@ Copy that names "Cinema" for an unreachable source (`shared-libraries.js` 72,
   their Tailscale-egress rule). A lost owner yields the existing honest
   reopen with position; the old Plex transcode is stopped (or expired, §3.3)
   before a successor's start, never two at once silently.
-- **Schema/protocol floor:** no Plex row is admitted, and no v2 capsule
-  written, while any member runs a binary without `ImportKind`
-  (SHARED-LIBRARIES-IMPLEMENTATION §10 pattern).
+- **Schema/protocol floor:** replicated Plex tables are marker-less exact
+  adjuncts provisioned at Store construction (`store/plex_accounts.rs`, the
+  Source dispatch-guard pattern); there is no numbered replicated step,
+  because the schema forks at 81/82. Member capability `plex_source_v1`
+  (heartbeat, published only over the exact adjunct shape) gates every Plex
+  write inside its transaction, as `SharingMemberFloor::PlexSource`. It lands
+  in T2 with the first v2 capsule and covers `plex_accounts`; the effort
+  reaches main as one unit.
 - **Budgets:** per import, ≤N concurrent Plex transcodes (default 2) and ≤M
   direct proxies (default 4); per Plex server, a request budget for catalogue
   reads (default 20 rps) with typed `busy`.

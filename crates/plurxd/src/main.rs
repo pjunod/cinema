@@ -80,6 +80,7 @@ mod pipeprobe;
 mod playback_cache;
 mod playback_control;
 mod playstart;
+mod plex_account;
 mod process_control;
 mod prodexec;
 mod prodrun;

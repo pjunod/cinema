@@ -42,8 +42,17 @@ pub struct Candidate {
 pub fn decode_plex_direct(host: &str) -> Option<IpAddr> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut labels = host.rsplitn(4, '.');
-    let (tld, sld, hash, first) = (labels.next()?, labels.next()?, labels.next()?, labels.next()?);
-    if tld != "direct" || sld != "plex" || hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let (tld, sld, hash, first) = (
+        labels.next()?,
+        labels.next()?,
+        labels.next()?,
+        labels.next()?,
+    );
+    if tld != "direct"
+        || sld != "plex"
+        || hash.len() != 32
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let parts: Vec<&str> = first.split('-').collect();
@@ -73,12 +82,14 @@ pub fn decode_plex_direct(host: &str) -> Option<IpAddr> {
 /// Addresses Cinema refuses to dial whatever plex.tv advertises.
 pub fn dialable(addr: IpAddr) -> bool {
     match addr {
-        IpAddr::V4(v4) => !(v4.is_loopback()
-            || v4.is_link_local()
-            || v4.is_unspecified()
-            || v4.is_multicast()
-            || v4.is_broadcast()
-            || v4.octets()[0] == 0),
+        IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0)
+        }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return dialable(IpAddr::V4(v4));
@@ -200,7 +211,16 @@ mod tests {
 
     #[test]
     fn refuses_dangerous_addresses() {
-        for bad in ["127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "fe80::1", "::ffff:127.0.0.1"] {
+        for bad in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
             assert!(!dialable(bad.parse().expect("ip")), "{bad}");
         }
         for ok in ["10.42.0.20", "198.51.100.7", "2001:db8::1"] {
@@ -210,34 +230,90 @@ mod tests {
 
     #[test]
     fn https_only_and_name_must_match_address() {
-        let s = server(true, true, vec![
-            conn("http://10.42.0.20:32400", "10.42.0.20", true, false),
-            conn(&format!("https://10-42-0-21.{HASH}.plex.direct:32400"), "10.42.0.99", true, false),
-            conn(&format!("https://127-0-0-1.{HASH}.plex.direct:32400"), "127.0.0.1", true, false),
-        ]);
+        let s = server(
+            true,
+            true,
+            vec![
+                conn("http://10.42.0.20:32400", "10.42.0.20", true, false),
+                conn(
+                    &format!("https://10-42-0-21.{HASH}.plex.direct:32400"),
+                    "10.42.0.99",
+                    true,
+                    false,
+                ),
+                conn(
+                    &format!("https://127-0-0-1.{HASH}.plex.direct:32400"),
+                    "127.0.0.1",
+                    true,
+                    false,
+                ),
+            ],
+        );
         assert!(candidates(&s).is_empty());
     }
 
     #[test]
     fn orders_local_remote_relay_and_pins_the_decoded_address() {
-        let s = server(true, false, vec![
-            conn(&format!("https://198-51-100-7.{HASH}.plex.direct:32400"), "198.51.100.7", false, false),
-            conn(&format!("https://203-0-113-9.{HASH}.plex.direct:8443"), "203.0.113.9", false, true),
-            conn(&format!("https://10-42-0-20.{HASH}.plex.direct:33400"), "10.42.0.20", true, false),
-        ]);
+        let s = server(
+            true,
+            false,
+            vec![
+                conn(
+                    &format!("https://198-51-100-7.{HASH}.plex.direct:32400"),
+                    "198.51.100.7",
+                    false,
+                    false,
+                ),
+                conn(
+                    &format!("https://203-0-113-9.{HASH}.plex.direct:8443"),
+                    "203.0.113.9",
+                    false,
+                    true,
+                ),
+                conn(
+                    &format!("https://10-42-0-20.{HASH}.plex.direct:33400"),
+                    "10.42.0.20",
+                    true,
+                    false,
+                ),
+            ],
+        );
         let got = candidates(&s);
         let classes: Vec<_> = got.iter().map(|c| c.class).collect();
-        assert_eq!(classes, [ConnectionClass::Local, ConnectionClass::Remote, ConnectionClass::Relay]);
+        assert_eq!(
+            classes,
+            [
+                ConnectionClass::Local,
+                ConnectionClass::Remote,
+                ConnectionClass::Relay
+            ]
+        );
         assert_eq!(got[0].pinned, "10.42.0.20:33400".parse().expect("addr"));
         assert_eq!(got[0].host, format!("10-42-0-20.{HASH}.plex.direct"));
     }
 
     #[test]
     fn shared_server_local_needs_matching_public_address() {
-        let local = conn(&format!("https://10-42-0-20.{HASH}.plex.direct:33400"), "10.42.0.20", true, false);
-        let remote = conn(&format!("https://198-51-100-7.{HASH}.plex.direct:32400"), "198.51.100.7", false, false);
+        let local = conn(
+            &format!("https://10-42-0-20.{HASH}.plex.direct:33400"),
+            "10.42.0.20",
+            true,
+            false,
+        );
+        let remote = conn(
+            &format!("https://198-51-100-7.{HASH}.plex.direct:32400"),
+            "198.51.100.7",
+            false,
+            false,
+        );
         let elsewhere = server(false, false, vec![local.clone(), remote.clone()]);
-        assert_eq!(candidates(&elsewhere).iter().map(|c| c.class).collect::<Vec<_>>(), [ConnectionClass::Remote]);
+        assert_eq!(
+            candidates(&elsewhere)
+                .iter()
+                .map(|c| c.class)
+                .collect::<Vec<_>>(),
+            [ConnectionClass::Remote]
+        );
         let same_lan = server(false, true, vec![local, remote]);
         assert_eq!(candidates(&same_lan)[0].class, ConnectionClass::Local);
     }

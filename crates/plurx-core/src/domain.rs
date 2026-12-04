@@ -2555,6 +2555,37 @@ impl TraktAuth {
     }
 }
 
+/// A Cinema user's linked Plex account (Plex source connector, plan §4.2).
+///
+/// The plex.tv account token is only ever held sealed to this user and this
+/// Plex account; see [`crate::secrets::PlexSecret::Account`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlexAccountLink {
+    pub user_id: i64,
+    /// plex.tv's stable account uuid.
+    pub account_uuid: String,
+    pub username: String,
+    pub token: SealedSecret,
+    pub linked_at_ms: i64,
+    /// Last time plex.tv confirmed the token (0 = never since linking).
+    pub last_checked_at_ms: i64,
+    /// Why the last check failed, if it did.
+    pub last_error: Option<String>,
+}
+
+impl PlexAccountLink {
+    /// Recover the account token for this user's own Plex requests.
+    pub fn reveal_token(&self, key: &CredentialKey) -> Result<Secret, SecretError> {
+        key.open_plex(
+            crate::secrets::PlexSecret::Account {
+                user_id: self.user_id,
+                account_uuid: &self.account_uuid,
+            },
+            &self.token,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

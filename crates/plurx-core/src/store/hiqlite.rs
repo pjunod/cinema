@@ -2472,6 +2472,10 @@ impl HiqliteAuthStore {
             &super::CountedClient::outside_membership(client.clone()),
         )
         .await?;
+        super::plex_accounts::provision_plex_adjunct(&super::CountedClient::outside_membership(
+            client.clone(),
+        ))
+        .await?;
         let store = Self::with_clock(client, clock, NodeLocalTelemetry::open(telemetry_path)?);
         let now = store.now()?;
         // A fresh cluster starts on the oldest protocol this binary supports,
@@ -2614,6 +2618,10 @@ impl HiqliteAuthStore {
             &super::CountedClient::outside_membership(client.clone()),
         )
         .await?;
+        super::plex_accounts::provision_plex_adjunct(&super::CountedClient::outside_membership(
+            client.clone(),
+        ))
+        .await?;
         let store = Self::with_clock(
             client,
             Arc::new(SystemClock),
@@ -2656,6 +2664,10 @@ impl HiqliteAuthStore {
         super::sharing_source_schema::provision_dispatch_guard(
             &super::CountedClient::outside_membership(client.clone()),
         )
+        .await?;
+        super::plex_accounts::provision_plex_adjunct(&super::CountedClient::outside_membership(
+            client.clone(),
+        ))
         .await?;
         let store = Self::with_clock(
             client,
@@ -7441,6 +7453,7 @@ impl HiqliteAuthStore {
             ("DELETE FROM transcode_cache_recipes".to_owned(), params!()),
             ("DELETE FROM watched_outbox".to_owned(), params!()),
             ("DELETE FROM trakt_auth".to_owned(), params!()),
+            ("DELETE FROM plex_accounts".to_owned(), params!()),
             ("DELETE FROM watch_state".to_owned(), params!()),
             ("DELETE FROM reading_state".to_owned(), params!()),
             (

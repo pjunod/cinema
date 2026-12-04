@@ -103,6 +103,7 @@ mod sharing_start_decode;
 pub(crate) use sharing_start_decode::{
     decode_source_start_response, validate_source_start_request, DecodedSourceHlsStart,
 };
+mod plex_account;
 pub(crate) mod stream;
 pub(crate) mod subtitle_downloads;
 pub(crate) mod system;
@@ -2002,6 +2003,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/auth/logout", post(auth::logout))
         .route("/me/devices", get(users::list_my_devices))
+        // Each user's own Plex link; link and unlink call plex.tv.
+        .route(
+            "/plex/account",
+            get(plex_account::status).delete(plex_account::unlink),
+        )
+        .route("/plex/account/link", post(plex_account::link))
         .route("/playback/devices", get(playback_devices::list))
         .route("/me/devices/{prefix}", delete(users::revoke_my_device))
         .route("/users/{id}/devices", get(users::list_user_devices))
