@@ -1436,6 +1436,25 @@ fn source_bootstrap_is_an_explicit_cli_route_with_finite_arguments() {
             command: BootstrapCommand::MacosSource { no_start: true, .. }
         }
     ));
+    let start = [
+        "plurx-control",
+        "bootstrap",
+        "macos-source",
+        "--package",
+        "/owned/source",
+        "--start",
+    ];
+    let cli = Cli::try_parse_from(start).expect("explicit source startup");
+    assert!(matches!(
+        cli.command,
+        ControlCommand::Bootstrap {
+            command: BootstrapCommand::MacosSource { start: true, .. }
+        }
+    ));
+    assert!(Cli::try_parse_from(start.into_iter().chain(["--no-start"])).is_err());
+    let mut release = start;
+    release[2] = "macos";
+    assert!(Cli::try_parse_from(release).is_err());
     assert!(Cli::try_parse_from([
         "plurx-control",
         "bootstrap",
@@ -1450,7 +1469,10 @@ fn source_bootstrap_is_an_explicit_cli_route_with_finite_arguments() {
 #[test]
 fn unresolved_transaction_refusal_names_phase_and_explicit_recovery() {
     let mut j = journal();
-    ensure_resolved(None).expect("no transaction");
+    let linux = installed();
+    let mut macos = linux.clone();
+    macos.method = InstallMethod::MacosNative;
+    ensure_resolved(&macos, None).expect("no transaction");
     for phase in [
         Phase::Prepared,
         Phase::ShutdownCommitted,
@@ -1461,19 +1483,105 @@ fn unresolved_transaction_refusal_names_phase_and_explicit_recovery() {
         Phase::RecoveryRequired,
     ] {
         j.phase = phase;
-        let error = ensure_resolved(Some(&j)).expect_err("unresolved transaction");
+        let error = ensure_resolved(&macos, Some(&j)).expect_err("unresolved transaction");
         assert_eq!(error.code, ErrorCode::Busy);
         assert!(error.message.contains(&format!("at {phase:?}")));
-        assert!(error.message.contains(&format!(
-            "plurx-recovery --transaction {}",
-            j.transaction_id
-        )));
+        assert!(error.message.contains(&j.transaction_id));
+        assert!(!error.message.contains("--transaction"));
+        let error = ensure_resolved(&linux, Some(&j)).expect_err("unresolved Linux transaction");
+        assert_eq!(
+            error.message.contains(&format!(
+                "sudo {RECOVERY} --transaction {}",
+                j.transaction_id
+            )),
+            matches!(
+                phase,
+                Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop
+            )
+        );
         assert_eq!(j.phase, phase, "preflight never changes transaction state");
     }
     for phase in [Phase::Committed, Phase::Cancelled] {
         j.phase = phase;
-        ensure_resolved(Some(&j)).expect("terminal transaction");
+        ensure_resolved(&macos, Some(&j)).expect("terminal transaction");
     }
+}
+
+#[test]
+fn recovery_accepts_superseded_terminal_journal_without_touching_active_transaction() {
+    use plurx_desktop_control::transaction::TransactionStore;
+
+    let scratch = Scratch::new();
+    let mut i = installed();
+    i.owner_uid = native_uid();
+    i.paths.state = scratch.0.clone();
+    let store = TransactionStore::locked(&i).expect("transaction store");
+    let mut historical = journal();
+    let historical_dir = store
+        .transactions
+        .child(&historical.transaction_id, true)
+        .expect("historical directory");
+    let mut active = historical.clone();
+    active.transaction_id = uuid::Uuid::new_v4().to_string();
+    store
+        .transactions
+        .child(&active.transaction_id, true)
+        .expect("active directory")
+        .write_json("journal.json", &active)
+        .expect("active journal");
+    store
+        .root
+        .write_json(
+            "active.json",
+            &serde_json::json!({"schema_version":1, "transaction_id":active.transaction_id}),
+        )
+        .expect("active pointer");
+
+    for phase in [Phase::Committed, Phase::Cancelled] {
+        historical.phase = phase;
+        historical_dir
+            .write_json("journal.json", &historical)
+            .expect("terminal journal");
+        assert_eq!(
+            store
+                .recovery_target(&i, &historical.transaction_id)
+                .expect("already resolved")
+                .phase,
+            phase
+        );
+        assert_eq!(
+            store
+                .active()
+                .expect("pointer")
+                .expect("active journal")
+                .transaction_id,
+            active.transaction_id
+        );
+        assert_eq!(
+            store
+                .load(&active.transaction_id)
+                .expect("preserved active journal")
+                .phase,
+            Phase::Prepared
+        );
+    }
+
+    historical.phase = Phase::Restoring;
+    historical_dir
+        .write_json("journal.json", &historical)
+        .expect("unresolved historical journal");
+    assert!(store
+        .recovery_target(&i, &historical.transaction_id)
+        .is_err());
+    historical.phase = Phase::Committed;
+    historical.installation_id = uuid::Uuid::new_v4().to_string();
+    historical_dir
+        .write_json("journal.json", &historical)
+        .expect("foreign journal");
+    assert!(store
+        .recovery_target(&i, &historical.transaction_id)
+        .is_err());
+    assert!(store.recovery_target(&i, &active.transaction_id).is_ok());
 }
 
 #[test]

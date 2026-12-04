@@ -535,22 +535,30 @@ class MacosReleaseSigningCase(unittest.TestCase):
         docker.write_text("#!" + sys.executable + "\nimport json, os, pathlib, sys\n"
             "args=sys.argv[1:]; image=args[args.index('bash')-1]\n"
             "path=pathlib.Path(os.environ['CAPTURE_DIR']) / (image.replace(':','_')+'.json')\n"
-            "path.write_text(json.dumps({'image':image,'script':args[-1]}))\n")
+            "path.write_text(json.dumps({'image':image,'options':args[:args.index(image)],'script':args[-1]}))\n")
         docker.chmod(0o755)
         result = subprocess.run(["bash", "-c", script], cwd=self.root,
             env={"PATH": str(commands) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"),
                 "CAPTURE_DIR": str(captured), "DEB": "fixture.deb", "RPM": "fixture.rpm"},
             capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return {value["image"]: value["script"] for value in
+        return {value["image"]: value for value in
             [json.loads(path.read_text()) for path in captured.glob("*.json")]}
+
+    def test_linux_smoke_mounts_ephemeral_durable_package_state(self):
+        for image, container in self.captured_linux_package_smoke().items():
+            with self.subTest(image=image):
+                options = container["options"]
+                self.assertIn("--rm", options)
+                mounts = [value for flag, value in zip(options, options[1:]) if flag == "--mount"]
+                self.assertIn("type=volume,dst=/var/lib", mounts)
 
     def test_linux_smoke_stops_owned_daemon_then_forces_reinstall_before_removing_guard(self):
         containers = self.captured_linux_package_smoke()
         self.assertEqual(set(containers), {"debian:12", "ubuntu:24.04", "fedora:42", "almalinux:9"})
         for image in ["debian:12", "ubuntu:24.04", "fedora:42"]:
             with self.subTest(image=image):
-                script = containers[image]
+                script = containers[image]["script"]
                 lines = script.splitlines()
                 forced = next(line for line in lines if
                     "package_command" in line and ("--reinstall" in line or "-q reinstall" in line))
@@ -573,10 +581,10 @@ class MacosReleaseSigningCase(unittest.TestCase):
                 self.assertIn('test ! -e /var/lib/plurx/.plurxd-package-removed', script[script.index(forced):script.index(removal)])
                 self.assertIn('test -f /var/lib/plurx/.plurxd-package-removed', script[script.index(removal):])
                 self.assertNotIn("rm -f /etc/plurx/installation.json", script)
-        self.assertIn('package_command rpm -e --nodeps', containers["almalinux:9"])
+        self.assertIn('package_command rpm -e --nodeps', containers["almalinux:9"]["script"])
 
     def test_linux_smoke_prints_package_failure_tail_and_preserves_exit_status(self):
-        script = self.captured_linux_package_smoke()["debian:12"]
+        script = self.captured_linux_package_smoke()["debian:12"]["script"]
         function = re.search(r"(?ms)^\s*package_command\(\) \{.*?^\s*\}\s*$", script).group(0)
         log = self.root / "package-manager.log"
         function = function.replace("/tmp/plurx-package-manager.log", str(log))

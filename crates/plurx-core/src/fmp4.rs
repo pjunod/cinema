@@ -276,6 +276,39 @@ fn only_audio_box(
     Ok(at.start + header.header_len..at.start + header.size)
 }
 
+/// The fixed-width decoder configuration carried by a 48 kHz TrueHD init.
+pub(crate) fn truehd_sample_entry_config(init: &Init) -> Result<&[u8], Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    // The mlpa entry stores its sampling rate as an integer.
+    if kind != *b"mlpa"
+        || sample_rate != 48_000
+        || init.tracks[0].timescale != 48_000
+        || init.tracks[0].has_edit_list
+    {
+        return malformed("split TrueHD requires one 48 kHz mlpa track without edits");
+    }
+    let dmlp = only_audio_box(&init.bytes, config, b"dmlp")?;
+    let record = &init.bytes[dmlp];
+    if record.len() != 10 || record[0] >> 4 != 0 || record[6..] != [0; 4] {
+        return malformed("invalid 48 kHz TrueHD decoder configuration");
+    }
+    Ok(record)
+}
+
+pub(crate) fn truehd_audio_channels(init: &Init) -> Result<u16, Fmp4Error> {
+    truehd_sample_entry_config(init)?;
+    let (_, _, boxes) = audio_sample_entry(init)?;
+    let channels = u16::from_be_bytes(
+        init.bytes[boxes.start - 12..boxes.start - 10]
+            .try_into()
+            .expect("sample entry channel field"),
+    );
+    if !(1..=16).contains(&channels) {
+        return malformed("invalid TrueHD sample entry channel count");
+    }
+    Ok(channels)
+}
+
 pub fn aac_lc_sample_entry_facts(init: &Init) -> Result<AacSampleEntryFacts, Fmp4Error> {
     let (kind, sample_rate, config) = audio_sample_entry(init)?;
     if kind != *b"mp4a" || sample_rate != 48_000 << 16 || init.tracks[0].timescale != 48_000 {
@@ -356,6 +389,19 @@ pub fn dolby_audio_sample_entry_facts(
 fn dolby_base_channels(mode_and_lfe: u8) -> u16 {
     let mode = usize::from((mode_and_lfe >> 1) & 7);
     [2, 1, 2, 3, 3, 4, 4, 5][mode] + u16::from(mode_and_lfe & 1)
+}
+
+fn eac3_48khz_sample_entry_facts(init: &Init) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
+    let (kind, sample_rate, config) = audio_sample_entry(init)?;
+    if kind != *b"ec-3" || sample_rate != (48_000 << 16) {
+        return malformed("split E-AC-3 needs a 48 kHz sample entry");
+    }
+    let dec3 = &init.bytes[only_audio_box(&init.bytes, config, b"dec3")?];
+    let facts = ec3_config_facts(dec3)?;
+    if dec3[2] >> 6 != 0 {
+        return malformed("split E-AC-3 decoder configuration is not 48 kHz");
+    }
+    Ok(facts)
 }
 
 fn ec3_config_facts(config: &[u8]) -> Result<DolbyAudioSampleEntryFacts, Fmp4Error> {
@@ -1704,6 +1750,10 @@ pub struct PromotionInputs {
     /// Malformed opening evidence must not become an absent later repetition.
     #[serde(default)]
     pub dvh1_parameter_sets_malformed: bool,
+    /// The exact opening init needed its stale Main 10 depth corrected.
+    /// Older observations and unrelated inits keep their established bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_dvh1_depth: bool,
     /// Prefix-SEI NAL units carrying HDR10 static metadata.
     pub hdr10_sei: Vec<Vec<u8>>,
     /// The Dolby Vision configuration record to write into the served init.
@@ -1817,6 +1867,7 @@ impl PromotionInputs {
             strip_dolby_vision: false,
             dvh1_parameter_sets_malformed: dvh1_parameter_sets.is_err(),
             dvh1_parameter_sets: dvh1_parameter_sets.unwrap_or_default(),
+            repair_dvh1_depth: false,
             parameter_sets: hevc_parameter_set_nals(sample, video.nal_length_size)
                 .into_iter()
                 .filter(|nal| hevc_nal_type(nal).is_some_and(|kind| !configured.contains(&kind)))
@@ -1827,6 +1878,21 @@ impl PromotionInputs {
                 .map(<[u8]>::to_vec)
                 .collect(),
         }
+    }
+
+    /// Opt this observed copy contract into depth repair only when its
+    /// configured and opening parameter sets establish the actual change.
+    pub fn prove_dvh1_depth_repair(&mut self, init: &Init) -> Result<(), Fmp4Error> {
+        self.repair_dvh1_depth = false;
+        if self.dvh1_parameter_sets.is_empty() {
+            return Ok(());
+        }
+        let mut trial = init.clone();
+        collapse_equivalent_hevc_sample_entries(&mut trial)?;
+        let (_, depth_changed) =
+            dvh1::complete_with_depth(&mut trial, &self.dvh1_parameter_sets, true)?;
+        self.repair_dvh1_depth = depth_changed;
+        Ok(())
     }
 
     /// An absent later tuple is ordinary; a present conflicting tuple is not.
@@ -2496,6 +2562,13 @@ fn write_be_u32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), Fmp4Error
 mod dvh1;
 pub use dvh1::validate_rolling_dvh1_fragment;
 
+#[path = "fmp4/hdr10plus.rs"]
+mod hdr10plus;
+pub use hdr10plus::{
+    annexb_nals, annexb_st2094_40, av1_st2094_40, is_st2094_40, sample_st2094_40,
+    write_st2094_40_fragment, Hdr10PlusFrames, Hdr10PlusTimeline, Hdr10PlusWritten,
+};
+
 #[path = "fmp4/hdr10_index.rs"]
 mod hdr10_index;
 pub use hdr10_index::{
@@ -2529,7 +2602,8 @@ pub fn promote_from(init: &mut Init, inputs: &PromotionInputs) -> Result<bool, F
     // Before the first mutator: each one refuses an init with two
     // descriptions, and this removes the repeated one ffmpeg 8 writes.
     let collapsed = collapse_equivalent_hevc_sample_entries(init)? > 0;
-    let dvh1 = dvh1::complete(init, &inputs.dvh1_parameter_sets)?;
+    let (dvh1, _) =
+        dvh1::complete_with_depth(init, &inputs.dvh1_parameter_sets, inputs.repair_dvh1_depth)?;
     let hevc = promote_hevc_parameter_sets_from(init, &inputs.parameter_sets)?;
     // The removal goes FIRST, and the rewrite below goes last, for the same
     // reason pointing opposite ways: `promote_hdr10_static_metadata_from`
@@ -5757,11 +5831,16 @@ pub fn hevc_base_layer_vcl_sha256(sample: &[u8]) -> Result<[u8; 32], Fmp4Error> 
 /// FFmpeg's VCL-only HEVC filter. Compare this with the clock output from
 /// the same copy process before associating its timestamp with a muxed sample.
 pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usize), Fmp4Error> {
+    let (_, hash, len) = hevc_cbs_base_layer_vcl_picture(sample)?;
+    Ok((hash, len))
+}
+
+fn hevc_cbs_base_layer_vcl_picture(sample: &[u8]) -> Result<(u8, [u8; 32], usize), Fmp4Error> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     let mut len = 0;
     let mut invalid = false;
-    visit_base_layer_vcl_picture(sample, |_, nal| {
+    let kind = visit_base_layer_vcl_picture(sample, |_, nal| {
         let start_code: &[u8] = if len == 0 { &[0, 0, 0, 1] } else { &[0, 0, 1] };
         invalid |= nal.windows(3).any(|bytes| bytes == [0, 0, 1]);
         hash.update(start_code);
@@ -5773,13 +5852,13 @@ pub fn hevc_cbs_base_layer_vcl_identity(sample: &[u8]) -> Result<([u8; 32], usiz
     if invalid {
         return malformed("source witness contains an unescaped Annex-B delimiter");
     }
-    Ok((hash.finalize().into(), len))
+    Ok((kind, hash.finalize().into(), len))
 }
 
 fn visit_base_layer_vcl_picture(
     sample: &[u8],
     mut visit: impl FnMut(&[u8], &[u8]),
-) -> Result<(), Fmp4Error> {
+) -> Result<u8, Fmp4Error> {
     let mut picture = None;
     let mut malformed_header = false;
     visit_length_prefixed_hevc_nals(sample, 4, |framed, kind| {
@@ -5803,10 +5882,10 @@ fn visit_base_layer_vcl_picture(
             visit(framed, nal);
         }
     })?;
-    if malformed_header || picture.is_none() {
-        return malformed("source witness requires exactly one layer-zero coded picture");
+    match picture {
+        Some((kind, _)) if !malformed_header => Ok(kind),
+        _ => malformed("source witness requires exactly one layer-zero coded picture"),
     }
-    Ok(())
 }
 
 /// Hash HEVC EBSP payloads in FFmpeg CBS Annex-B framing, preserving every

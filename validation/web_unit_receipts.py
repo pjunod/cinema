@@ -16,7 +16,7 @@ import zipfile
 
 from validation import mirror_guard
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, journal_key,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, journal_key,
     reason, terminal_status,
 )
 from validation.python_unit_receipts import IntegrityError, atomic_json, bounded_json, positive, require
@@ -34,8 +34,10 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # Reviewed Main ff74993e3 requested-lane producer. The full shared-workflow
 # and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
-# The merged inventory includes the unified AI subtitles tests.
-MAKEFILE_SHA256 = 'b55b8de2fe4fddb029dcf5281babff8c4dc05bfa247f66154c16dabca84294b0'
+# The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
+# PR #2145 adds Rust tests to the separate cluster-wal-check recipe.
+# PR #2179 changes only the android and android-release recipes.
+MAKEFILE_SHA256 = '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
@@ -73,8 +75,8 @@ def job_block(workflow, name):
 
 
 def producer(commit, current):
-    old = mirror_guard.strip(git('show', commit + ':' + WORKFLOW))
-    now = mirror_guard.strip(git('show', current + ':' + WORKFLOW))
+    old = mirror_guard.strip(read_workflow(commit, WORKFLOW, git))
+    now = mirror_guard.strip(read_workflow(current, WORKFLOW, git))
     block = job_block(old, 'web_compile')
     digest = hashlib.sha256(block.encode()).hexdigest()
     require(digest in (LEGACY_JOB_SHA256, WRAPPED_JOB_SHA256, CURRENT_JOB_SHA256), 'Unknown web command producer')

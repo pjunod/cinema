@@ -1,0 +1,27 @@
+diff --git a/libavformat/hls.c b/libavformat/hls.c
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -2568,11 +2568,6 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+                         /* audio elementary streams are id3 timestamped */
+                         fill_timing_for_id3_timestamped_stream(pls);
+                     }
+-
+-                    if (c->first_timestamp == AV_NOPTS_VALUE &&
+-                        pls->pkt->dts       != AV_NOPTS_VALUE)
+-                        c->first_timestamp = av_rescale_q(pls->pkt->dts,
+-                            get_timebase(pls), AV_TIME_BASE_Q);
+                 }
+ 
+                 seg = current_segment(pls);
+@@ -2663,6 +2658,11 @@ static int hls_read_packet(AVFormatContext *s, AVPacket *pkt)
+         ist = pls->ctx->streams[pls->pkt->stream_index];
+         st = pls->main_streams[pls->pkt->stream_index];
+ 
++        /* Use the first packet in demux order, not the first playlist visited. */
++        if (c->first_timestamp == AV_NOPTS_VALUE && pls->pkt->dts != AV_NOPTS_VALUE)
++            c->first_timestamp = av_rescale_q(pls->pkt->dts,
++                                             get_timebase(pls), AV_TIME_BASE_Q);
++
+         av_packet_move_ref(pkt, pls->pkt);
+         pkt->stream_index = st->index;
+ 

@@ -574,6 +574,7 @@ const MEDIA_METHODS: &[&str] = &[
     "identity_repair_snapshot",
     "apply_identity_repair_fenced",
     "apply_series_tmdb_hint_fenced",
+    "replace_tmdb_match_fenced",
     "apply_metadata_if_artwork_repair_current",
     "apply_book_metadata",
     "apply_book_metadata_if_current",
@@ -610,6 +611,11 @@ const MEDIA_METHODS: &[&str] = &[
     "set_file_frame_luminance",
     "files_with_unsignalled_transfer",
     "set_file_frame_dynamic_range",
+    "files_with_plain_hdr10",
+    "set_file_hdr10plus",
+    "hdr10plus_generation_candidates",
+    "put_hdr10plus_generation",
+    "hdr10plus_generation",
     "set_file_dolby_vision",
     "get_file_probe_json",
     "playback_planning_snapshot",
@@ -748,6 +754,10 @@ const SHARED_CACHE_METHODS: &[&str] = &[
     "finalize_retired_shared_cache_generation",
 ];
 const BACKGROUND_JOB_METHODS: &[&str] = &[
+    // The split soundtrack publication test checks source and job fencing
+    // and resolves the result only on the placement that prepared it.
+    "latest_split_truehd_job",
+    "publish_split_truehd",
     "ai_subtitle_active_work",
     "ai_subtitle_intent",
     "ai_subtitle_viewer",
@@ -775,6 +785,10 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_title_demands",
     "dv_title_demands_through",
     "dv_title_demand_for_file",
+    "request_dv_title_prepare",
+    "dv_title_prepared_files",
+    "dv_title_prepare_until",
+    "active_file_job",
     "bind_dv_title_demand",
     "carry_forward_dv_title_verdicts",
     "publish_dv_title_job",
@@ -788,6 +802,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "dv_m7_receipt",
     "publish_dv_title_from_analysis",
     "probe_can_preempt_title",
+    "active_dv_levels_job",
+    "publish_dv_levels_job",
     // F+ curve fits: demand, the one-write fenced publication, the current
     // and digest-addressed curve tables, the generation rebind, retention
     // and the Developer card's counts, on every backend in
@@ -895,6 +911,9 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "delivery_intents",
     "enqueue_delivery",
     "background_job",
+    "prioritize_enhancement_job",
+    "enhancement_job_priority",
+    "prioritized_enhancement_jobs",
     "background_staging_jobs",
     "enqueue_job",
     "enqueue_job_fenced",
@@ -1198,6 +1217,25 @@ where
             .validation_reset_contract_state()
             .await
             .expect("reset replicated contract state");
+        contract(Arc::new(store), "hiqlite-3-voter").await;
+    }
+}
+
+/// Exercise a newly bootstrapped fixture without applying the shared reset.
+/// These cases own their seeded jobs and do not depend on the reset catalogue.
+async fn for_each_fresh_backend<F, Fut>(mut contract: F)
+where
+    F: FnMut(Arc<dyn Store>, &'static str) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    for fixture in sqlite_fixtures() {
+        contract(Arc::clone(&fixture.store), fixture.name).await;
+    }
+    #[cfg(feature = "hiqlite-contract-tests")]
+    {
+        let _case = HIQLITE_CASE.lock().await;
+        let cluster = ContractCluster::start().await;
+        let store = open_contract_hiqlite_store(&cluster).await;
         contract(Arc::new(store), "hiqlite-3-voter").await;
     }
 }
@@ -13864,16 +13902,18 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     // The v1 store: v1 source owners, the two-slot claim effects, and a
     // live job reader recorded only by its job and its reservation.
     use queue_fixture::{
-        published_title_v2_restore_plan, title_fixture_shape, TITLE_FIXTURE_SHAPE_SQL,
+        published_title_v2_restore_plan, published_title_v3_restore_plan, title_fixture_shape,
+        TITLE_FIXTURE_SHAPE_SQL,
     };
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     let mut rewind = replicated_source_lease_rewind(&client)
         .await
         .expect("current store has a lease tail");
+    rewind.extend(published_title_v3_restore_plan());
     rewind.extend(published_title_v2_restore_plan());
     client
         .txn(
@@ -13934,9 +13974,9 @@ async fn replicated_v1_source_store_expands_carries_holders_and_contracts_when_e
     drop((first, second));
     assert_eq!(
         extension_shape(&client, TITLE_FIXTURE_SHAPE_SQL).await,
-        title_fixture_shape(3)
+        title_fixture_shape(4)
     );
-    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(&client, "dv_title_jobs_schema", 4).await;
     assert_eq!(text(&client, lease_version).await, ["2"], "expanded");
     assert!(
         text(&client, claim_effects).await[0].contains("NOT LIKE 'source_io%'"),
@@ -14298,6 +14338,43 @@ async fn replicated_scan_request_drops(client: &Client) -> Vec<String> {
 }
 
 #[cfg(feature = "hiqlite-contract-tests")]
+async fn replicated_encoded_publication_drops(client: &Client) -> [&'static str; 4] {
+    let mut expected = include_str!("../src/store/encoded_output_publications.sql")
+        .split("-- next statement")
+        .map(|sql| {
+            let sql = sql.trim().trim_end_matches(';');
+            let name = sql.split_whitespace().nth(2).expect("static SQL object");
+            (name.to_owned(), sql.to_owned())
+        })
+        .collect::<Vec<_>>();
+    expected.sort_by(|left, right| left.0.cmp(&right.0));
+    let shape = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master WHERE name GLOB 'encoded_output_publications*' AND sql IS NOT NULL ORDER BY name",
+    )
+    .await;
+    assert_eq!(shape, expected, "exact published encoded-output catalogue");
+    let rows: Vec<I64Value> = client
+        .query_consistent_map(
+            "SELECT count(*) AS value FROM encoded_output_publications",
+            hiqlite::params!(),
+        )
+        .await
+        .expect("encoded-output publication data inventory");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].value, 0,
+        "fixture must preserve encoded publications"
+    );
+    [
+        "DROP TRIGGER encoded_output_publications_record",
+        "DROP TRIGGER encoded_output_publications_retire",
+        "DROP INDEX encoded_output_publications_job",
+        "DROP TABLE encoded_output_publications",
+    ]
+}
+
+#[cfg(feature = "hiqlite-contract-tests")]
 async fn extension_shape(client: &Client, sql: &str) -> Vec<(String, String)> {
     client
         .query_consistent(sql.to_owned(), hiqlite::params!())
@@ -14372,14 +14449,14 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         &tail_counts,
         &tail_markers,
     );
-    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 3).await;
+    require_replicated_fixture_marker(client, "dv_title_jobs_schema", 4).await;
     require_replicated_fixture_marker(client, "library_annotations_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_translation_schema", 1).await;
     require_replicated_fixture_marker(client, "subtitle_managed_schema", 7).await;
     let title_shape = extension_shape(client, queue_fixture::TITLE_FIXTURE_SHAPE_SQL).await;
     let title_marker: Vec<I64Value> = client
         .query_consistent_map(
-            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=3",
+            "SELECT count(*) AS value FROM dv_title_jobs_schema WHERE singleton=1 AND version=4",
             hiqlite::params!(),
         )
         .await
@@ -14403,7 +14480,7 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
     let m7_drops = validated_empty_m7_rewind(&m7_shape, m7_counts[0].value);
     let title_drops = queue_fixture::validated_empty_title_rewind(
         &title_shape,
-        3,
+        4,
         title_marker[0].value,
         title_data[0].value,
     );
@@ -14514,8 +14591,23 @@ async fn rewind_empty_managed_subtitle_extension(client: &Client) {
         .chain(title_drops)
         .chain(annotations_drops)
         .chain(translation_drops)
+        .chain(
+            replicated_encoded_publication_drops(client)
+                .await
+                .into_iter()
+                .map(str::to_owned),
+        )
         .map(|sql| (sql, hiqlite::params!()))
         .collect();
+    statements.insert(
+        0,
+        (
+            "INSERT INTO sharing_source_dispatch_guard
+             SELECT 1,0 WHERE EXISTS(SELECT 1 FROM encoded_output_publications)"
+                .to_owned(),
+            hiqlite::params!(),
+        ),
+    );
     statements.extend(
         managed_drops
             .into_iter()
@@ -14700,6 +14792,14 @@ fn post_v39_downgrade_statements() -> Vec<(&'static str, hiqlite::Params)> {
 #[cfg(feature = "hiqlite-contract-tests")]
 async fn downgrade_current_schema_after_request_identity(client: &Client) {
     drop_post_v39_extension_schema(client).await;
+    let session_objects = extension_shape(
+        client,
+        "SELECT name,sql FROM sqlite_master
+         WHERE tbl_name='media_sessions' AND type IN ('index','trigger') AND sql IS NOT NULL
+           AND name <> 'media_sessions_drain_ownership_fence_au'
+         ORDER BY type,name",
+    )
+    .await;
     let mut statements = post_v39_downgrade_statements();
     statements.extend([
         (
@@ -14731,19 +14831,7 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             hiqlite::params!(),
         ),
         (
-            "ALTER TABLE media_sessions DROP COLUMN recovery_epoch",
-            hiqlite::params!(),
-        ),
-        (
             "DROP TABLE media_session_producer_recovery",
-            hiqlite::params!(),
-        ),
-        (
-            "DROP TRIGGER IF EXISTS media_sessions_drain_ownership_fence_au",
-            hiqlite::params!(),
-        ),
-        (
-            "ALTER TABLE media_sessions DROP COLUMN drain_deadline_ms",
             hiqlite::params!(),
         ),
         (
@@ -14766,7 +14854,36 @@ async fn downgrade_current_schema_after_request_identity(client: &Client) {
             "DROP TABLE IF EXISTS media_playback_desired",
             hiqlite::params!(),
         ),
+        // Rebuild the empty table in the exact published pre-drain spelling.
+        // DROP COLUMN rewrites SQLite's stored DDL, which is not a historical predecessor.
+        (
+            "INSERT INTO cluster_meta(singleton,schema_version,protocol_min,protocol_max,migrated_at)
+             SELECT 0,0,0,0,0 WHERE EXISTS(SELECT 1 FROM media_sessions)",
+            hiqlite::params!(),
+        ),
+        ("DROP TABLE media_sessions", hiqlite::params!()),
+        (MEDIA_SESSIONS_V10_TO_V15_FIXTURE_SCHEMA, hiqlite::params!()),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN terminal_reason TEXT
+        CHECK (terminal_reason IN
+          ('deleted', 'superseded', 'admin_stop', 'revoked', 'replaced'))",
+            hiqlite::params!(),
+        ),
+        (
+            "ALTER TABLE media_sessions ADD COLUMN publication_ready_at_ms INTEGER NOT NULL DEFAULT 0
+        CHECK (publication_ready_at_ms >= 0)",
+            hiqlite::params!(),
+        ),
     ]);
+    let mut statements = statements
+        .into_iter()
+        .map(|(sql, params)| (sql.to_owned(), params))
+        .collect::<Vec<_>>();
+    statements.extend(
+        session_objects
+            .into_iter()
+            .map(|(_, sql)| (sql, hiqlite::params!())),
+    );
     let results = client
         .txn(statements)
         .await
@@ -19101,25 +19218,44 @@ async fn replicated_analysis_handoff_is_atomic_and_fenced() {
     assert_eq!(ambiguous.request_id, "ambiguous-request");
     assert_eq!(ambiguous.state, "ready");
 
+    let request = NewAnalysisRequest {
+        request_id: "analysis-request".to_owned(),
+        file_id: 1,
+        source_size: 100,
+        source_mtime: 10,
+        component: "fragment_index".to_owned(),
+        pipeline_version: "pipeline-v1".to_owned(),
+        video_identity: String::new(),
+        requested_generation: "analysis-generation-v1".to_owned(),
+        priority: "normal".to_owned(),
+        trigger: "admin".to_owned(),
+        force_rebuild: false,
+        target_node_id: "node-a".to_owned(),
+        not_before_ms: 10,
+        created_at_ms: 10,
+    };
     store
-        .enqueue_analysis_request(&NewAnalysisRequest {
-            request_id: "analysis-request".to_owned(),
-            file_id: 1,
-            source_size: 100,
-            source_mtime: 10,
-            component: "fragment_index".to_owned(),
-            pipeline_version: "pipeline-v1".to_owned(),
-            video_identity: String::new(),
-            requested_generation: "analysis-generation-v1".to_owned(),
-            priority: "normal".to_owned(),
-            trigger: "admin".to_owned(),
-            force_rebuild: false,
-            target_node_id: "node-a".to_owned(),
-            not_before_ms: 10,
-            created_at_ms: 10,
-        })
+        .enqueue_analysis_request(&request)
         .await
         .expect("enqueue analysis request");
+    let duplicate = NewAnalysisRequest {
+        request_id: "rediscovered-generation".to_owned(),
+        trigger: "background".to_owned(),
+        ..request
+    };
+    let counts = plurx_core::store::HttpStoreOperationCounts::default();
+    let joined = plurx_core::store::scope_http_store_operations(
+        counts.clone(),
+        store.enqueue_analysis_request(&duplicate),
+    )
+    .await
+    .expect("join the existing generation");
+    assert_eq!(joined.request_id, "analysis-request");
+    assert_eq!(
+        counts.snapshot()[2],
+        0,
+        "joining must not replicate an enqueue"
+    );
     let stale = store
         .claim_analysis_request("node-a", 10, 20)
         .await
@@ -20335,6 +20471,7 @@ fn make_trakt_fixture_row_cleartext(path: &std::path::Path) {
 fn populated_v14_import_fixture(data_dir: &std::path::Path) -> PathBuf {
     let path = populated_current_import_fixture(data_dir);
     let connection = rusqlite::Connection::open(&path).expect("open current SQLite fixture");
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_jellyfin_compatibility_schema(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
@@ -20953,6 +21090,7 @@ async fn populated_current_sqlite_import_preserves_new_durable_rows_only() {
         assert_eq!(count, 0, "populated later table {table} cannot be rewound");
     }
     drop_composed_v92_v93_columns(&connection);
+    queue_fixture::remove_empty_post_migration_extensions(&connection);
     queue_fixture::remove_common_queue_schema(&connection);
     connection
         .execute_batch("PRAGMA user_version = 70;")
@@ -22903,11 +23041,117 @@ fn contract_inventory_matches_every_store_method() {
     // of whole-file work. Named in BACKGROUND_JOB_METHODS.
     // 659 -> 660: progressive subtitle finishing selects a missing core or
     // reconciles a failed core under the current operation epoch.
-    assert_eq!(declared.len(), 660, "review the Store method count");
+    // 660 -> 662: split TrueHD reads the latest job on its target node and
+    // publishes its sealed soundtrack only for the current source-owning claim.
+    // 662 -> 666: `BackgroundJobStore`'s `request_dv_title_prepare`,
+    // `dv_title_prepared_files` and `dv_title_prepare_until` keep the item
+    // window's Prepare request on the title's demand row, and
+    // `active_file_job` reads a file's in-flight job for the Picture row.
+    // Named in BACKGROUND_JOB_METHODS and exercised on both backends by
+    // dv_title_jobs::title_prepare_request_*. No new trait or supertrait of
+    // `Store`.
+    // 666 -> 668: the HDR10+ first-frame walk on `MediaStore` (E-3EDECE2CA6):
+    // `files_with_plain_hdr10` pages plain-HDR10 HEVC/AV1 rows and
+    // `set_file_hdr10plus` relabels one fenced to that snapshot and to the row
+    // still being plain HDR10. Both are named in `MEDIA_METHODS` and covered on
+    // both backends by `hdr10plus_candidates_and_writes_are_exactly_fenced`.
+    // No new trait or supertrait of `Store`.
+    // 668 -> 671: generated HDR10+ for Dolby Vision titles (E-3EDECE2CA6
+    // AC-4): `hdr10plus_generation_candidates` pages DV titles with an HDR10
+    // base and no current scan, `put_hdr10plus_generation` records a scan
+    // fenced to the file identity, `hdr10plus_generation` reads the current
+    // one. Named in `MEDIA_METHODS`, covered on both backends by
+    // `generated_hdr10plus_rows_are_fenced_to_the_file_and_version`.
+    // No new trait or supertrait of `Store`.
+    // 671 -> 674: set and read the exact enhancement queue preference and
+    // list its queued candidates. Admission and preemption use job priority.
+    // 674 -> 676: DV levels discovery reads the current job for a file
+    // generation and publishes under its claim. Both methods are exercised
+    // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
+    // 676 -> 677: Fix Match replaces the provider identity and clears stale
+    // metadata under the scan fence. The backend contract covers a stale ID.
+    assert_eq!(declared.len(), 677, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn fix_match_saves_selected_movie_on_every_backend() {
+    use plurx_core::metadata::tmdb::Match;
+    use plurx_core::store::TmdbMatchChange;
+
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "fix-match").await;
+        let file = store
+            .get_file(file_id)
+            .await
+            .expect("read indexed file")
+            .expect("indexed file exists");
+        let movie = store
+            .get_item(file.item_id)
+            .await
+            .expect("read indexed movie")
+            .expect("indexed movie exists");
+        let library_id = movie.library_id;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("contract clock after epoch")
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let lease = acquired(
+            store
+                .acquire_lease(
+                    &format!("scan:library:{library_id}"),
+                    "node-a",
+                    now,
+                    now + 90_000,
+                )
+                .await
+                .expect("claim library scan lease"),
+            backend,
+        );
+        let successor = publication_successor(&lease);
+        let change = TmdbMatchChange {
+            item_id: file.item_id,
+            library_id,
+            kind: ItemKind::Movie,
+            expected_tmdb_id: None,
+            selection: Match {
+                tmdb_id: 196769,
+                title: "The Hardy Boys Unmasked".into(),
+                year: Some(2006),
+                ..Default::default()
+            },
+        };
+        assert!(
+            store
+                .replace_tmdb_match_fenced(&change, &lease, &successor)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: save movie match: {error}")),
+            "{backend}: an unmatched movie accepts the selected match"
+        );
+
+        let item = store
+            .get_item(file.item_id)
+            .await
+            .expect("read corrected movie")
+            .expect("original item exists");
+        assert_eq!(item.tmdb_id, Some(196769), "{backend}");
+        assert_eq!(item.title, "The Hardy Boys Unmasked", "{backend}");
+        assert_eq!(item.year, Some(2006), "{backend}");
+
+        let next = publication_successor(&successor);
+        assert!(
+            !store
+                .replace_tmdb_match_fenced(&change, &successor, &next)
+                .await
+                .expect("check confirmation against the updated item"),
+            "{backend}: a stale confirmation cannot replace the match"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -24422,6 +24666,157 @@ async fn unsignalled_transfer_candidates_and_writes_are_exactly_fenced() {
                 .collect::<Vec<_>>(),
             vec![second],
             "{backend}: a reclassified row leaves the candidate set"
+        );
+    })
+    .await;
+}
+
+/// The HDR10+ first-frame walk (E-3EDECE2CA6) lists plain-HDR10 HEVC and AV1
+/// rows by id, and its relabel lands only on the exact snapshot it listed
+/// while that row is still plain HDR10.
+#[tokio::test]
+async fn hdr10plus_candidates_and_writes_are_exactly_fenced() {
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/hdr10plus".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "HDR10+ fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed = |path: &'static str,
+                    codec: &'static str,
+                    hdr: Option<&'static str>,
+                    hdr_format: Option<&'static str>| {
+            let store = Arc::clone(&store);
+            async move {
+                store
+                    .upsert_file(
+                        item,
+                        path,
+                        10,
+                        20,
+                        &ProbeResult {
+                            video_codec: Some(codec.to_owned()),
+                            hdr: hdr.map(str::to_owned),
+                            hdr_format: hdr_format.map(str::to_owned),
+                            raw_json: Some(format!(
+                                r#"{{"streams":[{{"codec_type":"video","codec_name":"{codec}"}}],"p":"{path}"}}"#
+                            )),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+            }
+        };
+        let first = seed("/hdr10plus/a.mkv", "hevc", Some("hdr10"), Some("HDR10")).await;
+        seed("/hdr10plus/b.mkv", "h264", Some("hdr10"), Some("HDR10")).await;
+        seed("/hdr10plus/c.mkv", "hevc", Some("hlg"), Some("HLG")).await;
+        seed("/hdr10plus/d.mkv", "hevc", Some("hdr10"), Some("HDR10+")).await;
+        seed("/hdr10plus/e.mkv", "hevc", None, None).await;
+        let second = seed("/hdr10plus/f.mp4", "av1", Some("hdr10"), Some("HDR10")).await;
+
+        let page = store
+            .files_with_plain_hdr10(0, 1)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: first page: {error}"));
+        assert_eq!(
+            page.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![first],
+            "{backend}: bounded, ascending"
+        );
+        let after = store
+            .files_with_plain_hdr10(first, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: next page: {error}"));
+        assert_eq!(
+            after.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: only plain-HDR10 HEVC or AV1 rows, strictly after the cursor"
+        );
+
+        let candidate = page.into_iter().next().expect("candidate");
+        let mut stale_mtime = candidate.clone();
+        stale_mtime.mtime += 1;
+        let mut stale_size = candidate.clone();
+        stale_size.size += 1;
+        let mut stale_path = candidate.clone();
+        stale_path.path = "/hdr10plus/elsewhere.mkv".into();
+        let mut stale_probe = candidate.clone();
+        stale_probe.probe_json = r#"{"streams":[],"p":"rescanned"}"#.into();
+        let label = |store: Arc<dyn Store>| async move {
+            store
+                .get_file(first)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+                .expect("stored file")
+                .hdr_format
+        };
+        for (field, stale) in [
+            ("mtime", stale_mtime),
+            ("size", stale_size),
+            ("path", stale_path),
+            ("probe_json", stale_probe),
+        ] {
+            assert!(
+                !store
+                    .set_file_hdr10plus(&stale)
+                    .await
+                    .unwrap_or_else(|error| panic!("{backend}: stale {field}: {error}")),
+                "{backend}: a snapshot differing only in {field} is refused"
+            );
+            assert_eq!(
+                label(Arc::clone(&store)).await.as_deref(),
+                Some("HDR10"),
+                "{backend}: a refused {field} write left the row alone"
+            );
+        }
+        assert!(store
+            .set_file_hdr10plus(&candidate)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: write: {error}")));
+        let stored = store
+            .get_file(first)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: read: {error}"))
+            .expect("stored file");
+        assert_eq!(
+            (stored.hdr.as_deref(), stored.hdr_format.as_deref()),
+            (Some("hdr10"), Some("HDR10+")),
+            "{backend}: the coarse type stays hdr10; only the label moves"
+        );
+        assert!(
+            !store
+                .set_file_hdr10plus(&candidate)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: repeated write: {error}")),
+            "{backend}: a row no longer plain HDR10 refuses a repeated write"
+        );
+        assert_eq!(
+            store
+                .files_with_plain_hdr10(0, 16)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: final page: {error}"))
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![second],
+            "{backend}: a relabelled row leaves the candidate set"
         );
     })
     .await;
@@ -37350,6 +37745,12 @@ async fn annotation_contract_runs_through_dyn_store() {
         }
         let (harbor, tide, salt) = (ids[0], ids[1], ids[2]);
 
+        let harbor_item = store
+            .get_item(harbor)
+            .await
+            .expect("read movie")
+            .expect("movie exists");
+
         // Ratings: absent until fetched, then replaced whole by each fetch.
         assert_eq!(
             store.item_ratings(harbor).await.expect("none"),
@@ -37380,10 +37781,13 @@ async fn annotation_contract_runs_through_dyn_store() {
                 },
             ],
         };
-        store
-            .put_item_ratings(harbor, &first)
-            .await
-            .expect("put ratings");
+        assert!(
+            store
+                .put_item_ratings(&harbor_item, &first)
+                .await
+                .expect("put ratings"),
+            "{backend}"
+        );
         let read = store
             .item_ratings(harbor)
             .await
@@ -37411,20 +37815,53 @@ async fn annotation_contract_runs_through_dyn_store() {
                 votes: None,
             }],
         };
+        assert!(
+            store
+                .put_item_ratings(&harbor_item, &second)
+                .await
+                .expect("replace ratings"),
+            "{backend}"
+        );
+        assert_eq!(
+            store.item_ratings(harbor).await.expect("read"),
+            Some(second.clone()),
+            "{backend}"
+        );
+        // An in-flight fetch cannot change the scores or fetch marker after
+        // Fix Match replaces the title's provider identity.
         store
-            .put_item_ratings(harbor, &second)
+            .apply_metadata(
+                harbor,
+                &MetadataPatch {
+                    tmdb_id: Some(42),
+                    ..Default::default()
+                },
+            )
             .await
-            .expect("replace ratings");
+            .expect("change provider id");
+        assert!(
+            !store
+                .put_item_ratings(&harbor_item, &first)
+                .await
+                .expect("stale provider fetch is a no-op"),
+            "{backend}"
+        );
         assert_eq!(
             store.item_ratings(harbor).await.expect("read"),
             Some(second),
+            "stale fetch preserved the cache on {backend}"
+        );
+
+        // An item that does not exist gets nothing written, and no error.
+        let mut missing = harbor_item;
+        missing.id = 9_999_999;
+        assert!(
+            !store
+                .put_item_ratings(&missing, &first)
+                .await
+                .expect("missing item is a no-op"),
             "{backend}"
         );
-        // An item that does not exist gets nothing written, and no error.
-        store
-            .put_item_ratings(9_999_999, &first)
-            .await
-            .expect("missing item is a no-op");
         assert_eq!(
             store.item_ratings(9_999_999).await.expect("read"),
             None,
@@ -46902,19 +47339,22 @@ fn expanded_source_lease_witness_for(ai_authority: bool) -> &'static ExpandedLea
                 (name.clone(), count)
             })
             .collect();
-        let directory = tempfile::tempdir().expect("contracted background witness");
-        let path = directory.path().join("current.db");
-        drop(plurx_core::store::SqliteStore::open(&path).expect("contracted current witness"));
-        let current = rusqlite::Connection::open(path).expect("contracted catalogue");
+        let lease_shape =
+            queue_fixture::source_extensions_fixture::source_lease_rewind_objects(&conn);
+        let background = background_trigger_rows(&conn);
+        // A fresh current store also installs unrelated extensions. Compare
+        // lease generations on the same historical catalogue instead.
+        for statement in &contract {
+            conn.execute_batch(statement)
+                .expect("apply the published source-lease contract to the witness");
+        }
         ExpandedLeaseWitness {
-            lease_shape: queue_fixture::source_extensions_fixture::source_lease_rewind_objects(
-                &conn,
-            ),
+            lease_shape,
             source_shape,
             source_counts,
             contract,
-            background: background_trigger_rows(&conn),
-            contracted_background: background_trigger_rows(&current),
+            background,
+            contracted_background: background_trigger_rows(&conn),
         }
     })
 }
@@ -46987,4 +47427,163 @@ pub(crate) fn current_managed_fixture_shape() -> Vec<(String, String)> {
     drop(plurx_core::store::SqliteStore::open(&path).expect("current managed fixture"));
     let connection = rusqlite::Connection::open(path).expect("current managed catalogue");
     queue_fixture::source_extensions_fixture::managed_fixture_rows(&connection)
+}
+
+#[tokio::test]
+async fn generated_hdr10plus_rows_are_fenced_to_the_file_and_version() {
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::transcode::hdr10plus_scan::GeneratedShot;
+    for_each_backend(|store, backend| async move {
+        let library = store
+            .create_library(&NewLibrary {
+                name: "Generated HDR10+".into(),
+                kind: LibraryKind::Movies,
+                paths: vec!["/generated".into()],
+                anime: false,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: library: {error}"));
+        let item = store
+            .insert_item(&NewItem {
+                library_id: library.id,
+                kind: ItemKind::Movie,
+                parent_id: None,
+                title: "DV fixture".into(),
+                year: Some(2026),
+                season_number: None,
+                episode_number: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: item: {error}"));
+        let seed =
+            |path: &'static str, profile: i64, compat: i64, format: &'static str, size: i64| {
+                let store = Arc::clone(&store);
+                async move {
+                    store
+                        .upsert_file(
+                            item,
+                            path,
+                            size,
+                            20,
+                            &ProbeResult {
+                                video_codec: Some("hevc".into()),
+                                hdr: Some("hdr10".into()),
+                                hdr_format: Some(format.into()),
+                                dolby_vision: plurx_core::domain::DolbyVisionFacts {
+                                    profile: Some(profile),
+                                    bl_compat_id: Some(compat),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("{backend}: file {path}: {error}"))
+                }
+            };
+        let p81 = seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 10).await;
+        seed("/generated/p5.mkv", 5, 0, "Dolby Vision", 10).await;
+        seed("/generated/plus.mkv", 8, 1, "HDR10+", 10).await;
+        let p7 = seed("/generated/p7.mkv", 7, 6, "Dolby Vision", 10).await;
+        const V: &str = "test-v1";
+        let ids = |rows: Vec<plurx_core::store::MissingVideoCodecTag>| {
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        let candidates = store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .unwrap_or_else(|error| panic!("{backend}: candidates: {error}"));
+        assert_eq!(
+            ids(candidates.clone()),
+            vec![p81, p7],
+            "{backend}: DV with an HDR10 base only"
+        );
+
+        let shots = vec![
+            GeneratedShot {
+                first_pts: 0,
+                end_pts: 1001,
+                payload: vec![0xB5, 1, 2],
+            },
+            GeneratedShot {
+                first_pts: 1001,
+                end_pts: 9009,
+                payload: vec![0xB5, 3],
+            },
+        ];
+        let first = &candidates[0];
+        let scan = Hdr10PlusGeneration::succeeded(
+            first.id,
+            first.size,
+            first.mtime,
+            V,
+            (1, 24_000),
+            shots,
+        );
+        let mut stale = scan.clone();
+        stale.mtime += 1;
+        assert!(
+            !store
+                .put_hdr10plus_generation(&stale, 5)
+                .await
+                .expect("stale put"),
+            "{backend}: fenced"
+        );
+        assert!(
+            store.put_hdr10plus_generation(&scan, 5).await.expect("put"),
+            "{backend}: written"
+        );
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            Some(scan.clone()),
+            "{backend}: round trip"
+        );
+        assert_eq!(
+            store
+                .hdr10plus_generation(p81, "other")
+                .await
+                .expect("read"),
+            None
+        );
+        assert_eq!(
+            ids(store
+                .hdr10plus_generation_candidates(0, V, 16)
+                .await
+                .expect("candidates")),
+            vec![p7],
+            "{backend}: a scanned title is not a candidate again"
+        );
+
+        let failed = Hdr10PlusGeneration::failed(p7, 10, 20, V, "decode failed");
+        assert!(store
+            .put_hdr10plus_generation(&failed, 6)
+            .await
+            .expect("put failure"));
+        assert_eq!(
+            store.hdr10plus_generation(p7, V).await.expect("read"),
+            None,
+            "{backend}: never served"
+        );
+        assert!(store
+            .hdr10plus_generation_candidates(0, V, 16)
+            .await
+            .expect("candidates")
+            .is_empty());
+
+        // A replaced file's scan is neither served nor counted as done.
+        seed("/generated/p81.mkv", 8, 1, "Dolby Vision", 11).await;
+        assert_eq!(
+            store.hdr10plus_generation(p81, V).await.expect("read"),
+            None,
+            "{backend}: stale file"
+        );
+        assert_eq!(
+            ids(store
+                .hdr10plus_generation_candidates(0, V, 16)
+                .await
+                .expect("candidates")),
+            vec![p81]
+        );
+    })
+    .await;
 }

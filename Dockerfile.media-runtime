@@ -65,7 +65,7 @@ ARG JELLYFIN_FFMPEG_VERSION=8.1.3-1-bookworm
 COPY scripts/build-static-ffprobe /usr/local/libexec/build-static-ffprobe
 COPY scripts/sealed-parser-dependency-offers.py scripts/sealed-parser-dependency-sources.json scripts/prepare-linux-dolby-sdk /usr/local/libexec/
 COPY scripts/prepare-linux-dolby-ffmpeg /usr/local/libexec/prepare-linux-dolby-ffmpeg
-COPY scripts/linux-video-ffmpeg-patches/0001-require-current-dolby-state.patch /usr/local/libexec/linux-video-ffmpeg-patches/0001-require-current-dolby-state.patch
+COPY scripts/linux-video-ffmpeg-patches /usr/local/libexec/linux-video-ffmpeg-patches
 COPY scripts/build-static-vmaf-scorer /usr/local/libexec/build-static-vmaf-scorer
 # plurxd shells out to ffmpeg/ffprobe for scanning, remux, and transcode; TLS
 # roots are for TMDB/AniList.
@@ -244,6 +244,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
 COPY scripts/build-linux-dolby-ffmpeg /usr/local/libexec/build-linux-dolby-ffmpeg
 RUN --mount=from=linux-dolby-package,target=/tmp/linux-dolby-package,ro \
+    --mount=type=bind,source=scripts/prepare-linux-dolby-ffmpeg,target=/usr/local/libexec/prepare-linux-dolby-ffmpeg,ro \
     python3 /usr/local/libexec/build-linux-dolby-ffmpeg --step install-shipping \
         --root /usr/lib/jellyfin-ffmpeg --output /tmp/linux-dolby-package \
     && rm /usr/local/libexec/build-linux-dolby-ffmpeg

@@ -386,27 +386,6 @@ pub fn valid_time_base(time_base: &str) -> bool {
         .is_some_and(|(num, den)| positive(num) && positive(den))
 }
 
-/// The attempt's ownership, its payload, and the file's current source, in
-/// one snapshot: what publication requires of the writer.
-fn ownership_sql(body: &str, file: &str) -> String {
-    format!(
-        r#"job.state='running' AND job.kind='dv_refit' AND job.payload_version=1
- AND job.owner_node_id=json_extract({body},'$.token.node_id') AND job.owner_boot_id=json_extract({body},'$.token.boot_id')
- AND job.claim_id=json_extract({body},'$.token.claim_id') AND job.fence=json_extract({body},'$.token.fence')
- AND job.revision=json_extract({body},'$.token.revision') AND job.revision<9223372036854775807
- AND job.lease_expires_ms=json_extract({body},'$.token.lease_expires_ms') AND job.lease_expires_ms>json_extract({body},'$.now_ms')
- AND NOT EXISTS(SELECT 1 FROM settings WHERE key='internal.cluster_job_owner_removed.'||job.owner_node_id)
- AND NOT EXISTS(SELECT 1 FROM background_job_required_resources r WHERE r.job_id=job.id
-  AND NOT EXISTS(SELECT 1 FROM background_job_reservations h WHERE h.job_id=job.id AND h.fence=job.fence
-   AND h.resource_key=r.resource_key AND h.expires_at_ms>=job.lease_expires_ms))
- AND EXISTS(SELECT 1 FROM background_job_waiters w WHERE w.job_id=job.id AND w.state='pending'
-  AND (w.deadline_ms IS NULL OR w.deadline_ms>json_extract({body},'$.now_ms')))
- AND json_extract(job.payload_json,'$.file_id')={file}
- AND EXISTS(SELECT 1 FROM files f WHERE f.id={file}
-  AND f.size=json_extract(job.payload_json,'$.source_size') AND f.mtime=json_extract(job.payload_json,'$.source_mtime'))"#
-    )
-}
-
 static PUBLISH_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         r#"
@@ -435,7 +414,11 @@ SELECT json_extract(body,'$.token.claim_id'),'publish_dv_refit',body,
  'result_ref',reference) ELSE json_object('outcome',outcome) END
 FROM verdict RETURNING result_json
 "#,
-        owns = ownership_sql("body", "json_extract(body,'$.title.file_id')")
+        owns = super::background_jobs::file_job_ownership_sql(
+            "dv_refit",
+            "body",
+            "json_extract(body,'$.title.file_id')"
+        )
     )
 });
 

@@ -87,6 +87,8 @@ data class DisplayCaps(
     val presentation_target: PresentationTarget? = null,
     val max_nits: Int? = null,
     val peak_source: DisplayPeakSource? = null,
+    /** The display lists HDR10+ among its HDR types. Diagnostic only on the server. */
+    val hdr10plus: Boolean? = null,
 )
 
 /** A live playback retains even Unknown while other display facts refresh. */
@@ -297,13 +299,14 @@ internal fun capsDocument(
         }.let(::compactVideoEntries),
         audio = audio,
         containers = DIRECT_PLAY_CONTAINERS.split(','),
-        transports = listOf("progressive", "hls", "hls-bounded-range-v1"),
+        transports = listOf("progressive", "hls", "hls-bounded-range-v1", "hls-split-av-v1"),
         hls_hevc_sample_entries = hlsHevcSampleEntries,
         display = DisplayCaps(
             hdr = displayIsHdr(hdrTypes),
             dolby_vision = HdrType.DOLBY_VISION in hdrTypes,
             max_nits = peak?.nits,
             peak_source = peak?.source,
+            hdr10plus = HdrType.HDR10_PLUS in hdrTypes,
         ),
         audio_sinks = audioSinks,
     )

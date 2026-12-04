@@ -266,9 +266,66 @@ async fn bounded_sequential_window_charges_once_and_seek_replaces_it() {
 }
 
 #[tokio::test]
+async fn vod_inputs_sharing_an_avi_source_do_not_spend_the_burst_on_read_ahead() {
+    let length = 4 * SOURCE_WINDOW_MAX;
+    let bytes = (0..length)
+        .map(|offset| (offset % 251) as u8)
+        .collect::<Vec<_>>();
+    let burst = 3 * SOURCE_WINDOW_MAX;
+    let (observer, owner) = SourceObserver::transfer_fixture(burst as u64);
+    let (input, _file, _budget) =
+        input_with_observer(&bytes, SOURCE_WINDOW_MAX, None, Some(observer)).await;
+    let projections = owner.accept_projections();
+    let path = std::path::Path::new("/media/episode.avi");
+    let single_input = ["-i", "/dev/fd/3", "-i", "/media/subtitles.mks"].map(str::to_owned);
+    let single_args = input.vod_producer_args(&single_input, path, &[3, 4]);
+    assert_eq!(single_args[1], input.url());
+    assert_eq!(single_args[3], "/media/subtitles.mks");
+    assert_eq!(input.observation().window_bytes, SOURCE_WINDOW_MAX);
+
+    let video_and_audio = ["-i", "/dev/fd/3", "-i", "/dev/fd/4"].map(str::to_owned);
+    let args = input.vod_producer_args(&video_and_audio, path, &[3, 4]);
+    assert_eq!(args[1], input.url());
+    assert_eq!(args[3], input.url());
+
+    // Each AVI demuxer probes the header, seeks to the index, and then
+    // returns to the first packets. Exercise the range starts seen in that
+    // order, including the index probe's second offset.
+    let index = length - 1_516_052;
+    let offsets = [
+        0,
+        index,
+        10_252,
+        index + 8,
+        10_252,
+        0,
+        index,
+        10_252,
+        index + 8,
+        10_252,
+    ];
+    for offset in offsets {
+        let chunk = read_source(&input.state, offset as u64, (length - offset) as u64)
+            .await
+            .expect("AVI startup range");
+        assert_eq!(chunk, &bytes[offset..offset + SOURCE_HTTP_CHUNK]);
+    }
+
+    assert_eq!(
+        input.observation().source_bytes,
+        (offsets.len() * SOURCE_HTTP_CHUNK) as u64,
+        "the independent opens share one budget without charging a speculative window per seek"
+    );
+    input.close_and_wait().await.expect("close source");
+    projections.abort();
+}
+
+#[tokio::test]
 async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     let bytes = vec![7; 2 * 1024 * 1024];
     let (input, file, _) = input(&bytes, SOURCE_WINDOW_MAX, None).await;
+    #[cfg(unix)]
+    assert!(input.source_object_version().is_some());
     let input = input
         .with_read_window(SOURCE_WINDOW_CONTROL)
         .expect("control window");
@@ -282,6 +339,8 @@ async fn qualification_control_caps_window_and_cache_refuses_source_change() {
     assert_eq!(input.observation().window_bytes, SOURCE_WINDOW_CONTROL);
     file.set_len((bytes.len() + 1) as u64)
         .expect("source replacement mutation");
+    #[cfg(unix)]
+    assert!(input.source_object_version().is_none());
     assert!(read_source(
         &input.state,
         SOURCE_HTTP_CHUNK as u64,

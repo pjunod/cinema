@@ -36,6 +36,8 @@ pub struct VodSoundtrackIdentity {
     pub rendition_id: String,
     pub init_id: String,
     pub source_copy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_truehd: Option<String>,
 }
 
 impl VodCopyLayout {
@@ -84,7 +86,8 @@ impl VodCopyLayout {
                 && &soundtrack.rendition_id != producer_id
                 && &soundtrack.rendition_id != video_rendition_id
                 && &soundtrack.init_id != video_init_id
-                && (0..=1_024).contains(&soundtrack.source_index);
+                && (0..=1_024).contains(&soundtrack.source_index)
+                && soundtrack.prepared_truehd.is_none();
         }
         let Self::SplitV1 { video, soundtracks } = self else {
             return true;
@@ -107,6 +110,13 @@ impl VodCopyLayout {
                 && is_sha256(&track.rendition_id)
                 && rendition_ids.insert(track.rendition_id.as_str())
                 && is_sha256(&track.init_id)
+                && track.prepared_truehd.as_deref().is_none_or(|value| {
+                    track.source_copy
+                        && value
+                            .strip_prefix("thd1:")
+                            .and_then(|value| value.split_once(':'))
+                            .is_some_and(|(demand, proof)| is_sha256(demand) && is_sha256(proof))
+                })
         })
     }
 }

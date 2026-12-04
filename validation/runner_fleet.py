@@ -26,6 +26,7 @@ IMPLICIT = "self-hosted"
 # are accepted; an unknown or mixed alias cannot disappear from fleet checks.
 FORGEJO_ROLE_LABEL_SETS = frozenset({
     ("ci-nonvoter-heavy-amd64",),
+    ("ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64"),
     ("ci-nonvoter-compile-amd64",),
     ("ci-nonvoter-store",),
     ("incus", "ci-nonvoter-heavy-amd64"),
@@ -33,6 +34,13 @@ FORGEJO_ROLE_LABEL_SETS = frozenset({
 FORGEJO_ROLE_LABELS = frozenset({
     "ci-nonvoter-heavy-amd64", "ci-nonvoter-compile-amd64", "ci-nonvoter-store",
 })
+RUST_PARTITION_RUNS_ON = re.compile(
+    r"(?m)^ +runs-on: \$\{\{ fromJSON\(needs\.scope\.outputs\.execution_mode"
+    r" == 'official-image' && (?:needs\.scope\.outputs\.measure_coverage != 'true' && )?"
+    r"\(matrix\.partition == 'core' \|\| matrix\.partition == 'store'\)"
+    r" && '(\[[^'\n]*\])'"
+    r" \|\| '(\[[^'\n]*\])'\) \}\}$"
+)
 
 
 def load_roster(source: str | Path) -> dict:
@@ -65,12 +73,8 @@ def rostered_runners(roster: dict) -> tuple[tuple[str, frozenset[str]], ...]:
     return tuple(result)
 
 
-def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:
-    """Every self-hosted label set a job's `runs-on` can resolve to.
-
-    A job either names the labels as a YAML flow sequence or reads the same
-    sequence from a matrix key. Parse the arrays that are actually there.
-    """
+def workflow_label_sets(block: str) -> list[tuple[str, ...]]:
+    """Read literal labels, matrix label arrays and the bounded Rust selector."""
     direct = [
         tuple(part.strip().strip("\"'") for part in literal.split(","))
         for literal in re.findall(r"(?m)^ +runs-on: \[([^]]+)\]$", block)
@@ -79,8 +83,15 @@ def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:
         tuple(json.loads(literal))
         for literal in re.findall(r"(?m)^ +runs_on: '(\[[^']*\])'$", block)
     ]
+    rust = [tuple(json.loads(literal))
+            for branches in RUST_PARTITION_RUNS_ON.findall(block) for literal in branches]
+    return direct + matrix + rust
+
+
+def self_hosted_label_sets(block: str) -> list[tuple[str, ...]]:
+    """Every self-hosted label set a job's `runs-on` can resolve to."""
     result = []
-    for labels in (*direct, *matrix):
+    for labels in workflow_label_sets(block):
         if not all(isinstance(label, str) and label for label in labels):
             raise ValueError("runner selector labels must be nonempty strings")
         dedicated = any(label.startswith("ci-nonvoter-") for label in labels)
@@ -145,7 +156,7 @@ def parse_workflow(file: str, text: str) -> Workflow:
         key = start.group(1)
         name = re.search(r"(?m)^    name: (.+)$", block)
         condition = re.search(r"(?m)^    if: ?(.*)\n((?:      .*\n)*)", block + "\n")
-        uses = re.search(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)", block)
+        uses = re.search(r"(?m)^    uses: \./\.(?:forgejo|github)/workflows/([^\s@]+)", block)
         workflow.jobs.append(
             WorkflowJob(
                 workflow=file,

@@ -417,6 +417,70 @@ final class PlayerOperationOwnershipTests: XCTestCase {
         XCTAssertFalse(controller.isPlaying)
     }
 
+    #if os(tvOS)
+    func testObservedDisplaySwitchRetrySeeksAndReconcilesTracksOnTheReplacement() async throws {
+        let origin = try SilentLoopbackOrigin()
+        let port = try await origin.start()
+        defer { origin.stop() }
+        let prior = Session.shared.credentials
+        Session.shared.setCredentials(origin: "http://127.0.0.1:\(port)", token: nil)
+        defer { Session.shared.setCredentials(origin: prior.origin, token: prior.token) }
+
+        let decision = try coldDecision(hasVideo: true)
+        var displayCaps = caps
+        displayCaps.display = DisplayCaps(hdr: true, dolbyVision: true)
+        var seeks: [Int] = []
+        var selectedAudioItems: [AVPlayerItem] = []
+        var requests = 0
+        var selection = PlayerController.MediaSelectionPreparation()
+        selection.audio = { _, item in { selectedAudioItems.append(item) } }
+        selection.native = { _, _, _ in .init(hasSubtitleOptions: false, apply: { true }) }
+        let controller = PlayerController(
+            requestPlaybackDecision: { _, _, _, _ in (decision, displayCaps) },
+            mediaSelectionPreparation: selection,
+            itemPreparation: .init(ready: { _, _ in }, seek: { _, position in
+                seeks.append(position)
+                return true
+            }),
+            releaseHlsSession: { _, _ in },
+            requestHlsSession: { _, _, _ in
+                requests += 1
+                let id = "display-switch-\(requests)"
+                return try JSONDecoder().decode(HlsStart.self, from: Data("""
+                {"sessionId":"\(id)","playlistUrl":"/hls/\(id)/index.m3u8","mediaOriginMs":0,
+                 "vod":true,"deliveredDynamicRange":"dolby_vision"}
+                """.utf8))
+            }, requestHlsStatus: { _, id in PlaybackSessionStatus(id: id) }
+        )
+        let model = AppModel(startServices: false)
+        defer { withExtendedLifetime(model) { controller.stop() } }
+        controller.localVideoEvidenceForTesting = { _, _ in
+            LocalVideoEvidence(bindingMatches: true, targetVisible: true, readyForDisplay: false)
+        }
+        let display = NSObject()
+        var sampledSwitch = false
+        controller.displaySwitchStateForTesting = {
+            let switching = !sampledSwitch
+            sampledSwitch = true
+            return .init(manager: display, switching: switching, supportsDolbyVision: !switching)
+        }
+        controller.start(model: model, itemId: 1, fileId: 1, startMs: 90_000,
+                         durationMs: 600_000, title: "Display switch")
+        await controller.loadingTask?.value
+        let failed = try XCTUnwrap(controller.player.currentItem)
+        let error = NSError(domain: AVFoundationErrorDomain,
+                            code: AVError.Code.noCompatibleAlternatesForExternalDisplay.rawValue)
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: failed,
+                                        userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
+        try await waitUntil("display retry applied the replacement tracks") { selectedAudioItems.count == 2 }
+        XCTAssertEqual(requests, 2)
+        XCTAssertEqual(seeks, [90_000, 90_000])
+        XCTAssertTrue(selectedAudioItems.first === failed)
+        XCTAssertTrue(selectedAudioItems.last === controller.player.currentItem)
+        XCTAssertFalse(controller.player.currentItem === failed)
+    }
+    #endif
+
     func testPreparedSeekDeadlineFailsWithoutWaitingForAVPlayer() async throws {
         let decisionEntered = expectation(description: "decision suspended")
         let seekEntered = expectation(description: "replacement seek suspended")

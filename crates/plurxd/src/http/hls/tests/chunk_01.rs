@@ -1185,6 +1185,7 @@ async fn active_durable_route_without_local_worker_maps_to_owner_transition() {
         },
     };
     let start = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,
@@ -2196,6 +2197,7 @@ async fn a_switch_releases_the_drain_through_the_relay_and_only_when_accepted() 
         .recipe_json
         .replace("\"user_id\":7", &format!("\"user_id\":{}", user.id));
     let start = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,
@@ -2478,6 +2480,7 @@ async fn terminal_control_cancellation_and_reaper_preserve_one_durable_reply() {
         },
     };
     let start = StartResponse {
+        hdr10plus: None,
         processed_upgrade: None,
         enhancement: None,
         effective_processing: None,
@@ -2771,6 +2774,7 @@ async fn settled_rolling_and_vod_routes_replay_the_durable_terminal_ack() {
             },
         };
         let start = StartResponse {
+            hdr10plus: None,
             processed_upgrade: None,
             enhancement: None,
             effective_processing: None,
@@ -3235,7 +3239,7 @@ async fn prepared_writer_fel_split_keeps_saved_subtitle_identity_on_local_and_re
         )
         .await
         .expect("prepared subtitle child");
-        let relay = relay_local(
+        let relay = relay_from_wire_for_test(
             &fixture.state,
             wire_request(
                 session,
@@ -3341,7 +3345,7 @@ async fn prepared_writer_fel_split_keeps_saved_subtitle_identity_on_local_and_re
             HeaderMap::new(),
         )
         .await;
-        let relay = relay_local(
+        let relay = relay_from_wire_for_test(
             &fixture.state,
             wire_request(
                 &session,

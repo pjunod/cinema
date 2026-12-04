@@ -11,6 +11,7 @@ audit_paths = [
   ".ignore",
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   "Cargo.lock",
   "Cargo.toml",
   "Dockerfile",
@@ -517,6 +518,7 @@ paths = [
   "crates/plurx-core/src/content_analysis.rs",
   "crates/plurx-core/src/resource_limits.rs",
   "crates/plurx-core/src/resource_limits/admission.rs",
+  "crates/plurxd/tests/uncapped_node.rs",
   "crates/plurx-core/src/resource_history.rs",
   "crates/plurx-core/src/resource_observation.rs",
   "crates/plurx-core/src/resource_policy.rs",
@@ -627,7 +629,8 @@ paths = [
   "crates/plurx-core/src/store/library_curation.sql",
   "crates/plurx-core/src/store/library_curation_schema.rs",
   "crates/plurx-core/src/store/dv_title_jobs{,_schema}.rs",
-  "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3}.sql",
+  "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3,_v4}.sql",
+  "crates/plurx-core/src/store/dv_levels_jobs.rs",
   "crates/plurx-core/src/store/dv_refit_jobs{,_tests}.rs",
   "crates/plurx-core/src/store/dv_refit_jobs.sql",
   "crates/plurx-core/src/store/dv_m7_{attempts,outcomes,receipts}.rs",
@@ -680,7 +683,7 @@ paths = [
   "crates/plurx-core/src/store/sqlite/tests.rs",
   "crates/plurx-core/src/cluster/migration.rs",
   "crates/plurx-core/src/store/dv_title_jobs{,_schema}.rs",
-  "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3}.sql",
+  "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3,_v4}.sql",
   "crates/plurx-core/src/store/dv_refit_jobs{,_tests}.rs",
   "crates/plurx-core/src/store/dv_refit_jobs.sql",
   "crates/plurx-core/src/store/dv_m7_{attempts,outcomes,receipts}.rs",
@@ -762,6 +765,8 @@ paths = [
   "crates/plurx-core/src/store/playback_input_keys.sql",
   "crates/plurx-core/src/store/playback_device_caps.rs",
   "crates/plurx-core/src/store/playback_device_caps.sql",
+  "crates/plurx-core/src/store/hdr10plus_generated.rs",
+  "crates/plurx-core/src/store/hdr10plus_generated.sql",
   "crates/plurx-core/src/store/playback_handoffs.sql",
   "crates/plurx-core/src/store/hiqlite_playback_handoffs.rs",
   "crates/plurx-core/src/store/sqlite/playback_handoffs.rs",
@@ -801,7 +806,7 @@ paths = [
   "crates/plurx-core/src/store/hiqlite_import.rs",
   "crates/plurx-core/src/store/hiqlite_library_channels.rs",
   "crates/plurx-core/src/store/dv_title_jobs{,_schema}.rs",
-  "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3}.sql",
+  "crates/plurx-core/src/store/dv_title_jobs{,_v2,_v3,_v4}.sql",
   "crates/plurx-core/src/store/dv_refit_jobs{,_tests}.rs",
   "crates/plurx-core/src/store/dv_refit_jobs.sql",
   "crates/plurx-core/src/store/dv_m7_{attempts,outcomes,receipts}.rs",
@@ -993,7 +998,6 @@ paths = [
   "crates/plurxd/src/state/analysis_rate_tests.rs",
   "crates/plurxd/src/state/tests.rs",
   "crates/plurxd/src/admission.rs",
-  "crates/plurxd/src/node_memory.rs",
   "crates/plurxd/src/http/internal_activity.rs",
   "crates/plurxd/src/http/internal_media.rs",
   "crates/plurxd/src/http/transcode_copies.rs",
@@ -1119,7 +1123,7 @@ paths = [
   "crates/plurxd/src/media_sessions.rs",
   "crates/plurxd/src/media_sessions/**",
   "crates/plurxd/src/reader_formats.rs",
-  "crates/plurxd/src/http/{analysis,analysis_reconcile,developer,dto,error,extract,index_coverage,mod,network,preparation,publication,reading,system}.rs",
+  "crates/plurxd/src/http/{analysis,analysis_reconcile,developer,dto,enhancement_work,error,extract,index_coverage,mod,network,picture,preparation,publication,reading,system}.rs",
   "crates/plurxd/src/http/scan_identity.rs",
   "crates/plurxd/src/http/dv_disk.rs",
   # On-request chapter thumbnails: one bounded ffmpeg per chapter, node-local
@@ -1198,7 +1202,9 @@ title = "Metadata matching and enrichment"
 contract = "Local and remote metadata improve catalog records deterministically, retry safely, and never overwrite stronger user-owned facts."
 paths = [
   "crates/plurx-core/src/metadata/**",
+  "crates/plurx-core/src/store/tmdb_match.rs",
   "crates/plurx-core/tests/audiobook_artwork.rs",
+  "crates/plurxd/src/http/fix_match.rs",
   "crates/plurxd/src/http/items.rs",
   "docs/features/METADATA*.md",
 ]
@@ -1289,6 +1295,16 @@ paths = [
   "crates/plurx-core/src/fmp4/finish_budget.rs",
   "crates/plurx-core/src/vod_generation/**",
   "crates/plurx-core/src/fmp4/hdr10_index.rs",
+  "crates/plurx-core/src/fmp4/hdr10plus.rs",
+  "crates/plurx-core/src/fmp4/hdr10plus_tests.rs",
+  "crates/plurx-core/src/hdr10plus_gen.rs",
+  "crates/plurx-core/src/hdr10plus_gen_tests.rs",
+  "crates/plurx-core/src/transcode/rolling_hdr10plus.rs",
+  "crates/plurx-core/src/transcode/rolling_hdr10plus_tests.rs",
+  "crates/plurxd/src/hdr10plus_generation.rs",
+  "crates/plurxd/src/hdr10plus_copy_serving.rs",
+  "crates/plurxd/src/hdr10plus_rolling.rs",
+  "crates/plurxd/src/hdr10plus_rolling_tests.rs",
   "crates/plurx-core/src/fmp4/dvh1.rs",
   "crates/plurx-core/src/fmp4/dvh1_tests.rs",
   "crates/plurx-core/src/fmp4/track_projection.rs",
@@ -1722,7 +1738,7 @@ depends_on = ["server.api", "api.contract", "identity.access", "metadata.enrichm
 id = "android.client"
 title = "Native Android and Google TV clients"
 contract = "The Android clients preserve API models, TV focus, preferences, and Media3 playback policy."
-paths = ["clients/android/**", "scripts/android-profile-report", "tests/contracts/android-release-profile-evidence.schema.json"]
+paths = ["clients/android/**", "scripts/android-profile-report", "scripts/android-tv-feature-gate", "tests/contracts/android-release-profile-evidence.schema.json"]
 checks = ["android-jvm", "android-device", "player-input-fence", "playback-surface-fence", "operations-contract"]
 depends_on = ["server.api", "api.contract", "identity.access", "metadata.enrichment", "playback.pipeline", "offline.viewing"]
 
@@ -1735,6 +1751,7 @@ paths = [
   ".dockerignore",
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   "Dockerfile",
   "Dockerfile.pi",
   "Dockerfile.store-shard",
@@ -1856,6 +1873,7 @@ contract = "Every governed source file maps to a named point, every point maps t
 paths = [
   ".github/actions/**",
   ".github/workflows/**",
+  ".forgejo/workflows/**",
   ".gitignore",
   ".gitattributes",
   ".ignore",

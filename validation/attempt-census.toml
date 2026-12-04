@@ -88,8 +88,6 @@ version = 1
 "retainManualQualityFailure::manualQualityRetention.retained?.viewerEpoch == viewerActionEpoch" = 1
 "retainManualQualityFailure::seekState.generation == retained.seekGeneration" = 1
 "retryNativeSubtitleAfterReadiness::self.viewerActionEpoch == actionEpoch" = 2
-"selectAudio::actionEpoch == viewerActionEpoch" = 1
-"selectAudio::destination.generation == seekState.generation" = 1
 "selectOriginalQuality::actionEpoch == viewerActionEpoch" = 1
 "selectQuality::actionEpoch == viewerActionEpoch" = 1
 # Saved-caption handoff compares the action that began with the live viewer
@@ -131,6 +129,10 @@ seekPreparationDestination = { function = "ownsSeekPreparation", scopes = ["view
 blackFrameDecodeFailure = { function = "queueBlackFrameRecovery", scopes = ["lifecycle", "viewerAction"] }
 stallRecovery = { function = "retrySameDeliveryAfterStall", scopes = ["open", "viewerAction"] }
 itemFailureLadder = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
+startupSurfaceFrame = { function = "sampleStartupSurfaceFrame", scopes = ["open", "viewerAction"] }
+displaySwitchObservation = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
+displaySwitchRetry = { function = "recoverDolbyVisionAfterDisplaySwitch", scopes = ["open", "viewerAction"] }
+displaySwitchFallback = { function = "handleItemFailure", scopes = ["open", "viewerAction"] }
 # Exact original pre/post-ACK continuations; each case remains single-use.
 # No epoch scope changes, handwritten allowance growth or renewed capture.
 blackFrameDecoderAcknowledgement = { function = "handleBlackFrameDecodeFailure", scopes = ["lifecycle", "viewerAction"] }
@@ -161,6 +163,11 @@ autoQualityOffer = { function = "tickDisplayAwareAuto", scopes = ["lifecycle", "
 preparedPipelineRollback = { function = "commitPreparedSuccessor", scopes = ["lifecycle", "open", "seek"] }
 preparedCommit = { function = "preparedCommitStillOwned", scopes = ["viewerAction"] }
 retainedQualityRestart = { function = "applyRetainedQualityWithRestart", scopes = ["viewerAction"] }
+
+# Soundtrack continuations retain confirmed item, session and credential ownership.
+splitAudioSelectionOwner = { function = "selectAudio", scopes = ["viewerAction"] }
+splitAudioSelectionCompletion = { function = "selectAudio", scopes = ["viewerAction"] }
+audioReopenAfterControl = { function = "reopenWithAudio", scopes = ["viewerAction", "seek"] }
 
 # Caption continuations retain their original viewer-action-only comparisons;
 # lifecycle, item and presentation predicates remain at each call site.

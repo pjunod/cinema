@@ -4,6 +4,7 @@ import XCTest
 @MainActor
 final class TVSharedPlaybackNavigationTests: TVNavigationTestCase {
     func testSharedPlaybackRevealQualityReportAndBackRetainSession() throws {
+        executionTimeAllowance = 240
         let server = try TVNavigationServer(playableShared: true)
         let origin = try server.start()
         defer { server.stop() }

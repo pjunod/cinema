@@ -274,6 +274,40 @@ pub(super) async fn with_current_processing_header(
                 }
             }
         }
+        if let Some(mut status) =
+            super::processed_upgrade::enhancement_status(&route.session_id, &route.incarnation_id)
+        {
+            // The scan's job is named for the player's View job; one keyed
+            // read, only while the upgrade is waiting on it.
+            if let Some(super::processed_upgrade::EnhancementBlocking::Job {
+                file_id,
+                job_id,
+                source: Some((source_size, source_mtime)),
+                ..
+            }) = status.blocking.as_mut()
+            {
+                *job_id = state
+                    .store
+                    .active_file_job(
+                        plurx_core::store::background_jobs::JobKind::DvTitleScan,
+                        *file_id,
+                        *source_size,
+                        *source_mtime,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|job| job.id);
+            }
+            if let Some(header) = status
+                .owner_header()
+                .and_then(|bytes| axum::http::HeaderValue::from_str(&bytes).ok())
+            {
+                response
+                    .headers_mut()
+                    .insert(ENHANCEMENT_STATUS_HEADER, header);
+            }
+        }
         if let Some(report) =
             current_dv_report(state, &route.session_id, &route.incarnation_id).await
         {
@@ -301,6 +335,8 @@ pub(super) async fn with_current_processing_header(
 
 /// The owner-to-ingress relay of a processed delivery's Playback info rows.
 const DV_ROWS_HEADER: &str = "x-plurx-dv-rows";
+
+use super::processed_upgrade::ENHANCEMENT_STATUS_HEADER;
 
 /// This node's current processing report for the session, with the Playback
 /// info rows that describe it attached for the client response. The rows are
@@ -367,7 +403,8 @@ pub(super) async fn public_control_processing(mut response: Response) -> Respons
     let header = response.headers_mut().remove("x-plurx-dv-processing");
     let rows = response.headers_mut().remove(DV_ROWS_HEADER);
     let skip = response.headers_mut().remove("x-plurx-processing-skip");
-    if header.is_none() && skip.is_none() {
+    let status = response.headers_mut().remove(ENHANCEMENT_STATUS_HEADER);
+    if header.is_none() && skip.is_none() && status.is_none() {
         return response;
     }
     if response.status() != StatusCode::OK {
@@ -438,6 +475,21 @@ pub(super) async fn public_control_processing(mut response: Response) -> Respons
             object.insert(
                 "processing_skip".into(),
                 serde_json::to_value(report).expect("bounded skip report"),
+            );
+        }
+    }
+    if let Some(status) = status.as_ref().and_then(|header| {
+        generation.as_deref().and_then(|generation| {
+            super::processed_upgrade::EnhancementStatus::from_owner_wire(
+                header.as_bytes(),
+                generation,
+            )
+        })
+    }) {
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                "enhancement_status".into(),
+                serde_json::to_value(status).expect("bounded enhancement status"),
             );
         }
     }
@@ -784,6 +836,55 @@ mod processing_skip_wire_tests {
             assert_eq!(value.get("processing_skip").is_some(), accepted);
             if accepted {
                 assert_eq!(value["processing_skip"]["reason"], reason);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn public_enhancement_status_requires_current_generation_and_a_known_stage() {
+        use super::super::processed_upgrade::{EnhancementBlocking, EnhancementStatus};
+        let generation = "00000000-0000-0000-0000-000000000002";
+        let qualifying = |owner: &str, stage: &str, job_id: Option<&str>| EnhancementStatus {
+            generation: owner.to_owned(),
+            stage: stage.to_owned(),
+            reason_code: Some("qualification_pending".into()),
+            reason: Some("waiting for this title’s quality measurement".into()),
+            blocking: Some(EnhancementBlocking::Job {
+                kind: "dv_title_scan".into(),
+                file_id: 7,
+                job_id: job_id.map(str::to_owned),
+                source: None,
+            }),
+        };
+        let job = "0b7b2c5e-1f1a-4c3e-9a8f-6f1d2e3c4b5a";
+        for (status, accepted) in [
+            (qualifying(generation, "qualifying", Some(job)), true),
+            (qualifying(generation, "qualifying", None), true),
+            (qualifying("old-generation", "qualifying", Some(job)), false),
+            (qualifying(generation, "active", Some(job)), false),
+            (qualifying(generation, "qualifying", Some("bad id;")), false),
+        ] {
+            let mut response = Json(serde_json::json!({"generation":generation})).into_response();
+            response.headers_mut().insert(
+                ENHANCEMENT_STATUS_HEADER,
+                axum::http::HeaderValue::from_str(&status.owner_header().expect("bounded header"))
+                    .expect("ASCII header"),
+            );
+            let response = public_control_processing(response).await;
+            assert!(!response.headers().contains_key(ENHANCEMENT_STATUS_HEADER));
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .expect("public body");
+            let value: serde_json::Value = serde_json::from_slice(&bytes).expect("public JSON");
+            assert_eq!(
+                value.get("enhancement_status").is_some(),
+                accepted,
+                "{value}"
+            );
+            if accepted {
+                assert_eq!(value["enhancement_status"]["stage"], "qualifying");
+                assert_eq!(value["enhancement_status"]["blocking"]["type"], "job");
+                assert_eq!(value["enhancement_status"]["blocking"]["file_id"], 7);
             }
         }
     }
@@ -3218,6 +3319,35 @@ async fn candidate_snapshot_current(
     })
 }
 
+pub(super) fn processed_candidate_transition(
+    predecessor: &RemoteStartRequest,
+    successor: &RemoteStartRequest,
+    effective: &crate::playback_control::EffectiveSelection,
+    profile: Option<u8>,
+    enhancement: Option<&plurx_core::playback::enhancement::PlaybackEnhancement>,
+) -> Option<Box<crate::playback_control::ProcessedCandidateTransition>> {
+    let incumbent = &predecessor.candidate_catalog.as_ref()?.candidate;
+    let replacement = &successor.candidate_catalog.as_ref()?.candidate;
+    if !predecessor.request.automatic
+        || predecessor.candidate_id != Some(incumbent.id)
+        || !incumbent.identity_matches()
+        || incumbent.processed_dv
+        || incumbent.target_height != replacement.target_height
+        || predecessor.request.file_id != successor.request.file_id
+        || predecessor.source_size != successor.source_size
+        || predecessor.source_mtime != successor.source_mtime
+    {
+        return None;
+    }
+    let transition = crate::playback_control::ProcessedCandidateTransition {
+        predecessor_candidate_id: incumbent.id,
+        successor_candidate: replacement.clone(),
+    };
+    transition
+        .matches_delivery(effective, profile, enhancement)
+        .then(|| Box::new(transition))
+}
+
 async fn staged_successor_action(
     state: &AppState,
     predecessor: &MediaSessionRoute,
@@ -3252,8 +3382,10 @@ async fn staged_successor_action(
                 "staged playback generation has no media-session route"
             );
         })?;
+    let active = super::preparation::active_preparation(&successor.incarnation_id);
     let remote_fel = successor.owner_node_id != state.node_id
-        && super::preparation::active_preparation(&successor.incarnation_id)
+        && active
+            .as_ref()
             .is_some_and(|stage| stage.matches_deferred_fel_stage(&successor));
     if successor.incarnation_id != staged.staged_incarnation_id
         || successor.principal != predecessor.principal
@@ -3322,6 +3454,30 @@ async fn staged_successor_action(
         )
         .await
     };
+    let effective_selection = crate::playback_control::EffectiveSelection::from_recipe(
+        &recipe,
+        start.height,
+        start.delivered_dynamic_range,
+    )
+    .started_as(&start.playlist_url);
+    let processed_transition = active
+        .filter(|stage| {
+            stage.matches_verified_fel_upgrade(&successor)
+                && stage.preparation.expected_predecessor_incarnation_id
+                    == predecessor.incarnation_id
+                && stage.preparation.expected_predecessor_owner_node_id == predecessor.owner_node_id
+                && stage.preparation.expected_predecessor_owner_epoch == predecessor.owner_epoch
+        })
+        .and_then(|_| serde_json::from_str::<RemoteStartRequest>(&predecessor.recipe_json).ok())
+        .and_then(|predecessor| {
+            processed_candidate_transition(
+                &predecessor,
+                &recipe,
+                &effective_selection,
+                start.delivered_dolby_vision_profile,
+                enhancement.as_ref(),
+            )
+        });
     let prepared = crate::playback_control::PreparedSuccessorAction {
         staged_incarnation_id: staged.staged_incarnation_id,
         deadline_ms: staged.deadline_ms,
@@ -3329,14 +3485,10 @@ async fn staged_successor_action(
         playlist_url: start.playlist_url.clone(),
         control: start.control.map(Box::new),
         media_origin_ms: successor.media_origin_ms,
-        effective_selection: crate::playback_control::EffectiveSelection::from_recipe(
-            &recipe,
-            start.height,
-            start.delivered_dynamic_range,
-        )
-        .started_as(&start.playlist_url),
+        effective_selection,
         enhancement,
         delivered_dolby_vision_profile: start.delivered_dolby_vision_profile,
+        processed_transition,
     };
     if !crate::playback_control::prepared_payload_is_valid(
         None,

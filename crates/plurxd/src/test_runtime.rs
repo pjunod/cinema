@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use anyhow::Context;
 use plurx_core::adaptive_resources::runtime::NodeResourceRuntime;
 
 use crate::playback_cache::PlaybackCacheBudget;
@@ -33,10 +34,22 @@ impl RealRuntime {
         let mut selected = crate::sharing_fixture_clock::select_applied_singleton(&config)
             .await
             .expect("actual selected local voter");
-        let runtime = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+        let custody = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
             .await
-            .expect("production custody startup")
-            .expect("custody runtime");
+            .and_then(|runtime| runtime.context("custody runtime unavailable"));
+        let runtime = match custody {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                // The fixture does not exist yet. Drain the selected voter
+                // before releasing its daemon lock and removing the directory.
+                if let Err(shutdown_error) = selected.shutdown().await {
+                    panic!(
+                        "production custody startup: {error:#}. Selected voter shutdown: {shutdown_error}"
+                    );
+                }
+                panic!("production custody startup: {error:#}");
+            }
+        };
         Self {
             runtime,
             playback_budgets: Mutex::default(),

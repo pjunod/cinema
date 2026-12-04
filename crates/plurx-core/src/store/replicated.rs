@@ -327,6 +327,13 @@ pub const SQLITE_TRANSACTION_SITES: &[SqliteTransactionSite] = &[
         shape: TransactionShape::BatchWrite,
     },
     SqliteTransactionSite {
+        module: "background_jobs.rs",
+        method: "install_enhancement_admin_priority_schema",
+        is_async: false,
+        mechanism: TransactionMechanism::RusqliteTransaction,
+        shape: TransactionShape::ReadBranchWrite,
+    },
+    SqliteTransactionSite {
         module: "live_tv_resource.rs",
         method: "commit_ledger",
         is_async: true,
@@ -1492,6 +1499,15 @@ mod tests {
             .unwrap_or_else(|| panic!("unregistered SQLite module {module}"))
     }
 
+    fn without_visibility(line: &str) -> &str {
+        if let Some(declaration) = line.strip_prefix("pub ") {
+            return declaration;
+        }
+        line.strip_prefix("pub(")
+            .and_then(|restricted| restricted.split_once(") "))
+            .map_or(line, |(_, declaration)| declaration)
+    }
+
     fn method_source(site: &SqliteTransactionSite) -> &'static str {
         let source = source_for(site.module);
         let keyword = if site.is_async { "async fn" } else { "fn" };
@@ -1499,12 +1515,12 @@ mod tests {
         let start = source
             .match_indices(&declaration)
             .find_map(|(start, _)| {
-                (source[..start]
+                let prefix = source[..start]
                     .rsplit('\n')
                     .next()
                     .unwrap_or_default()
-                    .trim()
-                    .is_empty()
+                    .trim_start();
+                (without_visibility(prefix).trim().is_empty()
                     && matches!(
                         source.as_bytes().get(start + declaration.len()),
                         Some(b'(' | b'<')
@@ -1520,11 +1536,14 @@ mod tests {
         let tail = &source[start + declaration.len()..];
         // Classify the actual boundary owner, including the shared free
         // activation/renewal helpers, rather than their delegating methods.
-        let end = ["\n    async fn ", "\n    fn ", "\nasync fn ", "\nfn "]
-            .map(|declaration| tail.find(declaration))
-            .into_iter()
-            .flatten()
-            .min()
+        let end = tail
+            .match_indices('\n')
+            .map(|(newline, _)| newline + 1)
+            .find(|next| {
+                let line = tail[*next..].lines().next().unwrap_or_default();
+                let declaration = without_visibility(line.strip_prefix("    ").unwrap_or(line));
+                declaration.starts_with("fn ") || declaration.starts_with("async fn ")
+            })
             .map_or(source.len(), |offset| start + declaration.len() + offset);
         &source[start..end]
     }
@@ -1678,7 +1697,8 @@ mod tests {
         // Curation adds three: tag merge, bulk membership, suggestion rejections.
         // Adaptive resources add three: the attempt authority's read snapshot
         // and statement batch, and the guarded resource-capacity update.
-        assert_eq!(methods.len(), 123);
+        // Enhancement admin priority adds one atomic catalogue check and install.
+        assert_eq!(methods.len(), 124);
     }
 
     mod source_inventory {

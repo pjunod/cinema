@@ -464,15 +464,11 @@ pub struct LedgerSnapshot {
 
 /// A rootless role, such as a direct read domain or source, whose memory is
 /// a known bound and which runs no process. Its bytes stay charged in `used`
-/// and checked against capacity, but it has no native peak, so an unknown
-/// producer peak need not serialize against it. Finalization support's
-/// cohort rule still counts it.
+/// and checked against capacity, but it has no native peak, so neither an
+/// unknown producer peak nor finalization support's unknown cohort need
+/// serialize against it.
 fn processless_known(memory: MemoryClaim, task: TaskClaim) -> bool {
-    memory
-        == (MemoryClaim::KnownBounded {
-            active_producer: true,
-        })
-        && task == TaskClaim::NoProducer
+    task == TaskClaim::NoProducer && memory.is_processless_known(0)
 }
 
 /// A producer admitted with its domain's enforced memory and task ceilings.
@@ -514,18 +510,14 @@ impl State {
         &self,
         additional: &[(MemoryClaim, TaskClaim)],
     ) -> Result<(), AdmissionRefusal> {
-        let mut active = 0usize;
         let mut with_process = 0usize;
         let mut unknown = false;
         let mut uncontained = false;
         for (memory, task) in self.producer_claims_with(additional) {
-            if !memory.is_active_producer() {
+            if !memory.is_active_producer() || processless_known(memory, task) {
                 continue;
             }
-            active += 1;
-            if !processless_known(memory, task) {
-                with_process += 1;
-            }
+            with_process += 1;
             unknown |= memory == MemoryClaim::UnknownProducerPeak;
             uncontained |= !contained_claims(memory, task);
         }
@@ -534,9 +526,9 @@ impl State {
         if with_process > 1 && unknown {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
-        // Support's unknown cohort still counts zero-root direct-I/O roles,
-        // as its installation does.
-        if active > 1 && self.support.is_some() && uncontained {
+        // Support's unknown cohort is the same: its installation counts only
+        // producers with a process, and so does this rule.
+        if with_process > 1 && self.support.is_some() && uncontained {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
         Ok(())
@@ -999,9 +991,16 @@ impl ResourceLedger {
         }
         let defaults = vec![MemoryClaim::default(); missing.len()];
         let claims = claims.unwrap_or(&defaults);
-        let fixed_planning_pair = claims.len() == 2
-            && claims[0] == MemoryClaim::UnknownProducerPeak
-            && claims[1] == MemoryClaim::PlanningMetadata
+        let fixed_planning_pair = claims
+            == [
+                MemoryClaim::UnknownProducerPeak,
+                MemoryClaim::PlanningMetadata,
+            ]
+            && matches!(roles, [
+                (Some((producer_family, FamilyRole::Video)), producer, None),
+                (Some((metadata_family, FamilyRole::Companion)), metadata, None),
+            ] if producer_family == metadata_family && !producer.trial && !metadata.trial
+                && matches!(producer.resources, Metric::Known(resource) if resource.processes > 0))
             && matches!(missing[1].1.resources, Metric::Known(resource)
                 if resource.processes == 0
                     && resource.cpu_ns_per_second == 0

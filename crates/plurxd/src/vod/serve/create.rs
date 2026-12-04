@@ -1631,32 +1631,54 @@ impl VodServe {
         } else {
             (video, None)
         };
-        let identity = match prepared.encoding.as_ref() {
-            Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
-            None => crate::fragindex::identity_for(file, video),
-        };
         let issued_video = match (prepared.encoding.is_none(), req.vod_copy_layout.as_ref()) {
             (true, Some(VodCopyLayout::SplitV1 { video, .. })) => Some(video),
             _ => None,
         };
         let issued_index = issued_video.and_then(|video| video.index_key.as_deref());
+        let video = if prepared.encoding.is_none()
+            && crate::hdr10plus_copy_serving::wants_generated(req)
+            && issued_split_allows_generated_video(
+                issued_video,
+                file,
+                video,
+                prepared
+                    .split_soundtracks
+                    .first()
+                    .map(|(_, soundtrack)| soundtrack.source_object_version.as_str()),
+            ) {
+            generated_copy_video(self.shared.store.as_ref(), file, video, true).await
+        } else {
+            video
+        };
+        let identity = match prepared.encoding.as_ref() {
+            Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
+            None => crate::fragindex::identity_for(file, video),
+        };
         let issued_v3 = issued_index.filter(|key| key.starts_with("copy-index-v3:"));
         let cluster_cache_enabled = prepared.encoding.is_none()
+            && video.hdr10plus_generated().is_none()
             && issued_video.map_or(settings.index_cluster_cache, |_| issued_index.is_some());
         // Fresh sessions prefer the best available index. Recovery picks the
         // index generation that owns the already-issued video and audio cuts.
-        let (copy_index, own_source) =
-            if prepared.encoding.is_none() && (issued_video.is_none() || issued_v3.is_some()) {
-                match self
-                    .try_copy_index_v3_matching(file, video, purpose, issued_v3)
-                    .await?
-                {
-                    Some(found) => (found.index, Some(found.own)),
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
+        // A copy carrying generated HDR10+ is served only from its own local
+        // index (`generated_copy_video`): the shared v3 and cluster indexes
+        // are built by writers that cannot apply its rewrite.
+        let generated = video.hdr10plus_generated().is_some();
+        let (copy_index, own_source) = if !generated
+            && prepared.encoding.is_none()
+            && (issued_video.is_none() || issued_v3.is_some())
+        {
+            match self
+                .try_copy_index_v3_matching(file, video, purpose, issued_v3)
+                .await?
+            {
+                Some(found) => (found.index, Some(found.own)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         if issued_v3.is_some() && copy_index.is_none() {
             return Err(crate::transcode::vod_refusal_error(
                 "vod_family_invalid",
@@ -1680,6 +1702,9 @@ impl VodServe {
         let copy_index_init_contract = copy_index
             .as_ref()
             .map(|found| found.init_contract_sha256.clone());
+        let split_video_index_artifact = copy_index
+            .as_ref()
+            .map(|found| Arc::new(found.artifact.clone()));
         let cluster_index = if let Some(found) = copy_index {
             Ok(Some((
                 found.index,
@@ -1963,6 +1988,7 @@ impl VodServe {
             source_object_version,
             cluster_cache_key,
             copy_index_init_contract,
+            split_video_index_artifact,
             encoding: prepared.encoding.take(),
         };
         Ok(PreparedVodRecipe {
@@ -2031,12 +2057,16 @@ impl VodServe {
             .map(|encoding| encoding.resources())
             .collect::<Vec<_>>();
         if split
-            && estimates
+            && (encodings.iter().any(|encoding| {
+                encoding
+                    .unadmittable_software_floor(software_budget)
+                    .is_some()
+            }) || estimates
                 .iter()
                 .try_fold(0_usize, |sum, estimate| {
                     sum.checked_add(estimate.cpu_threads)
                 })
-                .is_none_or(|threads| threads > software_budget)
+                .is_none_or(|threads| threads > software_budget))
         {
             return Err(refuse());
         }
@@ -2582,7 +2612,24 @@ impl VodServe {
         // resolving its own identity and storage.
         let mut split_renditions = Vec::with_capacity(prepared.split_soundtracks.len());
         for (request, mut soundtrack) in std::mem::take(&mut prepared.split_soundtracks) {
-            if current_split {
+            #[cfg(unix)]
+            let prepared_truehd = if current_split {
+                self.attach_prepared_truehd_soundtrack(
+                    req,
+                    &request,
+                    file,
+                    &rendition,
+                    &mut soundtrack,
+                    split_deadline,
+                )
+                .await
+                .map_err(|error| refuse_split(&error))?
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let prepared_truehd = false;
+            if current_split && !prepared_truehd {
                 let duration_ms = file.duration_ms.unwrap_or_default();
                 let aligned = Arc::get_mut(&mut soundtrack).and_then(|encoding| {
                     let grid = encoding.grid;
@@ -2706,12 +2753,11 @@ impl VodServe {
             let unreserved = |child: &Arc<Rendition>| {
                 deferred(child)
                     || split
-                        && child.recipe.encoding.as_ref().is_none_or(|encoding| {
-                            encoding
-                                .shared_audio
-                                .as_ref()
-                                .is_some_and(|audio| audio.is_source_copy())
-                        })
+                        && child
+                            .recipe
+                            .encoding
+                            .as_ref()
+                            .is_none_or(|encoding| encoding.is_source_copy())
             };
             let admitted = media
                 .iter()
@@ -2803,13 +2849,13 @@ impl VodServe {
         let vod_copy_layout = if current_split && split {
             let mut soundtracks = Vec::with_capacity(split_renditions.len());
             for child in &split_renditions {
-                let (Some(source_index), Some(audio)) = (
+                let (Some(source_index), Some(encoding)) = (
                     child.recipe.audio_index,
                     child
                         .recipe
                         .encoding
                         .as_ref()
-                        .and_then(|encoding| encoding.shared_audio.as_ref()),
+                        .filter(|encoding| encoding.shared_audio.is_some()),
                 ) else {
                     return Err(refuse_split("soundtrack identity is incomplete"));
                 };
@@ -2825,7 +2871,14 @@ impl VodServe {
                     source_index,
                     rendition_id: child.key.clone(),
                     init_id,
-                    source_copy: audio.is_source_copy(),
+                    source_copy: encoding.is_source_copy(),
+                    #[cfg(unix)]
+                    prepared_truehd: encoding
+                        .prepared_truehd
+                        .as_ref()
+                        .map(|prepared| prepared.witness.clone()),
+                    #[cfg(not(unix))]
+                    prepared_truehd: None,
                 });
             }
             soundtracks.sort_unstable_by_key(|track| track.source_index);
@@ -3547,6 +3600,18 @@ impl ReservedSourceVodRendition {
             .ok_or_else(|| "Source attachment has already committed".to_owned())?;
         Ok(SourcePendingStartInfo {
             info: crate::transcode::StartInfo {
+                hdr10plus_carried: self
+                    .rendition
+                    .recipe
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|encoding| encoding.hdr10plus.is_some()),
+                hdr10plus_generated: self
+                    .rendition
+                    .recipe
+                    .encoding
+                    .as_ref()
+                    .is_some_and(|encoding| encoding.hdr10plus_generated.is_some()),
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
                 processed_dv_profile: self
@@ -4438,11 +4503,23 @@ impl VodServe {
         } else {
             (video, None)
         };
+        let video = if prepared.encoding.is_none() {
+            generated_copy_video(
+                self.shared.store.as_ref(),
+                file,
+                video,
+                crate::hdr10plus_copy_serving::wants_generated(prepared.request),
+            )
+            .await
+        } else {
+            video
+        };
         let identity = match prepared.encoding.as_ref() {
             Some(encoding) => encoding.identity(file, duration_ms as f64 / 1_000.0),
             None => crate::fragindex::identity_for(file, video),
         };
         let cluster_cache_enabled = prepared.encoding.is_none()
+            && video.hdr10plus_generated().is_none()
             && self
                 .shared
                 .store
@@ -4457,7 +4534,7 @@ impl VodServe {
                 });
         // The origin's published v3 copy index serves a Source rendition too:
         // reading it queues nothing and joins no local viewer interest.
-        let copy_index = if prepared.encoding.is_none() {
+        let copy_index = if prepared.encoding.is_none() && video.hdr10plus_generated().is_none() {
             self.try_copy_index_v3(file, video, AttachmentPurpose::Playback)
                 .await?
                 .and_then(|found| found.index)
@@ -4711,6 +4788,7 @@ impl VodServe {
             source_object_version,
             cluster_cache_key,
             copy_index_init_contract,
+            split_video_index_artifact: None,
             encoding: prepared.encoding,
         };
         let canonical_key = source_binding.map_or_else(
@@ -4933,6 +5011,62 @@ impl VodServe {
                 Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
         }
         self.maintain().await;
+    }
+}
+
+pub(super) fn issued_split_allows_generated_video(
+    issued: Option<&VodSplitVideoIdentity>,
+    file: &MediaFile,
+    plain_video: CopyVideoOptions,
+    source_object_version: Option<&str>,
+) -> bool {
+    let Some(issued) = issued else {
+        return true;
+    };
+    // A shared index can only describe plain video. For a local index,
+    // preserve the issued plain rendition even if a carrying index is now
+    // ready. Recovery still checks the selected rendition's exact identity.
+    let Some(source_object_version) = source_object_version.filter(|_| issued.index_key.is_none())
+    else {
+        return false;
+    };
+    split_copy_rendition_key(
+        file,
+        plain_video,
+        &crate::fragindex::identity_for(file, plain_video),
+        Some(source_object_version),
+        None,
+    ) != issued.rendition_id
+}
+
+/// A stripped copy carrying the title's current generated HDR10+, when its
+/// own index is already built on this node; otherwise the plain strip copy,
+/// so a session never waits on the carrying index (the indexer builds it in
+/// the background, `hdr10plus_copy_serving::index_digest`).
+async fn generated_copy_video(
+    store: &dyn plurx_core::store::Store,
+    file: &plurx_core::domain::MediaFile,
+    video: plurx_core::transcode::CopyVideoOptions,
+    wanted: bool,
+) -> plurx_core::transcode::CopyVideoOptions {
+    let carrying = match crate::hdr10plus_copy_serving::rendition_generated(
+        store, file, video, wanted,
+    )
+    .await
+    {
+        Ok((carrying, Some(_))) => carrying,
+        Ok(_) => return video.with_hdr10plus_generated(None),
+        Err(error) => {
+            tracing::warn!(target: "plurxd::vodserve", %error, file_id = file.id, "resolving the generated HDR10+ copy");
+            return video.with_hdr10plus_generated(None);
+        }
+    };
+    match store
+        .fragment_index(file.id, &crate::fragindex::identity_for(file, carrying))
+        .await
+    {
+        Ok(Some(_)) => carrying,
+        _ => video.with_hdr10plus_generated(None),
     }
 }
 

@@ -321,6 +321,7 @@ async fn original_probe_task(
             cache,
             catalog,
             selected_stream,
+            purpose,
             work,
             ..
         } = input.request;
@@ -331,6 +332,7 @@ async fn original_probe_task(
             cache,
             catalog,
             selected_stream,
+            purpose,
             work,
             input.deadline,
             input.version_close,

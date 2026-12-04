@@ -422,8 +422,17 @@ impl SourceViewerActor {
                                 preserve_dolby_vision,
                                 convert_dolby_vision,
                                 dual_layer_as_copied,
+                                hdr10plus_generated: false,
                             },
                             probe.as_deref(),
+                        );
+                        let codecs = super::super::ladder::audio_delivery_hls_codecs(
+                            codecs,
+                            backing
+                                .request
+                                .audio_delivery
+                                .as_ref()
+                                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
                         );
                         let context = HlsContext {
                             codec_facts: Some(super::super::response::FrozenHlsCodecFacts::audio(
@@ -575,7 +584,22 @@ impl SourceViewerActor {
     }
 }
 
+/// Records why a start stage refused, for the one "Source producer startup
+/// failed" line, and answers with the refusal's class.
+fn refused_because<E: std::fmt::Display>(
+    reason: &mut Option<String>,
+    class: SourceWorkerError,
+) -> impl FnOnce(E) -> SourceWorkerError + '_ {
+    move |error| {
+        *reason = Some(error.to_string());
+        class
+    }
+}
+
 impl TranscodeManager {
+    // `stage` and `reason` are the caller's one startup-failure record, kept
+    // as two out-parameters so the owner's many stage assignments stay plain.
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_source_growing(
         &self,
         owner: &Arc<SourceViewerInner>,
@@ -584,6 +608,7 @@ impl TranscodeManager {
         session_id: String,
         deadline: Instant,
         stage: &mut &'static str,
+        reason: &mut Option<String>,
     ) -> Result<Arc<SourceGrowingBacking>, SourceWorkerError> {
         use crate::copyrange::{
             run_source_census, spawn_source_generation, CopyGenerationOwner, CopyRangeFiles,
@@ -597,6 +622,7 @@ impl TranscodeManager {
             ..
         } = prepared.request().kind
         else {
+            *reason = Some("the prepared playback is not a copy".to_owned());
             return Err(SourceWorkerError::Unsupported);
         };
         *stage = "growing.preparation_authority";
@@ -610,18 +636,19 @@ impl TranscodeManager {
             prepared.file(),
         ))
         .await
-        .map_err(|_| SourceWorkerError::Unresolved)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unresolved))?;
         *stage = "growing.probe_evidence";
         let probe = self
             .store
             .source_index_probe_evidence(&authority)
             .await
-            .map_err(|_| SourceWorkerError::Unresolved)?;
+            .map_err(refused_because(reason, SourceWorkerError::Unresolved))?;
         if probe
             .as_ref()
             .is_some_and(|probe| probe.len() > 1024 * 1024)
         {
             *stage = "growing.probe_bound";
+            *reason = Some("the stored probe exceeds 1 MiB".to_owned());
             return Err(SourceWorkerError::Unsupported);
         }
         // The master presents the same probe this copy was planned from.
@@ -637,6 +664,35 @@ impl TranscodeManager {
             preserve_dolby_vision,
             convert_dolby_vision,
         );
+        // Generated HDR10+ for a stripped copy whose viewer reported no peak:
+        // the recipe names the scan, so this range is never the plain copy's.
+        *stage = "growing.hdr10plus";
+        let (video, hdr10plus) = if prepared.wants_generated_hdr10plus() {
+            match crate::hdr10plus_copy_serving::rendition_generated(
+                self.store.as_ref(),
+                prepared.file(),
+                video,
+                true,
+            )
+            .await
+            {
+                // The scan must count the source stream's own ticks, or no pair
+                // could be timed: such a scan is never attached.
+                Ok((carrying, Some(generation)))
+                    if source_video_time_base(probe.as_deref()) == Some(generation.time_base) =>
+                {
+                    (carrying, Some(generation))
+                }
+                Ok(_) => (video.with_hdr10plus_generated(None), None),
+                Err(error) => {
+                    tracing::warn!(target: "plurxd::hdr10plus", %error,
+                        "reading the generated HDR10+ scan for a Source copy");
+                    (video.with_hdr10plus_generated(None), None)
+                }
+            }
+        } else {
+            (video, None)
+        };
         // The copy's memory is admitted first, before it takes a copy slot or
         // reads its head: a start waiting for memory holds nothing another
         // copy needs and discards no work. A node whose copies hold their
@@ -678,10 +734,16 @@ impl TranscodeManager {
         let owners = Arc::new(SourceRenditionOwners::default());
         let source_owner = owners
             .attach(&owner.assignment)
-            .map_err(|_| SourceWorkerError::Unavailable)?;
+            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         owners
             .arm_initial_permit(&source_owner, permit, &self.admissions, &owner.gate)
-            .map_err(|_| SourceWorkerError::Unavailable)?;
+            .map_err(|_unarmed_permit| {
+                *reason = Some(
+                    "the initial copy permit is already armed or its owner is not attached"
+                        .to_owned(),
+                );
+                SourceWorkerError::Unavailable
+            })?;
         let preparing = Arc::new(SourceGrowingPreparation {
             owners: Arc::clone(&owners),
             source_owner: Arc::clone(&source_owner),
@@ -699,7 +761,7 @@ impl TranscodeManager {
         *stage = "growing.playback_fence";
         let source = crate::fragment_index_cluster::open_source_playback_fence(&file, None)
             .await
-            .map_err(|_| SourceWorkerError::Unavailable)?;
+            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         *stage = "growing.source_request";
         let request = self
             .foreground_source_request(
@@ -708,20 +770,25 @@ impl TranscodeManager {
                 owner.assignment.binding().incarnation_id(),
                 plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Rolling,
             )
-            .ok_or(SourceWorkerError::Unavailable)?;
+            .ok_or_else(|| {
+                *reason = Some("no foreground Source request for this file".to_owned());
+                SourceWorkerError::Unavailable
+            })?;
         *stage = "growing.head_dispatch";
         // The stage alone cannot tell a dispatch capacity refusal from an
         // authority that could not be proven current; each names its reason.
         let at = *stage;
-        let dispatch = owners.begin_generation().map_err(|reason| {
-            tracing::warn!(target: "plurxd::transcode", stage = at, reason, "Source producer dispatch refused");
+        let dispatch = owners.begin_generation().map_err(|refusal| {
+            tracing::warn!(target: "plurxd::transcode", stage = at, reason = refusal, "Source producer dispatch refused");
+            *reason = Some(refusal.to_owned());
             SourceWorkerError::Unavailable
         })?;
         let permission = dispatch
             .authorize_preparing_before_spawn()
             .await
-            .map_err(|reason| {
-                tracing::warn!(target: "plurxd::transcode", stage = at, reason = %reason, "Source producer authority refused");
+            .map_err(|refusal| {
+                tracing::warn!(target: "plurxd::transcode", stage = at, reason = %refusal, "Source producer authority refused");
+                *reason = Some(refusal.to_string());
                 SourceWorkerError::Unavailable
             })?;
         *stage = "growing.head_input";
@@ -730,11 +797,11 @@ impl TranscodeManager {
             source
                 .reopen(&file)
                 .await
-                .map_err(|_| SourceWorkerError::Unavailable)?,
+                .map_err(refused_because(reason, SourceWorkerError::Unavailable))?,
             "source-copy-head",
         )
         .await
-        .map_err(|_| SourceWorkerError::Unavailable)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         *stage = "growing.copy_head_census";
         let census = Arc::new(
             run_source_census(
@@ -755,17 +822,25 @@ impl TranscodeManager {
             .await
             .map_err(|error| {
                 tracing::warn!(target: "plurxd::transcode", reason = %error, "Source copy head refused");
-                SourceWorkerError::copy_failure(&error)
+                let class = SourceWorkerError::copy_failure(&error);
+                *reason = Some(error.to_string());
+                class
             })?,
         );
         *stage = "growing.copy_head_clock";
         if census.format_start.is_none() {
+            *reason = Some("the copy head's format start is unknown".to_owned());
             return Err(SourceWorkerError::CopyClockUnknown);
         }
         // Every later generation reads this same held object; a census of a
         // different witness cannot establish its clock or normalization.
         if census.source_object_version != source.object_version() {
             *stage = "growing.object_version";
+            *reason = Some(format!(
+                "census object version {}, held object version {}",
+                census.source_object_version,
+                source.object_version()
+            ));
             return Err(SourceWorkerError::RescanRequired);
         }
         *stage = "growing.normalization_contract";
@@ -776,7 +851,7 @@ impl TranscodeManager {
                 &census.raw_canonical_init,
                 &census.raw_canonical_fragment,
             )
-            .map_err(|_| SourceWorkerError::Unsupported)?,
+            .map_err(refused_because(reason, SourceWorkerError::Unsupported))?,
         );
         *stage = "growing.copy_head_begin";
         let head = contract
@@ -784,11 +859,17 @@ impl TranscodeManager {
                 census.raw_canonical_init.clone(),
                 census.raw_av_init.clone(),
             )
-            .map_err(|_| SourceWorkerError::RescanRequired)?;
+            // The head's own init failed normalization: nothing a rescan of
+            // the file reads differently.
+            .map_err(refused_because(reason, SourceWorkerError::Unsupported))?;
         *stage = "growing.copy_head_caps";
         prepared
             .validate_copy_head(head.canonical_init())
-            .map_err(|_| SourceWorkerError::RescanRequired)?;
+            .map_err(|refusal| {
+                let class = SourceWorkerError::from(&refusal);
+                *reason = Some(refusal.to_string());
+                class
+            })?;
         // The cluster's shared catalogue identity: file ids are scoped to it,
         // and every member reports the same value.
         *stage = "growing.catalog_namespace";
@@ -796,7 +877,7 @@ impl TranscodeManager {
             .store
             .instance_id()
             .await
-            .map_err(|_| SourceWorkerError::Unavailable)?;
+            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         let video_identity = crate::fragindex::identity_for(&file, video).argv_fingerprint;
         *stage = "growing.observation_source";
         let observation_source = crate::copy_analysis::source_for_copy(
@@ -806,12 +887,12 @@ impl TranscodeManager {
             source.object_version(),
             owner.assignment.owner_node_id(),
         )
-        .map_err(|_| SourceWorkerError::Unavailable)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         *stage = "growing.observation_root";
-        let observation_root = state
-            .copy_observation_dir
-            .as_ref()
-            .ok_or(SourceWorkerError::Unavailable)?;
+        let observation_root = state.copy_observation_dir.as_ref().ok_or_else(|| {
+            *reason = Some("this node has no copy observation directory".to_owned());
+            SourceWorkerError::Unavailable
+        })?;
         let range_id = uuid::Uuid::new_v4();
         *stage = "growing.range_files";
         let mut files = CopyRangeFiles::create(
@@ -828,7 +909,7 @@ impl TranscodeManager {
             contract.promotion().clone(),
         )
         .await
-        .map_err(|_| SourceWorkerError::Unavailable)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         if let Some(request) = prepared
             .request()
             .split_audio
@@ -847,24 +928,30 @@ impl TranscodeManager {
             file.video_codec.as_deref() == Some("hevc"),
             memory,
         )
-        .map_err(|_| SourceWorkerError::Unsupported)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unsupported))?;
+        let mux = match hdr10plus {
+            Some(generation) => mux.with_hdr10plus(generation),
+            None => mux,
+        };
         *stage = "growing.copy_args";
         let args = recipe
             .args(&file, prepared.request().start_seconds)
-            .map_err(|_| SourceWorkerError::Unsupported)?;
+            .map_err(refused_because(reason, SourceWorkerError::Unsupported))?;
         *stage = "growing.primary_dispatch";
         // The stage alone cannot tell a dispatch capacity refusal from an
         // authority that could not be proven current; each names its reason.
         let at = *stage;
-        let dispatch = owners.begin_generation().map_err(|reason| {
-            tracing::warn!(target: "plurxd::transcode", stage = at, reason, "Source producer dispatch refused");
+        let dispatch = owners.begin_generation().map_err(|refusal| {
+            tracing::warn!(target: "plurxd::transcode", stage = at, reason = refusal, "Source producer dispatch refused");
+            *reason = Some(refusal.to_owned());
             SourceWorkerError::Unavailable
         })?;
         let permission = dispatch
             .authorize_preparing_before_spawn()
             .await
-            .map_err(|reason| {
-                tracing::warn!(target: "plurxd::transcode", stage = at, reason = %reason, "Source producer authority refused");
+            .map_err(|refusal| {
+                tracing::warn!(target: "plurxd::transcode", stage = at, reason = %refusal, "Source producer authority refused");
+                *reason = Some(refusal.to_string());
                 SourceWorkerError::Unavailable
             })?;
         // The census Input and every reader are joined. Reopen independently
@@ -875,15 +962,16 @@ impl TranscodeManager {
             source
                 .reopen(&file)
                 .await
-                .map_err(|_| SourceWorkerError::Unavailable)?,
+                .map_err(refused_because(reason, SourceWorkerError::Unavailable))?,
             "source-copy-primary",
         )
         .await
-        .map_err(|_| SourceWorkerError::Unavailable)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         let seek_bootstrap =
             match input.seal_seek_bootstrap_limit(crate::copyrange::SOURCE_SEEK_BOOTSTRAP_BYTES) {
                 Ok(handle) => handle,
-                Err(_) => {
+                Err(error) => {
+                    *reason = Some(error);
                     let _ = input.close_and_wait().await;
                     return Err(SourceWorkerError::Unavailable);
                 }
@@ -893,7 +981,7 @@ impl TranscodeManager {
         input
             .publish_source_observer(&owners, 1)
             .await
-            .map_err(|_| SourceWorkerError::Unavailable)?;
+            .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         *stage = "growing.primary_spawn";
         let running = spawn_source_generation(
             input,
@@ -908,7 +996,7 @@ impl TranscodeManager {
             Arc::new(crate::prodrun::ProducerSlot::new()),
         )
         .await
-        .map_err(|_| SourceWorkerError::Unavailable)?;
+        .map_err(refused_because(reason, SourceWorkerError::Unavailable))?;
         let production = CopyRangeProduction::start(
             files,
             running,
@@ -962,6 +1050,7 @@ impl TranscodeManager {
         let mut unowned_existing = true;
         let mut backing = None;
         let mut startup_stage = "growing.deadline";
+        let mut startup_reason = None;
         let start = async {
             if Instant::now() >= deadline {
                 return Err(SourceWorkerError::Deadline);
@@ -1017,6 +1106,7 @@ impl TranscodeManager {
                     session_id.clone(),
                     deadline,
                     &mut startup_stage,
+                    &mut startup_reason,
                 )
                 .await?;
             backing = Some(Arc::clone(&actual));
@@ -1053,7 +1143,12 @@ impl TranscodeManager {
                 })?;
             let split = actual.production.files.lock().await.seal_split();
             startup_stage = "growing.source_height";
+            // A recipe naming a scan writes it into every relayed pair (a
+            // pair that cannot be timed fails the copy), so it is carried.
+            let generated_hdr10plus = actual.recipe.video.hdr10plus_generated().is_some();
             let facts = StartInfo {
+                hdr10plus_carried: generated_hdr10plus,
+                hdr10plus_generated: generated_hdr10plus,
                 vod_copy_layout: None,
                 rolling_hls_layout: None,
                 processed_dv_profile: None,
@@ -1113,7 +1208,10 @@ impl TranscodeManager {
                     &members,
                 )
                 .await
-                .map_err(|_| SourceWorkerError::Unresolved)?
+                .map_err(refused_because(
+                    &mut startup_reason,
+                    SourceWorkerError::Unresolved,
+                ))?
             else {
                 return Err(SourceWorkerError::Unavailable);
             };
@@ -1150,7 +1248,14 @@ impl TranscodeManager {
                 .store
                 .activate_source_media_session(&authority, &activation)
                 .await
-                .map_err(|_| SourceWorkerError::Unresolved)?
+                // The store's own error is the reason: a quorum timeout reads
+                // "replicated store operation timed out", a refusal reads as
+                // itself. Both stay unresolved, because the write may have
+                // committed.
+                .map_err(refused_because(
+                    &mut startup_reason,
+                    SourceWorkerError::Unresolved,
+                ))?
                 .ok_or(SourceWorkerError::Unavailable)?;
             authority
                 .validate_observation_freshness(crate::fragment_index_cluster::unix_ms())
@@ -1210,7 +1315,7 @@ impl TranscodeManager {
         // Every growing start that does not publish ends here with its stage,
         // once, exactly as the indexed owner's does.
         if let Err(error) = &start {
-            tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
+            tracing::warn!(target: "plurxd::transcode", stage = startup_stage, error_class = ?error, reason = startup_reason.as_deref(), retirement_requested = owner.state.lock().expect("Source worker state").retirement_requested, "Source producer startup failed");
         }
         owner.state.lock().expect("Source worker state").start = Some(start.clone());
         owner.changed.notify_waiters();
@@ -1250,6 +1355,10 @@ impl TranscodeManager {
                         .zip(files.canonical_init())
                         .map(|(checkpoint, init)| (init, checkpoint))
                 };
+                // A range carrying generated HDR10+ is not the bytes an
+                // Analysis fill of the plain copy would seal.
+                let candidate =
+                    candidate.filter(|_| backing.recipe.video.hdr10plus_generated().is_none());
                 if let Some((init, checkpoint)) = candidate {
                     // Advisory only: a failed authority read skips this
                     // notification; authority loss is the renewal tick's call.
@@ -1301,9 +1410,49 @@ impl TranscodeManager {
     }
 }
 
+/// The first video stream's time base in a probe, as `(num, den)`.
+fn source_video_time_base(probe: Option<&str>) -> Option<(u32, u32)> {
+    let document: serde_json::Value = serde_json::from_str(probe?).ok()?;
+    let stream = crate::hdr10plus_generation::video_stream_index(probe?)?;
+    let (num, den) = document["streams"]
+        .as_array()?
+        .iter()
+        .find(|entry| entry["index"].as_u64() == Some(stream as u64))?["time_base"]
+        .as_str()?
+        .split_once('/')?;
+    Some((num.parse().ok()?, den.parse().ok()?))
+}
+
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    /// A refused start keeps the underlying error as its reason, so a store
+    /// timeout at the activation write is told apart from a store refusal
+    /// though both answer unresolved.
+    #[test]
+    fn a_refused_start_keeps_the_store_error_that_refused_it() {
+        use plurx_core::error::StoreError;
+        let mut reason = None;
+        let timed_out = StoreError::Database("replicated store operation timed out".into());
+        let class = refused_because(&mut reason, SourceWorkerError::Unresolved)(timed_out);
+        assert_eq!(class, SourceWorkerError::Unresolved);
+        assert_eq!(
+            reason.as_deref(),
+            Some("database error: replicated store operation timed out")
+        );
+        let refused = StoreError::FenceRejected {
+            resource: "session".into(),
+            owner_node_id: "node-a".into(),
+            fence: 7,
+        };
+        let class = refused_because(&mut reason, SourceWorkerError::Unresolved)(refused);
+        assert_eq!(class, SourceWorkerError::Unresolved);
+        assert_eq!(
+            reason.as_deref(),
+            Some("lease fence rejected for session owned by node-a at fence 7")
+        );
+    }
 
     /// A copy that saw one relayed control exchange outlives the 60 s rolling
     /// window it used to retire on, and keeps exactly the lease its Start and

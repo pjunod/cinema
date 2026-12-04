@@ -3482,6 +3482,7 @@ async fn a_candidate_rolling_fallback_refuses_a_source_replaced_after_the_vod_at
         Some(&executable.digest),
         Some(&engine.digest),
         raster,
+        None,
     );
     context.candidate_id =
         plurx_core::playback::candidate::CandidateId::for_recipe_digest(context.recipe_digest);
@@ -3651,6 +3652,7 @@ async fn a_processed_auto_candidate_that_cannot_be_consumed_degrades_to_its_ordi
         Some(&executable.digest),
         Some(&engine.digest),
         raster,
+        None,
     );
     ordinary_context.candidate_id = CandidateId::for_recipe_digest(ordinary_context.recipe_digest);
     ordinary_context.canonical_caps = Some(caps.clone());
@@ -4311,6 +4313,13 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         .await
         .expect("real source probe");
     let metadata = std::fs::metadata(&source).expect("source metadata");
+    let source_size = metadata.len() as i64;
+    let source_mtime = metadata
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("unix mtime")
+        .as_secs() as i64;
     let sqlite = Arc::new(SqliteStore::open_in_memory().expect("store"));
     let store: Arc<dyn Store> = sqlite.clone();
     let file_id =
@@ -4324,13 +4333,8 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         .upsert_file(
             file.item_id,
             source.to_str().expect("path"),
-            metadata.len() as i64,
-            metadata
-                .modified()
-                .expect("mtime")
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("unix mtime")
-                .as_secs() as i64,
+            source_size,
+            source_mtime,
             &probe,
         )
         .await
@@ -4428,6 +4432,8 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
     let mut recipe: crate::media_sessions::RemoteStartRequest =
         serde_json::from_str(&fixture.recipe_json).expect("typed recipe");
     recipe.principal = principal.clone();
+    recipe.source_size = source_size;
+    recipe.source_mtime = source_mtime;
     recipe.retained_output_receiver = None;
     recipe.retained_output = None;
     recipe.request = request.clone();

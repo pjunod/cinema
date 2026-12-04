@@ -785,6 +785,14 @@ pub(crate) async fn open_source_playback_fence_classified(
     file: &MediaFile,
     expected_object_version: Option<&str>,
 ) -> Result<SourceFence, SourceFenceError> {
+    open_source_playback_fence_with_queue_deadline(file, expected_object_version, None).await
+}
+
+pub(crate) async fn open_source_playback_fence_with_queue_deadline(
+    file: &MediaFile,
+    expected_object_version: Option<&str>,
+    queue_deadline: Option<tokio::time::Instant>,
+) -> Result<SourceFence, SourceFenceError> {
     // Install observation BEFORE the existing job starts. A deadline/Stop can
     // discard its JoinHandle but cannot release the same admitted keeper from
     // its actual queued input, worker, or unclaimed File result.
@@ -800,7 +808,21 @@ pub(crate) async fn open_source_playback_fence_classified(
     // The open reaches the media server, so the admitted job holds a media
     // I/O slot for it (media_io; A-0A22BF6A). The slot is taken before the
     // job so a queued open holds no blocking thread.
-    let media_slot = plurx_core::media_io::slot().await;
+    let media_slot = match queue_deadline {
+        Some(deadline) => {
+            match tokio::time::timeout_at(deadline, plurx_core::media_io::slot()).await {
+                Ok(slot) => slot,
+                Err(_) => {
+                    // The queued caller expired before launching the native job.
+                    observation.native_result_observed = true;
+                    return Err(SourceFenceError::Unreachable(
+                        "Source file open queue deadline elapsed".into(),
+                    ));
+                }
+            }
+        }
+        None => plurx_core::media_io::slot().await,
+    };
     let native_result = crate::subtitle_models::admitted_work::spawn_blocking(move || {
         let _media_slot = media_slot;
         let source = opened(
@@ -1903,7 +1925,7 @@ fn pipeline_digest_for_transform(
     transform: Option<&str>,
 ) -> String {
     let mut args = plurx_core::transcode::copy_index_pipe_args(file, video);
-    if video.dolby_vision_refit().is_none() {
+    if video.dolby_vision_refit().is_none() && video.hdr10plus_generated().is_none() {
         args.push(format!(
             "{{plurx-copy-landing-clock:{}}}",
             plurx_core::segplan::COPY_LANDING_CLOCK_REVISION
@@ -1936,6 +1958,16 @@ fn pipeline_digest_for_transform(
             args.push(format!("{{plurx-dv-refit-digest:{}}}", hex::encode(digest)));
             args.push("{plurx-dv-refit-cadence:1}".into());
         }
+    }
+    if let Some(digest) = video.hdr10plus_generated() {
+        args.push(format!(
+            "{{plurx-output-transform:{}}}",
+            crate::fragindex::HDR10PLUS_GENERATED_TRANSFORM_REVISION
+        ));
+        args.push(format!(
+            "{{plurx-hdr10plus-generated:{}}}",
+            hex::encode(digest)
+        ));
     }
     cluster_fragment_index_pipeline_digest(engine_sha256, &args)
         .expect("the engine probe always returns a SHA-256 digest")

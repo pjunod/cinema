@@ -7,9 +7,11 @@ a document to this folder.
 
 | File | Answers | |
 |---|---|---|
+| [ENHANCEMENT-VISIBILITY-PLAN.md](ENHANCEMENT-VISIBILITY-PLAN.md) | How the item window, player and job view show Dolby Vision and HDR enhancements for the current device, and how Prepare queues their work. | open |
 | [JOB-SERVICE.md](JOB-SERVICE.md) | How playback dependencies and library jobs share a durable scheduler in standalone and Raft deployments. | open |
 | [CURATOR-LOGIN-STATUS.md](CURATOR-LOGIN-STATUS.md) | Optional explicit household login into independent Curator accounts; authority, setup, migration, review and qualification. | open |
 | [PROJECT-BACKLOG.md](PROJECT-BACKLOG.md) | Cross-project to-do: designed but unbuilt work, remaining acceptance, reconciliations and deferred decisions. | live |
+| [HDR10PLUS-SOURCE-HANDLING.md](HDR10PLUS-SOURCE-HANDLING.md) | What each delivery route does to HDR10+ source metadata today, the scan detection fix, and what remains. | in progress |
 | [PIPELINE-CONTRACT.md](PIPELINE-CONTRACT.md) | What plurx promises Curator at the scan seam, and what it gets back. | built |
 | [PIPELINE-CONTRACT-REMOVED-PATHS.md](PIPELINE-CONTRACT-REMOVED-PATHS.md) | The scan request's removed-paths and probe-only detail: states, retained codes, retry rules, unreadable roots, mixed clusters. | built |
 | [PIPELINE-CONTRACT-OFFLOAD.md](PIPELINE-CONTRACT-OFFLOAD.md) | Offload and Get it back: `offloaded_paths`, kept titles, placement by ids, the reacquire webhook and its states. | built |

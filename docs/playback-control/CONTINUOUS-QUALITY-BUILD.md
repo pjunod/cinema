@@ -5319,7 +5319,7 @@ labelled `1a84ce40a`; no newer binary identity is claimed.
 
 The live pipeline correction at the top of `docs/DEVELOPMENT_PIPELINE.md`
 explicitly supersedes older automatic full-qualification instructions:
-main-bound PRs use `.github/workflows/main-fast-lane.yml`, full CI is
+main-bound PRs use `.forgejo/workflows/main-fast-lane.yml`, full CI is
 manual/release-triggered, and ready state starts the lane after review.
 The actual Main promotion gate requires affected fast-lane jobs and current
 head/base refs. This agrees with the human's fast-lane-only direction.

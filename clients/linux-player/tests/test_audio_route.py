@@ -5,13 +5,14 @@ import json
 import subprocess
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import support
 from support import FILE_ID, LauncherCase, transcode_decision
 from plurx_player.audio_route import NO_ROUTE, Route, RouteMonitor, read_route, route_from_dump
 from plurx_player.caps import device_caps
 from plurx_player.mpv import Mpv, MpvError
+from plurx_player.playback import Playback as SessionPlayback
 
 RAW_2 = {"mediaType": "audio", "mediaSubtype": "raw", "channels": 2, "position": ["FL", "FR"]}
 RAW_8 = {"mediaType": "audio", "mediaSubtype": "raw", "channels": 8}
@@ -62,6 +63,10 @@ class RouteReading(unittest.TestCase):
         route = route_from_dump([metadata("tv"), sink(6, "tv", [RAW_2, iec])])
         self.assertEqual(route.mpv_audio_spdif, "ac3")
 
+    def test_pcm_ceiling_uses_each_advertised_raw_format(self):
+        route = route_from_dump([metadata("receiver"), sink(6, "receiver", [RAW_2, IEC, RAW_8])])
+        self.assertEqual(route.pcm_channels, 8)
+
     def test_no_pipewire_means_no_passthrough(self):
         def missing(*args, **kwargs):
             raise FileNotFoundError("pw-dump")
@@ -108,7 +113,108 @@ class Claims(unittest.TestCase):
         caps = device_caps("t")
         self.assertIn("truehd", caps["audio"])
         self.assertIn("dts", caps["audio"])
+        self.assertNotIn("hls_truehd_sample_entry", caps)
+        self.assertNotIn("hls_audio_sample_entries", caps)
+        self.assertIn("hls-split-av-v1", caps["transports"])
         self.assertFalse(any(s["passthrough"] for s in caps["audio_sinks"]))
+
+    def test_companion_claim_requires_an_explicit_iec958_rate(self):
+        unknown_rate = Route("receiver", 6, ("TrueHD",))
+        only_48k = Route("receiver", 6, ("TrueHD",), (("truehd", 48000),))
+        proved = Route("receiver", 6, ("TrueHD",), (("truehd", 192000),))
+        for route, passthrough, pcm_channels in [
+            (unknown_rate, False, 6), (only_48k, False, 6), (proved, True, 6),
+            (SPEAKERS, False, 2), (NO_ROUTE, False, 2),
+        ]:
+            with self.subTest(route=route, passthrough=passthrough):
+                caps = device_caps("t", split_truehd=True, route=route)
+                self.assertIn("truehd", caps["audio"])
+                self.assertEqual(caps["hls_truehd_sample_entry"], "mlpa")
+                self.assertIn("hls-split-av-v1", caps["transports"])
+                truehd = next(s for s in caps["audio_sinks"] if s["codec"] == "truehd")
+                aac = next(s for s in caps["audio_sinks"] if s["codec"] == "aac")
+                self.assertFalse(aac["passthrough"])
+                self.assertEqual(aac["max_channels"], pcm_channels)
+                self.assertEqual(truehd["passthrough"], passthrough)
+                self.assertEqual(truehd["max_channels"], 8 if passthrough else pcm_channels)
+                if passthrough:
+                    self.assertEqual(truehd["sample_rates_hz"], [48000])
+
+    def test_companion_muxed_claim_separates_demux_from_receiver_ability(self):
+        route = Route("bench", 6, ("TrueHD", "DTS", "DTS-HD"),
+                      (("truehd", 192000), ("dts", 48000)))
+        caps = device_caps("t", split_truehd=True, route=route)
+        self.assertEqual(caps["hls_audio_sample_entries"], ["mlpa", "mp4a.A9"])
+        self.assertEqual(
+            caps["hls_audio_sinks"],
+            [{"codec": codec, "max_channels": 6, "passthrough": True, "sample_rates_hz": [48000]}
+             for codec in ("truehd", "dts")],
+        )
+        pcm = device_caps("t", split_truehd=True, route=Route("pcm", 8))
+        self.assertEqual(pcm["hls_audio_sample_entries"], caps["hls_audio_sample_entries"])
+        self.assertEqual(pcm["hls_audio_sinks"], [])
+
+
+class MuxedSession(unittest.TestCase):
+    def playback(self, codec, replies, *, convert=False):
+        controller = SessionPlayback(
+            Mock(), Mock(), {"file_id": FILE_ID, "audio": 3},
+            device_caps("t", split_truehd=True, route=Route("pcm", 8)), Mock(), Mock(),
+        )
+        controller.decision = {"convert_dolby_vision": convert,
+                               "audio": [{"index": 3, "codec": codec}]}
+        controller.mode = "remux"
+        controller.delivery = {"sessions_url": "/sessions"}
+        controller._call = Mock(side_effect=replies)
+        return controller
+
+    def test_muxed_hls_requests_copy_for_the_selected_soundtrack(self):
+        for codec in ("truehd", "dts"):
+            with self.subTest(codec=codec):
+                reply = {"session_id": "muxed", "playlist_url": "/index.m3u8",
+                         "delivered_audio": {"action": {"kind": "copy", "codec": codec}}}
+                controller = self.playback(codec, [(201, reply)])
+                self.assertEqual(controller.create_session(0), reply)
+                body = controller._call.call_args.args[2]
+                self.assertIs(body["split_audio"], False)
+                self.assertEqual(body["audio"], 3)
+
+    def test_muxed_hls_releases_an_encoded_answer_and_retries_split(self):
+        muxed = {"session_id": "muxed", "playlist_url": "/index.m3u8",
+                 "delivered_audio": {"action": {"kind": "encode", "codec": "aac"}}}
+        split = {"session_id": "split", "playlist_url": "/master.m3u8"}
+        controller = self.playback("truehd", [(201, muxed), (201, split)])
+        self.assertEqual(controller.create_session(0), split)
+        controller.http.request.assert_called_once_with("DELETE", "/api/v1/hls/muxed", auth=False, timeout=5)
+        first, second = [call.args[2] for call in controller._call.call_args_list]
+        self.assertNotIn("split_audio", second)
+        self.assertNotEqual(first["request_id"], second["request_id"])
+        self.assertEqual(first["playback_id"], second["playback_id"])
+
+    def test_muxed_hls_pins_the_policy_selected_default_soundtrack(self):
+        reply = {"session_id": "muxed", "playlist_url": "/index.m3u8",
+                 "delivered_audio": {"action": {"kind": "copy", "codec": "truehd"}}}
+        controller = self.playback("truehd", [(201, reply)])
+        controller.requested_audio = None
+        controller.audio = None
+        controller.decision["audio"][0]["default"] = True
+        controller.apply_policy_defaults()
+        self.assertEqual(controller.create_session(0), reply)
+        self.assertEqual(controller._call.call_args.args[2]["audio"], 3)
+
+    def test_multi_soundtrack_titles_keep_split_switching(self):
+        reply = {"session_id": "split", "playlist_url": "/master.m3u8"}
+        controller = self.playback("truehd", [(201, reply)])
+        controller.decision["audio"].append({"index": 4, "codec": "aac"})
+        self.assertEqual(controller.create_session(0), reply)
+        self.assertIn("hls-split-av-v1", controller.caps["transports"])
+        self.assertNotIn("split_audio", controller._call.call_args.args[2])
+
+    def test_native_conversion_keeps_its_transport_selection(self):
+        reply = {"session_id": "split", "playlist_url": "/master.m3u8"}
+        controller = self.playback("truehd", [(201, reply)], convert=True)
+        self.assertEqual(controller.create_session(0), reply)
+        self.assertNotIn("split_audio", controller._call.call_args.args[2])
 
 
 class Playback(LauncherCase):

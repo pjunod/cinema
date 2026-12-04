@@ -729,6 +729,66 @@ pub(super) fn avc_sps_depth_chroma(nal: &[u8]) -> Option<(u8, u8)> {
     Some((8 + luma as u8, chroma as u8))
 }
 
+/// Read the coded depth and chroma format from a base-layer HEVC SPS.
+pub(super) fn hevc_sps_depth_chroma(nal: &[u8]) -> Option<(u8, u8)> {
+    if nal.get(..2)? != [33 << 1, 1] {
+        return None;
+    }
+    let mut bits = SliceBits::new(&nal[2..]);
+    bits.read(4)?; // sps_video_parameter_set_id
+    let sub_layers = bits.read(3)? as usize;
+    if sub_layers > 6 {
+        return None;
+    }
+    bits.read(1)?; // sps_temporal_id_nesting_flag
+    for _ in 0..3 {
+        bits.read(32)?; // general profile_tier_level
+    }
+    let mut flags = [0; 6];
+    for pair in &mut flags[..sub_layers] {
+        *pair = bits.read(2)?;
+    }
+    if sub_layers > 0 {
+        bits.read((2 * (8 - sub_layers)) as u8)?; // reserved_zero_2bits
+    }
+    for pair in &flags[..sub_layers] {
+        if pair & 2 != 0 {
+            bits.read(32)?;
+            bits.read(32)?;
+            bits.read(24)?; // sub_layer profile, compatibility and constraints
+        }
+        if pair & 1 != 0 {
+            bits.read(8)?; // sub_layer_level_idc
+        }
+    }
+    if bits.ue()? > 15 {
+        return None;
+    }
+    let chroma = bits.ue()?;
+    if chroma > 3 {
+        return None;
+    }
+    if chroma == 3 {
+        bits.read(1)?; // separate_colour_plane_flag
+    }
+    let width = bits.ue()?;
+    let height = bits.ue()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if bits.read(1)? != 0 {
+        for _ in 0..4 {
+            bits.ue()?; // conformance window offsets
+        }
+    }
+    let luma = bits.ue()?;
+    let chroma_depth = bits.ue()?;
+    if luma != chroma_depth || luma > 6 {
+        return None;
+    }
+    Some((8 + luma as u8, chroma as u8))
+}
+
 /// Remove HEVC emulation-prevention bytes.
 struct Rbsp<'a> {
     raw: std::slice::Iter<'a, u8>,

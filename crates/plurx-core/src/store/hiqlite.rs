@@ -12,9 +12,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
 use std::path::Path;
-#[cfg(feature = "cluster-read-cost-validation")]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -497,6 +495,7 @@ pub struct HiqliteAuthStore {
     cache_touches: Arc<ReplaceableWriteGate<CacheTouchKey>>,
     watch_fences: Arc<super::watch_fence::WatchWriteFences>,
     pub(super) media_session_projection: Arc<std::sync::atomic::AtomicU8>,
+    enhancement_admin_priority_schema: Arc<AtomicBool>,
     /// Conformance observation slot for the chosen fenced insertion; shared
     /// by clones of this handle, private to it. Contract-test builds only.
     #[cfg(feature = "hiqlite-contract-tests")]
@@ -2513,6 +2512,7 @@ impl HiqliteAuthStore {
         store.install_analysis_coordination_schema(None).await?;
         store.install_playback_input_keys_schema(None).await?;
         store.install_playback_device_caps_schema(None).await?;
+        store.install_hdr10plus_generated_schema(None).await?;
         store.install_subtitle_managed_schema(None).await?;
         store.install_subtitle_translation_schema(None).await?;
         store.install_subtitle_text_translation_schema(None).await?;
@@ -2523,6 +2523,9 @@ impl HiqliteAuthStore {
         store.install_adaptive_attempt_schema(None).await?;
         store.install_library_curation_schema(None).await?;
         store.install_dv_title_jobs_schema(None).await?;
+        store
+            .install_enhancement_admin_priority_schema(None)
+            .await?;
         store.install_playback_handoffs_schema(None).await?;
         store.install_delegation_schema(None).await?;
         store.install_dispatch_turns(None).await?;
@@ -2741,6 +2744,7 @@ impl HiqliteAuthStore {
                     self.install_analysis_coordination_schema(admission).await?;
                     self.install_playback_input_keys_schema(admission).await?;
                     self.install_playback_device_caps_schema(admission).await?;
+                    self.install_hdr10plus_generated_schema(admission).await?;
                     self.install_subtitle_managed_schema(admission).await?;
                     self.install_subtitle_translation_schema(admission).await?;
                     self.install_subtitle_text_translation_schema(admission)
@@ -2753,6 +2757,8 @@ impl HiqliteAuthStore {
                     self.install_adaptive_attempt_schema(admission).await?;
                     self.install_library_curation_schema(admission).await?;
                     self.install_dv_title_jobs_schema(admission).await?;
+                    self.install_enhancement_admin_priority_schema(admission)
+                        .await?;
                     self.install_playback_handoffs_schema(admission).await?;
                     self.install_delegation_schema(admission).await?;
                     self.install_dispatch_turns(admission).await?;
@@ -4712,6 +4718,61 @@ impl HiqliteAuthStore {
         ))
     }
 
+    /// The generated-HDR10+ extension: its table and marker. `None` when
+    /// none exist, `Some(true)` when all match exactly and the marker is
+    /// committed; a partial shape is refused.
+    async fn hdr10plus_generated_shape(&self) -> Result<Option<bool>, StoreError> {
+        let expected = super::hdr10plus_generated::schema_objects()?;
+        let names = super::hdr10plus_generated::object_name_list();
+        // authority: the generated-HDR10+ objects must match the committed extension exactly before the shape is trusted.
+        let installed=self.client().query_consistent_map::<RemoteShapeRow,_>("hdr10plus_generated_shape", format!("SELECT name,COALESCE(sql,'') AS sql FROM sqlite_master WHERE name IN ({names}) ORDER BY name"),params!()).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        if installed.len() != expected.len()
+            || installed
+                .iter()
+                .zip(&expected)
+                .any(|(row, (name, sql))| row.name != *name || row.sql != *sql)
+        {
+            return Err(StoreError::Migration(
+                "generated HDR10+ extension has incompatible shape".into(),
+            ));
+        }
+        // authority: the committed marker closes the extension; shape alone is not admission.
+        let marker=self.client().query_consistent_map::<CountRow,_>("hdr10plus_generated_shape", "SELECT count(*) AS count FROM hdr10plus_generated_schema WHERE singleton=1 AND version>=1",params!()).await?;
+        Ok(Some(matches!(marker.as_slice(),[row] if row.count==1)))
+    }
+
+    async fn install_hdr10plus_generated_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        match self.hdr10plus_generated_shape().await? {
+            Some(true) => return Ok(()),
+            Some(false) => {
+                return Err(StoreError::Migration(
+                    "generated HDR10+ marker missing".into(),
+                ))
+            }
+            None => {}
+        }
+        let raced=format!("SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ({})) THEN 1 ELSE json('generated HDR10+ extension raced') END",super::hdr10plus_generated::object_name_list());
+        let mut statements = vec![(raced, params!())];
+        statements.extend(
+            super::hdr10plus_generated::statements().map(|sql| (sql.to_owned(), params!())),
+        );
+        admit_schema_migration(admission)?;
+        let attempt = self.schema_migration_transaction(statements).await;
+        if self.hdr10plus_generated_shape().await? == Some(true) {
+            return Ok(());
+        }
+        attempt?;
+        Err(StoreError::Migration(
+            "generated HDR10+ extension did not settle".into(),
+        ))
+    }
+
     async fn install_playback_input_keys_schema(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -5209,11 +5270,12 @@ impl HiqliteAuthStore {
         match rows.as_slice() {
             [row] if row.count == version => Ok(Some(version)),
             [row]
-                if version < 3
-                    && row.count == 3
-                    && self.dv_title_jobs_catalogue_version().await? == Some(3) =>
+                if version < super::dv_title_jobs_schema::VERSION
+                    && row.count == super::dv_title_jobs_schema::VERSION
+                    && self.dv_title_jobs_catalogue_version().await?
+                        == Some(super::dv_title_jobs_schema::VERSION) =>
             {
-                Ok(Some(3))
+                Ok(Some(super::dv_title_jobs_schema::VERSION))
             }
             _ => Err(StoreError::Migration(
                 "title jobs marker does not match catalogue".into(),
@@ -5227,7 +5289,7 @@ impl HiqliteAuthStore {
     ) -> Result<(), StoreError> {
         admit_schema_migration(admission)?;
         let version = self.dv_title_jobs_schema_version().await?;
-        if version == Some(3) {
+        if version == Some(super::dv_title_jobs_schema::VERSION) {
             return Ok(());
         }
         let statements = super::dv_title_jobs_schema::migration_statements(version)
@@ -5236,7 +5298,8 @@ impl HiqliteAuthStore {
             .collect::<Vec<_>>();
         admit_schema_migration(admission)?;
         let result = self.schema_migration_transaction(statements).await;
-        if self.dv_title_jobs_schema_version().await? == Some(3) {
+        if self.dv_title_jobs_schema_version().await? == Some(super::dv_title_jobs_schema::VERSION)
+        {
             return Ok(());
         }
         result?;
@@ -6253,6 +6316,81 @@ impl HiqliteAuthStore {
         ))
     }
 
+    async fn read_enhancement_admin_priority_schema(
+        &self,
+        consistent: bool,
+    ) -> Result<bool, StoreError> {
+        use super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_CATALOG;
+        let rows = if consistent {
+            self.client()
+                // authority: the committed catalogue fences the additive migration.
+                .query_consistent_map::<RemoteShapeRow, _>(
+                    "enhancement_admin_priority_schema",
+                    ENHANCEMENT_ADMIN_PRIORITY_CATALOG,
+                    params!(),
+                )
+                .await?
+        } else {
+            self.client()
+                .query_map::<RemoteShapeRow, _>(
+                    "enhancement_admin_priority_schema",
+                    ENHANCEMENT_ADMIN_PRIORITY_CATALOG,
+                    params!(),
+                )
+                .await?
+        };
+        match rows.as_slice() {
+            [] => Ok(false),
+            [row] if row.sql == super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_SCHEMA => {
+                // Cache the shape when the same read path used by the poll sees it.
+                if !consistent {
+                    self.enhancement_admin_priority_schema
+                        .store(true, Ordering::Release);
+                }
+                Ok(true)
+            }
+            _ => Err(StoreError::Migration(
+                "enhancement admin priority table is incompatible".into(),
+            )),
+        }
+    }
+
+    pub(super) async fn enhancement_admin_priority_available(&self) -> Result<bool, StoreError> {
+        if self
+            .enhancement_admin_priority_schema
+            .load(Ordering::Acquire)
+        {
+            return Ok(true);
+        }
+        // Learners do not run DDL. Keep the existing job view and dispatcher
+        // usable until a voter installs the table and the learner sees it.
+        self.read_enhancement_admin_priority_schema(false).await
+    }
+
+    async fn install_enhancement_admin_priority_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.read_enhancement_admin_priority_schema(true).await? {
+            return Ok(());
+        }
+        admit_schema_migration(admission)?;
+        let result = self
+            .schema_migration_transaction(vec![(
+                super::background_jobs::ENHANCEMENT_ADMIN_PRIORITY_SCHEMA,
+                params!(),
+            )])
+            .await;
+        if self.read_enhancement_admin_priority_schema(true).await? {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "enhancement admin priority installation did not settle".into(),
+        ))
+    }
+
     async fn install_encoded_output_publications(
         &self,
         admission: SchemaMigrationAdmission<'_>,
@@ -6726,8 +6864,10 @@ impl HiqliteAuthStore {
                 params!(),
             )
             .await?;
-        super::schema_lineage::verify_union(super::schema_lineage::Backend::Hiqlite, &objects)?;
-        super::schema_lineage::fingerprint(&objects)
+        super::schema_lineage::validation_completed_union_fingerprint(
+            super::schema_lineage::Backend::Hiqlite,
+            &objects,
+        )
     }
 
     /// Source-derived synthetic shape; never represents a captured database.
@@ -6746,7 +6886,20 @@ impl HiqliteAuthStore {
         }
         let main = if private { 0 } else { marker - 65 };
         let effort = if private { marker - 65 } else { 0 };
-        let mut sql = Vec::new();
+        // Bootstrap includes the later subtitle column. Check its metadata
+        // and absence of values in the same transaction as the marker.
+        let mut sql = vec![
+            "INSERT INTO cluster_meta(singleton,schema_version,protocol_min,protocol_max,migrated_at)
+             SELECT 0,0,0,0,0 WHERE NOT EXISTS (
+                 SELECT 1 FROM pragma_table_xinfo('offline_packages')
+                 WHERE name='subtitle_cache_identity' AND type='TEXT'
+                   AND \"notnull\"=0 AND dflt_value IS NULL AND pk=0 AND hidden=0
+             ) OR EXISTS (
+                 SELECT 1 FROM offline_packages WHERE subtitle_cache_identity IS NOT NULL
+             )"
+            .to_owned(),
+            "ALTER TABLE offline_packages DROP COLUMN subtitle_cache_identity".to_owned(),
+        ];
         if main < 1 {
             sql.push("DROP INDEX analysis_requests_result_target_force".to_owned());
         }
@@ -7563,6 +7716,7 @@ impl HiqliteAuthStore {
             cache_touches: Arc::new(ReplaceableWriteGate::default()),
             watch_fences: Arc::new(super::watch_fence::WatchWriteFences::default()),
             media_session_projection: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            enhancement_admin_priority_schema: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "hiqlite-contract-tests")]
             insertion_seam: Default::default(),
         }

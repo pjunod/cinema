@@ -4043,9 +4043,12 @@ test("attachment and retirement are what the presenter is told about identity", 
     "a new attachment cannot inherit the previous one's processing report");
   // A sessionless attachment carries the source video, so its range is the
   // server's answer for that; a session attachment waits for its session.
-  const direct = { attemptId: "b1", sourceVideoRange: "hdr10", source: { hdr: "dolby_vision" } };
+  const direct = { attemptId: "b1", selectedAudioRendition: "a9",
+    sourceVideoRange: "hdr10", source: { hdr: "dolby_vision" } };
   assert.equal(attach(direct, { sourceVideo: true }).token.qualityRange, "hdr10",
     "a stripped Dolby Vision direct play is the HDR10 the server said, not the source's DV");
+  assert.equal(direct.selectedAudioRendition, null,
+    "a progressive replacement cannot report the previous split attachment's rendition");
   assert.equal(attach(direct).token.qualityRange, null, "a session attachment starts ungraded");
   assert.equal(attach({ attemptId: "b2", sourceVideoRange: null }, { sourceVideo: true }).token.qualityRange, null,
     "after a transcode decision the source video's range is unknown, not guessed");
@@ -4843,7 +4846,14 @@ function detailHarness({ decisions = {}, admin = false } = {}) {
       shippedSource("trackChip"),
       shippedSource("trackFactRow"),
       shippedSource("preferredLanguageNote"),
-      shippedSource("playsOnRow"),
+      shippedSource("resLabel"),
+      shippedSource("factCells"),
+      shippedBinding("const", "DYNAMIC_RANGE_NAMES"),
+      shippedSource("videoFactCells"),
+      shippedBinding("const", "DV_BASE_LAYERS"),
+      shippedSource("dvFactCells"),
+      shippedSource("fileFactCells"),
+      shippedSource("pictureRow"),
       shippedSource("analysisFileControl"),
       shippedSource("specBlock"),
       shippedBinding("let", "PREPLAY"),

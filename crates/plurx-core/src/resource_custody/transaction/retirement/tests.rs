@@ -219,7 +219,14 @@ fn retained_retirement_is_atomic_and_exact_retry_recovers_lost_ack() {
     let tx = f.source.storage.connection.transaction().unwrap();
     super::super::check_memory_claim_combination(
         &tx,
-        [crate::adaptive_resources::MemoryClaim::UnknownProducerPeak],
+        [(
+            crate::adaptive_resources::MemoryClaim::UnknownProducerPeak,
+            ResourceVector {
+                cpu_ns_per_second: 1,
+                processes: 1,
+                ..ResourceVector::default()
+            },
+        )],
     )
     .unwrap();
     drop(tx);

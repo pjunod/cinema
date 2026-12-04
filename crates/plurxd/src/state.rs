@@ -9,7 +9,9 @@ pub use library_work::ScanAdmission;
 mod subtitle_work;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -58,6 +60,14 @@ const FRAGMENT_INDEX_VALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 static FRAGMENT_INDEX_VALIDATED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_REFUSED: AtomicU64 = AtomicU64::new(0);
 static FRAGMENT_INDEX_GONE: AtomicU64 = AtomicU64::new(0);
+
+// Construct each future outside its caller's poll frame. In debug builds,
+// constructing worker futures by value can use stack space even on paths
+// that return before reaching the construction.
+#[inline(never)]
+pub(crate) fn box_background_work<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
 
 /// Playback may admit exact analysis before a media session has attached.
 /// A process-wide broadcast reaches the local queue consumer without making
@@ -1029,6 +1039,14 @@ const UNSIGNALLED_TRANSFER_PURPOSE: &str =
 /// Frame reads one tick of that walk may start: each opens and decodes media.
 const UNSIGNALLED_TRANSFER_READS_PER_TICK: usize = 16;
 
+/// The Activity purpose of the HDR10+ first-frame walk's frame reads.
+const HDR10PLUS_FRAME_PURPOSE: &str = "catalogue HDR10+ re-probe of titles catalogued plain HDR10";
+
+/// Frame reads one tick of that walk may start: each opens and decodes media.
+/// Candidate pages a generation tick reads past unreadable titles.
+const HDR10PLUS_GENERATION_PAGES_PER_TICK: usize = 8;
+const HDR10PLUS_FRAME_READS_PER_TICK: usize = 16;
+
 /// Where a first-frame walk's cursor ends after a page whose every attempted
 /// read was refused.
 ///
@@ -1505,6 +1523,13 @@ impl AppState {
             node_id.clone(),
         );
         crate::copy_analysis::register_playback_cache(
+            &playback_cache,
+            &runtime_cache,
+            Arc::clone(&store),
+            node_id.clone(),
+        );
+        #[cfg(unix)]
+        crate::copy_analysis::truehd_artifact::register_playback_cache(
             &playback_cache,
             &runtime_cache,
             Arc::clone(&store),
@@ -2045,6 +2070,8 @@ pub struct JobManager {
     /// minute scheduler ticks from stacking drain loops on the same node.
     cluster_index_working: std::sync::atomic::AtomicBool,
     cluster_analysis_working: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    split_truehd_working: std::sync::atomic::AtomicBool,
     playback_chapter_admissions: std::sync::Mutex<BTreeSet<(i64, i64, i64)>>,
     background_upkeep_running: std::sync::atomic::AtomicBool,
     /// Permanent-media conversion is a bounded queue, but one slow disc may
@@ -3279,6 +3306,16 @@ impl Drop for ClusterIndexWorkingGuard {
     }
 }
 
+#[cfg(unix)]
+struct SplitTrueHdWorkingGuard(Arc<JobManager>);
+
+#[cfg(unix)]
+impl Drop for SplitTrueHdWorkingGuard {
+    fn drop(&mut self) {
+        self.0.split_truehd_working.store(false, Ordering::Release);
+    }
+}
+
 struct ClusterAnalysisWorkingGuard(Arc<JobManager>);
 
 impl Drop for ClusterAnalysisWorkingGuard {
@@ -4180,12 +4217,16 @@ async fn fragment_index_video_identities(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     ))
 }
 
@@ -4216,12 +4257,16 @@ pub(crate) async fn fragment_index_video_identity_options(
     let refit = crate::dv_refit_serving::index_digest(store, file, convert)
         .await
         .map_err(StoreError::Task)?;
-    Ok(crate::fragindex::video_identities_with_refit(
+    let hdr10plus = crate::hdr10plus_copy_serving::index_digest(store, file)
+        .await
+        .map_err(StoreError::Task)?;
+    Ok(crate::fragindex::video_identities_with_transforms(
         file,
         probe_json.as_deref(),
         have_dovi,
         convert,
         refit,
+        hdr10plus,
     )
     .into_iter()
     .map(|video| {
@@ -4446,6 +4491,8 @@ impl JobManager {
             indexing: std::sync::atomic::AtomicBool::new(false),
             cluster_index_working: std::sync::atomic::AtomicBool::new(false),
             cluster_analysis_working: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(unix)]
+            split_truehd_working: std::sync::atomic::AtomicBool::new(false),
             playback_chapter_admissions: Default::default(),
             background_upkeep_running: std::sync::atomic::AtomicBool::new(false),
             dv_disk_working: std::sync::atomic::AtomicBool::new(false),
@@ -6785,7 +6832,7 @@ impl JobManager {
         outcome
     }
 
-    fn tmdb_client(&self, key: String) -> TmdbClient {
+    pub(crate) fn tmdb_client(&self, key: String) -> TmdbClient {
         #[cfg(test)]
         if let Some((base, image_base)) = &self.tmdb_base {
             return TmdbClient::new(key.as_str()).with_base(base, image_base);
@@ -7438,7 +7485,7 @@ impl JobManager {
         ready: Option<tokio::sync::oneshot::Sender<()>>,
     ) {
         use plurx_core::store::background_jobs::JobKind;
-        let preparation = async {
+        let preparation = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             // Draining lists queued rows, a replicated read; once a minute is
             // prompt enough for a switch an operator just turned off.
@@ -7474,16 +7521,40 @@ impl JobManager {
                 let progressed = crate::background_jobs::accepted_claims(&kinds) != before;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
-        let fragments = async {
+        });
+        let fragments = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             let mut wake = fragment_analysis_wake().subscribe();
             if let Some(ready) = ready {
                 let _ = ready.send(());
             }
             loop {
-                let kinds = [JobKind::FragmentIndexBuild, JobKind::ArtifactHydrate];
+                let kinds = [
+                    JobKind::FragmentIndexBuild,
+                    JobKind::ArtifactHydrate,
+                    JobKind::SplitTrueHdPrepare,
+                ];
                 let before = crate::background_jobs::accepted_claims(&kinds);
+                #[cfg(unix)]
+                if transcode.fragment_worker_may_start()
+                    && !self.split_truehd_working.swap(true, Ordering::AcqRel)
+                {
+                    let jobs = Arc::clone(&self);
+                    let transcode = Arc::clone(&transcode);
+                    tokio::spawn(async move {
+                        let _guard = SplitTrueHdWorkingGuard(Arc::clone(&jobs));
+                        if let Err(error) = crate::copy_analysis::truehd_work::work_one(
+                            Arc::clone(&jobs.store),
+                            Arc::clone(&jobs.job_authority),
+                            &transcode,
+                            jobs.coordinator.node_id(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "claiming split TrueHD preparation");
+                        }
+                    });
+                }
                 // Copy-range observations are metadata-owned Analysis work of
                 // their own, independent of the optional cluster cache build.
                 if self
@@ -7543,8 +7614,8 @@ impl JobManager {
                     () = tokio::time::sleep(pacing.delay(progressed)) => {},
                 }
             }
-        };
-        let libraries = async {
+        });
+        let libraries = box_background_work(|| async {
             loop {
                 let progressed = self.drive_library_queue(&transcode).await;
                 if progressed {
@@ -7555,14 +7626,14 @@ impl JobManager {
                     () = tokio::time::sleep(self.library_readiness.poll_interval()) => {},
                 }
             }
-        };
-        let subtitles = async {
+        });
+        let subtitles = box_background_work(|| async {
             let mut pacing = crate::background_jobs::IdlePoll::new();
             loop {
                 let progressed = self.work_subtitle_queue(&transcode).await;
                 tokio::time::sleep(pacing.delay(progressed)).await;
             }
-        };
+        });
         tokio::join!(preparation, fragments, libraries, subtitles);
     }
 
@@ -7842,6 +7913,14 @@ impl JobManager {
         {
             let state = Arc::clone(self);
             tokio::spawn(async move { state.backfill_unsignalled_transfer().await });
+        }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.backfill_hdr10plus_frames().await });
+        }
+        {
+            let state = Arc::clone(self);
+            tokio::spawn(async move { state.scan_hdr10plus_generation().await });
         }
         Ok(())
     }
@@ -9247,6 +9326,380 @@ impl JobManager {
             ineligible = tally.ineligible,
             cursor = walked,
             "unsignalled-transfer re-probe: read first frames"
+        );
+    }
+
+    /// Ask the first frame of every title catalogued plain HDR10 (HEVC or
+    /// AV1) whether it carries HDR10+ (E-3EDECE2CA6).
+    ///
+    /// HDR10+ is per-frame metadata that FFprobe's stream read never lists,
+    /// so every HDR10+ title scanned before the scanner asked its frames is
+    /// labelled "HDR10". A scan is incremental on size and mtime and never
+    /// revisits those rows; this walk gives each the scanner's own bounded
+    /// first-frame read, once per leaf probe pipeline digest. The child
+    /// appears on the Activity page as "catalogue HDR10+ re-probe of titles
+    /// catalogued plain HDR10", with a stop beside it.
+    /// Scan one Dolby Vision title a tick into generated HDR10+ (E-3EDECE2CA6
+    /// AC-4): its RPUs cut the shots, its base-layer pictures give each
+    /// shot's ST 2094-40 statistics (`crate::hdr10plus_generation`). One
+    /// cluster lease (`catalogue:hdr10plus-generation`); the store's
+    /// candidate query skips every title already scanned for its current
+    /// identity and scan version, so no cursor or completion stamp is kept.
+    /// A failed scan is recorded with its reason and not retried until the
+    /// file or the scan version changes. The child appears on the Activity
+    /// page as an HDR10+ generation scan, at background priority.
+    async fn scan_hdr10plus_generation(self: Arc<Self>) {
+        use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+        use plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION as VERSION;
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-generation".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ generation lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        // Page past candidates this tick cannot read (an offline root, a
+        // file changed but not yet rescanned, one backing off after a
+        // transient fault), so they never hide the titles behind them.
+        let mut after = 0;
+        'pages: for _ in 0..HDR10PLUS_GENERATION_PAGES_PER_TICK {
+            let candidates = match self
+                .store
+                .hdr10plus_generation_candidates(after, VERSION, 16)
+                .await
+            {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "listing titles for HDR10+ generation");
+                    break;
+                }
+            };
+            if candidates.is_empty() {
+                break;
+            }
+            for candidate in candidates {
+                after = candidate.id;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                if crate::hdr10plus_generation::backing_off(candidate.id) {
+                    continue;
+                }
+                let path = PathBuf::from(&candidate.path);
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    // Changed or unreachable: the next library scan settles it.
+                    _ => continue,
+                }
+                let Ok(Some(file)) = self.store.get_file(candidate.id).await else {
+                    continue;
+                };
+                let started = std::time::Instant::now();
+                let outcome = crate::hdr10plus_generation::scan_title(
+                    std::path::Path::new(&crate::ffmpeg::ffmpeg_bin()),
+                    crate::hdr10plus_generation::ScanTitle::of(&file, &candidate.probe_json),
+                    // The runtime cache only places GPU driver caches, which the
+                    // scan's software decode never uses (and which are disabled).
+                    &std::env::temp_dir(),
+                    &lost,
+                )
+                .await;
+                if lost.is_cancelled() {
+                    break 'pages;
+                }
+                let generation = match outcome {
+                    Ok((time_base, shots)) => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            shots = shots.len(),
+                            seconds = started.elapsed().as_secs(),
+                            "HDR10+ generation: scanned"
+                        );
+                        Hdr10PlusGeneration::succeeded(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            time_base,
+                            shots,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Title(why)) => {
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: no shots for this title");
+                        Hdr10PlusGeneration::failed(
+                            candidate.id,
+                            candidate.size,
+                            candidate.mtime,
+                            VERSION,
+                            &why,
+                        )
+                    }
+                    Err(crate::hdr10plus_generation::ScanError::Transient(why)) => {
+                        // Not a fact about the title: nothing is recorded, and
+                        // the title is tried again after a back-off.
+                        tracing::warn!(file_id = candidate.id, %why, "HDR10+ generation: scan interrupted");
+                        crate::hdr10plus_generation::back_off(candidate.id);
+                        break 'pages;
+                    }
+                };
+                // A scan can take hours: record it only for the bytes it read.
+                match scan::file_stat(&path).await {
+                    Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                    _ => {
+                        tracing::info!(
+                            file_id = candidate.id,
+                            "HDR10+ generation: the file changed during its scan"
+                        );
+                        break 'pages;
+                    }
+                }
+                if let Err(error) = self
+                    .store
+                    .put_hdr10plus_generation(
+                        &generation,
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |at| at.as_millis() as i64),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, file_id = candidate.id, "recording an HDR10+ generation scan");
+                }
+                // One title a tick: a scan decodes the whole title.
+                break 'pages;
+            }
+        }
+        let _ = lease.release().await;
+    }
+
+    async fn backfill_hdr10plus_frames(self: Arc<Self>) {
+        let Some(digest) = plurx_core::scan::probe::pipeline_digest().await else {
+            return;
+        };
+        self.backfill_hdr10plus_frames_with(
+            &digest,
+            |path| async move {
+                plurx_core::scan::probe::first_frame_document(&path, HDR10PLUS_FRAME_PURPOSE).await
+            },
+            plurx_core::scan::probe::self_check,
+        )
+        .await;
+    }
+
+    /// [`Self::backfill_hdr10plus_frames`] with the pipeline digest and the
+    /// frame read supplied, so the walk is testable without media.
+    ///
+    /// The same rules as [`Self::backfill_unsignalled_transfer_with`]: one
+    /// cluster lease (`catalogue:hdr10plus-frames`), at most
+    /// [`HDR10PLUS_FRAME_READS_PER_TICK`] reads per tick, a cursor that moves
+    /// past a row only on evidence about it, and a completion stamp holding
+    /// the digest it completed for. A frame that carries ST 2094-40 relabels
+    /// the row "HDR10+", fenced to the exact row snapshot and to the row
+    /// still being plain HDR10; any other frame leaves the row as it is.
+    async fn backfill_hdr10plus_frames_with<F, Fut, G, GFut>(
+        &self,
+        digest: &str,
+        read_frame: F,
+        self_check: G,
+    ) where
+        F: Fn(PathBuf) -> Fut,
+        Fut: std::future::Future<Output = Result<serde_json::Value, plurx_core::error::ProbeError>>,
+        G: FnOnce() -> GFut,
+        GFut: std::future::Future<Output = bool>,
+    {
+        const PAGE: i64 = 256;
+        match self
+            .store
+            .get_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE)
+            .await
+        {
+            Ok(Some(done)) if done == digest => return,
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "reading the HDR10+ re-probe stamp");
+                return;
+            }
+        }
+        let lease = match self
+            .acquire_job("catalogue:hdr10plus-frames".to_owned())
+            .await
+        {
+            Ok(Some(lease)) => lease,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "HDR10+ re-probe lease failed");
+                return;
+            }
+        };
+        let lost = lease.loss_token();
+        let cursor_key = self.local_job_key(keys::JOB_HDR10PLUS_FRAME_BACKFILL_CURSOR);
+        let cursor = self
+            .store
+            .get_setting(&cursor_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|value| {
+                let (for_digest, id) = value.trim().rsplit_once(':')?;
+                (for_digest == digest).then(|| id.parse::<i64>().ok())?
+            })
+            .unwrap_or(0);
+        let page = match self.store.files_with_plain_hdr10(cursor, PAGE).await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(%error, "listing files for the HDR10+ re-probe");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+        if page.is_empty() {
+            match self
+                .store
+                .put_setting(keys::JOB_HDR10PLUS_FRAME_BACKFILL_DONE, digest)
+                .await
+            {
+                Ok(()) => tracing::info!(digest, "HDR10+ re-probe: complete"),
+                Err(error) => tracing::warn!(%error, "stamping the HDR10+ re-probe complete"),
+            }
+            let _ = lease.release().await;
+            return;
+        }
+        let roots: Vec<PathBuf> = match self.store.list_libraries().await {
+            Ok(libraries) => libraries
+                .into_iter()
+                .flat_map(|library| library.paths)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "listing library roots for the HDR10+ re-probe");
+                let _ = lease.release().await;
+                return;
+            }
+        };
+
+        let mut walked = cursor;
+        let mut tally = FrameBackfillTally::default();
+        let mut before_first_refusal = None;
+        let mut reads = 0usize;
+        for candidate in page {
+            if lost.is_cancelled() || reads >= HDR10PLUS_FRAME_READS_PER_TICK {
+                break;
+            }
+            if !plurx_core::scan::probe::stored_document_may_carry_hdr10plus(&candidate.probe_json)
+            {
+                tally.ineligible += 1;
+                walked = candidate.id;
+                continue;
+            }
+            let path = PathBuf::from(&candidate.path);
+            match scan::file_stat(&path).await {
+                Ok(identity) if identity == (candidate.size, candidate.mtime) => {}
+                Ok(_) => {
+                    tally.changed += 1;
+                    walked = candidate.id;
+                    continue;
+                }
+                Err(error) => {
+                    let root = roots
+                        .iter()
+                        .filter(|root| path.starts_with(root))
+                        .max_by_key(|root| root.as_os_str().len());
+                    let root_available = match root {
+                        Some(root) => scan::library_root_available(root).await,
+                        None => true,
+                    };
+                    if root_available {
+                        tally.gone += 1;
+                        walked = candidate.id;
+                        continue;
+                    }
+                    tracing::info!(
+                        file_id = candidate.id,
+                        %error,
+                        "HDR10+ re-probe: library root unavailable here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            reads += 1;
+            match read_frame(path).await {
+                Ok(frame) => {
+                    if plurx_core::scan::probe::frame_shows_hdr10plus(&candidate.probe_json, &frame)
+                    {
+                        match self.store.set_file_hdr10plus(&candidate).await {
+                            Ok(true) => {
+                                tally.observed += 1;
+                                tracing::info!(
+                                    file_id = candidate.id,
+                                    "HDR10+ re-probe: the first frame carries ST 2094-40; relabelled"
+                                );
+                            }
+                            Ok(false) => tally.fenced += 1,
+                            Err(error) => {
+                                tracing::warn!(
+                                    file_id = candidate.id,
+                                    %error,
+                                    "writing the first frame's HDR10+ label"
+                                );
+                                break;
+                            }
+                        }
+                    } else {
+                        tally.absent += 1;
+                    }
+                }
+                Err(error) if error.is_file_verdict() => {
+                    tally.refused += 1;
+                    before_first_refusal.get_or_insert(walked);
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "ffprobe refused the first frame; the row stays plain HDR10"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        file_id = candidate.id,
+                        %error,
+                        "HDR10+ re-probe: ffprobe could not read here; retrying next tick"
+                    );
+                    break;
+                }
+            }
+            walked = candidate.id;
+        }
+        walked = settle_refused_page(
+            "HDR10+ re-probe",
+            &tally,
+            walked,
+            before_first_refusal.unwrap_or(cursor),
+            self_check,
+        )
+        .await;
+        if walked > cursor {
+            if let Err(error) = self
+                .store
+                .put_setting(&cursor_key, &format!("{digest}:{walked}"))
+                .await
+            {
+                tracing::warn!(%error, "advancing the HDR10+ re-probe cursor");
+            }
+        }
+        let _ = lease.release().await;
+        tracing::info!(
+            relabelled = tally.observed,
+            still_hdr10 = tally.absent,
+            refused = tally.refused,
+            fenced = tally.fenced,
+            changed = tally.changed,
+            gone = tally.gone,
+            ineligible = tally.ineligible,
+            cursor = walked,
+            "HDR10+ re-probe: read first frames"
         );
     }
 
@@ -13710,7 +14163,18 @@ impl JobManager {
         drained
     }
 
-    async fn work_pretranscode_queue(
+    // Keep the large debug-build preparation future and its construction
+    // temporary out of the caller's poll frame, including idle startup polls.
+    #[inline(never)]
+    fn work_pretranscode_queue(
+        self: Arc<Self>,
+        transcode: Arc<TranscodeManager>,
+        lanes: crate::background_jobs::PreparationLanes,
+    ) -> Pin<Box<impl Future<Output = ()> + Send>> {
+        Box::pin(self.run_pretranscode_queue(transcode, lanes))
+    }
+
+    async fn run_pretranscode_queue(
         self: Arc<Self>,
         transcode: Arc<TranscodeManager>,
         lanes: crate::background_jobs::PreparationLanes,

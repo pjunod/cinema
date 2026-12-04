@@ -101,7 +101,7 @@ test deliberately_skipped ... ignored
 
     def test_changed_native_environment_or_global_compiler_flags_cannot_reuse_passes(self):
         from pathlib import Path
-        current = mirror_guard.read_file('.github/workflows/ci.yml')
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
         proof.check_workflow_environment(current,proof.CURRENT_JOB)
         for changed in (current.replace('CARGO_TERM_COLOR: always','CARGO_TERM_COLOR: always\n  RUSTFLAGS: -Copt-level=3'),
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
@@ -111,6 +111,11 @@ test deliberately_skipped ... ignored
                         current.replace('--cpus 4', '--cpus 5')):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(changed,proof.CURRENT_JOB)
+
+    def test_coverage_qualification_cannot_supply_native_passes(self):
+        for enabled in (True, 'true'):
+            with self.subTest(enabled=enabled), self.assertRaisesRegex(receipts.ReceiptError, 'Coverage qualification'):
+                proof.authenticate_native_inputs(None, {'measure_coverage': enabled}, {}, 13, 'a' * 40)
 
     def test_workspace_executor_requires_the_authenticated_job_stack(self):
         candidate = 'a' * 40
@@ -197,7 +202,7 @@ test deliberately_skipped ... ignored
 
     def test_reviewed_historical_jobs_do_not_relax_current_admission(self):
         from pathlib import Path
-        current = mirror_guard.read_file('.github/workflows/ci.yml')
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
         self.assertEqual(proof.HISTORICAL_JOBS, (proof.ORIGINAL_JOB, proof.PRE_NONVOTER_JOB, proof.NONVOTER_JOB, proof.CGROUP_PARSE_JOB, proof.TIMEOUT_180_JOB, proof.IMAGE_6A989B4D_JOB, proof.STACK_8M_JOB, proof.CURRENT_JOB))
         self.assertEqual(len(set(proof.HISTORICAL_JOBS)), 8)
         for identity in proof.HISTORICAL_JOBS:
@@ -209,3 +214,48 @@ test deliberately_skipped ... ignored
         with patch.object(proof.retention, 'digest', return_value='f' * 64):
             with self.assertRaises(receipts.ReceiptError):
                 proof.check_workflow_environment(current, proof.HISTORICAL_JOBS)
+
+    def test_reviewed_docker_volume_ownership_workflow_preserves_the_pinned_recipe(self):
+        previous = proof.retention.git_bytes(
+            '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
+        )
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        self.assertEqual(proof.selected_preflight_projection(current),
+                         proof.selected_preflight_projection(previous))
+        guard = b'/(?:var/lib/docker|docker)/volumes/'
+        self.assertEqual(current.count(guard), 4)
+        with self.assertRaisesRegex(receipts.ReceiptError, 'Unreviewed ordinary source-gate'):
+            proof.selected_preflight_projection(
+                current.replace(guard, b'/(?:var/lib/docker|another-disk)/volumes/', 1),
+            )
+
+    def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
+        projected = proof.selected_preflight_projection(raw)
+        baseline = proof.retention.git_bytes(
+            proof.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml',
+        )
+        fixture = proof.job_body(baseline, 'cluster_daemon', 'web_layout')
+        self.assertIn(b'TMPDIR="$scratch" make cluster-daemon-check', fixture)
+        self.assertEqual(proof.job_body(projected, 'cluster_daemon', 'web_layout'), fixture)
+
+        instrumented = proof.job_body(raw, 'cluster_daemon', 'web_layout').split(
+            b'      - name: Run real-daemon contracts with coverage\n', 1,
+        )[1]
+        self.assertIn(b'export TMPDIR="$scratch"\n', instrumented)
+        self.assertIn(b"stat -f -c '%t %T' -- \"$scratch\"", instrumented)
+
+        for old, new in (
+            (b'TMPDIR="$scratch" make cluster-daemon-check\n', b'make cluster-daemon-check\n'),
+            (b'export TMPDIR="$scratch"\n', b'export TMPDIR="$RUNNER_TEMP"\n'),
+            (b"matrix.partition == 'store'", b"matrix.partition == 'daemon'"),
+        ):
+            self.assertEqual(raw.count(old), 1)
+            with self.subTest(old=old), self.assertRaises(receipts.ReceiptError):
+                proof.selected_preflight_projection(raw.replace(old, new, 1))
+
+        for invalid_baseline in (None, b'changed coverage-off recipe'):
+            with self.subTest(baseline=invalid_baseline), patch.object(
+                proof.retention, 'git_bytes', return_value=invalid_baseline,
+            ), self.assertRaisesRegex(receipts.ReceiptError, 'Reviewed uninstrumented coverage baseline'):
+                proof.selected_preflight_projection(raw)

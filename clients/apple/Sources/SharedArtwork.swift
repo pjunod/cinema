@@ -16,6 +16,21 @@ struct SharedArtworkDescriptor: Decodable, Equatable {
     let kind: String
     let variant: String
     let url: String
+    let cacheKey: String?
+
+    init(kind: String, variant: String, url: String, cacheKey: String? = nil) {
+        self.kind = kind
+        self.variant = variant
+        self.url = url
+        self.cacheKey = cacheKey
+    }
+
+    var posterRevision: String? {
+        guard kind == "poster", variant == "w300", let cacheKey,
+              PlaybackFileContext.matches(cacheKey, "^[0-9a-f]{64}$") else { return nil }
+        return cacheKey
+    }
+
     func validate(reference: SharedPlaybackReference) throws {
         try reference.validate()
         let prefix = "/api/v1/shared/imports/\(reference.importId)/art/"
@@ -60,10 +75,13 @@ final class SharedArtworkBudget {
 final class SharedArtworkBytes: Sendable {
     fileprivate let data: Data
     let mime: String
+    let cacheKey: String?
     var length: Int { data.count }
     // Admission survives fetch completion and remains held during decoding.
     private let admission: SharedArtworkBudget.Lease
-    init(data: Data, mime: String, admission: SharedArtworkBudget.Lease) { self.data = data; self.mime = mime; self.admission = admission }
+    init(data: Data, mime: String, admission: SharedArtworkBudget.Lease, cacheKey: String? = nil) {
+        self.data = data; self.mime = mime; self.admission = admission; self.cacheKey = cacheKey
+    }
 }
 
 /// This allocation is owned by CGDataProvider, including any retained image or
@@ -135,8 +153,9 @@ final class SharedArtworkReadOperation: NSObject, URLSessionDataDelegate {
     private let lock = NSLock()
     private var data = Data()
     private var mime = ""
+    private var cacheKey: String?
     private var completed = false
-    private var continuation: CheckedContinuation<(Data, String), Error>?
+    private var continuation: CheckedContinuation<SharedArtworkBytes, Error>?
     private var session: URLSession?
     private var task: URLSessionDataTask?
     private var observer: UUID?
@@ -144,12 +163,12 @@ final class SharedArtworkReadOperation: NSObject, URLSessionDataDelegate {
         request = plan.request; configuration = plan.configuration; admission = plan.admission; current = plan.current
         super.init(); data.reserveCapacity(SharedArtworkBudget.assetLimit)
     }
-    func read() async throws -> (Data, String) {
+    func read() async throws -> SharedArtworkBytes {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in start(continuation) }
         }, onCancel: { [weak self] in self?.finish(.failure(CancellationError())) })
     }
-    private func start(_ continuation: CheckedContinuation<(Data, String), Error>) {
+    private func start(_ continuation: CheckedContinuation<SharedArtworkBytes, Error>) {
         lock.lock()
         if completed { lock.unlock(); continuation.resume(throwing: CancellationError()); return }
         self.continuation = continuation; lock.unlock()
@@ -166,7 +185,7 @@ final class SharedArtworkReadOperation: NSObject, URLSessionDataDelegate {
         self.session = session; self.task = task; observer = registration.id; lock.unlock()
         do { try current(); task.resume() } catch { finish(.failure(error)) }
     }
-    private func finish(_ result: Result<(Data, String), Error>) {
+    private func finish(_ result: Result<SharedArtworkBytes, Error>) {
         lock.lock()
         guard !completed else { lock.unlock(); return }
         completed = true
@@ -191,7 +210,11 @@ final class SharedArtworkReadOperation: NSObject, URLSessionDataDelegate {
             guard response.expectedContentLength < 0 || response.expectedContentLength <= SharedArtworkBudget.assetLimit else { throw APIError.badURL }
             let type = (response.value(forHTTPHeaderField: "Content-Type") ?? "").split(separator: ";", maxSplits: 1).first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
             guard ["image/png", "image/jpeg", "image/webp"].contains(type) else { throw APIError.badURL }
-            lock.lock(); mime = type; let done = completed; lock.unlock()
+            lock.lock()
+            mime = type
+            cacheKey = response.value(forHTTPHeaderField: "X-Plurx-Art-Cache-Key")
+            let done = completed
+            lock.unlock()
             completionHandler(done ? .cancel : .allow)
         } catch { completionHandler(.cancel); finish(.failure(error)) }
     }
@@ -204,19 +227,42 @@ final class SharedArtworkReadOperation: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { finish(.failure(error)); return }
         do { try current() } catch { finish(.failure(error)); return }
-        lock.lock(); let result = (data, mime); let valid = !data.isEmpty && !mime.isEmpty; lock.unlock()
-        if valid { finish(.success(result)) } else { finish(.failure(APIError.badURL)) }
+        lock.lock()
+        let result = SharedArtworkBytes(data: data, mime: mime, admission: admission, cacheKey: cacheKey)
+        lock.unlock()
+        if result.length > 0, !result.mime.isEmpty { finish(.success(result)) } else { finish(.failure(APIError.badURL)) }
     }
 }
 
 #if canImport(UIKit)
+@MainActor
+private final class SharedPosterCache {
+    static let shared = SharedPosterCache()
+    private let images = NSCache<NSString, UIImage>()
+
+    private init() {
+        images.totalCostLimit = 12 * 1024 * 1024
+        images.countLimit = 128
+        _ = Session.shared.observeAuthorizationChanges { [weak self] _ in
+            Task { @MainActor [weak self] in self?.images.removeAllObjects() }
+        }
+    }
+
+    func image(for key: String) -> UIImage? { images.object(forKey: key as NSString) }
+
+    func store(_ image: UIImage, for key: String) {
+        guard let pixels = image.cgImage else { return }
+        images.setObject(image, forKey: key as NSString, cost: pixels.bytesPerRow * pixels.height)
+    }
+}
+
 @MainActor
 final class SharedArtworkImageState: ObservableObject {
     @Published private var storedImage: UIImage?
     private var subject: SharedArtworkSubject?
     private var revision = UUID()
     private var observer: UUID?
-    private var task: Task<UIImage, Error>?
+    private var task: Task<(UIImage, String?), Error>?
     var image: UIImage? { guard let subject, (try? subject.requireCurrent()) != nil else { return nil }; return storedImage }
     func stop() {
         revision = UUID(); task?.cancel(); task = nil
@@ -233,16 +279,26 @@ final class SharedArtworkImageState: ObservableObject {
         }
         observer = registration.id
         guard registration.generation == subject.generation, (try? subject.requireCurrent()) != nil else { stop(); return }
+        let cacheKey = subject.posterCacheKey(for: descriptor)
+        if let cacheKey, let cached = SharedPosterCache.shared.image(for: cacheKey) {
+            guard !Task.isCancelled, (try? subject.requireCurrent()) != nil else { return }
+            storedImage = cached
+            return
+        }
         let work = Task.detached(priority: .utility) {
             let bytes = try await subject.read(descriptor)
             try Task.checkCancellation(); try subject.requireCurrent()
             let image = try sharedArtworkThumbnail(bytes, maximum: backdrop ? 780 : 300)
-            try Task.checkCancellation(); try subject.requireCurrent(); return image
+            try Task.checkCancellation(); try subject.requireCurrent(); return (image, bytes.cacheKey)
         }
         task = work
         do {
-            let image = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
+            let (image, verifiedKey) = try await withTaskCancellationHandler(operation: { try await work.value }, onCancel: { work.cancel() })
             guard revision == expected, !Task.isCancelled, (try? subject.requireCurrent()) != nil else { return }
+            if let cacheKey, verifiedKey == descriptor.posterRevision,
+               subject.posterCacheKey(for: descriptor) == cacheKey {
+                SharedPosterCache.shared.store(image, for: cacheKey)
+            }
             storedImage = image
         } catch { if revision == expected { storedImage = nil } }
         if revision == expected { task = nil }
@@ -256,7 +312,7 @@ struct SharedArtworkImage: View {
     @StateObject private var state = SharedArtworkImageState()
     private var identity: String {
         let descriptor = try? subject?.descriptor(backdrop: backdrop)
-        return (subject?.key ?? "missing") + "|" + (descriptor?.url ?? "missing")
+        return [subject?.key, descriptor?.url, descriptor?.posterRevision].compactMap { $0 }.joined(separator: "|")
     }
     var body: some View {
         Group {

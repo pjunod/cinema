@@ -20,7 +20,7 @@ knowing what it bought.
 
 ## Post-merge beta channels — Forgejo submits changed mobile builds
 
-[mobile-channels.yml](../.github/workflows/mobile-channels.yml) runs after a
+[mobile-channels.yml](../.forgejo/workflows/mobile-channels.yml) runs after a
 push to `main` on Forgejo. It compares the complete push range using the same
 release-input paths as [the mobile-version validator](../validation/mobile_versions.py).
 Apple source, resources or project metadata select iOS and tvOS TestFlight;

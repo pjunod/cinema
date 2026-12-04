@@ -248,6 +248,33 @@ fn a_viewer_change_owns_the_playback_slot_over_an_upgrade() {
     assert!(!viewer.cancelled());
 }
 
+#[test]
+fn displaced_native_fel_splice_rearms_only_the_surviving_incumbent() {
+    use super::super::preparation::{begin_processed_upgrade, PendingCandidateGuard};
+
+    for had_published in [false, true] {
+        let (playback, session, generation) = waiting(45);
+        let (intent, run) = take_on_first_frame(45, &session).expect("first frame");
+        let claim = begin_processed_upgrade(&playback, run.cancelled()).expect("splice claim");
+        let cancellation = claim.cancellation_token();
+        let viewer = PendingCandidateGuard::begin(&playback, "viewer-ask");
+        let outcome = run.finish_native_splice(Ok(had_published), &cancellation);
+        assert_eq!(finish_upgrade_run(intent, run, outcome), "displaced");
+        assert!(processing_skip(&session, &generation).is_none());
+        drop(viewer);
+        drop(claim);
+
+        let (intent, retry) =
+            take_on_rendering(45, &session, &generation).expect("current session may try again");
+        let claim = begin_processed_upgrade(&playback, retry.cancelled()).expect("retry claim");
+        let cancellation = claim.cancellation_token();
+        cancel_for_session(&session);
+        let outcome = retry.finish_native_splice(Ok(false), &cancellation);
+        assert_eq!(finish_upgrade_run(intent, retry, outcome), "cancelled");
+        assert!(!is_waiting(&session));
+    }
+}
+
 /// Review 3 S1: cancellation reaches the staging half through the playback
 /// claim, not by dropping the upgrade's future. The claim's token is the one
 /// the trial races and the staged successor registers under, so a release
@@ -396,6 +423,22 @@ fn a_processed_successor_begins_at_its_verified_window_unless_the_viewer_passed_
     assert_eq!(successor_start_ms(4_000, 8_000), Some(8_000));
     // A viewer already past the window is never sent back to it.
     assert_eq!(successor_start_ms(21_000, 18_000), Some(21_000));
+}
+
+#[test]
+fn android_fel_offer_requires_a_reachable_materialized_switch_interval() {
+    use super::android_fel_offer_interval;
+
+    assert_eq!(android_fel_offer_interval(7_999, 12_000), None);
+    assert_eq!(
+        android_fel_offer_interval(8_000, 12_000),
+        Some(12_000..15_000)
+    );
+    assert_eq!(
+        android_fel_offer_interval(12_000, 12_000),
+        Some(12_000..19_000)
+    );
+    assert_eq!(android_fel_offer_interval(16_001, 12_000), None);
 }
 
 #[test]

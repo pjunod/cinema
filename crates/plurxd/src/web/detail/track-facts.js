@@ -74,18 +74,150 @@ function trackFactRow(label, tracks, selectedIndex, chip, note, collapse=false){
   }
   return `<dt>${label}</dt><dd>${chips}${note?`<div class="langnote">${esc(note)}</div>`:""}</dd>`;
 }
-// How this version plays on each of the account's devices, from what each
-// last reported and the decision Play makes. A fallback (base layer,
-// tone-map, dropped EL) reads as a caution rather than hiding it.
-function playsOnRow(f){
-  const rows=f.plays_on||[];
-  if(!rows.length) return "";
-  return `<dt>Plays on</dt><dd><ul class="plays-on">${rows.map(r=>
-    `<li class="${r.full_quality&&!r.el_dropped?"":"plays-caution"}"><span>${esc(r.device||r.client||"Device")}</span><span>${esc(r.label)}</span></li>`).join("")}</ul></dd>`;
+// ---- labelled media facts (docs/features/ENHANCEMENT-VISIBILITY-PLAN.md) ----
+// Each fact is a value over a small label, never a dot-separated string: the
+// owner's rule for the Video, Dolby Vision and File rows. A cell whose value
+// is unknown is left out rather than shown as a dash.
+function factCells(cells){
+  const live=cells.filter(cell=>cell&&cell[0]);
+  if(!live.length) return "—";
+  return `<div class="facts">${live.map(([value,label,cls])=>
+    `<span class="fact${cls?" "+cls:""}"><span class="fv">${esc(value)}</span><span class="fl">${esc(label)}</span></span>`).join("")}</div>`;
+}
+const DYNAMIC_RANGE_NAMES={hdr10:"HDR10",hdr10plus:"HDR10+",hlg:"HLG"};
+function videoFactCells(f){
+  // A Dolby Vision source says so in its own row; another HDR source names
+  // its range here.
+  const range=!f.dv_profile&&f.hdr&&f.hdr!=="sdr"?(DYNAMIC_RANGE_NAMES[f.hdr]||f.hdr_format||f.hdr):null;
+  return [[f.video_codec&&f.video_codec.toUpperCase(),"codec"],
+    [(f.width&&f.height)?`${f.width}×${f.height}`:null,resLabel(f.width,f.height)||"resolution"],
+    [range,"dynamic range"],
+    [f.bit_depth?`${f.bit_depth}-bit`:null,"depth"],
+    [fmtMbps(f.bitrate),"bitrate"]];
+}
+const DV_BASE_LAYERS={0:"None",1:"HDR10",2:"SDR",4:"HLG",6:"HDR10"};
+function dvFactCells(f){
+  if(!f.dv_profile) return null;
+  const el=f.dv_el_present===true, kind=f.dv_el_kind;
+  return [[`Profile ${f.dv_profile}`,"profile","dv"],
+    [el?"Dual layer":"Single layer","layers"],
+    el?(kind==="fel"?["FEL","full enhancement"]:kind==="mel"?["MEL","minimal enhancement"]:["Not yet scanned","enhancement layer"]):null,
+    [DV_BASE_LAYERS[f.dv_bl_compat_id]||null,"base layer"],
+    [f.dv_level!=null?String(f.dv_level):null,"level"]];
+}
+function fileFactCells(f){
+  return [[f.container&&f.container.toUpperCase(),"container"],[fmtSize(f.size),"size"],
+    [fmtDur(f.duration_ms),"duration"],[f.filename,"filename","wide"]];
+}
+// The Picture row: what plays on THIS device and what an enhancement would
+// add, answered by `POST /files/{id}/picture` for this page's capabilities.
+// The row stays hidden until that answer arrives, and for a file the server
+// returns no row for. Opening it never starts work; only Prepare does.
+const PICTURE_DOTS={enhanced:"enh",upgrades_in_play:"enh",can_prepare:"wait",preparing:"run",off_in_settings:"off"};
+function pictureStagesHtml(stages){
+  return `<ol class="stages">${stages.map(stage=>`<li class="stg ${esc(stage.state)}"><span class="m" aria-hidden="true"></span><span>${esc(stage.label)}${
+    stage.detail?`<span class="d">${esc(stage.detail)}</span>`:""}</span>${
+    stage.job_id?`<a class="r" href="#/enhancement-work/${encodeURIComponent(stage.job_id)}">View job</a>`:""}</li>`).join("")}</ol>`;
+}
+function pictureRowHtml(fileId,p){
+  const dot=PICTURE_DOTS[p.state];
+  const main=`<span class="pic-now">${esc(p.now)}</span>${p.next?`<span class="pic-next">${
+    dot?`<span class="pic-dot ${dot}" aria-hidden="true"></span>`:""}${esc(p.next)}</span>`:""}`;
+  const act=p.action==="prepare"
+    ?`<button class="link pic-act" onclick='preparePicture(${esc(JSON.stringify(fileId))},this)'>Prepare</button>`:"";
+  if(!(p.stages||[]).length) return `<div class="pic">${main}${act}</div>`;
+  return `<details class="pic"><summary>${main}</summary>${pictureStagesHtml(p.stages)}</details>${act}`;
+}
+function pictureRow(f){
+  if(!f.video_codec||!f.available) return "";
+  const id=esc(exactWireId(f));
+  return `<dt data-picture-row="${id}" hidden>Picture</dt><dd data-picture-row="${id}" id="picture-${id}" hidden></dd>`;
+}
+// Fill each version's Picture row; true while one is preparing, so the page's
+// preparation poll keeps it current.
+async function hydratePicture(files,generation=PAGE_RENDER_GENERATION){
+  let preparing=false;
+  await Promise.all((files||[]).filter(f=>f.video_codec&&f.available
+      &&playbackFileContextForFile(f).source_ref.kind==="local").map(async f=>{
+    const id=exactWireId(f);
+    if(!document.getElementById(`picture-${id}`)) return;
+    let picture=null;
+    // Its own read-only route, planned from stored evidence: opening an item
+    // never runs Play's decision or its probes.
+    try{ picture=(await api(playbackFileApiPath(id,"picture"),{method:"POST",body:{caps:currentCapsDocument(null)}}))?.picture||null; }
+    catch(_){ picture=null; }
+    if(generation!==PAGE_RENDER_GENERATION) return;
+    const mount=document.getElementById(`picture-${id}`);
+    if(!mount) return;
+    const parts=document.querySelectorAll(`[data-picture-row="${CSS.escape(String(id))}"]`);
+    if(!picture){ parts.forEach(part=>part.setAttribute("hidden","")); return; }
+    mount.innerHTML=pictureRowHtml(id,picture);
+    parts.forEach(part=>part.removeAttribute("hidden"));
+    preparing=preparing||picture.state==="preparing";
+  }));
+  return preparing;
+}
+async function preparePicture(fileId,btn){
+  if(btn) btn.disabled=true;
+  try{
+    await api(playbackFileApiPath(fileId,"enhancements/prepare"),{method:"POST",body:{}});
+    toast("Preparing enhancements");
+    await pollDvFileActions(DV_FILE_PAGE_FILES,PAGE_RENDER_GENERATION,true);
+  }catch(error){ toast(error.message||"Couldn’t prepare enhancements"); }
+  finally{ if(btn&&document.body.contains(btn)) btn.disabled=false; }
+}
+// ---- the job view behind View job (`GET /enhancement-work/{id}`) ----
+// The same stage timeline, with the job's own stages, what it unlocks and the
+// fallback. Admin-only facts and Cancel appear only for an admin.
+function enhancementWorkHtml(w){
+  const when=ms=>ms?new Date(ms).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}):"";
+  const stages=`<ol class="stages">${(w.stages||[]).map(s=>`<li class="stg ${esc(s.state)}"><span class="m" aria-hidden="true"></span><span>${esc(s.label)}${
+    s.detail?`<span class="d">${esc(s.detail)}</span>`:""}</span><span class="r">${esc(when(s.at_ms))}</span></li>`).join("")}</ol>`;
+  const admin=w.admin?`<dt>Node</dt><dd>${esc(w.admin.node_id||"Unassigned")}</dd>${
+    w.admin.last_error_code?`<dt>Last error</dt><dd>${esc(w.admin.last_error_code)}</dd>`:""}`:"";
+  const id=esc(JSON.stringify(w.job_id));
+  const prioritize=w.admin?.prioritizable
+    ?`<button class="ghost sm" onclick='changeEnhancementWork(${id},"prioritize",this)'>Prioritize</button>`:"";
+  const cancel=w.admin?.cancellable
+    ?`<button class="ghost sm" onclick='changeEnhancementWork(${id},"cancel",this)'>Cancel job</button>`:"";
+  return `<section class="enh-work"><div class="prep-eyebrow">BACKGROUND JOB</div><h1>${esc(w.title)}</h1>
+    <p class="muted"><a href="#/item/${encodeURIComponent(w.item.id)}">${esc(w.item.title)}</a></p>${stages}
+    <dl class="specs"><dt>Unlocks</dt><dd>${esc(w.unlocks)}</dd><dt>If it fails</dt><dd>${esc(w.fallback)}</dd>${admin}</dl>
+    ${prioritize}${cancel}</section>`;
+}
+async function viewEnhancementWork(jobId,generation=PAGE_RENDER_GENERATION){
+  const route=`#/enhancement-work/${jobId}`;
+  layoutChrome("activity",`<div class="empty" aria-busy="true">Loading the job…</div>`);
+  setPagePhase(route,generation,"shell");
+  const paint=async()=>{
+    if(generation!==PAGE_RENDER_GENERATION||location.hash!==route) return false;
+    let w;
+    try{ w=await api(`/enhancement-work/${encodeURIComponent(jobId)}`); }
+    catch(error){ layoutChrome("activity",`<div class="empty">${esc(error.message||"Job unavailable")}</div>`); return false; }
+    if(generation!==PAGE_RENDER_GENERATION||location.hash!==route) return false;
+    layoutChrome("activity",enhancementWorkHtml(w));
+    setPagePhase(route,generation,"content");
+    return w.state==="queued"||w.state==="running"||w.state==="cancelling";
+  };
+  if(await paint()) setPageTimer(paint,DV_PROGRESS_POLL_MS,generation);
+}
+async function changeEnhancementWork(jobId,action,button){
+  const prioritize=action==="prioritize";
+  if(!prioritize&&action!=="cancel") return;
+  button.disabled=true;
+  try{
+    const id=encodeURIComponent(jobId);
+    const request={method:"POST",body:{}};
+    if(prioritize) await api(`/cluster/jobs/${id}/prioritize`,request);
+    else await api(`/cluster/jobs/${id}/cancel`,request);
+    toast(prioritize?"Job prioritized":"Job cancelled");
+    if(location.hash===`#/enhancement-work/${jobId}`) render();
+  } catch(error){
+    toast(error.message||(prioritize?"Couldn’t prioritize the job":"Couldn’t cancel the job"));
+    button.disabled=false;
+  }
 }
 function specBlock(f){
-  const vid=[f.video_codec&&f.video_codec.toUpperCase(),(f.width&&f.height)?`${f.width}×${f.height}`:null,(f.hdr_format||f.hdr),f.bit_depth?`${f.bit_depth}-bit`:null,fmtMbps(f.bitrate)].filter(Boolean).join(" · ");
-  const file=[f.container&&f.container.toUpperCase(),fmtSize(f.size),fmtDur(f.duration_ms)].filter(Boolean).join(" · ");
   const auds=f.audio_streams||[], subs=f.subtitle_streams||[];
   const pd=f.playback_defaults||{};
   const ad=pd.audio, sd=pd.subtitle;
@@ -121,14 +253,15 @@ function specBlock(f){
         : f.vod_index_status==="unsupported"
           ? `<dt>HLS capability</dt><dd><span class="mode-chip live">Live HLS fallback</span><span class="mode-detail">This codec cannot use the VOD indexer; Live HLS requires live recovery to be enabled in Playback settings</span></dd>`:"";
   const analysis=analysisFileControl(f);
+  const dv=dvFactCells(f);
   const facts=`<dl class="specs">
-    ${vid||!auds.length?`<dt>Video</dt><dd>${esc(vid||"—")}</dd>`:''}
-    ${f.dv_facts?`<dt>Dolby Vision</dt><dd>${esc(f.dv_facts)}</dd>`:""}
-    ${playsOnRow(f)}
+    ${f.video_codec||!auds.length?`<dt>Video</dt><dd>${factCells(videoFactCells(f))}</dd>`:''}
+    ${dv?`<dt>Dolby Vision</dt><dd>${factCells(dv)}</dd>`:""}
+    ${pictureRow(f)}
     ${audRow}
     ${subRow}
     ${hlsRow}
-    <dt>File</dt><dd class="fn">${esc(f.filename)}${file?" · "+esc(file):""}</dd></dl>`;
+    <dt>File</dt><dd>${factCells(fileFactCells(f))}</dd></dl>`;
   if(!f.video_codec) return `${facts}${prePlayPickers(f)}${analysis}`;
   const id=exactWireId(f);
   return `<div class="media-preparation-layout">

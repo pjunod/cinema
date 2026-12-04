@@ -47,7 +47,7 @@ function sharedCatalogueRoute(hash){
 function sharedCatalogueCurrent(capture){
   return capture.generation===PAGE_RENDER_GENERATION&&capture.auth===AUTH_GENERATION&&capture.token===TOKEN&&capture.origin===API&&capture.route===location.hash;
 }
-async function sharedCatalogueRead(path,capture){return SHARED_ARTWORK.metadata(path,capture);}
+async function sharedCatalogueRead(path,capture,reuseLibraryLabels=false){return SHARED_ARTWORK.metadata(path,capture,reuseLibraryLabels);}
 // A shared title in the local card format (core/cards.js card()): the same
 // poster, resolution badge, watched mark and progress bar, plus one source
 // label. The link is the shared route; no Source number enters the router.
@@ -134,7 +134,7 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
       const source=sharedCatalogueSourceName(group),base=`/shared/imports/${ref.import_id}`;
       // Watch history is kept per episode, so Show applies to movie libraries.
       let libraryName="Shared library",watchable=true;
-      try{const reply=await sharedCatalogueRead(`${base}/libraries`,capture);if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(ref)||!Array.isArray(reply.libraries)||reply.libraries.length>64)throw new Error("Shared source changed");const lib=reply.libraries.find(l=>l.library_id===ref.library_id);if(typeof lib?.name==="string"&&lib.name)libraryName=lib.name;watchable=lib?.kind!=="shows";}
+      try{const reply=await sharedCatalogueRead(`${base}/libraries`,capture,true);if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(ref)||!Array.isArray(reply.libraries)||reply.libraries.length>64)throw new Error("Shared source changed");const lib=reply.libraries.find(l=>l.library_id===ref.library_id);if(typeof lib?.name==="string"&&lib.name)libraryName=lib.name;watchable=lib?.kind!=="shows";}
       catch(error){
         // The other Cinema is away: keep the page in place with the standard empty box.
         paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin));
