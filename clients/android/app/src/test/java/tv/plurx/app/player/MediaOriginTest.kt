@@ -18,8 +18,8 @@ class MediaOriginTest {
         }
         assertEquals(listOf(1_889_299L, 1_891_277L, 1_893_293L, 1_895_356L), positions)
         assertEquals(0L, playerLocalPositionMs(sessionOrigin + 4_000, false, false, false, 0, sessionOrigin, 6_000))
-        val reattachedOrigin = rollingWindowOriginMs(sessionOrigin, 6_000)
-        assertEquals(positions.last(), realMediaPositionMs(3_596, false, false, false, 0, reattachedOrigin))
+        assertEquals(sessionOrigin + 3_596,
+            realMediaPositionMs(-2_404, false, false, false, 0, sessionOrigin, 6_000))
         assertEquals(3_596L, realMediaPositionMs(3_596, false, true, false, 0, 0, 6_000))
     }
 

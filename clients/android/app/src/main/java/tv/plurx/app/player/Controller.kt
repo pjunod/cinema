@@ -1892,7 +1892,7 @@ class Controller internal constructor(
         val windowIndex = owner.currentMediaItemIndex
         if (windowIndex !in 0 until timeline.windowCount) return 0L
         val window = timeline.getWindow(windowIndex, Timeline.Window())
-        return if (window.manifest is HlsManifest) window.positionInFirstPeriodMs else 0L
+        return if (window.manifest is HlsManifest) window.positionInFirstPeriodMs.coerceAtLeast(0L) else 0L
     }
 
     /**
@@ -2782,6 +2782,7 @@ class Controller internal constructor(
         ms: Long,
         attempt: PlaybackAttempt,
         executionSequence: Long? = playbackIntent.pendingSeek?.sequence,
+        mediaIngress: String? = null,
     ) {
         // The successor was staged against the session this call is replacing.
         // A reopen is a different stream, so the preparation is abandoned
@@ -2891,13 +2892,16 @@ class Controller internal constructor(
                     surfaceOwner.ownerSuccess(mediaMutationEpoch)
                     val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)
                     baseMs = timeline.baseMs
-                    activeMediaPath = relativeMediaPath(hls.playlist_url)
+                    val path = relativeMediaPath(hls.playlist_url)
+                    activeMediaPath = path
+                    val url = if (mediaIngress != null && path != null) mediaIngress + path
+                        else Session.url(hls.playlist_url)
                     val owned = continuousPending.remove(hls.session_id)
                     if (owned != null) {
                         continuousAttachment = owned.owner
                         player.setMediaSource(owned.source, timeline.attachPositionMs)
                     } else player.setMediaItem(
-                        MediaItem.fromUri(Session.url(hls.playlist_url)),
+                        MediaItem.fromUri(url),
                         timeline.attachPositionMs,
                     )
                     attachRecipe(recipe)
@@ -3566,7 +3570,12 @@ class Controller internal constructor(
         // failure interrupted, so it is abandoned rather than left to commit
         // over the recovery.
         abandonPreparedReplacement(failed = false)
-        val rollingWindowOffsetMs = rollingHlsWindowOffsetMs(player, sessionIsVod)
+        // Another ingress may already have dropped more of this rolling
+        // playlist. Create a new origin at the desired film position.
+        val rollingFilmTarget = if (!sessionIsVod && !directTransport && !progressiveTransport &&
+            player.currentManifest is HlsManifest) {
+            heldSeek?.targetMs ?: positionForPlaybackIntent()
+        } else null
         val attachPosition = when {
             progressiveTransport -> 0L
             // The viewer's destination, on this item's own timeline.
@@ -3585,7 +3594,11 @@ class Controller internal constructor(
         // verdict for the failed item is stale, and the successor needs the
         // startup deadline rather than the predecessor's established one.
         stallGuard.invalidateForPlaybackAttempt()
-        beginPlaybackAttempt("node-failover")
+        val attempt = beginPlaybackAttempt("node-failover")
+        if (rollingFilmTarget != null) {
+            openSession(rollingFilmTarget, attempt, presentationSequence, mediaIngress = next.removeSuffix(path))
+            return true
+        }
         // A progressive remux answers its achieved origin in a response
         // header, and the tracker only accepts a response whose URI it is
         // expecting. Re-arming it here is what keeps every position after a
@@ -3595,8 +3608,6 @@ class Controller internal constructor(
         if (progressiveTransport) {
             progressiveMediaOrigin.begin(next, realPosition())
         }
-        // The new Media3 source starts its period at the current window.
-        baseMs = rollingWindowOriginMs(baseMs, rollingWindowOffsetMs)
         player.setMediaItem(if (directTransport) directMediaItem(next) else MediaItem.fromUri(next), attachPosition)
         rebindMediaSessionTransport()
         attachRecipe(recipe, transport)
@@ -5286,7 +5297,9 @@ class Controller internal constructor(
         val resolution = preparedAcquisitionResolution(currentPreparedTimelineOwner(successor, action) === owner,
             owner.originMs, incumbentMs, entryMs) ?: return
         preparedAcquisition = resolution
-        resolution.localSeekMs?.let(successor::seekTo)
+        resolution.localSeekMs?.let { positionInPeriod ->
+            successor.seekTo((positionInPeriod - rollingHlsWindowOffsetMs(successor, isVod = false)).coerceAtLeast(0L))
+        }
         runCatching {
             playbackTelemetry.report(event = "prepared_successor_acquisition", level = "info",
                 message = "Prepared successor acquisition entry resolved.",
@@ -5773,11 +5786,20 @@ class Controller internal constructor(
     private fun notePreparedSeekReady(successor: ExoPlayer, action: ControlAction) {
         val hold = rendezvous ?: return
         val target = hold.rendezvousFilmMs ?: return
+        val originMs = action.mediaOriginMs ?: return
         if (preparedSeekReady(currentPreparedTimelineOwner(successor, action) != null,
                 rendezvousSeekObserved, successor.playbackState == Player.STATE_READY,
-                successorFilmPositionMs(action.mediaOriginMs ?: return, successor.currentPosition), target)) {
+                preparedFilmPositionMs(successor, originMs, successor.currentPosition), target)) {
             hold.seekReady(monotonicNowMs())
         }
+    }
+
+    private fun preparedWindowOriginMs(owner: ExoPlayer, mediaOriginMs: Long): Long =
+        rollingWindowOriginMs(mediaOriginMs, rollingHlsWindowOffsetMs(owner, isVod = false))
+
+    private fun preparedFilmPositionMs(owner: ExoPlayer, mediaOriginMs: Long, positionMs: Long): Long {
+        val periodPosition = positionInRollingPeriodMs(positionMs, rollingHlsWindowOffsetMs(owner, isVod = false))
+        return successorFilmPositionMs(mediaOriginMs, periodPosition)
     }
 
     /** Send the successor to the meeting point and leave it waiting there. */
@@ -5791,13 +5813,14 @@ class Controller internal constructor(
         // this one assignment being `false`.
         successor.playWhenReady = park.playWhenReady
         preparedVideoSurfaces?.invalidate(successor)
-        successor.seekTo(successorAttachPositionMs(originMs, park.rendezvousFilmMs))
+        val windowOriginMs = preparedWindowOriginMs(successor, originMs)
+        successor.seekTo(successorAttachPositionMs(windowOriginMs, park.rendezvousFilmMs))
         // At most the initial park and two reparks. Numeric local/film clocks
         // explain a missed target without exposing media URLs or session tokens.
         runCatching {
             playbackTelemetry.report(event = "prepared_successor_park", level = "info",
                 message = "Prepared successor parked beside incumbent.",
-                detail = preparedPositionDetail("park", successor.playbackState, originMs,
+                detail = preparedPositionDetail("park", successor.playbackState, windowOriginMs,
                     realPosition(), park.rendezvousFilmMs, successor.currentPosition,
                     successor.bufferedPosition, rendezvous?.reparks ?: 0,
                     monotonicNowMs() - preparedStartedAtMs))
@@ -5843,7 +5866,7 @@ class Controller internal constructor(
                     // needs it.
                     if (!rendezvousSeekObserved) continue
                     val bufferedThrough =
-                        successorFilmPositionMs(originMs, successor.bufferedPosition)
+                        preparedFilmPositionMs(successor, originMs, successor.bufferedPosition)
                     if (!successorIsBuffered(bufferedThrough, target)) continue
                     // Buffering and seek completion can precede the decoder's
                     // first-frame callback. Keep the rendezvous alive until
@@ -5863,13 +5886,13 @@ class Controller internal constructor(
                 val step = hold.fire(
                     nowMs = monotonicNowMs(),
                     incumbentFilmMs = realPosition(),
-                    successorFilmMs = successorFilmPositionMs(originMs, successor.currentPosition),
+                    successorFilmMs = preparedFilmPositionMs(successor, originMs, successor.currentPosition),
                     successorReady = hold.isReady,
                     speed = player.playbackParameters.speed.toDouble(),
                     alignmentWindowMs = preparedVideoSurfaces?.alignmentWindowMs(successor)
                         ?: PREPARED_ALIGNMENT_SLACK_MS.toDouble(),
                     bufferedThroughForRetryMs = if (optionalEnhancement) {
-                        successorFilmPositionMs(originMs, successor.bufferedPosition)
+                        preparedFilmPositionMs(successor, originMs, successor.bufferedPosition)
                     } else null,
                 )
                 when (step) {
@@ -5978,8 +6001,8 @@ class Controller internal constructor(
         // long title must not spend the frame window after those readings.
         val timelineProof = preparedSuccessorVodTimeline(successor, action)
         val stagedFilmLocalVod = timelineProof.isVod
-        val successorFilmMs = successorFilmPositionMs(originMs, successor.currentPosition)
-        val bufferedThrough = successorFilmPositionMs(originMs, successor.bufferedPosition)
+        val successorFilmMs = preparedFilmPositionMs(successor, originMs, successor.currentPosition)
+        val bufferedThrough = preparedFilmPositionMs(successor, originMs, successor.bufferedPosition)
         if (kotlin.math.abs(successorFilmMs - commitFilmMs) > PREPARED_ALIGNMENT_SLACK_MS ||
             !successorIsBuffered(bufferedThrough, commitFilmMs)
         ) return false
@@ -6254,11 +6277,13 @@ class Controller internal constructor(
         val predecessor = preparedPredecessor ?: return false
         if (retiredPlayer !== predecessor.player) return false
         val failedSuccessor = player
-        val predecessorWindowOrigin = rollingWindowOriginMs(
-            predecessor.baseMs,
+        val predecessorPosition = positionInRollingPeriodMs(
+            predecessor.player.currentPosition,
             rollingHlsWindowOffsetMs(predecessor.player, predecessor.sessionIsVod),
         )
-        val reopenAt = playbackIntent.positionForPlaybackIntent(predecessorWindowOrigin + predecessor.player.currentPosition)
+        val reopenAt = playbackIntent.positionForPlaybackIntent(
+            successorFilmPositionMs(predecessor.baseMs, predecessorPosition),
+        )
 
         failedSuccessor.removeListener(this.listener)
         externalListeners.forEach { failedSuccessor.removeListener(it) }
@@ -6381,9 +6406,11 @@ class Controller internal constructor(
                 val successor = preparedPlayer
                 val action = preparedLedger.action
                 val originMs = action?.mediaOriginMs
+                val windowOriginMs = if (successor != null && originMs != null)
+                    preparedWindowOriginMs(successor, originMs) else null
                 val target = rendezvous?.rendezvousFilmMs
                 val bufferedReady = if (successor != null && originMs != null && target != null)
-                    successorIsBuffered(successorFilmPositionMs(originMs, successor.bufferedPosition), target) else null
+                    successorIsBuffered(preparedFilmPositionMs(successor, originMs, successor.bufferedPosition), target) else null
                 val warmReady = if (successor != null && originMs != null && target != null)
                     preparedVideoSurfaces?.ready(successor, (target - originMs).coerceAtLeast(0)) else null
                 val diagnostic = PreparedFailureDiagnostic(
@@ -6396,7 +6423,7 @@ class Controller internal constructor(
                 playbackTelemetry.report(event = "prepared_successor_failure", level = "warn",
                     message = "Prepared successor failed; incumbent outcome is reported separately.",
                     code = errorCode, detail = preparedPositionDetail(reason.name, successor?.playbackState,
-                        originMs, realPosition(), target, successor?.currentPosition, successor?.bufferedPosition,
+                        windowOriginMs, realPosition(), target, successor?.currentPosition, successor?.bufferedPosition,
                         rendezvous?.reparks ?: 0, monotonicNowMs() - preparedStartedAtMs,
                         if (preparedAcquisition == null) preparedAcquisitionFailureGate(successor, action)
                         else diagnostic.observedWaitGate))

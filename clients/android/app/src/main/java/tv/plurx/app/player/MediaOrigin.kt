@@ -123,7 +123,7 @@ internal fun realMediaPositionMs(
     return when {
         directTransport || sessionIsVod -> local
         progressiveTransport -> progressiveOriginMs.coerceAtLeast(0L) + local
-        else -> successorFilmPositionMs(rollingWindowOriginMs(sessionBaseMs, rollingWindowOffsetMs), local)
+        else -> successorFilmPositionMs(sessionBaseMs, positionInRollingPeriodMs(playerPositionMs, rollingWindowOffsetMs))
     }
 }
 
@@ -158,6 +158,10 @@ internal fun rollingWindowOriginMs(sessionBaseMs: Long, windowOffsetMs: Long): L
     val offset = windowOffsetMs.coerceAtLeast(0L)
     return if (sessionBaseMs > Long.MAX_VALUE - offset) Long.MAX_VALUE else sessionBaseMs + offset
 }
+
+/** Media3 can still be presenting a frame from before the current window. */
+internal fun positionInRollingPeriodMs(windowPositionMs: Long, windowOffsetMs: Long): Long =
+    rollingWindowOriginMs(windowPositionMs, windowOffsetMs).coerceAtLeast(0L)
 
 internal fun mediaOriginMsFromHeaders(headers: Map<String, List<String>>): Long? =
     headers.entries
