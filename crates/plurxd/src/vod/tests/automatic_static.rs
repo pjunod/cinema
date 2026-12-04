@@ -43,14 +43,7 @@ async fn automatic_static_application_fixture(survivor: StaticApplicationSurvivo
     let probe =
         plurx_core::scan::probe::parse_probe_json(&serde_json::from_str(&raw).expect("probe JSON"));
     eprintln!("automatic static fixture: actual held-source probe returned");
-    let mut config = plurx_core::config::Config::default();
-    config.storage.data_dir = base.path().join("database");
-    let raft = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture Raft port");
-    let api = std::net::TcpListener::bind("127.0.0.1:0").expect("fixture API port");
-    config.cluster.raft_bind = raft.local_addr().expect("fixture Raft address");
-    config.cluster.api_bind = api.local_addr().expect("fixture API address");
-    config.cluster.advertise_host = "localhost".into();
-    drop((raft, api));
+    let mut config = crate::owned_cluster_config(&base.path().join("database"));
     crate::canonicalize_storage_roots(&mut config)
         .expect("production non-destructive storage preflight before Store ownership");
     eprintln!("automatic static fixture: before original Store selector");
