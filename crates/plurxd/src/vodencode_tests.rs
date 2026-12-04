@@ -4470,14 +4470,23 @@ async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wai
         .expect("background index owns capacity");
     // Speculative work must remain an immediate, non-preempting attempt.
     assert!(
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative)
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative, true)
             .await
             .is_err()
     );
     assert!(!pool.live_is_waiting());
+    // The control exchange can try once without entering the foreground queue.
+    let control_attempt = tokio::time::timeout(
+        Duration::from_millis(250),
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, false),
+    )
+    .await
+    .expect("control admission does not wait for the background owner");
+    assert!(control_attempt.is_err());
+    assert!(!pool.live_is_waiting());
     let cancelled = tokio::time::timeout(
         Duration::from_millis(50),
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Live),
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, true),
     )
     .await;
     assert!(
@@ -4511,7 +4520,7 @@ async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wai
         );
     };
     let (permits, ()) = tokio::join!(
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Live),
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, true),
         yield_background
     );
     let permits = permits.expect("foreground family starts after background yields");

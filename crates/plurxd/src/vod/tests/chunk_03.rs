@@ -1557,7 +1557,18 @@ async fn prepared_root_idle_expiry_releases_parent_without_retaining_cache_capac
             owner_epoch: 1, client_instance_id: "00000000-0000-4000-8000-000000000005",
             sequence, snapshot, prepared_successor: PreparedSuccessorObservation::NotRequested,
         };
-        let accepted = serve.control(control(1, pending.clone())).await.expect("parent exists").expect("accepted selection");
+        // A media request can still own this gate while it waits for capacity.
+        // Publishing the selection must not make the control response wait for it.
+        let gate = serve.shared.rendition_build_gate(&companion.key).lock_owned().await;
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(1),
+            serve.control(control(1, pending.clone())),
+        )
+        .await
+        .expect("control responds while companion admission is busy")
+        .expect("parent exists")
+        .expect("accepted selection");
+        drop(gate);
         assert_eq!(accepted.accepted_sequence, 1);
         {
             let readers = companion.readers.lock().await;

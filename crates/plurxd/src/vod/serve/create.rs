@@ -1108,14 +1108,16 @@ impl VodServe {
     pub(super) async fn reserve_media_group(
         media: &[Arc<Rendition>],
         priority: crate::admission::Priority,
+        wait_for_capacity: bool,
     ) -> Result<Vec<crate::vodencode::EncodePermit>, String> {
-        Self::reserve_media_group_with_policy(media, priority, false).await
+        Self::reserve_media_group_with_policy(media, priority, false, wait_for_capacity).await
     }
 
     async fn reserve_media_group_with_policy(
         media: &[Arc<Rendition>],
         priority: crate::admission::Priority,
         split: bool,
+        wait_for_capacity: bool,
     ) -> Result<Vec<crate::vodencode::EncodePermit>, String> {
         let refuse = || {
             crate::transcode::vod_refusal_error(
@@ -1178,7 +1180,7 @@ impl VodServe {
         // as ordinary encoders. Keep the waiter alive across every attempt so
         // background indexing yields and cannot reclaim its released budget.
         // Speculative renewals never preempt an active viewer or wait here.
-        let mut waiting = (priority == crate::admission::Priority::Live)
+        let mut waiting = (wait_for_capacity && priority == crate::admission::Priority::Live)
             .then(|| first.admissions.queue_for_slot());
         let deadline = Instant::now() + crate::admission::QUEUE_WAIT;
         loop {
@@ -1196,7 +1198,7 @@ impl VodServe {
                 waiting.mark_capacity_blocked();
             }
             let now = Instant::now();
-            if priority != crate::admission::Priority::Live || now >= deadline {
+            if waiting.is_none() || now >= deadline {
                 return Err(refuse());
             }
             tokio::time::sleep(crate::transcode::ADMISSION_POLL.min(deadline - now)).await;
@@ -1772,6 +1774,7 @@ impl VodServe {
                         &admitted,
                         admission_priority,
                         current_split,
+                        true,
                     ),
                 )
                 .await?
