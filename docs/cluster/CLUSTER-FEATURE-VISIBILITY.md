@@ -32,10 +32,21 @@ Prometheus label values.
 | `livetv_ownership` | Live TV ownership | always | `owned` (gauge), `no_tuner` state |
 | `activity_aggregation` | Activity aggregation | always | `reported`, `unreachable` |
 
-`admission_refused` always carries a `dimension` detail
-(`cpu|memory|handles|processes|kernel_tasks|scratch`) and, for an Unknown
-ceiling, `unknown: true`. A reason this table does not list is a code change
+An `admission_refused` detail names what refused: the node's Unknown
+dimension ("memory capacity unknown") or the worker's typed trial reason
+("worker resource admission refused Grant: unknown_memory"). The local metric
+below labels the dimension `cpu|memory|handles|processes|kernel_tasks|scratch`
+for a ceiling, `hardware` or `tuner` for a device, and `ledger` for a refusal
+by the ledger itself (unavailable, full, stale), with `unknown="true"` when
+that ceiling was Unknown. A reason this table does not list is a code change
 to this table first.
+
+*Settings.* `toggle` features read their setting: `remote_placement` (media
+pool remote placement), `session_takeover` (the takeover setting, which also
+needs remote placement), `shared_subtitles` (stored subtitle sources),
+`replica_reads` (bounded replica reads) and `livetv_ownership` (Live TV
+enabled). `clock_guard` is `enforced`, enabled while enforcement is on. Every
+other feature is `always`. A setting that is off makes the cell `off`.
 
 *Outcome recorder.* One process-wide recorder,
 `cluster_features::record(feature, reason, detail)`, holds per (feature,
@@ -49,15 +60,60 @@ plurx_cluster_feature_outcomes_total{feature,reason}
 plurx_adaptive_remote_placements_total{outcome}   # existing; gains admission_refused
 ```
 
+Local starts are not registry features: they run whether or not a peer
+asked. A local direct read, copy VOD, finite VOD or shared-source start that
+resource admission refuses is counted as
+
+```text
+plurx_admission_refusals_total{path,dimension,unknown}  # path: local_direct|copy_vod|finite_vod|shared_source
+```
+
+and the node's `admission` verdict is its UI surface. The registry records the
+cluster side: the coordinator's `remote_placement` and the ingress's
+`source_forward` outcomes, each naming the peer. A forwarded Start that the
+owner answers with a client error (bad request, not found, forbidden) is the
+caller's mistake, not the feature's, and is not counted; the owner's typed
+capacity refusal (`sharing_start_capacity`, `sharing_body_capacity`) is
+`admission_refused`, and a transport error or server error is `failed`.
+
+Where the rest are recorded:
+
+- `receiver_forward`: each operation a receiver relays to the owner (resource,
+  status, control; End is cleanup and is not counted). `refused` when it was
+  not admitted before reaching the owner (no read authority, no time left,
+  custody refused), `failed` once sent, `started` when the owner answered.
+- `shared_subtitles`: a peer-cache hydration. `served` names the holder that
+  served the track; `failed` when holders were asked and none served a valid
+  one. With no holder to ask, nothing is counted.
+- `replica_reads` and `clock_guard` count in `plurx-core`, which cannot call
+  the recorder: each node samples them every 15 s
+  (`CatalogueReader::bounded_read_counts`,
+  `ClusterClockGuard::refusals_by_cause`) and records what changed, so window
+  counts are accurate to 15 s. A bounded read made while the operator's switch
+  is off is not a fallback and is not counted. Clock refusals are enforced
+  ones only; one ring entry names each batch's cause and size.
+  `replica_reads` is `not_applicable` without a replicated reader (SQLite).
+- `livetv_ownership` is a gauge, not an event: on the owner node the cell is
+  `working` when the device was last proved and `cannot_admit` when it was
+  not; on every other node it is `not_applicable`.
+
 Existing `RemotePlacementOutcome::Failed` is split: admission refusals become
 `AdmissionRefused`; the rest stay `Failed` (exported as `failed`, shown as
 "Worker failed"). Every refusal site that today returns a refusal without
 counting it records one: the adaptive grant/prepare refusals in
 `http/hls/create/adaptive_retry.rs`, `transcode/local_direct.rs`,
 `transcode/manager/start.rs`, `vod/finite_profile.rs` and `source_actor.rs`.
-`adaptive_worker_quote` and `placement_refusal` treat an Unknown admission
-ceiling as "cannot admit", so a coordinator stops offering work to a node that
-will refuse it.
+`admission.can_admit` is the ledger's own evidence rule
+(`ResourceCapacity::admits_by_evidence`) applied to the dimensions an adaptive
+worker's reservation adds to (CPU, memory, handles, processes and kernel
+tasks, scratch): an Unknown ceiling refuses only where the reservation adds to
+it, and `unknown_dimensions` lists every Unknown ceiling for display.
+`adaptive_worker_quote` and `placement_refusal` treat `can_admit: false` as
+"cannot admit" (`placement_refusal` reason `cannot_admit`), so a coordinator
+stops offering work to a node that will refuse it. The media-pool snapshot
+carries the node's `admission` for this; a node that reports none (an older
+build, a node off Linux, or no ledger) is not judged on it. Request paths read
+the ledger's cached sample; a background loop refreshes it every 15 s.
 
 *Endpoint.* `GET /api/v1/cluster/features` (admin). The serving node answers
 for itself and fans out to peers the way `internal_activity.rs` does, through
@@ -70,7 +126,10 @@ only). One-voter mode answers with its own node only and does no peer polling.
   "window_seconds": 3600,
   "nodes": [{"node_id": "node-a", "name": "node-a", "reachable": true,
              "admission": {"can_admit": false,
-                           "unknown_dimensions": ["memory"]}}],
+                           "unknown_dimensions": ["memory"],
+                           "refusals_window": 17,
+                           "first_refusal_unix": 1764786400,
+                           "last_refusal_unix": 1764789720}}],
   "features": [{
     "id": "remote_placement",
     "setting": {"kind": "toggle", "enabled": true},
@@ -98,10 +157,22 @@ never a guess. `state` is one of `cannot_admit`, `working`, `idle`,
 `refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`,
 computed on the server: `cannot_admit` when the feature is enabled and
 `outcomes_window` holds refusals and no success; `refusing_some` when it holds
-both; `idle` when it holds neither.
+both; `idle` when it holds neither. An admission-gated feature
+(`remote_placement`, `source_forward`) on a node whose own `admission.can_admit`
+is false is `cannot_admit` whatever its counters say: peers stop offering it
+work, so its counters may stay empty, and its own verdict is the evidence.
+
+`nodes[].admission` is absent off Linux (the ledger there cannot measure
+handles, kernel tasks or scratch by design), without a ledger, or from an
+older build: "not reported", not a refusal. `refusals_window`,
+`first_refusal_unix` and `last_refusal_unix` count this node's local
+admission refusals (every path of `plurx_admission_refusals_total`) in the
+window; they are absent from an older build.
 
 *Cluster readiness.* `RolloutVerdict` gains the warning code
-`cluster_feature_refusing` (one per feature and node in `cannot_admit`), and
+`cluster_feature_refusing` (one per feature and node in `cannot_admit`; the
+finding carries `node_id` and `feature`, the registry id, both optional for
+mixed-version readers), and
 the per-node operations snapshot gains `admission: {can_admit,
 unknown_dimensions}`. The Cluster page health tile reads that warning; the
 "Remote media placement" settings row turns its "Worker resources" and "Peer
@@ -120,3 +191,12 @@ and `resource_limits` fields: each of the six dimensions with its ceiling and
 source, a verdict pill, and for an Unknown ceiling the list of playback paths
 it blocks. On macOS, where the ledger is unsupported by design, it is one line.
 
+*Reading it (operators).* `GET /api/v1/cluster/features` (Cluster › Features)
+shows each feature per node. `cannot_admit` means every attempt there in the
+last hour was refused; the recent refusals name the peer and the reason, and
+the node's `admission.unknown_dimensions` names any capacity it could not
+measure. An Unknown ceiling refuses every reservation that adds to it, which
+for adaptive work is every measured dimension, so placement stops offering
+that node work: fix the measurement (Settings › System, Admission
+capacity), not the feature. The same condition raises the non-blocking rollout
+warning `cluster_feature_refusing`.

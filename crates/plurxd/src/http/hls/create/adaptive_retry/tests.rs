@@ -414,15 +414,18 @@ async fn grant_time_clock_refusal_retries_the_next_candidate_and_other_refusals_
     use axum::response::IntoResponse;
     use plurx_core::cluster::clock::ClockRefusal;
     assert!(matches!(
-        original_grant_refusal(RemoteGrantRefusal::ClusterClock(ClockRefusal::Unknown)),
+        original_grant_refusal(
+            "node-b",
+            RemoteGrantRefusal::ClusterClock(ClockRefusal::Unknown)
+        ),
         AdaptivePrepareFailure::Retry(_)
     ));
     assert!(matches!(
-        original_grant_refusal(RemoteGrantRefusal::Spent),
+        original_grant_refusal("node-b", RemoteGrantRefusal::Spent),
         AdaptivePrepareFailure::Hold(_)
     ));
     assert!(matches!(
-        original_grant_refusal(RemoteGrantRefusal::NoOriginalCutoff),
+        original_grant_refusal("node-b", RemoteGrantRefusal::NoOriginalCutoff),
         AdaptivePrepareFailure::Hold(_)
     ));
     // The worker's own typed answer, as its Grant handler renders it.
@@ -743,4 +746,74 @@ async fn trial_policy_retry_waits_for_original_join_and_close_within_same_cutoff
             "{changed}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_peer_refusal_counts_as_a_remote_placement_outcome() {
+    use crate::cluster_features::{count, Feature, Reason};
+    use crate::media_pool::{remote_placement_count, RemotePlacementOutcome};
+    use plurx_core::cluster::clock::ClockRefusal;
+    let admission = || count(Feature::RemotePlacement, Reason::AdmissionRefused);
+    let failed = || count(Feature::RemotePlacement, Reason::WorkerFailed);
+    let granted = || count(Feature::RemotePlacement, Reason::GrantRefused);
+
+    let trial = br#"{"code":"adaptive_trial_refused","message":"refused"}"#;
+    let (before, metric) = (
+        admission(),
+        remote_placement_count(RemotePlacementOutcome::AdmissionRefused),
+    );
+    let _ = register_http_refusal("node-b", reqwest::StatusCode::SERVICE_UNAVAILABLE, trial);
+    assert!(admission() > before);
+    assert!(remote_placement_count(RemotePlacementOutcome::AdmissionRefused) > metric);
+
+    let (before, metric) = (
+        failed(),
+        remote_placement_count(RemotePlacementOutcome::Failed),
+    );
+    let _ = register_http_refusal("node-b", reqwest::StatusCode::UNAUTHORIZED, b"");
+    assert!(failed() > before);
+    assert!(remote_placement_count(RemotePlacementOutcome::Failed) > metric);
+
+    let before = admission();
+    let _ = grant_http_refusal("node-b", reqwest::StatusCode::SERVICE_UNAVAILABLE, trial);
+    assert!(admission() > before);
+
+    let before = failed();
+    let _ = grant_http_refusal("node-b", reqwest::StatusCode::BAD_GATEWAY, b"");
+    assert!(failed() > before);
+
+    // A clock refusal is a grant refusal, never also a worker failure.
+    let clock = br#"{"code":"cluster_clock_grant_refused","message":"refused"}"#;
+    let before = granted();
+    let _ = grant_http_refusal("node-b", reqwest::StatusCode::SERVICE_UNAVAILABLE, clock);
+    assert!(granted() > before);
+
+    let before = granted();
+    let _ = original_grant_refusal(
+        "node-b",
+        crate::media_pool::RemoteGrantRefusal::ClusterClock(ClockRefusal::Unknown),
+    );
+    assert!(granted() > before);
+    let before = failed();
+    let _ = original_grant_refusal("node-b", crate::media_pool::RemoteGrantRefusal::Spent);
+    assert!(failed() > before);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_prepare_counts_its_remote_outcome_exactly_once() {
+    let (_, recorded) = tracking_remote_outcome(async {
+        record_worker_failure("node-b", "worker's registration receipt is invalid");
+    })
+    .await;
+    assert!(
+        recorded,
+        "a classified refusal marks the Prepare as counted"
+    );
+    let (_, recorded) = tracking_remote_outcome(async {}).await;
+    assert!(
+        !recorded,
+        "an unclassified failure is left for the caller to count"
+    );
 }

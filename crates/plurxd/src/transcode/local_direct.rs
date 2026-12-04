@@ -133,9 +133,20 @@ pub(crate) enum LocalDirectFailure {
 fn admission_refused(
     runtime: &plurx_core::adaptive_resources::runtime::NodeResourceRuntime,
     stage: &'static str,
+    typed: Option<plurx_core::adaptive_resources::AdmissionRefusal>,
     refusal: &str,
 ) -> LocalDirectFailure {
-    let unknown = runtime.accounting().map_or_else(
+    let accounting = runtime.accounting();
+    let (dimension, unknown_ceiling) = crate::cluster_features::classify_ledger_refusal(
+        typed,
+        accounting.as_ref().ok().map(|snapshot| &snapshot.capacity),
+    );
+    crate::cluster_features::record_admission_refusal(
+        crate::cluster_features::AdmissionPath::LocalDirect,
+        dimension,
+        unknown_ceiling,
+    );
+    let unknown = accounting.map_or_else(
         |error| format!("ledger unavailable: {error:?}"),
         |snapshot| snapshot.capacity.describe_unknown(),
     );
@@ -264,7 +275,9 @@ impl TranscodeManager {
         let epoch = runtime
             .refresh_admission_capacity(deadline)
             .await
-            .map_err(|refusal| admission_refused(runtime, "capacity", &format!("{refusal:?}")))?;
+            .map_err(|refusal| {
+                admission_refused(runtime, "capacity", Some(refusal), &format!("{refusal:?}"))
+            })?;
         let request = Self::local_direct_request(binding, file, epoch).ok_or(())?;
         let mut protection = self
             .admissions()
@@ -279,7 +292,7 @@ impl TranscodeManager {
             let slot = entries.iter_mut().find(|slot| slot.is_none()).ok_or(())?;
             let (owner, lease) = runtime
                 .prepare_direct_source(request, deadline)
-                .map_err(|error| admission_refused(runtime, "reserve", &error.to_string()))?;
+                .map_err(|error| admission_refused(runtime, "reserve", None, &error.to_string()))?;
             let owner = Arc::new(owner);
             let service_generation = if observe_service {
                 self.local_direct_owners

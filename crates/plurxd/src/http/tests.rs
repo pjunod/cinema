@@ -9218,6 +9218,15 @@ async fn developer_readiness_reports_what_it_reads_and_admits_what_it_cannot() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     let admin = setup_admin(&app).await;
+    // The placement counts are this process's, and other tests in it record
+    // peer refusals; one placement keeps "refusals and no placement" from
+    // depending on which of them ran first.
+    crate::cluster_features::record_peer(
+        crate::cluster_features::Feature::RemotePlacement,
+        crate::cluster_features::Reason::Placed,
+        "",
+        "node-b",
+    );
     let (status, body) = call(&app, get("/api/v1/developer/readiness", Some(&admin))).await;
     assert_eq!(status, StatusCode::OK);
 
