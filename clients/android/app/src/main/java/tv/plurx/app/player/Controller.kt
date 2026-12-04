@@ -2782,7 +2782,6 @@ class Controller internal constructor(
         ms: Long,
         attempt: PlaybackAttempt,
         executionSequence: Long? = playbackIntent.pendingSeek?.sequence,
-        mediaIngress: String? = null,
     ) {
         // The successor was staged against the session this call is replacing.
         // A reopen is a different stream, so the preparation is abandoned
@@ -2892,16 +2891,13 @@ class Controller internal constructor(
                     surfaceOwner.ownerSuccess(mediaMutationEpoch)
                     val timeline = sessionPlaybackTimeline(hls, requestedStartMs = ms)
                     baseMs = timeline.baseMs
-                    val path = relativeMediaPath(hls.playlist_url)
-                    activeMediaPath = path
-                    val url = if (mediaIngress != null && path != null) mediaIngress + path
-                        else Session.url(hls.playlist_url)
+                    activeMediaPath = relativeMediaPath(hls.playlist_url)
                     val owned = continuousPending.remove(hls.session_id)
                     if (owned != null) {
                         continuousAttachment = owned.owner
                         player.setMediaSource(owned.source, timeline.attachPositionMs)
                     } else player.setMediaItem(
-                        MediaItem.fromUri(url),
+                        MediaItem.fromUri(Session.url(hls.playlist_url)),
                         timeline.attachPositionMs,
                     )
                     attachRecipe(recipe)
@@ -3570,12 +3566,6 @@ class Controller internal constructor(
         // failure interrupted, so it is abandoned rather than left to commit
         // over the recovery.
         abandonPreparedReplacement(failed = false)
-        // Another ingress may already have dropped more of this rolling
-        // playlist. Create a new origin at the desired film position.
-        val rollingFilmTarget = if (!sessionIsVod && !directTransport && !progressiveTransport &&
-            player.currentManifest is HlsManifest) {
-            heldSeek?.targetMs ?: positionForPlaybackIntent()
-        } else null
         val attachPosition = when {
             progressiveTransport -> 0L
             // The viewer's destination, on this item's own timeline.
@@ -3594,11 +3584,7 @@ class Controller internal constructor(
         // verdict for the failed item is stale, and the successor needs the
         // startup deadline rather than the predecessor's established one.
         stallGuard.invalidateForPlaybackAttempt()
-        val attempt = beginPlaybackAttempt("node-failover")
-        if (rollingFilmTarget != null) {
-            openSession(rollingFilmTarget, attempt, presentationSequence, mediaIngress = next.removeSuffix(path))
-            return true
-        }
+        beginPlaybackAttempt("node-failover")
         // A progressive remux answers its achieved origin in a response
         // header, and the tracker only accepts a response whose URI it is
         // expecting. Re-arming it here is what keeps every position after a
