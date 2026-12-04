@@ -109,23 +109,26 @@ async function activityLoadRecEvents(id,generation){
   const cached=ACTIVITY_DATA.recEvents.get(id);
   if(cached&&(cached.busy||Date.now()-cached.at<15000))return;
   ACTIVITY_DATA.recEvents.set(id,{...(cached||{rows:[]}),busy:true,at:cached?cached.at:0});
+  // A response that arrives after sign-out belongs to the old session: store nothing.
+  const epoch=ACTIVITY_EPOCH;
   try{
     const page=await api(`/dvr/recordings/${encodeURIComponent(id)}/events?limit=50`);
-    if(!activityCurrent(generation))return;
+    if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;
     ACTIVITY_DATA.recEvents.set(id,{rows:page.rows||[],at:Date.now(),busy:false});
-  }catch(e){ACTIVITY_DATA.recEvents.set(id,{rows:cached?cached.rows:[],error:e.message,at:Date.now(),busy:false});}
-  finally{activityRepaint();}
+  }catch(e){if(epoch===ACTIVITY_EPOCH)ACTIVITY_DATA.recEvents.set(id,{rows:cached?cached.rows:[],error:e.message,at:Date.now(),busy:false});}
+  finally{if(epoch===ACTIVITY_EPOCH)activityRepaint();}
 }
 async function activityLoadJob(id,generation){
   const cached=ACTIVITY_DATA.jobDetail.get(id);
   if(cached&&(cached.busy||Date.now()-cached.at<5000))return;
   ACTIVITY_DATA.jobDetail.set(id,{...(cached||{}),busy:true,at:cached?cached.at:0});
+  const epoch=ACTIVITY_EPOCH;
   try{
     const detail=await api(`/cluster/jobs/${encodeURIComponent(id)}`);
-    if(!activityCurrent(generation))return;
+    if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;
     ACTIVITY_DATA.jobDetail.set(id,{detail,at:Date.now(),busy:false});
-  }catch(e){ACTIVITY_DATA.jobDetail.set(id,{detail:cached&&cached.detail,error:e.message,at:Date.now(),busy:false});}
-  finally{activityRepaint();}
+  }catch(e){if(epoch===ACTIVITY_EPOCH)ACTIVITY_DATA.jobDetail.set(id,{detail:cached&&cached.detail,error:e.message,at:Date.now(),busy:false});}
+  finally{if(epoch===ACTIVITY_EPOCH)activityRepaint();}
 }
 
 // A row that opens loads what only its detail shows.

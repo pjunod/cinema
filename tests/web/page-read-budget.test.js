@@ -1859,6 +1859,9 @@ test("A failed job lists the code every charged attempt ended with", () => {
      function activityNodeName(id){return id;} function activityRequestedBy(){return "Library scan";}
      function activityJobProgressRow(){return null;} function activityJobWaitText(){return "";}
      function activityJobActions(){return "";} function fmtBytes(v){return String(v);}
+     const ACTIVITY_REFUSAL_CODES=new Set(["node_local_refusal"]),ACTIVITY_YIELD_REASONS={};
+     ${shippedSource("activityAttemptRefused")}
+     ${shippedSource("activityAttemptWords")}
      ${shippedSource("activityJobDetailHtml")}
      return activityJobDetailHtml;`,
   )((value) => String(value), {

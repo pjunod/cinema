@@ -8,10 +8,10 @@
 const ACTIVITY_CLUSTER={status:null,at:0,busy:false,error:null};
 async function activityLoadClusterStatus(generation){
   const c=ACTIVITY_CLUSTER;if(c.busy||Date.now()-c.at<5000||!activityClustered())return;
-  c.busy=true;
-  try{const s=await api("/cluster/status",{keepSessionOn401:true});if(!activityCurrent(generation))return;c.status=s;c.at=Date.now();c.error=null;}
-  catch(e){c.error=e.message||String(e);c.at=Date.now();}
-  finally{c.busy=false;activityRepaint();}
+  c.busy=true;const epoch=ACTIVITY_EPOCH;
+  try{const s=await api("/cluster/status",{keepSessionOn401:true});if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;c.status=s;c.at=Date.now();c.error=null;}
+  catch(e){if(epoch===ACTIVITY_EPOCH){c.error=e.message||String(e);c.at=Date.now();}}
+  finally{if(epoch===ACTIVITY_EPOCH){c.busy=false;activityRepaint();}}
 }
 function activityMini(u,l){
   if(u==null||l==null)return '<span class="muted">unknown</span>';
@@ -28,7 +28,10 @@ function activityNodeFacts(id){
   const recs=(ACTIVITY_DVR.rows||[]).filter(r=>!activityClustered()||(r.observation&&r.observation.owner_node_id)===id);
   const jobs=(o&&o.running||[]).filter(j=>!activityClustered()||j.owner_node_id===id);
   const kept=per?(per.retained_output||[]).reduce((n,r)=>n+(Number(r.bytes)||0),0):null;
-  return {id,per,w,fresh,answered,status,watchers,recs,jobs,kept};
+  // The overview lists at most 50 running jobs; its per-node counts are whole.
+  const counted=o&&o.nodes&&(activityClustered()?o.nodes[id]:Object.values(o.nodes)[0]);
+  const jobCount=counted&&Number.isFinite(counted.running)?counted.running:jobs.length;
+  return {id,per,w,fresh,answered,status,watchers,recs,jobs,jobCount,kept};
 }
 function activityNodeIdsAll(){
   const d=ACTIVITY_DATA.detail||{};
@@ -45,7 +48,7 @@ function activityNodeRowHtml(f,leader){
   const w=f.fresh?f.w:null,num=v=>f.answered?esc(String(v)):"—";
   return `<tr class="nrow" data-key="${esc(key)}" data-open-key="${esc(key)}" onclick='activityRowClick(event,${esc(JSON.stringify(key))})'><td>${activityChevron(key,`Show details for ${name}`)} <span class="act-dot ${tone}"></span> <b style="font-size:14px">${esc(name)}</b> ${roles.map(t=>`<span class="act-tag">${esc(t)}</span>`).join(" ")}${note?` <span class="${tone}" style="font-size:12.5px;margin-left:8px">${esc(note)}</span>`:""}</td>
     <td>${w?activityMini(w.heavy_in_use,w.heavy_limit):activityMini()}</td><td>${w?activityMini(w.software_used,w.software_limit):activityMini()}</td><td>${w?activityMini(w.hardware_used,w.hardware_limit):activityMini()}</td><td>${activityReadersMini(f.id)}</td>
-    <td class="mono">${num(f.watchers.length)}</td><td class="mono">${num(f.recs.length)}</td><td class="mono">${num(f.jobs.length)}</td><td class="mono">${f.kept==null?"—":esc(fmtBytes(f.kept)||"0 B")}</td></tr>
+    <td class="mono">${num(f.watchers.length)}</td><td class="mono">${num(f.recs.length)}</td><td class="mono">${num(f.jobCount)}</td><td class="mono">${f.kept==null?"—":esc(fmtBytes(f.kept)||"0 B")}</td></tr>
     <tr class="drawer" data-key="det:${esc(key)}"${open?"":" hidden"}><td colspan="9">${open?activityNodeDetailHtml(f,local):""}</td></tr>`;
 }
 // Source readers: background reads a node holds now (every node's, for id
@@ -72,7 +75,7 @@ function activityNodeDetailHtml(f,local){
   const doing=[];
   for(const x of f.watchers){
     if(x.live){const r=x.live,sid=String(r.stop_id||"");doing.push([`<b>${esc(r.channel_number?`${r.channel_number} · ${r.programme_title||r.channel_name}`:r.channel_name)}</b>`,"Live TV",esc(r.user||""),esc(`watching ${actSpan((r.age_seconds||0)*1000)}`),actState("good","Playing"),admin&&sid?`<button class="danger" onclick='activityStopStream(${esc(JSON.stringify(id))},"live",${esc(JSON.stringify(sid))},${esc(JSON.stringify(r.channel_name||""))})'>Stop</button>`:""]);continue;}
-    const de=x.de,se=activityObservedVodSession(x.session),st=activityStreamState(se),pos=se&&Number.isSafeInteger(se.reported_position_ms)?clockFromSec(se.reported_position_ms/1000):"";
+    const de=x.de,se=activityObservedVodSession(x.session),st=activityStreamState(se),pos=se&&Number.isSafeInteger(se.reported_position_ms)?clockFromSec(se.reported_position_ms/1000):Number.isSafeInteger(de.position_ms)?clockFromSec(de.position_ms/1000):"";
     const {kind,id:stopId,node:stopNode}=activityStopHandle(de,activityRoute(de)?.worker);
     doing.push([`<b>${esc(de.title||"Stream")}</b>`,esc(`Stream · ${activityMethodLabel(de.method,se&&se.encoder||de.encoder)}`),esc([de.user,de.client].filter(Boolean).join(" · ")),esc([pos,de.delivered_bps?fmtMbps(de.delivered_bps):""].filter(Boolean).join(" · ")||"—"),actState(st&&st.cls==="bad"?"bad":st&&["hold","wait"].includes(st.cls)?"warn":"good",st&&st.cls!=="active"?st.label:"Playing"),admin&&stopId?`<button class="danger" onclick='activityStopStream(${esc(JSON.stringify(stopNode||id))},${esc(JSON.stringify(kind))},${esc(JSON.stringify(String(stopId)))},${esc(JSON.stringify(de.title||""))})'>Stop</button>`:""]);
   }
@@ -81,9 +84,9 @@ function activityNodeDetailHtml(f,local){
   for(const j of f.jobs){const p=activityJobProgressRow(j),pct=p&&p.total_bytes?Math.round(p.bytes_read/p.total_bytes*100):null;
     doing.push([`<b>${esc(j.title||activityKindLabel(j.kind))}</b>`,esc(`${activityGroupLabel(j.group)} · ${activityKindLabel(j.kind)}`),esc(activityRequestedBy(j)),pct!=null?actPbar(pct,`${pct}%${p.eta_ms!=null?` · ${actSpan(p.eta_ms)} left`:""}`):'<span class="muted">running</span>',actState("acc","Running"),admin?`<button onclick='activityJobCancel(${esc(JSON.stringify(j.id))})'>Cancel</button>`:""]);}
   const per=f.per||{};
-  if(per.producing){const p=per.producing;doing.push([`<b>${esc(p.title)}</b>`,"Pre-transcode",esc(p.reason||""),actPbar(p.percent||0,`${p.percent!=null?p.percent+"% · ":""}${p.index} of ${p.total}`),actState("acc","Running"),admin?'<button onclick="activityStopProducer()">Stop pass</button>':""]);}
+  if(per.producing){const p=per.producing;doing.push([`<b>${esc(p.title)}</b>`,"Pre-transcode",esc(p.reason||""),actPbar(p.percent||0,`${p.percent!=null?p.percent+"% · ":""}${p.index} of ${p.total}`),actState("acc","Running"),admin?activityProducerActs({...p,node_id:p.node_id||id},false):""]);}
   for(const ow of (per.offline||[])){const send=ow.kind==="send",pct=send&&ow.bytes_total?Math.round(ow.bytes_sent/ow.bytes_total*100):ow.percent||0;
-    doing.push([`<b>${esc(ow.title)}</b>`,esc(`Offline download · ${ow.target_height}p`),esc(ow.user),actPbar(pct,send?`${pct}% · ${fmtBytes(ow.bytes_sent)||"0 B"} of ${fmtBytes(ow.bytes_total)||"?"}`:`${pct}%`),actState("acc",send?"Sending":"Preparing"),admin?`<button onclick='activityStopOffline(${esc(JSON.stringify(ow.id))})'>Stop</button>`:""]);}
+    doing.push([`<b>${esc(ow.title)}</b>`,esc(`Offline download · ${ow.target_height}p`),esc(ow.user),actPbar(pct,send?`${pct}% · ${fmtBytes(ow.bytes_sent)||"0 B"} of ${fmtBytes(ow.bytes_total)||"?"}`:`${pct}%`),actState("acc",send?"Sending":"Preparing"),admin?`<button onclick='activityStopOffline(${esc(JSON.stringify(ow.node_id||id))},${esc(JSON.stringify(ow.id))})'>Stop</button>`:""]);}
   const procs=(per.processes||[]).map(p=>[esc(p.purpose),esc(p.program),esc(String(p.pid)),esc(`${p.class==="realtime"?"Playback":"Background"}${p.observed&&p.observed.nice!=null?` · nice ${p.observed.nice}`:""}${p.observed&&p.observed.io_level!=null?` · I/O ${p.observed.io_level}`:""}${p.applied===false?" · priority not applied":""}`),esc(actSpan(Date.now()-p.started_at_ms)),admin&&p.stoppable?`<button class="danger" onclick='activityStopProcess(${esc(JSON.stringify(id))},${esc(JSON.stringify(p.pid))},${esc(JSON.stringify(p.purpose))})'>Stop</button>`:""]);
   const kept=(per.retained_output||[]).map(r=>[esc(r.title||"(unknown)"),esc(String(r.state||"").replace(/^./,c=>c.toUpperCase())),esc(fmtBytes(r.bytes)||"0 B"),esc(r.attached?"Being read by a stream":"Not in use"),"",admin&&r.state!=="releasing"?`<button${r.attached?' disabled title="A stream is reading this output"':""} onclick='activityReleaseRetained(${esc(JSON.stringify(id))},${esc(JSON.stringify(r.nonce))})'>Release</button>`:""]);
   const rd=activityNodeReaders(id),byRoot=new Map();
@@ -123,7 +126,7 @@ function activityNodesHtml(){
   const leader=(ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.leader_node_id)||(ACTIVITY_CLUSTER.status&&((ACTIVITY_CLUSTER.status.nodes||[]).find(n=>n.status&&n.status.raft&&n.status.raft.is_leader)||{}).membership||{}).node_id;
   const known=facts.filter(f=>f.fresh),sum=(a,b)=>known.reduce((n,f)=>n+Number(f.w[a]||0),0)+"/"+known.reduce((n,f)=>n+Number(f.w[b]||0),0);
   const answered=facts.filter(f=>f.answered);
-  const total=clustered?`<tr class="total" data-key="total"><td><b style="margin-left:34px">All nodes</b>${known.length<facts.length?' <span class="muted" style="font-size:12px">· unknown nodes left out</span>':""}</td><td>${activityMini(...sum("heavy_in_use","heavy_limit").split("/").map(Number))}</td><td>${activityMini(...sum("software_used","software_limit").split("/").map(Number))}</td><td>${activityMini(...sum("hardware_used","hardware_limit").split("/").map(Number))}</td><td>${activityReadersMini(null)}</td><td class="mono">${answered.reduce((n,f)=>n+f.watchers.length,0)}</td><td class="mono">${answered.reduce((n,f)=>n+f.recs.length,0)}</td><td class="mono">${answered.reduce((n,f)=>n+f.jobs.length,0)}</td><td class="mono">${esc(fmtBytes(answered.reduce((n,f)=>n+(f.kept||0),0))||"0 B")}</td></tr>`:"";
+  const total=clustered?`<tr class="total" data-key="total"><td><b style="margin-left:34px">All nodes</b>${known.length<facts.length?' <span class="muted" style="font-size:12px">· unknown nodes left out</span>':""}</td><td>${activityMini(...sum("heavy_in_use","heavy_limit").split("/").map(Number))}</td><td>${activityMini(...sum("software_used","software_limit").split("/").map(Number))}</td><td>${activityMini(...sum("hardware_used","hardware_limit").split("/").map(Number))}</td><td>${activityReadersMini(null)}</td><td class="mono">${answered.reduce((n,f)=>n+f.watchers.length,0)}</td><td class="mono">${answered.reduce((n,f)=>n+f.recs.length,0)}</td><td class="mono">${answered.reduce((n,f)=>n+f.jobCount,0)}</td><td class="mono">${esc(fmtBytes(answered.reduce((n,f)=>n+(f.kept||0),0))||"0 B")}</td></tr>`:"";
   const missing=facts.length-answered.length;
   return `${clustered?activityClusterStripHtml():""}<section class="act-lane" style="margin:16px 0 0" data-key="lane:nodes"><div class="act-lanehead"><h2>${clustered?"Nodes":"Server"}</h2><small>${clustered?`${answered.length} of ${facts.length} answered`:"this server"}</small><span class="sp"></span>${actXall()}</div>
     <table class="act-ntable"><thead><tr><th style="width:26%">${clustered?"Node":"Server"}</th><th>Heavy work</th><th>CPU threads</th><th>GPU sessions</th><th>Readers</th><th>Viewers</th><th>Recording</th><th>Jobs</th><th>Kept output</th></tr></thead><tbody>${facts.map(f=>activityNodeRowHtml(f,leader)).join("")}${total}</tbody></table></section>

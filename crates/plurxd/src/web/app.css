@@ -4317,7 +4317,7 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 /* ---- Activity (pages/activity-ui.js) --------------------------------------
    One row shape, one in-place detail block, one lane, used by every tab. The
    approved renderings are docs/mockups/activity-redesign.html. */
-#activity-root{container-type:inline-size;font-size:15px;line-height:1.5}
+#activity-root{container-type:inline-size;font-size:15px;line-height:1.5;--act-busy:#5b8def}
 #activity-root button{font:inherit;cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:5px 10px;font-size:13px;background:var(--panel2);color:var(--text);font-weight:600;white-space:nowrap;min-height:0}
 #activity-root button:disabled{opacity:.45;cursor:default}
 #activity-root button.pri{background:var(--accent);color:var(--btn-ink);border-color:transparent}
@@ -4332,7 +4332,7 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .act-phead .sp,.act-lanehead .sp{flex:1}
 .act-live{display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--muted)}
 .act-dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none;display:inline-block}
-.act-dot.good{background:var(--good)}.act-dot.warn{background:var(--warn)}.act-dot.bad{background:var(--bad)}.act-dot.acc{background:var(--accent)}
+.act-dot.good{background:var(--good)}.act-dot.warn{background:var(--warn)}.act-dot.bad{background:var(--bad)}.act-dot.acc{background:var(--act-busy)}
 .act-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));border:1px solid var(--line);border-radius:var(--radius);background:var(--panel);overflow:hidden}
 .act-strip>div{padding:11px 16px 12px;border-left:1px solid var(--line)}
 .act-strip>div:first-child{border-left:0}
@@ -4367,7 +4367,7 @@ button.listtoggle.fav.on{border-color:var(--bad);color:var(--bad)}
 .act-st.bad{border-color:color-mix(in srgb,var(--bad) 45%,var(--line))}
 .act-st.warn{border-color:color-mix(in srgb,var(--warn) 45%,var(--line));color:var(--text)}
 .act-bar{height:5px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:5px}
-.act-bar i{display:block;height:100%;background:var(--accent)}
+.act-bar i{display:block;height:100%;background:var(--act-busy)}
 .act-bar.rec i{background:var(--bad)}
 .act-meters{display:flex;gap:6px 16px;flex-wrap:wrap}
 .act-meters div{min-width:62px}

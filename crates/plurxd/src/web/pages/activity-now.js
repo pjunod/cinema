@@ -87,8 +87,11 @@ function activityWatchRow(x,d){
   const state=activityStreamState(se),route=activityRoute(de);
   const worker=route?route.worker:(de.node_id||de.source_processed?.node_id);
   const meters=activityStreamMeters(de,se).filter(m=>["Position","Server ahead","Client runway","Delivery rate"].includes(m.k)).map(m=>[m.k==="Delivery rate"?"Rate":m.k,m.v,m.tone]);
+  // Direct and remux plays carry the player's last reported position (the
+  // server sends it only while that report is under a minute old).
+  if(!meters.some(m=>m[0]==="Position")&&Number.isSafeInteger(de.position_ms))meters.unshift(["Position",clockFromSec(de.position_ms/1000)]);
   const proc=(se&&se.vod_observation&&se.vod_observation.processing)||(de.vod_observation&&de.vod_observation.processing);
-  const sub=[de.user||"Viewer unavailable",de.client,de.source_processed?`shared from ${de.source_processed.grant||"another library"}`:"",de.receiver_processed?`from ${de.receiver_processed.source_name}`:"",proc?proc.delivered:""].filter(Boolean).join(" · ");
+  const sub=[de.user||"Viewer unavailable",de.client,de.source_processed?`shared from ${de.source_processed.grant||"another library"}`:"",de.receiver_processed?`from ${de.receiver_processed.source_name}`:"",activityProcessedLabel(de.source_processed||de.receiver_processed),proc?proc.delivered:""].filter(Boolean).join(" · ");
   const height=se&&se.target_height||de.target_height,encoder=se&&se.encoder||de.encoder;
   const how=[activityMethodLabel(de.method,encoder),height?`${height}p`:""].filter(Boolean).join(" · ");
   const tone=!state?"good":state.cls==="bad"?"bad":["hold","wait","idle"].includes(state.cls)?"warn":"good";
@@ -125,6 +128,22 @@ function activityStreamDetailHtml(de,se,stop,names){
   return actBox(facts+delivery+path+tech+actFoot(note,`${stop.replace(">Stop<",">Stop playback<")}${de.item_id?`<a class="ghost sm" href="#/item/${esc(de.item_id)}">Open title →</a>`:""}`));
 }
 
+// Shared processed work is always an upgrade made on the source; the server's
+// reason says which ("Processed Dolby Vision upgrade …").
+function activityProcessedLabel(row){
+  if(!row)return "";
+  return /dolby vision/i.test(String(row.reason||""))?"Dolby Vision upgrade":"Processed upgrade";
+}
+// The pre-transcode pass is stopped by a route that acts on the node serving
+// this page only, so Stop pass is offered for that node's producer alone;
+// Skip this title is addressed to the producer's own node wherever it runs.
+function activityProducerLocal(p){return !p.node_id||p.node_id===activityLocalNode();}
+function activityProducerActs(p,inDetail){
+  const node=String(p.node_id||""),local=activityProducerLocal(p);
+  const skip=`<button${activityBusy("producer-skip:"+node)} onclick='activitySkipProducer(${esc(JSON.stringify(node))})'>Skip this title</button>`;
+  const stop=`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button>`;
+  return local?(inDetail?stop+skip:stop):skip;
+}
 // How to stop a delivery row: a shared stream by its processed-session id on
 // the worker, anything else by the stop handle the server put on the row
 // (stop_kind and stop_id), sent to the node that serves it.
@@ -222,8 +241,8 @@ function activityBackgroundHtml(d){
   for(const sc of activityNodeWork(d,"scans").filter(sc=>sc.status?.running&&sc.status?.phase!=="queued"&&activityInScope(sc.node_id)))
     if(!(o&&(o.running||[]).some(j=>j.library_id===sc.library_id)))rows.get("library").push(actRow({fixedKey:`scan:${sc.node_id||""}:${sc.library_id}`,icon:"work",t:`Scanning ${sc.library}`,d:"Library scan",mid:`<div class="d">${esc(statusText(sc.status))}</div>`,where:"",state:actState("acc","Running")}));
   for(const p of activityNodeWork(d,"producing"))if(activityInScope(p.node_id))rows.get("prep").push(actRow({key:"prep:producer:"+(p.node_id||""),icon:"work",t:p.title,d:`Pre-transcode · ${p.reason} · ${p.index} of ${p.total} this pass`,mid:actProgress(p.percent,`${p.percent!=null?p.percent+"% · ":""}gives up the encoder when someone presses play`),where:actNode(activityNodeName(p.node_id||activityLocalNode())),state:actState("acc","Running"),
-    acts:admin?(p.node_id&&p.node_id!==activityLocalNode()?`<button${activityBusy("producer-skip:"+p.node_id)} onclick='activitySkipProducer(${esc(JSON.stringify(p.node_id))})'>Skip this title</button>`:`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button>`):"",
-    det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityNodeName(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot("Stop pass finishes this title, then stops the pass.",admin?`<button${activityBusy("producer")} onclick="activityStopProducer()">Stop pass</button><button${activityBusy("producer-skip")} onclick="activitySkipProducer()">Skip this title</button>`:""))}));
+    acts:admin?activityProducerActs(p,false):"",
+    det:()=>actBox(actFacts([["Requested by",esc(`Schedule (${p.reason})`)],["Priority","Background"],["Runs on",esc(activityNodeName(p.node_id||activityLocalNode())||"This server")],["This pass",esc(`${p.index} of ${p.total}`)],["Process",esc(p.pid?`ffmpeg · pid ${p.pid}`:"—")]])+actFoot(activityProducerLocal(p)?"Stop pass finishes this title, then stops the pass.":"Skip abandons this title; the pass moves on to the next.",admin?activityProducerActs(p,true):""))}));
   for(const ow of activityNodeWork(d,"offline"))if(activityInScope(ow.node_id))rows.get("prep").push(activityOfflineRow(ow,admin));
   const counts=g=>o&&o.groups.find(x=>x.id===g);
   const lanes=[],idle=[];

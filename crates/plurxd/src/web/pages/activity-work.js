@@ -33,8 +33,12 @@ function activityWorkTabCount(o){
 }
 
 // ---- data ------------------------------------------------------------------
+// The list route serves at most 100 rows a page. Past that, Load more asks for
+// one more page each time, and every refresh re-reads that many pages so the
+// rows already on screen stay current (capped so a refresh stays cheap).
+const ACTIVITY_WORK_PAGE=100,ACTIVITY_WORK_MAX=1000;
 function activityWorkQuery(){
-  const w=ACTIVITY_UI.work,p=new URLSearchParams({state:w.state,limit:String(w.limit)});
+  const w=ACTIVITY_UI.work,p=new URLSearchParams({state:w.state,limit:String(Math.min(ACTIVITY_WORK_PAGE,w.limit))});
   if(w.group!=="all")p.set("group",w.group);if(w.node)p.set("node_id",w.node);if(w.by)p.set("by",w.by);if(w.q)p.set("q",w.q);
   return String(p);
 }
@@ -45,6 +49,15 @@ async function activityLoadWork(generation,force){
   s.workBusy=true;
   try{
     const page=await api(`/cluster/jobs?${url}`);
+    let want=ACTIVITY_UI.work.limit-(page.jobs||[]).length;
+    while(want>0&&page.next_cursor&&epoch===ACTIVITY_EPOCH&&url===activityWorkQuery()){
+      const more=await api(`/cluster/jobs?${url}&cursor=${encodeURIComponent(page.next_cursor)}`);
+      // The queue moves between pages: a job seen on an earlier page is kept
+      // once, and a page that adds nothing new ends the read.
+      const seen=new Set((page.jobs||[]).map(j=>j.id)),fresh=(more.jobs||[]).filter(j=>!seen.has(j.id));
+      page.jobs=(page.jobs||[]).concat(fresh);page.next_cursor=more.next_cursor;want-=fresh.length;
+      if(!fresh.length)break;
+    }
     if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation)||url!==activityWorkQuery())return;
     s.work=page;s.workKey=url;s.workAt=Date.now();s.workError=null;
   }catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.workError=e.message||String(e);}
@@ -83,16 +96,18 @@ function activityWorkSet(patch){
 }
 let ACTIVITY_WORK_SEARCH=0;
 function activityWorkSearch(value){clearTimeout(ACTIVITY_WORK_SEARCH);ACTIVITY_WORK_SEARCH=setTimeout(()=>activityWorkSet({q:value.trim()}),250);}
-function activityWorkMore(){ACTIVITY_UI.work.limit=Math.min(100,ACTIVITY_UI.work.limit+50);ACTIVITY_DATA.workAt=0;activityLoadWork(PAGE_RENDER_GENERATION,true);}
+function activityWorkMore(){const l=ACTIVITY_UI.work.limit;ACTIVITY_UI.work.limit=Math.min(ACTIVITY_WORK_MAX,l<ACTIVITY_WORK_PAGE?ACTIVITY_WORK_PAGE:l+ACTIVITY_WORK_PAGE);ACTIVITY_DATA.workAt=0;activityLoadWork(PAGE_RENDER_GENERATION,true);}
 function activitySelect(id,on){if(on)ACTIVITY_UI.selected.add(id);else ACTIVITY_UI.selected.delete(id);activityRepaint();}
 // Bulk actions run the same verb on every selected row it applies to; the
 // rows it does not apply to are skipped and named.
 async function activityBulk(verb){
   const rows=(ACTIVITY_DATA.work&&ACTIVITY_DATA.work.jobs||[]).filter(j=>ACTIVITY_UI.selected.has(j.id));
-  const fits=j=>verb==="cancel"?["queued","running"].includes(j.state):verb==="front"?j.state==="queued":["failed","cancelled"].includes(j.state)&&j.retry_supported;
+  const fits=j=>verb==="cancel"?["queued","running"].includes(j.state):verb==="front"?j.state==="queued"&&!j.blocked:["failed","cancelled"].includes(j.state)&&j.retry_supported;
   const go=rows.filter(fits),skip=rows.filter(j=>!fits(j));
-  let done=0;const failed=[];
+  let done=0;const failed=[];const epoch=ACTIVITY_EPOCH;
   for(const j of go){
+    // Signed out mid-batch: the rest would act as nobody, so stop.
+    if(epoch!==ACTIVITY_EPOCH)return;
     try{await api(`/cluster/jobs/${encodeURIComponent(j.id)}/${verb==="cancel"?"cancel":verb==="front"?"front":"retry"}`,{method:"POST",body:verb==="retry"?{request_id:crypto.randomUUID()}:{}});done++;}
     catch(e){failed.push(`${j.title||activityKindLabel(j.kind)}: ${e.message}`);}
   }
@@ -106,7 +121,7 @@ async function activitySaveSetting(body,label){
 function activityMeasureCoverage(){return activityAct("coverage","Measuring coverage in the background",async()=>{await api("/analysis/coverage",{method:"POST",body:{}});ACTIVITY_ANALYSIS.coverageAt=0;});}
 async function activityApplyReconcile(){
   const r=ACTIVITY_ANALYSIS.repairs;if(!r||!r.reconcile.length)return;
-  if(!confirm(`Re-create ${r.reconcile.length} queued ${r.reconcile.length===1?"request":"requests"} for the current analysis engine? Nothing is deleted; finished results are untouched.`))return;
+  ACTIVITY_UI.open.delete("review:reconcile");
   const epoch=ACTIVITY_EPOCH;
   return activityAct("repair:reconcile","Requests re-created",async()=>{
     let n=0;
@@ -125,7 +140,7 @@ async function activityApplyReconcile(){
 }
 async function activityApplyLegacy(){
   const r=ACTIVITY_ANALYSIS.repairs;if(!r||!r.legacy.length)return;
-  if(!confirm(`Index ${r.legacy.length} ${r.legacy.length===1?"file":"files"} again whose older index stopped early? Indexes that are complete are not replaced.`))return;
+  ACTIVITY_UI.open.delete("review:legacy");
   return activityAct("repair:legacy","Repairs queued",async()=>{
     let done;
     try{done=await api("/analysis/reopen",{method:"POST",body:{dry_run:false,limit:500,component:"fragment_index",repair_revision:"video-completion-v1",candidates:r.legacy}});}
@@ -134,6 +149,27 @@ async function activityApplyLegacy(){
   });
 }
 
+// A repair says what it will change before it runs: Review opens this list in
+// place (kept open through refreshes like any opened row), and only its own
+// button applies exactly the rows it shows.
+function activityReconcileReason(reason){
+  return ({engine_changed:"Worker version changed",source_changed:"Source file changed",target_changed:"Move to this node",current:"Current request — keep waiting",worker_owned:"Already assigned to a worker",other_component:"Managed by another analysis worker",producer_owned:"Managed by predictive preparation",worker_unknown:"Target node unavailable or needs an update",rebuild_target:"Rebuild requires its original node; restore it or cancel the request before requesting a new rebuild",source_missing:"Source no longer in the catalog",source_unavailable:"Source unavailable on this node"})[reason]||String(reason||"").replace(/_/g," ");
+}
+function activityRepairReviewHtml(kind,r){
+  if(!activityIsOpen("review:"+kind))return "";
+  const rows=kind==="reconcile"?r.reconcile:r.legacy,names=r.names||{},node=id=>id?nodeLabel(names,id)||activityNodeName(id):"Any node";
+  const shown=rows.slice(0,50).map(row=>kind==="reconcile"
+    ?[esc(row.title||`file ${row.file_id??"?"}`),esc(activityReconcileReason(row.reason)),esc(node(row.target_node_id)),esc(node(row.replacement_node_id||row.target_node_id))]
+    :[esc(row.title||`file ${row.file_id??"?"}`),esc(row.component?String(row.component).replace(/_/g," "):"Media index"),esc(row.reason?String(row.reason).replace(/_/g," "):"Stopped early")]);
+  const cols=kind==="reconcile"?[["File","34%"],["Why","30%"],["Now waiting for","18%"],["After","18%"]]:[["File","40%"],["What","25%"],["Why","35%"]];
+  const more=rows.length>50?` · first 50 of ${actNum(rows.length)}`:"";
+  const apply=kind==="reconcile"
+    ?`<button class="pri"${activityBusy("repair:reconcile")} onclick="activityApplyReconcile()">Re-create these ${esc(actNum(rows.length))}</button>`
+    :`<button class="pri"${activityBusy("repair:legacy")} onclick="activityApplyLegacy()">Index these ${esc(actNum(rows.length))} again</button>`;
+  const note=kind==="reconcile"?"Each request is re-created for the current engine. Nothing is deleted; finished results and attempt history are kept.":"Each file is indexed again. Complete indexes are not replaced.";
+  return `<div class="act-pad" data-key="review:${kind}">${actBox(actSection(kind==="reconcile"?"These requests change":"These files are indexed again",`${actNum(rows.length)}${more}`,cols,shown,"Nothing to change.")
+    +actFoot(note,`${apply}<button onclick="activityToggle('review:${kind}',false)">Cancel</button>`))}</div>`;
+}
 // ---- painting ------------------------------------------------------------------
 function activityGroupBarHtml(o){
   const on=ACTIVITY_UI.work.group;
@@ -191,8 +227,8 @@ function activityAnalysisHeaderHtml(o){
   const queued=tot?Math.max(0,files-ready-failed-unknown-(Number(tot.unsupported)||0)):0;
   const pct=n=>files?Math.max(0,Math.min(100,n/files*100)).toFixed(1):0;
   const head=tot?`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px">${esc(actNum(ready))} of ${esc(actNum(files))} files ready</b><span class="muted" style="font-size:13px">measured ${esc(cov.finished_at_ms?actAgo(cov.finished_at_ms):"earlier")}${cov.node_id&&activityClustered()?` on ${esc(activityNodeName(cov.node_id))}`:""} · ${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">measure again</a>`}</span></div>
-    <div class="act-cover" role="img" aria-label="${esc(`${pct(ready)}% ready, ${pct(queued)}% queued, ${pct(failed)}% failed`)}"><i style="width:${pct(ready)}%;background:var(--good)"></i><i style="width:${pct(queued)}%;background:var(--accent)"></i><i style="width:${pct(failed)}%;background:var(--bad)"></i></div>
-    <div class="act-legend"><span><i style="background:var(--good)"></i>Ready ${esc(actNum(ready))}</span><span><i style="background:var(--accent)"></i>Queued or running ${esc(actNum(queued))}</span><span><i style="background:var(--bad)"></i>Failed ${esc(actNum(failed))}</span>${unknown?`<span class="warn">Unknown ${esc(actNum(unknown))}: their node did not answer</span>`:""}${g&&g.pace_per_min&&g.queued?`<span>At ${esc(activityPaceText(g))} the queue empties.</span>`:""}</div>`
+    <div class="act-cover" role="img" aria-label="${esc(`${pct(ready)}% ready, ${pct(queued)}% queued, ${pct(failed)}% failed`)}"><i style="width:${pct(ready)}%;background:var(--good)"></i><i style="width:${pct(queued)}%;background:var(--act-busy)"></i><i style="width:${pct(failed)}%;background:var(--bad)"></i></div>
+    <div class="act-legend"><span><i style="background:var(--good)"></i>Ready ${esc(actNum(ready))}</span><span><i style="background:var(--act-busy)"></i>Queued or running ${esc(actNum(queued))}</span><span><i style="background:var(--bad)"></i>Failed ${esc(actNum(failed))}</span>${unknown?`<span class="warn">Unknown ${esc(actNum(unknown))}: their node did not answer</span>`:""}${g&&g.pace_per_min&&g.queued?`<span>At ${esc(activityPaceText(g))} the queue empties.</span>`:""}</div>`
     :cov&&cov.error?`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px" class="bad">Coverage measurement failed</b><span class="muted" style="font-size:13px">${esc(cov.error)}${cov.node_id&&activityClustered()?` · on ${esc(activityNodeName(cov.node_id))}`:""} · ${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">try again</a>`}</span></div>`
     :`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px">Coverage not measured yet</b><span class="muted" style="font-size:13px">${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">measure now</a> · walks the whole catalogue in the background`}</span></div>`;
   const opt=(id,value,list,save)=>`<select id="${id}" onchange="${esc(save)}">${list.map(([v,l])=>`<option value="${esc(v)}"${String(value)===String(v)?" selected":""}>${esc(l)}</option>`).join("")}</select>`;
@@ -204,8 +240,8 @@ function activityAnalysisHeaderHtml(o){
     <label>Give up after ${opt("act-an-tries",tries,[3,5,10,20].map(n=>[String(n),`${n} tries`]),"activitySaveSetting({analysis_max_attempts:Number(this.value)},'Saved')")}</label>
     <span style="flex:1"></span><a href="#/settings/analysis">All analysis settings →</a></div>`;
   const r=a.repairs,repairs=[];
-  if(r&&r.reconcile.length)repairs.push(`<div class="act-cause" data-key="repair:reconcile"><span class="act-dot acc"></span><div class="b"><b>${esc(actPlural(r.reconcile.length,"queued request"))}${r.reconcileMore?"+":""} ${r.reconcile.length===1?"was":"were"} created for an older analysis engine</b><span>Moving them re-creates each request for the current engine. Nothing is deleted; finished results are untouched.</span></div><button${activityBusy("repair:reconcile")} onclick="activityApplyReconcile()">Re-create the ${esc(actNum(r.reconcile.length))}</button></div>`);
-  if(r&&r.legacy.length)repairs.push(`<div class="act-cause" data-key="repair:legacy"><span class="act-dot acc"></span><div class="b"><b>${esc(actPlural(r.legacy.length,"older index","older indexes"))} stopped early</b><span>Indexing them again builds a complete index. Complete indexes are not replaced.</span></div><button${activityBusy("repair:legacy")} onclick="activityApplyLegacy()">Repair the ${esc(actNum(r.legacy.length))}</button></div>`);
+  if(r&&r.reconcile.length)repairs.push(`<div class="act-cause" data-key="repair:reconcile"><span class="act-dot acc"></span><div class="b"><b>${esc(actPlural(r.reconcile.length,"queued request"))}${r.reconcileMore?"+":""} ${r.reconcile.length===1?"was":"were"} created for an older analysis engine</b><span>Moving them re-creates each request for the current engine. Nothing is deleted; finished results are untouched.</span></div>${activityIsOpen("review:reconcile")?"":`<button onclick="activityToggle('review:reconcile',true)">Review the ${esc(actNum(r.reconcile.length))}</button>`}</div>${activityRepairReviewHtml("reconcile",r)}`);
+  if(r&&r.legacy.length)repairs.push(`<div class="act-cause" data-key="repair:legacy"><span class="act-dot acc"></span><div class="b"><b>${esc(actPlural(r.legacy.length,"older index","older indexes"))} stopped early</b><span>Indexing them again builds a complete index. Complete indexes are not replaced.</span></div>${activityIsOpen("review:legacy")?"":`<button onclick="activityToggle('review:legacy',true)">Review the ${esc(actNum(r.legacy.length))}</button>`}</div>${activityRepairReviewHtml("legacy",r)}`);
   return actLane("lane:analysis","Analysis",ACTIVITY_GROUP_BLURB.analysis,`<div class="act-pad">${head}</div>${ctl}`)
     +activityCausesHtml("analysis",o)
     +(repairs.length?actLane("lane:repairs","Repairs","Shown only when there is something to repair. Each says what it will change before it runs.",repairs.join("")):"");
@@ -240,10 +276,20 @@ function activityJobProgressHtml(j){
     const pct=p.total_bytes?Math.round(p.bytes_read/p.total_bytes*100):null;
     return actProgress(pct,[pct!=null?`${pct}%`:String(p.stage||"").replace(/_/g," "),p.throughput_bps?`${fmtBytes(p.throughput_bps)}/s`:"",p.eta_ms!=null?`about ${actSpan(p.eta_ms)} left`:""].filter(Boolean).join(" · "));
   }
+  const scan=j.state==="running"?activityScanFor(j):null;
+  if(scan){const pr=scan.status.progress,pct=pr&&pr.found?Math.round(pr.processed/pr.found*100):null;
+    return pct!=null?actProgress(pct,`${actNum(pr.processed)} of ${actNum(pr.found)} files`):`<div class="d">${esc(scan.status.phase==="enriching"?"Fetching metadata":"Finding files")}</div>`;}
   if(j.state==="running")return `<div class="d">${esc(j.observation&&j.observation.stage?String(j.observation.stage).replace(/_/g," "):"Running · no progress reported")}</div>`;
   if(j.state==="failed")return `<div class="d bad">${esc(analysisErrorInfo(j.error_code).title)}${j.owner_node_id?` on ${esc(activityNodeName(j.owner_node_id))}`:""}</div>`;
   if(j.state==="queued")return `<div class="d">${esc(j.reason||activityJobWaitText(j))}</div>`;
   return `<div class="d">${esc(j.updated_at_ms?`Finished ${actAgo(j.updated_at_ms)}`:"")}</div>`;
+}
+// A running library scan's own progress: the scan status of its library on
+// the node that holds it (detail.nodes), so the row shows files done of found.
+function activityScanFor(j){
+  if(!/scan/.test(String(j.kind||""))||j.library_id==null)return null;
+  const all=activityNodeWork(ACTIVITY_DATA.detail||{},"scans").filter(sc=>sc.library_id===j.library_id&&sc.status&&sc.status.running);
+  return all.find(sc=>sc.node_id===j.owner_node_id)||all[0]||null;
 }
 function activityJobWaitText(j){
   if(j.not_before_ms>Date.now())return `Retrying at ${new Date(j.not_before_ms).toLocaleTimeString([], {hour:"numeric",minute:"2-digit"})}`;
@@ -255,18 +301,53 @@ function activityRequestedBy(j){
   const by=j.requested_by||(j.waiters&&j.waiters[0]&&j.waiters[0].consumer_kind)||j.trigger;
   return ({playback:"Playback",manual:"You",admin:"You",schedule:"Schedule",discovery:"Discovery",library:"Schedule"})[by]||(by?String(by).replace(/_/g," "):"—");
 }
+// Row actions follow the renderings: a running job offers Cancel; a queued one
+// Move to front and Cancel; a blocked one Run on… and Cancel; a failed one
+// Retry. The opened row's footer adds the rest (Run on… for any queued job,
+// Retry on another node, Open title, Review library locations).
 function activityJobActions(j,inDetail=false){
-  const id=JSON.stringify(j.id),acts=[],cluster=activityClustered()&&Object.keys(activityNames()).length>1;
-  if(j.state==="queued"&&!j.front&&j.position!==1)acts.push(`<button${activityBusy("job:"+j.id)} onclick='activityJobFront(${esc(id)})'>Move to front</button>`);
-  if(j.state==="queued"&&cluster&&!j.targeted)acts.push(`<button${activityBusy("job:"+j.id)} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
+  const id=JSON.stringify(j.id),acts=[],cluster=activityClustered()&&Object.keys(activityNames()).length>1,busy=activityBusy("job:"+j.id);
+  const queued=j.state==="queued";
+  if(queued&&!j.blocked&&!j.front&&j.position!==1)acts.push(`<button${busy} onclick='activityJobFront(${esc(id)})'>Move to front</button>`);
+  if(queued&&cluster&&!j.targeted&&(j.blocked||inDetail))acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.refused_by||""))},node=>activityJobRunOn(${esc(id)},node))'>Run on…</button>`);
   if(["failed","cancelled"].includes(j.state)&&j.retry_supported){
-    acts.push(`<button${activityBusy("job:"+j.id)} onclick='activityJobRetry(${esc(id)})'>Retry</button>`);
-    if(inDetail&&cluster)acts.push(`<button${activityBusy("job:"+j.id)} onclick='activityChooseNode(${esc(JSON.stringify(j.owner_node_id||""))},node=>activityJobRetry(${esc(id)},node))'>Retry on another node</button>`);
+    acts.push(`<button${busy} onclick='activityJobRetry(${esc(id)})'>Retry</button>`);
+    if(inDetail&&cluster)acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.owner_node_id||""))},node=>activityJobRetry(${esc(id)},node))'>Retry on another node</button>`);
   }
-  if(["queued","running"].includes(j.state))acts.push(`<button${activityBusy("job:"+j.id)} onclick='activityJobCancel(${esc(id)})'>Cancel</button>`);
-  if(inDetail&&j.item_id)acts.push(`<a class="ghost sm" href="#/item/${esc(j.item_id)}">Open title →</a>`);
   if(inDetail&&j.blocked&&j.library_id!=null)acts.push('<a class="ghost sm" href="#/settings/libraries">Review library locations</a>');
+  if(["queued","running"].includes(j.state))acts.push(`<button${busy} onclick='activityJobCancel(${esc(id)})'>Cancel</button>`);
+  if(inDetail&&j.item_id)acts.push(`<a class="ghost sm" href="#/item/${esc(j.item_id)}">Open title →</a>`);
   return acts.join(" ");
+}
+// Attempt outcomes and reasons in words. The stable code stays on the element
+// as its title (and in Copy details), never as visible text.
+const ACTIVITY_REFUSAL_CODES=new Set(["node_local_refusal","root_unreadable","source_unreadable"]);
+const ACTIVITY_YIELD_REASONS={
+  node_local_refusal:"This node couldn’t read the source",source_attestation_failed:"Couldn’t confirm the source file is the same",
+  source_attestation_timeout:"Checking the source file took too long",awaiting_artifact_repair:"Waiting for damaged output to be repaired",
+  cache_maintenance:"Waited for cache maintenance",source_changed:"The source file changed",
+  foreground_preempted:"Gave way to someone pressing play",preempted:"Gave way to more urgent work",
+  worker_interrupted:"Its worker was interrupted",worker_retired:"Its worker was replaced",
+  source_registration_unavailable:"The source wasn’t registered yet",refit_interrupted:"Dolby Vision refit was interrupted",
+  levels_preempted:"Gave way to playback while measuring levels",levels_source_interrupted:"Lost the source while measuring levels",
+  title_interrupted:"Title pass was interrupted",title_source_interrupted:"Lost the source during the title pass",
+  m7_fit_changed:"Dolby Vision fit changed; starting again",fel_recipe_pending:"Waiting for the Dolby Vision recipe",
+  library_turn_limit:"Gave other libraries a turn",subtitle_admission_busy:"Subtitle work was full",
+  reader_to_viewer:"Gave its reader to a viewer",node_draining:"Its node stopped taking new work",shutdown:"Its node was shutting down",paused:"Its group was paused"};
+function activityAttemptRefused(a){return ACTIVITY_REFUSAL_CODES.has(a.yield_reason||a.error_code||"");}
+/** @returns {{outcome:string,reason:string,code:string}} */
+function activityAttemptWords(a,job){
+  const code=String(a.yield_reason||a.error_code||"");
+  if(activityAttemptRefused(a)){
+    const own=job.blocked&&job.refused_by===a.node_id&&job.reason;
+    // The job's reason names the path; the attempt says what this node could not do.
+    const path=own&&String(job.reason).match(/can(?:’t|'t|not)? read (\S+?)\.?(?:\s|$)/);
+    return {outcome:"Refused",reason:path?`Can’t read ${path[1]}`:"This node couldn’t read the source",code};
+  }
+  const outcome=({succeeded:"Succeeded",failed:"Failed",yielded:"Handed back",retry:"Failed · will retry",lease_expired:"Lease lapsed",cancelled:"Cancelled"})[a.outcome]||(a.outcome?String(a.outcome).replace(/_/g," "):"Running");
+  if(a.outcome==="yielded")return {outcome,reason:ACTIVITY_YIELD_REASONS[code]||(code?code.replace(/_/g," "):"Reason not recorded"),code};
+  if(code)return {outcome,reason:analysisErrorInfo(code).title,code};
+  return {outcome,reason:["failed","retry"].includes(a.outcome)?"Reason not recorded":"—",code:""};
 }
 // The detail of any job: facts, the stage it is in, its attempt history, and
 // the same controls as its row. Loaded on open and refreshed while open.
@@ -274,13 +355,17 @@ function activityJobDetailHtml(j){
   const cached=ACTIVITY_DATA.jobDetail.get(j.id),detail=cached&&cached.detail,job=detail&&detail.job||j;
   const attempts=detail?detail.attempts||[]:[];
   const p=activityJobProgressRow(job);
-  const charged=job.failed_attempts||0,yields=job.yield_count||0,lost=job.abandoned_count||0;
-  const tries=`${attempts.length||charged} · ${[charged?`${charged} failed`:"",yields?actPlural(yields,"yield"):"",lost?actPlural(lost,"lost lease"):""].filter(Boolean).join(", ")||(job.blocked?(job.refused_by?`refused by ${activityNodeName(job.refused_by)}`:"not started"):"no failures")}`;
+  const charged=job.failed_attempts||0,lost=job.abandoned_count||0;
+  // A refusal is a node declining to start the work, not a try: it is counted
+  // apart, and the yields that remain are hand-backs of work that had begun.
+  const refused=attempts.filter(a=>activityAttemptRefused(a)).length,yields=Math.max(0,(job.yield_count||0)-refused);
+  const tried=detail?attempts.length-refused:charged+yields+lost;
+  const tries=`${tried} · ${[charged?`${charged} failed`:"",yields?actPlural(yields,"yield"):"",lost?actPlural(lost,"lost lease"):"",refused?`refused ${refused===1?"once":refused+" times"}`:""].filter(Boolean).join(", ")||(job.blocked?(job.refused_by?`${activityNodeName(job.refused_by)} can’t run it`:"not started"):"no failures")}`;
   const facts=actFacts([["Requested by",esc(activityRequestedBy(detail&&detail.waiters?{...job,waiters:detail.waiters}:job))],["Priority",esc(job.front?"Front of queue":({0:"Background",1:"Normal",2:"Manual",3:"Foreground"})[job.priority]||"Background")],["Runs on",esc(job.owner_node_id&&job.state==="running"?activityNodeName(job.owner_node_id):job.target_node_id?activityNodeName(job.target_node_id):"Any node")],["Since requested",esc(actSpan(job.age_ms??(Date.now()-job.created_at_ms)))],["Tries",esc(tries)],["Process",esc(p&&p.pid?`${p.program||"worker"} · pid ${p.pid}`:"—")]]);
   const stage=job.state==="running"&&p?actSection("Stage",String(p.stage||"").replace(/_/g," "),[["Stage","22%"],["Read","22%","mono"],["Speed","14%","mono"],["Elapsed","14%","mono"],["Time left","28%","mono"]],[[esc(String(p.stage||"").replace(/_/g," ")),esc(p.total_bytes?`${fmtBytes(p.bytes_read)} of ${fmtBytes(p.total_bytes)}`:fmtBytes(p.bytes_read)||"—"),esc(p.throughput_bps?`${fmtBytes(p.throughput_bps)}/s`:"—"),esc(actSpan(p.elapsed_ms)),esc(p.eta_ms!=null?`about ${actSpan(p.eta_ms)}`:"—")]],"")
     :`<div class="act-dsec"><div class="act-dhead"><b>Stage</b><span>${esc(job.state==="queued"?(j.reason||activityJobWaitText(job)):job.state==="running"?"Running · no progress reported":job.state==="failed"?`Stopped after ${actPlural(charged,"try","tries")}`:job.state)}</span></div></div>`;
   const now=job.observed_at_ms||Date.now();
-  const hist=attempts.slice().reverse().map(a=>[esc(activityNodeName(a.node_id)),esc(({succeeded:"Succeeded",failed:"Failed",yielded:"Yielded",retry:"Failed · retried",lease_expired:"Lease lapsed",cancelled:"Cancelled"})[a.outcome]||(a.outcome?String(a.outcome):"Running")),a.error_code?`${esc(analysisErrorInfo(a.error_code).title)} <span class="mono muted">${esc(a.error_code)}</span>`:esc(a.outcome==="yielded"||a.outcome==="failed"||a.outcome==="retry"?"Reason not recorded":"—"),esc(actClock(a.started_at_ms)),esc(actSpan((a.finished_at_ms??now)-a.started_at_ms))]);
+  const hist=attempts.slice().reverse().map(a=>{const w=activityAttemptWords(a,job);return [esc(activityNodeName(a.node_id)),esc(w.outcome),w.code?`<span title="${esc(w.code)}">${esc(w.reason)}</span>`:esc(w.reason),esc(actClock(a.started_at_ms)),esc(actSpan((a.finished_at_ms??now)-a.started_at_ms))];});
   const history=actSection("History",detail?actPlural(hist.length,"attempt"):(cached&&cached.error?"unavailable":"loading…"),[["Node","14%"],["Outcome","16%"],["Reason","36%"],["Started","18%","mono"],["Elapsed","16%","mono"]],hist,cached&&cached.error?`Could not load: ${cached.error}`:"No attempts yet.");
   const note=yields&&!charged?"A yield hands work back without counting as a failure.":job.state==="failed"&&job.error_code?analysisErrorInfo(job.error_code).next:"";
   return actBox(facts+stage+history+actFoot(note,activityJobActions(job,true)));
@@ -307,7 +392,7 @@ function activityWorkTableHtml(o){
   const filtered=w.by?held.rows.filter(j=>(j.requested_by||"")===w.by).length:held.rows.length;
   return `<section class="act-lane" style="margin:0" data-key="lane:table"><div class="act-toolbar"><div class="act-seg">${segs.map(([id,label,n])=>`<button aria-pressed="${w.state===id}" onclick='activityWorkSet({state:${esc(JSON.stringify(id))}})'>${esc(label)}${n!=null&&o?` ${esc(actNum(n))}`:""}</button>`).join("")}</div><input type="search" placeholder="Search title, file or job id" value="${esc(w.q)}" style="flex:1;min-width:70px" oninput="activityWorkSearch(this.value)">${nodeSel}${bySel}${actXall()}</div>
     ${bulk}${activityNewMarker("work",held.fresh)}<table class="act-ntable"><thead><tr><th style="width:34px"></th><th style="width:30px"></th><th style="width:20%">Work</th><th style="width:12%">State</th><th style="width:10%">Where</th><th>Progress or what it’s waiting on</th><th style="width:10%">Requested by</th><th style="width:17%"></th></tr></thead><tbody ${activityHoldAttrs("work")}>${body}</tbody></table>
-    <div class="act-toolbar" style="border-top:1px solid var(--line);border-bottom:0"><span class="muted" style="font-size:12.5px">Showing ${esc(actNum(filtered))}${total!=null?` of ${esc(actNum(total))}`:""} · ${w.state==="finished"?"newest first":"sorted by what runs next"} · click a row to open it${ACTIVITY_DATA.workError&&page?` · refresh failed: ${esc(ACTIVITY_DATA.workError)}`:""}</span><span style="flex:1"></span>${page&&page.next_cursor&&w.limit<100?'<button onclick="activityWorkMore()">Load more</button>':""}</div></section>`;
+    <div class="act-toolbar" style="border-top:1px solid var(--line);border-bottom:0"><span class="muted" style="font-size:12.5px">Showing ${esc(actNum(filtered))}${total!=null?` of ${esc(actNum(total))}`:""} · ${w.state==="finished"?"newest first":"sorted by what runs next"} · click a row to open it${ACTIVITY_DATA.workError&&page?` · refresh failed: ${esc(ACTIVITY_DATA.workError)}`:""}</span><span style="flex:1"></span>${page&&page.next_cursor&&w.limit<ACTIVITY_WORK_MAX?'<button onclick="activityWorkMore()">Load more</button>':page&&page.next_cursor?'<span class="muted" style="font-size:12.5px">Search or filter to find the rest</span>':""}</div></section>`;
 }
 function activityWorkHtml(){
   const o=ACTIVITY_DATA.overview,group=ACTIVITY_UI.work.group;

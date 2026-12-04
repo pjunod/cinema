@@ -69,7 +69,8 @@ function busyCluster({unanswered=false,arrive={}}={}){
         placement_attempts:[{unix:nowS-3754,node_id:ID.atlas,outcome:"admission_refused",detail:"no GPU session free"},{unix:nowS-3753,node_id:ID.birch,outcome:"placed"}]},
     ];
     if(!server.unanswered)rows.splice(1,0,{method:"direct",user:"Sam",file_id:102,item_id:202,title:"Harbor Lights · S2 E4",stop_kind:"direct",stop_id:`direct-${"a".repeat(64)}`,
-      started_unix:nowS-712,idle_seconds:0,delivered_bytes:1.9e9,delivered_bps:22400000-tick*100000,node_id:ID.cedar});
+      started_unix:nowS-712,idle_seconds:0,delivered_bytes:1.9e9,delivered_bps:22400000-tick*100000,node_id:ID.cedar,
+      client:"Apple TV",position_ms:1312000+tick*3000,position_age_ms:2000});
     // A new viewer arrives with the first refresh, appended after the others.
     if(tick>=at.viewer)rows.push({method:"remux",user:"Mia",file_id:109,item_id:209,title:"Copper Coast",session_id:"sess-copper",stop_kind:"session",stop_id:"sess-copper",
       started_unix:nowS-30,idle_seconds:0,delivered_bytes:4e7,delivered_bps:12000000,node_id:ID.birch,
@@ -123,7 +124,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
   function detail(){
     const now=Date.now(),tick=server.tick,nowS=S(now),procs=processes(now);
     const scan4k={library_id:3,library:"Movies 4K",status:{running:true,phase:"queued",error:"Can’t read /mnt/media/movies-4k"}};
-    const scanTv={library_id:2,library:"TV Shows",status:{running:true,phase:"scanning",progress:{done:1204+tick*10,total:3880}}};
+    const scanTv={library_id:2,library:"TV Shows",status:{running:true,phase:"scanning",progress:{processed:1204+tick*10,found:3880,changed:0}}};
     const status=id=>({node_id:id,status:id===ID.cedar&&server.unanswered?"timed_out":"answered"});
     return {
       fixture_tick:tick,clustered:true,
@@ -141,7 +142,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
       activity_nodes:[status(ID.atlas),status(ID.birch),status(ID.cedar)],
       node_hostnames:NAMES,
       source_processed:[{stop_id:"src-paper",session_id:"sess-paper",node_id:ID.birch,title:"Paper Moons",viewer:"Lee",grant:"Jo’s library",
-        file_id:103,item_id:203,started_unix:nowS-3753,reason:"Device plays Profile 8.1; the source is Profile 7 FEL"}],
+        file_id:103,item_id:203,started_unix:nowS-3753,reason:"Processed Dolby Vision upgrade runs on Source"}],
       receiver_processed:[],
       analysis:analysis(now,tick),
       processes:procs[ID.atlas],
@@ -186,10 +187,10 @@ function busyCluster({unanswered=false,arrive={}}={}){
   function jobAttempts(id,now){
     const a=(node,outcome,startMin,durMs,code)=>({node_id:node,outcome,started_at_ms:now-startMin*MIN,finished_at_ms:outcome?now-startMin*MIN+durMs:null,error_code:code||null});
     return ({
-      "job-nightferry":[a(ID.cedar,"yielded",3,40000),a(ID.atlas,null,2)],
+      "job-nightferry":[a(ID.cedar,"yielded",3,40000,"foreground_preempted"),a(ID.atlas,null,2)],
       "job-glass":[a(ID.birch,null,9)],
       "job-scan-tv":[a(ID.cedar,null,6)],
-      "job-scan-4k":[a(ID.birch,"retry",10,0,"node_local_refusal"),a(ID.birch,"retry",7,0,"node_local_refusal")],
+      "job-scan-4k":[a(ID.birch,"yielded",10,0,"node_local_refusal"),a(ID.birch,"yielded",7,0,"node_local_refusal")],
       "job-salt":[a(ID.atlas,"failed",57,9000,"local_publish_failed"),a(ID.atlas,"failed",56,14000,"local_publish_failed"),a(ID.atlas,"failed",55,12000,"local_publish_failed")],
       "job-quiet3":[a(ID.cedar,null,1)],
       "job-copper":[a(ID.birch,"failed",40,2000,"source_unavailable"),a(ID.birch,"failed",39,2000,"source_unavailable"),a(ID.birch,"failed",38,2000,"source_unavailable"),a(ID.birch,"failed",37.5,2000,"source_unavailable"),a(ID.birch,"failed",37,2000,"source_unavailable")],
@@ -208,6 +209,8 @@ function busyCluster({unanswered=false,arrive={}}={}){
     // The real queue is larger than the page; counts come from the overview.
     const o=overview(),gs=o.groups.filter(g=>!group||g.id===group);
     const total=!text&&!node&&!by&&state==="active"?gs.reduce((n,g)=>n+g.running+g.queued,0):rows.length;
+    // Only the first page is modelled; a later page is the end of the list.
+    if(q.get("cursor"))return {jobs:[],total,next_cursor:null,observed_at_ms:Date.now(),fixture_tick:server.tick,repairs:[],counts:{}};
     return {jobs:rows.slice(0,limit),total,next_cursor:total>rows.length?"after-"+rows.length:null,observed_at_ms:Date.now(),fixture_tick:server.tick,repairs:[],counts:{}};
   }
   function overview(){
@@ -233,6 +236,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
         {group:"dv",code:"pipeline_superseded",count:1,nodes:[ID.birch],retryable:true,last_ms:now-2*60*MIN},
       ],
       running:running.map(j=>({...j})),
+      nodes:Object.fromEntries(Object.values(ID).map(id=>[id,{running:running.filter(j=>j.owner_node_id===id).length,queued_pinned:0}])),
       blocked:all.filter(j=>j.blocked).map(j=>({...j,reason:"birch can’t read /mnt/media/movies-4k. atlas or cedar can still run it when a slot frees up."})),
       finished:[
         {group:"library",kind:"library_scan",count:1,succeeded:1,failed:0,last_ms:now-14*MIN,node_id:ID.atlas,nodes:1,title:"Movies scan",took_ms:4*MIN},

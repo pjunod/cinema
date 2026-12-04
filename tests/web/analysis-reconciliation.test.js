@@ -49,7 +49,10 @@ test("the repair rows render their counts without echoing server text", () => {
   const h = withRepairs(async () => ({}), {reconcile: candidates(3), reconcileMore: true, legacy: [], names: {}});
   const html = h.run("activityAnalysisHeaderHtml(null)");
   assert.match(html, /3 queued requests\+ were created for an older analysis engine/);
-  assert.match(html, /Re-create the 3/);
+  assert.match(html, /Review the 3/, "the lane offers a review, not the change itself");
+  assert.doesNotMatch(html, /Re-create these/, "nothing to apply until the review is open");
+  h.run("activityToggle('review:reconcile', true)");
+  assert.match(h.run("activityAnalysisHeaderHtml(null)"), /Re-create these 3/);
   assert.doesNotMatch(html, /<img/);
 });
 
@@ -65,14 +68,14 @@ test("applying sends exactly the previewed candidates, in batches, without reass
   assert.ok(h.toasts.some((t) => /135 re-created/.test(t)), `toasts: ${h.toasts}`);
 });
 
-test("nothing is sent when there is nothing previewed or the operator declines", async () => {
+test("nothing is sent when there is nothing previewed, or when the review is opened and cancelled", async () => {
   const empty = withRepairs(async () => ({}), {reconcile: [], reconcileMore: false, legacy: [], names: {}});
   await empty.run("activityApplyReconcile()");
   assert.equal(empty.calls.length, 0);
   const declined = withRepairs(async () => ({}), {reconcile: candidates(2), reconcileMore: false, legacy: [], names: {}});
-  declined.context.confirm = () => false;
-  await declined.run("activityApplyReconcile()");
-  assert.equal(declined.calls.length, 0);
+  declined.run("activityToggle('review:reconcile', true)");
+  declined.run("activityToggle('review:reconcile', false)");
+  assert.equal(declined.calls.length, 0, "opening and cancelling the review sends nothing");
 });
 
 test("a partial apply keeps what was acknowledged and requires a fresh preview before the next", async () => {
