@@ -8779,6 +8779,138 @@ async fn durable_job_api_is_admin_only_redacts_ownership_and_cancels_idempotentl
 }
 
 #[tokio::test]
+async fn activity_job_controls_front_pin_pause_and_overview() {
+    use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest};
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::LibraryScan {
+                library_id: 1,
+                generation: id.clone(),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "scan".into(),
+                consumer_ref: "activity".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let jobs = format!("/api/v1/cluster/jobs/{id}");
+    let (status, body) = call(
+        &app,
+        post(&format!("{jobs}/front"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["front"], true);
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": "not-a-member"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": state.node_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "pinned");
+    let (status, body) = call(
+        &app,
+        get(
+            "/api/v1/cluster/jobs?state=queued&group=library&by=discovery",
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1);
+    let row = &body["jobs"][0];
+    assert_eq!(
+        (
+            &row["group"],
+            &row["front"],
+            &row["position"],
+            &row["blocked"]
+        ),
+        (&json!("library"), &json!(true), &json!(1), &json!(false))
+    );
+    assert_eq!(row["target_node_id"], state.node_id.as_str());
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "bogus", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "library", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["paused_all"], false);
+    let library = overview["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["id"] == "library")
+        .expect("library group")
+        .clone();
+    assert_eq!(
+        (&library["queued"], &library["paused"]),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(library["eta_ms"], Value::Null);
+    assert_eq!(overview["churn"]["window_ms"], 300_000);
+    assert_eq!(overview["oldest_queued_ms"]["library"], now_ms);
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "library", "code": "boom"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["retried"], &body["skipped"]), (&json!(0), &json!(0)));
+}
+
+#[tokio::test]
 async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;

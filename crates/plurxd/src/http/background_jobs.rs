@@ -1,12 +1,15 @@
-//! Administrator observation and cancellation of durable background work.
+//! Administrator observation and control of durable background work: the
+//! Activity page's list and overview, cancel, retry, front of queue, run on
+//! a node, and group pause.
 use super::error::ApiError;
 use super::extract::AdminUser;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::store::background_jobs::{
-    BackgroundJob, CancelJob, EnqueueOutcome, JobKind, JobPayload, JobQuery, JobState, WaiterQuery,
-    JOB_PROCESSING_WINDOW_MS,
+    job_group, job_pause_key, kind_supports_retry, summarize_activity, BackgroundJob, BlockedFacts,
+    CancelJob, EnqueueOutcome, FrontOutcome, JobKind, JobListQuery, JobListRow, JobListState,
+    JobPayload, JobState, WaiterQuery, JOB_CAUSE_WINDOW_MS, JOB_GROUPS, JOB_PROCESSING_WINDOW_MS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -14,10 +17,17 @@ use serde_json::{json, Value};
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListQuery {
-    state: Option<JobState>,
+    /// A stored state, or `active`, `blocked`, `finished`, `all`.
+    state: Option<JobListState>,
     kind: Option<JobKind>,
+    group: Option<String>,
     node_id: Option<String>,
+    /// Substring of the title, library name or job id.
+    q: Option<String>,
+    /// Normalized `requested_by`.
+    by: Option<String>,
     limit: Option<usize>,
+    /// The `next_cursor` of the previous page.
     cursor: Option<String>,
 }
 
@@ -25,6 +35,37 @@ fn valid_id(id: &str) -> Result<(), ApiError> {
     uuid::Uuid::parse_str(id)
         .map(|_| ())
         .map_err(|_| ApiError::BadRequest("invalid job identity".into()))
+}
+
+fn valid_node_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn valid_group(group: &str) -> Result<(), ApiError> {
+    if JOB_GROUPS.contains(&group) {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest(format!(
+            "unknown job group; one of {}",
+            JOB_GROUPS.join(", ")
+        )))
+    }
+}
+
+/// Kinds whose failed or cancelled jobs `retry` accepts.
+fn retry_supported(job: &BackgroundJob) -> bool {
+    matches!(job.state, JobState::Failed | JobState::Cancelled)
+        && matches!(
+            job.supported_payload(),
+            Ok(JobPayload::TranscodePrepare { .. }
+                | JobPayload::FragmentIndexBuild { .. }
+                | JobPayload::ArtifactHydrate { .. }
+                | JobPayload::DvRefit { .. })
+        )
 }
 
 pub(crate) fn summary(job: &BackgroundJob, now_ms: i64) -> Value {
@@ -35,7 +76,7 @@ pub(crate) fn summary(job: &BackgroundJob, now_ms: i64) -> Value {
         .unwrap_or("unknown");
     let file_id = job.payload.get("file_id").and_then(Value::as_i64);
     json!({
-        "id": job.id, "kind": kind, "state": job.state, "priority": job.priority,
+        "id": job.id, "kind": kind, "group": job_group(kind), "state": job.state, "priority": job.priority,
         "file_id": file_id.map(|id| id.to_string()),
         "library_id": job.payload.get("library_id").and_then(Value::as_i64),
         // Contract v2 targeted library work: its own job on the scan kind.
@@ -52,12 +93,62 @@ pub(crate) fn summary(job: &BackgroundJob, now_ms: i64) -> Value {
         "abandoned_count": job.abandoned_count, "error_code": job.last_error_code,
         "payload_version": job.payload_version, "supported": job.supported_payload().is_ok(),
         "retry_deadline_ms": job.retry_deadline_ms,
-        "retry_supported": matches!(job.state, JobState::Failed | JobState::Cancelled)
-            && matches!(job.supported_payload(), Ok(JobPayload::TranscodePrepare { .. }
-                | JobPayload::FragmentIndexBuild { .. } | JobPayload::ArtifactHydrate { .. }
-                | JobPayload::DvRefit { .. })),
+        "retry_supported": retry_supported(job),
         "observation": "durable_state", "observed_at_ms": now_ms,
     })
+}
+
+/// The plain sentence a blocked row shows.
+fn blocked_reason(facts: &BlockedFacts) -> String {
+    let detail = facts.detail.as_deref().unwrap_or("unknown");
+    let node = facts.refused_by.as_deref().unwrap_or("a node");
+    match facts.code.as_str() {
+        "root_unreadable" => format!(
+            "A node could not read the library folder {detail}; the scan waits for a node that can."
+        ),
+        "target_removed" => format!(
+            "It is set to run on {node}, which has left the cluster; run it on another node."
+        ),
+        "refused" => {
+            format!("{node} turned it down twice ({detail}); it waits for another node to take it.")
+        }
+        _ => "It cannot start as things are.".to_owned(),
+    }
+}
+
+/// One Activity row: the job summary plus its title, group, requester,
+/// queue position and, when it cannot start, why.
+fn row_json(row: &JobListRow, now_ms: i64) -> Value {
+    let mut value = summary(&row.job, now_ms);
+    value["title"] = json!(row.title);
+    value["library"] = json!(row.library);
+    value["group"] = json!(row.group);
+    value["requested_by"] = json!(row.requested_by);
+    value["front"] = json!(row.front);
+    // The placement every claim filters on, which a run-on pin also sets.
+    if value["target_node_id"].is_null() {
+        value["target_node_id"] = json!(row.target_node_id);
+    }
+    if let Some(item_id) = row.item_id {
+        value["item_id"] = json!(item_id);
+    }
+    if let Some(position) = row.position {
+        value["position"] = json!(position);
+    }
+    // A queued targeted request says what it waits on (contract v2 §5.1):
+    // the oldest pending request of the job carries it.
+    if row.job.state == JobState::Queued && value["targeted"] == true {
+        if let Some(waiting_on) = &row.waiting_on {
+            value["waiting_on"] = json!(waiting_on);
+        }
+    }
+    value["blocked"] = json!(row.blocked.is_some());
+    if let Some(facts) = &row.blocked {
+        value["reason"] = json!(blocked_reason(facts));
+        value["refused_by"] = json!(facts.refused_by);
+        value["suggested_node"] = json!(facts.suggested_node);
+    }
+    value
 }
 
 pub async fn list(
@@ -65,121 +156,209 @@ pub async fn list(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(cursor) = &query.cursor {
-        valid_id(cursor)?;
-    }
+    let offset = match &query.cursor {
+        None => 0,
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .ok()
+            .filter(|offset| *offset <= 1_000_000)
+            .ok_or_else(|| ApiError::BadRequest("invalid job page or node filter".into()))?,
+    };
     let limit = query.limit.unwrap_or(100);
     if limit == 0
         || limit > 100
-        || query.node_id.as_ref().is_some_and(|id| {
-            id.is_empty()
-                || id.len() > 256
-                || !id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-        })
+        || query
+            .node_id
+            .as_deref()
+            .is_some_and(|id| !valid_node_id(id))
+        || query
+            .q
+            .as_deref()
+            .is_some_and(|q| q.is_empty() || q.len() > 128)
+        || query
+            .by
+            .as_deref()
+            .is_some_and(|by| by.is_empty() || by.len() > 64)
     {
         return Err(ApiError::BadRequest(
             "invalid job page or node filter".into(),
         ));
     }
+    if let Some(group) = &query.group {
+        valid_group(group)?;
+    }
     let now_ms = crate::state::clock_ms();
+    let rows = |state_filter: Option<JobListState>, limit: usize| JobListQuery {
+        state: state_filter,
+        limit,
+        now_ms,
+        ..Default::default()
+    };
     let (page, counts, completions, migration, repairs, running, cancelling) = tokio::try_join!(
-        state.store.list_jobs(JobQuery {
-            node_id: query.node_id,
+        state.store.list_job_rows(JobListQuery {
             state: query.state,
             kind: query.kind,
-            after_id: query.cursor,
-            limit
+            group: query.group,
+            node_id: query.node_id,
+            q: query.q,
+            by: query.by,
+            offset,
+            limit,
+            now_ms,
+            ..Default::default()
         }),
         state.store.job_counts(now_ms),
         state.store.recent_job_completions(now_ms),
         state.store.job_migration_status(),
         state.store.artifact_repairs(false),
-        state.store.list_jobs(JobQuery {
-            node_id: None,
-            state: Some(JobState::Running),
-            kind: None,
-            after_id: None,
-            limit: 100
-        }),
-        state.store.list_jobs(JobQuery {
-            node_id: None,
-            state: Some(JobState::Cancelling),
-            kind: None,
-            after_id: None,
-            limit: 100
-        }),
-    )?;
-    let ids = page
-        .jobs
-        .iter()
-        .chain(running.jobs.iter())
-        .chain(cancelling.jobs.iter())
-        .map(|job| job.id.clone())
-        .collect::<Vec<_>>();
-    // Keep label reads below the Store's 128-identity bound. The three
-    // independently filtered pages can contain up to 300 identities.
-    let mut labels = Vec::new();
-    for page_ids in ids.chunks(100) {
-        labels.extend(state.store.job_labels(page_ids).await?);
-    }
-    let labeled = |job: &BackgroundJob| {
-        let mut row = summary(job, now_ms);
-        if let Some(label) = labels.iter().find(|label| label.id == job.id) {
-            row["title"] = json!(label.title);
-            row["library"] = json!(label.library);
-        }
-        row
-    };
-    let mut jobs = page.jobs.iter().map(&labeled).collect::<Vec<_>>();
-    // A queued targeted request says what it waits on (contract v2 §5.1):
-    // the oldest pending request of the job carries it.
-    for row in jobs
-        .iter_mut()
-        .filter(|row| row["targeted"] == true && row["state"] == "queued")
-    {
-        let Some(job_id) = row["id"].as_str().map(str::to_owned) else {
-            continue;
-        };
-        let pending = state
+        state
             .store
-            .library_work_requests(plurx_core::store::background_jobs::LibraryWorkQuery {
-                job_id: Some(job_id),
-                pending_only: true,
-                limit: 1,
-                ..Default::default()
-            })
-            .await?;
-        if let Some(request) = pending.first() {
-            // Advisory: a sidecar this node cannot read (a row written by a
-            // newer or older build) leaves the listing without `waiting_on`
-            // instead of failing it.
-            match state.store.scan_request_v2(&request.request_id).await {
-                Ok(Some(sidecar)) => row["waiting_on"] = json!(sidecar.waiting_on),
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, request = %request.request_id, "reading scan request sidecar for the job listing");
-                }
-            }
-        }
-    }
-    let active_jobs = running
-        .jobs
+            .list_job_rows(rows(Some(JobListState::Running), 100)),
+        state
+            .store
+            .list_job_rows(rows(Some(JobListState::Cancelling), 100)),
+    )?;
+    let jobs = page
+        .rows
         .iter()
-        .chain(cancelling.jobs.iter())
-        .map(labeled)
+        .map(|row| row_json(row, now_ms))
         .collect::<Vec<_>>();
-    let active_truncated = running.next_after_id.is_some() || cancelling.next_after_id.is_some();
+    let active_jobs = running
+        .rows
+        .iter()
+        .chain(cancelling.rows.iter())
+        .map(|row| row_json(row, now_ms))
+        .collect::<Vec<_>>();
+    let active_truncated = running.next_offset.is_some() || cancelling.next_offset.is_some();
     let repairs = repairs.iter().map(|repair| json!({
         "id":repair.id, "kind":repair.original_key.split(':').next().unwrap_or("artifact"),
         "target_node_id":repair.target_node_id, "phase":repair.phase, "job_id":repair.job_id,
         "age_ms":now_ms.saturating_sub(repair.created_at_ms).max(0), "updated_at_ms":repair.updated_at_ms,
     })).collect::<Vec<_>>();
-    Ok(Json(json!({"jobs": jobs, "repairs":repairs,
+    Ok(Json(
+        json!({"jobs": jobs, "total": page.total, "repairs":repairs,
         "active_jobs": active_jobs, "active_truncated": active_truncated,
         "processing": {"window_ms": JOB_PROCESSING_WINDOW_MS, "nodes": completions},
-        "counts": counts, "migration": migration, "next_cursor": page.next_after_id, "observed_at_ms": now_ms})))
+        "counts": counts, "migration": migration,
+        "next_cursor": page.next_offset.map(|offset| offset.to_string()),
+        "observed_at_ms": now_ms}),
+    ))
+}
+
+/// `GET /api/v1/cluster/jobs/overview`: what the Activity page's header,
+/// group cards and side panels show. Definitions (computed here, from the
+/// job history):
+///
+/// - pace: a group's attempts with outcome `succeeded` that finished in the
+///   last 15 minutes (`completed_window`), per minute; `eta_ms` is the
+///   group's queued count at that pace, `null` while the pace is zero.
+/// - churn: attempts that finished in the last 5 minutes with outcome
+///   `retry` (requeued and charged), `yielded` (requeued uncharged) or
+///   `lease_expired` (abandoned, swept or taken over).
+/// - causes: failed jobs last updated in the last 24 hours, across the whole
+///   queue, by group and last error code.
+/// - blocked: queued jobs that cannot start as things are (see
+///   `BlockedFacts`).
+/// - finished: terminal attempts of the last 30 minutes, by kind.
+pub async fn overview(
+    _admin: AdminUser,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiError> {
+    let now_ms = crate::state::clock_ms();
+    let keys = std::iter::once(job_pause_key(None))
+        .chain(JOB_GROUPS.iter().map(|group| job_pause_key(Some(group))))
+        .collect::<Vec<_>>();
+    let key_refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
+    let listing = |state_filter, limit| JobListQuery {
+        state: Some(state_filter),
+        limit,
+        now_ms,
+        ..Default::default()
+    };
+    let (observation, running, blocked, counts, settings) = tokio::try_join!(
+        state.store.job_overview(now_ms),
+        state
+            .store
+            .list_job_rows(listing(JobListState::Running, 50)),
+        state
+            .store
+            .list_job_rows(listing(JobListState::Blocked, 50)),
+        state.store.job_counts(now_ms),
+        state.store.get_settings(&key_refs),
+    )?;
+    let paused = |group: Option<&str>| {
+        settings
+            .get(&job_pause_key(group))
+            .is_some_and(|value| value == "true")
+    };
+    let summary = summarize_activity(&observation);
+    let mut oldest = serde_json::Map::new();
+    oldest.insert("all".into(), json!(summary.oldest_queued_ms));
+    let groups = summary
+        .groups
+        .iter()
+        .map(|group| {
+            oldest.insert(group.id.into(), json!(group.oldest_queued_ms));
+            json!({"id": group.id, "running": group.running, "queued": group.queued,
+                "blocked": group.blocked, "failed_24h": group.failed_24h,
+                "paused": paused(Some(group.id)), "completed_window": group.completed_window,
+                "pace_window_ms": group.pace_window_ms, "pace_per_min": group.pace_per_min,
+                "eta_ms": group.eta_ms, "last_finished_ms": group.last_finished_ms})
+        })
+        .collect::<Vec<_>>();
+    // A single finished job is shown by its title.
+    let single = summary
+        .finished
+        .iter()
+        .filter(|finished| finished.count == 1)
+        .filter_map(|finished| finished.last.as_ref().map(|last| last.job_id.clone()))
+        .take(100)
+        .collect::<Vec<_>>();
+    let labels = state.store.job_labels(&single).await?;
+    let finished = summary
+        .finished
+        .iter()
+        .map(|finished| {
+            let mut value = json!({"group": finished.group, "kind": finished.kind,
+                "count": finished.count, "succeeded": finished.succeeded,
+                "failed": finished.failed, "last_ms": finished.last_ms,
+                "node_id": finished.last.as_ref().map(|last| &last.node_id),
+                "nodes": finished.nodes});
+            if let (1, Some(last)) = (finished.count, &finished.last) {
+                value["title"] = json!(labels
+                    .iter()
+                    .find(|label| label.id == last.job_id)
+                    .and_then(|label| label.title.clone()));
+                value["took_ms"] = json!(last
+                    .finished_at_ms
+                    .saturating_sub(last.started_at_ms)
+                    .max(0));
+            }
+            value
+        })
+        .collect::<Vec<_>>();
+    let causes = summary
+        .causes
+        .iter()
+        .map(|cause| {
+            json!({"group": cause.group, "code": cause.code, "count": cause.count,
+            "nodes": cause.nodes, "retryable": cause.retryable, "last_ms": cause.last_ms})
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "observed_at_ms": now_ms,
+        "paused_all": paused(None),
+        "groups": groups,
+        "churn": summary.churn,
+        "causes": causes,
+        "running": running.rows.iter().map(|row| row_json(row, now_ms)).collect::<Vec<_>>(),
+        "running_total": running.total,
+        "blocked": blocked.rows.iter().map(|row| row_json(row, now_ms)).collect::<Vec<_>>(),
+        "blocked_total": blocked.total,
+        "finished": finished,
+        "oldest_queued_ms": oldest,
+        "overdue_manual": counts.iter().map(|count| count.overdue_manual).sum::<i64>(),
+    })))
 }
 
 #[derive(Default, Deserialize)]
@@ -310,6 +489,9 @@ pub async fn cancel(
 pub struct RetryBody {
     /// Retained by the client across transport retries of the same click.
     request_id: String,
+    /// Run the retry only on this committed member.
+    #[serde(default)]
+    node_id: Option<String>,
 }
 
 pub async fn retry(
@@ -318,18 +500,83 @@ pub async fn retry(
     Path(id): Path<String>,
     Json(body): Json<RetryBody>,
 ) -> Result<Json<Value>, ApiError> {
-    use sha2::{Digest, Sha256};
     valid_id(&id)?;
     valid_id(&body.request_id)?;
+    if let Some(node_id) = &body.node_id {
+        committed_member(&state, node_id).await?;
+    }
     let job = state
         .store
         .background_job(&id)
         .await?
         .ok_or(ApiError::NotFound("background job"))?;
+    retry_job(
+        &state,
+        admin.id,
+        &job,
+        &body.request_id,
+        body.node_id.as_deref(),
+    )
+    .await
+    .map(Json)
+}
+
+/// Refuse a node that is not a committed member of this cluster. A
+/// standalone server is its own only member.
+async fn committed_member(state: &AppState, node_id: &str) -> Result<(), ApiError> {
+    if !valid_node_id(node_id) {
+        return Err(ApiError::BadRequest("invalid node identity".into()));
+    }
+    if node_id == state.node_id {
+        return Ok(());
+    }
+    let member = state.cluster.membership_status().await.is_ok_and(|status| {
+        status
+            .nodes
+            .iter()
+            .any(|node| node.node_id == node_id && !node.removal_pending)
+    });
+    if member {
+        Ok(())
+    } else {
+        Err(ApiError::Conflict(
+            "That node is not a member of this cluster.".into(),
+        ))
+    }
+}
+
+/// Refuse to place a job whose payload names the node it must run on.
+fn placeable(job: &BackgroundJob) -> Result<(), ApiError> {
+    match job.supported_payload() {
+        Ok(payload) if payload.target_node_id().is_some() => Err(ApiError::Conflict(
+            "This job belongs to one node's own copy of the media, so it cannot run elsewhere."
+                .into(),
+        )),
+        Ok(_) => Ok(()),
+        Err(_) => Err(ApiError::Conflict(
+            "This job needs a newer worker, so it cannot be moved.".into(),
+        )),
+    }
+}
+
+/// A fresh administrator retry of a failed or cancelled job, optionally
+/// pinned to `node_id` (already validated as a member).
+async fn retry_job(
+    state: &AppState,
+    admin_id: i64,
+    job: &BackgroundJob,
+    retry_request_id: &str,
+    node_id: Option<&str>,
+) -> Result<Value, ApiError> {
+    use sha2::{Digest, Sha256};
+    let id = job.id.clone();
     if !matches!(job.state, JobState::Failed | JobState::Cancelled) {
         return Err(ApiError::Conflict(
             "only failed or cancelled work can be retried".into(),
         ));
+    }
+    if node_id.is_some() {
+        placeable(job)?;
     }
     let payload = job
         .supported_payload()
@@ -347,15 +594,15 @@ pub async fn retry(
         // consumer's cancelled delivery or renew all historical interests.
         let digest = Sha256::digest(format!(
             "fragment-retry:{}:{id}:{}",
-            admin.id, body.request_id
+            admin_id, retry_request_id
         ));
         let request_id = uuid::Uuid::from_slice(&digest[..16])
             .expect("digest UUID")
             .to_string();
         if let Some(existing) = state.store.analysis_request(&request_id).await? {
-            return Ok(Json(
+            return Ok(
                 json!({"outcome":"existing", "analysis_request_id":existing.request_id, "state":existing.state}),
-            ));
+            );
         }
         let file = state
             .store
@@ -405,7 +652,7 @@ pub async fn retry(
                     priority: "forced".into(),
                     trigger: "admin".into(),
                     force_rebuild: true,
-                    target_node_id: state.node_id.clone(),
+                    target_node_id: node_id.map_or_else(|| state.node_id.clone(), str::to_owned),
                     not_before_ms: now_ms,
                     created_at_ms: now_ms,
                 },
@@ -418,16 +665,16 @@ pub async fn retry(
                     .into(),
             ));
         }
-        super::analysis::kick_analysis_queue(&state);
+        super::analysis::kick_analysis_queue(state);
         tracing::info!(
             job_id = id,
-            user_id = admin.id,
+            user_id = admin_id,
             successor_id = request_id,
             "durable fragment work explicitly retried"
         );
-        return Ok(Json(
+        return Ok(
             json!({"outcome":"accepted", "analysis_request_id":request_id, "state":request.state}),
-        ));
+        );
     }
     if !matches!(
         payload,
@@ -441,20 +688,18 @@ pub async fn retry(
     }
     let outcome = state
         .store
-        .retry_background_job(&id, &body.request_id, admin.id, now_ms)
+        .retry_background_job(&id, retry_request_id, admin_id, now_ms, node_id)
         .await?
         .ok_or(ApiError::NotFound("background job"))?;
     match outcome {
         EnqueueOutcome::Accepted { .. } | EnqueueOutcome::Existing { .. } => {
             tracing::info!(
                 job_id = id,
-                user_id = admin.id,
-                request_id = body.request_id,
+                user_id = admin_id,
+                request_id = retry_request_id,
                 "durable work explicitly retried"
             );
-            Ok(Json(serde_json::to_value(outcome).map_err(|error| {
-                ApiError::BadRequest(error.to_string())
-            })?))
+            serde_json::to_value(outcome).map_err(|error| ApiError::BadRequest(error.to_string()))
         }
         EnqueueOutcome::SourceChanged => Err(ApiError::Conflict(
             "source changed or artifact retired; request new work from the file".into(),
@@ -465,6 +710,246 @@ pub async fn retry(
         _ => Err(ApiError::Conflict(
             "retry conflicts with the current work or request identity".into(),
         )),
+    }
+}
+
+/// `POST /api/v1/cluster/jobs/{id}/front`: any queued job is claimed next,
+/// by whichever eligible node takes work of its kind first.
+pub async fn front(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    valid_id(&id)?;
+    state
+        .store
+        .background_job(&id)
+        .await?
+        .ok_or(ApiError::NotFound("background job"))?;
+    match state
+        .store
+        .front_background_job(&id, crate::state::clock_ms())
+        .await?
+    {
+        FrontOutcome::Fronted => {
+            tracing::info!(
+                job_id = id,
+                user_id = admin.id,
+                "job moved to the front of the queue"
+            );
+            Ok(Json(json!({"id": id, "front": true})))
+        }
+        FrontOutcome::NotQueued => Err(ApiError::Conflict(
+            "Only queued work waiting to start can move to the front of the queue.".into(),
+        )),
+        FrontOutcome::Unavailable => Err(ApiError::Conflict(
+            "The queue cannot reorder work until every node has finished upgrading.".into(),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOnBody {
+    node_id: String,
+}
+
+/// `POST /api/v1/cluster/jobs/{id}/run-on`: a queued job is pinned so only
+/// that node claims it; a failed or cancelled one is retried pinned there.
+pub async fn run_on(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<RunOnBody>,
+) -> Result<Json<Value>, ApiError> {
+    valid_id(&id)?;
+    committed_member(&state, &body.node_id).await?;
+    let job = state
+        .store
+        .background_job(&id)
+        .await?
+        .ok_or(ApiError::NotFound("background job"))?;
+    placeable(&job)?;
+    match job.state {
+        JobState::Queued => {
+            if !state
+                .store
+                .pin_background_job(&id, &body.node_id, crate::state::clock_ms())
+                .await?
+            {
+                return Err(ApiError::Conflict(
+                    "This job started or finished before it could be moved.".into(),
+                ));
+            }
+            tracing::info!(
+                job_id = id,
+                user_id = admin.id,
+                node_id = body.node_id,
+                "queued job pinned to a node"
+            );
+            Ok(Json(
+                json!({"id": id, "outcome": "pinned", "node_id": body.node_id}),
+            ))
+        }
+        JobState::Failed | JobState::Cancelled => {
+            let request_id = uuid::Uuid::new_v4().to_string();
+            let mut outcome =
+                retry_job(&state, admin.id, &job, &request_id, Some(&body.node_id)).await?;
+            outcome["node_id"] = json!(body.node_id);
+            Ok(Json(outcome))
+        }
+        JobState::Running | JobState::Cancelling | JobState::Succeeded => Err(ApiError::Conflict(
+            "Only queued, failed or cancelled work can be sent to a node.".into(),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PauseBody {
+    /// A job group, or `null` for all background work.
+    group: Option<String>,
+    paused: bool,
+}
+
+/// `POST /api/v1/cluster/jobs/pause`: a replicated pause of one group or of
+/// all background work. Claims of a paused group stop on every node; work
+/// already running finishes. Playback and recordings are not background
+/// jobs and never pause.
+pub async fn pause(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    Json(body): Json<PauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(group) = &body.group {
+        valid_group(group)?;
+    }
+    let key = job_pause_key(body.group.as_deref());
+    state
+        .store
+        .put_setting(&key, if body.paused { "true" } else { "false" })
+        .await?;
+    if !body.paused && matches!(body.group.as_deref(), None | Some("analysis")) {
+        super::analysis::kick_analysis_queue(&state);
+    }
+    tracing::info!(
+        user_id = admin.id,
+        group = body.group.as_deref().unwrap_or("all"),
+        paused = body.paused,
+        "background work pause changed"
+    );
+    Ok(Json(json!({"group": body.group, "paused": body.paused})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetryCauseBody {
+    group: String,
+    code: String,
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+/// At most this many failed jobs are retried by one request.
+const RETRY_CAUSE_LIMIT: usize = 500;
+
+/// `POST /api/v1/cluster/jobs/retry-cause`: retry every failed job of the
+/// overview's cause (group and last error code, failed in the last 24
+/// hours) whose kind takes a retry, optionally pinned to one node.
+pub async fn retry_cause(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    Json(body): Json<RetryCauseBody>,
+) -> Result<Json<Value>, ApiError> {
+    valid_group(&body.group)?;
+    if body.code.is_empty() || body.code.len() > 64 {
+        return Err(ApiError::BadRequest("invalid error code".into()));
+    }
+    if let Some(node_id) = &body.node_id {
+        committed_member(&state, node_id).await?;
+    }
+    let now_ms = crate::state::clock_ms();
+    let (mut retried, mut skipped, mut offset) = (0_usize, 0_usize, 0_usize);
+    loop {
+        let page = state
+            .store
+            .list_job_rows(JobListQuery {
+                state: Some(JobListState::Failed),
+                group: Some(body.group.clone()),
+                error_code: Some(body.code.clone()),
+                updated_after_ms: Some(now_ms - JOB_CAUSE_WINDOW_MS),
+                offset,
+                limit: 100,
+                now_ms,
+                ..Default::default()
+            })
+            .await?;
+        for row in &page.rows {
+            let kind = row
+                .job
+                .payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if retried + skipped >= RETRY_CAUSE_LIMIT {
+                break;
+            }
+            if !kind_supports_retry(kind) {
+                skipped += 1;
+                continue;
+            }
+            let request_id = uuid::Uuid::new_v4().to_string();
+            match retry_job(
+                &state,
+                admin.id,
+                &row.job,
+                &request_id,
+                body.node_id.as_deref(),
+            )
+            .await
+            {
+                Ok(_) => retried += 1,
+                Err(error) => {
+                    tracing::debug!(job_id = row.job.id, ?error, "cause retry skipped a job");
+                    skipped += 1;
+                }
+            }
+        }
+        match page.next_offset {
+            Some(next) if retried + skipped < RETRY_CAUSE_LIMIT => offset = next,
+            _ => break,
+        }
+    }
+    let note = match (retried, skipped) {
+        (0, 0) => "No failed jobs match this cause any more.".to_owned(),
+        (retried, 0) => format!("Retried {retried} failed job{}.", plural(retried)),
+        (0, skipped) => format!(
+            "None of the {skipped} failed job{} could be retried: their kind has no retry, their source changed, or they must run on their own node.",
+            plural(skipped)
+        ),
+        (retried, skipped) => format!(
+            "Retried {retried} failed job{}; {skipped} could not be retried.",
+            plural(retried)
+        ),
+    };
+    tracing::info!(
+        user_id = admin.id,
+        group = body.group,
+        code = body.code,
+        retried,
+        skipped,
+        "failure cause retried"
+    );
+    Ok(Json(
+        json!({"retried": retried, "skipped": skipped, "note": note}),
+    ))
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
     }
 }
 
