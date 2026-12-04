@@ -21,7 +21,7 @@ use crate::sharing_client::PeerError;
 use crate::state::AppState;
 
 use super::address::{admit, attached_networks};
-use super::playback::{invalid, unsupported, viewer_address_unverified, viewer_link_required};
+use super::playback::{invalid, viewer_address_unverified, viewer_link_required};
 use super::reader::PlexReader;
 
 /// Why a Plex decision is not answered.
@@ -50,13 +50,16 @@ pub(crate) async fn facts(
     input: &DecisionInput<'_>,
 ) -> Result<PlexTranscodeFacts, Refusal> {
     let request = input.request;
-    // Direct play from Plex is T3b-3: an original-only ask is refused as the
-    // Start refuses a direct presentation. `transcode` is what a Plex file
-    // always is, so it changes nothing.
-    match request.force.as_deref() {
-        None | Some("auto" | "transcode") => {}
-        Some(_) => return Err(Refusal::Typed(unsupported())),
-    }
+    // A Plex file always plays as Plex's transcode, so `transcode` changes
+    // nothing. Clients ask `original` whenever the viewer's saved quality is
+    // Original: until direct play from Plex (T3b-3) it is answered with the
+    // same transcode, and its Start, carrying no height, plays at the
+    // source's height (Plex copies H.264 video).
+    let original_requested = match request.force.as_deref() {
+        None | Some("auto" | "transcode") => false,
+        Some("original") => true,
+        Some(_) => return Err(Refusal::Typed(invalid())),
+    };
     let reader = PlexReader::open(&state.sharing.plex, &state.sharing.key, state, import)
         .await
         .map_err(Refusal::Peer)?;
@@ -110,5 +113,6 @@ pub(crate) async fn facts(
         requested_audio,
         audio_index,
         subtitle_index,
+        original_requested,
     })
 }

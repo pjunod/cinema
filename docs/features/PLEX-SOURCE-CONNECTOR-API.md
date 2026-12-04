@@ -96,8 +96,11 @@ asking Plex's transcoder, in the ordinary decision shape:
   (`selection.subtitle_requires_burn_in`); ASS/SSA and `mov_text` are also
   `text: false`.
 
-`force=transcode` is accepted; `force=original` is refused
-(`422 sharing_start_unsupported`). A refusal the Start would certainly answer
+`force=transcode` is accepted and changes nothing. `force=original`, which
+every client sends when the viewer's saved quality is Original, is answered
+with the same transcode and a `reasons` entry saying the original is not
+offered from Plex yet; its Start carries no height and plays at the source's
+height (Plex copies H.264 video). A refusal the Start would certainly answer
 is answered here with the same code: `409 sharing_plex_viewer_link_required`,
 `409 sharing_plex_viewer_address_unverified`, and `400
 sharing_invalid_request` for an unknown track. Other failures are the usual

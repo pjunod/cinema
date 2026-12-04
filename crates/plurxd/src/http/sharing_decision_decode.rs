@@ -265,6 +265,9 @@ pub(crate) struct PlexTranscodeFacts {
     pub(crate) subtitle_index: Option<i64>,
     /// The rungs the Plex Start accepts as heights.
     pub(crate) ladder: Vec<crate::transcode::Rung>,
+    /// The viewer asked for the original (`force=original`), which Plex
+    /// does not offer yet: the same transcode answers it.
+    pub(crate) original_requested: bool,
 }
 
 /// ASS/SSA and `mov_text` carry text, but Plex can only burn them; every
@@ -301,9 +304,13 @@ impl DecodedDecision {
             file_id: facts.file_id,
             vod_indexed: false,
             method: PlaybackMethod::Transcode,
-            reasons: vec![
-                "Plex transcodes this title to H.264 and AAC in MPEG-TS; direct play from Plex is not offered yet".into(),
-            ],
+            reasons: std::iter::once(
+                "Plex transcodes this title to H.264 and AAC in MPEG-TS; direct play from Plex is not offered yet".to_owned(),
+            )
+            .chain(facts.original_requested.then(|| {
+                "The original is not offered from Plex yet: this plays at the source's height, and Plex copies H.264 video".to_owned()
+            }))
+            .collect(),
             transcode_audio: true,
             delivered_audio: AudioDelivery {
                 action: AudioAction::Encode {
@@ -561,6 +568,7 @@ mod tests {
             audio_index: Some(1),
             subtitle_index: Some(3),
             ladder: crate::transcode::ladder(Some(1080)),
+            original_requested: false,
         };
         let decision = DecodedDecision::plex_transcode(&facts)
             .expect("closed")

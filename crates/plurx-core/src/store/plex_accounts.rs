@@ -201,3 +201,32 @@ pub(crate) async fn provision_plex_adjunct(
 pub(crate) const PLEX_SWITCH_ON: &str = "INSERT INTO settings(key,value,updated_at) VALUES('plex_source_enabled','true',$1) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
 /// The last unlink turns it off (`$1` is seconds).
 pub(crate) const PLEX_SWITCH_OFF_IF_UNLINKED: &str = "INSERT INTO settings(key,value,updated_at) SELECT 'plex_source_enabled','false',$1 WHERE NOT EXISTS(SELECT 1 FROM plex_accounts) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at";
+
+#[cfg(all(test, feature = "hiqlite-store"))]
+mod tests {
+    use super::*;
+
+    fn exact(conn: &rusqlite::Connection, statement: &str) -> i64 {
+        conn.query_row(&exact_table_shape(statement), [], |row| row.get(0))
+            .expect("shape")
+    }
+
+    /// A replicated store provisioned by the v154 binary holds the earlier
+    /// session table exactly; the upgrade step brings it to the current
+    /// definition byte for byte, so provisioning then finds it exact.
+    #[test]
+    fn the_v154_session_table_upgrades_to_the_exact_current_shape() {
+        let conn = rusqlite::Connection::open_in_memory().expect("sqlite");
+        conn.execute_batch(SHARING_PLEX_SESSIONS_SCHEMA)
+            .expect("v154 table");
+        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 0);
+        let [(current, earlier, step)] = PLEX_ADJUNCT_UPGRADES else {
+            panic!("one upgrade step");
+        };
+        assert_eq!(*current, SHARING_PLEX_SESSIONS_TABLE);
+        assert_eq!(exact(&conn, earlier), 1);
+        conn.execute_batch(step).expect("upgrade step");
+        assert_eq!(exact(&conn, SHARING_PLEX_SESSIONS_TABLE), 1);
+        assert_eq!(exact(&conn, earlier), 0);
+    }
+}

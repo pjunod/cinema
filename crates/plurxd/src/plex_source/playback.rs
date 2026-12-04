@@ -84,7 +84,7 @@ fn unavailable() -> ApiError {
     )
 }
 
-pub(crate) fn unsupported() -> ApiError {
+fn unsupported() -> ApiError {
     refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
         "sharing_start_unsupported",
@@ -529,8 +529,12 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         ending: CancellationToken::new(),
         phase: watch::channel(EndPhase::Live).0,
     });
-    let answer = session.begin(state, &proposal, members.as_ref()).await?;
+    // Registered before Plex is asked, so a superseding Start finds a
+    // session still starting here and ends it through its own End, and the
+    // sweep leaves it to this node. Until the answer is published it serves
+    // nothing (`served` is unset); a failed start removes it as it ends.
     state.sharing.plex_sessions.insert(Arc::clone(&session));
+    let answer = session.begin(state, &proposal, members.as_ref()).await?;
     tokio::spawn(run(state.clone(), session));
     Ok(json_answer(answer))
 }
@@ -732,6 +736,12 @@ impl PlexSession {
             Delivery::DirectPlay => PlexDelivery::Direct,
             Delivery::DirectStream | Delivery::Transcode => PlexDelivery::Transcode,
         };
+        // A session asked to end while it started (superseded) is not
+        // published: it ends through the ordinary End.
+        if self.ending.is_cancelled() {
+            self.abandon(state);
+            return Err(unavailable());
+        }
         // The decision and the transcode start can outlast an authority
         // observation: publication proves it again.
         let published = match state
@@ -823,6 +833,7 @@ impl PlexSession {
         let _ = self.client.stop(&self.token, &self.wire).await;
         settle(state, self.incarnation, Settlement::Absent, members).await;
         self.phase.send_replace(EndPhase::Settled);
+        state.sharing.plex_sessions.remove(self.session_id);
     }
 
     /// A Start that cannot be answered after Plex may have begun: the
@@ -1123,14 +1134,23 @@ impl PlexSession {
     async fn retire(&self, state: &AppState, reason: &'static str) {
         for attempt in 0..5u32 {
             let members = PlexReader::plex_members(state).await.ok().flatten();
-            match state
+            let written = state
                 .store
                 .retire_plex_session(&self.owner(), reason, members.as_ref())
-                .await
-            {
-                Ok(PlexSessionWrite::Written | PlexSessionWrite::Refused) => break,
+                .await;
+            match written {
+                Ok(PlexSessionWrite::Written) => break,
+                Ok(PlexSessionWrite::Refused) => {
+                    tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
+                        reason, "Plex route retire refused: no longer this owner's");
+                    break;
+                }
                 Ok(PlexSessionWrite::Unsupported) | Err(_) => {
-                    tokio::time::sleep(super::end::backoff(attempt)).await;
+                    let wait = super::end::backoff(attempt);
+                    tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
+                        reason, attempt, error = ?written.err(), ?wait,
+                        "Plex route retire failed; retrying");
+                    tokio::time::sleep(wait).await;
                 }
             }
         }
@@ -1184,6 +1204,8 @@ async fn supersede(state: &AppState, user_id: i64, player_key: &str, starting: U
         }
     };
     let mut superseded = false;
+    // One wait for all of them, however many there are.
+    let deadline = Instant::now() + SUPERSEDE_WAIT;
     for row in rows
         .into_iter()
         .filter(|row| row.incarnation_id != starting)
@@ -1195,7 +1217,10 @@ async fn supersede(state: &AppState, user_id: i64, player_key: &str, starting: U
             .by_incarnation(row.incarnation_id)
         {
             session.request_end("superseded");
-            if !session.settled_within(SUPERSEDE_WAIT).await {
+            if !session
+                .settled_within(deadline.saturating_duration_since(Instant::now()))
+                .await
+            {
                 tracing::warn!(target: "plurx::sharing", incarnation = %row.incarnation_id,
                     "superseded Plex session not settled yet");
             }

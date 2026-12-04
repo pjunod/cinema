@@ -48,6 +48,9 @@ fn fixture(name: &str) -> String {
 #[derive(Clone, Default)]
 struct Pms {
     seen: Arc<Mutex<Vec<Asked>>>,
+    /// Held by a test to keep Plex's decision answer waiting: a Start
+    /// still in flight.
+    decision_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One request to the fake: its path and query, and its forwarded viewer.
@@ -110,6 +113,8 @@ async fn serve() -> (String, Pms) {
         .route(
             "/video/:/transcode/universal/decision",
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                let gate = Arc::clone(&p.decision_gate);
+                let _open = gate.lock().await;
                 let remote = h.get("x-forwarded-for").is_some_and(|v| v == REMOTE);
                 answer(&p, &uri, &h, || {
                     json_body(if remote {
@@ -274,8 +279,7 @@ impl Harness {
     }
 
     async fn settled(&self) {
-        // Polled for up to 20 s: a loaded test host makes store writes slow.
-        for _ in 0..400 {
+        for _ in 0..100 {
             if self.unsettled().await == 0 {
                 return;
             }
@@ -693,6 +697,74 @@ async fn the_sweep_stops_and_settles_a_session_whose_owner_lapsed() {
     assert!(stops[0].contains(&session.incarnation.to_string()));
 }
 
+/// A predecessor still starting on this node (Plex has not answered its
+/// decision yet) is registered, so a fresh Start from the same player ends
+/// it through its own End: the predecessor is never published, Plex is
+/// told to stop it, and only the fresh Start holds a session.
+#[tokio::test]
+async fn a_fresh_start_supersedes_a_predecessor_that_is_still_starting() {
+    let h = Arc::new(harness().await);
+    let hold = Arc::clone(&h.pms.decision_gate);
+    let held = hold.lock().await;
+    let first = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.start(VIEWER, &start_request("tv-racing")).await })
+    };
+    // The first Start is waiting on Plex's decision (the fake holds its
+    // answer), and is already registered on this node.
+    let mut first_incarnation = None;
+    for _ in 0..400 {
+        let rows = h
+            .state()
+            .store
+            .unsettled_plex_sessions(16)
+            .await
+            .expect("rows");
+        if let [row] = rows.as_slice() {
+            if h.state().sharing.plex_sessions.owns(row.incarnation_id) {
+                first_incarnation = Some(row.incarnation_id);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let first_incarnation = first_incarnation.expect("registered while starting");
+    assert!(h.pms.asked(STOP).is_empty());
+
+    let second = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.start(VIEWER, &start_request("tv-racing")).await })
+    };
+    // The fresh Start asks the starting one to end; then Plex answers, and
+    // the first, superseded, is abandoned rather than published.
+    let starting = h
+        .state()
+        .sharing
+        .plex_sessions
+        .by_incarnation(first_incarnation)
+        .expect("registered while starting");
+    for _ in 0..400 {
+        if starting.ending.is_cancelled() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(starting.ending.is_cancelled());
+    drop(starting);
+    drop(held);
+    let (status, answer, code) = second.await.expect("second start");
+    assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+    let (status, _, code) = first.await.expect("first start");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{code:?}");
+    assert!(!h.state().sharing.plex_sessions.owns(first_incarnation));
+    assert!(h
+        .pms
+        .asked(STOP)
+        .iter()
+        .any(|stop| stop.contains(&first_incarnation.to_string())));
+    assert_eq!(h.unsettled().await, 1);
+}
+
 /// Gap 1: a selection change tells the client to start afresh from the
 /// same player. That fresh Start supersedes the live session (stopped in
 /// Plex, its route ended) instead of answering 429, and an exact retry of
@@ -922,10 +994,6 @@ mod decision {
         let (status, forced, _) = decide(&h, "?audio=1&subtitle=-1&force=transcode").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(forced, decision);
-        // An original-only ask is refused as the Start refuses direct play.
-        let (status, _, code) = decide(&h, "?force=original").await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(code, Some("sharing_start_unsupported"));
         // A track the Start could not map is refused as the Start refuses it.
         let (status, _, code) = decide(&h, "?audio=7").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -935,6 +1003,51 @@ mod decision {
         let (status, answer, code) = h.start(VIEWER, &start_request("tv-decided")).await;
         assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
         assert_eq!(answer["vod"], json!(true));
+    }
+
+    /// Every client asks `force=original` when the viewer's saved quality
+    /// is Original. Plex offers no original yet: the same transcode
+    /// answers, saying so, and its Start (no height) plays at the source's
+    /// height.
+    #[tokio::test]
+    async fn an_original_ask_is_answered_with_the_transcode_and_its_start_plays() {
+        let h = harness().await;
+        let (status, plain, code) = decide(&h, "?audio=1&subtitle=-1").await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {plain}");
+        let (status, original, code) = decide(&h, "?audio=1&subtitle=-1&force=original").await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {original}");
+        assert_eq!(original["method"], json!("transcode"));
+        assert_eq!(original["play_url"], json!(h.start_uri()));
+        assert_eq!(original["delivery"], plain["delivery"]);
+        assert_eq!(original["delivered_audio"], plain["delivered_audio"]);
+        let reasons = original["reasons"].as_array().expect("reasons");
+        assert!(reasons.iter().any(|r| r
+            .as_str()
+            .is_some_and(|r| r.contains("original is not offered"))));
+        // The rest of the decision is the plain transcode's.
+        let mut without_reasons = original.clone();
+        without_reasons["reasons"] = plain["reasons"].clone();
+        assert_eq!(without_reasons, plain);
+
+        // An unknown force is refused, as a malformed request.
+        let (status, _, code) = decide(&h, "?force=sideways").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(code, Some("sharing_invalid_request"));
+
+        // The Start an Original viewer sends carries no height: it plays at
+        // the source's height (the fixture's part is 1080p), not a rung below.
+        let mut request = start_request("tv-original");
+        request["height"] = Value::Null;
+        request["quality_auto"] = json!(false);
+        let (status, answer, code) = h.start(VIEWER, &request).await;
+        assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
+        let asked = h.pms.asked("/video/:/transcode/universal/start.m3u8");
+        assert_eq!(asked.len(), 1);
+        assert!(
+            asked[0].contains("videoResolution=1920x1080"),
+            "{}",
+            asked[0]
+        );
     }
 
     #[tokio::test]
