@@ -6027,8 +6027,41 @@ impl TranscodeManager {
         )
     }
 
+    /// [`Self::vod_prepare_first_before`] as a create-pipeline root on its own
+    /// worker task. A prepared successor is primed beneath the preparation's
+    /// staging frames (or a peer's HTTP handler); its resurrected VOD create
+    /// must start at a task's stack base, as first-play's create does.
+    /// Dropping the returned task cancels the prime.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_vod_prepare_first(
+        self: &Arc<Self>,
+        recipe_json: String,
+        session_id: String,
+        user_id: i64,
+        owner: PreparedVodOwner,
+        adoption: SessionAdoptionToken,
+        expected_predecessor_owner_epoch: Option<i64>,
+        deadline: Instant,
+    ) -> crate::media_pool::CancellingTask<bool> {
+        let manager = Arc::clone(self);
+        crate::media_pool::CancellingTask::spawn(async move {
+            manager
+                .vod_prepare_first_before(
+                    &recipe_json,
+                    &session_id,
+                    user_id,
+                    owner,
+                    adoption,
+                    expected_predecessor_owner_epoch,
+                    deadline,
+                )
+                .await
+        })
+    }
+
     /// Prime a genuinely new unpublished reservation and seal its private output
     /// choice before admitting a client. Missing pending markers are strict recovery.
+    /// Production callers run it through [`Self::spawn_vod_prepare_first`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn vod_prepare_first_before<'a>(
         &'a self,

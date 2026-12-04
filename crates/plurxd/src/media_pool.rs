@@ -555,6 +555,71 @@ pub(crate) fn spawn_create_worker<T: Send + 'static>(
     })
 }
 
+/// A create-pipeline root run at the base of its own worker task and owned
+/// by the future that awaits it, exactly as if it were polled inline:
+/// dropping this cancels the work, and a panic resumes in the awaiting future.
+///
+/// The VOD create pipeline's poll frames are deep. An unoptimized build needs
+/// over 1 MiB of worker stack for them alone, so polling a pipeline root
+/// beneath another pipeline's frames can exhaust Tokio's 2 MiB worker stack.
+/// `Box::pin` moves future state to the heap but does not reduce poll depth.
+/// Run each root here, as first-play runs its create under
+/// [`spawn_create_worker`].
+pub(crate) struct CancellingTask<T: Send + 'static> {
+    task: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> CancellingTask<T> {
+    pub(crate) fn spawn(future: impl std::future::Future<Output = T> + Send + 'static) -> Self {
+        Self {
+            task: Some(spawn_create_worker(tracing::Instrument::in_current_span(
+                future,
+            ))),
+        }
+    }
+
+    /// The work's answer. Cancel-safe: a wait dropped part-way leaves the
+    /// work running for [`Self::cancel`] or this value's drop to end.
+    pub(crate) async fn join(&mut self) -> T {
+        let Some(task) = self.task.as_mut() else {
+            unreachable!("a cancelling task is joined at most once")
+        };
+        let answer = task.await;
+        self.task = None;
+        resume_task_answer(answer)
+    }
+
+    /// End the work and wait until its future has been dropped, so every
+    /// guard it held has settled before the caller releases its own.
+    pub(crate) async fn cancel(mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        task.abort();
+        if let Err(error) = task.await {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
+    }
+}
+
+fn resume_task_answer<T>(answer: Result<T, tokio::task::JoinError>) -> T {
+    match answer {
+        Ok(value) => value,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => unreachable!("only its owner cancels a cancelling task"),
+    }
+}
+
+impl<T: Send + 'static> Drop for CancellingTask<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
 /// The create task an HTTP request waits on.
 ///
 /// Until the create owns its durable request claim it is that request, and
@@ -4433,5 +4498,82 @@ mod tests {
         );
         pool.poll_once().await.expect("empty membership is a no-op");
         assert!(pool.snapshots.read().await.is_empty());
+    }
+
+    /// Sets its flag when the future holding it is dropped.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn held_until_dropped() -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        impl std::future::Future<Output = bool> + Send + 'static,
+    ) {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        (dropped, async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+            true
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelling_task_answers_from_the_base_of_its_own_task() {
+        tokio::spawn(async {
+            let caller = tokio::task::id();
+            let mut task = CancellingTask::spawn(async { tokio::task::id() });
+            assert_ne!(task.join().await, caller);
+        })
+        .await
+        .expect("caller task");
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_task_returns_only_after_its_future_is_dropped() {
+        let (dropped, future) = held_until_dropped();
+        let task = CancellingTask::spawn(future);
+        tokio::task::yield_now().await;
+        task.cancel().await;
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_join_abandoned_by_its_caller_leaves_cancel_to_the_owner() {
+        let (dropped, future) = held_until_dropped();
+        let mut task = CancellingTask::spawn(future);
+        let abandoned = tokio::time::timeout(Duration::from_millis(10), task.join()).await;
+        assert!(abandoned.is_err());
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        task.cancel().await;
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_cancelling_task_ends_its_work() {
+        let (dropped, future) = held_until_dropped();
+        std::mem::drop(CancellingTask::spawn(future));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a dropped cancelling task aborts its work");
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "prime work failed")]
+    async fn a_cancelling_task_panic_resumes_in_its_awaiting_future() {
+        let mut task = CancellingTask::spawn(async {
+            if std::hint::black_box(true) {
+                panic!("prime work failed");
+            }
+        });
+        task.join().await;
     }
 }
