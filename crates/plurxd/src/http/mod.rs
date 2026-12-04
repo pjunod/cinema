@@ -34,6 +34,8 @@ pub(crate) mod file_grants;
 pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
+// Activity controls (activity redesign)
+pub(crate) mod activity_controls;
 mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
@@ -689,6 +691,13 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/retained/{nonce}"
         | "/api/v1/activity/processes/{pid}"
         | "/api/v1/activity/starts"
+        // Activity controls (activity redesign)
+        | "/api/v1/activity/streams/stop"
+        | "/api/v1/activity/processes/stop"
+        | "/api/v1/activity/retained/release"
+        | "/api/v1/activity/offline/stop"
+        | "/api/v1/activity/producer/skip"
+        | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
         | "/api/v1/trakt/sync"
@@ -770,6 +779,9 @@ fn http_route_group(path: &str) -> usize {
         crate::diagnostics::PEER_PATH
         | internal_activity::PATH
         | internal_activity::SOURCE_STOP_PATH
+        // Activity controls (activity redesign)
+        | activity_controls::CONTROL_PATH
+        | activity_controls::INTAKE_PATH
         | activity_starts::PEER_PATH
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
@@ -2156,6 +2168,32 @@ pub fn router(state: AppState) -> Router {
             "/cluster/nodes/{node_id}/maintenance",
             post(cluster::enter_maintenance).delete(cluster::exit_maintenance),
         )
+        // Activity controls (activity redesign). Long deadline: a stop or an
+        // intake change may be forwarded to the node that runs the work.
+        .route(
+            "/activity/streams/stop",
+            post(activity_controls::stop_stream),
+        )
+        .route(
+            "/activity/processes/stop",
+            post(activity_controls::stop_process),
+        )
+        .route(
+            "/activity/retained/release",
+            post(activity_controls::release_retained),
+        )
+        .route(
+            "/activity/offline/stop",
+            post(activity_controls::stop_offline),
+        )
+        .route(
+            "/activity/producer/skip",
+            post(activity_controls::skip_producer),
+        )
+        .route(
+            "/cluster/nodes/{node_id}/intake",
+            post(activity_controls::set_intake),
+        )
         .route("/cluster/election", post(cluster::force_election))
         .route(
             "/cluster/work/storage-domains",
@@ -2579,6 +2617,15 @@ pub fn router(state: AppState) -> Router {
             internal_activity::SOURCE_STOP_PATH,
             post(internal_activity::stop_source_processed).layer(DefaultBodyLimit::max(256)),
         )
+        // Activity controls (activity redesign)
+        .route(
+            activity_controls::CONTROL_PATH,
+            post(activity_controls::control).layer(DefaultBodyLimit::max(1_024)),
+        )
+        .route(
+            activity_controls::INTAKE_PATH,
+            post(activity_controls::intake).layer(DefaultBodyLimit::max(1_024)),
+        )
         .route(
             activity_starts::PEER_PATH,
             post(activity_starts::peer).layer(DefaultBodyLimit::max(1_024)),
@@ -2877,6 +2924,29 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
         return true;
     }
+    // Activity controls (activity redesign). Stopping work a node already
+    // runs is draining it, and a node in maintenance must be able to hear the
+    // intake change that brings it back.
+    if method == Method::POST
+        && matches!(
+            path,
+            activity_controls::CONTROL_PATH
+                | activity_controls::INTAKE_PATH
+                | "/api/v1/activity/streams/stop"
+                | "/api/v1/activity/processes/stop"
+                | "/api/v1/activity/retained/release"
+                | "/api/v1/activity/offline/stop"
+                | "/api/v1/activity/producer/skip"
+        )
+    {
+        return true;
+    }
+    if method == Method::POST
+        && path.starts_with("/api/v1/cluster/nodes/")
+        && path.ends_with("/intake")
+    {
+        return true;
+    }
     if method == Method::POST && path == "/api/v1/cluster/election" {
         return true;
     }
@@ -3014,6 +3084,16 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
+        return true;
+    }
+    // Activity controls (activity redesign): a learner runs streams and
+    // processes Activity lists, so a member must be able to stop them there.
+    if method == Method::POST
+        && matches!(
+            path,
+            activity_controls::CONTROL_PATH | activity_controls::INTAKE_PATH
+        )
+    {
         return true;
     }
     // The content-addressed fragment-index read. `fragment_index_cluster`

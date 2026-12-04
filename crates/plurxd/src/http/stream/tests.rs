@@ -1,5 +1,68 @@
 use super::*;
 
+/// Activity's Stop on a progressive remux: the owner kills ffmpeg and ends
+/// the response body at once, without waiting for any serving grace.
+#[tokio::test]
+async fn remux_owner_ends_the_stream_on_an_admin_stop() {
+    let mut command = tokio::process::Command::new("sleep");
+    command.args(["60"]).kill_on_drop(true);
+    let child = command.spawn().expect("spawn remux stand-in");
+    let child_job = crate::process_control::ChildJob::attach(&child).expect("attach child job");
+    let (_serving_tx, serving_rx) =
+        tokio::sync::watch::channel(crate::serving_fence::ServingState {
+            ready: true,
+            loss_generation: 0,
+        });
+    let streams = crate::progressive::Streams::new();
+    let (stream, registry_guard) = streams.register("player", 7, "paul", 42, 5, 1.0);
+    let (_guard, fenced, owner) = spawn_remux_process_owner_with_source(
+        child,
+        child_job,
+        serving_rx,
+        0,
+        Some(registry_guard),
+        stream.stop.clone(),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    let stop_id = streams.list()[0].stop_id.clone();
+    assert!(streams.stop(&stop_id));
+    tokio::time::timeout(std::time::Duration::from_secs(10), owner)
+        .await
+        .expect("an admin stop ends the owner promptly")
+        .expect("owner task must not panic");
+    assert!(fenced.is_cancelled(), "the response body ends with it");
+    assert!(streams.list().is_empty(), "the row leaves Activity");
+}
+
+/// Activity's Stop on a direct play ends the range body that is streaming
+/// the file, short of its length, so the player sees the stream end.
+#[tokio::test]
+async fn a_direct_play_body_ends_on_an_admin_stop() {
+    use http_body_util::BodyExt;
+    let plays = crate::delivery::DirectPlays::new();
+    let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
+    plays.record(player.clone(), "paul", 42, 5);
+    let stop = plays.body_stop(&player).expect("served");
+    let endless = futures_util::stream::repeat_with(|| {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"frame"))
+    });
+    let response = end_body_on_stop(Response::new(Body::from_stream(endless)), stop);
+    let mut body = response.into_body();
+    assert!(body.frame().await.is_some(), "bytes flow before the stop");
+    assert!(plays.stop(&player.stop_id()));
+    let drained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while body.frame().await.is_some() {}
+    })
+    .await;
+    assert!(drained.is_ok(), "the body ends after the stop");
+    assert!(
+        plays.body_stop(&player).is_none(),
+        "and its retry is refused"
+    );
+}
+
 #[test]
 fn a05_candidate_catalog_never_promotes_legacy_prior_provenance() {
     let prior = plurx_core::domain::NetworkPrior {

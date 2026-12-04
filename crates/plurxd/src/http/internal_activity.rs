@@ -71,6 +71,96 @@ pub struct ActivitySnapshot {
     /// The worker reports the stream; the page joins these onto its row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<StreamPlacement>,
+    /// This node's own work beside its streams: child processes, retained
+    /// output, the pre-transcode pass, offline packages and library scans.
+    /// Absent from a peer that predates it; the page then shows those lists
+    /// for the nodes that did answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_work: Option<NodeWork>,
+}
+
+/// Rows per [`NodeWork`] list. The lists are operator views of one machine,
+/// and the whole family shares [`NODE_WORK_RESPONSE_RESERVE_BYTES`].
+pub(crate) const MAX_NODE_WORK_ROWS: usize = 64;
+const NODE_WORK_RESPONSE_RESERVE_BYTES: usize = 64 * 1024;
+
+/// One node's work besides streams, in exactly the row shapes the detail
+/// response has always used for the local node (`processes`,
+/// `retained_output`, `producing`, `offline`, `scans`), so the page renders a
+/// peer's rows with the same code as its own.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NodeWork {
+    #[serde(default)]
+    pub processes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub retained_output: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub producing: Option<serde_json::Value>,
+    #[serde(default)]
+    pub offline: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub scans: Vec<serde_json::Value>,
+}
+
+impl NodeWork {
+    pub(crate) fn bounded(&self) -> bool {
+        let rows = [
+            &self.processes,
+            &self.retained_output,
+            &self.offline,
+            &self.scans,
+        ];
+        rows.iter().all(|list| {
+            list.len() <= MAX_NODE_WORK_ROWS && list.iter().all(serde_json::Value::is_object)
+        }) && self
+            .producing
+            .as_ref()
+            .is_none_or(serde_json::Value::is_object)
+            && serde_json::to_vec(self)
+                .is_ok_and(|wire| wire.len() <= NODE_WORK_RESPONSE_RESERVE_BYTES)
+    }
+
+    /// Cap every list, then drop trailing rows, the longest list first, until
+    /// the family fits its share of the wire.
+    pub(crate) fn fit(mut self) -> Self {
+        for list in [
+            &mut self.processes,
+            &mut self.retained_output,
+            &mut self.offline,
+            &mut self.scans,
+        ] {
+            list.truncate(MAX_NODE_WORK_ROWS);
+        }
+        while !serde_json::to_vec(&self)
+            .is_ok_and(|wire| wire.len() <= NODE_WORK_RESPONSE_RESERVE_BYTES)
+        {
+            let longest = [
+                &mut self.processes,
+                &mut self.retained_output,
+                &mut self.offline,
+                &mut self.scans,
+            ]
+            .into_iter()
+            .max_by_key(|list| list.len());
+            match longest {
+                Some(list) if !list.is_empty() => {
+                    list.pop();
+                }
+                _ => {
+                    self.producing = None;
+                    break;
+                }
+            }
+        }
+        self
+    }
+
+    /// The operator-only lists emptied, for a household member's read.
+    pub(crate) fn for_household(mut self) -> Self {
+        self.processes.clear();
+        self.retained_output.clear();
+        self
+    }
 }
 
 /// One stream this node coordinated: who runs it and every node asked first.
@@ -451,6 +541,10 @@ pub struct ActivityDelivery {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Activity's stop handle for a delivery with no session (direct play,
+    /// progressive remux): `direct-<sha256>` or `remux-<sha256>`, one-way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_id: Option<String>,
     pub started_unix: i64,
     pub idle_seconds: u64,
     pub delivered_bytes: Option<i64>,
@@ -1168,7 +1262,7 @@ pub async fn stop_source_processed(
     signed_activity_response(&state, &auth, SOURCE_STOP_PATH, status, Vec::new())
 }
 
-fn signed_activity_response(
+pub(super) fn signed_activity_response(
     state: &AppState,
     auth: &plurx_core::cluster::membership::InternalPeerAuth,
     path: &str,
@@ -1249,8 +1343,11 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                             .is_none_or(|reason| reason.len() <= 64)
                 })
         })
+        && snapshot.node_work.as_ref().is_none_or(NodeWork::bounded)
         && snapshot.live_tv.iter().all(|live| {
-            live.owner_node_id == snapshot.node_id
+            (live.stop_id.is_empty()
+                || crate::delivery::valid_stop_id(crate::live_tv::LIVE_STOP_PREFIX, &live.stop_id))
+                && live.owner_node_id == snapshot.node_id
                 && live.channel_number.len() <= 32
                 && live.channel_name.len() <= 256
                 && live.user.len() <= MAX_USER_BYTES
@@ -1279,6 +1376,10 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                     id.strip_prefix("s-").is_some_and(|digest| {
                         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                     })
+                })
+                && delivery.stop_id.as_ref().is_none_or(|id| {
+                    crate::delivery::valid_stop_id(crate::delivery::DIRECT_STOP_PREFIX, id)
+                        || crate::delivery::valid_stop_id(crate::progressive::REMUX_STOP_PREFIX, id)
                 })
                 && delivery
                     .vod_observation
@@ -1394,6 +1495,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     item_id: session.item_id,
                     title: bounded_text(session.item_title, MAX_TITLE_BYTES),
                     session_id: Some(crate::transcode::session_log_id(&session.id)),
+                    stop_id: None,
                     started_unix: session.started_unix,
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
@@ -1421,6 +1523,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     item_id: session.item_id,
                     title: bounded_text(session.item_title, MAX_TITLE_BYTES),
                     session_id: Some(crate::transcode::session_log_id(&session.id)),
+                    stop_id: None,
                     started_unix: session.started_unix,
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
@@ -1441,6 +1544,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         MAX_TITLE_BYTES,
                     ),
                     session_id: None,
+                    stop_id: Some(stream.stop_id),
                     started_unix: stream.started_unix,
                     idle_seconds: (stream.delivered_idle_ms.max(0) / 1_000) as u64,
                     delivered_bytes: Some(stream.delivered_bytes),
@@ -1461,6 +1565,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         MAX_TITLE_BYTES,
                     ),
                     session_id: None,
+                    stop_id: Some(play.stop_id),
                     started_unix: play.started_unix,
                     idle_seconds: play.idle_seconds,
                     delivered_bytes: None,
@@ -1501,6 +1606,8 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     attach_workers(&mut snapshot, local_workers(state).await);
     attach_live_tv(&mut snapshot, state.live_tv.activities());
     attach_dvr_snapshot(&mut snapshot, state.live_tv.capture_observation_snapshot());
+    // Bounded by its own reserve and charged before the variable lists.
+    snapshot.node_work = Some(super::system::local_node_work(state).await.fit());
     fill_snapshot(&mut snapshot, deliveries, analysis);
     // Attempts decorate rows; they take only what the rows left.
     attach_placements(&mut snapshot, recent_stream_placements());
@@ -1591,6 +1698,7 @@ fn empty_snapshot(node_id: String) -> ActivitySnapshot {
         live_tv: Vec::new(),
         dvr: None,
         placements: Vec::new(),
+        node_work: None,
     }
 }
 
@@ -1820,6 +1928,68 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// The redesign's per-node work and stop handles cross the peer wire:
+    /// a local snapshot carries them, a peer decodes them, an old peer's
+    /// snapshot without them still decodes, and an oversized or malformed
+    /// family makes the snapshot invalid rather than truncating silently.
+    #[tokio::test]
+    async fn node_work_and_stop_handles_cross_the_peer_wire_bounded() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
+        state.direct_plays.record(player.clone(), "paul", 42, 5);
+        let (_stream, _guard) = state.streams.register("remux-1", 7, "paul", 43, 6, 1.0);
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60").kill_on_drop(true);
+        let (_child, _job) = crate::process_control::spawn_job_owned(
+            &mut command,
+            crate::process_control::ChildWork::background("activity snapshot wire test"),
+        )
+        .expect("spawn");
+
+        let local = local_snapshot(&state).await;
+        let work = local.node_work.clone().expect("this build sends node work");
+        assert!(work
+            .processes
+            .iter()
+            .any(|row| row["purpose"] == "activity snapshot wire test"));
+        let wire = serde_json::to_vec(&local).expect("encode");
+        assert!(wire.len() <= MAX_RESPONSE_BYTES);
+        let PeerActivityOutcome::Answered(decoded) = decode_snapshot(&wire, &state.node_id) else {
+            panic!("a local snapshot is a valid peer snapshot");
+        };
+        assert_eq!(decoded.node_work, local.node_work);
+        let stop_ids = decoded
+            .deliveries
+            .iter()
+            .filter_map(|row| row.stop_id.clone())
+            .collect::<Vec<_>>();
+        assert!(stop_ids.contains(&player.stop_id()), "{stop_ids:?}");
+        assert!(stop_ids.iter().any(|id| id.starts_with("remux-")));
+
+        let old: ActivitySnapshot =
+            serde_json::from_value(serde_json::json!({"node_id": "old", "deliveries": []}))
+                .expect("an old peer still decodes");
+        assert!(old.node_work.is_none());
+
+        let mut forged = decoded.as_ref().clone();
+        forged.deliveries[0].stop_id = Some("direct-not-a-digest".to_owned());
+        assert!(!snapshot_is_bounded(&forged, &state.node_id));
+
+        let mut flooded = decoded.as_ref().clone();
+        flooded.node_work = Some(NodeWork {
+            scans: vec![serde_json::json!({"library": "x"}); MAX_NODE_WORK_ROWS + 1],
+            ..NodeWork::default()
+        });
+        assert!(!snapshot_is_bounded(&flooded, &state.node_id));
+        let fitted = NodeWork {
+            scans: vec![serde_json::json!({"library": "x".repeat(4_096)}); MAX_NODE_WORK_ROWS],
+            ..NodeWork::default()
+        }
+        .fit();
+        assert!(fitted.bounded(), "fit brings any family under its reserve");
+        assert!(!fitted.scans.is_empty());
+    }
+
     #[tokio::test]
     async fn worker_observations_are_bounded_and_old_peers_remain_unknown() {
         let (_, state) = crate::http::tests::test_app_with_state();
@@ -2038,6 +2208,7 @@ mod tests {
             live_tv: Vec::new(),
             dvr: None,
             placements: Vec::new(),
+            node_work: None,
         };
         assert!(snapshot_is_bounded(&snapshot, "node-b"));
         assert!(!snapshot_is_bounded(&snapshot, "node-c"));
@@ -2056,6 +2227,7 @@ mod tests {
             live_tv: vec![],
             dvr: None,
             placements: Vec::new(),
+            node_work: None,
         };
         assert!(
             snapshot_is_bounded(&snapshot, "node"),
@@ -2111,6 +2283,7 @@ mod tests {
                 storage_free_bytes: Some(1_000_000_000),
             }),
             placements: Vec::new(),
+            node_work: None,
         };
         let body = serde_json::to_vec(&snapshot).expect("snapshot JSON");
 
@@ -2229,6 +2402,7 @@ mod tests {
     #[test]
     fn producer_obeys_the_exact_json_byte_budget_after_escaping() {
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
             presentation: Some("live-recovery".to_owned()),
@@ -2258,6 +2432,7 @@ mod tests {
     fn live_tv_activity_reservation_handles_escaped_rows_and_checks_owner_identity() {
         let node_id = "\0".repeat(MAX_NODE_ID_BYTES);
         let row = crate::live_tv::LiveTvActivity {
+            stop_id: String::new(),
             channel_number: "\0".repeat(32),
             channel_name: "\0".repeat(256),
             user: "\0".repeat(MAX_USER_BYTES),
@@ -2276,6 +2451,7 @@ mod tests {
             }),
         };
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "direct".into(),
             presentation: None,
@@ -2330,6 +2506,7 @@ mod tests {
     #[test]
     fn saturated_deliveries_preserve_analysis_progress_within_the_wire_budget() {
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
             presentation: Some("live-recovery".to_owned()),
@@ -2416,6 +2593,7 @@ mod tests {
             &mut snapshot,
             vec![
                 crate::live_tv::LiveTvActivity {
+                    stop_id: String::new(),
                     channel_number: "\0".repeat(32),
                     channel_name: "\0".repeat(256),
                     user: "\0".repeat(MAX_USER_BYTES),
@@ -2475,6 +2653,7 @@ mod tests {
             &mut snapshot,
             vec![
                 ActivityDelivery {
+                    stop_id: None,
                     vod_observation: None,
                     method: "x".repeat(32),
                     presentation: Some("live-recovery".into()),
@@ -2524,6 +2703,7 @@ mod tests {
             .collect();
         let remuxes = (0..MAX_DELIVERIES)
             .map(|index| crate::progressive::StreamListing {
+                stop_id: String::new(),
                 id: format!("remux-{index:04}"),
                 user_name: "viewer".to_owned(),
                 file_id: index as i64,
@@ -2536,6 +2716,7 @@ mod tests {
             .collect();
         let direct = (0..MAX_DELIVERIES)
             .map(|index| crate::delivery::Live {
+                stop_id: String::new(),
                 registry_id: format!("direct-{index:04}"),
                 user_name: "viewer".to_owned(),
                 file_id: index as i64,
@@ -2598,6 +2779,7 @@ mod tests {
         let candidates = (0..MAX_DELIVERIES)
             .map(|index| {
                 ActivityCandidate::Direct(crate::delivery::Live {
+                    stop_id: String::new(),
                     registry_id: format!("direct-{index:04}"),
                     user_name: "viewer".to_owned(),
                     file_id: index as i64,
@@ -2636,6 +2818,7 @@ mod tests {
             live_tv: Vec::new(),
             dvr: None,
             placements: Vec::new(),
+            node_work: None,
         })
         .expect("snapshot JSON");
         assert_eq!(
