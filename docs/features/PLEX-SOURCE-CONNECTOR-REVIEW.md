@@ -49,3 +49,33 @@ and 14 were partial and are carried by the rows below.
 | PF-26 | important | Make-before-break successors vs "one at a time" | Accepted: §7.3 Concurrency — F13 measured two concurrent transcodes; budget 2 per viewer session |
 | PF-27 | nit | Citation paths; F11 note; viewer-resource TTL | Accepted: paths corrected in §7.3 and T3b; F11 is measured; 60 s TTL in §6.2 |
 | PF-11 (r3) | partial | Missing `SHARING_ENABLED` sites: `shared_receiver_ingress.rs` 244, `shared_library.rs` 50/721/1154/1190 | Accepted: T2's inventory covers them under the per-kind switch (§11) |
+
+## T2 design consult (2026-12-04)
+
+The plan left one choice to T2's inventory: run Plex playback through the
+Cinema receiver actor, or use the fallback (a separate Plex producer). Fable
+recommended the **fallback**, and plan revision 5 adopts it.
+
+Fable's decisive reason is that PF-19's crate-private receipt constructors
+would let in-crate code create a `SourceEndReceipt` with no physical End.
+"Confirmed by expiry" would then weaken the invariants guarded by
+`receiver_orphan_sweeper_never_retires_without_end_receipt` and
+`sharing_receiver_end_never_acknowledges_retired_metadata_without_physical_receipt`.
+Fable withdrew its r3 PF-19 position. The receiver actor's state is also
+Source-shaped throughout, and an abandoned Plex transcode expires within
+about 3 minutes (F11).
+
+| ID | Disposition |
+|---|---|
+| PF-18 | Superseded. There is no capsule v2. The `sharing_plex_sessions` row is written in the activation transaction, before the decision, and holds no token (§3.3). |
+| PF-19 | Superseded. The boundary is the client wire types, and no Cinema receipt gains a constructor (§3.3). |
+| PF-23 | Unchanged: `SCOPE`'s epoch equality fences Plex writes. |
+| PF-26 | Make-before-break moves into the Plex actor. |
+| PF-11 (r3) | Answered by `kind_enabled` at the receiving-side gates. Source-side gates and Cinema loops stay on `sharing_enabled` (§11). |
+
+Two consequences go to the owner for review rather than as blocking
+questions:
+
+- Plex imports share Cinema's 32-active/64-total import capacity.
+- A cluster restore turns Plex off until it is re-enabled.
+
