@@ -1466,6 +1466,8 @@ pub(crate) struct EffectiveSelection {
     pub audio_track: Option<i64>,
     /// A split copy presentation carries every soundtrack of its source as an
     /// alternate on the one attachment: choosing another is not a new recipe.
+    /// A rolling split copy carries only its selected soundtrack, so choosing
+    /// another there is a new recipe like any muxed one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_alternates: bool,
     pub subtitle_burn: Option<i64>,
@@ -1544,7 +1546,8 @@ impl EffectiveSelection {
             height: delivered_height,
             audio_track: request.audio_index,
             audio_alternates: request.split_audio
-                && matches!(request.kind, SessionKind::Copy { .. }),
+                && matches!(request.kind, SessionKind::Copy { .. })
+                && request.rolling_hls_layout.is_none(),
             subtitle_burn: request.subtitle_burn,
             audio_offset_ms: request.audio_offset_ms,
             codec: codec.to_owned(),

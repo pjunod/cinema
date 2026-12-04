@@ -18280,6 +18280,28 @@ fn only_a_copy_that_negotiated_split_audio_delivers_alternates() {
         |url: &str| EffectiveSelection::from_request(&request, 1080, None).started_as(url);
     assert!(started("/api/v1/hls/s/master.m3u8").audio_alternates);
     assert!(!started("/api/v1/hls/s/index.m3u8").audio_alternates);
+    // A rolling split copy carries one soundtrack behind its master, so
+    // another track is a new recipe, not an alternate.
+    let mut rolling = request.clone();
+    rolling.rolling_hls_layout = Some(crate::transcode::RollingHlsLayout::SplitV1 {
+        video: "a".repeat(64),
+        audio: "b".repeat(64),
+        audio_index: 0,
+    });
+    let rolling_started = EffectiveSelection::from_request(&rolling, 1080, None)
+        .started_as("/api/v1/hls/s/master.m3u8");
+    assert!(!rolling_started.audio_alternates);
+    let mut other_track = rolling_started.clone();
+    other_track.audio_track = Some(1);
+    assert!(matches!(
+        decide_preparation(
+            view(&rolling_started),
+            view(&other_track),
+            Some(&can_prepare(true)),
+            roomy()
+        ),
+        PreparationDecision::Prepare { .. }
+    ));
     request.kind = SessionKind::Transcode { height: 1080 };
     assert!(!EffectiveSelection::from_request(&request, 1080, None).audio_alternates);
 }

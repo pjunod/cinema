@@ -1322,6 +1322,11 @@ async function main() {
       // A declined optional manual target retains the incumbent first; the
       // retained branch reads the staged-successor slot before Apply.
       shippedSource("preparedState"),
+      // A soundtrack change asks through the same directed owner when the
+      // incumbent can keep playing; these cases still reach its reopen.
+      shippedConst("PREPARED_HANDOFF_KEY"),
+      shippedSource("preparedHandoffEnabled"),shippedSource("preparedHandoffOffered"),
+      shippedSource("directedChangeIncumbentReady"),
       shippedSource("setQuality"),shippedSource("setSync"),
       shippedSource("setSub"),shippedSource("attachPlaybackSubtitle"),shippedSource("renderPlaybackVtt"),shippedSource("burnSub"),shippedSource("switchAudio"),shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("splitAudioSwitched"),shippedSource("splitAudioRefused"),
       // A directed change settles a promise chain rather than reopening
@@ -4436,6 +4441,8 @@ async function main() {
         shippedSource("releaseAutoFallback"),
         shippedSource("setQuality"),
         shippedSource("switchAutoRung"),
+        "function langName(){return null;}",
+        shippedSource("splitAudioTrackFor"),shippedSource("requestSplitAudio"),shippedSource("switchAudio"),
         "return {set(p){PLAYER=p;return p;},current:()=>PLAYER,",
         " handle(action){return handlePreparedReplacementAction(PLAYER,action);},",
         " abandon(state,reason){return abandonPreparedReplacement(PLAYER,state,reason);},",
@@ -4456,6 +4463,7 @@ async function main() {
         "     handlePreparedReplacementAction(PLAYER,response.action);",
         " },",
         " ask(reason,fallback){return requestQualityChange(PLAYER,reason,fallback);},",
+        " audio(idx){return switchAudio(idx);},",
         " fallback(why){return fallBackDirectedChange(PLAYER,PLAYER.directedChange,why||'failed');},",
         // `setQuality` fires the owner and returns; the owner settles a promise
         // chain of its own. The harness hands back a form the cases can await.
@@ -4603,7 +4611,41 @@ async function main() {
     const preparedPlayer=overrides=>({offset:0,vod:true,hls:null,prepared:null,priorKbps:0,
       controlAcknowledgement:null,pendingMediaChange:null,wantsPlayback:true,...overrides});
     const prepareAction=()=>({...PREPARE_FIXTURE});
+    // A soundtrack the attachment cannot switch in place (a rolling copy
+    // exposes one audio rendition) is a new recipe: it is asked as a directed
+    // change, so the incumbent plays on while the successor is prepared.
+    const audioSwitch=async(answer)=>{
+      const h=preparedHarness();
+      const p=h.set(preparedPlayer({fileId:"7",title:"Film",knownDur:3_600_000,meta:null,started:true,
+        controlIntentGeneration:3,hls:{bandwidthEstimate:1,destroy(){}},
+        audio:[{index:0},{index:1}],curAudio:0}));
+      h.live.readyState=4;h.live.paused=false;
+      p.controlReporter={sequence:4,stopped:false,notify(){},
+        bootstrap:{generation:"11111111-1111-4111-8111-111111111111",control_epoch:7}};
+      const pending=h.audio(1);
+      await flushDeep();
+      assert.equal(p.directedChange?.reason,"audio","the switch is one directed change");
+      assert.equal(h.selection().audio_track,1,"the published selection names the chosen soundtrack");
+      assert.equal(h.waiters().length,1,"the ask waits on the server's preparation answer");
+      const request={sequence:5,generation:"11111111-1111-4111-8111-111111111111",control_epoch:7};
+      h.exchange(request,answer);
+      const confirm=[...h.timers.entries()].find(([,timer])=>timer.ms===0);
+      if(confirm)h.fire(confirm[0]);
+      await Promise.race([pending,new Promise(resolve=>setTimeout(resolve,20))]);
+      return {h,p};
+    };
     return Promise.all([
+    test("a soundtrack that cannot switch in place is carried by the prepared successor without a reopen",async()=>{
+      const {h,p}=await audioSwitch({action:prepareAction()});
+      assert.equal(p.prepared?.actionId,PREPARE_ACTION_ID);
+      assert.equal(h.mediaChanges.length,0,"a prepared successor carries the soundtrack without a reopen");
+    }),
+    test("a declined soundtrack change takes its one reopen",async()=>{
+      const {h,p}=await audioSwitch({action:{type:"none"},delivery:{preparation:"none"}});
+      assert.equal(h.mediaChanges.length,1,"the declined change reopens once");
+      assert.equal(h.mediaChanges[0].reason,"audio");
+      assert.equal(p.curAudio,1);
+    }),
     test("prepared HLS subtitle reattachment preserves the automatic candidate through commit",async()=>{
       const h=preparedHarness(),requested="encode-480",previous="encode-720";
       const p=h.set(preparedPlayer({fileId:7,sessionId:"predecessor",hls:{destroy(){}},
