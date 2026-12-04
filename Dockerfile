@@ -88,7 +88,7 @@ FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:dfeb835a147680db0fb90826f99cb4f0a4
 # These stages sit before runtime-assets so release packaging keeps them
 # (validation/release_dockerfile.py); they see no daemon source.
 FROM dv-processing-dependencies AS dv-processing-helpers
-ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:1d178666fdd3442c46c21f76b337044345fbe8a19a0047e81f40482cc8708112"
+ARG PLURX_DV_DEPENDENCY_INPUTS="sha256:181d53e0ec1c157b00a295357fa2154b7cfffeebb633b02f5947eaf7aac75f7f"
 COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/
 COPY vendor/bitvec_helpers /build-inputs/vendor/bitvec_helpers/
 COPY tools/dv_processing /build-inputs/dv_processing
@@ -143,6 +143,8 @@ RUN LD_LIBRARY_PATH=/opt/dv-bundle/lib python3 \
 # flags; the runtime stage below runs it on that image's software device.
 RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplacebo.pc -print)") \
     && mkdir /opt/dv-controls \
+    && sh /build-inputs/dv_processing/dovi-tool-inputs.sh /build-inputs/dv_processing /build-inputs/vendor \
+        > /opt/dv-controls/dovi-tool-inputs.sha256 \
     && cc -O2 -fno-math-errno -frounding-math -ffp-contract=off -std=c11 -Wall -Wextra -Werror -Wno-unused-function \
         -I/opt/dv-dependencies/include \
         /build-inputs/dv_processing/controls/test_base_master_black.c /opt/dv-dependencies/lib/libdovi.a \
@@ -150,10 +152,12 @@ RUN placebo_pc=$(dirname "$(find /opt/dv-dependencies/placebo/lib -name libplace
         $(PKG_CONFIG_PATH="$placebo_pc" pkg-config --cflags --libs libplacebo) -lm -lpthread -ldl \
         -o /opt/dv-controls/test_base_master_black
 
-# Published media dependencies are independent of application source.
-# A base published before 2026-11-12 still carries a DV helper bundle of its
-# own. The runtime stage below discards it and installs the one built from
-# this context, so this pin never needs to follow tools/dv_processing.
+# Published media dependencies are independent of application source, but
+# for one thing: dovi_tool is built from the parser sources
+# (tools/dv_processing/dovi-tool-inputs.sh), and the runtime stage refuses a
+# pin whose dovi_tool came from others. A base published before 2026-11-12
+# still carries a DV helper bundle of its own. The runtime stage below
+# discards it and installs the one built from this context.
 FROM ${PLURX_MEDIA_RUNTIME_REPOSITORY}@sha256:4ec79d58de22ebb0cb09889de57f245cdd56a884ebec3a5327a90662ce12e6c9 AS runtime-assets
 
 # M5's CI image uses the shipped runtime's media assets, not a second ffmpeg
@@ -313,6 +317,15 @@ RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=
     && test -n "$icd" \
     && VK_ICD_FILENAMES="$icd" LD_LIBRARY_PATH=/usr/lib/plurx/dv-processing/lib \
         /opt/dv-controls/test_base_master_black
+
+# The runtime's dovi_tool must have been built from this tree's parser
+# (tools/dv_processing/dovi-tool-inputs.sh): a stale runtime pin would ship a
+# parser that drops unknown extension levels under the same version string.
+RUN --mount=type=bind,from=dv-processing-helpers,source=/opt/dv-controls,target=/opt/dv-controls \
+    cmp /opt/dv-controls/dovi-tool-inputs.sha256 /usr/share/doc/dovi_tool/build-inputs.sha256 \
+    || { echo 'FATAL: the pinned media runtime built dovi_tool from another parser than this tree.' >&2; \
+         diff /usr/share/doc/dovi_tool/build-inputs.sha256 /opt/dv-controls/dovi-tool-inputs.sha256 >&2; \
+         echo 'Publish a new media runtime and pin it: docs/ci/MEDIA-RUNTIME.md.' >&2; exit 1; }
 
 # NVIDIA Container Toolkit must also mount the video encode/decode libraries.
 # This default covers direct Docker users; GPU device access is still runtime

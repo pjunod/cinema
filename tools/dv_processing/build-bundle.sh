@@ -50,7 +50,7 @@ mkdir -p "$out/sources/build-inputs/dovi" "$out/sources/build-inputs/libplacebo"
 cp "$source_dir/prepare-dovi-source.sh" "$source_dir/dovi_tool.Cargo.lock" "$out/sources/build-inputs/dovi/"
 cp "$source_dir/fetch_renderer_sources.py" "$out/sources/build-inputs/libplacebo/"
 cp -R "$deps/licenses/rust-crates" "$out/licenses/"
-for component in "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2/dolby_vision" "libplacebo-v7.387.0" "Vulkan-Headers-74d8a6cb930c68ef617b202c3ff3c59d919e086b"; do
+for component in "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2/dolby_vision" "bitvec_helpers" "libplacebo-v7.387.0" "Vulkan-Headers-74d8a6cb930c68ef617b202c3ff3c59d919e086b"; do
     mkdir -p "$out/licenses/$component"
     find "$deps/sources/$component" -maxdepth 1 -type f \
         \( -iname 'license*' -o -iname 'copying*' \) -exec cp {} "$out/licenses/$component/" \;

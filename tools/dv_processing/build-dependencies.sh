@@ -14,8 +14,10 @@ rustc --version | grep -q '^rustc 1\.97\.1 '
 mkdir -p "$root/sources" "$root/include/libdovi" "$root/lib"
 dovi=$(sh "$source_dir/prepare-dovi-source.sh" "$root/sources" "$vendor")
 # The exact parser source libdovi.a is built from, shipped for relinking.
-tar -czf "$root/sources/dovi-source.tar.gz" -C "$root/sources" \
-    "$(basename "$dovi")" bitvec_helpers
+# Sorted, with fixed times and owners, so the same sources make the same bytes.
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf "$root/sources/dovi-source.tar" \
+    -C "$root/sources" "$(basename "$dovi")" bitvec_helpers
+gzip -n "$root/sources/dovi-source.tar"
 # The C API header the helpers compile against: DoViBaker's reviewed copy of
 # the dolby_vision 3.x header (its ABI is unchanged in the vendored 3.4.0).
 curl --proto '=https' --tlsv1.2 --fail --location --retry 2 \

@@ -30,8 +30,8 @@ DV_INPUTS_ARG = re.compile(r'(?m)^ARG PLURX_DV_DEPENDENCY_INPUTS="(sha256:[0-9a-
 UNPUBLISHED = "sha256:" + "0" * 64
 DV_RECIPE = re.compile(r"(?m)^# dv-dependency-recipe-sha256: [0-9a-f]{64}$")
 DV_DEPENDENCY_RECIPE_FILES = ("rust-toolchain.toml", "scripts/configure-debian-snapshot")
-# `DIR/**` is every file under DIR but Markdown, which the image build context
-# leaves out (.dockerignore), in byte order of its path.
+# `DIR/**` is every file under DIR but Markdown (documentation, whose edits
+# must not call for a new publication), in byte order of its path.
 DV_DEPENDENCY_INPUTS = (
     ("tools/dv_processing", ("build-dependencies.sh", "build-requirements.txt", "dovi_tool.Cargo.lock",
                              "fetch_renderer_sources.py", "prepare-dovi-source.sh", "*.patch")),
@@ -142,7 +142,7 @@ def dv_dependency_inputs(root: Path = ROOT) -> str:
             base = root / directory
             if pattern.endswith("/**"):
                 matches = sorted((path for path in (base / pattern[:-3]).rglob("*")
-                                  if path.is_file() and path.suffix != ".md"),
+                                  if path.is_file() and not path.name.endswith(".md")),
                                  key=lambda path: path.relative_to(base).as_posix().encode())
             else:
                 matches = sorted(base.glob(pattern), key=lambda path: path.name.encode())

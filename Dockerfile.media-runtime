@@ -57,18 +57,26 @@ WORKDIR /build-inputs
 COPY rust-toolchain.toml .
 COPY vendor/dolby_vision vendor/dolby_vision/
 COPY vendor/bitvec_helpers vendor/bitvec_helpers/
-COPY tools/dv_processing/prepare-dovi-source.sh tools/dv_processing/dovi_tool.Cargo.lock ./
-# font-kit (dovi_tool's plot command) loads fontconfig at run time instead of
-# linking it, so the binary needs nothing beyond glibc.
-RUN --mount=type=cache,id=plurx-dv-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
+COPY tools/dv_processing/prepare-dovi-source.sh tools/dv_processing/dovi_tool.Cargo.lock tools/dv_processing/dovi-tool-inputs.sh ./
+# font-kit (dovi_tool's plot command) loads fontconfig at run time, and
+# freetype is built from its bundled source rather than found by pkg-config,
+# so the binary links nothing beyond glibc: the ldd check below holds that,
+# since this builder has libraries the runtime does not. The record of the
+# parser sources ships beside it; the application image compares its own.
+RUN --mount=type=cache,id=plurx-dovi-tool-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     rustc --version | grep -q '^rustc 1\.97\.1 ' \
     && tree=$(sh prepare-dovi-source.sh /build-inputs/sources /build-inputs/vendor) \
-    && RUST_FONTCONFIG_DLOPEN=on cargo build --locked --release --jobs 2 \
+    && RUST_FONTCONFIG_DLOPEN=on FREETYPE2_NO_PKG_CONFIG=1 cargo build --locked --release --jobs 2 \
         --manifest-path "$tree/Cargo.toml" --bin dovi_tool \
     && install -D -m 0755 "$tree/target/release/dovi_tool" /opt/dovi-tool/dovi_tool \
-    && mkdir -p /opt/dovi-tool/licenses \
-    && cp "$tree/LICENSE" /opt/dovi-tool/licenses/dovi_tool-LICENSE \
-    && cp "$tree/dolby_vision/LICENSE" /opt/dovi-tool/licenses/dolby_vision-LICENSE \
+    && unexpected=$(ldd /opt/dovi-tool/dovi_tool | awk '{print $1}' \
+        | grep -Ev '^(linux-vdso\.so\.1|libgcc_s\.so\.1|libm\.so\.6|libc\.so\.6|libpthread\.so\.0|libdl\.so\.2|/lib64/ld-linux-x86-64\.so\.2|/lib/ld-linux-aarch64\.so\.1)$' || true) \
+    && { [ -z "$unexpected" ] || { echo "FATAL: dovi_tool links beyond glibc: $unexpected" >&2; exit 1; }; } \
+    && mkdir -p /opt/dovi-tool/doc \
+    && cp "$tree/LICENSE" /opt/dovi-tool/doc/dovi_tool-LICENSE \
+    && cp "$tree/dolby_vision/LICENSE" /opt/dovi-tool/doc/dolby_vision-LICENSE \
+    && cp /build-inputs/vendor/bitvec_helpers/LICENSE /opt/dovi-tool/doc/bitvec_helpers-LICENSE \
+    && sh dovi-tool-inputs.sh /build-inputs /build-inputs/vendor > /opt/dovi-tool/doc/build-inputs.sha256 \
     && /opt/dovi-tool/dovi_tool --version | grep -qx 'dovi_tool 2\.3\.3'
 COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/
 COPY tools/dv_processing/controls/check_unknown_levels.py tools/dv_processing/controls/test_dovi_tool_unknown_levels.sh /build-inputs/controls/
@@ -102,7 +110,7 @@ ARG JELLYFIN_FFMPEG_VERSION=8.1.3-1-bookworm
 # Built above from the patched parser source and checked against the
 # synthetic CM4+ vectors there; this stage only installs it.
 COPY --from=dovi-tool-build /opt/dovi-tool/dovi_tool /usr/local/bin/dovi_tool
-COPY --from=dovi-tool-build /opt/dovi-tool/licenses/ /usr/share/doc/dovi_tool/
+COPY --from=dovi-tool-build /opt/dovi-tool/doc/ /usr/share/doc/dovi_tool/
 # The facts collector seals one executable, so Jellyfin's dynamically linked
 # ffprobe cannot be its trusted input. Build a separate static local-file
 # probe; keep the ordinary Jellyfin probe and hardware encoder intact.

@@ -1632,6 +1632,11 @@ assert.equal(context.ACT_TIMER, null);
             "prepare-dovi-source.sh /build-inputs/sources /build-inputs/vendor",
             "cargo build --locked --release",
             "--bin dovi_tool",
+            # Linked against glibc only: the runtime has no freetype or
+            # fontconfig of its own, and the builder's would hide that.
+            "FREETYPE2_NO_PKG_CONFIG=1",
+            "ldd /opt/dovi-tool/dovi_tool",
+            "bitvec_helpers-LICENSE",
             "COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/",
             "sh /build-inputs/controls/test_dovi_tool_unknown_levels.sh",
         ):

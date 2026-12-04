@@ -426,7 +426,7 @@ class MediaRuntimeTests(unittest.TestCase):
             moved = media_runtime.dv_dependency_inputs(root)
             self.assertNotEqual(added, moved)
             # Every file of a vendored parser crate counts, nested ones included,
-            # but Markdown, which the image build context never sees.
+            # but Markdown, which is documentation.
             nested = root / "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"
             nested.parent.mkdir(parents=True)
             nested.write_text("patched")

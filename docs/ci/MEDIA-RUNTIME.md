@@ -24,9 +24,13 @@ static probe, VMAF scorer, subtitle recognizer, the service account, and the
 DV helper *dependencies*: FFmpeg, libplacebo and libdovi built from pinned
 sources, published with the compiler and headers the helpers need. It also
 builds the runtime's `dovi_tool` from the same patched parser source as
-libdovi (`dovi-tool-build`), never an upstream release binary. Changing
-application source never rebuilds these dependencies. Changes to those inputs
-take effect only after publishing and committing a new pin.
+libdovi (`dovi-tool-build`), never an upstream release binary, and records
+its parser sources beside it (`tools/dv_processing/dovi-tool-inputs.sh`,
+`/usr/share/doc/dovi_tool/build-inputs.sha256`). Changing application source
+never rebuilds these dependencies. Changes to those inputs take effect only
+after publishing and committing a new pin; the application image refuses a
+runtime whose dovi_tool was built from another parser, so a change to the
+vendored parser crates needs both images republished.
 
 ## The application owns the DV helper bundle
 

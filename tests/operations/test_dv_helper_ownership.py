@@ -323,6 +323,35 @@ class DvHelperOwnershipTests(unittest.TestCase):
                                      check=True, capture_output=True).stdout
             self.assertEqual("sha256:" + hashlib.sha256(printed).hexdigest(), recorded[0])
 
+    def test_runtime_dovi_tool_must_be_built_from_this_trees_parser(self):
+        # The media runtime records the parser sources its dovi_tool was built
+        # from; the application image prints the same list from its own tree
+        # and refuses a runtime whose dovi_tool came from another parser.
+        media = MEDIA_DOCKERFILE.read_text(encoding="utf-8")
+        dovi = stage(media, "dovi-tool-build")
+        self.assertIn("tools/dv_processing/dovi-tool-inputs.sh ./", dovi)
+        self.assertIn("sh dovi-tool-inputs.sh /build-inputs /build-inputs/vendor "
+                      "> /opt/dovi-tool/doc/build-inputs.sha256", dovi)
+        self.assertIn("COPY --from=dovi-tool-build /opt/dovi-tool/doc/ /usr/share/doc/dovi_tool/",
+                      stage(media, "runtime-assets"))
+        source = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertIn("sh /build-inputs/dv_processing/dovi-tool-inputs.sh /build-inputs/dv_processing "
+                      "/build-inputs/vendor", stage(source, "dv-processing-helpers"))
+        self.assertIn("cmp /opt/dv-controls/dovi-tool-inputs.sha256 "
+                      "/usr/share/doc/dovi_tool/build-inputs.sha256", stage(source, "runtime"))
+        if shutil.which("sha256sum"):
+            tools = ROOT / "tools/dv_processing"
+            printed = subprocess.run(["sh", str(tools / "dovi-tool-inputs.sh"), str(tools), str(ROOT / "vendor")],
+                                     check=True, capture_output=True, text=True).stdout.splitlines()
+            # A subset of the dependency inputs, so publishing new dependencies
+            # for a parser change is also the signal to publish a new runtime.
+            dependencies = subprocess.run(["sh", str(tools / "dependency-inputs.sh")],
+                                          check=True, capture_output=True, text=True).stdout.splitlines()
+            self.assertTrue(printed)
+            self.assertLessEqual(set(printed), set(dependencies))
+            self.assertTrue(any(line.endswith("  dolby_vision/src/rpu/extension_metadata/mod.rs")
+                                for line in printed))
+
     def test_dependency_recipe_has_not_changed_since_the_pinned_publication(self):
         source = DOCKERFILE.read_text(encoding="utf-8")
         recorded = re.findall(r"(?m)^# dv-dependency-recipe-sha256: ([0-9a-f]{64})$", source)

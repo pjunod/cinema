@@ -13,8 +13,12 @@ cd "$source_dir"
 sha256sum build-dependencies.sh build-requirements.txt dovi_tool.Cargo.lock \
     fetch_renderer_sources.py prepare-dovi-source.sh *.patch
 # Every file of the vendored parser crates libdovi.a is built from. Markdown
-# is left out: the image build context excludes it (.dockerignore).
+# is left out: it is documentation, and editing it must not call for a new
+# dependency publication. An assignment keeps find's exit status, which a
+# pipe would lose.
 cd "$vendor"
-find dolby_vision bitvec_helpers -type f ! -name '*.md' | sort | while IFS= read -r file; do
+files=$(find dolby_vision bitvec_helpers -type f ! -name '*.md')
+[ -n "$files" ] || { echo "no vendored parser files in $vendor" >&2; exit 2; }
+printf '%s\n' "$files" | sort | while IFS= read -r file; do
     sha256sum "$file"
 done
