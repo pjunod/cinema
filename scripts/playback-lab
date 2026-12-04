@@ -2723,7 +2723,8 @@ function playerSnapshotExpression() {
       source:p.source||null, audio_count:(p.audio||[]).length, subtitle_count:(p.subs||[]).length,
       current_audio:p.curAudio==null?null:p.curAudio, current_subtitle:p.curSub==null?null:p.curSub,
       requested_audio_track:typeof selectedAudioIndex==='function'?selectedAudioIndex(p):null,
-      delivered_audio_track:p.controlLastResponse?.effective_selection?.audio_track??null,
+      delivered_audio_track:p.deliveredSelection&&p.deliveredSelection.sessionId===p.sessionId
+        ?p.deliveredSelection.selection?.audio_track??null:null,
       auto_policy:p.abr?{
         current_candidate:p.qualityCandidateId||null,
         requested_candidate:p.abr.requestedCandidateId||null,

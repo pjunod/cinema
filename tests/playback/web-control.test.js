@@ -4719,6 +4719,9 @@ async function main() {
       assert.equal(p.abr.candidateState.lastCliffMs,17,"the viewer still remembers the measured cliff");
       h.spare.frameCallback(0,{mediaTime:4/30,presentedFrames:5});
       assert.equal(change.outcome,"committed");
+      assert.equal(p.deliveredSelection?.sessionId,p.sessionId,"the commit records what the new session delivers");
+      assert.equal(p.deliveredSelection?.selection?.candidate_id,requested,
+        "the committed offer, not the replaced session's last control answer");
       assert.deepEqual(h.selection(),selection,"the committed acknowledgement carries the same requested recipe");
       assert.deepEqual(h.intent(),intent,"the commit retains the offer's exact media intent");
       assert.equal(p.abr.requestedCandidateId,requested);

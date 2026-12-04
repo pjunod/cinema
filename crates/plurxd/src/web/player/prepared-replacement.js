@@ -1527,6 +1527,10 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.hls=state.hls;
   p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
+  // The committed offer is the server's word on what this session delivers.
+  // Control answers owner_transition until the predecessor drains, so its
+  // last response still describes the session that was replaced.
+  p.deliveredSelection={sessionId:state.sessionId,selection:state.selection||null};
   // A prepared swap can retain the reporter attachment. Its new session
   // still owns a new media demand and runway history.
   if(p.abr){
