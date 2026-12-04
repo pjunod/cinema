@@ -1014,7 +1014,10 @@ function tokEditor(r,edit){
   if(edit==="rename") return `<div class="setfields tok-edit">${tokTxt("tk-ed-name","Name",r.name,"",true)}</div>${foot("Save name")}`;
   if(edit==="expiry"){
     const at=raw.expires_at;
-    return `<div class="setfields tok-edit">${tokExpirySel("tk-ed-exp","Expires",r.kind,at==null?"never":"date",at==null?"":tokIsoDate(at))}</div>${foot("Save expiry")}`;
+    // Making a token last longer is as good as minting it again, so the
+    // server asks for the password then; shortening needs none.
+    const password=r.kind==="access"&&at!=null?`<div><label for="tk-ed-pw">Your password</label><input id="tk-ed-pw" type="password" autocomplete="current-password"><div class="hint">Needed only to make it last longer.</div></div>`:"";
+    return `<div class="setfields tok-edit">${tokExpirySel("tk-ed-exp","Expires",r.kind,at==null?"never":"date",at==null?"":tokIsoDate(at))}${password}</div>${foot("Save expiry")}`;
   }
   if(edit==="scopes") return `${tokScopeBoxes("tk-ed-scope",scope=>(r.scopes||[]).includes(scope))}${foot("Save permissions")}`;
   const noun=TOK_KINDS[r.kind].one.toLowerCase();
@@ -1201,13 +1204,10 @@ async function tokGenerate(button){
     if(!scopes.length) return tokError("tk-err","Tick at least one permission.");
     if(end.error) return tokError("tk-err",end.error);
     request=async()=>{
-      const made=await api("/keys",{method:"POST",body:{name,scopes}});
-      let expiresAt=null;
-      if(end.at!=null){
-        try{ expiresAt=(await api(`/keys/${made.id}`,{method:"PATCH",body:{expires_at:end.at}})).expires_at??end.at; }
-        catch(error){ if(error&&error.status===401) throw error; toast(`The key was made, but its end date was not set: ${error.message}`); }
-      }
-      return {kind,title:`API key “${made.name}” created`,secret:made.key_secret,id:made.id,scopes:made.scopes,expiresAt};
+      // One request: the server writes the key and its end date together,
+      // so a key never exists without the end it was made with.
+      const made=await api("/keys",{method:"POST",body:end.at!=null?{name,scopes,expires_at:end.at}:{name,scopes}});
+      return {kind,title:`API key “${made.name}” created`,secret:made.key_secret,id:made.id,scopes:made.scopes,expiresAt:made.expires_at??null};
     };
   }else if(kind==="app"){
     const name=value("tk-aname"), redirect=value("tk-redir");
@@ -1283,7 +1283,13 @@ async function tokSave(button,what){
   }else if(what==="expiry"){
     const end=tokExpiryFrom("tk-ed-exp");
     if(end.error) return tokError("tk-ed-err",end.error);
-    request=()=>api(base,{method:"PATCH",body:{expires_at:end.at}});
+    const body={expires_at:end.at};
+    if(r.kind==="access"&&raw.expires_at!=null&&(end.at==null||end.at>raw.expires_at)){
+      const password=(tokEl("tk-ed-pw")||{value:""}).value;
+      if(!password) return tokError("tk-ed-err","Enter your password to make it last longer.");
+      body.password=password;
+    }
+    request=()=>api(base,{method:"PATCH",body});
   }else if(what==="scopes"){
     const scopes=tokTicked("tk-ed-scope");
     if(!scopes.length) return tokError("tk-ed-err","Tick at least one permission.");

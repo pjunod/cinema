@@ -58,6 +58,9 @@ pub struct CreateKeyRequest {
     pub name: String,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Optional end date, Unix seconds (Settings → Integrations offers one).
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 /// The one and only response that carries the secret.
@@ -73,9 +76,11 @@ pub struct CreateKeyResponse {
 /// POST /api/v1/keys (admin)
 pub async fn create(
     AdminUser(_): AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(req): Json<CreateKeyRequest>,
 ) -> Result<Json<CreateKeyResponse>, ApiError> {
+    super::access_tokens::require_interactive(&presented)?;
     let name = req.name.trim().to_owned();
     if name.is_empty() {
         return Err(ApiError::BadRequest(
@@ -88,18 +93,50 @@ pub async fn create(
     // application, hours later.
     super::access_tokens::validate_scopes(&req.scopes)?;
 
+    let expires_at = req
+        .expires_at
+        .map(|at| super::access_tokens::validate_expiry(Some(at), super::users::unix_now()))
+        .transpose()?
+        .flatten();
+
     let secret = auth::generate_api_key().map_err(|e| ApiError::Internal(e.to_string()))?;
     let key = state
         .store
         .create_api_key(&name, &auth::hash_token(&secret), &req.scopes)
         .await?;
+    if let Some(at) = expires_at {
+        let dated = state
+            .store
+            .api_key_update(
+                key.id,
+                plurx_core::store::access_tokens::ApiKeyUpdate {
+                    expires_at: Some(Some(at)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        if !matches!(dated, Ok(true)) {
+            // A key must not outlive the end it was asked for: take it back
+            // rather than hand out a never-ending secret.
+            let removed = state.store.delete_api_key(key.id).await;
+            tracing::warn!(
+                target: "plurxd::integrate",
+                key = key.id, removed = ?removed,
+                "api key end date could not be written; the key was withdrawn"
+            );
+            dated?;
+            return Err(ApiError::Internal(
+                "the key's end date could not be saved; nothing was created".into(),
+            ));
+        }
+    }
     tracing::info!(
         target: "plurxd::integrate",
-        key = key.id, name = %key.name, scopes = ?key.scopes,
+        key = key.id, name = %key.name, scopes = ?key.scopes, expires_at = ?expires_at,
         "api key created"
     );
     Ok(Json(CreateKeyResponse {
-        key: key.into(),
+        key: KeyDto::with_expiry(key, expires_at),
         key_secret: secret,
     }))
 }

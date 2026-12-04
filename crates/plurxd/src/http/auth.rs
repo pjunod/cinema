@@ -596,6 +596,17 @@ pub async fn logout(
     AuthUser(user): AuthUser,
     RawToken(token): RawToken,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // A personal access token is not a sign-in: signing out with one would
+    // end every device's file grants and leave the token itself working.
+    // Refuse before any side effect and name where it is revoked.
+    if auth::is_personal_access_token(&token) {
+        return Err(ApiError::typed_detail(
+            axum::http::StatusCode::BAD_REQUEST,
+            "personal_access_token",
+            "This is a personal access token, not a sign-in. Revoke it in Settings → Integrations → Access tokens.",
+            serde_json::json!({}),
+        ));
+    }
     let hash = auth::hash_token(&token);
     let proof_revocation = ClusterCacheRevocation::begin_digest(&state, &hash).await?;
     state

@@ -102,6 +102,10 @@ pub struct UpdateRequest {
     pub name: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub expires_at: Option<Option<i64>>,
+    /// Required when the change makes the token last longer (a later end,
+    /// or never): that is as good as minting it again.
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -125,7 +129,7 @@ fn validate_name(name: &str) -> Result<String, ApiError> {
     Ok(name.to_owned())
 }
 
-fn validate_expiry(expires_at: Option<i64>, now: i64) -> Result<Option<i64>, ApiError> {
+pub(crate) fn validate_expiry(expires_at: Option<i64>, now: i64) -> Result<Option<i64>, ApiError> {
     match expires_at {
         None => Ok(None),
         Some(at) if at < now + MIN_LIFETIME_SECS => Err(ApiError::BadRequest(
@@ -147,14 +151,16 @@ fn validate_fingerprint(fingerprint: &str) -> Result<String, ApiError> {
     Ok(fingerprint.to_ascii_lowercase())
 }
 
-/// Minting is for a person at a sign-in, never for a token: refuse a caller
-/// presenting a personal access token.
+/// Minting any credential (a personal access token, an API key, an app
+/// connection, a node join token) or replacing a secret is for a person at a
+/// sign-in, never for a token: refuse a caller presenting a personal access
+/// token, so a leaked one cannot multiply itself.
 pub(crate) fn require_interactive(presented: &str) -> Result<(), ApiError> {
     if auth::is_personal_access_token(presented) {
         return Err(ApiError::typed_detail(
             StatusCode::FORBIDDEN,
             "interactive_sign_in_required",
-            "A personal access token cannot create tokens, replace secrets or start a playback handoff. Sign in to do that.",
+            "A personal access token cannot create credentials, replace secrets, re-date tokens or start a playback handoff. Sign in to do that.",
             serde_json::json!({}),
         ));
     }
@@ -170,6 +176,12 @@ fn outcome_error(outcome: FingerprintOutcome) -> Result<(), ApiError> {
         )),
         FingerprintOutcome::PasswordChanged => Err(ApiError::Conflict(
             "the account password changed; sign in again".into(),
+        )),
+        FingerprintOutcome::Ended => Err(ApiError::Conflict(
+            "this token has ended; generate a new one instead".into(),
+        )),
+        FingerprintOutcome::ClaimLost => Err(ApiError::ServiceUnavailable(
+            "the change lost its cache-revocation exclusion; retry the request".into(),
         )),
     }
 }
@@ -261,10 +273,16 @@ pub async fn create(
 /// PATCH /api/v1/me/access-tokens/{fingerprint}
 pub async fn update(
     AuthUser(user): AuthUser,
+    RawToken(presented): RawToken,
+    ClientPeer(peer): ClientPeer,
+    headers: HeaderMap,
     State(state): State<AppState>,
     Path(fingerprint): Path<String>,
     Json(req): Json<UpdateRequest>,
 ) -> Result<Json<PersonalAccessTokenDto>, ApiError> {
+    // A token must not be able to rename or re-date itself, least of all
+    // make itself last forever.
+    require_interactive(&presented)?;
     let fingerprint = validate_fingerprint(&fingerprint)?;
     let name = req.name.as_deref().map(validate_name).transpose()?;
     let expires_at = req
@@ -275,6 +293,30 @@ pub async fn update(
         return Err(ApiError::BadRequest(
             "nothing to change: send a name or an end date".into(),
         ));
+    }
+    if let Some(new_end) = expires_at {
+        let current = own_token(&state, user.id, &fingerprint).await?;
+        if current.expired {
+            return Err(ApiError::Conflict(
+                "this token has ended; generate a new one instead".into(),
+            ));
+        }
+        let extends = match (current.token.expires_at, new_end) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(old), Some(new)) => new > old,
+        };
+        if extends {
+            let password = req.password.as_deref().ok_or_else(|| {
+                ApiError::typed_detail(
+                    StatusCode::FORBIDDEN,
+                    "password_required",
+                    "Enter your password to make a token last longer.",
+                    serde_json::json!({}),
+                )
+            })?;
+            super::auth::confirm_password(&state, peer, &headers, &user, password).await?;
+        }
     }
     outcome_error(
         state
@@ -311,7 +353,13 @@ pub async fn replace(
     let proof_revocation = ClusterCacheRevocation::begin_user(&state, user.id).await?;
     let outcome = state
         .store
-        .personal_access_token_replace(user.id, &fingerprint, &hash, &user.password_hash)
+        .personal_access_token_replace(
+            user.id,
+            &fingerprint,
+            &hash,
+            &user.password_hash,
+            proof_revocation.mutation_claim(),
+        )
         .await;
     proof_revocation.finish(&state).await?;
     outcome_error(outcome?)?;
@@ -492,9 +540,11 @@ pub struct ReplacedKey {
 /// POST /api/v1/keys/{id}/replace (admin)
 pub async fn replace_key(
     AdminUser(_admin): AdminUser,
+    RawToken(presented): RawToken,
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> Result<Json<ReplacedKey>, ApiError> {
+    require_interactive(&presented)?;
     let secret = auth::generate_api_key().map_err(|e| ApiError::Internal(e.to_string()))?;
     let update = ApiKeyUpdate {
         key_hash: Some(auth::hash_token(&secret)),
@@ -673,9 +723,11 @@ pub async fn rename_app_connection(
 /// POST /api/v1/delegation/clients/{id}/secret (admin)
 pub async fn replace_app_connection_secret(
     AdminUser(_admin): AdminUser,
+    RawToken(presented): RawToken,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    require_interactive(&presented)?;
     let client = state
         .store
         .delegation_client(&id)

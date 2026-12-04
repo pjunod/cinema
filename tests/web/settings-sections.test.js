@@ -210,8 +210,7 @@ test("Access tokens generates each kind with its own request and shows the secre
   const h = await tokenHarness().load();
   const responses = {
     "POST /me/access-tokens": { token: { fingerprint: "3f9a1c7e", user_id: 1, username: "pjunod", is_admin: true, name: "dev", created_at: TOK_NOW, last_used_at: null, expires_at: null, expired: false }, secret: "plt_secret" },
-    "POST /keys": { id: 9, name: "Home Assistant", scopes: ["playback:read"], created_at: TOK_NOW, last_used_at: null, disabled: false, expires_at: null, key_secret: "plx_secret" },
-    "PATCH /keys/9": { id: 9, name: "Home Assistant", scopes: ["playback:read"], expires_at: TOK_NOW + 30 * TOK_DAY },
+    "POST /keys": { id: 9, name: "Home Assistant", scopes: ["playback:read"], created_at: TOK_NOW, last_used_at: null, disabled: false, expires_at: TOK_NOW + 30 * TOK_DAY, key_secret: "plx_secret" },
     "POST /delegation/clients": { client: { id: "c-9", name: "Curator", redirect: "https://curator.lan/api/v1/auth/cinema/callback", generation: 1 }, clientSecret: "client-secret", issuer: "inst-1" },
     "POST /cluster/learner-join-tokens": { token: "join-secret-learner", raft_id: 6, expires_at: Date.now() + 300000 },
     "POST /cluster/join-tokens": { token: "join-secret-voter", raft_id: 7, expires_at: Date.now() + 600000 },
@@ -287,10 +286,13 @@ test("Access tokens generates each kind with its own request and shows the secre
   assert.equal(h.requests.length, keyStart);
   h.fields["tk-scope-2"].checked = true;
   await h.press("generate");
-  const [create, expiry] = h.requests.slice(keyStart);
-  assert.deepEqual(create, ["POST", "/keys", { name: "Home Assistant", scopes: ["playback:read"] }]);
-  assert.equal(expiry[0], "PATCH"); assert.equal(expiry[1], "/keys/9");
-  assert.ok(Math.abs(expiry[2].expires_at - (Math.floor(Date.now() / 1000) + 30 * TOK_DAY)) < 5);
+  // The key and its end date are one request: never a key without its end.
+  const made = h.requests.slice(keyStart).filter(([method]) => method !== "GET");
+  assert.equal(made.length, 1);
+  const [keyMethod, keyPath, keyBody] = made[0];
+  assert.equal(keyMethod, "POST"); assert.equal(keyPath, "/keys");
+  assert.deepEqual({ name: keyBody.name, scopes: keyBody.scopes }, { name: "Home Assistant", scopes: ["playback:read"] });
+  assert.ok(Math.abs(keyBody.expires_at - (Math.floor(Date.now() / 1000) + 30 * TOK_DAY)) < 5);
   const keySecret = h.slots.panel.innerHTML;
   assert.match(keySecret, /✓ API key “Home Assistant” created/);
   assert.match(keySecret, /<span>API key<\/span><input readonly value="plx_secret"/);
@@ -397,8 +399,14 @@ test("Access tokens manages names, ends, permissions and secrets in the drawer",
   await h.press("edit", "expiry");
   assert.match(h.html(), /<select id="tk-ed-exp">[\s\S]*<option value="date" selected>On a date…/);
   h.field("tk-ed-exp", "never");
+  // Never lasts longer than a dated end: the password is asked for first.
+  const writesBeforeNever = h.writes().length;
   await h.press("save", "expiry");
-  assert.deepEqual(h.writes().at(-1), ["PATCH", "/me/access-tokens/9c41e07b", { expires_at: null }]);
+  assert.equal(h.writes().length, writesBeforeNever, "no request without the password");
+  assert.match(h.html(), /id="tk-ed-pw"/);
+  h.field("tk-ed-pw", "hunter2");
+  await h.press("save", "expiry");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/me/access-tokens/9c41e07b", { expires_at: null, password: "hunter2" }]);
   await h.press("edit", "replace");
   assert.match(h.html(), /Replace the secret of “claude-dev-session”\?[\s\S]*id="tk-ed-pw"/);
   h.field("tk-ed-pw", "hunter2");

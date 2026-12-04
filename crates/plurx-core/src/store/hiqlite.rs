@@ -9185,12 +9185,7 @@ impl UserStore for HiqliteAuthStore {
             } else {
                 None
             };
-            return Ok(crate::store::TokenAuthenticationProof::uncached(
-                match personal {
-                    Some(user) => TokenAuthentication::Authenticated(user),
-                    None => TokenAuthentication::Unknown,
-                },
-            ));
+            return Ok(crate::store::TokenAuthenticationProof::personal_access_token(personal));
         };
         let now = self.now()?;
         if let Some(policy) = row

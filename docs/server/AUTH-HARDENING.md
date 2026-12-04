@@ -471,7 +471,10 @@ long-lived bearer does not weaken what M1–M4 established:
   An older node in a rolling upgrade reads only `tokens`, so it refuses the
   token rather than accepting one it cannot end; native authentication on a
   current node falls through to the table only when `tokens` has no row, and
-  never issues a cached admin proof for it.
+  the Store marks that answer as a personal access token so it never becomes
+  a cached proof: the recovery reads (`CacheOnlyAdminUser`) ask the Store for
+  it every time. It is accepted only in headers, never as `?token=` or by the
+  Plex mirror.
 - **Ends with the password, wherever it changes.** Authentication requires the
   stored digest to equal the digest of the account's current hash, so a reset
   on any node, including one that predates the table, ends every token the
@@ -480,15 +483,21 @@ long-lived bearer does not weaken what M1–M4 established:
 - **Self-minted, interactively.** Only for the signed-in account, with the
   password re-entered under the M2 login throttle (a wrong one is 403
   `password_incorrect`, not 401, so the browser's own session is untouched),
-  and never by a caller presenting a personal access token.
+  and never by a caller presenting a personal access token — which is also
+  refused on every route that mints a credential or replaces a secret (keys,
+  app connections, join tokens) and on re-dating. Making a token last longer
+  needs the password again; an ended token cannot be revived.
 - **An absolute end, not an idle one.** 90 days by default, at most ten years,
   "never" only as an explicit choice; exempt from the M4 idle window because a
   named credential's end is chosen when it is made.
 - **Revoked under the M3 fence.** Revocation and secret replacement run inside
-  `ClusterCacheRevocation::begin_user` with the claim in the delete's SQL, as
-  device revocation does; an administrator may revoke any account's token but
+  `ClusterCacheRevocation::begin_user` with the claim in the write's SQL, as
+  device revocation does (logout refuses a personal access token before any
+  side effect); an administrator may revoke any account's token but
   only its owner renames, re-dates or replaces it.
-- **Bounded.** 50 per account, 100-byte names, list reads capped at 1000.
+- **Bounded.** 50 live per account (ended ones are cleared a month after
+  they end), 100-byte names, list reads capped at 1000. An unknown native
+  bearer now costs one more indexed read (the token table) before its 401.
 
 API keys gain an end date in a side table (`access_tokens_key_expiry`, so
 `api_keys` and its dump/import keep their shape) enforced in `ScopedKey`, and

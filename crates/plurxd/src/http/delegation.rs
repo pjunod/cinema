@@ -43,9 +43,11 @@ fn callback(value: &str) -> Result<reqwest::Url, ApiError> {
 }
 pub async fn register(
     AdminUser(_): AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(s): State<AppState>,
     Json(r): Json<Register>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    super::access_tokens::require_interactive(&presented)?;
     callback(&r.redirect)?;
     if r.name.trim().is_empty() || r.name.len() > 100 {
         return Err(ApiError::BadRequest(

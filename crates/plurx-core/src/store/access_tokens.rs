@@ -29,6 +29,8 @@ const DEPENDENCIES: &str = "CREATE TABLE users(id INTEGER PRIMARY KEY); \
 /// person with several development machines and scripts; small enough that
 /// one account cannot grow the replicated table without bound.
 pub const PERSONAL_ACCESS_TOKENS_PER_ACCOUNT_MAX: i64 = 50;
+/// How long an ended token stays listed before a later mint clears it.
+const ENDED_TOKEN_RETENTION_SECS: i64 = 30 * 86_400;
 /// Longest name, in bytes; matches the table's CHECK.
 pub const PERSONAL_ACCESS_TOKEN_NAME_MAX: usize = 100;
 /// Bound on one listing across every account.
@@ -66,6 +68,11 @@ pub enum FingerprintOutcome {
     Ambiguous,
     /// The account's password changed since the caller authenticated.
     PasswordChanged,
+    /// The token is past its end date; it cannot be re-dated back to life.
+    Ended,
+    /// The cluster cache-revocation claim the write was conditional on is
+    /// gone; nothing changed and the caller should retry.
+    ClaimLost,
 }
 
 #[async_trait]
@@ -100,6 +107,7 @@ pub trait AccessTokenStore: Send + Sync {
         fingerprint: &str,
         new_token_hash: &str,
         password_hash: &str,
+        claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<FingerprintOutcome, StoreError>;
     /// Revoke one of `user_id`'s tokens. A clustered caller passes the exact
     /// cache-revocation claim it holds, as device revocation does.
@@ -109,14 +117,6 @@ pub trait AccessTokenStore: Send + Sync {
         fingerprint: &str,
         claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<DeleteTokenByPrefixOutcome, StoreError>;
-    /// Revoke every token an account holds (password reset, sign out
-    /// everywhere). Authentication already refuses them after a password
-    /// change; this keeps them out of the table too.
-    async fn personal_access_tokens_delete_for_user(
-        &self,
-        user_id: i64,
-        claim: Option<&CacheAdminMutationClaim>,
-    ) -> Result<u64, StoreError>;
     /// The account a live token belongs to, with its current role, or `None`
     /// for an unknown, expired or password-ended token. Records use at most
     /// once a minute.
@@ -286,10 +286,17 @@ impl<T: Backend> AccessTokenStore for T {
             .sharing_txn(vec![
                 // Tokens an earlier password ended are dead; clear them so
                 // they neither count toward the cap nor linger in backups.
+                // So are tokens that ended over a month ago: the list keeps
+                // a recently ended one so its owner sees why a script stopped.
                 (
-                    "DELETE FROM access_tokens_personal WHERE user_id=$1 AND password_digest<>$2"
+                    "DELETE FROM access_tokens_personal WHERE user_id=$1 \
+                     AND (password_digest<>$2 OR expires_at<=$3)"
                         .into(),
-                    vec![new.user_id.into(), digest.clone().into()],
+                    vec![
+                        new.user_id.into(),
+                        digest.clone().into(),
+                        (created_at - ENDED_TOKEN_RETENTION_SECS).into(),
+                    ],
                 ),
                 (
                     format!(
@@ -297,7 +304,8 @@ impl<T: Backend> AccessTokenStore for T {
                          (token_hash,user_id,name,password_digest,created_at,expires_at) \
                          SELECT $1,id,$2,$3,$4,NULLIF($5,0) FROM users \
                          WHERE id=$6 AND password_hash=$7 \
-                           AND (SELECT count(*) FROM access_tokens_personal WHERE user_id=$6)<{}",
+                           AND (SELECT count(*) FROM access_tokens_personal WHERE user_id=$6 \
+                                AND (expires_at IS NULL OR expires_at>$4))<{}",
                         PERSONAL_ACCESS_TOKENS_PER_ACCOUNT_MAX
                     ),
                     vec![
@@ -362,14 +370,17 @@ impl<T: Backend> AccessTokenStore for T {
             ));
         }
         if let Some(expires_at) = expires_at {
+            // An ended token stays ended: re-dating is for a live one.
             statements.push((
                 format!(
-                    "UPDATE access_tokens_personal SET expires_at=NULLIF($3,0) WHERE {ONE_ROW}"
+                    "UPDATE access_tokens_personal SET expires_at=NULLIF($3,0) WHERE {ONE_ROW} \
+                     AND (expires_at IS NULL OR expires_at>$4)"
                 ),
                 vec![
                     user_id.into(),
                     fingerprint.to_owned().into(),
                     optional_time(expires_at),
+                    now()?.into(),
                 ],
             ));
         }
@@ -382,6 +393,7 @@ impl<T: Backend> AccessTokenStore for T {
         }
         Ok(match fingerprint_count(self, user_id, fingerprint).await? {
             0 => FingerprintOutcome::NotFound,
+            1 => FingerprintOutcome::Ended,
             _ => FingerprintOutcome::Ambiguous,
         })
     }
@@ -392,32 +404,59 @@ impl<T: Backend> AccessTokenStore for T {
         fingerprint: &str,
         new_token_hash: &str,
         password_hash: &str,
+        claim: Option<&CacheAdminMutationClaim>,
     ) -> Result<FingerprintOutcome, StoreError> {
         if !valid_fingerprint(fingerprint) || !valid_hash(new_token_hash) {
             return Err(invalid());
         }
+        if claim.is_some() && !self.sharing_is_replicated() {
+            return Err(StoreError::Database(
+                "cluster cache-admin mutation claim cannot be used by standalone SQLite".to_owned(),
+            ));
+        }
         let digest = password_digest(password_hash);
-        let counts = self
-            .sharing_txn(vec![(
-                format!(
-                    "UPDATE access_tokens_personal SET token_hash=$3, last_used_at=NULL, \
-                     password_digest=$4 \
-                     WHERE {ONE_ROW} AND password_digest=$4 \
-                       AND EXISTS (SELECT 1 FROM users WHERE id=$1 AND password_hash=$5)"
-                ),
-                vec![
-                    user_id.into(),
-                    fingerprint.to_owned().into(),
-                    new_token_hash.to_owned().into(),
-                    digest.into(),
-                    password_hash.to_owned().into(),
-                ],
-            )])
-            .await?;
+        let mut sql = format!(
+            "UPDATE access_tokens_personal SET token_hash=$3, last_used_at=NULL, \
+             password_digest=$4 \
+             WHERE {ONE_ROW} AND password_digest=$4 \
+               AND EXISTS (SELECT 1 FROM users WHERE id=$1 AND password_hash=$5)"
+        );
+        let mut values: Vec<Value> = vec![
+            user_id.into(),
+            fingerprint.to_owned().into(),
+            new_token_hash.to_owned().into(),
+            digest.into(),
+            password_hash.to_owned().into(),
+        ];
+        if let Some(claim) = claim {
+            // The old secret stops under the same fence a revocation uses.
+            sql.push_str(
+                " AND EXISTS (SELECT 1 FROM cluster_cache_admin_revocation_leases WHERE claim_id=$6)",
+            );
+            values.push(claim.as_str().to_owned().into());
+        }
+        let counts = self.sharing_txn(vec![(sql, values)]).await?;
         if counts.first() == Some(&1) {
             return Ok(FingerprintOutcome::Done);
         }
-        unchanged_outcome(self, user_id, fingerprint).await
+        let outcome = unchanged_outcome(self, user_id, fingerprint).await?;
+        if let (FingerprintOutcome::PasswordChanged, Some(claim)) = (outcome, claim) {
+            let live = self
+                .sharing_read(
+                    "SELECT json_quote(count(*)) AS payload \
+                     FROM cluster_cache_admin_revocation_leases WHERE claim_id=$1",
+                    vec![claim.as_str().to_owned().into()],
+                )
+                .await?
+                .first()
+                .map(|row| decode::<i64>(row))
+                .transpose()?
+                .unwrap_or(0);
+            if live == 0 {
+                return Ok(FingerprintOutcome::ClaimLost);
+            }
+        }
+        Ok(outcome)
     }
 
     async fn personal_access_token_delete(
@@ -463,37 +502,6 @@ impl<T: Backend> AccessTokenStore for T {
             1 => DeleteTokenByPrefixOutcome::ClaimLost,
             _ => DeleteTokenByPrefixOutcome::Ambiguous,
         })
-    }
-
-    async fn personal_access_tokens_delete_for_user(
-        &self,
-        user_id: i64,
-        claim: Option<&CacheAdminMutationClaim>,
-    ) -> Result<u64, StoreError> {
-        let statement = match claim {
-            Some(claim) if self.sharing_is_replicated() => (
-                "DELETE FROM access_tokens_personal WHERE user_id=$1 \
-                 AND EXISTS (SELECT 1 FROM cluster_cache_admin_revocation_leases WHERE claim_id=$2)"
-                    .to_owned(),
-                vec![user_id.into(), claim.as_str().to_owned().into()],
-            ),
-            Some(_) => {
-                return Err(StoreError::Database(
-                    "cluster cache-admin mutation claim cannot be used by standalone SQLite"
-                        .to_owned(),
-                ))
-            }
-            None => (
-                "DELETE FROM access_tokens_personal WHERE user_id=$1".to_owned(),
-                vec![user_id.into()],
-            ),
-        };
-        Ok(self
-            .sharing_txn(vec![statement])
-            .await?
-            .first()
-            .copied()
-            .unwrap_or(0) as u64)
     }
 
     async fn personal_access_token_authenticate(

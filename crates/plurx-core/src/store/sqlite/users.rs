@@ -514,12 +514,7 @@ impl UserStore for SqliteStore {
             } else {
                 None
             };
-            return Ok(crate::store::TokenAuthenticationProof::uncached(
-                match personal {
-                    Some(user) => TokenAuthentication::Authenticated(user),
-                    None => TokenAuthentication::Unknown,
-                },
-            ));
+            return Ok(crate::store::TokenAuthenticationProof::personal_access_token(personal));
         };
         if let Some(policy) = policy.filter(|policy| policy.is_expired(last_seen_at, now)) {
             // No touch: refreshing an expired token would revive it.

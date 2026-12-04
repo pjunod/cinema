@@ -137,6 +137,16 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
             FingerprintOutcome::Done
         );
         assert_eq!(native_user(&store, &first).await, None, "{backend}: ended");
+        // An ended token stays ended: it cannot be re-dated back to life.
+        assert_eq!(
+            store
+                .personal_access_token_update(owner.id, &first[..8], None, Some(Some(now + 3_600)))
+                .await
+                .expect("revive"),
+            FingerprintOutcome::Ended,
+            "{backend}"
+        );
+        assert_eq!(native_user(&store, &first).await, None, "{backend}: still ended");
         let row = store
             .personal_access_tokens(Some(owner.id))
             .await
@@ -150,14 +160,14 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
         let replaced = digest("pat-second-replaced");
         assert_eq!(
             store
-                .personal_access_token_replace(owner.id, &second[..8], &replaced, "stale-hash")
+                .personal_access_token_replace(owner.id, &second[..8], &replaced, "stale-hash", None)
                 .await
                 .expect("stale replace"),
             FingerprintOutcome::PasswordChanged
         );
         assert_eq!(
             store
-                .personal_access_token_replace(owner.id, &second[..8], &replaced, "hash-one")
+                .personal_access_token_replace(owner.id, &second[..8], &replaced, "hash-one", None)
                 .await
                 .expect("replace"),
             FingerprintOutcome::Done
@@ -200,17 +210,6 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
             .personal_access_token_create(pat(&last, other.id, "phone", None, "hash-other"))
             .await
             .expect("mint other"));
-        assert_eq!(
-            store
-                .personal_access_tokens_delete_for_user(other.id, None)
-                .await
-                .expect("delete for user"),
-            1
-        );
-        assert!(store
-            .personal_access_token_create(pat(&last, other.id, "phone", None, "hash-other"))
-            .await
-            .expect("mint again"));
         assert!(store.delete_user(other.id).await.expect("delete user"));
         assert_eq!(native_user(&store, &last).await, None, "{backend}");
         assert!(store.personal_access_tokens(None).await.expect("all").is_empty());
@@ -239,6 +238,22 @@ async fn personal_access_tokens_are_bounded_per_account() {
                 .await
                 .expect("mint over"),
             "{backend}: the bound did not hold"
+        );
+        // An ended token no longer counts toward the bound.
+        let first = digest("pat-bound-0");
+        assert_eq!(
+            store
+                .personal_access_token_update(owner.id, &first[..8], None, Some(Some(unix_seconds() - 1)))
+                .await
+                .expect("end one"),
+            FingerprintOutcome::Done
+        );
+        assert!(
+            store
+                .personal_access_token_create(pat(&hash, owner.id, "t", None, "hash"))
+                .await
+                .expect("mint after one ended"),
+            "{backend}: an ended token still counted"
         );
     })
     .await;

@@ -6873,7 +6873,8 @@ impl MembershipManager {
                 raft_id: row.raft_id,
                 role: ClusterRole::from_stored(row.role.as_deref())
                     .map(|role| role.as_str().to_owned())
-                    .unwrap_or_else(|_| "voter".to_owned()),
+                    // A role this build cannot read is not shown as a guess.
+                    .unwrap_or_else(|_| "unknown".to_owned()),
                 created_at: row.created_at,
                 expires_at: row.expires_at,
             })

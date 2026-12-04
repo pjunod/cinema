@@ -153,7 +153,11 @@ lookup reads only that table, so even a binary older than the handoff tables,
 still serving during a rolling upgrade, finds nothing and answers 401. A
 personal access token is kept out of `tokens` for the same reason: an older
 node refuses it rather than treating it as a sign-in it cannot end. It is never
-a cached admin proof, so `CacheOnlyAdminUser` does not accept one.
+a cached proof of any kind: `CacheOnlyAdminUser` accepts one only through its
+Store fallback, asked afresh on every request, so an ended or revoked token is
+refused by the recovery reads at once. It is accepted only in the
+`Authorization` and `X-Api-Key` headers — never as `?token=` (a URL ends up in
+histories and logs) and never by the Plex mirror.
 
 `ScopedKey` returns 401 rather than 403 for a login token because the
 credential is the wrong *kind*, and 403 would suggest the right token could
@@ -508,7 +512,9 @@ expires_at}`. The
 stored hash is deliberately excluded: listing keys is a routine, frequently
 open settings screen, and the hash has no business on it.
 
-`POST` takes `{name, scopes}` and refuses three things with a 400 that names
+`POST` takes `{name, scopes, expires_at?}` (the end date under the rules
+below, written with the key: if it cannot be saved the key is withdrawn) and
+refuses three things with a 400 that names
 the fix: an empty name (`a key needs a name — it is how you will know which
 one to revoke`), an empty scope list, and any scope outside §2.3. The response
 is the only one that ever carries `key_secret`. It is not retrievable
@@ -544,8 +550,12 @@ an API-key scope.
 - **Interactive.** `password` is the account's password, checked under the
   login throttle. A wrong one is 403 `password_incorrect` (not 401, so a
   browser does not treat its own sign-in as ended). A caller presenting a
-  personal access token is refused with 403 `interactive_sign_in_required`: a
-  token cannot mint a token, nor replace a secret.
+  personal access token is refused with 403 `interactive_sign_in_required`
+  here and wherever a credential is minted or a secret replaced — personal
+  access tokens, `POST /api/v1/keys` and `/keys/{id}/replace`,
+  `POST /api/v1/delegation/clients` and `/clients/{id}/secret`, both join-token
+  routes — and when re-dating a token or starting a playback handoff, so a
+  leaked token cannot multiply or extend itself.
 - **Absolute end date.** `expires_at` is Unix seconds, at least a minute and at
   most ten years ahead; `null` means never, chosen explicitly; absent means 90
   days from now. A token is exempt from the idle sign-out of §2.5.
@@ -558,12 +568,19 @@ expires_at, expired}` and `secret` (`plt_…`) is shown this once. Only its
 SHA-256 is stored; `fingerprint` is the first eight hex characters of it.
 `last_used_at` is refreshed at most once a minute.
 
-`PATCH /api/v1/me/access-tokens/{fingerprint}` takes `{name?, expires_at?}`
-with the same rules. `POST …/{fingerprint}/replace` takes `{password}` and
+`PATCH /api/v1/me/access-tokens/{fingerprint}` takes `{name?, expires_at?,
+password?}` with the same rules. Making a token last longer (a later end, or
+`null`) needs `password` (403 `password_required` without it); shortening does
+not. A token past its end cannot be re-dated (409): generate a new one. `POST …/{fingerprint}/replace` takes `{password}` and
 returns `{token, secret}` with the same name and dates. `DELETE
 …/{fingerprint}` revokes it; an administrator revokes any account's token with
 `DELETE /api/v1/users/{id}/access-tokens/{fingerprint}`. Administrators can
-revoke but not rename, re-date or replace another account's token. A personal
+revoke but not rename, re-date or replace another account's token. Revocation
+and replacement are conditional on the cluster cache-revocation claim (503 to
+retry if it is lost). `POST /api/v1/auth/logout` with a personal access token
+is 400 `personal_access_token` and changes nothing: it is revoked here, not
+signed out. An account holds at most 50 live tokens; ended ones do not count
+and are cleared a month after they end. A personal
 access token cannot start a playback handoff (§13.2): a handoff belongs to the
 sign-in that started it and ends with it, so `POST /api/v1/playback-handoffs`
 with one is 403 `interactive_sign_in_required`. Minting,
