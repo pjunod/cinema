@@ -152,7 +152,9 @@ HARNESS = {'.config/nextest.toml': 'd3d6355247bd184557dc64da87ba349502a6dc1e7db1
 # The relocated manifest names the same two harness workflows at their new
 # paths. Different manifest bytes still require fresh evidence across the move.
 RUST_INPUTS = 'validation/rust-unit-inputs.toml'
-RELOCATED_RUST_INPUTS_SHA256 = 'a6b61b8dee76d26077b4e3459044e6966214f24279452012125caf5c48e9036f'
+# #2194 added validation/fanout/** to the relocated manifest (reviewed with the AWS
+# fan-out above); the pin follows those bytes.
+RELOCATED_RUST_INPUTS_SHA256 = 'b79d557ba12656ffd533e60061ee71190f59068eeaa42977946a95baa4218d5a'
 
 
 MAIN_SCOPE_ENV = '        env:\n          VALIDATION_BASE: ${{ github.event.pull_request.base.sha }}\n'

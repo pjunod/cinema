@@ -360,6 +360,7 @@ fn session_request(v: &crate::transcode::SessionRequest) -> Option<usize> {
         transport: _,
         source_telemetry: _,
         accepted_processed_ask,
+        hdr10plus_known_peak: _,
     } = v;
     // The fixed ordinary finite profile excludes continuous families. The
     // route's durable decode also has no skipped process-local candidates.
