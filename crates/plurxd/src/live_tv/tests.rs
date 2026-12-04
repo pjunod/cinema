@@ -3840,11 +3840,31 @@ fn only_a_stated_difference_in_size_or_channels_contradicts_a_plan() {
             observed: 6
         })
     );
-    // An encoded track's channel count is a ceiling the encode negotiates
-    // from the first decoded frame, not a fact the plan is sized from.
+    // An encoded track's count only sizes the output's ceiling. Stale facts
+    // that capped a stereo output below a 5.1 input would downmix it, so
+    // that direction still refuses the start.
     plan.audio_action = LiveTrackAction::Encode;
+    plan.output.audio_channels = 2;
     assert_eq!(
         input_contradiction(&plan, &input(Some(720), Some(480), Some(6), None)),
+        Some(InputContradiction {
+            field: "audio_channels",
+            planned: 2,
+            observed: 6
+        })
+    );
+    // Fewer channels than planned never matter on encode: the encode
+    // negotiates the real layout below the ceiling.
+    plan.source.audio_channels = Some(6);
+    plan.output.audio_channels = 6;
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(2), None)),
+        None
+    );
+    // Nor does a count above a ceiling the source did not set: here 5.1 is
+    // already the most the encode delivers.
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(12), None)),
         None
     );
 }

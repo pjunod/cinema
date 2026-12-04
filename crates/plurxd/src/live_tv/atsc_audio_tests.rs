@@ -913,3 +913,80 @@ fn atsc3_103_1_plan_is_not_contradicted_by_its_own_input() {
         "audio_channels planned 12, observed 2"
     );
 }
+
+#[test]
+fn the_parsed_audio_stream_is_the_one_the_live_ffmpeg_maps() {
+    let system = SystemInfo {
+        ffmpeg: "ffmpeg".into(),
+        ..SystemInfo::default()
+    };
+    let mut without_id = atsc3_103_1_plan(LiveTrackAction::Encode);
+    without_id.audio_track = 1;
+    for track in &mut without_id.source.audio_tracks {
+        track.id = None;
+    }
+    let mut no_tracks = atsc3_103_1_plan(LiveTrackAction::Encode);
+    no_tracks.source.audio_tracks.clear();
+    for (delivery, expected) in [
+        (
+            atsc3_103_1_plan(LiveTrackAction::Encode),
+            LiveInputAudio::Pid(0x32),
+        ),
+        (without_id, LiveInputAudio::Ordinal(1)),
+        (no_tracks, LiveInputAudio::Ordinal(0)),
+    ] {
+        let selected = LiveInputAudio::for_delivery(&delivery);
+        assert_eq!(selected, expected);
+        let plan = LiveTvTranscodePlan::new(&system, delivery, None, None).expect("plan");
+        let command =
+            live_ffmpeg_command(&system, &plan, Path::new("/fixture/live")).expect("command");
+        let args: Vec<String> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let maps: Vec<&str> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "-map")
+            .map(|pair| pair[1].as_str())
+            .collect();
+        let mapped = match selected {
+            LiveInputAudio::Pid(pid) => format!("0:i:{pid:#x}"),
+            LiveInputAudio::Ordinal(index) => format!("0:a:{index}"),
+        };
+        assert!(maps.contains(&mapped.as_str()), "{maps:?} lacks {mapped}");
+    }
+}
+
+#[tokio::test]
+async fn the_stderr_reader_records_the_mapped_pid_not_the_next_audio_stream() {
+    let input_format = Arc::new(std::sync::Mutex::new(None));
+    let source_format = Arc::new(std::sync::Mutex::new(None));
+    capture_live_stderr(
+        ATSC3_103_1_BANNER,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(std::sync::Mutex::new(None)),
+        Arc::clone(&source_format),
+        Arc::new(AtomicI64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&input_format),
+        LiveInputAudio::Pid(0x32),
+    )
+    .await;
+    let input = input_format
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("input facts");
+    assert_eq!(input.audio_channels, Some(12));
+    assert_eq!(input.audio_layout.as_deref(), Some("7.1.4"));
+    // The published source format describes the same delivered track.
+    let published = source_format
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("published facts");
+    assert_eq!(published.audio_channels, Some(12));
+    let plan = atsc3_103_1_plan(LiveTrackAction::Copy);
+    assert_eq!(input_contradiction(&plan, &input), None);
+}

@@ -9649,11 +9649,15 @@ impl std::fmt::Display for InputContradiction {
 ///
 /// Only facts the plan is sized from, and only where both sides state them.
 /// Frame size always: it sizes the output, scaling and encode admission.
-/// Audio channel count only when the selected track is copied, because only
-/// then is the delivered layout the source's. An encoded track's count is a
-/// ceiling the encode negotiates from the first decoded frame
-/// (`encoded_channel_layouts`), and FFmpeg's shallow live open may state a
-/// layout before AC-4's first random-access frame. The input side is the
+/// Audio channel count fully when the selected track is copied, because then
+/// the delivered layout is the source's. An encoded track's count only sizes
+/// the output's ceiling, `min(player AAC limit, source channels, 6)`, and the
+/// encode negotiates the real layout below it from the first decoded frame
+/// (`encoded_channel_layouts`). So on encode only one direction matters: an
+/// input with more channels than planned, where the planned count is what
+/// capped the output below 5.1, would be downmixed by stale facts. Fewer
+/// observed channels never are, and FFmpeg's shallow live open may state an
+/// AC-4 layout before its first random-access frame. The input side is the
 /// stream the session maps (see `parse_live_source_format`), so another
 /// track's line can never be compared. Scan is left out: FFmpeg's banner
 /// omits field order where FFprobe reports `unknown`, and the session maps
@@ -9681,15 +9685,15 @@ fn input_contradiction(
     differs("video_width", planned.width, input.video_width)
         .or_else(|| differs("video_height", planned.height, input.video_height))
         .or_else(|| {
-            (plan.audio_action == LiveTrackAction::Copy)
-                .then(|| {
-                    differs(
-                        "audio_channels",
-                        planned.audio_channels.map(u16::from),
-                        input.audio_channels.map(u16::from),
-                    )
-                })
-                .flatten()
+            let channels = differs(
+                "audio_channels",
+                planned.audio_channels.map(u16::from),
+                input.audio_channels.map(u16::from),
+            )?;
+            let capped_by_source = channels.observed > channels.planned
+                && u16::from(plan.output.audio_channels) >= channels.planned
+                && plan.output.audio_channels < 6;
+            (plan.audio_action == LiveTrackAction::Copy || capped_by_source).then_some(channels)
         })
 }
 
