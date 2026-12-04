@@ -4740,32 +4740,36 @@ async function main() {
   }
 
   await test("prepared MSE corrects stable decoded lag before exposing fresh frames",()=>{
-    const h=preparedHarness();
-    h.live.currentTime=20;
-    h.live.ranges=[[18,29]];
-    const incumbent={destroy(){}};
-    const p=h.set(preparedPlayer({hls:incumbent}));
-    h.handle(prepareAction());
-    const spare=h.spare;
-    spare.frameCallback();
-    h.instances[0].events.manifest();
-    spare.currentTime=20;
-    spare.ranges=[[19,30]];
-    h.instances[0].events.append();
-    h.live.paused=false;
+    const setup=()=>{
+      const h=preparedHarness();
+      h.live.currentTime=20;
+      h.live.ranges=[[18,29]];
+      const incumbent={destroy(){}};
+      const p=h.set(preparedPlayer({hls:incumbent}));
+      h.handle(prepareAction());
+      const spare=h.spare;
+      spare.frameCallback();
+      h.instances[0].events.manifest();
+      spare.currentTime=20;
+      spare.ranges=[[19,30]];
+      h.instances[0].events.append();
+      h.live.paused=false;
 
-    const present=(node,tick,filmTick)=>node.frameCallback(tick*1000/30,{
-      mediaTime:20+filmTick/30,expectedDisplayTime:tick*1000/30,presentedFrames:tick+1,
-    });
-    for(let tick=0;tick<=3;tick++) present(spare,tick,tick-2);
-    present(h.live,3,3);
-    assert.equal(spare.playbackRate,1,"one frame pair does not justify a rate correction");
-    present(spare,4,2);
-    assert.equal(spare.playbackRate,1.5);
-    assert.equal(h.live.playbackRate,1,"the incumbent plays at the viewer's rate");
-    assert.equal(spare.currentTime,20,"rate correction keeps the decoded buffer");
-    assert.equal(p.hls,incumbent,"the correction itself cannot commit");
-    assert.equal(spare.id,"video-prepared");
+      const present=(node,tick,filmTick)=>node.frameCallback(tick*1000/30,{
+        mediaTime:20+filmTick/30,expectedDisplayTime:tick*1000/30,presentedFrames:tick+1,
+      });
+      for(let tick=0;tick<=3;tick++) present(spare,tick,tick-2);
+      present(h.live,3,3);
+      assert.equal(spare.playbackRate,1,"one frame pair does not justify a rate correction");
+      present(spare,4,2);
+      assert.equal(spare.playbackRate,1.5);
+      assert.equal(h.live.playbackRate,1,"the incumbent plays at the viewer's rate");
+      assert.equal(spare.currentTime,20,"rate correction keeps the decoded buffer");
+      assert.equal(p.hls,incumbent,"the correction itself cannot commit");
+      assert.equal(spare.id,"video-prepared");
+      return {h,p,incumbent,spare,present};
+    };
+    const {h,p,incumbent,spare,present}=setup();
     present(spare,5,5);
     present(h.live,5,5);
     assert.equal(spare.playbackRate,1,"both frame clocks must return to the same rate");
@@ -4774,6 +4778,11 @@ async function main() {
     assert.equal(p.hls,incumbent,"successor frames alone cannot commit");
     present(h.live,9,9);
     assert.equal(p.hls,h.instances[0],"fresh aligned frames authorize the handoff");
+
+    const abandoned=setup();
+    abandoned.h.abandon("aborted","fixture canceled during rate correction");
+    assert.equal(abandoned.spare.playbackRate,1,"an abandoned spare can be reused at the original rate");
+    assert.equal(abandoned.p.hls,abandoned.incumbent,"cancellation preserves the incumbent");
   });
 
   // Preparing a second HLS pipeline temporarily gives it the shaped link.

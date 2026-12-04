@@ -1188,6 +1188,13 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
   let previousLag=null,trim=null,corrected=false;
+  const restoreRate=()=>{
+    if(!trim) return true;
+    try{ spare.playbackRate=trim.rate; }catch(e){ return false; }
+    trim=null;
+    state.restorePreparedFrameRate=null;
+    return true;
+  };
   let videoCallbacks=0,badFrames=0,lastFrameAt=null,lastAdvancingFrameAt=null;
   state.overlapPhase="video";
   const live=()=>PLAYER===p&&preparedState(p)===state
@@ -1207,9 +1214,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       try{ cancelPlaybackVideoFrame(v,state.handoffFrameCallbackId); }catch(e){}
     state.handoffFrameCallbackId=null;
     if(!live()) return;
-    if(trim){
-      try{ spare.playbackRate=trim.rate; }catch(e){}
-    }
+    restoreRate();
     if(voluntary&&(p.waitAt||v.paused||v.seeking||bufferRunway(v)<10
       ||(p.directedChange?.autoMove?.retainIncumbent&&!preparedQualityProofReady(p,state)))){
       failPreparedReplacement(p,state,"quality proof expired or incumbent pressure before voluntary commit");
@@ -1276,11 +1281,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       if(targetFrame===trim.successorFrame||incumbentFrame===trim.incumbentFrame) return false;
       const offset=preparedFrameOffsetSeconds(incumbentFrame,targetFrame,trim.faster);
       if(!Number.isFinite(frameSeconds)||!(offset>=-frameSeconds/2)) return false;
-      try{ spare.playbackRate=trim.rate; }
-      catch(e){ finish(false,"frame-alignment-rate");return true; }
+      if(!restoreRate()){ finish(false,"frame-alignment-rate");return true; }
       clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
         message:`prepared ${state.sessionId} restored rate after decoded offset reached ${Math.round(offset*1000)} ms`},playbackContext()));
-      trim=null;
       if(state.exposeFrameCallbackId!=null)
         cancelPlaybackVideoFrame(spare,state.exposeFrameCallbackId);
       if(state.handoffFrameCallbackId!=null)
@@ -1315,6 +1318,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     try{ spare.playbackRate=faster; }
     catch(e){ finish(false,"frame-alignment-rate");return true; }
     trim={rate,faster,successorFrame:targetFrame,incumbentFrame};
+    state.restorePreparedFrameRate=restoreRate;
     clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_frame_rate",
       message:`prepared ${state.sessionId} trimming decoded lag of ${Math.round(lag*1000)} ms at rate ${faster}`},playbackContext()));
     return false;
