@@ -3005,7 +3005,9 @@ impl TranscodeManager {
             };
             let profile81 = destination == DvDestination::Profile81;
             if hdr10_pictures_only && destination != DvDestination::Hdr10 {
-                return Ok(None);
+                return Err(
+                    "the rolling HDR10 picture upgrade requires an HDR10 destination".into(),
+                );
             }
             let hdr10_picture_constraints = if hdr10_pictures_only {
                 Some(
