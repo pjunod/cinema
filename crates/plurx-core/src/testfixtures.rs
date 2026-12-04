@@ -1036,16 +1036,17 @@ pub enum BlockKeeping {
     Unread,
 }
 
-/// Every delivered frame's extension blocks against the source frame with
-/// the same presentation time, block by block. `delivered` and `source` are
-/// fragmented MP4 (init then fragments); delivered times are read in the
-/// source's video timescale. `offset` (in that timescale) is
-/// added to a delivered presentation time to find its source frame; `None`
-/// derives it once, from the source frame whose blocks the first delivered
-/// frame carries (a seek or a remux that restarts the clock), and then holds
-/// every later frame to it. The delivered frames must be the source's frames
-/// across the span they cover, each exactly once. Panics naming the route,
-/// frame and block that differ.
+/// Every delivered frame's extension blocks against its source frame, block
+/// by block. `delivered` and `source` are fragmented MP4 (init then
+/// fragments); delivered times are read in the source's video timescale.
+/// Frames pair in presentation order: the delivered frames must be
+/// consecutive source frames, each once and in order. The run starts at the
+/// source frame at the first delivered time plus `offset` (in that
+/// timescale), or with `None` (a seek or a remux that restarts the clock) at
+/// the source frame whose blocks the first delivered frame carries. The
+/// synthetic vectors number every frame in their unread blocks, so equal
+/// blocks name the frame. Panics naming the route, frame and block that
+/// differ.
 /// Returns how many delivered frames were compared, which must be every
 /// delivered frame.
 pub fn assert_dv_blocks_kept(
@@ -1080,38 +1081,48 @@ pub fn assert_dv_blocks_kept(
             BlockKeeping::Unread => blocks.iter().filter(|b| !b.typed).cloned().collect(),
         }
     };
-    let offset = offset.unwrap_or_else(|| {
-        let first = &delivered[0];
-        let from = source
+    // Pair frames by presentation order: the delivered frames must be a run
+    // of consecutive source frames, each once and in order. Times place the
+    // run, not each frame: ffmpeg clamps a first frame's negative composition
+    // offset to zero, so one frame of a remux may sit off its source's time.
+    let mut source = source;
+    source.sort_by_key(|f| f.presentation);
+    delivered.sort_by_key(|f| f.presentation);
+    if let Some(pair) = delivered
+        .windows(2)
+        .find(|pair| pair[0].presentation == pair[1].presentation)
+    {
+        panic!(
+            "{route}: two delivered frames at {}",
+            pair[0].presentation
+        );
+    }
+    let first = &delivered[0];
+    let start = match offset {
+        Some(offset) => source
             .iter()
-            .find(|f| kept(&f.blocks) == kept(&first.blocks))
+            .position(|f| f.presentation == first.presentation + offset)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{route}: the first delivered frame, at {}, has no source frame",
+                    first.presentation + offset
+                )
+            }),
+        None => source
+            .iter()
+            .position(|f| kept(&f.blocks) == kept(&first.blocks))
             .unwrap_or_else(|| {
                 panic!("{route}: the first delivered frame matches no source frame")
-            });
-        from.presentation - first.presentation
-    });
-    // Every frame once, and no frame missing: the delivered times are the
-    // source's frames across the span delivered, no more and no fewer. Equal
-    // blocks on a duplicated or skipped frame would otherwise pass.
-    let mut times: Vec<i128> = delivered.iter().map(|f| f.presentation + offset).collect();
-    times.sort_unstable();
-    let (first, last) = (times[0], times[times.len() - 1]);
-    let mut span: Vec<i128> = source
-        .iter()
-        .map(|f| f.presentation)
-        .filter(|t| (first..=last).contains(t))
-        .collect();
-    span.sort_unstable();
-    assert_eq!(
-        times, span,
-        "{route}: delivered frames are not the source's frames {first}..={last}, each once"
+            }),
+    };
+    assert!(
+        start + delivered.len() <= source.len(),
+        "{route}: {} delivered frames from source frame {start}, the source has {}",
+        delivered.len(),
+        source.len()
     );
-    for (n, frame) in delivered.iter().enumerate() {
-        let at = frame.presentation + offset;
-        let from = source
-            .iter()
-            .find(|f| f.presentation == at)
-            .unwrap_or_else(|| panic!("{route}: delivered frame {n} at {at} has no source frame"));
+    for (n, (frame, from)) in delivered.iter().zip(&source[start..]).enumerate() {
+        let at = from.presentation;
         let want = kept(&from.blocks);
         assert!(
             want.iter().any(|b| !b.typed),
@@ -1121,7 +1132,9 @@ pub fn assert_dv_blocks_kept(
         if got != want {
             let levels = |b: &[ExtBlock]| b.iter().map(|b| b.level).collect::<Vec<_>>();
             panic!(
-                "{route}: frame {n} at {at} delivered levels {:?} for source {:?}\n  got  {got:?}\n  want {want:?}",
+                "{route}: frame {n} (delivered at {}) is not source frame {} at {at}: levels {:?} for {:?}\n  got  {got:?}\n  want {want:?}",
+                frame.presentation,
+                start + n,
                 levels(&got),
                 levels(&want)
             );
