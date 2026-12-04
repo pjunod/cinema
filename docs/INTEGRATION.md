@@ -447,17 +447,16 @@ operator; Curator does not need it, so do not grant it to Curator's key.
 Creating a key with an unknown scope is rejected rather than stored, because a
 typo'd scope produces a key that looks correct in a list and authorizes nothing.
 
-**Where you mint one.** There is **no UI for keys yet** — it is a curl.
+**Where you mint one.** Settings → Integrations → Access tokens →
+**Generate token** → *API key*: name it, tick its permissions, optionally give
+it an end date. The same card renames, re-scopes, disables, re-dates, replaces
+the secret of and revokes keys later. Scripted, it is one request with an
+administrator's bearer — a personal access token made on the same card
+(API.md §4.6), never a sign-in scraped with curl:
 
 ```bash
-# Log in for an admin token — there is no cookie to copy out of a browser.
-TOKEN=$(curl -sS -X POST "$PLURX/api/v1/auth/login" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"<admin>","password":"<password>"}' \
-  | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
-
 curl -sS -X POST "$PLURX/api/v1/keys" \
-  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $PLURX_ADMIN_TOKEN" -H "Content-Type: application/json" \
   -d '{"name":"monarr","scopes":["scan:trigger"]}'
 ```
 

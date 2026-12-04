@@ -457,6 +457,46 @@ is what the choices below answer. Built in [PR #486](http://forge.lan:3000/noirr
   unused" / "Signed out — unused too long" / "Doesn't expire", from the
   devices routes' new `expires_at` and `expired` fields.
 
+### 3.5 Personal access tokens (Settings → Integrations → Access tokens)
+
+The curl login was the only way to give a script or a development session an
+administrator bearer, and the sign-in it produced was indistinguishable from a
+device: idle-expired, unnamed, listed among phones. A personal access token
+(`plt_…`, [API.md](../API.md) §4.6) replaces it, and is built so that a
+long-lived bearer does not weaken what M1–M4 established:
+
+- **Its own table, never `tokens`.** `access_tokens_personal` (schema v152,
+  hiqlite extension `access_tokens_schema`) holds the SHA-256, the account, a
+  name, `expires_at` and a digest of the password hash it was minted under.
+  An older node in a rolling upgrade reads only `tokens`, so it refuses the
+  token rather than accepting one it cannot end; native authentication on a
+  current node falls through to the table only when `tokens` has no row, and
+  never issues a cached admin proof for it.
+- **Ends with the password, wherever it changes.** Authentication requires the
+  stored digest to equal the digest of the account's current hash, so a reset
+  on any node, including one that predates the table, ends every token the
+  account made. Account deletion cascades. Demotion needs nothing: the role is
+  read with the token.
+- **Self-minted, interactively.** Only for the signed-in account, with the
+  password re-entered under the M2 login throttle (a wrong one is 403
+  `password_incorrect`, not 401, so the browser's own session is untouched),
+  and never by a caller presenting a personal access token.
+- **An absolute end, not an idle one.** 90 days by default, at most ten years,
+  "never" only as an explicit choice; exempt from the M4 idle window because a
+  named credential's end is chosen when it is made.
+- **Revoked under the M3 fence.** Revocation and secret replacement run inside
+  `ClusterCacheRevocation::begin_user` with the claim in the delete's SQL, as
+  device revocation does; an administrator may revoke any account's token but
+  only its owner renames, re-dates or replaces it.
+- **Bounded.** 50 per account, 100-byte names, list reads capped at 1000.
+
+API keys gain an end date in a side table (`access_tokens_key_expiry`, so
+`api_keys` and its dump/import keep their shape) enforced in `ScopedKey`, and
+in-place edits (name, scopes, disable, new secret). The one card lists every
+credential kind, including every account's sign-ins with the caller's own
+marked, outstanding node join tokens (revocable while unused) and app
+connections with how many people are connected.
+
 ## 4. Guardrails (non-goals)
 
 - **The fence stays** (correction 1; C7; F-core-8). M1 changes one function

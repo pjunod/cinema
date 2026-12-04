@@ -117,6 +117,7 @@ prefix, not by the carrier:
 | Login token | 64 hex chars (32 random bytes) | `POST /api/v1/auth/login`, `POST /api/v1/setup` | SHA-256 of the secret, in `tokens` |
 | API key | `plx_` + 32 hex chars (16 random bytes) | `POST /api/v1/keys` | SHA-256 of the secret, in `api_keys` |
 | Playback handoff token | 64 hex chars, like a login token | `POST /api/v1/playback-handoffs/redeem` (§13.2) | SHA-256 in `playback_handoffs_tokens` — never in `tokens` |
+| Personal access token | `plt_` + 64 hex chars (32 random bytes) | `POST /api/v1/me/access-tokens` (§4.6), Settings → Integrations → Access tokens | SHA-256 in `access_tokens_personal` — never in `tokens` |
 
 The `plx_` prefix says which table to look in *before* any lookup, so a key
 and a token are never tried against each other's store and "not found" keeps
@@ -142,13 +143,17 @@ audience (`TokenAudience` in `crates/plurx-core/src/store/mod.rs`):
 |---|---|---|
 | `Native` | a `tokens` row with no Jellyfin marker | `AuthUser` and every extractor built on it |
 | `JellyfinCompatibility` | a `tokens` row with a `jellyfin_login_tokens` marker | the Jellyfin façade only (§22) |
+| `Native` (personal access token) | an `access_tokens_personal` row, before its `expires_at`, whose stored password digest still matches the account | `AuthUser` and every extractor built on it, exactly as a sign-in of the same account |
 | `PlaybackHandoff` | a `playback_handoffs_tokens` row (not in `tokens`), unexpired, whose minting token still exists | `PlaybackPrincipal` (the decision, HLS create, direct play, text subtitle, item progress and client-log routes, for one file) and `HandoffToken` (self-revocation, restricted context and explicit next-episode advancement) — §13.2 |
 
 `AuthUser` asks for the native audience, so a Jellyfin login or a playback
 handoff token is an unknown bearer there: 401, exactly as for a token that was
 never minted. A handoff token is kept out of `tokens` on purpose: every native
 lookup reads only that table, so even a binary older than the handoff tables,
-still serving during a rolling upgrade, finds nothing and answers 401.
+still serving during a rolling upgrade, finds nothing and answers 401. A
+personal access token is kept out of `tokens` for the same reason: an older
+node refuses it rather than treating it as a sign-in it cannot end. It is never
+a cached admin proof, so `CacheOnlyAdminUser` does not accept one.
 
 `ScopedKey` returns 401 rather than 403 for a login token because the
 credential is the wrong *kind*, and 403 would suggest the right token could
@@ -252,7 +257,10 @@ their sign-in screen with the reason:
 Its row is not deleted and its activity is not refreshed (that would revive
 it); it stays in the devices list marked `expired` until revoked. Turning the
 option off makes every login token valid again until revoked — today's
-non-expiring behaviour. API keys (`plx_`) never expire this way.
+non-expiring behaviour. API keys (`plx_`) and personal access tokens (`plt_`)
+never expire this way: each has its own absolute end date instead (§4.5,
+§4.6), checked on every request, and a key or token past it answers the same
+401 as an unknown one.
 
 Otherwise a token stops working only when its row is deleted:
 
@@ -262,12 +270,19 @@ Otherwise a token stops working only when its row is deleted:
 | `PUT /api/v1/users/{id}` with a `password` | every token of that user |
 | `DELETE /api/v1/users/{id}` | every token of that user, by cascade |
 | `DELETE /api/v1/keys/{id}` | that API key |
+| `POST /api/v1/keys/{id}/replace` | that key's old secret (the key keeps its id, name and scopes) |
+| `DELETE /api/v1/me/access-tokens/{fingerprint}`, `DELETE /api/v1/users/{id}/access-tokens/{fingerprint}` | that personal access token |
+| `POST /api/v1/me/access-tokens/{fingerprint}/replace` | that token's old secret |
 | `DELETE /api/v1/playback-handoffs/self` | that playback handoff token |
 
 A playback handoff token also stops working, with no delete, six hours after
 redemption or as soon as the token that minted it is deleted by any row above
 (§13.2). It leaves the devices list at that moment and is pruned within the
-hour.
+hour. A personal access token also stops working, with no delete, at its
+`expires_at` and as soon as its account's password changes: the row stores a
+digest of the password hash it was minted under, so a reset on any node ends
+it even if that node predates the token table. Deleting the account deletes
+its tokens by cascade.
 
 Demotion (`is_admin: false`) deletes no tokens and does not need to, because
 `AdminUser` re-reads the flag per request. Every revoking handler wraps its
@@ -406,6 +421,15 @@ families. No `/api/v1/cluster/*` path matches either.
 | GET | `/api/v1/keys` | admin | Lists API keys; never the hash or the secret |
 | POST | `/api/v1/keys` | admin | Creates a key, returning the secret **once** |
 | DELETE | `/api/v1/keys/{id}` | admin | Revokes a key |
+| PATCH | `/api/v1/keys/{id}` | admin | Renames, re-scopes, disables or enables a key, or sets or clears its end date (§4.5) |
+| POST | `/api/v1/keys/{id}/replace` | admin | Gives a key a new secret, returned **once**; the old one stops |
+| GET | `/api/v1/me/access-tokens` | bearer | The caller's own personal access tokens; fingerprints only (§4.6) |
+| POST | `/api/v1/me/access-tokens` | bearer, not a personal access token; password re-entered | Mints a personal access token for the caller's own account, returning the secret **once** |
+| PATCH | `/api/v1/me/access-tokens/{fingerprint}` | bearer | Renames one of the caller's tokens or changes its end date |
+| POST | `/api/v1/me/access-tokens/{fingerprint}/replace` | bearer, not a personal access token; password re-entered | A new secret for one of the caller's tokens, returned **once** |
+| DELETE | `/api/v1/me/access-tokens/{fingerprint}` | bearer | Revokes one of the caller's tokens through the cluster revocation fence |
+| DELETE | `/api/v1/users/{id}/access-tokens/{fingerprint}` | admin | Revokes one of any account's tokens through the same fence |
+| GET | `/api/v1/access-tokens` | admin | Every credential that can call the API, for Settings → Integrations → Access tokens (§4.7) |
 
 ### 4.1 `GET /api/v1/server`
 
@@ -479,7 +503,8 @@ two, so the demotion/reset pair stays inside a single peer bracket.
 
 ### 4.5 API keys
 
-`KeyDto` is `{id, name, scopes, created_at, last_used_at, disabled}`. The
+`KeyDto` is `{id, name, scopes, created_at, last_used_at, disabled,
+expires_at}`. The
 stored hash is deliberately excluded: listing keys is a routine, frequently
 open settings screen, and the hash has no business on it.
 
@@ -489,6 +514,79 @@ one to revoke`), an empty scope list, and any scope outside §2.3. The response
 is the only one that ever carries `key_secret`. It is not retrievable
 afterwards, and losing it means issuing a new key — which is the correct cost
 of never storing it.
+
+`PATCH /api/v1/keys/{id}` takes any of `{name, scopes, disabled, expires_at}`
+and answers with the edited `KeyDto`. Scopes are validated as at creation.
+`expires_at` is Unix seconds at least a minute and at most ten years ahead, or
+`null` to clear it; the end date lives in its own table
+(`access_tokens_key_expiry`), so `api_keys` keeps its shape, and `ScopedKey`
+refuses a key past it with the same 401 as a revoked key. During a rolling
+upgrade a node built before end dates existed does not read them; the end is
+enforced once every node runs a build that has it. `POST
+/api/v1/keys/{id}/replace` returns the `KeyDto` plus a new `key_secret`; the old
+secret stops in the same write and the key keeps its id, name, scopes and end
+date.
+
+### 4.6 Personal access tokens
+
+A personal access token is a sign-in with a name and an end date, for a
+development session, a script or the `plurxd` command line. It acts as the
+account that made it, on every route a sign-in of that account opens, with
+that account's **current** role: demote the account and its tokens lose the
+administrator routes on their next request. It is a native bearer (§2.2), not
+an API-key scope.
+
+`POST /api/v1/me/access-tokens` takes `{name, password, expires_at?}`:
+
+- **Self only.** It mints for the signed-in account. There is no route that
+  mints one acting as somebody else; to make one for another account, sign in
+  as that account.
+- **Interactive.** `password` is the account's password, checked under the
+  login throttle. A wrong one is 403 `password_incorrect` (not 401, so a
+  browser does not treat its own sign-in as ended). A caller presenting a
+  personal access token is refused with 403 `interactive_sign_in_required`: a
+  token cannot mint a token, nor replace a secret.
+- **Absolute end date.** `expires_at` is Unix seconds, at least a minute and at
+  most ten years ahead; `null` means never, chosen explicitly; absent means 90
+  days from now. A token is exempt from the idle sign-out of §2.5.
+- **Bounded.** `name` is 1–100 bytes; an account holds at most 50 tokens
+  (409 beyond that).
+
+The answer is `{token, secret}` where `token` is
+`{fingerprint, user_id, username, is_admin, name, created_at, last_used_at,
+expires_at, expired}` and `secret` (`plt_…`) is shown this once. Only its
+SHA-256 is stored; `fingerprint` is the first eight hex characters of it.
+`last_used_at` is refreshed at most once a minute.
+
+`PATCH /api/v1/me/access-tokens/{fingerprint}` takes `{name?, expires_at?}`
+with the same rules. `POST …/{fingerprint}/replace` takes `{password}` and
+returns `{token, secret}` with the same name and dates. `DELETE
+…/{fingerprint}` revokes it; an administrator revokes any account's token with
+`DELETE /api/v1/users/{id}/access-tokens/{fingerprint}`. Administrators can
+revoke but not rename, re-date or replace another account's token. A personal
+access token cannot start a playback handoff (§13.2): a handoff belongs to the
+sign-in that started it and ends with it, so `POST /api/v1/playback-handoffs`
+with one is 403 `interactive_sign_in_required`. Minting,
+changes and revocation are logged under the `plurxd::integrate` target, as API
+keys are.
+
+### 4.7 `GET /api/v1/access-tokens`
+
+The administrator's single read behind Settings → Integrations → Access
+tokens:
+
+| Field | What it holds |
+|---|---|
+| `now` | the server's clock, Unix seconds |
+| `current` | the fingerprint of the credential this request carried |
+| `personal_access_tokens` | every account's tokens, newest first, as in §4.6 (at most 1000) |
+| `api_keys` | every `KeyDto` (§4.5) |
+| `app_connections` | every active app connection `{id, name, redirect, generation, people}`; `people` counts accounts with a live grant (see "Optional Curator household login") |
+| `join_tokens` | outstanding (issued, unexpired) node join tokens `{fingerprint, raft_id, role, created_at, expires_at}` in milliseconds, at most 100; `null` on a server that is not a cluster |
+| `sign_ins` | every account's sign-ins, most recently used first, at most 1000: `{fingerprint, user_id, username, is_admin, kind, device, created_at, last_seen_at, expires_at, ends_at, expired, current}`. `kind` is `sign_in`, `jellyfin` (a Jellyfin-compatibility login) or `playback_handoff` (a live handoff token, whose `expires_at` is absolute); `ends_at` is when it stops if left unused, or the handoff's end; `current` marks the caller's own sign-in |
+| `sign_in_idle_days` | the idle window while sign-ins expire, else `null` |
+
+No secret and no digest beyond an eight-character fingerprint is ever in it.
 
 ---
 
@@ -4061,6 +4159,8 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 |---|---|---|---|
 | POST | `/api/v1/cluster/join-tokens` | admin | Mints one single-use **voter** join token |
 | POST | `/api/v1/cluster/learner-join-tokens` | admin | The same, wire-distinct, for a **learner** |
+| GET | `/api/v1/cluster/join-tokens` | admin | Outstanding (issued, unexpired) join tokens: `{fingerprint, raft_id, role, created_at, expires_at}` (milliseconds), at most 100; empty when not a cluster |
+| DELETE | `/api/v1/cluster/join-tokens/{fingerprint}` | admin | Revokes one unused join token by its eight-hex fingerprint; 404 once it is used, expired or unknown |
 | GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`; each domain's background source readers are a setting (`storage_domain_source_readers` on `/api/v1/settings`, default 1, plus one for live demand) and two library workers per provider |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
 | GET | `/api/v1/cluster/jobs` | admin | Optional `state`, `kind`, `node_id`, `limit` (1–100; default 100), and `cursor` query parameters; owner/destination filtering precedes pagination; at most 100 durable job summaries, bounded counts, next cursor and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
@@ -5157,6 +5257,8 @@ scope, not a general OIDC provider or a native API bearer exchange.
 | GET | `/api/v1/delegation/clients` | Local native administrator; registered active application names, IDs, exact callbacks and generations, never secrets. |
 | POST | `/api/v1/delegation/clients` | Local native administrator; JSON `name`, `redirect` (exact HTTPS URL, no query/fragment/userinfo). Returns `client`, `issuer`, and one-time `clientSecret`. |
 | DELETE | `/api/v1/delegation/clients/{id}` | Local native administrator; disconnects and advances generation, immediately invalidating its codes/grants. |
+| PATCH | `/api/v1/delegation/clients/{id}` | Local native administrator; JSON `name` (1–100 bytes). Renames an active application; its grants are unaffected. |
+| POST | `/api/v1/delegation/clients/{id}/secret` | Local native administrator; issues a new one-time `clientSecret` (with `client` and `issuer`). The old secret stops at once; people stay connected. |
 | GET | `/api/v1/delegation/info` | Public registered-client consent metadata: issuer, client and fixed `household-requests` scope. |
 | POST | `/api/v1/delegation/consent` | Native user bearer remains on Cinema's origin; JSON `clientId`, `state`, `challenge` (S256). Returns the exact registered redirect with one-use `code`, echoed state and issuer. |
 | POST | `/api/v1/delegation/exchange` | Confidential backend JSON `clientId`, `clientSecret`, `code`, `verifier`, `redirect`. Atomically claims one unexpired code and returns a separate opaque `grant`. |
