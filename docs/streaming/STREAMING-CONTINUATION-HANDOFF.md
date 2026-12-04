@@ -265,6 +265,19 @@ publishes a producer-less attachment. Both will let an acceptance pass while
 proving nothing — the exact failure `PreparationGate`'s own doc predicted
 once already, and it happened.
 
+Those fixtures also stamp a literal `Presentation::Live` on the incumbent.
+Production never does: since segmented sessions require VOD, a recovery
+incumbent is a VOD request sealed onto the rolling engine
+(`seal_rolling_delivery`), so its request says `Vod` and only its
+`rolling_hls_layout` says rolling. Read a session's engine through
+`SessionRequest::delivery_presentation`. Preparation copied the request's
+presentation instead, so every recovery incumbent primed a VOD successor that
+met the same refused prerequisite and ended `PrimeFailed`, silently, while the
+fixtures passed. A rolling successor is `Presentation::Live`, primes on this
+node only (worker ingress admits immutable VOD) and answers to
+`playback.vod_live_recovery` the way takeover does. Use the recovery shape,
+not the literal stamp, in any new rolling test.
+
 ### 5.7 Known flake
 
 `transcode::tests::a_client_fetch_releases_a_held_session_and_restarts_progress`

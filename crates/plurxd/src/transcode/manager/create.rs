@@ -7064,7 +7064,18 @@ impl TranscodeManager {
                     );
                     true
                 }
-                _ => false,
+                Err(error) => {
+                    // A refused VOD prerequisite here ends a prepared prime
+                    // as PrimeFailed; without this line that refusal was
+                    // invisible in the daemon's log.
+                    tracing::warn!(
+                        target: "plurxd::transcode",
+                        session = %session_log_id(session_id),
+                        error = ?error,
+                        "vod session could not be resurrected from its durable route"
+                    );
+                    false
+                }
             }
         })
         .await

@@ -9010,11 +9010,12 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         metric.outcome = TAKEOVER_SKIPPED;
         return Err("takeover cannot replace a session serving an EVENT playlist".to_owned());
     }
-    // Takeover is the only producer of a `Presentation::Live` recipe —
-    // `takeover_recipe_is_valid` requires that stamp and both public and
-    // worker ingress refuse it — so it was also the one path that could put a
-    // session on the retained growing-HLS engine while the switch that governs
-    // that engine was off. It consults the switch now.
+    // Takeover and a rolling incumbent's prepared successor are the only
+    // producers of a `Presentation::Live` recipe — both public and worker
+    // ingress refuse it — so they are the paths that could put a session on
+    // the retained growing-HLS engine while the switch that governs that
+    // engine was off. Each consults the switch (preparation in
+    // `rolling_successor_admitted`).
     //
     // This is a decision, and it was taken the other way first. The argument
     // for adopting anyway is that the session already exists and someone is
