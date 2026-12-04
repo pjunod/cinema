@@ -41,11 +41,12 @@ by the ledger itself (unavailable, full, stale), with `unknown="true"` when
 that ceiling was Unknown. A reason this table does not list is a code change
 to this table first.
 
-*Settings.* This build reports `remote_placement` as a `toggle` (the
-media-pool remote placement setting) and `session_takeover` as a `toggle`
-(the takeover setting, which also needs remote placement), `clock_guard` as
-`enforced`, and every other feature as `always`. A toggle that is off makes
-the cell `off`.
+*Settings.* `toggle` features read their setting: `remote_placement` (media
+pool remote placement), `session_takeover` (the takeover setting, which also
+needs remote placement), `shared_subtitles` (stored subtitle sources),
+`replica_reads` (bounded replica reads) and `livetv_ownership` (Live TV
+enabled). `clock_guard` is `enforced`, enabled while enforcement is on. Every
+other feature is `always`. A setting that is off makes the cell `off`.
 
 *Outcome recorder.* One process-wide recorder,
 `cluster_features::record(feature, reason, detail)`, holds per (feature,
@@ -75,9 +76,26 @@ caller's mistake, not the feature's, and is not counted; the owner's typed
 capacity refusal (`sharing_start_capacity`, `sharing_body_capacity`) is
 `admission_refused`, and a transport error or server error is `failed`.
 
-Features this build does not yet instrument (`receiver_forward`,
-`shared_subtitles`, `replica_reads`, `clock_guard`, `livetv_ownership`)
-report `not_applicable` rather than a guess.
+Where the rest are recorded:
+
+- `receiver_forward`: each operation a receiver relays to the owner (resource,
+  status, control; End is cleanup and is not counted). `refused` when it was
+  not admitted before reaching the owner (no read authority, no time left,
+  custody refused), `failed` once sent, `started` when the owner answered.
+- `shared_subtitles`: a peer-cache hydration. `served` names the holder that
+  served the track; `failed` when holders were asked and none served a valid
+  one. With no holder to ask, nothing is counted.
+- `replica_reads` and `clock_guard` count in `plurx-core`, which cannot call
+  the recorder: each node samples them every 15 s
+  (`CatalogueReader::bounded_read_counts`,
+  `ClusterClockGuard::refusals_by_cause`) and records what changed, so window
+  counts are accurate to 15 s. A bounded read made while the operator's switch
+  is off is not a fallback and is not counted. Clock refusals are enforced
+  ones only; one ring entry names each batch's cause and size.
+  `replica_reads` is `not_applicable` without a replicated reader (SQLite).
+- `livetv_ownership` is a gauge, not an event: on the owner node the cell is
+  `working` when the device was last proved and `cannot_admit` when it was
+  not; on every other node it is `not_applicable`.
 
 Existing `RemotePlacementOutcome::Failed` is split: admission refusals become
 `AdmissionRefused`; the rest stay `Failed` (exported as `failed`, shown as

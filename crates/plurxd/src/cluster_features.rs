@@ -138,22 +138,6 @@ impl Feature {
         matches!(self, Self::RemotePlacement | Self::SourceForward)
     }
 
-    /// Whether this build records the feature's outcomes. One that does not
-    /// reports `not_applicable`, never a guess. The clock guard's and the
-    /// replica reads' counters live in `plurx-core`, which has no seam to
-    /// this recorder yet; receiver forwarding, shared subtitles and Live TV
-    /// ownership have no single outcome site yet.
-    pub(crate) const fn instrumented(self) -> bool {
-        !matches!(
-            self,
-            Self::ReceiverForward
-                | Self::SharedSubtitles
-                | Self::ReplicaReads
-                | Self::ClockGuard
-                | Self::LivetvOwnership
-        )
-    }
-
     /// A guard's refusals are the feature working: the clock guard has no
     /// success outcome to wait for.
     const fn refusals_are_work(self) -> bool {
@@ -276,6 +260,85 @@ pub(crate) fn record_peer(feature: Feature, reason: Reason, detail: &str, peer_n
     RECORDER.record_at(unix_now(), feature, reason, detail, Some(peer_node_id));
 }
 
+/// Counters this node samples from `plurx-core` (replica reads, the clock
+/// guard), whose code cannot call this recorder: the totals last seen, so
+/// each sample records only what happened since.
+#[derive(Default)]
+struct SampledTotals {
+    replica_local: u64,
+    replica_fallback: u64,
+    clock: BTreeMap<&'static str, u64>,
+}
+
+impl SampledTotals {
+    fn advance(previous: &mut u64, now: u64) -> u64 {
+        // A counter that went backwards (a new reader) restarts the delta.
+        let delta = now.checked_sub(*previous).unwrap_or(now);
+        *previous = now;
+        delta
+    }
+
+    fn sample(
+        &mut self,
+        recorder: &Recorder,
+        now_unix: i64,
+        replica: Option<(u64, u64)>,
+        clock: &[(&'static str, u64)],
+    ) {
+        if let Some((local, fallback)) = replica {
+            let local = Self::advance(&mut self.replica_local, local);
+            let fallback = Self::advance(&mut self.replica_fallback, fallback);
+            recorder.record_many_at(now_unix, Feature::ReplicaReads, Reason::Local, local, "", None);
+            recorder.record_many_at(
+                now_unix,
+                Feature::ReplicaReads,
+                Reason::LeaderFallback,
+                fallback,
+                "",
+                None,
+            );
+        }
+        for (cause, total) in clock {
+            let previous = self.clock.entry(cause).or_default();
+            let delta = Self::advance(previous, *total);
+            recorder.record_many_at(
+                now_unix,
+                Feature::ClockGuard,
+                Reason::Refused,
+                delta,
+                &format!("{delta} refused: clock {cause}"),
+                None,
+            );
+        }
+    }
+}
+
+const SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Sample the `plurx-core` counters into the recorder every 15 s, so their
+/// window counts carry the minute they happened in (to 15 s), whether or
+/// not anyone is reading.
+pub(crate) async fn sample_loop(
+    state: crate::state::AppState,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut totals = SampledTotals::default();
+    let mut tick = tokio::time::interval(SAMPLE_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            _ = tick.tick() => {}
+        }
+        totals.sample(
+            &RECORDER,
+            unix_now(),
+            state.catalogue.bounded_read_counts(),
+            &state.cluster.clock().refusals_by_cause(),
+        );
+    }
+}
+
 /// Counter since process start; for tests and the developer evidence.
 pub(crate) fn count(feature: Feature, reason: Reason) -> u64 {
     RECORDER.total(feature, reason)
@@ -319,6 +382,23 @@ impl Recorder {
         detail: &str,
         peer_node_id: Option<&str>,
     ) {
+        self.record_many_at(now_unix, feature, reason, 1, detail, peer_node_id);
+    }
+
+    /// `count` outcomes at once, for a counter sampled from elsewhere: one
+    /// ring entry stands for the batch.
+    pub(crate) fn record_many_at(
+        &self,
+        now_unix: i64,
+        feature: Feature,
+        reason: Reason,
+        count: u64,
+        detail: &str,
+        peer_node_id: Option<&str>,
+    ) {
+        if count == 0 {
+            return;
+        }
         let slot = feature.reason_slot(reason);
         debug_assert!(
             slot.is_some(),
@@ -330,7 +410,7 @@ impl Recorder {
             return;
         };
         let index = feature.index();
-        self.totals[index][slot].fetch_add(1, Ordering::Relaxed);
+        self.totals[index][slot].fetch_add(count, Ordering::Relaxed);
         match reason.kind() {
             ReasonKind::Success => self.last_success[index].store(now_unix, Ordering::Relaxed),
             ReasonKind::Refusal => self.last_refusal[index].store(now_unix, Ordering::Relaxed),
@@ -344,7 +424,7 @@ impl Recorder {
         if bucket.minute != minute {
             *bucket = WindowBucket { minute, count: 0 };
         }
-        bucket.count += 1;
+        bucket.count += count;
         if reason.kind() == ReasonKind::Refusal {
             if ring.recent.len() == RING_ENTRIES {
                 ring.recent.pop_front();
@@ -988,6 +1068,16 @@ pub(crate) fn derive_state(
 struct FeatureFacts {
     setting: FeatureSetting,
     applicable: bool,
+    /// A state read from the node itself rather than derived from outcome
+    /// counters (Live TV ownership is a gauge, not an event).
+    observed: Option<Observed>,
+}
+
+/// A feature's state as the node observes it now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observed {
+    Working,
+    CannotAdmit,
 }
 
 /// The operator toggles this build has for registry features, read once per
@@ -995,15 +1085,41 @@ struct FeatureFacts {
 struct FeatureToggles {
     remote_placement: bool,
     session_takeover: bool,
+    shared_subtitles: bool,
+    replica_reads: bool,
+    clock_enforced: bool,
+    /// Live TV: enabled, owned by this node, device proved. `None` when the
+    /// settings could not be read.
+    live_tv: Option<(bool, bool, bool)>,
 }
 
 async fn feature_toggles(state: &crate::state::AppState) -> FeatureToggles {
     let on = |key: &'static str| async move {
         state.applied.setting(key).await.ok().flatten().as_deref() == Some("1")
     };
+    let live_tv = state.live_tv.config().await.ok().map(|config| {
+        (
+            config.enabled,
+            config.owner_node_id == state.node_id,
+            state.live_tv.device_ready(),
+        )
+    });
     FeatureToggles {
         remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,
         session_takeover: on(plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED).await,
+        shared_subtitles: crate::subtitle_source::enabled(state.store.as_ref()).await,
+        replica_reads: plurx_core::store::stored_switch(
+            state
+                .applied
+                .setting(plurx_core::store::keys::BOUNDED_REPLICA_READS)
+                .await
+                .ok()
+                .flatten()
+                .as_deref(),
+            state.catalogue.bounded_reads_default(),
+        ),
+        clock_enforced: state.cluster.clock().is_enforced(),
+        live_tv,
     }
 }
 
@@ -1018,18 +1134,37 @@ fn feature_facts(
         Feature::SessionTakeover => {
             FeatureSetting::toggle(toggles.session_takeover && toggles.remote_placement)
         }
-        Feature::ClockGuard => FeatureSetting::enforced(),
+        Feature::SharedSubtitles => FeatureSetting::toggle(toggles.shared_subtitles),
+        Feature::ReplicaReads => FeatureSetting::toggle(toggles.replica_reads),
+        Feature::ClockGuard => FeatureSetting {
+            enabled: toggles.clock_enforced,
+            ..FeatureSetting::enforced()
+        },
+        Feature::LivetvOwnership => {
+            FeatureSetting::toggle(toggles.live_tv.is_some_and(|(enabled, _, _)| enabled))
+        }
         _ => FeatureSetting::always(),
     };
     let applicable = match feature {
         // Adaptive placement and its worker grants run only where the
         // resource ledger exists.
         Feature::RemotePlacement => cfg!(target_os = "linux") && state.resource_runtime.is_some(),
-        _ => feature.instrumented(),
+        // Only a replicated reader has a local replica to read.
+        Feature::ReplicaReads => state.catalogue.bounded_read_counts().is_some(),
+        // One node owns the tuner; on the others there is nothing to show.
+        Feature::LivetvOwnership => toggles.live_tv.is_some_and(|(_, owner, _)| owner),
+        _ => true,
+    };
+    let observed = match (feature, toggles.live_tv) {
+        (Feature::LivetvOwnership, Some((_, _, true))) => Some(Observed::Working),
+        // The owner that has not proved its device cannot start a tuner.
+        (Feature::LivetvOwnership, Some((_, _, false))) => Some(Observed::CannotAdmit),
+        _ => None,
     };
     FeatureFacts {
         setting,
         applicable,
+        observed,
     }
 }
 
@@ -1063,6 +1198,7 @@ fn local_features_from(
             let FeatureFacts {
                 setting,
                 applicable,
+                observed,
             } = facts(feature);
             let counters = recorder.cell(now_unix, feature);
             let mut state = derive_state(feature, &setting, applicable, &counters.outcomes_window);
@@ -1072,7 +1208,15 @@ fn local_features_from(
             if feature.admission_gated() && !can_admit && applicable && setting.enabled {
                 state = cell_state::CANNOT_ADMIT;
             }
-            let ready = applicable && setting.enabled && (!feature.admission_gated() || can_admit);
+            let live = applicable && setting.enabled;
+            match observed.filter(|_| live) {
+                Some(Observed::Working) => state = cell_state::WORKING,
+                Some(Observed::CannotAdmit) => state = cell_state::CANNOT_ADMIT,
+                None => {}
+            }
+            let ready = live
+                && (!feature.admission_gated() || can_admit)
+                && observed != Some(Observed::CannotAdmit);
             LocalFeature {
                 id: feature.id().to_owned(),
                 cell: FeatureCell {

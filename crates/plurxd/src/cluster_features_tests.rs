@@ -6,6 +6,7 @@ fn facts(_: Feature) -> FeatureFacts {
     FeatureFacts {
         setting: FeatureSetting::always(),
         applicable: true,
+        observed: None,
     }
 }
 
@@ -495,4 +496,57 @@ fn a_node_off_linux_reports_no_admission_verdict() {
         admission_verdict(true, Err(())),
         Some(NodeAdmission::default())
     );
+}
+
+#[test]
+fn sampled_core_counters_record_only_what_happened_since_the_last_sample() {
+    let recorder = Recorder::default();
+    let mut totals = SampledTotals::default();
+    totals.sample(&recorder, T0, Some((10, 2)), &[("unbounded", 0), ("stale", 3)]);
+    totals.sample(&recorder, T0 + 15, Some((14, 2)), &[("unbounded", 1), ("stale", 3)]);
+    let replica = recorder.cell(T0 + 15, Feature::ReplicaReads);
+    assert_eq!(replica.outcomes["local"], 14);
+    assert_eq!(replica.outcomes["leader_fallback"], 2);
+    let clock = recorder.cell(T0 + 15, Feature::ClockGuard);
+    assert_eq!(clock.outcomes["refused"], 4);
+    // One ring entry per non-empty batch, naming its cause and size.
+    let details: Vec<_> = clock
+        .recent_refusals
+        .iter()
+        .map(|entry| entry.detail.as_str())
+        .collect();
+    assert_eq!(details, ["1 refused: clock unbounded", "3 refused: clock stale"]);
+    // A reader whose counters restart is counted from zero, not negative.
+    totals.sample(&recorder, T0 + 30, Some((1, 0)), &[]);
+    assert_eq!(recorder.cell(T0 + 30, Feature::ReplicaReads).outcomes["local"], 15);
+    // A node with no replicated reader samples nothing.
+    totals.sample(&recorder, T0 + 45, None, &[]);
+    assert_eq!(recorder.cell(T0 + 45, Feature::ReplicaReads).outcomes["local"], 15);
+}
+
+#[test]
+fn live_tv_ownership_is_read_from_the_owner_not_from_events() {
+    let recorder = Recorder::default();
+    let owner = |observed| {
+        move |feature: Feature| FeatureFacts {
+            setting: FeatureSetting::toggle(true),
+            applicable: true,
+            observed: (feature == Feature::LivetvOwnership).then_some(observed),
+        }
+    };
+    let ready = local_features_from(&recorder, T0, "node-a".into(), None, owner(Observed::Working));
+    let cell = cell_of(&ready, Feature::LivetvOwnership);
+    assert_eq!((cell.state.as_str(), cell.ready), ("working", true));
+    let unproved =
+        local_features_from(&recorder, T0, "node-a".into(), None, owner(Observed::CannotAdmit));
+    let cell = cell_of(&unproved, Feature::LivetvOwnership);
+    assert_eq!((cell.state.as_str(), cell.ready), ("cannot_admit", false));
+    assert_eq!(refusing_features(&unproved), ["livetv_ownership"]);
+    // Another node owns Live TV: nothing to show here.
+    let elsewhere = local_features_from(&recorder, T0, "node-b".into(), None, |_| FeatureFacts {
+        setting: FeatureSetting::toggle(true),
+        applicable: false,
+        observed: None,
+    });
+    assert_eq!(cell_of(&elsewhere, Feature::LivetvOwnership).state, "not_applicable");
 }
