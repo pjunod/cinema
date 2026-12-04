@@ -73,11 +73,7 @@ pub(in crate::http::hls) async fn tracking_remote_outcome<F: std::future::Future
 }
 
 #[cfg(target_os = "linux")]
-fn record_remote(
-    outcome: crate::media_pool::RemotePlacementOutcome,
-    worker: &str,
-    detail: &str,
-) {
+fn record_remote(outcome: crate::media_pool::RemotePlacementOutcome, worker: &str, detail: &str) {
     let _ = REMOTE_OUTCOME_RECORDED.try_with(|recorded| recorded.set(true));
     crate::media_pool::record_remote_placement(outcome, worker, detail);
 }

@@ -807,7 +807,13 @@ async fn a_prepare_counts_its_remote_outcome_exactly_once() {
         record_worker_failure("node-b", "worker's registration receipt is invalid");
     })
     .await;
-    assert!(recorded, "a classified refusal marks the Prepare as counted");
+    assert!(
+        recorded,
+        "a classified refusal marks the Prepare as counted"
+    );
     let (_, recorded) = tracking_remote_outcome(async {}).await;
-    assert!(!recorded, "an unclassified failure is left for the caller to count");
+    assert!(
+        !recorded,
+        "an unclassified failure is left for the caller to count"
+    );
 }

@@ -552,9 +552,16 @@ struct RefusalBucket {
     last_unix: i64,
 }
 
-#[derive(Default)]
 pub(crate) struct AdmissionWindow {
     buckets: Mutex<[RefusalBucket; BUCKETS]>,
+}
+
+impl Default for AdmissionWindow {
+    fn default() -> Self {
+        Self {
+            buckets: Mutex::new([RefusalBucket::default(); BUCKETS]),
+        }
+    }
 }
 
 static ADMISSION_WINDOW: LazyLock<AdmissionWindow> = LazyLock::new(AdmissionWindow::default);
@@ -599,10 +606,9 @@ impl AdmissionWindow {
         let Ok(buckets) = self.buckets.lock() else {
             return window;
         };
-        for bucket in buckets
-            .iter()
-            .filter(|bucket| bucket.count > 0 && bucket.minute >= oldest && bucket.minute <= now_minute)
-        {
+        for bucket in buckets.iter().filter(|bucket| {
+            bucket.count > 0 && bucket.minute >= oldest && bucket.minute <= now_minute
+        }) {
             window.count += bucket.count;
             window.first_unix = Some(
                 window
@@ -942,14 +948,7 @@ struct FeatureToggles {
 
 async fn feature_toggles(state: &crate::state::AppState) -> FeatureToggles {
     let on = |key: &'static str| async move {
-        state
-            .applied
-            .setting(key)
-            .await
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1")
+        state.applied.setting(key).await.ok().flatten().as_deref() == Some("1")
     };
     FeatureToggles {
         remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,

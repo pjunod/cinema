@@ -641,8 +641,8 @@ pub(super) async fn prepare_adaptive_origin(
         ),
     };
     let claim = adaptive_retry::claim_original(state, context, claim, deadline).await?;
-    let (result, outcome_recorded) = adaptive_retry::tracking_remote_outcome(
-        tokio::time::timeout_at(
+    let (result, outcome_recorded) =
+        adaptive_retry::tracking_remote_outcome(tokio::time::timeout_at(
             deadline,
             prepare_claimed_adaptive_origin(
                 state,
@@ -652,9 +652,8 @@ pub(super) async fn prepare_adaptive_origin(
                 deadline,
                 purpose,
             ),
-        ),
-    )
-    .await;
+        ))
+        .await;
     let remote_owner = owner_node_id != state.node_id;
     match result {
         Ok(Ok(prepared)) => {

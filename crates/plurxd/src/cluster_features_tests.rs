@@ -214,8 +214,14 @@ fn an_unknown_ceiling_is_cannot_admit_and_unreadies_gated_features() {
     assert!(!cell_of(&local, Feature::SourceForward).ready);
     assert!(cell_of(&local, Feature::ControlRelay).ready);
     // With no outcomes yet, the node's own verdict is the evidence.
-    assert_eq!(cell_of(&local, Feature::RemotePlacement).state, "cannot_admit");
-    assert_eq!(cell_of(&local, Feature::SourceForward).state, "cannot_admit");
+    assert_eq!(
+        cell_of(&local, Feature::RemotePlacement).state,
+        "cannot_admit"
+    );
+    assert_eq!(
+        cell_of(&local, Feature::SourceForward).state,
+        "cannot_admit"
+    );
     assert_eq!(cell_of(&local, Feature::ControlRelay).state, "idle");
 }
 

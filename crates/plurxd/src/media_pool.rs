@@ -1133,6 +1133,18 @@ static REMOTE_PLACEMENTS: [std::sync::atomic::AtomicU64; 5] =
     not(target_os = "linux"),
     allow(dead_code, reason = "Remote adaptive placement is Linux-only.")
 )]
+/// Remote placement outcomes recorded inside a scope, for a caller that
+/// reports them per stream (Activity): `(reason, peer_node_id, detail)`.
+pub(crate) type RemotePlacementNotes = std::sync::Arc<
+    std::sync::Mutex<Vec<(crate::cluster_features::Reason, String, String)>>,
+>;
+
+tokio::task_local! {
+    /// Set by a caller that wants this task's placement outcomes; unset, a
+    /// record costs one failed lookup.
+    pub(crate) static REMOTE_PLACEMENT_NOTES: RemotePlacementNotes;
+}
+
 pub(crate) fn record_remote_placement(
     outcome: RemotePlacementOutcome,
     peer_node_id: &str,
@@ -1145,6 +1157,15 @@ pub(crate) fn record_remote_placement(
         detail,
         peer_node_id,
     );
+    let _ = REMOTE_PLACEMENT_NOTES.try_with(|notes| {
+        if let Ok(mut notes) = notes.lock() {
+            notes.push((
+                outcome.feature_reason(),
+                peer_node_id.to_owned(),
+                detail.to_owned(),
+            ));
+        }
+    });
 }
 
 pub(crate) fn remote_placement_count(outcome: RemotePlacementOutcome) -> u64 {
@@ -4656,6 +4677,30 @@ mod tests {
         // Outside any create the free function is a no-op.
         mark_create_phase("outside");
         assert!(!budget.phases().contains("outside"));
+    }
+
+    #[tokio::test]
+    async fn placement_notes_collect_only_inside_their_scope() {
+        record_remote_placement(RemotePlacementOutcome::Placed, "node-b", "outside");
+        let notes = RemotePlacementNotes::default();
+        REMOTE_PLACEMENT_NOTES
+            .scope(notes.clone(), async {
+                record_remote_placement(
+                    RemotePlacementOutcome::AdmissionRefused,
+                    "node-b",
+                    "memory capacity unknown",
+                );
+            })
+            .await;
+        let notes = notes.lock().expect("notes").clone();
+        assert_eq!(
+            notes,
+            [(
+                crate::cluster_features::Reason::AdmissionRefused,
+                "node-b".to_owned(),
+                "memory capacity unknown".to_owned()
+            )]
+        );
     }
 
     #[tokio::test]
