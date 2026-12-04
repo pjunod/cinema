@@ -1415,12 +1415,12 @@
     const verdict=ops&&!ops.unavailable&&ops.verdict;
     return ((verdict&&verdict.warnings)||[]).filter(w=>w&&w.code==="cluster_feature_refusing");
   }
-  // Which feature each of those warnings is about. The finding carries only
-  // {code, message, node_id}; the ids are the node's own
-  // `status.refusing_features`, and the server writes one warning per entry,
-  // in that order, node by node. So the k-th warning on a node is that node's
-  // k-th refusing feature. An older peer sends neither list: no id, and the
-  // reader falls back to the first refusing row.
+  // Which feature each of those warnings is about. The finding names it in
+  // `feature`. A node from before that field still sends one warning per
+  // entry of its own `status.refusing_features`, in that order, so for such a
+  // warning the k-th one on a node is that node's k-th refusing feature. An
+  // older peer sends neither: no id, and the reader falls back to the first
+  // refusing row.
   function clusterFeatureRefusingPairs(ops){
     const pairs=new Map();
     const seen=new Map();
@@ -1433,7 +1433,7 @@
     for(const w of clusterFeatureRefusingWarnings(ops)){
       const k=seen.get(w.node_id)||0;
       seen.set(w.node_id,k+1);
-      const id=w.feature||idsOf(w.node_id)[k];
+      const id=typeof w.feature==="string"&&w.feature?w.feature:idsOf(w.node_id)[k];
       if(typeof id==="string"&&id) pairs.set(w,id);
     }
     return pairs;
