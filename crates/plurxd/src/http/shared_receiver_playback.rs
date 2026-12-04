@@ -3792,6 +3792,72 @@ mod tests {
 #[cfg(test)]
 mod rewrap_tests {
     use super::*;
+
+    /// Cinema's v1 capsules are a sealed durable format that Plex playback
+    /// does not touch (plan §3.3). The pins cover every field name and value
+    /// encoding; per-test UUIDs are normalised. A failure here is a change to
+    /// Cinema's durable format and needs its own review.
+    #[test]
+    fn cinema_v1_capsules_keep_their_shape() {
+        fn normalised(json: &str) -> String {
+            fn walk(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::String(text) if Uuid::parse_str(text).is_ok() => {
+                        *text = "<uuid>".into();
+                    }
+                    serde_json::Value::Array(items) => items.iter_mut().for_each(walk),
+                    serde_json::Value::Object(map) => map.values_mut().for_each(walk),
+                    _ => {}
+                }
+            }
+            let mut value: serde_json::Value = serde_json::from_str(json).expect("capsule json");
+            walk(&mut value);
+            value.to_string()
+        }
+        let intent = super::tests::intent("golden");
+        let endpoint = plurx_core::sharing::Endpoint {
+            ipv4: std::net::Ipv4Addr::new(100, 64, 0, 2),
+            ipv6: None,
+            ts_fqdn: "source.example.ts.net".into(),
+            port: 9443,
+            spki_sha256: "b".repeat(64),
+        };
+        let viewer_hash = "a".repeat(64);
+        let upstream = serde_json::to_string(&UpstreamCapsuleOut {
+            version: 1,
+            reference: &intent.recipe.reference,
+            file_id: &intent.recipe.file_id,
+            file_revision: &intent.recipe.file_revision,
+            source_request_id: intent.recipe.source_request_id,
+            source_session_id: Uuid::new_v4(),
+            source_incarnation_id: Uuid::new_v4(),
+            source_owner_epoch: 3,
+            viewer_hash: &viewer_hash,
+            endpoint: &endpoint,
+            credential: "credential",
+        })
+        .expect("upstream capsule");
+        let dispatch = serde_json::to_string(&DispatchCapsuleOut {
+            version: 1,
+            kind: DISPATCH_CAPSULE_KIND,
+            reference: &intent.recipe.reference,
+            file_id: &intent.recipe.file_id,
+            file_revision: &intent.recipe.file_revision,
+            source_request_id: intent.recipe.source_request_id,
+            viewer_hash: &viewer_hash,
+            endpoint: &endpoint,
+            credential: "credential",
+        })
+        .expect("dispatch capsule");
+        assert_eq!(
+            normalised(&upstream),
+            r#"{"credential":"credential","endpoint":{"ipv4":"100.64.0.2","ipv6":null,"port":9443,"spki_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ts_fqdn":"source.example.ts.net"},"file_id":"0","file_revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","reference":{"catalogue_epoch":"<uuid>","import_id":"<uuid>","item_id":"9007199254740993","library_id":"0","server_id":"<uuid>"},"source_incarnation_id":"<uuid>","source_owner_epoch":3,"source_request_id":"<uuid>","source_session_id":"<uuid>","version":1,"viewer_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+        );
+        assert_eq!(
+            normalised(&dispatch),
+            r#"{"credential":"credential","endpoint":{"ipv4":"100.64.0.2","ipv6":null,"port":9443,"spki_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ts_fqdn":"source.example.ts.net"},"file_id":"0","file_revision":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","kind":"receiver_dispatch","reference":{"catalogue_epoch":"<uuid>","import_id":"<uuid>","item_id":"9007199254740993","library_id":"0","server_id":"<uuid>"},"source_request_id":"<uuid>","version":1,"viewer_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+        );
+    }
     #[test]
     fn sharing_receiver_current_rewrapped_capsule_preserves_actual_source_and_refuses_plaintext_changes(
     ) {

@@ -837,12 +837,22 @@ impl<T: Backend> SharingStore for T {
             .to_persist()
             .map_err(|_| invalid())?
             .to_owned();
-        let counts=self.sharing_txn(vec![stmt("INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,
-            credential_envelope,claim_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,
-            state,created_at_ms,updated_at_ms) SELECT $1,$2,$3,$4,$5,$6,$7,$8,1,1,1,'claiming',$9,$9
-            WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32 AND (SELECT count(*) FROM sharing_imports)<64 ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING",
-            vec![i.id.into(),i.source.server_id.into(),i.source.catalogue_epoch.into(),i.source_name.into(),i.claim_id.into(),
-                credential.into(),claim.into(),json(&i.endpoints)?.into(),i.now_ms.into()])]).await?;
+        let counts = self
+            .sharing_txn(vec![stmt(
+                CINEMA_IMPORT_INSERT,
+                vec![
+                    i.id.into(),
+                    i.source.server_id.into(),
+                    i.source.catalogue_epoch.into(),
+                    i.source_name.into(),
+                    i.claim_id.into(),
+                    credential.into(),
+                    claim.into(),
+                    json(&i.endpoints)?.into(),
+                    i.now_ms.into(),
+                ],
+            )])
+            .await?;
         if counts[0] == 1 {
             return Ok(ImportOutcome::Created);
         }
@@ -1239,6 +1249,12 @@ impl<T: Backend> SharingStore for T {
 }
 
 const EXPORT_SUMMARY_JSON: &str = "json_object('grant',json_object('id',e.id,'recipient_server_id',e.recipient_server_id,'state',e.state,'scope_generation',e.scope_generation,'credential_generation',e.credential_generation,'catalogue_generation',e.catalogue_generation,'mutation_generation',e.mutation_generation,'pending_expires_at_ms',e.pending_expires_at_ms),'recipient_name',e.recipient_name,'invitation_id',e.invitation_id,'claim_id',i.claim_id,'library_ids',json((SELECT json_group_array(CAST(library_id AS TEXT)) FROM (SELECT library_id FROM sharing_export_libraries WHERE grant_id=e.id ORDER BY library_id))),'source_server_id',s.server_id,'verifier',e.token_hash)";
+/// The Cinema import insert. Its text is pinned by `store::cinema_goldens`:
+/// Plex imports use their own statement and never edit this one.
+pub(super) const CINEMA_IMPORT_INSERT: &str = "INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,
+            credential_envelope,claim_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,
+            state,created_at_ms,updated_at_ms) SELECT $1,$2,$3,$4,$5,$6,$7,$8,1,1,1,'claiming',$9,$9
+            WHERE (SELECT count(*) FROM sharing_imports WHERE state IN ('claiming','pending','active'))<32 AND (SELECT count(*) FROM sharing_imports)<64 ON CONFLICT(source_server_id,catalogue_epoch) DO NOTHING";
 const IMPORT_SUMMARY_JSON: &str = "json_object('id',i.id,'source_server_id',i.source_server_id,'catalogue_epoch',i.catalogue_epoch,'source_name',i.source_name,'claim_id',i.claim_id,'remote_grant_id',i.remote_grant_id,'state',i.state,'assignment_generation',i.assignment_generation,'lifecycle_generation',i.lifecycle_generation,'endpoint_generation',i.endpoint_generation,'observed_endpoint_revision',i.observed_endpoint_revision,'endpoints',json(i.endpoints_json))";
 fn export_summary(row: &str) -> Result<ExportSummary, StoreError> {
     #[derive(serde::Deserialize)]

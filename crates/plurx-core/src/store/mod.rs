@@ -29,6 +29,8 @@ pub use copy_index_v3::{
     CopyIndexV3Location, CopyIndexV3Quarantine, CopyIndexV3Variant,
     COPY_INDEX_V3_CONTRADICTION_CODE, COPY_INDEX_V3_NO_HOLDER_CODE, COPY_INDEX_V3_SEALED_INIT_CODE,
 };
+#[cfg(test)]
+mod cinema_goldens;
 pub mod sharing;
 pub use sharing::SharingStore;
 pub mod sharing_catalogue;

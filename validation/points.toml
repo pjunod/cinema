@@ -1471,6 +1471,7 @@ contract = "Each signed-in user links only their own plex.tv account through a b
 paths = [
   "crates/plurx-plex/**",
   "crates/plurx-core/src/store/plex_accounts.rs",
+  "crates/plurx-core/src/store/cinema_goldens.rs",
   "crates/plurx-core/src/store/hiqlite_plex_accounts.rs",
   "crates/plurx-core/src/store/sqlite/plex_account.rs",
   "crates/plurxd/src/plex_account.rs",

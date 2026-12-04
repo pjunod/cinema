@@ -59,7 +59,7 @@ const JOINS: &str = "FROM sharing_relay_upstream b JOIN media_sessions s ON s.in
 /// Orphan shape over aliases s/b/j/r. `now`, `grace` and `prefix` are SQL
 /// expressions. Pending (all Source columns NULL, unresolved request),
 /// attached (all set) and partial bindings match; claimability is narrower.
-fn orphan_shape(now: &str, grace: &str, prefix: &str) -> String {
+pub(super) fn orphan_shape(now: &str, grace: &str, prefix: &str) -> String {
     format!("json_valid(s.recipe_json) AND json_extract(s.recipe_json,'$.kind')='remote_source' AND s.state IN('active','ended') AND j.owner_node_id=s.owner_node_id AND j.fence=s.owner_epoch AND j.expires_at_ms<=s.lease_expires_at_ms AND r.owner_node_id=s.owner_node_id AND r.playback_id=s.playback_id AND r.request_fingerprint=s.request_fingerprint AND (s.lease_expires_at_ms<={now}-{grace} OR (s.lease_expires_at_ms<={now} AND EXISTS(SELECT 1 FROM settings WHERE key={prefix}||s.owner_node_id))) AND NOT (b.source_session_id IS NULL AND b.source_incarnation_id IS NULL AND b.capability_envelope IS NULL AND NOT (r.state IN('starting','failed') AND r.response_json IS NULL))")
 }
 
