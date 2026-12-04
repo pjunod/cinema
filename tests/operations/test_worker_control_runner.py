@@ -213,7 +213,7 @@ class WorkerControlInventoryTests(unittest.TestCase):
         interpreter = "crates/plurxd/src/library_work/env.rs"
         self.assertIn(interpreter, runner.GOVERNED)
         self.assertIn(interpreter, runner.PROOF_INPUTS)
-        workflow = (ROOT / ".github/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
         self.assertIn(interpreter, workflow)
 
     def test_exact_six_names_and_counts_are_required(self) -> None:

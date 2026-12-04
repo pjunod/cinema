@@ -27,7 +27,7 @@ def mounted(docker_root=DOCKER_ROOTS[0], *, act_root=None):
 class RunnerWorkspaceCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+        cls.workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text()
         cls.blocks = re.findall(r"          import os\n(.*?)          PYTHON\n", cls.workflow, re.S)
         assert len(cls.blocks) == 4
         code = textwrap.dedent("          import os\n" + cls.blocks[0])

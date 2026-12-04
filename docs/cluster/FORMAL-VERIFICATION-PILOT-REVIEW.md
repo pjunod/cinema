@@ -172,15 +172,15 @@ Do not infer a job-deletion action from a declared Rust constant or model
 
 ## 4. CI provisioning without another job
 
-Neither [main CI](../../.github/workflows/ci.yml) nor
-[effort CI](../../.github/workflows/effort-ci.yml) declares Java/JDK setup.
+Neither [main CI](../../.forgejo/workflows/ci.yml) nor
+[effort CI](../../.forgejo/workflows/effort-ci.yml) declares Java/JDK setup.
 Ambient Java on a self-hosted runner is not a reproducible dependency pin.
 
 M0 selects a supported exact JDK build and TLC artifact with recorded
 SHA-256 values and explicit acquisition/cache paths. Provision and verify
 `java -version` in the existing preflight jobs after checkout:
-[main:239](../../.github/workflows/ci.yml#L239) and
-[effort:97](../../.github/workflows/effort-ci.yml#L97). Prefer a pinned,
+[main:239](../../.forgejo/workflows/ci.yml#L239) and
+[effort:97](../../.forgejo/workflows/effort-ci.yml#L97). Prefer a pinned,
 checksummed artifact or pinned setup action with equivalent provenance;
 do not add an unqualified latest download or depend on global runner changes.
 Local offline verification uses the same already-verified toolchain.

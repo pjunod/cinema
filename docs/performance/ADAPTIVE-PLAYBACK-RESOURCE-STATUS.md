@@ -806,8 +806,10 @@ first graph Clippy failed on banned `fetch_update`; corrected all-target plurxd
 Clippy `-D warnings` passed on exact `068f56f22` (67 s, log ending `215330.log`).
 No implementation tests have executed. Managed grouping is not graph-total
 measurement, custody or descendant closure. Unix file limits and visible Linux
-cgroup-v2 ancestor ceilings are explicit dimensions; hidden/unsupported/unbounded
-containment is Unknown, not host totals. `resource_limits` and process diagnostic
+cgroup-v2 ancestor ceilings are explicit dimensions; an unset limit is the
+machine's own (uncapped memory is `MemTotal`, an unlimited NOFILE is
+`fs.nr_open`), and only containment that cannot be read is Unknown (corrected
+2026-12-02, E-A9CF3DE326). `resource_limits` and process diagnostic
 fields are documented in the API reference. M1 whole-graph accounting and full
 adapter/phase/overhead/platform evidence are still owed.
 

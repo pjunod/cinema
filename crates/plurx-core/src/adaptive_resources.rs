@@ -464,15 +464,11 @@ pub struct LedgerSnapshot {
 
 /// A rootless role, such as a direct read domain or source, whose memory is
 /// a known bound and which runs no process. Its bytes stay charged in `used`
-/// and checked against capacity, but it has no native peak, so an unknown
-/// producer peak need not serialize against it. Finalization support's
-/// cohort rule still counts it.
+/// and checked against capacity, but it has no native peak, so neither an
+/// unknown producer peak nor finalization support's unknown cohort need
+/// serialize against it.
 fn processless_known(memory: MemoryClaim, task: TaskClaim) -> bool {
-    memory
-        == (MemoryClaim::KnownBounded {
-            active_producer: true,
-        })
-        && task == TaskClaim::NoProducer
+    task == TaskClaim::NoProducer && memory.is_processless_known(0)
 }
 
 /// A producer admitted with its domain's enforced memory and task ceilings.
@@ -514,18 +510,14 @@ impl State {
         &self,
         additional: &[(MemoryClaim, TaskClaim)],
     ) -> Result<(), AdmissionRefusal> {
-        let mut active = 0usize;
         let mut with_process = 0usize;
         let mut unknown = false;
         let mut uncontained = false;
         for (memory, task) in self.producer_claims_with(additional) {
-            if !memory.is_active_producer() {
+            if !memory.is_active_producer() || processless_known(memory, task) {
                 continue;
             }
-            active += 1;
-            if !processless_known(memory, task) {
-                with_process += 1;
-            }
+            with_process += 1;
             unknown |= memory == MemoryClaim::UnknownProducerPeak;
             uncontained |= !contained_claims(memory, task);
         }
@@ -534,9 +526,9 @@ impl State {
         if with_process > 1 && unknown {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
-        // Support's unknown cohort still counts zero-root direct-I/O roles,
-        // as its installation does.
-        if active > 1 && self.support.is_some() && uncontained {
+        // Support's unknown cohort is the same: its installation counts only
+        // producers with a process, and so does this rule.
+        if with_process > 1 && self.support.is_some() && uncontained {
             return Err(AdmissionRefusal::InsufficientEvidence);
         }
         Ok(())
@@ -664,7 +656,7 @@ impl State {
             Metric::Known(resources) => TaskClaim::from_processes(resources.processes),
             Metric::Unknown(_) => TaskClaim::UnknownProducerPeak,
         };
-        self.assess_claim(demand, MemoryClaim::default(), tasks, false, false)
+        self.assess_claim(demand, MemoryClaim::default(), tasks, false)
     }
     fn assess_claim(
         &self,
@@ -672,7 +664,6 @@ impl State {
         claim: MemoryClaim,
         task_claim: TaskClaim,
         contained_trial: bool,
-        uncapped_planning_pair: bool,
     ) -> Result<ResourceVector, AdmissionRefusal> {
         if self.invalid || self.draining {
             return Err(AdmissionRefusal::Unavailable);
@@ -710,9 +701,8 @@ impl State {
             .used
             .checked_add(resources)
             .ok_or(AdmissionRefusal::ArithmeticOverflow)?;
-        let serialized_cold = claim == MemoryClaim::UnknownProducerPeak
-            || (claim == MemoryClaim::PlanningMetadata && uncapped_planning_pair);
-        self.cap.check(total, resources, serialized_cold)?;
+        self.cap
+            .check(total, resources, claim == MemoryClaim::UnknownProducerPeak)?;
         Ok(resources)
     }
 
@@ -1083,27 +1073,11 @@ impl ResourceLedger {
         {
             return Err(AdmissionRefusal::LedgerFull);
         }
-        // The fixed probe's heap-only metadata can share its serialized
-        // producer's admission on an explicitly uncapped node. This owner can
-        // outlive the producer, so never accumulate a second metadata charge
-        // through this exception. Reservations and refunds hold the same lock.
-        let uncapped_planning_pair = fixed_planning_pair
-            && state.cap.memory_bytes == Metric::Unknown(UnknownReason::Unbounded)
-            && !state
-                .entries
-                .values()
-                .any(|entry| entry.memory_claim == MemoryClaim::PlanningMetadata);
         let resources: Vec<_> = missing
             .iter()
             .zip(&pairs)
             .map(|((_, demand), (claim, task_claim))| {
-                state.assess_claim(
-                    *demand,
-                    *claim,
-                    *task_claim,
-                    contained_trial,
-                    uncapped_planning_pair,
-                )
+                state.assess_claim(*demand, *claim, *task_claim, contained_trial)
             })
             .collect::<Result<_, _>>()?;
         state.task_claims_fit(&pairs)?;

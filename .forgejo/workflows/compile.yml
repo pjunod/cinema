@@ -81,11 +81,25 @@ jobs:
         with:
           lane: compile
       - name: Run the command
+        shell: bash
         env:
           COMMAND: ${{ inputs.command }}
         # The command is the submitting session's: it gets none of the job's tokens
         # (Forgejo ignores `permissions:`, so they are withheld here instead).
-        run: env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN bash -eo pipefail -c "$COMMAND"
+        run: |
+          set -euo pipefail
+          # Custody tests need the durable checkout volume for temporary journals.
+          workspace="$(cd -P -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d -- "$workspace/.plurx-compile.XXXXXXXX")"
+          trap 'rm -rf --one-file-system -- "$scratch"' EXIT
+          read -r magic filesystem < <(stat -f -c '%t %T' -- "$scratch")
+          printf 'Compile scratch filesystem: %s (magic %s)\n' "$filesystem" "$magic"
+          # Match the Linux allowlist in resource_custody/storage.rs.
+          case "$magic" in
+            ef53|58465342|9123683e|2fc12fc1) ;;
+            *) echo "::error::The job volume cannot hold durable compile scratch"; exit 1 ;;
+          esac
+          TMPDIR="$scratch" env -u GITHUB_TOKEN -u GITEA_TOKEN -u FORGEJO_TOKEN -u ACTIONS_RUNTIME_TOKEN bash -eo pipefail -c "$COMMAND"
       - name: Collect the artifacts
         if: ${{ success() && inputs.artifacts != '' }}
         env:

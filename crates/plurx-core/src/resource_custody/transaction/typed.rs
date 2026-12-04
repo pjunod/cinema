@@ -191,7 +191,13 @@ pub(super) fn prepare(
             .checked_add(new.resources)
             .ok_or_else(codec::invalid)?;
     }
-    check_memory_claim_combination(tx, batch.obligations.iter().map(|new| new.memory_claim))?;
+    check_memory_claim_combination(
+        tx,
+        batch
+            .obligations
+            .iter()
+            .map(|new| (new.memory_claim, new.resources)),
+    )?;
     let sequence = next_sequence(tx)?;
     for (new, handle) in batch.obligations.iter().zip(handles) {
         tx.execute(

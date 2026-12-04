@@ -1,6 +1,6 @@
 //! Negative original-constructor boundaries; no probe or engine is entered.
 use super::*;
-use crate::process::fixed_probe::{DecodeFactCache, ProbeStreamSelection};
+use crate::process::fixed_probe::{AdmittedProbePurpose, DecodeFactCache, ProbeStreamSelection};
 use crate::resource_custody::InstallationContext;
 use std::time::Duration;
 
@@ -47,6 +47,7 @@ fn request(root: &std::path::Path) -> FixedPlanningProbeRequest {
         )
         .expect("catalog"),
         selected_stream: ProbeStreamSelection::FirstPlayable,
+        purpose: AdmittedProbePurpose::Decoder,
         prearm_hevc_configuration: false,
         work: crate::process::ChildWork::background("negative planning constructor fixture"),
         application_metadata_bytes: 4096,
@@ -327,15 +328,6 @@ async fn adaptive_planning_retires_its_original_contained_probe_roots() {
 async fn expired_continuous_planning_closes_without_entry(arm_hevc_configuration: bool) {
     let root = tempfile::tempdir().expect("original durable runtime");
     let runtime = fixture_runtime(root.path());
-    if !arm_hevc_configuration {
-        let mut capacity = runtime.accounting().expect("fixture capacity").capacity;
-        capacity.memory_bytes =
-            Metric::Unknown(crate::process::observation::UnknownReason::Unbounded);
-        runtime
-            .ledger
-            .update_capacity(2, capacity)
-            .expect("ordinary Linux node without a cgroup memory maximum");
-    }
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut request = request(root.path());
     request.prearm_hevc_configuration = arm_hevc_configuration;

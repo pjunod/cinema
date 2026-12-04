@@ -1,6 +1,5 @@
 name: mobile beta channels
 
-# Forgejo reads the repository's existing .github/workflows directory.
 # No path filter: inspect the complete push range, including multi-commit merges.
 on:
   push:

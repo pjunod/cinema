@@ -1900,6 +1900,9 @@ impl TranscodeManager {
         let mut had_commit = false;
         let mut last_committed = split.prepared_head_frontier(attempt);
         let mut last_attempted = last_committed.unwrap_or(0);
+        let mut preparation_decline_logged = false;
+        let mut publication_decline_logged = false;
+        let session_log_id = session_log_id(session_id);
         loop {
             let changed = split.changed.notified();
             tokio::pin!(changed);
@@ -1968,6 +1971,7 @@ impl TranscodeManager {
                 }
             };
             last_attempted = index;
+            let started_at = Instant::now();
             let prepared = async {
                 let segment = split
                     .open_splice_video(&session.dir, index, &format)
@@ -2039,7 +2043,14 @@ impl TranscodeManager {
             {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    tracing::debug!(target: "plurxd::transcode", index, %error, "native FEL object declined");
+                    let error = session_log_text(&error, session_id);
+                    tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier, %error, "native FEL object declined");
+                    if !preparation_decline_logged && !cancellation.is_cancelled() {
+                        tracing::info!(target: "plurxd::transcode", session = %session_log_id,
+                            attempt, index, frontier, %error, "native FEL candidate failed preparation");
+                        preparation_decline_logged = true;
+                    }
                     last_committed = None;
                     continue;
                 }
@@ -2079,16 +2090,31 @@ impl TranscodeManager {
                     report,
                     bytes.len() as i64,
                 );
+            let published_attempt = clock
+                .served
+                .as_ref()
+                .map(|snapshot| snapshot.producer_attempt);
+            let published_frontier = clock.served.as_ref().map(|snapshot| snapshot.last_segment);
             drop(clock);
             drop(transition);
             if !installed {
+                tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                    attempt, index, frontier, ?published_attempt, ?published_frontier, eligible,
+                    "native FEL candidate missed publication");
+                if !publication_decline_logged && !cancellation.is_cancelled() {
+                    tracing::info!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier, ?published_attempt, ?published_frontier, eligible,
+                        elapsed_ms = started_at.elapsed().as_millis(),
+                        "native FEL candidate missed publication");
+                    publication_decline_logged = true;
+                }
                 let _ = tokio::fs::remove_file(session.dir.join(object)).await;
                 last_committed = None;
                 continue;
             }
             last_committed = Some(index);
             had_commit = true;
-            tracing::info!(target: "plurxd::transcode", session = %session_log_id(session_id), index,
+            tracing::info!(target: "plurxd::transcode", session = %session_log_id, attempt, index,
                 "native FEL object sealed for rolling publication");
         }
     }

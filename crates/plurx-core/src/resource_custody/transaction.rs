@@ -1266,10 +1266,12 @@ pub(super) fn execute(
 
 /// A numeric memory vector covers known allocations only. One unknown
 /// producer peak occupies the node's producer slot until it settles; an
-/// actually retained resident row carries no active producer claim.
+/// actually retained resident row carries no active producer claim, and a
+/// processless known role (a direct read) has no native peak, as in the
+/// ledger. Its bytes stay in the aggregate.
 fn check_memory_claim_combination(
     tx: &Transaction<'_>,
-    incoming: impl IntoIterator<Item = MemoryClaim>,
+    incoming: impl IntoIterator<Item = (MemoryClaim, ResourceVector)>,
 ) -> Result<(), CustodyError> {
     let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let query = if version >= 3 {
@@ -1327,10 +1329,14 @@ fn check_memory_claim_combination(
                 return Err(codec::invalid());
             }
         }
-        include_memory_claim(claim, &mut active, &mut unknown)?;
+        if !claim.is_processless_known(resources.processes) {
+            include_memory_claim(claim, &mut active, &mut unknown)?;
+        }
     }
-    for claim in incoming {
-        include_memory_claim(claim, &mut active, &mut unknown)?;
+    for (claim, resources) in incoming {
+        if !claim.is_processless_known(resources.processes) {
+            include_memory_claim(claim, &mut active, &mut unknown)?;
+        }
     }
     Ok(())
 }
@@ -1451,7 +1457,10 @@ fn prepare(
     }
     check_memory_claim_combination(
         tx,
-        std::iter::repeat_n(MemoryClaim::default(), batch.obligations.len()),
+        batch
+            .obligations
+            .iter()
+            .map(|new| (MemoryClaim::default(), new.resources)),
     )?;
     let sequence = next_sequence(tx)?;
     for (new, h) in batch.obligations.iter().zip(handles) {

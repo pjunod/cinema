@@ -11,8 +11,8 @@ use crate::process::fixed_planning_engine::{
     FixedEngineNativeFailure,
 };
 use crate::process::fixed_probe::{
-    AdmittedProbeCompletion, DecodeFactCache, DecodeFactError, DecodeFactSource,
-    DecodeProbeIdentity, ProbeStreamSelection,
+    AdmittedProbeCompletion, AdmittedProbePurpose, DecodeFactCache, DecodeFactError,
+    DecodeFactSource, DecodeProbeIdentity, ProbeStreamSelection,
 };
 use crate::process::ChildWork;
 #[cfg(target_os = "linux")]
@@ -75,6 +75,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
     cache: Arc<DecodeFactCache>,
     catalog: DecodeCatalogMetadata,
     selected_stream: ProbeStreamSelection,
+    purpose: AdmittedProbePurpose,
     work: ChildWork,
     deadline: Instant,
     version_close_operation_id: Uuid,
@@ -129,6 +130,7 @@ pub(in crate::adaptive_resources::runtime) async fn run_fixed_probe(
             source,
             &catalog,
             selected_stream,
+            purpose,
             remaining,
             &observed_source_object_version,
             document_close_operation_id,

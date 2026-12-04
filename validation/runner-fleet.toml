@@ -14,7 +14,7 @@
 # `ci-store` while exactly one runner in the fleet carried it, and on
 # 2026-09-02 that lane took 45 attempts, started 15, and had 27 cancelled while
 # still queued, with waits reaching 234 minutes. Separately,
-# `.github/workflows/store-shards.yml` pinned a shard to `ci-store-shard-1`, a
+# `.forgejo/workflows/store-shards.yml` pinned a shard to `ci-store-shard-1`, a
 # label no runner has ever carried; flipping `CI_EXECUTION_MODE` to
 # `accelerated` would have parked every pull request behind a job that can
 # never be scheduled. Neither is a syntax error, neither fails fast, and
@@ -77,7 +77,7 @@ host_exclusive_labels = ["ci-nonvoter-store", "ci-topology"]
 # reviewed bytes of the workflow and its inputs at the run commit; the switch
 # variable only routes the job (a `commit_variable` instead pins one commit).
 [[ephemeral_jobs]]
-workflow = ".github/workflows/validation-marker-units.yml"
+workflow = ".forgejo/workflows/validation-marker-units.yml"
 job = "validation-markers"
 label = "ci-fleet-plurx-markers-v1"
 switch_variable = "CI_FLEET_MARKER_UNITS"
@@ -89,15 +89,24 @@ switch_value = "firecracker"
 # policy: one at a time, and only on hosts no waiting CI job could use. No
 # persistent runner carries the label, so nothing else can run it.
 [[ephemeral_jobs]]
-workflow = ".github/workflows/compile.yml"
+workflow = ".forgejo/workflows/compile.yml"
 job = "compile"
 label = "ci-fleet-plurx-compile-v1"
+trust = "same_repository"
+
+# The uncapped node lane: plurxd in a job container with no cgroup limit, the
+# default install's shape. Its CI Fleet policy sets `uncapped_container` and
+# places it only on non-voter Firecracker slots; the VM size bounds it.
+[[ephemeral_jobs]]
+workflow = ".forgejo/workflows/uncapped-lane.yml"
+job = "uncapped"
+label = "ci-fleet-plurx-uncapped-v1"
 trust = "same_repository"
 
 # A targeted WAL workflow on main. CI Fleet checks reviewed workflow content
 # before offering this job to an ephemeral Firecracker runner.
 [[ephemeral_jobs]]
-workflow = ".github/workflows/cluster-wal-backstop.yml"
+workflow = ".forgejo/workflows/cluster-wal-backstop.yml"
 job = "cluster_wal"
 label = "ci-fleet-plurx-wal-v1"
 trust = "content"

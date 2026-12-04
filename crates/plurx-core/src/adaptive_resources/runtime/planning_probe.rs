@@ -255,6 +255,7 @@ pub struct FixedPlanningProbeRequest {
     pub cache: Arc<crate::process::fixed_probe::DecodeFactCache>,
     pub catalog: crate::transcode::DecodeCatalogMetadata,
     pub selected_stream: crate::process::fixed_probe::ProbeStreamSelection,
+    pub purpose: crate::process::fixed_probe::AdmittedProbePurpose,
     /// Admission hint from the same catalog row. Only the fresh document
     /// from the retained source can authorize entry of this planned root.
     pub prearm_hevc_configuration: bool,

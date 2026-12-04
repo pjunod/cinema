@@ -1992,7 +1992,7 @@ pub fn copy_memory_budget() -> (u64, &'static str) {
             ),
         }
     }
-    match crate::node_memory::node_memory_bytes() {
+    match plurx_core::resource_limits::node_memory_bytes() {
         Some(bytes) => (bytes / NODE_SHARE, "node_memory/8"),
         None => (DEFAULT_COPY_MEMORY_BUDGET, "default"),
     }
@@ -2039,7 +2039,7 @@ impl CopyMemoryPool {
     /// A pool of `budget` bytes on this node, whose own memory bounds every
     /// charge.
     pub fn new(budget: u64) -> Arc<Self> {
-        Self::on_node(budget, crate::node_memory::node_memory_bytes())
+        Self::on_node(budget, plurx_core::resource_limits::node_memory_bytes())
     }
 
     /// A pool of `budget` bytes on a node of `node_memory` bytes, if known.

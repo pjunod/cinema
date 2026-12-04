@@ -922,7 +922,7 @@ class PushCheckCase(unittest.TestCase):
 
 class WiringCase(unittest.TestCase):
     def test_the_push_to_main_workflow_runs_the_landing_check_over_the_whole_push(self):
-        workflow = (ROOT / ".github/workflows/landing-check.yml").read_text(encoding="utf-8")
+        workflow = (ROOT / ".forgejo/workflows/landing-check.yml").read_text(encoding="utf-8")
         self.assertRegex(workflow, r"(?m)^on:\n  push:\n    branches: \[main\]\n")
         self.assertIn("fetch-depth: 0", workflow)
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", workflow)

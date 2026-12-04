@@ -149,7 +149,16 @@ impl NodeResourceRuntime {
             .filter(|_| crate::process::contained_launch::finite_native_startup_available())
             .ok_or_else(|| std::io::Error::other("native Linux delegation unavailable"))
             .and_then(|path| {
-                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)?;
+                let (identity, limits) = NativeDomainRoot::probe_finite_startup(&path)
+                    .inspect_err(|error| {
+                        if leaf_limits.is_none() {
+                            tracing::info!(
+                                path = %path.display(),
+                                %error,
+                                "no delegated native root; finite producers run uncontained"
+                            );
+                        }
+                    })?;
                 if let Some(leaf) = leaf_limits {
                     NativeDomainRoot::verify_finite_leaf_limits(limits, leaf)?;
                 }

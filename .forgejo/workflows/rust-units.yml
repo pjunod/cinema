@@ -10,7 +10,8 @@ name: Rust units
 # select   -> which crates' inputs differ from the merge-base, minus tests that
 #             already passed under the same content key (receipts).
 # archive  -> one cargo-nextest archive of those crates' test binaries.
-# shard    -> `nextest run --partition hash:i/N` on idle x64 runners.
+# shard    -> `nextest run --partition slice:i/N` on idle x64 runners; each pass
+#             is checkpointed in the job log as it happens.
 # verdict  -> proves every planned test ran exactly once, publishes receipts.
 # baseline -> only when something failed: runs the failures at the merge-base;
 #             classifies failure provenance for diagnostics only.
@@ -186,11 +187,15 @@ jobs:
           ls -l target/rust-units/archive.tar.zst
       - name: Plan the shards
         id: plan
+        # RUST_UNITS_FANOUT=aws (a repository variable, so switching it re-keys nothing) runs a plan
+        # of two or more shards as one shard job on AWS spot VMs (validation/fanout/ci.py).
+        env:
+          FANOUT: ${{ vars.RUST_UNITS_FANOUT == 'aws' && '--fanout' || '' }}
         run: |
           cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
             --workspace-remap . --profile ci --run-ignored all --message-format json \
             > target/rust-units/listing.json
-          python3 -m validation.rust_units plan --listing target/rust-units/listing.json
+          python3 -m validation.rust_units plan --listing target/rust-units/listing.json $FANOUT
       - name: Hand the archive to the shards
         if: steps.plan.outputs.shards != '[]'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -199,6 +204,7 @@ jobs:
           path: |
             target/rust-units/archive.tar.zst
             target/rust-units/plan.json
+            target/rust-units/listing.json
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -242,6 +248,10 @@ jobs:
     defaults:
       run:
         shell: bash
+    # About 700 tests: 10 to 16 minutes of tests on a 3-CPU runner and up to
+    # about 55 on the slowest general runner (2-CPU quota, slower cores), plus
+    # two minutes to fetch the archive. The rest is room for one hung test,
+    # which nextest ends after 20 minutes (docs/ci/RUST-UNIT-FANOUT.md §8).
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -288,12 +298,23 @@ jobs:
         # planning collector admits; the Dockerfile `ci` stage now sets this
         # too, and it leaves the step at that image's re-pin, which ci.yml's
         # reviewed source-gate continuation (run 8816) holds back for now.
+        # A fan-out plan's one shard sends its tests to AWS spot VMs and prints their evidence
+        # here (validation/fanout/ci.py); the key reaches only this step.
         env:
           PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
-        run: >-
-          python3 -m validation.rust_units shard
-          --archive target/rust-units/archive.tar.zst
-          --index ${{ matrix.shard }} --threads 2
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_FANOUT_CI_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_FANOUT_CI_SECRET }}
+          RUST_UNITS_FANOUT_VCPU: ${{ vars.RUST_UNITS_FANOUT_VCPU }}
+          RUST_UNITS_FANOUT_SLOTS: ${{ vars.RUST_UNITS_FANOUT_SLOTS }}
+        run: |
+          if [ "$(python3 -c 'import json; print(json.load(open("target/rust-units/plan.json")).get("executor", "shards"))')" = fanout ]; then
+            python3 -m validation.fanout.ci --archive target/rust-units/archive.tar.zst \
+              --listing target/rust-units/listing.json
+          else
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+            python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst \
+              --index ${{ matrix.shard }} --threads 2
+          fi
       - name: Hand the shard receipt to the verdict
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
@@ -346,6 +367,10 @@ jobs:
       # that did run are never repeated; the job still fails afterwards.
       - name: Prove every planned test ran once and write per-crate receipts
         id: verdict
+        env:
+          # Reads the log of a shard that left no receipt, for the passes it
+          # checkpointed before it died.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           mkdir -p target/rust-units/shards
           python3 -m validation.rust_units verdict --receipts target/rust-units/shards
@@ -638,7 +663,7 @@ jobs:
           import json, os
           try:
               shards = json.loads(os.environ["SHARDS"])
-              if (type(shards) is not list or len(shards) > 6
+              if (type(shards) is not list or len(shards) > 20
                       or any(type(index) is not int for index in shards)
                       or shards != list(range(1, len(shards) + 1))):
                   raise ValueError("invalid shard indices")

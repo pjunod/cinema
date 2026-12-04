@@ -373,6 +373,22 @@ class RendezvousModelTest {
     }
 
     @Test
+    fun optionalVodMakesRoomForTheFirstColdSeekWithoutExtendingRetries() {
+        val hold = RendezvousHold(floorFilmMs = 6_006L)
+        val park = hold.park(50L, 7_103L, initialLeadMs = PROCESSED_VOD_INITIAL_LEAD_MS)
+        assertEquals(12_103L, park.rendezvousFilmMs)
+        hold.seekReady(2_800L)
+        hold.ready(4_300L)
+        val commit = hold.fire(5_050L, 12_103L, 12_103L, true, 1.0,
+            bufferedThroughForRetryMs = 16_016L)
+        assertEquals(RendezvousHold.Step.Commit(12_103L), commit)
+
+        val retry = hold.fire(5_350L, 12_403L, 12_103L, true, 1.0,
+            bufferedThroughForRetryMs = 20_020L)
+        assertEquals(RendezvousHold.Step.Repark(RendezvousHold.Park(15_403L, false)), retry)
+    }
+
+    @Test
     fun optionalEnhancementKeepsItsParkUntilTheRetryHasLoadedRunway() {
         val hold = RendezvousHold()
         val parked = hold.park(563, 10_050)

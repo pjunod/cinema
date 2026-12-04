@@ -250,7 +250,7 @@ class Wired(unittest.TestCase):
     def test_the_fast_lane_checks_raises_against_the_pull_request_base(self):
         # Without --base (or without the history it reads) the provenance
         # check never runs where a pull request is judged.
-        lane = (ROOT / ".github/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
+        lane = (ROOT / ".forgejo/workflows/main-fast-lane.yml").read_text(encoding="utf-8")
         job = lane.split("\n  web_compile:\n", 1)[1].split("\n  apple_compile:\n", 1)[0]
         self.assertIn("fetch-depth: 0", job)
         self.assertIn("PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}", job)
