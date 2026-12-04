@@ -916,6 +916,30 @@ fn upgrade_results_only_request_attention_for_failures() {
 }
 
 #[test]
+fn polled_failure_is_announced_once_per_transaction() {
+    const OTHER: &str = "00000000-0000-4000-8000-000000000003";
+    let mut core = core_with(ServiceState::Running);
+    let poll = |core: &mut Core, txn: &str, state| {
+        let mut u = update(state, "0.7.1");
+        u.transaction_id = Some(txn.into());
+        let purpose = Purpose::PollUpdate(txn.into());
+        let effects = core.completed(purpose, Ok(ControlResult::Update(u)));
+        effects.contains(&Effect::ShowUpgrade)
+    };
+    assert!(!poll(&mut core, TXN, UpdateState::Installing));
+    assert!(poll(&mut core, TXN, UpdateState::Failed));
+    assert!(
+        !poll(&mut core, TXN, UpdateState::Failed),
+        "unchanged failure is not re-announced"
+    );
+    assert!(
+        poll(&mut core, OTHER, UpdateState::Failed),
+        "another transaction's failure is new"
+    );
+    assert!(!poll(&mut core, OTHER, UpdateState::Failed));
+}
+
+#[test]
 fn recovery_transaction_is_followed_and_blocks_start() {
     let mut core = Core::new("0.7.0", Management::Supported, "pjunod/cinema");
     core.poll();
