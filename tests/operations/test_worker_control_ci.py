@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ".github/workflows/main-fast-lane.yml"
+WORKFLOW = ".forgejo/workflows/main-fast-lane.yml"
 
 
 def job_block(source: str, name: str) -> str:
@@ -57,7 +57,7 @@ class WorkerControlCiTests(unittest.TestCase):
             "scripts/check-worker-control",
             "validation/worker_control_resume.py",
             "verification/worker-control/*",
-            ".github/workflows/main-fast-lane.yml",
+            ".forgejo/workflows/main-fast-lane.yml",
         ):
             with self.subTest(path=path):
                 self.assertIn(path, selection)

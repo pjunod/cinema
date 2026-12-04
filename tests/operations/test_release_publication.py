@@ -23,7 +23,7 @@ from validation.release_dockerfile import (
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ROOT / ".github/workflows/publish-release.yml"
+WORKFLOW = ROOT / ".forgejo/workflows/publish-release.yml"
 ELF_MACHINES = {
     "x86_64-unknown-linux-gnu": 62,
     "aarch64-unknown-linux-gnu": 183,
@@ -1023,6 +1023,11 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         self.assertIn("libmfx1", guard)
         self.assertIn("--step verify-shipping", guard)
         self.assertIn('trusted-packaging/scripts/build-linux-dolby-ffmpeg', guard)
+        extract = guard.split('if python3 -c', 1)[1].split('--step verify-shipping', 1)[0]
+        self.assertIn('sys.argv[1] not in json.load(sys.stdin)["source"]', extract)
+        self.assertIn('mat_eof_patch_sha256 0002-preserve-pending-truehd-mat.patch', extract)
+        self.assertIn('hls_seek_patch_sha256 0003-anchor-hls-seeks-to-first-output-packet.patch', extract)
+        self.assertIn('docker cp "$audit_container:/usr/lib/jellyfin-ffmpeg/provenance/$name"', extract)
         self.assertLess(publication.index(marker), publication.index("      - name: Compile and export the exact tagged binaries"))
         # Run the actual container preflight body against an ordinary runtime
         # with no audit capsule: release must stop with an actionable error.
@@ -1065,7 +1070,7 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
 
     def test_normal_package_ci_reuses_media_base_and_legacy_publication_remains_supported(self):
         publication = WORKFLOW.read_text()
-        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        ci = (ROOT / ".forgejo/workflows/ci.yml").read_text()
         # The source recipe no longer contains these targets, so ordinary CI
         # must not try to export and reinstall an SDK before packaging it.
         self.assertNotIn("target: linux-dolby-package-export", ci)

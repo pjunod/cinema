@@ -261,10 +261,11 @@ def git_bytes(commit, path):
     r.require(isinstance(path, str) and path and not path.startswith('/')
               and all(part not in ('', '.', '..') for part in path.split('/')),
               'Unsafe evidence source path')
-    result = subprocess.run(['git', 'show', commit + ':' + path], capture_output=True)
+    source_path = mirror_guard.git_workflow_path(commit, path)
+    result = subprocess.run(['git', 'show', commit + ':' + source_path], capture_output=True)
     if result.returncode:
         return None
-    return mirror_guard.strip_if_workflow(path, result.stdout)
+    return mirror_guard.strip_if_workflow(source_path, result.stdout)
 
 
 @lru_cache(maxsize=256)

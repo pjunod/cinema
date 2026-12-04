@@ -1916,6 +1916,8 @@ printf '%s\n' '{}'
     resources.hardware_slot = true;
     resources.cpu_threads = 15;
     let mut encoding = crate::vodencode::Encoding {
+        hdr10plus: None,
+        hdr10plus_generated: None,
         #[cfg(target_os = "linux")]
         planning_metadata: None,
         #[cfg(target_os = "linux")]
@@ -1923,6 +1925,8 @@ printf '%s\n' '{}'
         source_object_version: source.object_version().to_owned(),
         source_clock: runtime.source_clock,
         shared_audio: None,
+        #[cfg(unix)]
+        prepared_truehd: None,
         dv_processing: DvSelection::Selected(Box::new(selected_plan)),
         dv_runtime: Some(runtime),
         plan,

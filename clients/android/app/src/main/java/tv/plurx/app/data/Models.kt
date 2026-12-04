@@ -295,8 +295,6 @@ data class MediaFileDto(
      * Shown as sent; never rebuilt here.
      */
     val dv_facts: String? = null,
-    /** How this version plays on each of the account's signed-in devices. */
-    val plays_on: List<PlaysOnDto> = emptyList(),
     val bitrate: Long? = null,
     val audio_streams: List<AudioStream> = emptyList(),
     val subtitle_streams: List<SubtitleStream> = emptyList(),
@@ -772,23 +770,79 @@ data class Decision(
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
 )
 
+/** `POST /files/{id}/picture`: [picture] is null for a file without video. */
+@Serializable
+data class PictureResponse(val file_id: Long? = null, val picture: Picture? = null)
+
 /**
- * One device's line in a version's "how it plays" list: the verdict Play
- * would reach on that device, worded by the server. [full_quality] is false
- * for a fallback (a base layer, a tone-map) and [el_dropped] when the
- * delivery leaves out an enhancement layer the source has; either reads as
- * a caution.
+ * `picture` in `POST /files/{id}/picture`'s answer (docs/API.md §7.2): what plays on
+ * this device now and what an enhancement would add. [state] stays a string so
+ * a state a newer server sends renders as a row without a dot, never a failure.
  */
 @Serializable
-data class PlaysOnDto(
-    val id: String = "",
-    val device: String? = null,
-    val client: String? = null,
-    val label: String = "",
-    val method: String? = null,
-    val el_dropped: Boolean = false,
-    val full_quality: Boolean = true,
+data class Picture(
+    val now: String = "",
+    val next: String? = null,
+    /** `enhanced` · `upgrades_in_play` · `can_prepare` · `preparing` · `off_in_settings` · `none`. */
+    val state: String = "none",
+    /** `prepare` when the title scan the enhancement needs is not queued. */
+    val action: String? = null,
+    val setting: String? = null,
+    val stages: List<PictureStage> = emptyList(),
 )
+
+/** One step of the Picture row's (or the player's) stage timeline. */
+@Serializable
+data class PictureStage(
+    val id: String = "",
+    val label: String = "",
+    /** `done` · `current` · `todo`. */
+    val state: String = "todo",
+    val detail: String? = null,
+    val job_id: String? = null,
+)
+
+/**
+ * `GET /enhancement-work/{job_id}` (docs/API.md): the viewer-safe job view
+ * behind View job. [admin] is null for a non-admin.
+ */
+@Serializable
+data class EnhancementWork(
+    val job_id: String,
+    val title: String = "",
+    /** `queued` · `running` · `cancelling` · and the terminal states. */
+    val state: String = "",
+    val item: EnhancementWorkItem = EnhancementWorkItem(),
+    val file_id: Long? = null,
+    val stages: List<EnhancementWorkStage> = emptyList(),
+    val unlocks: String = "",
+    val fallback: String = "",
+    val admin: EnhancementWorkAdmin? = null,
+)
+
+@Serializable
+data class EnhancementWorkItem(val id: Long = 0, val title: String = "")
+
+@Serializable
+data class EnhancementWorkStage(
+    val id: String = "",
+    val label: String = "",
+    val state: String = "todo",
+    val detail: String? = null,
+    val at_ms: Long? = null,
+)
+
+@Serializable
+data class EnhancementWorkAdmin(
+    val node_id: String? = null,
+    val last_error_code: String? = null,
+    val cancellable: Boolean = false,
+    val prioritizable: Boolean = false,
+)
+
+/** Body of `POST /files/{id}/enhancements/prepare`, which takes `{}`. */
+@Serializable
+class PrepareEnhancementsBody
 
 data class EffectiveProcessingReport(
     val generation: String,
@@ -872,6 +926,19 @@ data class DisplayTargetTexts(val reportedPeak: String?, val mappedFor: String?,
     }
 }
 
+/**
+ * The `text` of each `hdr10plus` sub-row: what the delivered stream carries and
+ * what the display does with it. The server wrote them; the client only shows them.
+ */
+data class Hdr10PlusTexts(val delivered: String?, val forDisplay: String?) {
+    companion object {
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?): Hdr10PlusTexts? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            return Hdr10PlusTexts(jsonTextAt(obj["delivered"], "text"), jsonTextAt(obj["for_display"], "text"))
+        }
+    }
+}
+
 /** A Dolby Vision enhancement the server can name; its wire spelling is [name]. */
 enum class EnhancementBadge { FEL, RPU, DYN }
 
@@ -896,6 +963,57 @@ data class ProcessingSkip(val generation: String, val reason: String) {
         }
     }
 }
+
+/**
+ * The control response's `enhancement_status` (docs/API.md §10): the stage of
+ * a pending optional upgrade, for the player's one chip and its timeline.
+ * Current generation only; a stage this client cannot render is dropped.
+ */
+data class EnhancementStatus(
+    val generation: String,
+    /** `first_frame` · `qualifying` · `preparing` · `declined`. */
+    val stage: String,
+    val reason: String?,
+    val reasonCode: String?,
+    val blocking: EnhancementBlocking?,
+) {
+    /** The word the chip carries, or null once the stage is not pending. */
+    val chipWord: String?
+        get() = when (stage) {
+            "first_frame" -> "starting"
+            "qualifying" -> "qualifying"
+            "preparing" -> "preparing"
+            else -> null
+        }
+
+    companion object {
+        val STAGES = listOf("first_frame", "qualifying", "preparing", "declined")
+
+        fun fromJson(value: kotlinx.serialization.json.JsonElement?, generation: String?): EnhancementStatus? {
+            val obj = value as? kotlinx.serialization.json.JsonObject ?: return null
+            fun text(o: kotlinx.serialization.json.JsonObject, key: String) =
+                (o[key] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            val own = text(obj, "generation")?.takeIf { it.isNotEmpty() } ?: return null
+            if (generation.isNullOrEmpty() || own != generation) return null
+            val stage = text(obj, "stage")?.takeIf { it in STAGES } ?: return null
+            val reasonRaw = obj["reason"]
+            val reason = if (reasonRaw == null || reasonRaw is kotlinx.serialization.json.JsonNull) null else {
+                text(obj, "reason")?.takeIf { r ->
+                    r.isNotBlank() && r.codePointCount(0, r.length) <= 512
+                } ?: return null
+            }
+            val blockingObj = obj["blocking"] as? kotlinx.serialization.json.JsonObject
+            val type = blockingObj?.let { text(it, "type") }
+            val blocking = if (blockingObj != null && type in setOf("job", "slot_trial", "awaiting_first_frame")) {
+                EnhancementBlocking(type!!, text(blockingObj, "kind"), text(blockingObj, "job_id"))
+            } else null
+            return EnhancementStatus(own, stage, reason, text(obj, "reason_code"), blocking)
+        }
+    }
+}
+
+/** What a pending upgrade waits on: a `job` (the title scan), a `slot_trial` or the first frame. */
+data class EnhancementBlocking(val type: String, val kind: String?, val jobId: String?)
 
 /**
  * The HLS create response's `enhancement`: what Dolby Vision enhancement the
@@ -997,6 +1115,8 @@ data class HlsStart(
      * so a malformed or newer shape can never fail the whole create response.
      */
     val enhancement: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
+    val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,

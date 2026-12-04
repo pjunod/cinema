@@ -2,7 +2,7 @@
 //! publication, digest-addressed tables and their seven-day retention, the
 //! durable terminal outcome of an identity, the generation rebind, the
 //! Developer card's counts, and the versioned M7 reopen those fits feed.
-use super::{for_each_backend, seed_file};
+use super::{for_each_backend, for_each_fresh_backend, seed_file};
 use plurx_core::{
     domain::{DolbyVisionFacts, MediaFile, ProbeResult},
     scan::dv_title::{DvTitleStats, TitleConstant},
@@ -328,6 +328,59 @@ async fn by_digest(store: &Arc<dyn Store>, file: i64, digest: &str) -> Option<Re
         .dv_refit_curves_by_digest(file, digest)
         .await
         .expect("curves by digest")
+}
+
+#[tokio::test]
+async fn admin_refit_priority_selects_a_queued_fit_without_changing_its_priority() {
+    for_each_fresh_backend(|store, backend| async move {
+        let file = title(&store, "refit-admin-queue", true).await;
+        let helper = helper();
+        let demand = demand(&store, file.id, &helper).await.expect("F+ demand");
+        let timestamp = now();
+        let key = identity(file.id, &helper);
+        let outcome = store
+            .enqueue_job(EnqueueJob {
+                id: uuid::Uuid::new_v4().to_string(),
+                payload: payload(&demand, &helper),
+                priority: 0,
+                not_before_ms: timestamp,
+                now_ms: timestamp,
+                request: request("dv-refit", key.trim_start_matches("dv-refit:").into()),
+                dedupe_key: key,
+            })
+            .await
+            .expect("queue F+ work");
+        let EnqueueOutcome::Accepted { job_id, .. } = outcome else {
+            panic!("{backend}: expected a new fit, got {outcome:?}");
+        };
+        assert!(store
+            .prioritize_enhancement_job(&job_id, timestamp)
+            .await
+            .expect("prioritize"));
+        let jobs = store
+            .prioritized_enhancement_jobs("refit-node", "", timestamp)
+            .await
+            .expect("priority page");
+        assert_eq!(
+            jobs,
+            vec![PrioritizedEnhancementJob {
+                id: job_id.clone(),
+                file_id: file.id,
+                kind: JobKind::DvRefit
+            }]
+        );
+        let active = claim(&store, &job_id, JobKind::DvRefit).await;
+        assert_eq!(
+            active.priority, 0,
+            "{backend}: running priority is independent"
+        );
+        assert!(store
+            .prioritized_enhancement_jobs("refit-node", "", timestamp)
+            .await
+            .expect("priority page")
+            .is_empty());
+    })
+    .await;
 }
 
 #[tokio::test]

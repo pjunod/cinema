@@ -109,7 +109,7 @@ assert.throws(()=>shape.domShape({...shell,html:shell.html.replace('id="pbplay"'
         for retained in ("asset-load.test.js", "player-typedef.test.js", "web-hls-startup-browser-check",
                          "subtitle-readiness-browser-check", "player-input-contract.test.js", "player-dom.test.js"):
             self.assertIn(retained, full)
-        workflow = (ROOT / ".github/workflows/effort-ci.yml").read_text()
+        workflow = (ROOT / ".forgejo/workflows/effort-ci.yml").read_text()
         lane = workflow.split("  web_static:\n", 1)[1].split("  apple_compile:\n", 1)[0]
         self.assertIn("run: make effort-web-static-check", lane)
         self.assertNotIn("playwright", lane.lower())

@@ -513,6 +513,7 @@ pub(super) fn fixed_planning_request(
         cache: Arc::clone(&manager.decode_facts),
         catalog,
         selected_stream: crate::decode_facts::ProbeStreamSelection::LegacyVideoOrdinal(0),
+        purpose: plurx_core::process::fixed_probe::AdmittedProbePurpose::Decoder,
         work: plurx_core::process::ChildWork::realtime("adaptive fixed planning probe"),
         ffmpeg_program: crate::ffmpeg::ffmpeg_bin(),
         application_metadata_bytes,

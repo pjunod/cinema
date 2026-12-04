@@ -503,6 +503,21 @@ impl<'a> PublicationStore<'a> {
         .await
     }
 
+    pub async fn replace_tmdb_match(
+        &self,
+        change: &super::TmdbMatchChange,
+    ) -> Result<bool, StoreError> {
+        let change = change.clone();
+        self.fenced_call(move |lease, replacement| {
+            Box::pin(async move {
+                self.store
+                    .replace_tmdb_match_fenced(&change, &lease, &replacement)
+                    .await
+            })
+        })
+        .await
+    }
+
     pub async fn apply_series_tmdb_hint(
         &self,
         library_id: i64,

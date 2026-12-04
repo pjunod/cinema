@@ -1,0 +1,7 @@
+[[fixes]]
+id = "apple.prepared-fel-auto-settlement"
+commits = ["d34389695fbaaf08054c1487f651c38ad9cea9f4"]
+source = "clients/apple/Sources/PlayerControllerSupport.swift"
+source_anchor = "desired?.id == transition.predecessorCandidateId ? nil : desired"
+test = "clients/apple/Tests/AutoPreparedCandidateBindingTests.swift"
+test_anchor = "func testCommittedProcessingAsksForTheInstalledSuccessorAndPreservesNewerIntent()"

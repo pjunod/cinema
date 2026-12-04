@@ -218,10 +218,6 @@ impl RenditionDir {
             }),
         }
     }
-    pub(crate) fn is_finite(&self) -> bool {
-        self.writes.finite.is_some()
-    }
-
     /// A serving view over a retained S that the retained registry owns. Its
     /// rendition never retires that output; dropping the view only releases
     /// the borrowed application alias.

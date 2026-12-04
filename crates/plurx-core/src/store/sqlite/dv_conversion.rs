@@ -1813,6 +1813,9 @@ mod tests {
             "ALTER TABLE offline_packages ADD COLUMN subtitle_cache_identity",
             // v150 repairs rolling AI settings. The shared rewind removes its bridge.
             "The checked legacy settings bridge is installed by apply_migration_step",
+            // v151 adds the Prepare column and its index to the title demand
+            // table. The guarded title rewind removes the entire v4 extension.
+            "ADD COLUMN prepare_until_ms",
         ];
 
         assert!(

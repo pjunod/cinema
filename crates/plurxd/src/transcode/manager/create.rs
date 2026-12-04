@@ -22,28 +22,22 @@ struct SourceProcessedInput<'a> {
     authority: Arc<crate::transcode::source_actor::SourceProducerAuthority>,
 }
 
-fn native_fel_transport(req: &SessionRequest) -> bool {
-    cfg!(target_os = "linux")
-        && req.transport.as_deref() == Some("native")
-        && req.automatic
-        && req
-            .candidate_context
-            .as_deref()
-            .and_then(|context| context.canonical_caps.as_ref())
-            .and_then(|caps| caps.hls_hevc_sample_entries.as_ref())
-            .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
-}
-
 #[cfg(target_os = "linux")]
 fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
-    req.start_seconds == 0.0 && may_start_native_fel(req)
+    req.start_seconds == 0.0
+        && req
+            .audio_delivery
+            .as_ref()
+            .and_then(crate::copyseg::native_fel_eac3_channels)
+            .is_none()
+        && may_start_native_fel(req)
 }
 
 #[cfg(target_os = "linux")]
 fn may_start_native_fel(req: &SessionRequest) -> bool {
     use plurx_core::playback::{audio::AudioAction, candidate::CandidateRoute};
 
-    native_fel_transport(req)
+    req.native_fel_split_requested()
         && req.presentation == Presentation::Vod
         && !req.vod_only
         && !req.passive_vod
@@ -58,10 +52,16 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
         && req.dv_processing_destination.is_none()
         && matches!(
             req.kind,
-            SessionKind::Copy { aac: true, preserve_dolby_vision: true, convert_dolby_vision: true, dual_layer_as_copied: false }
+            SessionKind::Copy {
+                aac: true,
+                preserve_dolby_vision: true,
+                convert_dolby_vision: true,
+                dual_layer_as_copied: false
+            }
         )
         && req.audio_delivery.as_ref().is_none_or(|delivery| {
             matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
+                || crate::copyseg::native_fel_eac3_channels(delivery).is_some()
         })
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()
@@ -1525,37 +1525,61 @@ impl TranscodeManager {
                 convert_dolby_vision,
                 dual_layer_as_copied,
             } => {
-                self.start_copy_with_audio_offset(
-                    req.file_id,
-                    req.start_seconds,
-                    audio_index,
-                    req.audio_offset_ms,
-                    CopySessionOptions {
-                        convert_dolby_vision,
-                        transcode_audio: aac,
-                        preserve_dolby_vision,
-                        dual_layer_as_copied,
-                    },
-                    user_name,
-                    supersession_user,
-                    recovery,
-                    replacement_deadline,
-                    takeover,
-                    &req.playback_id,
-                    req.automatic,
-                    req.audio_delivery.as_ref(),
-                    req.retain_output,
-                    req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
-                    native_fel_transport(req)
+                let hdr10plus_generated = crate::hdr10plus_copy_serving::wants_generated(req);
+                let open_copy = |allow_native_fel, #[cfg(target_os = "linux")] prepared| {
+                    self.start_copy_with_audio_offset(
+                        req.file_id,
+                        req.start_seconds,
+                        audio_index,
+                        req.audio_offset_ms,
+                        CopySessionOptions {
+                            convert_dolby_vision,
+                            transcode_audio: aac,
+                            preserve_dolby_vision,
+                            dual_layer_as_copied,
+                            hdr10plus_generated,
+                        },
+                        user_name,
+                        supersession_user,
+                        recovery,
+                        replacement_deadline,
+                        takeover.clone(),
+                        &req.playback_id,
+                        req.automatic,
+                        req.audio_delivery.as_ref(),
+                        req.retain_output,
+                        req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
+                        allow_native_fel,
+                        req.split_audio,
+                        req.rolling_hls_layout.as_ref(),
+                        plan,
+                        #[cfg(target_os = "linux")]
+                        prepared,
+                    )
+                };
+                let started = open_copy(
+                    cfg!(target_os = "linux")
+                        && req.native_fel_split_requested()
                         && (initial_native_fel
                             || (req.start_seconds == 0.0 && replacement_deadline.is_none())),
-                    req.split_audio,
-                    req.rolling_hls_layout.as_ref(),
-                    plan,
                     #[cfg(target_os = "linux")]
                     prepared_native_fel,
                 )
-                .await
+                .await;
+                #[cfg(target_os = "linux")]
+                let started = match started {
+                    Err(error)
+                        if vod_refusal(&error).is_some_and(|(code, _)| {
+                            code == super::manager_start::NATIVE_CRA_RESUME_RETRY_MUXED
+                        }) =>
+                    {
+                        tracing::info!(target: "plurxd::transcode", file_id = req.file_id,
+                            %error, "settled unissued CRA Resume; starting a fresh ordinary mux");
+                        open_copy(false, None).await
+                    }
+                    other => other,
+                };
+                started
             }
         }?;
         let session = self.sessions.lock().await.get(&started.session_id).cloned();
@@ -3003,6 +3027,22 @@ impl TranscodeManager {
                 caps.display.as_ref(),
                 planning.probe_json.as_deref(),
             ));
+            // One line per processed (enhanced HDR10 or SDR) start, for the
+            // unknown-peak count the HDR10+ generation question (backlog D08)
+            // is decided from: which client, and whether its display reported
+            // a peak this server can target. `peak_nits` is the HDR10 target
+            // bucket, or `unknown`. Grep the target to count.
+            tracing::info!(
+                target: "plurxd::enhanced_hdr10_peak",
+                client = caps.client.as_ref().map_or("unknown", |client| client.kind.as_str()),
+                peak_nits = caps
+                    .display
+                    .as_ref()
+                    .and_then(|display| display.hdr10_target_bucket())
+                    .map_or_else(|| "unknown".to_owned(), |bucket| bucket.to_string()),
+                destination = ?destination,
+                "processed delivery display peak"
+            );
             if destination == DvDestination::Sdr
                 && !display_target.is_some_and(|target| target.is_sdr())
             {
@@ -4542,13 +4582,55 @@ impl TranscodeManager {
             if copy_attempt && retained.4.is_none() { return Ok(None); }
             retained
         };
+        let hdr10plus = crate::vodencode::carries_hdr10plus(
+            file,
+            &options,
+            &dv_processing,
+            shared_audio.is_some(),
+        )
+        .then(Arc::default);
+        // Generated HDR10+ only where nothing is carried, and only from a
+        // completed scan of this exact file.
+        let display_peak_known = crate::hdr10plus_copy_serving::display_peak_known(
+            req.candidate_context
+                .as_ref()
+                .and_then(|context| context.canonical_caps.as_ref()),
+        );
+        let hdr10plus_generated = if hdr10plus.is_none()
+            && crate::vodencode::generates_hdr10plus(
+                file,
+                &options,
+                &dv_processing,
+                shared_audio.is_some(),
+                display_peak_known,
+            ) {
+            self.store
+                .hdr10plus_generation(
+                    file.id,
+                    plurx_core::transcode::hdr10plus_scan::HDR10PLUS_GENERATION_VERSION,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(target: "plurxd::transcode", %error, file_id = file.id, "reading the generated HDR10+ scan");
+                    None
+                })
+                .filter(|generation| !generation.shots.is_empty())
+                .map(Arc::new)
+        } else {
+            None
+        };
+        let hdr10plus = hdr10plus.or_else(|| hdr10plus_generated.as_ref().map(|_| Arc::default()));
         let mut encoding = crate::vodencode::Encoding {
+            hdr10plus,
+            hdr10plus_generated,
             #[cfg(target_os = "linux")]
             planning_metadata: None,
             #[cfg(target_os = "linux")]
             placement_request_digest: None,
             source_clock,
             shared_audio,
+            #[cfg(unix)]
+            prepared_truehd: None,
             source_object_version,
             dv_processing,
             #[cfg(target_os = "linux")]
@@ -4735,10 +4817,26 @@ impl TranscodeManager {
         // its source proof would exceed the memory allowance.
         let mut remaining_proof_bytes = 64_usize * 1024 * 1024;
         let mut soundtracks = Vec::with_capacity(requests.len());
+        let defer_capacity_check = matches!(
+            req.vod_copy_layout,
+            Some(VodCopyLayout::PendingV1 | VodCopyLayout::SplitV1 { .. })
+        );
         for batch in requests.chunks(4) {
             let mut preparations = Vec::with_capacity(batch.len());
             for audio in batch {
-                preparations.push(Box::pin(self.prepare_vod_encoding(audio, file)));
+                // The finalized video plan can replace this provisional AAC
+                // recipe with a prepared source copy. Check encoder capacity
+                // when the assembled split group admits its encoded roles.
+                preparations.push(Box::pin(async {
+                    if defer_capacity_check {
+                        self.prepare_vod_encoding_with_source(
+                            audio, file, None, None, None, None, None,
+                        )
+                        .await
+                    } else {
+                        self.prepare_vod_encoding(audio, file).await
+                    }
+                }));
             }
             let outcomes = futures_util::future::join_all(preparations).await;
             for (request, outcome) in batch.iter().zip(outcomes) {
@@ -4916,6 +5014,7 @@ impl TranscodeManager {
                         Some(&executable.digest),
                         Some(&engine.digest),
                         raster,
+                        req.audio_delivery.as_ref(),
                     );
                     if !source.unchanged().await {
                         return Err(vod_refusal_error(
@@ -5552,7 +5651,22 @@ impl TranscodeManager {
                 response_facts.as_ref().map(|facts| &facts.response_owner),
             );
         }
+        let generated_copy = response_facts
+            .as_ref()
+            .is_some_and(|facts| facts.hdr10plus_generated_copy);
+        let hdr10plus_carried = generated_copy
+            || response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoding.as_ref())
+                .is_some_and(|encoding| encoding.hdr10plus.is_some());
+        let hdr10plus_generated = generated_copy
+            || response_facts
+                .as_ref()
+                .and_then(|facts| facts.encoding.as_ref())
+                .is_some_and(|encoding| encoding.hdr10plus_generated.is_some());
         Ok(StartInfo {
+            hdr10plus_carried,
+            hdr10plus_generated,
             vod_copy_layout: start.vod_copy_layout,
             rolling_hls_layout: None,
             processed_dv_profile,
@@ -6053,6 +6167,25 @@ impl TranscodeManager {
             .is_ok_and(|sealed| sealed);
         trace_prepared_capture(&seal, None, ready);
         ready
+    }
+
+    /// Probe local VOD bytes after prime and before publishing the reservation.
+    pub(crate) async fn prepared_vod_interval_is_ready(
+        &self,
+        preparation: &plurx_core::domain::MediaSessionPreparation,
+        interval_ms: std::ops::Range<i64>,
+    ) -> bool {
+        let Some(facts) = self.vod.hls_facts(&preparation.session_id).await else {
+            return false;
+        };
+        self.vod
+            .prepared_interval_is_ready(
+                &preparation.session_id,
+                &facts.response_owner,
+                &preparation.incarnation_id,
+                interval_ms,
+            )
+            .await
     }
 
     /// No public metadata can mint this proof: the exact private output must
@@ -7383,6 +7516,12 @@ impl TranscodeManager {
             // copy stays a copy, at the rung the viewer was already watching.
             kind
         };
+
+        // HTTP reconciliation ran while this was still a copy. A rolling
+        // encode must resolve its own audio from the ordinary client claim.
+        if matches!(normalized.kind, SessionKind::Transcode { .. }) {
+            normalized.discard_muxed_audio();
+        }
 
         if normalized
             .vod_copy_layout

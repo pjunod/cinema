@@ -1,6 +1,268 @@
 version = 1
 enforce_after = "e8a910f"
 
+[[fixes]]
+id = "android.optional-fel-retry-runway"
+commits = ["f5eb17be9a1e47a970da0513b1635f9d45d87681"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
+source_anchor = "!successorIsBuffered(bufferedThroughForRetryMs, retryTarget)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
+test_anchor = "fun optionalEnhancementKeepsItsParkUntilTheRetryHasLoadedRunway()"
+
+[[fixes]]
+id = "android.split-audio-prepared-attachment"
+commits = ["6f3e2c883f8c1cf0fff5b4218e50d8e59e94c37c"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "confirmSplitAudio(successor.currentTracks)"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/PreparedSwitchMeasurementTest.kt"
+test_anchor = "fun preparedPlayerSwapsRefreshConfirmedAudioFromTheNewAttachment()"
+
+[[fixes]]
+id = "apple.hdr10plus-prepared-rollback"
+commits = ["b3ab4ec01f18eea4c171a241fd3207d0182d1272"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "hdr10PlusRows = incumbentState.hdr10PlusRows"
+test = "clients/apple/Tests/PreparedCommitRendezvousTests.swift"
+test_anchor = "restore the incumbent HDR10+ row before observing the restored session"
+
+[[fixes]]
+id = "apple.split-audio-attempt-fences"
+commits = ["cef8ddf0de4da24901794c85b5dc9f6c75654c04"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "attemptStillCurrent(attempt, fence: .audioReopenAfterControl)"
+test = "clients/apple/Tests/AttemptScopesTests.swift"
+test_anchor = "func testEveryMigratedFenceRefusesAContinuationFromThePreviousTitle()"
+
+[[fixes]]
+id = "android.split-audio-startup-track-readiness"
+commits = ["c7587b5c578024a0c1ed35b98b63503ad817be6a"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/Controller.kt"
+source_anchor = "val options = splitAudioOptions() ?: return"
+test = "clients/android/app/src/test/java/tv/plurx/app/player/SplitHlsAudioTest.kt"
+test_anchor = "fun sourceOrdinalsFollowStableIdsFromTheActualMedia3Manifest()"
+
+# The item window's Picture row read `picture` from /decision, which shared
+# libraries refused and which ran Play's probes on item open; it now asks its
+# own read-only route, and a null answer hides the row.
+[[fixes]]
+id = "android.picture-row-own-route"
+commits = ["f8396b1f94601a2d7840d582f13bc08573317d21"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AppViewModel.kt"
+source_anchor = "suspend fun picture(fileId: Long): Picture? ="
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun aFileWithoutVideoAnswersANullPictureAndPrepareRefusalsKeepTheirSentence()"
+
+[[fixes]]
+id = "apple.picture-row-own-route"
+commits = ["78ce5f5be3fd33ea37e67167696401225af139b1"]
+source = "clients/apple/Sources/PlurxAPI.swift"
+source_anchor = "func picture(fileId: Int, caps: DeviceCaps) async throws -> PictureOutlook? {"
+test = "clients/apple/Tests/EnhancementVisibilityTests.swift"
+test_anchor = "func testPictureHidesWhenNullAndNeverFailsTheResponse() throws {"
+
+# The player screen held the View job sheet's job id as a nullable String,
+# the shape the playback surface fence reserves for screen-held fault text.
+[[fixes]]
+id = "android.enhancement-job-sheet-typed-ref"
+commits = ["bd9a9a81cf9880c64984c6c3ba8dba34a77e375e"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/PlayerScreen.kt"
+source_anchor = "var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }"
+test = "tests/operations/test_playback_surface_fence.py"
+test_anchor = "def test_the_android_player_carries_no_pre_contract_surface_write"
+
+# Queued enhancement jobs expose Prioritize only through the admin job view.
+# The landing description carries the Android and Apple regression tests.
+[[fixes]]
+id = "android.enhancement-work-prioritize"
+commits = ["d932fc9eda45e920eb6d8b39da7080dfb3cef932"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/components/EnhancementWorkSheet.kt"
+source_anchor = "if (shown.admin?.prioritizable == true)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun enhancementWorkDecodesTheViewerSafeJobRead()"
+
+[[fixes]]
+id = "linux-player.cinema-companion-attachment-oidc"
+commits = ["64057ff0c6b9d2ca51620b555cd121c1ad5fd225"]
+source = "clients/linux-player/packaging/attach-apt-release.py"
+source_anchor = "def oidc_attachment_reader(opener, origin):"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_companion_oidc_reads_only_scoped_attachments(self):"
+
+[[fixes]]
+id = "linux-player.cinema-companion-attachment-uuid"
+commits = ["abc7cfc27ada93e63ebb348529a34477c70095b7"]
+source = "clients/linux-player/packaging/attach-apt-release.py"
+source_anchor = "def companion_assets(records, origin):"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_companion_assets_use_scoped_attachment_ids(self):"
+
+[[fixes]]
+id = "linux-player.cinema-default-jellyfin"
+commits = ["bf5fcac7"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "version = _probe_version(JELLYFIN_BINARY)"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_cinema_jellyfin_wrapper_wins_over_system_mpv(self):"
+
+[[fixes]]
+id = "linux-player.cinema-incompatible-wrapper-fallback"
+commits = ["c8be2dff"]
+source = "clients/linux-player/plurx_player/mpv.py"
+source_anchor = "if version is not None:"
+test = "clients/linux-player/tests/test_packaging.py"
+test_anchor = "def test_implicit_incompatible_companion_falls_back_but_explicit_path_stays_strict(self):"
+
+[[fixes]]
+id = "sharing.verified-poster-reuse"
+commits = ["35e6b394e3a8d9473ceb6ec6b6e195853bcfdf05"]
+source = "clients/apple/Sources/SharedArtwork.swift"
+source_anchor = "SharedPosterCache.shared.image(for: cacheKey)"
+test = "clients/apple/Tests/SharedArtworkTests.swift"
+test_anchor = "func testVerifiedPosterSurvivesLocatorRotationAndIsScopedToAccount()"
+
+[[fixes]]
+id = "sharing.poster-revision-same-second-replacement"
+commits = ["56371711552bbb9d6c9414c3b80a750ea3804f5c"]
+source = "crates/plurx-core/src/sharing_catalogue_details.rs"
+source_anchor = "pub fn poster_revision(&self, updated_at: i64, filename: &str) -> String"
+test = "crates/plurx-core/src/sharing_catalogue_details.rs"
+test_anchor = "fn sharing_poster_revision_changes_for_same_second_replacements()"
+
+# HDR10+ titles' Playback info never said whether the dynamic metadata
+# reached the stream or the display (E-3EDECE2CA6 AC-9).
+[[fixes]]
+id = "web.hdr10plus-metadata-row"
+commits = ["d43b9bc9bbe7cb77f4719d8766869d2624317db0"]
+source = "crates/plurxd/src/web/detail/dynamic-range.js"
+source_anchor = "function playerHdr10PlusRow(p){"
+test = "tests/web/hdr10plus-row.test.js"
+test_anchor = "test('an HDR10+ title shows its row with the contract sub-row labels'"
+
+[[fixes]]
+id = "native-hls.prepared-saved-subtitle-identity"
+commits = ["59ff057e96effc9b18f758b35b91df066ad9aa9b"]
+source = "crates/plurxd/src/http/hls/playlist.rs"
+source_anchor = "async fn prepared_master_playlist_response_local_before("
+test = "crates/plurxd/src/http/hls/tests/chunk_03.rs"
+test_anchor = "async fn prepared_subtitle_master_preserves_stored_selection_and_acquisition()"
+
+[[fixes]]
+id = "apple.saved-subtitle-handoff-retry"
+commits = ["8ead04691882fe4d3b8d3956d287688d2aa72776"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func useStoredAISubtitle("
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testRejectedSavedMasterKeepsIncumbentAndTerminalViewerRestoresAirPlay()"
+
+[[fixes]]
+id = "android.saved-subtitle-handoff-track-identity"
+commits = ["1449495e97dc2bc898c467325395f2b7dd091cca"]
+source = "clients/android/app/src/main/java/tv/plurx/app/player/NativeSubtitleRetry.kt"
+source_anchor = "fun HlsMultivariantPlaylist.storedSubtitleFormatId("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/AISubtitlePlaybackTest.kt"
+test_anchor = "fun media3ResolvesOnlyTheAdvertisedStoredRenditionInReorderedTextGroups()"
+
+[[fixes]]
+id = "apple.saved-subtitle-refresh-admitted-display"
+commits = ["90d521100d1abbdfba11ae3573443434373faca1"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "Caps.PresentationContext.$admittedDisplay.withValue(decisionCaps?.display)"
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "Refreshing the stored subtitle must retain the display peak of the playing title"
+
+[[fixes]]
+id = "android.pending-item-captions-preserve-viewer-selection"
+commits = ["486f51079e2caa96e57e0f4b1e59cdbafbb041df"]
+source = "clients/android/app/src/main/java/tv/plurx/app/ui/AISubtitleItemSection.kt"
+source_anchor = "fun AISubtitleItemSection("
+test = "clients/android/app/src/test/java/tv/plurx/app/player/TrackSelectionTest.kt"
+test_anchor = "fun onlyAnExplicitUnchangedItemRequestCanSelectCompletedCaptions()"
+
+[[fixes]]
+id = "apple.saved-subtitle-fresh-session-proof"
+commits = ["83966810e24a711413a1455a4e526b28c01c0aae"]
+source = "clients/apple/Sources/PlayerController.swift"
+source_anchor = "private func itemProvesStoredRendition("
+test = "clients/apple/Tests/ProgressiveCaptionTests.swift"
+test_anchor = "func testSavedHandoffRetainsLiveViewerWhenFreshMasterReusesNameForDifferentStoredID()"
+
+[[fixes]]
+id = "web.ai-subtitles-stored-track-identity"
+commits = ["7e17fbf565c392c7777378cec800fed393880268"]
+source = "crates/plurxd/src/web/player/ai-subtitles.js"
+source_anchor = "async function aiCaptionUseStored"
+test = "tests/web/ai-subtitles.test.js"
+test_anchor = "AI completion selects the stable track after subtitle indices move"
+
+[[fixes]]
+id = "web.ai-subtitles-item-language"
+commits = ["b2759a0f38a7c49ba4bf52f37efeb2647bbdbfea"]
+source = "crates/plurxd/src/web/player/ai-subtitles.js"
+source_anchor = "function aiCaptionItemMarkup"
+test = "tests/web/ai-subtitles.test.js"
+test_anchor = "item subtitle actions follow the account's chosen language"
+
+[[fixes]]
+id = "android.ai-subtitle-start-wire-target"
+commits = ["3699a9481aa28b144c94ee08cb447155a912240f"]
+source = "clients/android/app/src/main/java/tv/plurx/app/data/AISubtitleModels.kt"
+source_anchor = "val target: String,"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/ModelContractTest.kt"
+test_anchor = "fun aiSubtitleStartEncodesTheRequiredEnglishTarget()"
+
+# Playback decisions use the peak from the AppModel's injected settings store.
+[[fixes]]
+id = "apple.hdr-display-peak"
+commits = ["65253f480cab077da7fbcb100a82b49852d02f03"]
+source = "clients/apple/Sources/AppModel.swift"
+source_anchor = "let snapshot = initialCapabilities ?? Caps.snapshot(displayPeak: hdrDisplayPeak)"
+test = "clients/apple/Tests/AppleClientTests.swift"
+test_anchor = "func testPlaybackDecisionSendsThePeakOfTheInjectedSettings()"
+
+# The EL pill waited for the server's whole-title scan to say FEL or MEL;
+# it now follows the renderer's per-frame NLQ level from mpv +rogdv5.8.
+[[fixes]]
+id = "linux-player.cinema-el-pill-renderer-kind"
+commits = ["074f2e03da2634eed011cbb0a28ae1ddf5527c5e"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local function renderer_el_kind(view)"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "an unscanned title with an active NLQ says FEL"
+
+# Review follow-up: the server's own FEL claim is its side of the
+# cross-check, never a second pill next to the renderer's name.
+[[fixes]]
+id = "linux-player.cinema-el-pill-server-fel-claim"
+commits = ["30285cea20723e56180e1c2d7cb260ce2836d322"]
+source = "clients/linux-player/plurx_player/scripts/cinema.lua"
+source_anchor = "local function server_el_kind(view)"
+test = "clients/linux-player/tests/test_cinema.lua"
+test_anchor = "a server FEL claim against a renderer MEL is marked"
+
+[[fixes]]
+id = "linux-player.cinema-route-policy-retry"
+commits = ["d863e2524510dd1fd6ad2be5fae5aeadae99094f"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def apply_audio_route(self, route):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_audio_policy_retries_after_ipc_failure(self):"
+
+[[fixes]]
+id = "linux-player.cinema-route-keeps-decoder-claims"
+commits = ["0d8aa95239060bed65e40d77530ec7fbf3089fca"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def follow_audio_route(self):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_mpv_follows_the_receiver_without_claiming_passthrough(self):"
+
+[[fixes]]
+id = "linux-player.cinema-route-keeps-playing-track"
+commits = ["71384ba962f685649e4c908a832c2044a3f721ec"]
+source = "clients/linux-player/plurx_player/playback.py"
+source_anchor = "def follow_audio_route(self):"
+test = "clients/linux-player/tests/test_audio_route.py"
+test_anchor = "def test_hls_follows_output_without_reselecting_audio_or_recreating_session(self):"
+
 # The iOS version picker was a menu, which renders only a row's first line,
 # so each version's Dolby Vision line never appeared on iPhone and iPad.
 [[fixes]]
@@ -1876,7 +2138,7 @@ test_anchor = "testNoFailureIsBothAMediaVerdictAndANodeFault"
 [[fixes]]
 id = "android.ci-tv-focus-profile"
 commits = ["970511da"]
-source = ".github/workflows/ci.yml"
+source = ".forgejo/workflows/ci.yml"
 source_anchor = "target: android-tv"
 test = "tests/operations/test_contracts.py"
 test_anchor = "test_ci_caches_are_keyed_to_what_they_cache"
@@ -6986,7 +7248,7 @@ test_anchor = "testMissingMalformedAndOutOfIntervalCadenceCannotAuthorizeHandoff
 id = "apple.acceptance-launch-bearer"
 commits = ["6490e456ed692845c3ea68d33ddff70247466c3b"]
 source = "clients/apple/Sources/SettingsStore.swift"
-source_anchor = "func acceptanceBootstrapToken(active: Bool, argumentDomain: [String: Any]? = nil) -> String? {"
+source_anchor = "func acceptanceBootstrapCredentials("
 test = "clients/apple/Tests/AcceptanceBootstrapTests.swift"
 test_anchor = "testAcceptanceBootstrapUsesArgumentBearerWithoutChangingVault"
 
@@ -8781,7 +9043,7 @@ test_anchor = "fun onlyTheFinitePlayerTunnelsSoASuccessorNeverTakesTheIncumbents
 id = "android.rendezvous-floor-at-successor-origin"
 commits = ["e4cc25697a13d35b9d3d161262c75859b78155a0"]
 source = "clients/android/app/src/main/java/tv/plurx/app/player/PreparedReplacement.kt"
-source_anchor = "val target = maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
+source_anchor = "return maxOf(incumbentFilmMs.coerceAtMost(Long.MAX_VALUE - filmLead) + filmLead, floorFilmMs)"
 test = "clients/android/app/src/test/java/tv/plurx/app/player/RendezvousModelTest.kt"
 test_anchor = "fun aSuccessorStagedAheadIsMetAtItsOwnStart()"
 

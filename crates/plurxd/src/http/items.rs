@@ -2,7 +2,7 @@
 //!
 //! Movie and show items are owned by their provider agent: a hand edit there
 //! would be silently clobbered by the next refresh, so this endpoint refuses
-//! them until the fix-match UI (REQ-META-5) exists. Home libraries have no
+//! them. Movie and TV identities are corrected through Fix Match. Home libraries have no
 //! agent, so the DB is the only truth there and editing is safe by
 //! construction (docs/features/HOMEVIDEO-PLAN.md §2, §8.2).
 
@@ -209,7 +209,11 @@ pub async fn reevaluate_m7(
     if state.store.get_item(id).await?.is_none() {
         return Err(ApiError::NotFound("item"));
     }
-    if state.m7_experiment_dir.is_none() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let m7_configured = state.m7_experiment_dir.is_some();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let m7_configured = false;
+    if !m7_configured {
         return Err(ApiError::Conflict(
             "M7 is not configured on this server".into(),
         ));

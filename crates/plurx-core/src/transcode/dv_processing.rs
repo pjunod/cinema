@@ -2142,6 +2142,91 @@ pub fn dv_processing_preflight(
     Ok(None)
 }
 
+/// What the ordinary delivery and the saved choices make of a processed
+/// upgrade for one device: the inputs of [`processed_destination`].
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessedDestinationInputs<'a> {
+    pub preferences: DvPreferences,
+    /// Settings → Playback: "Dolby Vision display target".
+    pub display_target_enabled: bool,
+    /// The device reports a display that is neither HDR nor Dolby Vision.
+    pub sdr_display: bool,
+    /// The ordinary delivery is a copy that keeps Dolby Vision.
+    pub copy_preserves_dv: bool,
+    /// The ordinary delivery is a copy that rewrites Profile 7 to 8.1.
+    pub copy_converts_dv: bool,
+    pub catalog: &'a DolbyVisionFacts,
+}
+
+/// The processed upgrade the server would attempt after the first frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessedDestination {
+    None,
+    Admitted(DvDestination),
+    /// Everything but its Playback setting admits it; `setting` is that key.
+    Disabled {
+        destination: DvDestination,
+        setting: &'static str,
+    },
+}
+
+/// The one rule for which processed destination a delivery would upgrade
+/// to: the quality catalogue offers it, the create path's trial runs it, and
+/// the item window's Picture row reports it (or the setting that keeps it
+/// off). A copy that keeps native Dolby Vision is already the full picture.
+pub fn processed_destination(inputs: &ProcessedDestinationInputs<'_>) -> ProcessedDestination {
+    use crate::store::keys;
+    let dv = inputs.catalog;
+    let processable = matches!(dv.profile, Some(5 | 7 | 8));
+    let candidate = if inputs.copy_converts_dv {
+        (dv.profile == Some(7) && dv.el_present != Some(false)).then_some(DvDestination::Profile81)
+    } else if inputs.copy_preserves_dv || !processable {
+        None
+    } else if inputs.sdr_display && inputs.display_target_enabled {
+        Some(DvDestination::Sdr)
+    } else {
+        Some(DvDestination::Hdr10)
+    };
+    let Some(destination) = candidate else {
+        return ProcessedDestination::None;
+    };
+    match dv_processing_preflight(
+        DvExistingRoute::Other,
+        true,
+        destination,
+        inputs.preferences,
+        dv,
+    ) {
+        Ok(None) => ProcessedDestination::Admitted(destination),
+        // The setting is named only when switching it on would admit the
+        // destination: preflight checks the preference before the source, so
+        // an unsupported profile or base would otherwise read as fixable.
+        Ok(Some(DvFallbackReason::PreferenceDisabled))
+            if dv_processing_preflight(
+                DvExistingRoute::Other,
+                true,
+                destination,
+                DvPreferences {
+                    hdr_processing: true,
+                    fel_reencode: true,
+                    ..inputs.preferences
+                },
+                dv,
+            ) == Ok(None) =>
+        {
+            ProcessedDestination::Disabled {
+                destination,
+                setting: if destination == DvDestination::Profile81 {
+                    keys::DV_FEL_REENCODE
+                } else {
+                    keys::DV_HDR_PROCESSING
+                },
+            }
+        }
+        Ok(Some(_)) | Err(_) => ProcessedDestination::None,
+    }
+}
+
 pub fn resolve_dv_processing(input: &DvResolutionInput) -> Result<DvSelection, DvContractError> {
     resolve_inner(input, false)
 }

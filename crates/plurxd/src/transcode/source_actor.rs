@@ -352,11 +352,29 @@ pub(crate) enum SourceWorkerError {
     CopyOutputSkew,
     CopyHevcInspectionFailed,
     HevcConfigurationUnsupported,
+    /// The file's own container declaration is one the copy cannot carry,
+    /// named by the copy-head condition that found it
+    /// ([`crate::http::hls::CopyHeadRefusal::condition`]). A rescan reads the
+    /// same bytes, so this is never `RescanRequired`.
+    SourceDeclarationUnsupported(&'static str),
     Capacity,
     Conflict,
     Deadline,
     Unresolved,
     Unsupported,
+}
+
+impl From<&crate::http::hls::CopyHeadRefusal> for SourceWorkerError {
+    /// A refusal class is used only when it is true: `RescanRequired` only
+    /// for a fact the scan never recorded.
+    fn from(refusal: &crate::http::hls::CopyHeadRefusal) -> Self {
+        use crate::http::hls::CopyHeadRefusalClass as Class;
+        match refusal.class() {
+            Class::ScanFactMissing => Self::RescanRequired,
+            Class::SourceDeclaration => Self::SourceDeclarationUnsupported(refusal.condition()),
+            Class::Client => Self::Unsupported,
+        }
+    }
 }
 
 /// Whether a refusal to serve a live Source session can pass on its own.
@@ -3580,8 +3598,16 @@ fn source_native_presentation(
                 preserve_dolby_vision: facts.preserve_dolby_vision,
                 convert_dolby_vision: facts.convert_dolby_vision,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             probe,
+        );
+        let codecs = super::ladder::audio_delivery_hls_codecs(
+            codecs,
+            facts
+                .audio_delivery
+                .as_ref()
+                .filter(|audio| audio.muxed_fmp4_copy_codec().is_some()),
         );
         let context = HlsContext {
             codec_facts: Some(super::response::FrozenHlsCodecFacts::audio(

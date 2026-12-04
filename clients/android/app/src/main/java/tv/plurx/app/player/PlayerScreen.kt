@@ -158,6 +158,7 @@ import tv.plurx.app.ui.FormFactor
 import tv.plurx.app.ui.PlaybackTarget
 import tv.plurx.app.ui.catchingUnlessCancelled
 import tv.plurx.app.ui.currentFormFactor
+import tv.plurx.app.ui.components.EnhancementJobRef
 import tv.plurx.app.ui.components.LoadingBox
 import tv.plurx.app.ui.components.MediaFact
 import tv.plurx.app.ui.components.MediaFactChip
@@ -1739,6 +1740,17 @@ private fun PlayerContent(
             ) { Text(activeMarker.displayLabel, fontWeight = FontWeight.SemiBold) }
         }
 
+        // A job reference, never message text: the sheet reads the job itself.
+        var enhancementJob by remember { mutableStateOf<EnhancementJobRef?>(null) }
+        enhancementJob?.let { job ->
+            tv.plurx.app.ui.components.EnhancementWorkSheet(
+                jobId = job.id,
+                load = vm::enhancementWork,
+                prioritize = vm::prioritizeEnhancementWork,
+                cancel = vm::cancelEnhancementWork,
+                onDismiss = { enhancementJob = null },
+            )
+        }
         if (playbackTransportOnScreen(isInPip, controlsVisible, panel, statsMode, blockingFault != null)) {
             Controls(
                 diagnosticGeneration = controller.diagnosticAuthorizationGeneration,
@@ -1781,6 +1793,8 @@ private fun PlayerContent(
                     toneMapPeakNits = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_nits,
                     toneMapPeakSource = controller.sessionStatus?.takeIf { it.id == controller.currentSessionId }?.tone_map_peak_source,
                 ),
+                enhancementStatus = controller.enhancementStatus,
+                onViewJob = { enhancementJob = EnhancementJobRef(it) },
                 onTransportHeight = { transportHeightPx = it },
                 // The arrow is the `close` control, not the BACK key: `Back`
                 // in `Transport` is `Hide`, so the arrow hid the chrome it was
@@ -2016,6 +2030,9 @@ internal fun Controls(
     initialFocus: PlayerControlId = PlayerControlId.PlayPause,
     focusRequestTicket: Int = 0,
     mediaFacts: List<MediaFact> = emptyList(),
+    /** The pending upgrade's stage; its one chip sits with the facts until active or declined. */
+    enhancementStatus: tv.plurx.app.data.EnhancementStatus? = null,
+    onViewJob: ((String) -> Unit)? = null,
     markerAvailable: Boolean = false,
     focus: PlayerControlFocus? = null,
     lastFocusedControl: PlayerControlId = PlayerControlId.PlayPause,
@@ -2144,12 +2161,13 @@ internal fun Controls(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (mediaFacts.isNotEmpty()) {
+            if (mediaFacts.isNotEmpty() || enhancementStatus != null) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     mediaFacts.forEach { fact -> MediaFactChip(fact) }
+                    enhancementStatus?.let { tv.plurx.app.ui.components.EnhancementPendingChip(it, onViewJob = onViewJob) }
                 }
             }
 
@@ -2448,7 +2466,10 @@ private fun PlayerInfo(
     // show that.
     val surfaceRevision = controller.surfaceRevision
     val surfaceHistory = remember(surfaceRevision) { controller.surfaceHistory }
-    val selectedAudio = player.audioFormat?.let(::audioLabel)
+    val selectedAudio = player.audioFormat?.let { format ->
+        val playing = audioLabel(format)
+        controller.confirmedSplitAudio?.let { "$playing · a$it" } ?: playing
+    }
         ?: plan.audio.firstOrNull { it.index == controller.selectedAudio }?.let(::serverAudioLabel)
         ?: plan.audio.firstOrNull { it.default }?.let(::serverAudioLabel)
     val selectedSubtitle = controller.progressiveCaptions.selected?.let {
@@ -2526,6 +2547,7 @@ private fun PlayerInfo(
                 controller.effectiveProcessingGeneration,
                 controller.deliveredRange,
             ),
+            hdr10plusRow = tv.plurx.app.ui.components.hdr10plusInfoRow(controller.hdr10plus),
             subtitles = selectedSubtitle,
             decoder = videoFormat?.codecs ?: videoFormat?.sampleMimeType,
             stalls = "${controller.playbackStallCount} (${controller.playbackStallCount} supply · 0 decode)",
@@ -2625,6 +2647,8 @@ internal data class PlaybackInfoDetails(
     val enhancement: List<String>? = null,
     /** Server-written Dolby Vision metadata and display target rows; null value hides each. */
     val dvRows: tv.plurx.app.ui.components.DvInfoRows = tv.plurx.app.ui.components.DvInfoRows(),
+    /** Server-written HDR10+ metadata row; null hides it. */
+    val hdr10plusRow: tv.plurx.app.ui.components.DvInfoRow? = null,
     val subtitles: String = "Off",
     val decoder: String? = null,
     val stalls: String? = null,
@@ -2818,6 +2842,8 @@ internal fun playbackInfoRows(
             details.dvRows.metadata?.value, note = details.dvRows.metadata?.note, placement = "notes"),
         InfoRow("display_target", "Display target", "NOW DECODING", DetailsAndDebug,
             details.dvRows.target?.value, note = details.dvRows.target?.note, placement = "notes"),
+        InfoRow("hdr10plus_metadata", "HDR10+ metadata", "NOW DECODING", DetailsAndDebug,
+            details.hdr10plusRow?.value, note = details.hdr10plusRow?.note, placement = "notes"),
         InfoRow("decode_audio", "Stream audio track", "NOW DECODING", StandardAndDebug, details.playingAudio, placement = "notes"),
         InfoRow("frames", "Frames", "NOW DECODING", StandardAndDebug, details.frames, tone = videoHealthTone(details.videoHealth)),
         InfoRow(

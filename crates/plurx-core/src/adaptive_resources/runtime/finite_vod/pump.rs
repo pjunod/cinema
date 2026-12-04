@@ -502,6 +502,9 @@ impl SoftwarePump {
             identity,
             convert_dolby_vision: false,
             dv_refit: None,
+            // An H.264 writer: HDR10+ rides in HEVC, so none is carried.
+            hdr10plus: None,
+            hdr10plus_copy: None,
             retain_hevc_parameter_sets: false,
             start_entry: self.plan.start_entry,
             policy: self.plan.policy,

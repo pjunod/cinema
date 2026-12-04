@@ -37,7 +37,7 @@ only if it still proves an actual bandwidth-driven recovery supported by the
 current VOD contract. Preserve the three existing VOD acceptance cases.
 
 When the product can serve the lower rung, restore this command to the
-film-addressed VOD browser acceptance job in .github/workflows/ci.yml:
+film-addressed VOD browser acceptance job in .forgejo/workflows/ci.yml:
 
 scripts/playback-lab run --suite stall-recovery --browser chrome \
   --chrome "$chrome" --network-profile 8mbps-to-1.5mbps \

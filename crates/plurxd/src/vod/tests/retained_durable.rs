@@ -33,7 +33,7 @@ async fn durable_restore_checks_incoming_tuple_when_healthy_same_key_rendition_i
         Arc::clone(&session.incarnation)
     };
     let mut different = original.clone();
-    different.audio_claim = Some(plurx_core::playback::audio::AudioClaim { decoders: vec!["aac".into()], sinks: vec![] });
+    different.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None, muxed_copy: None, decoders: vec!["aac".into()], sinks: vec![] });
     let refused = serve.try_create(VodRecipeRequest {
         split_soundtracks: Vec::new(),
         admission_priority: crate::admission::Priority::Live, root_admission: None, soundtrack: None, companion: None,
@@ -151,7 +151,7 @@ async fn durable_completion_requires_actual_trailer_and_refuses_mixed_or_repeate
             source_telemetry:false,
         retained_logical: None, measured_candidate: None, file: file.clone(),
         audio_index: None, aac: true, audio_delivery: None, video,
-        source_object_version: None, cluster_cache_key: None, copy_index_init_contract: None, encoding: None,
+        source_object_version: None, cluster_cache_key: None, copy_index_init_contract: None, split_video_index_artifact: None, encoding: None,
     };
     let policy = shipped_policy(index.timescale);
     let plan = plurx_core::segplan::plan_copy(&index, &policy,
@@ -185,12 +185,14 @@ async fn durable_completion_requires_actual_trailer_and_refuses_mixed_or_repeate
     let cut = trailer.expect("real FFmpeg normal trailer");
     let sink = RenditionSink { retirement: tokio_util::sync::CancellationToken::new(), shared: Arc::clone(&serve.shared), rendition: Arc::clone(&rendition), epoch: 0 };
     let outcome = crate::vodgen::run(&output.stdout[..cut], crate::vodgen::Generation {
+        hdr10plus: None,
         plan: rendition.plan.clone(), index: Some(index), landing_clock: None, encoded_audio_anchor: None,
         source_audio: None,
         encoded_frame_ticks: None,
         encoded_video_origin: None,
         identity: identity.clone(), convert_dolby_vision: false,
         dv_refit: None,
+        hdr10plus_copy: None,
         retain_hevc_parameter_sets: false, start_entry: 0, policy,
     }, &sink, "durable-trailer-negative").await;
     assert!(matches!(outcome, Outcome::Ran { .. }), "trailerless EOF is not normal completion: {outcome:?}");

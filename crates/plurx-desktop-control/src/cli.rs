@@ -131,6 +131,9 @@ pub enum BootstrapCommand {
         package: PathBuf,
         #[arg(long)]
         no_start: bool,
+        /// Start the managed daemon after upgrade even if it was stopped.
+        #[arg(long, conflicts_with = "no_start")]
+        start: bool,
         #[arg(long)]
         preflight: bool,
     },
@@ -211,13 +214,16 @@ pub fn control_entry() -> i32 {
         return emit_with_recovery(crate::source_install::run(candidate));
     }
     if let ControlCommand::Bootstrap { command } = &cli.command {
-        let (package, no_start, source, preflight) = match command {
-            BootstrapCommand::Macos { package, no_start } => (package, no_start, false, false),
+        let (package, no_start, start, source, preflight) = match command {
+            BootstrapCommand::Macos { package, no_start } => {
+                (package, no_start, false, false, false)
+            }
             BootstrapCommand::MacosSource {
                 package,
                 no_start,
+                start,
                 preflight,
-            } => (package, no_start, true, *preflight),
+            } => (package, no_start, *start, true, *preflight),
         };
         if cli.installation.is_some() {
             return emit(Err(Error::new(
@@ -236,7 +242,7 @@ pub fn control_entry() -> i32 {
             }));
         }
         let installed = if source {
-            native::bootstrap_source_package(package, *no_start)
+            native::bootstrap_source_package(package, *no_start, start)
         } else {
             native::bootstrap_package(package, *no_start)
         };
@@ -527,13 +533,38 @@ fn recovery_hint() -> Option<String> {
     let root = installation.state_dir().ok()?;
     let transactions = root.child("transactions", false).ok()?;
     let journal = transaction::read_active(&root, &transactions).ok()??;
-    if journal.terminal() || journal.installation_id != installation.installation_id {
+    if journal.installation_id != installation.installation_id || journal.terminal() {
         return None;
     }
-    Some(recovery_command(
-        &installation.paths.state.join("plurx-recovery"),
-        &journal.transaction_id,
+    if !supports_native_recovery(&installation, &journal) {
+        return Some(format!(
+            "Transaction {} at {:?} requires manual inspection before the upgrade can continue.",
+            journal.transaction_id, journal.phase
+        ));
+    }
+    Some(format!(
+        "Recovery command:\n{}",
+        recovery_command(
+            &installation.paths.state.join("plurx-recovery"),
+            &journal.transaction_id,
+        )
     ))
+}
+
+fn supports_native_recovery(
+    installation: &InstallationV1,
+    journal: &transaction::JournalV1,
+) -> bool {
+    use transaction::Phase;
+    match journal.phase {
+        Phase::Prepared | Phase::ShutdownCommitted | Phase::CleanStop => true,
+        Phase::Restoring => {
+            journal.operation == Operation::Upgrade
+                && installation.last_transaction_id.as_deref() == Some(&journal.transaction_id)
+        }
+        Phase::Installing => journal.rollback == crate::update::Rollback::BinaryCompatible,
+        _ => false,
+    }
 }
 pub fn emit(result: Result<ControlResultV1>) -> i32 {
     emit_response(result, false)
@@ -564,8 +595,8 @@ fn emit_response(result: Result<ControlResultV1>, canonical_recovery: bool) -> i
             return 1;
         }
     }
-    if let Some(command) = recovery {
-        eprintln!("Recovery command:\n{command}");
+    if let Some(recovery) = recovery {
+        eprintln!("{recovery}");
     }
     if ok {
         0

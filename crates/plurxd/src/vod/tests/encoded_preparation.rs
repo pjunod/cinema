@@ -59,7 +59,7 @@ async fn encoded_preparation_consumer(with_live_pressure: bool) {
     selected.file_id = id;
     selected.kind = SessionKind::Transcode { height: 360 };
     selected.audio_index = file.audio_streams.first().map(|stream| stream.index);
-    selected.audio_claim = Some(plurx_core::playback::audio::AudioClaim { decoders: vec!["aac".into()], sinks: vec![] });
+    selected.audio_claim = Some(plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None, muxed_copy: None, decoders: vec!["aac".into()], sinks: vec![] });
     selected.audio_offset_ms = 250;
     let mut resolved_file = file.clone(); resolved_file.audio_offset_ms = 250;
     let encoding = manager.resolve_encoded_output_test(&selected, &resolved_file).await.expect("actual resolver");

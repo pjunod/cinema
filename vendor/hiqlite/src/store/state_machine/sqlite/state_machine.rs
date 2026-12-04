@@ -22,6 +22,7 @@ use openraft::{
     EntryPayload, LogId, OptionalSend, Snapshot, SnapshotId, SnapshotMeta, StorageError,
     StorageIOError, StoredMembership,
 };
+use rusqlite::config::DbConfig;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{OpenFlags, OptionalExtension, ToSql};
 use serde::{Deserialize, Serialize};
@@ -195,34 +196,26 @@ use tokio::{fs, task, time};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
-/// Static, bounded diagnostic classes. Never expose SQL or bind values.
-fn apply_operation_class(payload: &EntryPayload<TypeConfigSqlite>) -> &'static str {
-    let is_prune = |sql: &str| {
-        sql.trim_start()
-            .starts_with("DELETE FROM cluster_fragment_index_jobs")
-    };
-    match payload {
-        EntryPayload::Blank => "blank",
-        EntryPayload::Membership(_) => "membership",
-        EntryPayload::Normal(QueryWrite::Execute(query))
-        | EntryPayload::Normal(QueryWrite::ExecuteReturning(query)) => {
-            if is_prune(&query.sql) {
-                "fragment_index_prune"
-            } else {
-                "execute"
-            }
-        }
-        EntryPayload::Normal(QueryWrite::Transaction(queries)) => {
-            if queries.iter().any(|query| is_prune(&query.sql)) {
-                "fragment_index_prune"
-            } else {
-                "transaction"
-            }
-        }
-        EntryPayload::Normal(QueryWrite::Batch(_)) => "batch",
-        EntryPayload::Normal(QueryWrite::Migration(_)) => "migration",
-        EntryPayload::Normal(QueryWrite::Backup(_)) => "backup",
-        EntryPayload::Normal(QueryWrite::RTT) => "rtt",
+mod apply_diagnostics;
+
+fn warn_slow_apply(
+    diagnostic: &apply_diagnostics::ApplyDiagnostic,
+    log_id: &LogId<NodeId>,
+    elapsed: Duration,
+) {
+    if elapsed >= Duration::from_millis(100) {
+        let (shape, schema_token) = diagnostic.sql_evidence().unzip();
+        warn!(
+            raft_index = log_id.index,
+            term = log_id.leader_id.term,
+            operation_class = diagnostic.class,
+            sql_shape_v1 = shape.as_deref(),
+            sampled_schema_token = schema_token.flatten(),
+            sql_statements = diagnostic.statement_count,
+            sql_shape_partial = diagnostic.partial,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "slow database state-machine apply"
+        );
     }
 }
 
@@ -722,7 +715,11 @@ impl StateMachineSqlite {
         if read_only {
             enforce_read_pool_contract(conn)?;
         } else {
-            // conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            // Replicated writes reuse prepared statements with different values.
+            // Bind-sensitive planning can recompile expensive triggers inside
+            // the serialized apply path. Keep writer plans stable across binds
+            // while SQLite continues to reprepare after schema changes.
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG, true)?;
         }
 
         // TODO make configurable
@@ -1215,7 +1212,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
             let backup_owner = committed_backup_owner(&entry.log_id);
             let last_applied_log_id = Some(entry.log_id);
             let apply_started = std::time::Instant::now();
-            let operation_class = apply_operation_class(&entry.payload);
+            let diagnostic = apply_diagnostics::ApplyDiagnostic::capture(&entry.payload);
 
             #[cfg(feature = "validation-test-helpers")]
             {
@@ -1418,15 +1415,7 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 }
             };
 
-            if apply_started.elapsed() >= Duration::from_millis(100) {
-                warn!(
-                    raft_index = entry.log_id.index,
-                    term = entry.log_id.leader_id.term,
-                    operation_class,
-                    elapsed_ms = apply_started.elapsed().as_millis() as u64,
-                    "slow database state-machine apply"
-                );
-            }
+            warn_slow_apply(&diagnostic, &entry.log_id, apply_started.elapsed());
             replies.push(resp);
         }
 
@@ -1668,6 +1657,51 @@ impl RaftStateMachine<TypeConfigSqlite> for StateMachineSqlite {
                 }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_plan_contracts {
+    use super::{DbConfig, StateMachineSqlite};
+    use rusqlite::{Connection, StatementStatus};
+
+    #[test]
+    fn bind_stable_writer_reprepares_after_trigger_ddl() -> rusqlite::Result<()> {
+        let writer = Connection::open_in_memory()?;
+        StateMachineSqlite::apply_pragmas(&writer, false, 32)?;
+        let reader = Connection::open_in_memory()?;
+        let reader_default = reader.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)?;
+        StateMachineSqlite::apply_pragmas(&reader, true, 32)?;
+
+        assert!(writer.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)?);
+        assert_eq!(
+            reader.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG)?,
+            reader_default
+        );
+        writer.execute_batch(
+            "CREATE TABLE media (id INTEGER PRIMARY KEY, owner TEXT, revision INTEGER DEFAULT 0);
+             CREATE INDEX media_owner ON media(owner);
+             CREATE TABLE audit (id INTEGER);
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO media (id, owner)
+             SELECT i, CASE WHEN i<990 THEN 'common' ELSE 'rare' END FROM n;
+             ANALYZE;",
+        )?;
+        let mut update =
+            writer.prepare_cached("UPDATE media SET revision=revision+1 WHERE owner=?1")?;
+        assert_eq!(update.execute(["common"])?, 989);
+        assert_eq!(update.execute(["rare"])?, 11);
+        assert_eq!(update.get_status(StatementStatus::RePrepare), 0);
+
+        writer.execute_batch(
+            "CREATE TRIGGER audit_media AFTER UPDATE ON media
+             BEGIN INSERT INTO audit VALUES (NEW.id); END;",
+        )?;
+        assert_eq!(update.execute(["rare"])?, 11);
+        assert!(update.get_status(StatementStatus::RePrepare) > 0);
+        let audited: i64 = writer.query_row("SELECT COUNT(*) FROM audit", [], |row| row.get(0))?;
+        assert_eq!(audited, 11);
+        Ok(())
     }
 }
 

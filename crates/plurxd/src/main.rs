@@ -8,7 +8,6 @@
 
 mod admission;
 mod availability;
-mod node_memory;
 use plurx_core::process::bounded as bounded_process;
 #[cfg(test)]
 #[path = "../../plurx-core/tests/support/queue_fixture.rs"]
@@ -56,6 +55,9 @@ mod ffmpeg_support;
 mod fontenv;
 mod fragindex;
 mod fragment_index_cluster;
+mod hdr10plus_copy_serving;
+mod hdr10plus_generation;
+mod hdr10plus_rolling;
 mod hevc_census;
 mod http;
 mod https;
@@ -2433,6 +2435,34 @@ async fn boot(
     .await
 }
 
+/// One startup line naming every capacity dimension this node could not
+/// measure and why. Admission refuses work that needs an Unknown dimension,
+/// so this is where a refused direct play or encode is first explained.
+async fn log_unknown_capacity(state: &AppState) {
+    let Some(runtime) = state.resource_runtime.as_ref() else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let observed = match runtime.refresh_admission_capacity(deadline).await {
+        Ok(_) => runtime.accounting(),
+        Err(refusal) => Err(refusal),
+    };
+    match observed {
+        Ok(snapshot) if snapshot.capacity.unknown_measured().is_empty() => {
+            tracing::info!(
+                memory = ?snapshot.capacity.memory_bytes,
+                cpu = ?snapshot.capacity.cpu_ns_per_second,
+                "node capacity is known in every measured dimension"
+            );
+        }
+        Ok(snapshot) => tracing::warn!(
+            unknown = %snapshot.capacity.describe_unknown(),
+            "node capacity is unknown; work that needs these dimensions is refused"
+        ),
+        Err(refusal) => tracing::warn!(?refusal, "node capacity could not be observed"),
+    }
+}
+
 async fn boot_observing(
     mut config: Config,
     parts: Boot,
@@ -2547,6 +2577,7 @@ async fn boot_observing(
     // production rate-control arguments against this boot's real drivers and
     // publish only the effective result before any session can start.
     state.transcode.initialize_rate_control().await?;
+    log_unknown_capacity(&state).await;
     if let Err(error) = state
         .transcode
         .initialize_ordinary_finalizer(std::time::Instant::now() + Duration::from_secs(30))
@@ -4100,13 +4131,10 @@ fn spawn_background_loops(
             .run(std::sync::Arc::new(state.cluster.jobs().clone())),
     );
 
-    // What the libraries' storage reads at. Deliberately after the listener
-    // would come up rather than inline with the encoder and tone-map probes:
-    // those measure local hardware in milliseconds, this one may be talking to
-    // a NAS that is asleep, on a link that is down, or behind a mount that
-    // will block for thirty seconds before admitting it. None of that should
-    // delay a server answering requests, and all of it is worth knowing.
-    tokio::spawn(crate::http::system::probe_storage(state.clone(), 0.0));
+    // Library storage is not measured at start. The measurement reads media
+    // from every root outside source arbitration, so a daemon that took it
+    // unasked competed with whatever a viewer started in the same seconds.
+    // An admin asks for it from System settings (`remeasure_storage`).
 
     // Scheduled jobs: library scans, metadata refreshes, probe retries, and
     // transcode-cache cleanup. Every interval defaults to off, so this loop

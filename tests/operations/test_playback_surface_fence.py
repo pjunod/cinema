@@ -334,7 +334,15 @@ class PlaybackSurfaceFenceTest(unittest.TestCase):
             # They feed media facts only, carry no fault prose, and recovery
             # only ever clears them.
             "effectiveProcessing", "effectiveProcessingGeneration",
-            "encoder", "finished", "isChangingStream", "isPlaying", "isVOD",
+            "encoder",
+            # The pending processed upgrade's stage feeds the enhancement
+            # chip. A new session or a current report clears it.
+            "enhancementStatus", "finished",
+            # Not a surface: the server's HDR10+ metadata row (E-3EDECE2CA6)
+            # behind the Playback info sub-rows. It carries no fault prose and
+            # a stop clears it, like `playbackEnhancement`.
+            "hdr10PlusRows",
+            "isChangingStream", "isPlaying", "isVOD",
             "knownDurationMs", "lastTTFFMs", "pgsOverlayStatus", "pgsOverlayWindow",
             "playbackControlSummary",
             # Not a surface: the server's FEL / RPU / DYN enhancement answer

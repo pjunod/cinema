@@ -7,10 +7,7 @@ pub(super) async fn relay_if_remote(
     headers: RelayHeaders,
     request_deadline: Instant,
 ) -> Result<Option<Response>, ApiError> {
-    let media_resource = !matches!(
-        resource,
-        RelayResource::Delete | RelayResource::PassivePresence { .. }
-    );
+    let media_resource = resource.is_read();
     let resolution = if media_resource {
         state
             .media_sessions
@@ -250,8 +247,6 @@ pub(super) fn relay_status_requires_reclassification(status: StatusCode) -> bool
     )
 }
 
-/// Execute an authenticated relay on the owning worker without performing a
-/// second route lookup that could proxy back to the ingress node.
 #[cfg(target_os = "linux")]
 async fn protect_relay(
     state: &AppState,
@@ -273,10 +268,17 @@ async fn protect_relay(
         .map_err(|error| ApiError::ServiceUnavailable(error.into()))
 }
 
-pub(crate) async fn relay_local(state: &AppState, request: RelayRequest) -> Response {
-    let Some(request_deadline) = inherited_resource_deadline(&request) else {
+/// Execute an authenticated relay on the owning worker without performing a
+/// second route lookup that could proxy back to the ingress node.
+pub(crate) async fn relay_local(
+    state: &AppState,
+    request: RelayRequest,
+    request_deadline: Instant,
+) -> Response {
+    // Route resolution may use the rest of the authenticated request budget.
+    if tokio::time::Instant::now().into_std() >= request_deadline {
         return response_publication_timeout().into_response();
-    };
+    }
     #[cfg(target_os = "linux")]
     let protection = match protect_relay(state, &request.resource, request_deadline).await {
         Ok(protection) => protection,
@@ -466,12 +468,39 @@ pub(crate) async fn relay_local(state: &AppState, request: RelayRequest) -> Resp
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn relay_dispatch_rejects_passive_presence_after_the_owner_deadline() {
+        let (_app, state) = crate::http::tests::test_app_with_state();
+        let now_unix_ms = unix_ms();
+        let request = RelayRequest {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resource: RelayResource::PassivePresence {
+                user: "[\"user_id\",1]".into(),
+                player: "jellyfin:player".into(),
+                request: uuid::Uuid::new_v4().to_string(),
+            },
+            deadline_unix_ms: now_unix_ms.saturating_add(4_000),
+            headers: RelayHeaders::default(),
+        };
+        assert!(request.is_valid());
+        assert!(request.owner_budget_at(now_unix_ms).is_some());
+
+        // The wire deadline has time left, but the derived deadline has elapsed.
+        let deadline = tokio::time::Instant::now().into_std();
+        let response = relay_local(&state, request, deadline).await;
+        let body = axum::body::to_bytes(response.into_body(), 4_096)
+            .await
+            .expect("read relay error");
+        let error: serde_json::Value = serde_json::from_slice(&body).expect("relay error JSON");
+        assert_eq!(error["code"], "response_publication_timeout");
+    }
+
     #[test]
     fn relayed_media_dispatch_futures_fit_a_normal_worker_stack() {
         // Infer the actual future types without constructing state or polling
         // the handlers; nested async additions still count in their footprint.
         fn dispatch_size<F: std::future::Future>(
-            _: impl FnOnce(&'static AppState, RelayRequest) -> F,
+            _: impl FnOnce(&'static AppState, RelayRequest, Instant) -> F,
         ) -> usize {
             std::mem::size_of::<F>()
         }

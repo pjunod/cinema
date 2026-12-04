@@ -2161,7 +2161,8 @@ fn audio_intent_fingerprint_keys_the_claim_not_a_refreshed_server_answer() {
         reason: "server source refresh".into(),
     });
     assert_eq!(request.intent_fingerprint("paul"), legacy);
-    request.audio_claim = Some(AudioClaim {
+    request.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2253,7 +2254,8 @@ async fn candidate_catalog_and_execution_share_typed_audio_recipe_identity() {
         title: None,
         default: true,
     }];
-    let claim = AudioClaim {
+    let claim = AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2467,7 +2469,8 @@ async fn retained_audio_consumer_case(encoded: bool) {
         title: None,
         default: true,
     }];
-    let claim = AudioClaim {
+    let claim = AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
             codec: "aac".into(),
@@ -2615,7 +2618,8 @@ async fn retained_audio_consumer_case(encoded: bool) {
         "absent legacy claim retains the original options"
     );
     file.audio_streams[0].channels = Some(6);
-    request.audio_claim = Some(AudioClaim {
+    request.audio_claim = Some(AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into(), "eac3".into()],
         sinks: vec![
             claim.sinks[0].clone(),

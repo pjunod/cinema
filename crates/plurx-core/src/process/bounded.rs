@@ -1170,6 +1170,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn owned_group_pause_preserves_active_budget_and_cancel_reaps_the_stopped_group() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
         async fn wait_for_fixture(
             label: &str,
             bound: Duration,
@@ -1222,13 +1225,40 @@ mod tests {
         let leader = directory.path().join("leader.pid");
         let helper = directory.path().join("helper.pid");
         let progress = directory.path().join("progress");
+        let step_fifo = directory.path().join("step");
+        let fifo = std::ffi::CString::new(step_fifo.as_os_str().as_encoded_bytes())
+            .expect("fixture FIFO path");
+        // SAFETY: fifo is a C string in the owned temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // Open both ends on Linux so neither opening handshake can block.
+        let mut steps = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&step_fifo)
+            .expect("open fixture FIFO");
         let control = SourcePauseController::new(Duration::from_secs(8));
         let cancellation = CancellationToken::new();
+        let _cancel_on_unwind = cancellation.clone().drop_guard();
         let worker_control = control.clone();
         let worker_cancel = cancellation.clone();
-        let args=vec!["-c".to_owned(),
-            "echo $$ > \"$1\"; (while :; do printf x >> \"$2\"; sleep 0.02; done) & echo $! > \"$3\"; wait".to_owned(),
-            "pause-fixture".to_owned(),leader.to_string_lossy().into_owned(),progress.to_string_lossy().into_owned(),helper.to_string_lossy().into_owned()];
+        // After announcing readiness, the helper uses shell builtins only.
+        // Stopping an external command before exec can leave its parent
+        // uninterruptible while the stopped child holds the vfork handoff.
+        let args = vec![
+            "-c".to_owned(),
+            concat!(
+                "echo $$ > \"$1\"; ",
+                "(while IFS= read -r step; do printf x; done < \"$4\" >> \"$2\") & ",
+                "echo $! > \"$3\"; wait",
+            )
+            .to_owned(),
+            "pause-fixture".to_owned(),
+            leader.to_string_lossy().into_owned(),
+            progress.to_string_lossy().into_owned(),
+            helper.to_string_lossy().into_owned(),
+            step_fifo.to_string_lossy().into_owned(),
+        ];
         let started = tokio::time::Instant::now();
         let child = tokio::spawn(async move {
             pausable(
@@ -1266,6 +1296,7 @@ mod tests {
                 process_state(&helper),
             )
         };
+        steps.write_all(b"step\n").expect("initial helper step");
         wait_for_fixture(
             "owned group progress",
             Duration::from_secs(5),
@@ -1273,9 +1304,9 @@ mod tests {
             async || {
                 tokio::fs::try_exists(&leader).await.expect("leader path")
                     && tokio::fs::try_exists(&helper).await.expect("helper path")
-                    && tokio::fs::try_exists(&progress)
+                    && tokio::fs::metadata(&progress)
                         .await
-                        .expect("progress path")
+                        .is_ok_and(|metadata| metadata.len() == 1)
             },
         )
         .await;
@@ -1327,6 +1358,9 @@ mod tests {
             .expect("progress")
             .len();
         let prior_credit = control.paused_duration();
+        steps
+            .write_all(b"step\n")
+            .expect("queue step while stopped");
         tokio::time::advance(HOLD).await;
         assert_eq!(control.paused_duration() - prior_credit, HOLD);
         assert_eq!(
@@ -1354,7 +1388,7 @@ mod tests {
                     .await
                     .expect("resumed progress")
                     .len()
-                    > before
+                    == before + 1
             },
         )
         .await;

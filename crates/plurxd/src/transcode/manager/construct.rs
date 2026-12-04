@@ -1338,7 +1338,8 @@ impl TranscodeManager {
     }
 
     async fn admit_background_speech_with_limit(&self, limit: usize) -> Option<FragmentAdmission> {
-        if self.admissions.live_is_waiting()
+        if self.admissions.background_paused()
+            || self.admissions.live_is_waiting()
             || self
                 .offline_waiting
                 .load(std::sync::atomic::Ordering::Acquire)
@@ -1517,14 +1518,21 @@ impl TranscodeManager {
     /// The standalone subtitle pass probes and decodes with one configured
     /// codec thread. The same heavy lane and idle policy still cover its
     /// wider source, parser, and native costs.
+    #[cfg(unix)]
+    pub(crate) async fn admit_split_truehd(&self) -> Option<FragmentAdmission> {
+        self.admit_source_work(1).await
+    }
+
     pub(crate) async fn admit_subtitle_source(&self) -> Option<FragmentAdmission> {
         self.admit_source_work(1).await
     }
 
     pub(crate) async fn admit_targeted_probe(&self) -> Option<FragmentAdmission> {
-        Some(FragmentAdmission::probe_only(
-            self.serving_authority.try_restart_admission().await?,
-        ))
+        let restart_admission = self.serving_authority.try_restart_admission().await?;
+        if self.admissions.background_paused() {
+            return None;
+        }
+        Some(FragmentAdmission::probe_only(restart_admission))
     }
 
     /// Queue for the next safe heavy turn after the Store verifies interactive
@@ -1547,6 +1555,9 @@ impl TranscodeManager {
     /// Ordinary FIFO waiters already in the semaphore queue can be woken
     /// first. Pass the empty lane to a waiting manual scan before reserving CPU.
     async fn queued_maintenance_turn(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        if self.admissions.background_paused() {
+            return None;
+        }
         let mut waiters = self.interactive_library_waiters.subscribe();
         let mut qualification_waiters = self.playback_qualification_waiters.subscribe();
         loop {
@@ -1858,7 +1869,15 @@ impl TranscodeManager {
             && self.pretranscode_publication_yield_reason().is_none()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn pause_background_for_upgrade(&self) -> crate::admission::BackgroundPause {
+        self.admissions.pause_background_for_upgrade()
+    }
+
     pub(crate) fn fragment_worker_idle(&self, admission: &FragmentAdmission) -> bool {
+        if self.admissions.background_paused() {
+            return false;
+        }
         if admission.is_probe_only() {
             // A probe admission holds no heavy-lane permit and no CPU or GPU
             // reservation, so there is nothing for foreground demand to
@@ -1957,7 +1976,9 @@ impl TranscodeManager {
     /// Continuation check after admission: keep yielding to viewers and downloads,
     /// but do not mistake the reservation held by this job for another worker.
     pub(super) fn pretranscode_publication_yield_reason(&self) -> Option<&'static str> {
-        if self.admissions.background_must_yield() {
+        if self.admissions.background_paused() {
+            Some("upgrade_preparing")
+        } else if self.admissions.background_must_yield() {
             Some("foreground_demand")
         } else if self
             .offline_waiting
@@ -1972,7 +1993,8 @@ impl TranscodeManager {
     }
 
     pub fn pretranscode_worker_idle(&self) -> bool {
-        !self.admissions.live_is_waiting()
+        !self.admissions.background_paused()
+            && !self.admissions.live_is_waiting()
             && self.admissions.in_use() == 0
             && self.admissions.software_in_use() == 0
             && *self.playback_qualification_waiters.borrow() == 0

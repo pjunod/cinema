@@ -130,6 +130,17 @@ impl RenditionDir {
         }
     }
 
+    pub(crate) fn is_finite(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.writes.finite.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.dir
     }
@@ -362,8 +373,8 @@ impl RenditionDir {
     ///   *forgotten*. This is the phantom row, and the only safe move is to
     ///   stop claiming it.
     ///
-    /// Files that are not planned segments are left alone. This owns the
-    /// rendition's own names, not the directory.
+    /// Ordinary adoption also reclaims the legacy fixed temporary name of a
+    /// planned segment. Per-writer temporaries remain in their own namespace.
     pub async fn reconcile(&self, manifest: &mut Manifest, at_ms: i64) -> io::Result<Reconciled> {
         // A rendition with no init is unplayable whatever else survived: every
         // segment under it decodes with parameter sets that are not there.
@@ -381,10 +392,31 @@ impl RenditionDir {
         // exists; an absent index costs a map miss.
         let mut on_disk_len: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
         let planned = manifest.len() as u64;
+        #[cfg(unix)]
+        let ordinary = !self.is_finite();
+        #[cfg(not(unix))]
+        let ordinary = true;
         let mut entries = tokio::fs::read_dir(&self.dir).await?;
         while let Some(entry) = entries.next_entry().await? {
             let name = entry.file_name();
-            let Some(index) = parse_segment_name(&name.to_string_lossy()) else {
+            let name = name.to_string_lossy();
+            let legacy_stage = ordinary
+                && name.strip_suffix(".tmp").is_some_and(|name| {
+                    parse_segment_name(name)
+                        .is_some_and(|index| index < planned && segment_name(index) == name)
+                });
+            if legacy_stage {
+                if entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+                    let path = entry.path();
+                    if let Err(error) = tokio::fs::remove_file(&path).await {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            tracing::warn!(%error, path = %path.display(), "could not reclaim legacy segment staging file");
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(index) = parse_segment_name(&name) else {
                 continue;
             };
             if index >= planned {
@@ -872,6 +904,31 @@ mod tests {
     // ---- durability ------------------------------------------------------
 
     #[tokio::test]
+    async fn adoption_reclaims_abandoned_ordinary_staging_files() {
+        let (_temp, rendition) = dir().await;
+        let mut manifest = manifest(6);
+        let legacy = rendition.path().join(format!("{}.tmp", segment_name(1)));
+        let outside_plan = rendition.path().join(format!("{}.tmp", segment_name(6)));
+        let other_writer =
+            rendition
+                .path()
+                .join(format!(".{}.{}.tmp", segment_name(2), uuid::Uuid::new_v4()));
+        for temporary in [&legacy, &outside_plan, &other_writer] {
+            tokio::fs::write(temporary, b"unpublished")
+                .await
+                .expect("temporary bytes");
+        }
+
+        let report = rendition.reconcile(&mut manifest, 99).await.expect("adopt");
+
+        assert!(!legacy.exists());
+        assert!(outside_plan.exists());
+        assert!(other_writer.exists());
+        assert!(report.adopted.is_empty());
+        assert_eq!(manifest.state(1), Some(SegState::Planned));
+    }
+
+    #[tokio::test]
     async fn a_segment_whose_length_disagrees_with_the_record_is_not_adopted() {
         // The torn write a zero-length check cannot see. `publish_file`
         // renames a complete file into place, so a member that is on disk at
@@ -1159,6 +1216,7 @@ mod tests {
             dolby_vision: None,
             dvh1_parameter_sets: Vec::new(),
             dvh1_parameter_sets_malformed: false,
+            repair_dvh1_depth: false,
             parameter_sets: vec![vec![0x40, 0x01, 0x0c]],
             hdr10_sei: Vec::new(),
         };

@@ -193,6 +193,10 @@ impl TranscodeManager {
         let source_object_version = report.source_object_version().to_owned();
         let resources = TranscodeResourceEstimate::of(&plan, &Workload::of(file, target_height));
         let encoding = Arc::new(crate::vodencode::Encoding {
+            // A software H.264 SDR encode (refused otherwise above): no
+            // HDR10+ is carried or generated.
+            hdr10plus: None,
+            hdr10plus_generated: None,
             source_object_version,
             source_clock,
             plan,
@@ -202,6 +206,8 @@ impl TranscodeManager {
             dv_processing: Self::vod_dv_processing_from_snapshot(planning, request)?,
             dv_runtime: None,
             shared_audio: None,
+            #[cfg(unix)]
+            prepared_truehd: None,
             reorder_frames,
             subtitle: None,
             subtitle_digest: None,

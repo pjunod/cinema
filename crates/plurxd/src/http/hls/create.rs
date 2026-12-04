@@ -1882,7 +1882,8 @@ impl CreateSession {
         caps: &plurx_core::playback::DeviceCaps,
         copy_scope: Option<(bool, bool)>,
     ) -> crate::media_pool::QualityCatalogRequest {
-        let audio_claim = plurx_core::playback::audio::AudioClaim::from_caps(caps)
+        let audio_claim = self
+            .copy_audio_claim(source, caps, copy_scope)
             .ok()
             .flatten();
         let copy_audio = audio_claim.as_ref().map(|claim| {
@@ -1891,7 +1892,7 @@ impl CreateSession {
                 claim,
                 self.audio,
                 self.audio_offset_ms.unwrap_or(0),
-                plurx_core::playback::audio::AudioRoute::Progressive,
+                claim.muxed_copy_route(),
             )
         });
         crate::media_pool::QualityCatalogRequest {
@@ -1923,6 +1924,54 @@ impl CreateSession {
             subtitle_burn: self.subtitle_burn,
             presentation: crate::transcode::Presentation::Vod,
         }
+    }
+
+    fn copy_audio_claim(
+        &self,
+        source: &MediaFile,
+        caps: &plurx_core::playback::DeviceCaps,
+        copy_scope: Option<(bool, bool)>,
+    ) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
+        let split_requested = self.split_audio.unwrap_or_else(|| caps.plays_split_av());
+        muxed_catalog_audio_claim(
+            source,
+            caps,
+            self.audio,
+            self.audio_offset_ms.unwrap_or(0),
+            split_requested,
+            copy_scope,
+        )
+    }
+
+    /// Client evidence for idempotency, before a scan chooses the source track.
+    pub(super) fn muxed_audio_intent(&self) -> Option<serde_json::Value> {
+        let caps = self.caps.as_ref().filter(|caps| {
+            self.copy == Some(true)
+                && caps.v == plurx_core::playback::DeviceCaps::VERSION
+                && !caps.hls_audio_sample_entries.is_empty()
+        })?;
+        let mut entries = caps.hls_audio_sample_entries.clone();
+        entries.sort_unstable();
+        let mut decoders: Vec<_> = caps
+            .audio
+            .iter()
+            .map(|codec| codec.trim().to_ascii_lowercase())
+            .filter(|codec| matches!(codec.as_str(), "truehd" | "dts"))
+            .collect();
+        decoders.sort_unstable();
+        decoders.dedup();
+        let mut sinks = caps.hls_audio_sinks.clone();
+        sinks.sort_unstable_by(|a, b| a.codec.cmp(&b.codec));
+        for sink in &mut sinks {
+            sink.sample_rates_hz.sort_unstable();
+        }
+        Some(serde_json::json!([
+            entries,
+            decoders,
+            sinks,
+            self.split_audio.unwrap_or_else(|| caps.plays_split_av()),
+            self.transport,
+        ]))
     }
 
     pub(super) fn candidate_auto_policy(&self) -> bool {
@@ -2227,6 +2276,39 @@ pub(crate) fn normalize_catalog_selection(
     Ok(())
 }
 
+pub(crate) fn muxed_catalog_audio_claim(
+    file: &MediaFile,
+    caps: &plurx_core::playback::DeviceCaps,
+    audio_index: Option<i64>,
+    offset_ms: i64,
+    split_requested: bool,
+    copy_scope: Option<(bool, bool)>,
+) -> Result<Option<plurx_core::playback::audio::AudioClaim>, &'static str> {
+    use plurx_core::playback::audio::AudioClaim;
+
+    caps.validate_hls_audio()?;
+    // Dolby Vision conversion can negotiate native FEL without the basic
+    // split flag. Decision preview has no per-start transport to prove muxed.
+    if !matches!(copy_scope, Some((_, false))) || split_requested {
+        return AudioClaim::from_caps(caps);
+    }
+    AudioClaim::for_muxed_copy(caps, selected_copy_audio(file, audio_index), offset_ms)
+}
+
+fn selected_copy_audio(
+    file: &MediaFile,
+    audio_index: Option<i64>,
+) -> Option<&plurx_core::domain::AudioStream> {
+    audio_index.map_or_else(
+        || file.audio_streams.first(),
+        |index| {
+            file.audio_streams
+                .iter()
+                .find(|stream| stream.index == index)
+        },
+    )
+}
+
 /// One selected-track/offset resolver for catalog Copy identity and execution.
 fn selected_audio_delivery(
     file: &MediaFile,
@@ -2235,14 +2317,7 @@ fn selected_audio_delivery(
     audio_offset_ms: i64,
     route: plurx_core::playback::audio::AudioRoute,
 ) -> plurx_core::playback::audio::AudioDelivery {
-    let selected = audio_index.map_or_else(
-        || file.audio_streams.first(),
-        |index| {
-            file.audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    );
+    let selected = selected_copy_audio(file, audio_index);
     plurx_core::playback::audio::resolve_audio(selected, &claim.profile(), route, audio_offset_ms)
 }
 
@@ -2252,24 +2327,27 @@ pub(crate) fn reconcile_request_audio(
     source: Option<&MediaFile>,
     request: &mut crate::transcode::SessionRequest,
 ) {
-    if let (Some(file), Some(claim)) = (source, request.audio_claim.as_ref()) {
-        let route = match request.kind {
-            crate::transcode::SessionKind::Copy { .. } => {
-                plurx_core::playback::audio::AudioRoute::Progressive
-            }
-            _ => plurx_core::playback::audio::AudioRoute::EncodedVod,
-        };
+    use plurx_core::playback::audio::AudioClaim;
+
+    let copy = matches!(request.kind, crate::transcode::SessionKind::Copy { .. });
+    if request.split_audio || !copy {
+        request.audio_claim = request
+            .audio_claim
+            .take()
+            .and_then(AudioClaim::without_muxed_copy);
+    }
+    if let (Some(file), Some(claim), crate::transcode::SessionKind::Copy { aac, .. }) =
+        (source, request.audio_claim.as_ref(), &mut request.kind)
+    {
         let delivery = selected_audio_delivery(
             file,
             claim,
             request.audio_index,
             request.audio_offset_ms,
-            route,
+            claim.muxed_copy_route(),
         );
-        if let crate::transcode::SessionKind::Copy { aac, .. } = &mut request.kind {
-            *aac = delivery.transcodes();
-            request.audio_delivery = Some(delivery);
-        }
+        *aac = delivery.transcodes();
+        request.audio_delivery = Some(delivery);
     }
 }
 
@@ -2288,15 +2366,7 @@ pub(crate) fn claimless_copy_converts_audio(
     asked: bool,
 ) -> bool {
     // The track the copy's `-map 0:a:N?` takes: the selected one, else the first.
-    let selected = audio_index.map_or_else(
-        || source.audio_streams.first(),
-        |index| {
-            source
-                .audio_streams
-                .iter()
-                .find(|stream| stream.index == index)
-        },
-    );
+    let selected = selected_copy_audio(source, audio_index);
     asked
         || selected.is_some_and(|stream| {
             !caps.allows_audio_stream(stream)
@@ -2314,13 +2384,20 @@ pub(crate) fn reconcile_claimless_copy_audio(
     if request.audio_claim.is_some() {
         return;
     }
-    let (Some(file), Some(caps)) = (source, caps) else {
+    let Some(file) = source else {
         return;
     };
     let crate::transcode::SessionKind::Copy { aac, .. } = &mut request.kind else {
         return;
     };
-    *aac = claimless_copy_converts_audio(file, caps, request.audio_index, *aac);
+    *aac = caps.map_or_else(
+        || {
+            *aac || selected_copy_audio(file, request.audio_index).is_some_and(|stream| {
+                !plurx_core::transcode::copy_mp4_carries_audio_codec(&stream.codec)
+            })
+        },
+        |caps| claimless_copy_converts_audio(file, caps, request.audio_index, *aac),
+    );
 }
 
 /// The plan for a build that sends no caps document: its echo, plus the one
@@ -2980,6 +3057,45 @@ pub(crate) async fn session_title_scan_in(
     Some(plurx_core::playback::enhancement::TitleScanFacts::from_probe(probe.as_deref()))
 }
 
+/// The Playback info `HDR10+ metadata` row for a session, from the facts the
+/// session itself holds: what kind of delivery it is, its grade, and whether
+/// its encoding carries the metadata (`None` when this node cannot know).
+/// `display` is the client's
+/// `display.hdr10plus` capability.
+pub(crate) fn session_hdr10plus_rows(
+    source: Option<&MediaFile>,
+    kind: &crate::transcode::SessionKind,
+    grade: plurx_core::transcode::OutputGrade,
+    carried: Option<bool>,
+    generated: Option<bool>,
+    display: Option<bool>,
+) -> Option<plurx_core::playback::hdr10plus_rows::Hdr10PlusRows> {
+    use plurx_core::playback::hdr10plus_rows::{hdr10plus_rows, Hdr10PlusDelivery};
+    use plurx_core::transcode::OutputGrade;
+    let file = source?;
+    let delivery = match kind {
+        crate::transcode::SessionKind::Copy { .. } if generated == Some(true) => {
+            Hdr10PlusDelivery::CopiedGenerated
+        }
+        crate::transcode::SessionKind::Copy { .. } => Hdr10PlusDelivery::Copied,
+        crate::transcode::SessionKind::Transcode { .. } => match grade {
+            OutputGrade::Sdr => Hdr10PlusDelivery::ToneMappedSdr,
+            // A remote owner's answer does not say; no row is better than a
+            // guessed one.
+            _ => match (carried?, generated.unwrap_or(false)) {
+                (true, true) => Hdr10PlusDelivery::ReEncodedGenerated,
+                (true, false) => Hdr10PlusDelivery::ReEncodedCarried,
+                (false, _) => Hdr10PlusDelivery::ReEncodedNotCarried,
+            },
+        },
+    };
+    hdr10plus_rows(
+        file.hdr_format.as_deref() == Some("HDR10+"),
+        delivery,
+        display,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "each is an independent fact of the session being described"
@@ -3454,6 +3570,8 @@ async fn resolve_plan_for_principal_with_local_evidence(
     network_identity: Option<&crate::telemetry::NetworkIdentity>,
     incumbent_receipt: Option<&str>,
 ) -> Result<ResolvedPlan, ApiError> {
+    let requested_audio = body.audio;
+    let muxed_audio_intent = body.muxed_audio_intent();
     let PlanScope {
         continuous,
         auto_bootstrap_ceiling,
@@ -4001,7 +4119,10 @@ async fn resolve_plan_for_principal_with_local_evidence(
     let audio_claim = body
         .caps
         .as_ref()
-        .map(plurx_core::playback::audio::AudioClaim::from_caps)
+        .map(|caps| match source {
+            Some(source) => body.copy_audio_claim(source, caps, original_copy_scope),
+            None => plurx_core::playback::audio::AudioClaim::from_caps(caps),
+        })
         .transpose()
         .map_err(|error| ApiError::BadRequest(error.to_owned()))?
         .flatten();
@@ -4025,7 +4146,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         None
     };
     let mut request = body.into_request(file_id, height);
-    request.audio_claim = audio_claim;
+    request.audio_claim = audio_claim
+        .clone()
+        .and_then(plurx_core::playback::audio::AudioClaim::without_muxed_copy);
     request.candidate_context = candidate_context;
     request.continuous_media = continuous_media;
     if continuous.is_some() && request.continuous_media.is_none() {
@@ -4062,7 +4185,15 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // retry of the same body recover the same session no matter which binary
     // answers it. Only after it is taken does the server's reconciliation
     // apply to the request that will actually be built.
-    let fingerprint = request.durable_intent_fingerprint(principal);
+    let fingerprint = match muxed_audio_intent.as_ref() {
+        Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
+            principal,
+            requested_audio,
+            authority,
+        ),
+        None => request.durable_intent_fingerprint(principal),
+    };
+    request.audio_claim = audio_claim;
     let mut plan_notes = match review {
         Some(review) => apply_plan_review(&mut request, review),
         None => Vec::new(),
@@ -5245,6 +5376,13 @@ async fn create_with_purpose_attempt(
             })
             .ok()
         });
+    // The client's own word on whether its display applies HDR10+, for the
+    // Playback info row only.
+    let hdr10plus_display = req
+        .caps
+        .as_ref()
+        .and_then(|caps| caps.display.as_ref())
+        .and_then(|display| display.hdr10plus);
     let candidate_target = req.caps.as_ref().and_then(|caps| {
         caps.display
             .as_ref()
@@ -6997,10 +7135,11 @@ async fn create_with_purpose_attempt(
     }
     request.split_audio = remote_request.request.split_audio;
     if let Some(layout) = info.rolling_hls_layout.clone() {
-        remote_request.request.rolling_hls_layout = Some(layout);
-        remote_request.request.vod_only = false;
-        remote_request.request.kind = info.kind;
-        remote_request.request.audio_delivery = info.audio_delivery.clone();
+        remote_request.request.seal_rolling_delivery(
+            layout,
+            info.kind,
+            info.audio_delivery.clone(),
+        );
     }
     let native_split_master = request.transport.as_deref() == Some("native")
         && request
@@ -7062,9 +7201,18 @@ async fn create_with_purpose_attempt(
         processing_decline.as_deref(),
         title_scan.as_ref(),
     );
+    let hdr10plus = session_hdr10plus_rows(
+        source.as_ref(),
+        &info.kind,
+        info.grade,
+        info.hdr10plus_carried,
+        info.hdr10plus_generated,
+        hdr10plus_display,
+    );
     let response = StartResponse {
         processed_upgrade: None,
         enhancement,
+        hdr10plus,
         effective_processing,
         delivered_audio: info.audio_delivery.clone(),
         display_aware_auto_protocol: quality_negotiated.then(|| "route-v1".to_owned()),
@@ -8882,6 +9030,14 @@ impl PreparedSourcePlayback {
     pub(crate) fn request(&self) -> &crate::transcode::SessionRequest {
         &self.resolved.request
     }
+    /// The Source copy should carry the title's generated HDR10+: it strips
+    /// Dolby Vision for a viewer whose caps report no peak to target.
+    pub(crate) fn wants_generated_hdr10plus(&self) -> bool {
+        crate::hdr10plus_copy_serving::wants_generated_for(
+            &self.resolved.request.kind,
+            Some(&self.copy_head_caps),
+        )
+    }
     pub(crate) fn file(&self) -> &MediaFile {
         &self.file
     }
@@ -8943,24 +9099,26 @@ impl PreparedSourcePlayback {
     /// Validate declared bytes from this held object's selected copy head
     /// against the exact prepared recipe and client. This does not certify
     /// the whole elementary stream; the common kernel/Trace check each range.
-    pub(crate) fn validate_copy_head(&self, init: &plurx_core::fmp4::Init) -> Result<(), ApiError> {
+    pub(crate) fn validate_copy_head(
+        &self,
+        init: &plurx_core::fmp4::Init,
+    ) -> Result<(), CopyHeadRefusal> {
         let facts = plurx_core::fmp4::copy_video_sample_entry_facts(init)
-            .map_err(|_| copy_head_rescan_required())?;
+            .map_err(|error| CopyHeadRefusal::HeadUnreadable(error.to_string()))?;
         self.validate_copy_head_facts(&facts)
     }
     /// [`Self::validate_copy_head`] over the head's parsed sample-entry facts.
     pub(crate) fn validate_copy_head_facts(
         &self,
         facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
-    ) -> Result<(), ApiError> {
-        let refused = copy_head_rescan_required;
+    ) -> Result<(), CopyHeadRefusal> {
         let crate::transcode::SessionKind::Copy {
             preserve_dolby_vision,
             convert_dolby_vision,
             ..
         } = self.resolved.request.kind
         else {
-            return Err(refused());
+            return Err(CopyHeadRefusal::NotACopy);
         };
         validate_prepared_copy_head(
             &self.file,
@@ -8968,7 +9126,6 @@ impl PreparedSourcePlayback {
             (preserve_dolby_vision, convert_dolby_vision),
             facts,
         )
-        .map_err(|()| refused())
     }
     pub(crate) fn fingerprint(&self) -> &str {
         self.source_invocation_fingerprint
@@ -9067,6 +9224,25 @@ impl PreparedSourcePlayback {
                         None,
                         None,
                         title_scan.as_ref(),
+                    )
+                })
+                .flatten(),
+            hdr10plus: self
+                .relays_enhancement
+                .then(|| {
+                    session_hdr10plus_rows(
+                        Some(&self.file),
+                        &info.kind,
+                        info.grade,
+                        Some(info.hdr10plus_carried),
+                        Some(info.hdr10plus_generated),
+                        self.resolved
+                            .request
+                            .candidate_context
+                            .as_ref()
+                            .and_then(|context| context.canonical_caps.as_ref())
+                            .and_then(|caps| caps.display.as_ref())
+                            .and_then(|display| display.hdr10plus),
                     )
                 })
                 .flatten(),
@@ -9411,8 +9587,237 @@ pub(crate) async fn prepare_source_playback<
     })
 }
 
+/// What a rescan of the file could do about a refused copy head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyHeadRefusalClass {
+    /// The scan row lacks the fact the head is compared with. A rescan can
+    /// record it.
+    ScanFactMissing,
+    /// The file's own container declaration is one this copy cannot carry:
+    /// it disagrees with the scan of the same fenced bytes, or it is outside
+    /// what the copy delivers. A rescan reads the same bytes again.
+    SourceDeclaration,
+    /// The head is what the scan promised; this client's capabilities do not
+    /// admit it.
+    Client,
+}
+
+/// The one condition that refused a copy head, with what the head declared
+/// (`head`) and what the prepared playback expected (`scan` for a fact of the
+/// scan row, `expected` for one derived from the delivery).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyHeadRefusal {
+    /// The head's video sample entry could not be read at all.
+    HeadUnreadable(String),
+    /// The prepared playback is not a copy.
+    NotACopy,
+    /// The head declares a codec profile no copy delivers.
+    CodecProfileUnknown {
+        codec: plurx_core::fmp4::VideoCodec,
+        profile_idc: u8,
+    },
+    /// The head declares an empty picture.
+    EmptyRaster {
+        width: u16,
+        height: u16,
+    },
+    Codec {
+        head: &'static str,
+        scan: Option<String>,
+    },
+    Profile {
+        head: &'static str,
+        scan: Option<String>,
+    },
+    Width {
+        head: u16,
+        scan: Option<i64>,
+    },
+    Height {
+        head: u16,
+        scan: Option<i64>,
+    },
+    BitDepth {
+        head: u8,
+        scan: Option<i64>,
+    },
+    /// Only 4:2:0 (`chroma_format_idc` 1) is delivered.
+    ChromaFormat {
+        head: u8,
+    },
+    /// Whether the head carries a Dolby Vision configuration record, against
+    /// whether this delivery preserves the source's Dolby Vision.
+    DolbyVisionConfig {
+        head: bool,
+        expected: bool,
+    },
+    /// A Dolby Vision delivery whose scan row names no profile.
+    DolbyVisionProfileMissing,
+    /// The delivered dynamic range is not one a copy head is checked for.
+    DeliveredRangeUnknown {
+        range: &'static str,
+    },
+    /// The head's H.273 transfer code (`None`: no `colr` box) against the
+    /// transfer the delivery needs (`None`: the base layer's is unknown).
+    Transfer {
+        head: Option<u16>,
+        expected: Option<plurx_core::playback::Transfer>,
+    },
+    /// No video entry of the client's capabilities admits this head.
+    ClientDecoder {
+        codec: &'static str,
+        profile: &'static str,
+        width: u16,
+        height: u16,
+        dolby_vision_profile: Option<u8>,
+        transfer: Option<plurx_core::playback::Transfer>,
+    },
+    /// The HEVC sample entry's four bytes are not a tag.
+    SampleEntryUnreadable {
+        head: [u8; 4],
+    },
+    /// A Dolby Vision sample entry on a delivery that is not Dolby Vision.
+    DolbyVisionSampleEntry {
+        head: String,
+    },
+    /// The client names the HEVC sample entries it plays and this is not one.
+    ClientSampleEntry {
+        head: String,
+        accepted: Vec<String>,
+    },
+}
+
+impl CopyHeadRefusal {
+    /// The condition's stable name: a closed identifier for logs and replies.
+    pub(crate) fn condition(&self) -> &'static str {
+        match self {
+            Self::HeadUnreadable(_) => "head_unreadable",
+            Self::NotACopy => "not_a_copy",
+            Self::CodecProfileUnknown { .. } => "codec_profile_unknown",
+            Self::EmptyRaster { .. } => "empty_raster",
+            Self::Codec { .. } => "codec",
+            Self::Profile { .. } => "profile",
+            Self::Width { .. } => "width",
+            Self::Height { .. } => "height",
+            Self::BitDepth { .. } => "bit_depth",
+            Self::ChromaFormat { .. } => "chroma_format",
+            Self::DolbyVisionConfig { .. } => "dolby_vision_config",
+            Self::DolbyVisionProfileMissing => "dolby_vision_profile_missing",
+            Self::DeliveredRangeUnknown { .. } => "delivered_range_unknown",
+            Self::Transfer { .. } => "transfer",
+            Self::ClientDecoder { .. } => "client_decoder",
+            Self::SampleEntryUnreadable { .. } => "sample_entry_unreadable",
+            Self::DolbyVisionSampleEntry { .. } => "dolby_vision_sample_entry",
+            Self::ClientSampleEntry { .. } => "client_sample_entry",
+        }
+    }
+
+    /// The Source holds a fence on the scanned object while it copies, so a
+    /// head that disagrees with a recorded scan fact disagrees with the same
+    /// bytes the scan read: only a fact the scan never recorded is a rescan's
+    /// to supply.
+    pub(crate) fn class(&self) -> CopyHeadRefusalClass {
+        use CopyHeadRefusalClass::{Client, ScanFactMissing, SourceDeclaration};
+        match self {
+            Self::Codec { scan: None, .. }
+            | Self::Profile { scan: None, .. }
+            | Self::Width { scan: None, .. }
+            | Self::Height { scan: None, .. }
+            | Self::BitDepth { scan: None, .. }
+            | Self::DolbyVisionProfileMissing => ScanFactMissing,
+            Self::NotACopy | Self::ClientDecoder { .. } | Self::ClientSampleEntry { .. } => Client,
+            Self::HeadUnreadable(_)
+            | Self::CodecProfileUnknown { .. }
+            | Self::EmptyRaster { .. }
+            | Self::Codec { .. }
+            | Self::Profile { .. }
+            | Self::Width { .. }
+            | Self::Height { .. }
+            | Self::BitDepth { .. }
+            | Self::ChromaFormat { .. }
+            | Self::DolbyVisionConfig { .. }
+            | Self::DeliveredRangeUnknown { .. }
+            | Self::Transfer { .. }
+            | Self::SampleEntryUnreadable { .. }
+            | Self::DolbyVisionSampleEntry { .. } => SourceDeclaration,
+        }
+    }
+}
+
+impl std::fmt::Display for CopyHeadRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn scan<T: std::fmt::Display>(value: &Option<T>) -> String {
+            value
+                .as_ref()
+                .map_or_else(|| "not recorded".to_owned(), ToString::to_string)
+        }
+        write!(f, "{}: ", self.condition())?;
+        match self {
+            Self::HeadUnreadable(error) => write!(f, "{error}"),
+            Self::NotACopy => f.write_str("the prepared playback is not a copy"),
+            Self::CodecProfileUnknown { codec, profile_idc } => {
+                write!(f, "head declares {codec:?} profile_idc {profile_idc}")
+            }
+            Self::EmptyRaster { width, height } => write!(f, "head declares {width}x{height}"),
+            Self::Codec { head, scan: row } => {
+                write!(f, "head codec {head}, scan codec {}", scan(row))
+            }
+            Self::Profile { head, scan: row } => {
+                write!(f, "head profile {head}, scan profile {}", scan(row))
+            }
+            Self::Width { head, scan: row } => {
+                write!(f, "head width {head}, scan width {}", scan(row))
+            }
+            Self::Height { head, scan: row } => {
+                write!(f, "head height {head}, scan height {}", scan(row))
+            }
+            Self::BitDepth { head, scan: row } => {
+                write!(f, "head depth {head}, scan depth {}", scan(row))
+            }
+            Self::ChromaFormat { head } => {
+                write!(f, "head chroma_format_idc {head}, expected 1 (4:2:0)")
+            }
+            Self::DolbyVisionConfig { head, expected } => write!(
+                f,
+                "head Dolby Vision record present {head}, delivery expects {expected}"
+            ),
+            Self::DolbyVisionProfileMissing => {
+                f.write_str("the scan names no profile for this Dolby Vision delivery")
+            }
+            Self::DeliveredRangeUnknown { range } => write!(f, "delivered range {range:?}"),
+            Self::Transfer { head, expected } => write!(
+                f,
+                "head transfer code {}, delivery expects {}",
+                head.map_or_else(|| "absent".to_owned(), |code| code.to_string()),
+                expected.map_or_else(|| "an unknown base".to_owned(), |t| format!("{t:?}")),
+            ),
+            Self::ClientDecoder {
+                codec,
+                profile,
+                width,
+                height,
+                dolby_vision_profile,
+                transfer,
+            } => write!(
+                f,
+                "no client video entry admits {codec} {profile} {width}x{height} \
+                 dolby_vision_profile={dolby_vision_profile:?} transfer={transfer:?}"
+            ),
+            Self::SampleEntryUnreadable { head } => write!(f, "head sample entry bytes {head:?}"),
+            Self::DolbyVisionSampleEntry { head } => write!(
+                f,
+                "head sample entry {head} on a delivery that is not Dolby Vision"
+            ),
+            Self::ClientSampleEntry { head, accepted } => {
+                write!(f, "head sample entry {head}, client accepts {accepted:?}")
+            }
+        }
+    }
+}
+
 /// Checks only declared decoder configuration/raster/color. Missing facts do
-/// not acquire an optimistic source or decoder qualification.
+/// not acquire an optimistic source or decoder qualification. Each condition
+/// refuses with its own [`CopyHeadRefusal`].
 ///
 /// A Dolby Vision delivery (a preserve, or the Profile 7 → 8.1 conversion,
 /// which also preserves) is checked against the client's Dolby Vision claim
@@ -9423,20 +9828,12 @@ pub(crate) async fn prepare_source_playback<
 /// transfer is accepted as is. A `dvh1`/`dvhe` sample entry is admitted by
 /// that same Dolby Vision claim: `hls_hevc_sample_entries` can only name the
 /// plain `hvc1`/`hev1` entries.
-fn copy_head_rescan_required() -> ApiError {
-    ApiError::typed(
-        StatusCode::CONFLICT,
-        "vod_source_rescan_required",
-        "The held Source copy head differs from its prepared playback facts",
-    )
-}
-
 fn validate_prepared_copy_head(
     file: &MediaFile,
     caps: &plurx_core::playback::DeviceCaps,
     (preserve_dolby_vision, convert_dolby_vision): (bool, bool),
     facts: &plurx_core::fmp4::CopyVideoSampleEntryFacts,
-) -> Result<(), ()> {
+) -> Result<(), CopyHeadRefusal> {
     use plurx_core::{
         fmp4::VideoCodec,
         playback::{PlaybackMethod, Transfer},
@@ -9450,8 +9847,22 @@ fn validate_prepared_copy_head(
         (VideoCodec::H264, 110) => ("h264", "high10"),
         (VideoCodec::Hevc, 1) => ("hevc", "main"),
         (VideoCodec::Hevc, 2) => ("hevc", "main10"),
-        _ => return Err(()),
+        (codec, profile_idc) => {
+            return Err(CopyHeadRefusal::CodecProfileUnknown { codec, profile_idc })
+        }
     };
+    if facts.width == 0 || facts.height == 0 {
+        return Err(CopyHeadRefusal::EmptyRaster {
+            width: facts.width,
+            height: facts.height,
+        });
+    }
+    if file.video_codec.as_deref() != Some(codec) {
+        return Err(CopyHeadRefusal::Codec {
+            head: codec,
+            scan: file.video_codec.clone(),
+        });
+    }
     let normalized_profile = file.video_profile.as_deref().map(|profile| {
         profile
             .chars()
@@ -9465,24 +9876,47 @@ fn validate_prepared_copy_head(
     let profile_matches = normalized_profile.as_deref().is_some_and(|value| {
         value == profile || (profile == "baseline" && value == "constrainedbaseline")
     });
+    if !profile_matches {
+        return Err(CopyHeadRefusal::Profile {
+            head: profile,
+            scan: file.video_profile.clone(),
+        });
+    }
     // A copy delivers the source's own pictures, and the Start reports the
     // scanned source height as its output, so the geometry checked here is
     // the source's. The plan's resolved height is a rung (an explicit ask
     // snapped, or Auto under this node's transcode ceiling, which a Dolby
     // Vision reshape keeps below 2160) that a processed upgrade encodes to;
     // it never names a copy's geometry and is not an input here.
-    if file.video_codec.as_deref() != Some(codec)
-        || !profile_matches
-        || file.width != Some(i64::from(facts.width))
-        || file.height != Some(i64::from(facts.height))
-        || file.bit_depth != Some(i64::from(facts.bit_depth))
-        || facts.chroma_format_idc != 1
-        || facts.width == 0
-        || facts.height == 0
-        || facts.dolby_vision_config
-            != (preserve_dolby_vision && plurx_core::playback::is_dolby_vision(file))
-    {
-        return Err(());
+    if file.width != Some(i64::from(facts.width)) {
+        return Err(CopyHeadRefusal::Width {
+            head: facts.width,
+            scan: file.width,
+        });
+    }
+    if file.height != Some(i64::from(facts.height)) {
+        return Err(CopyHeadRefusal::Height {
+            head: facts.height,
+            scan: file.height,
+        });
+    }
+    if file.bit_depth != Some(i64::from(facts.bit_depth)) {
+        return Err(CopyHeadRefusal::BitDepth {
+            head: facts.bit_depth,
+            scan: file.bit_depth,
+        });
+    }
+    if facts.chroma_format_idc != 1 {
+        return Err(CopyHeadRefusal::ChromaFormat {
+            head: facts.chroma_format_idc,
+        });
+    }
+    let dolby_vision_config = preserve_dolby_vision && plurx_core::playback::is_dolby_vision(file);
+    if facts.dolby_vision_config != dolby_vision_config {
+        return Err(CopyHeadRefusal::DolbyVisionConfig {
+            head: facts.dolby_vision_config,
+            expected: dolby_vision_config,
+        });
     }
     // `None`: the copied sample entry carries no `colr` box. A stream copy
     // writes one only when the source's colour is specified; otherwise the
@@ -9510,7 +9944,7 @@ fn validate_prepared_copy_head(
                 preserve_dolby_vision,
                 convert_dolby_vision,
             )
-            .ok_or(())?,
+            .ok_or(CopyHeadRefusal::DolbyVisionProfileMissing)?,
         ),
         _ => None,
     };
@@ -9519,7 +9953,7 @@ fn validate_prepared_copy_head(
         "hlg" => Some(Transfer::Hlg),
         "sdr" => Some(Transfer::Sdr),
         "dolby_vision" => dolby_vision_base_transfer(file),
-        _ => return Err(()),
+        range => return Err(CopyHeadRefusal::DeliveredRangeUnknown { range }),
     };
     // A head that makes no transfer claim: no `colr` box at all, or H.273
     // code 2 ("unspecified"). Many SDR encodes ship this way (an HDTV H.264
@@ -9537,7 +9971,12 @@ fn validate_prepared_copy_head(
         // Profile 5 alone has no compatible base; its head declares the
         // transfer. Every other Dolby Vision head must carry its known base.
         (None, _) if dolby_vision_profile == Some(5) => {}
-        _ => return Err(()),
+        _ => {
+            return Err(CopyHeadRefusal::Transfer {
+                head: transfer,
+                expected: expected_transfer,
+            })
+        }
     }
     if !caps.video.iter().any(|entry| {
         entry.codec == codec
@@ -9549,23 +9988,39 @@ fn validate_prepared_copy_head(
                 None => actual_transfer.is_some_and(|actual| entry.present.contains(&actual)),
             }
     }) {
-        return Err(());
+        return Err(CopyHeadRefusal::ClientDecoder {
+            codec,
+            profile,
+            width: facts.width,
+            height: facts.height,
+            dolby_vision_profile,
+            transfer: actual_transfer,
+        });
     }
     if codec == "hevc" {
-        let tag = std::str::from_utf8(&facts.sample_entry).map_err(|_| ())?;
+        let tag = std::str::from_utf8(&facts.sample_entry).map_err(|_| {
+            CopyHeadRefusal::SampleEntryUnreadable {
+                head: facts.sample_entry,
+            }
+        })?;
         let dolby_vision_entry = matches!(tag, "dvh1" | "dvhe");
         if dolby_vision_entry {
             // Only a Dolby Vision delivery may carry a Dolby Vision sample
             // entry, and the profile claim checked above is what admits it.
             if dolby_vision_profile.is_none() {
-                return Err(());
+                return Err(CopyHeadRefusal::DolbyVisionSampleEntry {
+                    head: tag.to_owned(),
+                });
             }
-        } else if caps
+        } else if let Some(accepted) = caps
             .hls_hevc_sample_entries
             .as_ref()
-            .is_some_and(|entries| !entries.iter().any(|entry| entry == tag))
+            .filter(|entries| !entries.iter().any(|entry| entry == tag))
         {
-            return Err(());
+            return Err(CopyHeadRefusal::ClientSampleEntry {
+                head: tag.to_owned(),
+                accepted: accepted.clone(),
+            });
         }
     }
     Ok(())
@@ -10244,6 +10699,86 @@ mod source_copy_head_tests {
     /// the given Dolby Vision profiles enumerated.
     fn dolby_vision_caps(profiles: &[u8]) -> plurx_core::playback::DeviceCaps {
         serde_json::from_value(serde_json::json!({"v":2,"video":[{"codec":"hevc","profiles":["main","main10"],"max_height":2160,"max_width":3840,"present":["sdr","pq"],"dv_profiles":profiles}],"hls_hevc_sample_entries":["hvc1"],"dv_transport":"hls"})).expect("Dolby Vision capabilities fixture")
+    }
+    /// Production 2026-11-28: Air (M6 file 7020, Dolby Vision Profile 5).
+    /// Its `hvcC` header bytes 17 and 18 declare 8-bit while its SPS and the
+    /// scan row say 10-bit. The shared start refused it at
+    /// `growing.copy_head_caps` as `source_rescan_required` with no reason,
+    /// although a rescan reads 10-bit again and the header stays 8-bit.
+    #[test]
+    fn copy_head_depth_mismatch_names_its_condition_and_is_not_a_rescan() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let source = dolby_vision_file(5, 0, "Dolby Vision · Profile 5");
+        let caps = dolby_vision_caps(&[5]);
+        let mut head = dolby_vision_head(*b"dvh1", 16);
+        validate_prepared_copy_head(&source, &caps, (true, false), &head)
+            .expect("the same head at the scanned depth passes every condition");
+        head.bit_depth = 8;
+        let refusal = validate_prepared_copy_head(&source, &caps, (true, false), &head)
+            .expect_err("an 8-bit header over a 10-bit scan refuses");
+        assert_eq!(
+            refusal,
+            CopyHeadRefusal::BitDepth {
+                head: 8,
+                scan: Some(10)
+            }
+        );
+        assert_eq!(refusal.condition(), "bit_depth");
+        assert_eq!(
+            refusal.to_string(),
+            "bit_depth: head depth 8, scan depth 10"
+        );
+        assert_eq!(refusal.class(), CopyHeadRefusalClass::SourceDeclaration);
+        let class = SourceWorkerError::from(&refusal);
+        assert_eq!(
+            class,
+            SourceWorkerError::SourceDeclarationUnsupported("bit_depth")
+        );
+        assert_ne!(class, SourceWorkerError::RescanRequired);
+    }
+    /// `RescanRequired` is true only for a fact the scan never recorded, and
+    /// a client that cannot take the scanned head is refused as unsupported.
+    #[test]
+    fn copy_head_refusal_classes_say_what_a_rescan_can_change() {
+        use crate::transcode::source_actor::SourceWorkerError;
+        let caps = caps();
+        let good = facts();
+        let mut unscanned = file();
+        unscanned.bit_depth = None;
+        let refusal = validate_prepared_copy_head(&unscanned, &caps, (false, false), &good)
+            .expect_err("a scan row with no depth cannot confirm the head");
+        assert_eq!(
+            refusal,
+            CopyHeadRefusal::BitDepth {
+                head: 8,
+                scan: None
+            }
+        );
+        assert_eq!(
+            refusal.to_string(),
+            "bit_depth: head depth 8, scan depth not recorded"
+        );
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::RescanRequired
+        );
+        let mut narrow = caps.clone();
+        narrow.video[0].max_width = Some(1280);
+        let refusal = validate_prepared_copy_head(&file(), &narrow, (false, false), &good)
+            .expect_err("the client's geometry claim does not admit the head");
+        assert_eq!(refusal.condition(), "client_decoder");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::Unsupported
+        );
+        let mut chroma = good.clone();
+        chroma.chroma_format_idc = 2;
+        let refusal = validate_prepared_copy_head(&file(), &caps, (false, false), &chroma)
+            .expect_err("only 4:2:0 is delivered");
+        assert_eq!(
+            SourceWorkerError::from(&refusal),
+            SourceWorkerError::SourceDeclarationUnsupported("chroma_format")
+        );
     }
     #[test]
     fn source_copy_head_admits_profile8_preserve_for_a_client_that_enumerates_8() {

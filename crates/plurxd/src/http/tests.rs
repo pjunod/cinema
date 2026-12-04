@@ -2549,7 +2549,7 @@ fn bounded_catalogue_handler_inventory_keeps_reads_and_mutations_separate() {
         &compact_handler(
             system,
             "pub async fn library_shape",
-            "pub async fn probe_storage",
+            "async fn probe_storage",
         ),
         &["media_shape"],
     );
@@ -8844,6 +8844,214 @@ async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
             .len(),
         before
     );
+}
+
+/// Any signed-in viewer may Prepare a Dolby Vision title; a repeat joins the
+/// standing request, which the Picture row's state then reads. Files the
+/// title scan does not read are refused with a typed reason.
+#[tokio::test]
+async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
+    use plurx_core::domain::{DolbyVisionFacts, ItemKind, NewItem, ProbeResult};
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seed = seed_content(&state).await;
+    let movie = state
+        .store
+        .insert_item(&NewItem {
+            library_id: seed.lib,
+            kind: ItemKind::Movie,
+            parent_id: None,
+            title: "Profile 7 Prepare".into(),
+            year: Some(2026),
+            season_number: None,
+            episode_number: None,
+        })
+        .await
+        .expect("movie");
+    let probe = ProbeResult {
+        container: Some("mkv".into()),
+        video_codec: Some("hevc".into()),
+        dolby_vision: DolbyVisionFacts {
+            profile: Some(7),
+            el_present: Some(true),
+            rpu_present: Some(true),
+            ..Default::default()
+        },
+        raw_json: Some(r#"{"streams":[]}"#.into()),
+        ..Default::default()
+    };
+    let file = state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("DV file");
+    state
+        .store
+        .upsert_file(movie, "/media/prepare/profile7.mkv", 8_000, 100, &probe)
+        .await
+        .expect("fresh probe");
+    let uri = format!("/api/v1/files/{file}/enhancements/prepare");
+    assert_eq!(
+        call(&app, post(&uri, None, json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/users",
+            Some(&admin),
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, login) = call(
+        &app,
+        post(
+            "/api/v1/auth/login",
+            None,
+            json!({"username":"viewer","password":"longenough"}),
+        ),
+    )
+    .await;
+    let viewer = login["token"].as_str().expect("viewer token");
+    let (status, requested) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{requested}");
+    assert_eq!(requested["state"], "requested");
+    assert_eq!(requested["file_id"], file.to_string());
+    let expires = requested["expires_at_ms"].as_i64().expect("expiry");
+    let (status, joined) = call(&app, post(&uri, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    assert_eq!(joined["state"], "joined");
+    assert_eq!(joined["expires_at_ms"], expires);
+    assert!(
+        state
+            .store
+            .active_file_job(
+                plurx_core::store::background_jobs::JobKind::DvTitleScan,
+                file,
+                8_000,
+                100
+            )
+            .await
+            .expect("jobs")
+            .is_none(),
+        "the request is a dispatch hint; the worker enqueues and claims"
+    );
+
+    let plain = format!("/api/v1/files/{}/enhancements/prepare", seed.file);
+    let (status, refused) = call(&app, post(&plain, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "enhancement_not_applicable");
+    assert_eq!(
+        call(
+            &app,
+            post(
+                "/api/v1/files/999999/enhancements/prepare",
+                Some(viewer),
+                json!({})
+            )
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // View job: the title scan's own stages, for any viewer who can open the
+    // file; the admin-only facts only for an admin.
+    use plurx_core::store::background_jobs::{EnqueueJob, EnqueueOutcome, JobPayload, JobRequest};
+    // A title job is enqueued only against its demand row bound to a scanner,
+    // as the dispatcher does.
+    let scanner = "a".repeat(64);
+    let unbound = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("a DV title has a demand row");
+    state
+        .store
+        .bind_dv_title_demand(unbound.probe_revision, &scanner, 1, 1_000)
+        .await
+        .expect("bind scanner");
+    let demand = state
+        .store
+        .dv_title_demands(&scanner, 0, 1_000)
+        .await
+        .expect("demand read")
+        .into_iter()
+        .find(|demand| demand.file_id == file)
+        .expect("bound demand");
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let outcome = state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: job_id.clone(),
+            payload: JobPayload::DvTitleScan {
+                file_id: file,
+                source_size: demand.source_size,
+                source_mtime: demand.source_mtime,
+                probe_revision: demand.probe_revision,
+                scanner_digest: scanner.clone(),
+            },
+            dedupe_key: format!("dv-title-generation:{file}:1:test"),
+            priority: 0,
+            not_before_ms: 0,
+            now_ms: 1,
+            request: JobRequest {
+                scope: "dv-title".into(),
+                request_id: "a".repeat(64),
+                request_digest: "a".repeat(64),
+                consumer_kind: "dv_title_scan".into(),
+                consumer_ref: file.to_string(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("title job");
+    assert!(
+        matches!(outcome, EnqueueOutcome::Accepted { .. }),
+        "{outcome:?}"
+    );
+    let work = format!("/api/v1/enhancement-work/{job_id}");
+    let (status, view) = call(&app, get(&work, Some(viewer))).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["title"], "Dolby Vision title scan");
+    assert_eq!(view["file_id"], file);
+    assert_eq!(view["stages"][0]["id"], "requested");
+    assert_eq!(view["stages"][1]["state"], "current", "{view}");
+    assert!(view["admin"].is_null(), "{view}");
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    assert_eq!(admin_view["admin"]["prioritizable"], true, "{admin_view}");
+
+    let prioritize = format!("/api/v1/cluster/jobs/{job_id}/prioritize");
+    let (status, _) = call(&app, post(&prioritize, Some(viewer), json!({}))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, promoted) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{promoted}");
+    assert_eq!(promoted, json!({"id": job_id, "prioritized": true}));
+    let (status, repeated) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{repeated}");
+    assert_eq!(promoted, repeated);
+    let (status, admin_view) = call(&app, get(&work, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{admin_view}");
+    assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
+    assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    for missing in [
+        format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
+        "/api/v1/enhancement-work/not-a-job".to_owned(),
+    ] {
+        assert_eq!(
+            call(&app, get(&missing, Some(viewer))).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
 }
 
 #[tokio::test]
@@ -23355,6 +23563,98 @@ async fn the_creating_scan_key_reads_its_own_request_and_another_scan_key_gets_4
     );
 }
 
+#[tokio::test]
+async fn an_admin_can_add_one_library_file_and_read_its_durable_result() {
+    use plurx_core::domain::{LibraryKind, NewLibrary};
+
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let scan_token = scan_key(&app, &admin, json!(["scan:trigger", "status:read"])).await;
+    let dir = crate::test_tempdir().expect("library fixture");
+    let base = dir.path().canonicalize().expect("canonical");
+    let root = base.join("movies");
+    let other_root = base.join("other");
+    let movie = media(&root, "Heat (1995)", "Heat (1995).mkv");
+    let sibling = media(&root, "Dune (2021)", "Dune (2021).mkv");
+    let other = media(&other_root, "Brazil (1985)", "Brazil (1985).mkv");
+    let mut library_ids = Vec::new();
+    // No full scan is admitted. Only the manual file request can add media.
+    for (name, root) in [("Movies", &root), ("Other", &other_root)] {
+        let library = state
+            .store
+            .create_library(&NewLibrary {
+                name: name.into(),
+                kind: LibraryKind::Movies,
+                paths: vec![root.clone()],
+                anime: false,
+            })
+            .await
+            .expect("create library");
+        library_ids.push(library.id);
+    }
+    let library_id = library_ids[0];
+    let other_library = library_ids[1];
+    let url = format!("/api/v1/libraries/{library_id}/files");
+    let request = |token, path: &Path| post(&url, token, json!({ "path": path }));
+
+    let (status, _) = call(&app, request(Some(&scan_token), &movie)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&app, request(Some(&admin), &root)).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a folder must not start a scan"
+    );
+    let (status, body) = call(&app, request(Some(&admin), &other)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "path_outside_library");
+
+    #[cfg(unix)]
+    {
+        let symlink = root.join("shortcut.mkv");
+        std::os::unix::fs::symlink(&movie, &symlink).expect("symlink");
+        let (status, _) = call(&app, request(Some(&admin), &symlink)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let (status, queued) = call(&app, request(Some(&admin), &movie)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    assert_eq!(queued["status"], "queued");
+    let request_id = queued["request_id"].as_str().expect("request id");
+    let receipt = format!("{url}/requests/{request_id}");
+    let wrong_receipt = format!("/api/v1/libraries/{other_library}/files/requests/{request_id}");
+    let (status, _) = call(&app, get(&wrong_receipt, Some(&admin))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(&app, get(&receipt, Some(&scan_token))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        get(
+            &format!("/api/v1/scan/requests/{request_id}"),
+            Some(&scan_token),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let _worker = scan_worker(&state);
+    let (status, result) = call(&app, get(&format!("{receipt}?wait_ms=15000"), Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["status"], "scanned");
+    let files = result["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1, "{result}");
+    assert_eq!(files[0]["state"], "placed", "{result}");
+    assert_eq!(files[0]["path"], movie.display().to_string());
+    let item_id = files[0]["item_id"].as_i64().expect("item id");
+    assert_eq!(result["item_id_text"], item_id.to_string());
+    assert!(state
+        .store
+        .get_file_by_path(&sibling.to_string_lossy())
+        .await
+        .expect("look up sibling file")
+        .is_none());
+}
+
 /// A replacement credential never inherits a deleted key's scan ownership or
 /// idempotency namespace, even when SQLite reuses its numeric API-key id.
 #[tokio::test]
@@ -25353,14 +25653,7 @@ fn compatibility_and_federation_dtos_never_read_curation() {
 /// than an action that silently does nothing.
 #[tokio::test]
 async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
-    let (_, mut state) = test_state();
-    // The fixture's data directory is empty, so it configures no M7; give
-    // this server the experiment directory a daemon derives from its own.
-    let unconfigured = state.clone();
-    state.m7_experiment_dir = Some(crate::test_temp_path(format!(
-        "plurx-m7-{}",
-        uuid::Uuid::new_v4()
-    )));
+    let (_, state) = test_state();
     let app = router(state.clone());
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
@@ -25382,13 +25675,22 @@ async fn reevaluate_m7_is_admin_only_and_says_when_m7_is_not_configured() {
         .0,
         StatusCode::NOT_FOUND
     );
-    let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
-    assert_eq!(status, StatusCode::OK, "body: {report:?}");
-    assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
-
-    assert!(unconfigured.m7_experiment_dir.is_none());
-    let app = router(unconfigured);
     let (status, body) = call(&app, post(&path, Some(&admin), json!({}))).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "M7 is not configured on this server");
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Give the otherwise unconfigured fixture the directory a daemon derives.
+        assert!(state.m7_experiment_dir.is_none());
+        let mut state = state;
+        state.m7_experiment_dir = Some(crate::test_temp_path(format!(
+            "plurx-m7-{}",
+            uuid::Uuid::new_v4()
+        )));
+        let app = router(state);
+        let (status, report) = call(&app, post(&path, Some(&admin), json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "body: {report:?}");
+        assert_eq!(report["cleared"], 0, "the seeded title has no M7 record");
+    }
 }

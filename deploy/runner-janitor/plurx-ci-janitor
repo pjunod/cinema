@@ -201,7 +201,7 @@ unit_is_idle() {
 }
 
 # And the half the cgroup cannot see, which on this fleet is the larger half.
-# Lanes in `.github/workflows/` declare `container: ubuntu:24.04`, so the job
+# Lanes in `.forgejo/workflows/` declare `container: ubuntu:24.04`, so the job
 # is a Docker container: its processes live under Docker's cgroup and never
 # under the runner unit's, and `unit_is_idle` reads a daemon sitting alone
 # while a twenty-minute `cargo test` is in flight. That read cost four jobs

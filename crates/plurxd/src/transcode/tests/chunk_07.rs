@@ -1939,7 +1939,8 @@ async fn what_the_producer_makes_is_what_a_playback_finds() {
     // computing the recipe from its own inputs, finds it. A real client:
     // web, Apple and Android all send audio sinks, so the lookup is typed
     // (D1, main-merge defects 2026-10-04).
-    let web = plurx_core::playback::audio::AudioClaim {
+    let web = plurx_core::playback::audio::AudioClaim { hls_truehd_sample_entry: None,
+            muxed_copy: None,
         decoders: vec!["aac".into(), "mp3".into()],
         sinks: ["aac", "mp3"]
             .into_iter()
@@ -2051,6 +2052,7 @@ async fn d4_rolling_start_reads(
                 preserve_dolby_vision: false,
                 convert_dolby_vision: false,
                 dual_layer_as_copied: false,
+                hdr10plus_generated: false,
             },
             "paul",
             "pb-copy",
@@ -3426,6 +3428,7 @@ async fn manager_reads_prefs_and_runs_session_lifecycle() {
                 dual_layer_as_copied: false,
                 transcode_audio: true,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "paul",
             "pb-paul",
@@ -3525,6 +3528,7 @@ async fn a_new_session_supersedes_the_same_players_old_one() {
                 dual_layer_as_copied: false,
                 transcode_audio: false,
                 preserve_dolby_vision: false,
+                hdr10plus_generated: false,
             },
             "paul",
             "pb-paul",

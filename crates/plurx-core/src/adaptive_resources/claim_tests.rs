@@ -69,6 +69,94 @@ fn ledger(cpu: Metric<u64>, memory: Metric<u64>) -> ResourceLedger {
 }
 
 #[test]
+/// The fixed probe's metadata is an ordinary charge against a known memory
+/// ceiling (a node with no cgroup limit publishes its physical RAM): no
+/// special case, and a retained owner does not block the next pair.
+fn fixed_probe_metadata_is_an_ordinary_charge_against_known_memory() {
+    let reserve_probe = |ledger: &ResourceLedger| {
+        let roles = [
+            FamilyRoleDemand {
+                role: FamilyRole::Video,
+                demand: demand(1, 1, 8),
+                retained: None,
+            },
+            FamilyRoleDemand {
+                role: FamilyRole::Companion,
+                demand: WorkloadDemand {
+                    resources: Metric::Known(ResourceVector {
+                        peak_memory_bytes: 12,
+                        ..ResourceVector::default()
+                    }),
+                    limit_epoch: 1,
+                    trial: false,
+                },
+                retained: None,
+            },
+        ];
+        ledger.reserve_families_claiming(
+            &[FamilyDemand {
+                identity: ledger.new_family().expect("planning family"),
+                roles: &roles,
+            }],
+            Some(&[
+                MemoryClaim::UnknownProducerPeak,
+                MemoryClaim::PlanningMetadata,
+            ]),
+        )
+    };
+    let known = ledger(Metric::Known(100), Metric::Known(100));
+    assert!(matches!(
+        reserve_single(
+            &known,
+            FamilyRole::Companion,
+            demand(1, 1, 8),
+            Some(MemoryClaim::PlanningMetadata),
+        ),
+        Err(AdmissionRefusal::InvalidBundle)
+    ));
+    assert_eq!(
+        known
+            .assess(demand(1, 1, 8))
+            .expect("ordinary assessment")
+            .refusal,
+        None
+    );
+    let mut held = reserve_probe(&known).expect("first planning pair");
+    let metadata = held.pop().expect("metadata charge");
+    let used = |ledger: &ResourceLedger| {
+        ledger
+            .snapshot()
+            .expect("ledger snapshot")
+            .used
+            .peak_memory_bytes
+    };
+    assert_eq!(used(&known), 20);
+    drop(held);
+    assert_eq!(used(&known), 12);
+    let second = reserve_probe(&known).expect("next pair beside retained metadata");
+    assert_eq!(used(&known), 32);
+    drop(second);
+    drop(metadata);
+    assert_eq!(known.snapshot().expect("released").held, 0);
+
+    // Memory that cannot be read still refuses; a ceiling below the pair is
+    // a hard limit.
+    let missing = ledger(
+        Metric::Known(100),
+        Metric::Unknown(UnknownReason::Inaccessible),
+    );
+    assert!(matches!(
+        reserve_probe(&missing),
+        Err(AdmissionRefusal::InsufficientEvidence)
+    ));
+    let limited = ledger(Metric::Known(100), Metric::Known(19));
+    assert!(matches!(
+        reserve_probe(&limited),
+        Err(AdmissionRefusal::HardLimit(ResourceDimension::Memory))
+    ));
+}
+
+#[test]
 fn unknown_peak_batch_is_rejected_atomically() {
     let ledger = ledger(
         Metric::Known(100),
@@ -684,4 +772,146 @@ fn contained_siblings_must_fit_their_delegated_parent_together() {
     ));
     drop(first.pop());
     assert_eq!(ledger.snapshot().unwrap().held, 0);
+}
+
+#[test]
+fn unknown_measured_dimensions_name_their_reason() {
+    assert_eq!(
+        capacity(Metric::Known(1), Metric::Known(1)).describe_unknown(),
+        "none"
+    );
+    let mut unread = capacity(
+        Metric::Known(1),
+        Metric::Unknown(UnknownReason::Inaccessible),
+    );
+    unread.handles = Metric::Unknown(UnknownReason::Unbounded);
+    unread.hardware_slots = Metric::Unknown(UnknownReason::InsufficientEvidence);
+    assert_eq!(
+        unread.unknown_measured(),
+        [
+            (ResourceDimension::Memory, UnknownReason::Inaccessible),
+            (ResourceDimension::Handles, UnknownReason::Unbounded),
+        ]
+    );
+    assert_eq!(
+        unread.describe_unknown(),
+        "Memory=Inaccessible, Handles=Unbounded"
+    );
+}
+
+/// Only the exact fixed planning shape (one non-trial family: a Video
+/// producer with a process root and a Companion holding heap metadata
+/// alone) skips the residency rule; every other P/M bundle is refused.
+#[test]
+fn only_the_exact_planning_pair_skips_the_residency_rule() {
+    let metadata = |resources: ResourceVector| WorkloadDemand {
+        resources: Metric::Known(resources),
+        limit_epoch: 1,
+        trial: false,
+    };
+    let heap = ResourceVector {
+        peak_memory_bytes: 12,
+        ..ResourceVector::default()
+    };
+    let claims = [
+        MemoryClaim::UnknownProducerPeak,
+        MemoryClaim::PlanningMetadata,
+    ];
+    let reserve = |producer: WorkloadDemand, companion: WorkloadDemand, split: bool| {
+        let ledger = ledger(Metric::Known(100), Metric::Known(100));
+        let video = FamilyRoleDemand {
+            role: FamilyRole::Video,
+            demand: producer,
+            retained: None,
+        };
+        let held = FamilyRoleDemand {
+            role: FamilyRole::Companion,
+            demand: companion,
+            retained: None,
+        };
+        let result = if split {
+            let (first, second) = ([video], [held]);
+            ledger.reserve_families_claiming(
+                &[
+                    FamilyDemand {
+                        identity: ledger.new_family().expect("producer family"),
+                        roles: &first,
+                    },
+                    FamilyDemand {
+                        identity: ledger.new_family().expect("metadata family"),
+                        roles: &second,
+                    },
+                ],
+                Some(&claims),
+            )
+        } else {
+            let roles = [video, held];
+            ledger.reserve_families_claiming(
+                &[FamilyDemand {
+                    identity: ledger.new_family().expect("planning family"),
+                    roles: &roles,
+                }],
+                Some(&claims),
+            )
+        };
+        result.map(|held| held.len())
+    };
+    assert_eq!(reserve(demand(1, 1, 8), metadata(heap), false), Ok(2));
+    let refused = Err(AdmissionRefusal::InvalidBundle);
+    assert_eq!(
+        reserve(demand(1, 1, 8), metadata(heap), true),
+        refused,
+        "different families"
+    );
+    let trial = WorkloadDemand {
+        trial: true,
+        ..demand(1, 1, 8)
+    };
+    assert_eq!(
+        reserve(trial, metadata(heap), false),
+        refused,
+        "trial producer"
+    );
+    let processless = WorkloadDemand {
+        resources: Metric::Known(ResourceVector {
+            processes: 0,
+            ..vector(1, 8)
+        }),
+        ..demand(1, 1, 8)
+    };
+    assert_eq!(
+        reserve(processless, metadata(heap), false),
+        refused,
+        "producer without a process root"
+    );
+    for (name, extra) in [
+        (
+            "cpu",
+            ResourceVector {
+                cpu_ns_per_second: 1,
+                ..heap
+            },
+        ),
+        ("handles", ResourceVector { handles: 1, ..heap }),
+        (
+            "scratch",
+            ResourceVector {
+                scratch_bytes: 1,
+                ..heap
+            },
+        ),
+        (
+            "no heap",
+            ResourceVector {
+                peak_memory_bytes: 0,
+                ..heap
+            },
+        ),
+    ] {
+        assert_eq!(
+            reserve(demand(1, 1, 8), metadata(extra), false),
+            refused,
+            "metadata with {name}"
+        );
+    }
 }
