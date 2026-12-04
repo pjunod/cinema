@@ -74,6 +74,7 @@ let SETTINGS_SOURCE_LAUNCH_EPOCH=0;
 const SETTINGS_ENDPOINTS={
   libs:()=>api("/libraries"),settings:()=>api("/settings"),status:()=>api("/scan/status"),
   dvConversions:()=>api("/dv-conversions"),
+  maintenance:()=>api("/maintenance"),
   sys:()=>api("/system"),users:()=>api("/users"),trakt:()=>api("/trakt/status"),
   sharingStatus:()=>sharingManagementRead("/sharing/status"),sharingImports:()=>sharingManagementRead("/sharing/imports"),sharingExports:()=>sharingManagementRead("/sharing/exports"),sharingInvitations:()=>sharingManagementRead("/sharing/invitations"),
   developerReadiness:()=>api("/developer/readiness"),
@@ -121,7 +122,7 @@ const SETTINGS_MANIFEST={
   subtitles:{required:["subtitlePreferences","aiSubtitles"],secondary:[]},
   livetv:{required:["settings"],secondary:["developerReadiness"]},
   analysis:{required:["settings","analysis"],secondary:["developerReadiness"]},
-  maintenance:{required:["settings","dvConversions"],secondary:["developerReadiness"]},
+  maintenance:{required:["settings","dvConversions","maintenance"],secondary:["developerReadiness"]},
   users:{required:["settings","users"],secondary:[]},
   system:{required:["sys"],secondary:["https","sourceLaunch","settings"]},
   cluster:{required:["cluster"],secondary:["clusterOps","clusterFeatures","developerReadiness","settings"]},
@@ -277,6 +278,7 @@ function patchSettingsSecondary(tab,key,value){
     // overwrite an unsaved setting while diagnostics are still loading.
     applyDeveloperReadiness(value);
     if(tab==="cluster") patchClusterReadiness(value);
+    if(tab==="maintenance") patchMaintenanceChecks(value);
   }
   if(tab==="cluster"&&key==="clusterFeatures") patchClusterFeatures();
   if(tab==="cluster"&&key==="clusterOps"){
@@ -304,6 +306,7 @@ function patchSettingsSecondaryError(tab,key,error){
     const unavailable={unavailable:error&&error.message||"request failed"};
     applyDeveloperReadiness(unavailable);
     if(tab==="cluster") patchClusterReadiness(unavailable);
+    if(tab==="maintenance") patchMaintenanceChecks(unavailable);
   }
   if(tab==="cluster"&&key==="settings"){
     const settings=document.getElementById("cluster-settings");

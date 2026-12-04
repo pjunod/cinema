@@ -934,7 +934,7 @@ test("Settings loads only the active tab manifest", () => {
     subtitles: { required: ["subtitlePreferences", "aiSubtitles"], secondary: [] },
     livetv: { required: ["settings"], secondary: ["developerReadiness"] },
     analysis: { required: ["settings", "analysis"], secondary: ["developerReadiness"] },
-    maintenance: { required: ["settings", "dvConversions"], secondary: ["developerReadiness"] },
+    maintenance: { required: ["settings", "dvConversions", "maintenance"], secondary: ["developerReadiness"] },
     users: { required: ["settings", "users"], secondary: [] },
     // Resource limits (saved capacity choices) come only from /settings.
     system: { required: ["sys"], secondary: ["https", "sourceLaunch", "settings"] },
@@ -1315,9 +1315,12 @@ test("Dolby Vision settings controls have accessible names", () => {
     "the mode select no longer carries its own Save — the drawer's Save owns it");
   assert.match(shippedSource("saveLibDrawer"), /libraries\/\$\{id\}\/dv-conversion/,
     "the drawer Save writes the Dolby Vision mode");
-  const panel = shippedSource("dvDiskPanel");
-  assert.match(panel, /<label class="schedpair" for="dv-parallel">Parallel files/);
-  assert.match(panel, /aria-label="Save Dolby Vision conversion settings"/);
+  // Maintenance names its Dolby Vision controls; each saves when changed.
+  const panel = shippedSource("maintenanceBody");
+  assert.match(panel, /maintSelect\("dv_disk_convert_parallel",[^\n]*?settings\.dv_disk_convert_parallel\|\|1,"Files converted at once"\)/);
+  assert.match(panel, /maintSwitch\("dv_disk_keep_original",!!settings\.dv_disk_keep_original,"Keep the Profile 7 original"\)/);
+  assert.match(shippedSource("maintSelect"), /aria-label="\$\{esc\(label\)\}"/);
+  assert.match(shippedSource("maintSwitch"), /aria-label="\$\{esc\(label\)\}"/);
 
   const escapeHtml = (value) => String(value)
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
@@ -1407,7 +1410,10 @@ test("Dolby Vision settings controls have accessible names", () => {
 
   const renderRecovery = new Function(
     "esc",
-    `${shippedSource("dvRecoveryGuardsHtml")}; return dvRecoveryGuardsHtml;`,
+    `${shippedSource("maintPlural")}
+     ${shippedSource("dvRecoveryGuardsHtml")}
+     ${shippedSource("dvOrphanRowsHtml")}
+     return dv=>dvRecoveryGuardsHtml(dv)+"|ROWS|"+dvOrphanRowsHtml(dv);`,
   )(escapeHtml);
   const recovery = renderRecovery(
     {
@@ -1424,9 +1430,9 @@ test("Dolby Vision settings controls have accessible names", () => {
       },
     }
   );
-  assert.match(recovery, /<b>2<\/b> active guards · <b>4<\/b> transitions pending · 1 recording · 3 awaiting scratch cleanup · 4 ready for ledger retirement/);
-  assert.match(recovery, /Review orphaned recovery records \(9\)/);
-  assert.match(recovery, /Showing 1 of 9 orphaned records in this bounded snapshot/);
+  assert.match(recovery, /title="2 active · 4 transitions pending · 1 recording · 3 awaiting scratch cleanup · 4 ready for ledger retirement">2 recovery guards active · 4 transitions pending · <span class="warn">9 orphaned<\/span>/);
+  assert.match(recovery, /<b>Orphaned recovery records<\/b>/);
+  assert.match(recovery, /Showing 1 of 9 orphaned records\./);
   for (const escaped of ["guard-&lt;1&gt;", "/media/&lt;former&gt;.mkv", "/media/.&lt;guard&gt;.mkv"])
     assert.match(recovery, new RegExp(escaped));
   assert.doesNotMatch(recovery, /<former>|<guard>/,
@@ -1437,12 +1443,18 @@ test("Dolby Vision settings controls have accessible names", () => {
       orphans: [{ guard_id: "visible", state: "active", source_path: "/former" }],
     },
   });
-  assert.match(failVisibleRecovery, /Review orphaned recovery records \(1\)/,
+  assert.match(failVisibleRecovery, /<span class="warn">1 orphaned<\/span>/,
     "a concrete orphan row remains visible even if a future projection regresses its count");
-  assert.doesNotMatch(failVisibleRecovery, /No orphaned recovery records/);
-  assert.match(panel, /id="dv-recovery-guards"/);
+  assert.match(failVisibleRecovery, /<code>visible<\/code>/);
+  const countOnly = renderRecovery({ recovery_guards: { summary: { orphaned: 2 }, orphans: [] } });
+  assert.match(countOnly, /2 orphaned, but this bounded snapshot returned no records/,
+    "a count with no list says so rather than showing nothing");
+  const clean = renderRecovery({ recovery_guards: { summary: { active: 3 }, orphans: [] } });
+  assert.match(clean, /3 recovery guards active · none orphaned<\/span>\|ROWS\|$/, "with none orphaned there is nothing to list");
+  assert.match(panel, /statusId:"dv-recovery-guards",status:dvRecoveryGuardsHtml\(dv\)/);
+  assert.match(panel, /dvOrphanRowsHtml\(dv\)/);
   const paint = shippedSource("paintDvConversionProgress");
-  assert.match(paint, /recovery\.innerHTML=dvRecoveryGuardsHtml\(snapshot\)/,
+  assert.match(paint, /paintMaintenanceDv\(snapshot\)/,
     "an already-bounded active conversion refresh also repaints its guard lifecycle");
 });
 
@@ -1765,7 +1777,7 @@ test("Settings executes exact required and secondary waves for every tab", async
     playback:{required:["/settings"],secondary:["/developer/readiness"]},
     livetv:{required:["/settings"],secondary:["/developer/readiness"]},
     analysis:{required:["/settings","/analysis/summary"],secondary:["/developer/readiness"]},
-    maintenance:{required:["/settings","/dv-conversions"],secondary:["/developer/readiness"]},
+    maintenance:{required:["/settings","/dv-conversions","/maintenance"],secondary:["/developer/readiness"]},
     users:{required:["/settings","/users"],secondary:[]},
     // The Resource limits card paints from the saved capacity choices, which only
     // /settings carries; it fills its own mount, so the System page never waits for it.

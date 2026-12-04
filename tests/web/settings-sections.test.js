@@ -366,7 +366,7 @@ test("every section is a route, grouped in the rail's order", () => {
     subtitles: "aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles)",
     livetv: "liveTvPanel(d.settings,d.developerReadiness)",
     analysis: "analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness)",
-    maintenance: "maintenancePanel(d.settings,d.dvConversions,d.developerReadiness)",
+    maintenance: "maintenancePanel(d.settings,d.dvConversions,d.developerReadiness,d.maintenance)",
     users: "usersPanel(d.users,d.settings)",
     system: "systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch))",
     cluster: "clusterPanel(d)",
@@ -737,7 +737,6 @@ function developerPanels(){
       shippedSource("subtitleTranscriptionCard"),
       shippedSource("subtitleTranslationCard"),
       shippedSource("pgsOverlayCard"),
-      shippedSource("subtitleStoredSourcesCard"),
       shippedSource("subtitleBackfillCard"),
       shippedSource("chapterThumbnailsCard"),
       shippedSource("liveTvGuideCard"), shippedSource("liveTvDeinterlaceCard"),
@@ -767,18 +766,17 @@ function developerPanels(){
       shippedSource("playbackProtocolCard"), shippedSource("liveHlsRecoveryCard"),
       shippedSource("rateControlCard"),
       shippedSource("playbackPanel"), shippedSource("metadataPanel"),
-      shippedSource("searchSettingsCard"), shippedSource("windowsServerCard"),
-      shippedSource("maintenancePanel"), shippedSource("presetOpts"),
+      shippedSource("searchSettingsCard"), shippedSource("presetOpts"),
       "const SERVER={cluster_enabled:true}, RETRY_EVERY=[], ART_EVERY=[], CLEAN_EVERY=[];",
       shippedSource("settingsClusterEnabled"),
-      "const hdrDisplayPeakCard=()=>'',openInCard=()=>'',langOpts=()=>'',autoNextOn=()=>true,decodeLimitsSummary=()=>'',keyBackfillHtml=()=>'',togSelect=()=>'',precachePanel=()=>'',subtitleStorePanel=()=>'',dvDiskPanel=()=>'',telemetryPanel=()=>'',analysisSummaryCard=()=>'';",
+      "const hdrDisplayPeakCard=()=>'',openInCard=()=>'',langOpts=()=>'',autoNextOn=()=>true,decodeLimitsSummary=()=>'',keyBackfillHtml=()=>'',togSelect=()=>'',analysisSummaryCard=()=>'';",
       // `directedChangeRows` reads the live player and returns ""
       // when there is none, which is exactly the state a settings page is in.
       shippedSource("directedChangeRows"),
       "const SETTINGS_DATA=null,ME={is_admin:true},PLAYER=null;",
       shippedSource("developerPanel"),
       shippedSource("liveTvPanel"),
-      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,sourceLaunchCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,maintenancePanel,analysisSettingsPanel,clusterSettingsSection};",
+      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,sourceLaunchCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,analysisSettingsPanel,clusterSettingsSection};",
     ].join("\n");
   const panels = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "window", "Hls",
@@ -940,15 +938,6 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.match(graduatedPlayback, /FOOT:savePreparedQuality/);
   assert.doesNotMatch(graduatedPlayback, /AI captions|Set up speech captions/);
   assert.doesNotMatch(graduatedPlayback, /Leaves Developer when|pill warn">experimental/);
-  // Absent from the settings document is on: the store's switch defaults on.
-  // It sits in Maintenance beside the store it controls.
-  const maintenance = panels.maintenancePanel(settings, null, readiness);
-  assert.match(maintenance, /TOG:subsrc\|[^|]*\|[^|]*\|checked=true/);
-  assert.match(maintenance, /FOOT:saveSubtitleStoredSources/);
-  assert.match(
-    panels.maintenancePanel({ ...settings, subtitle_stored_sources: false }, null, readiness),
-    /TOG:subsrc\|[^|]*\|[^|]*\|checked=false/,
-  );
   // Neither the unseen schema report nor an unmet queue reading may remove
   // the switch or force a saved cluster/backfill choice off.
   const unmet = {items:[
@@ -977,7 +966,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.doesNotMatch(html, /Durable cluster work|Shared storage budgets|storageDomains/);
   assert.match(shippedSource("librariesPanel"), /\$\{storageDomainsCard\(\)\}/, "Libraries owns the storage-domain editor");
   assert.match(shippedSource("analysisSettingsPanel"), /togRow\("an-enabled"/, "Analysis keeps the analysis-worker switch");
-  assert.match(shippedSource("savePrecache"), /cache_produce_mins/, "Maintenance keeps the pre-transcoding cadence");
+  assert.match(shippedSource("maintenanceBody"), /"cache_produce_mins"/, "Maintenance keeps the pre-transcoding cadence");
   for (const id of ["pcpv1", "dvlr", "dvrenabled", "lcenabled", "lcsubjectenabled", "ca-enabled", "dvwin", "durable-analysis", "durable-pretranscode"])
     assert.ok(!html.includes(`TOG:${id}|`), `Developer no longer owns ${id}`);
   assert.doesNotMatch(html, /Playback surface contract|Web HLS startup recovery|HEVC sample-entry admission|Source probe compatibility|Search and classification|id="ui-enable"/);
@@ -989,8 +978,6 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.match(playback, /FOOT:saveLiveHlsRecovery/);
   assert.match(playback, /Advanced server delivery/);
   assert.match(panels.metadataPanel(settings, readiness), /onclick="showSearchSettings\(\)"/);
-  assert.match(panels.maintenancePanel({...settings,dolby_vision_convert:true}, null, readiness), /TOG:dvwin\|[^|]*\|[^|]*\|checked=true/);
-  assert.match(panels.maintenancePanel(settings, null, readiness), /FOOT:saveWindowsCompatibility/);
   assert.match(playback, /This saved switch is authoritative; readiness is advisory and never overrides your choice/);
   // The switch has to be wired to something. A control that renders and does
   // nothing is worse than no control: it reports a capability to the operator
@@ -1118,13 +1105,13 @@ test("server guidance sends disabled Live TV features to their current settings"
 });
 
 test("late readiness success and failure update evidence without repainting moved settings", () => {
-  const updates=[], chips=[];
-  const patch = new Function("applyDeveloperReadiness", "esc", "patchClusterReadiness", `
+  const updates=[], chips=[], checks=[];
+  const patch = new Function("applyDeveloperReadiness", "esc", "patchClusterReadiness", "patchMaintenanceChecks", `
     ${shippedConst("SETTINGS_MANIFEST")}
     ${shippedSource("patchSettingsSecondary")}
     ${shippedSource("patchSettingsSecondaryError")}
     return {ok:patchSettingsSecondary,fail:patchSettingsSecondaryError};
-  `)(value=>updates.push(value),esc,value=>chips.push(value));
+  `)(value=>updates.push(value),esc,value=>chips.push(value),value=>checks.push(value));
   // No document or renderSettings stub: touching the surrounding panel would
   // throw instead of silently losing an edit when the diagnostics arrive.
   for(const tab of ["metadata","playback","livetv","analysis","maintenance","developer","cluster"]){
@@ -1138,6 +1125,8 @@ test("late readiness success and failure update evidence without repainting move
   // Cluster's chips are redrawn in place from the same documents, and only
   // Cluster's.
   assert.deepEqual(chips,[updates[12],updates[13]]);
+  // Maintenance's check tables, likewise, and only Maintenance's.
+  assert.deepEqual(checks,[updates[8],updates[9]]);
 });
 
 test("Cluster's settings cards fill their own mount when /settings lands, and say so when it cannot", () => {
@@ -1615,63 +1604,6 @@ test("Automatic recovery is directly enabled and coverage remains advisory", () 
 
 // Fix C PR 3: the subtitle-source store's footprint and its producer's work,
 // on the card where background work says what it costs and where it stops.
-test("Maintenance shows the stored subtitle tracks: size, what is riding now, and where to turn it off", () => {
-  const render = new Function(
-    "esc",
-    `const setCard=(html,o)=>"CARD["+o.id+"]"+html;
-     const cardHead=(t,d,s)=>"HEAD:"+t+"|"+s+"|";
-     const fmtBytes=(n)=>n?n+" B":"";
-     const fmtDur=(ms)=>ms?Math.round(ms/60000)+"m":"";
-     ${shippedSource("subtitleStorePanel")}
-     return subtitleStorePanel;`,
-  )(esc);
-  const html = render({
-    subtitle_stored_sources: true,
-    vod_index_mins: 15,
-    subtitle_store: {
-      footprint: { bytes: 18866, directories: 3, measured_at_ms: 1 },
-      footprint_age_ms: 5 * 60000,
-      cap_bytes: 34359738368,
-      riding: [
-        { file_id: 5208, item_id: 77, title: "Bad <Boys>", tracks: 2, bytes_written: 4096, started_at_ms: 1, running_ms: 3 * 60000 },
-        { file_id: 5209, item_id: 0, title: "", tracks: 1, bytes_written: 0, started_at_ms: 1, running_ms: 0 },
-      ],
-      tracks_attempted: 5, kept: 3, empty: 1, malformed: 1, transient: 0,
-      bytes_written: 9000, manifests_published: 2, files_not_riding: 1, discarded_switch_off: 2,
-      gate: { open: true, reason: null },
-    },
-  });
-  assert.match(html, /CARD\[subsrcstore\]/);
-  assert.match(html, /HEAD:Stored subtitle tracks\|<span class="pill ok">18866 B · 3 files<\/span>/, "an open gate: the size in a good pill");
-  assert.match(html, /On this node the store holds <b>18866 B · 3 files<\/b> \(measured 5m ago\)/, "the size, on this node, and when it was measured");
-  assert.match(html, /<b><a href="#\/item\/77">Bad &lt;Boys&gt;<\/a><\/b>: keeping 2 PGS tracks, 4096 B written so far · running 3m/,
-    "a running ride by its escaped, linked title and how long it has run");
-  assert.match(html, /<b>File 5209<\/b>: keeping 1 PGS track, 0 B written so far · running just now/, "an untitled ride falls back to its file");
-  assert.match(html, /5 tracks attempted — 3 kept, 1 with no cues, 1 malformed, 0 to retry/);
-  assert.match(html, /1 file indexed without it after a riding pass failed/);
-  assert.match(html, /2 riding passes finished after it was turned off and kept nothing/);
-  assert.match(html, /href="#\/settings\/maintenance\/subsrccard"/, "the link lands on the switch");
-  assert.match(html, /a pass already running finishes its index but publishes none of the tracks it kept/, "what off does, exactly");
-  assert.doesNotMatch(html, /setwarn/);
-
-  // Switch on with a readiness concern: the card explains it without
-  // treating the observation as a feature gate.
-  const blocked = render({
-    subtitle_stored_sources: true,
-    subtitle_store: { riding: [], gate: { open: false, reason: "the startup self-test failed: ffprobe <7.1> and ffmpeg 8.0 differ" } },
-  });
-  assert.match(blocked, /HEAD:Stored subtitle tracks\|<span class="pill warn">readiness concern<\/span>/);
-  assert.match(blocked, /class="setwarn">⚠ <b>Review stored-track readiness:<\/b> the startup self-test failed: ffprobe &lt;7\.1&gt; and ffmpeg 8\.0 differ\./);
-
-  const idle = render({ subtitle_stored_sources: false, vod_index_mins: 15, subtitle_store: { riding: [], gate: { open: false, reason: "subtitles.stored_sources is off" } } });
-  assert.match(idle, /HEAD:Stored subtitle tracks\|<span class="pill">off<\/span>/);
-  assert.doesNotMatch(idle, /setwarn/, "off is a choice, not a fault");
-  assert.match(idle, /No index pass on this node is keeping PGS tracks right now/);
-  assert.match(idle, /not measured yet: the next background analysis pass's sweep measures it/);
-  const paused = render({ subtitle_stored_sources: true, vod_index_mins: 0, subtitle_store: { riding: [] } });
-  assert.match(paused, /not measured: background analysis is paused/, "true even when the sweep never runs");
-});
-
 test("a section route may name the element it lands on", () => {
   const r = new Function(
     "location", "history", "document",
@@ -1697,27 +1629,13 @@ test("a section route may name the element it lands on", () => {
   api.revealSettingsAnchor("maintenance");
   assert.equal(scrolled, 1, "once: a repaint does not scroll the reader back");
   assert.match(shippedSource("renderSettings"), /settingsPanel\(tab,d\)\}<\/div><\/div>`;\s*restoreSettingsMounts\(keep\);\s*revealSettingsAnchor\(tab\);/);
-  assert.match(shippedSource("subtitleStoredSourcesCard"), /\{id:"subsrccard"\}/, "the anchor is the switch's own card");
-  assert.match(shippedSource("maintenancePanel"), /subtitleStoredSourcesCard\(settings,readiness\)/, "and Maintenance draws it");
+  assert.match(shippedSource("maintenanceBody"), /maintRow\(\{id:"subsrccard",name:"Keep PGS subtitle tracks"/, "the anchor is the switch's own row");
 });
 
-test("Maintenance owns the timers, and each of its cards saves its own fields", () => {
-  const panel = shippedSource("maintenancePanel");
-  for (const card of ["precachePanel", "subtitleStorePanel", "dvDiskPanel", "telemetryPanel"]) assert.match(panel, new RegExp(`${card}\\(`));
-  for (const id of ["job-probe", "job-art", "job-clean", "job-boot"]) assert.match(panel, new RegExp(`"${id}"`));
+test("Libraries no longer carries the Maintenance settings", () => {
   const libraries = shippedSource("librariesPanel");
   for (const gone of ["maintenancePanel", "dvDiskPanel", "precachePanel", "telemetry"])
     assert.doesNotMatch(libraries, new RegExp(gone), `Libraries no longer carries ${gone}`);
-  const fields = (fn) => {
-    const body = shippedSource(fn);
-    return [...body.matchAll(/^\s*([a-z_]+):(?:Number\()?document\.getElementById/gm)].map((m) => m[1]).sort();
-  };
-  assert.deepEqual(fields("saveMaintenance"), ["artwork_retry_mins", "probe_retry_mins", "scan_on_startup", "transcode_cleanup_mins"]);
-  assert.deepEqual(fields("savePrecache"), ["cache_max_gb", "cache_produce_mins"]);
-  assert.deepEqual(fields("saveTelemetry"), ["telemetry_retain_days"]);
-  assert.deepEqual(fields("saveDvDiskSettings"), ["dv_disk_convert_parallel", "dv_disk_keep_original"]);
-  for (const fn of ["saveMaintenance", "savePrecache", "saveTelemetry", "saveDvDiskSettings"])
-    assert.doesNotMatch(shippedSource(fn), /\brender\(\)/, `${fn} no longer repaints the whole app to show a save`);
 });
 
 test("Metadata holds the providers; Integrations holds the services", () => {
@@ -2042,7 +1960,6 @@ test("a standalone server keeps every local switch; cluster switches live only i
   const html=panels.developerPanel(settings,{items:[]});
   assert.doesNotMatch(html,/Cluster work|Portable cluster backup|Cluster clock guard|Cluster media placement|Local catalogue reads|Share stored subtitle tracks|href="#\/settings\/cluster"/);
   assert.doesNotMatch(html,/cinema-sharing-enabled/,"the sharing switch lives on Settings → Sharing, not Developer");
-  assert.match(panels.maintenancePanel(settings,null,{items:[]}),/TOG:subsrc\|[^|]*\|[^|]*\|checked=true/,"stored tracks are a local choice");
   assert.match(panels.analysisSettingsPanel(settings,null,{items:[]}),/TOG:subbackfill\|[^|]*\|[^|]*\|checked=true/,"so is backfill");
   assert.match(panels.liveTvPanel(settings,{items:[]}),/TOG:lt-enable\|/,"and the Live TV switch");
   assert.doesNotMatch(panels.liveTvPanel(settings,{items:[]}),/keep a ready voter majority/);

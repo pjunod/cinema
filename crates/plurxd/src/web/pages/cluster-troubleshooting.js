@@ -413,8 +413,14 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
         try{
           const snapshot=await refreshDvConversions();
           if(!settingsCurrent(generation,tab)) return;
-          const guards=document.getElementById("dv-recovery-guards");
-          if(guards) guards.innerHTML=dvRecoveryGuardsHtml(snapshot);
+          paintMaintenanceDv(snapshot);
+        }catch(error){ if(error&&error.status===401) throw error; }
+      }
+      // A job that is running reports when it ends; read its record until it does.
+      if(maintRunActive(maintRuns())&&Date.now()>=MAINT_UI.pollAt){
+        try{
+          await refreshMaintenanceRuns();
+          if(!settingsCurrent(generation,tab)) return;
         }catch(error){ if(error&&error.status===401) throw error; }
       }
     }
