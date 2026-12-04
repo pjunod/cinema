@@ -378,7 +378,8 @@ function preparedFirstFrame(p,state,element,onFrame,onTimeout){
   element.addEventListener("timeupdate",state.frameListener);
 }
 
-function failPreparedReplacement(p,state,detail){
+function failPreparedReplacement(p,state,detail,
+  explanation="The browser stopped preparing the enhanced video."){
   if(preparedState(p)!==state) return;
   // A commit that began and never exposed the successor is the seam's
   // `refused`: nothing the viewer sees or hears has changed.
@@ -391,7 +392,7 @@ function failPreparedReplacement(p,state,detail){
   // took the picture, so nothing the viewer can see has changed.
   raisePlaybackSurface("log_only",{attached:playbackSurfaceGeneration(p)});
   if(typeof declinePreparedEnhancement==="function")
-    declinePreparedEnhancement(p,state,"The enhanced stream could not complete the switch. Playback continued on the original picture.");
+    declinePreparedEnhancement(p,state,`${explanation} Playback continued on the original picture.`);
   freePreparedReplacement(p,state);
   // Until now this only acknowledged, logged and freed -- which was right
   // while a preparation was something the server started on its own. A

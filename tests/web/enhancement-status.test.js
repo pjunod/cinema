@@ -88,3 +88,21 @@ test("clearing a predecessor's report keeps the chip during an owned enhancement
   c.clearEffectiveProcessing(p);
   assert.equal(c.playerEnhancementChip(p),"");
 });
+
+test("a prepared enhancement failure shows its specific reason without raw playback diagnostics",()=>{
+  const c=ctx();
+  vm.runInContext(fs.readFileSync("crates/plurxd/src/web/player/prepared-switch-measurement.js","utf8"),c);
+  const state={state:"committing",enhancementStatus:{stage:"preparing"},enhancementIntent:0};
+  const player={prepared:state,enhancementStatus:state.enhancementStatus};
+  Object.assign(c,{
+    preparedState:p=>p.prepared,reportPreparedSeamAfterWindow(){},queuePlaybackControlAcknowledgement(){},
+    clientLog(){},playbackContext:()=>({}),raisePlaybackSurface(){},playbackSurfaceGeneration(){},
+    freePreparedReplacement:p=>{p.prepared=null;},fallBackDirectedChange(){}
+  });
+  c.failPreparedReplacement(player,state,"deadline: phase=incumbent-frame frame_skew_ms=-82",
+    "The browser timed out aligning the two videos. Their last compared frames were 82 ms apart.");
+  const html=c.playerEnhancementChip(player);
+  assert.match(html,/Enhancement · declined/);
+  assert.match(html,/frames were 82 ms apart\. Playback continued on the original picture\./);
+  assert.doesNotMatch(html,/phase=|frame_skew_ms=/);
+});

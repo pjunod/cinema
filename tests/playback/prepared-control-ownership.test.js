@@ -139,6 +139,47 @@ function harness({ native = true, send = request => Promise.resolve(answer(reque
   };
 }
 
+test("prepared exposure restores speed before transferring sole audible ownership",()=>{
+  const h=harness({native:false});
+  let rate=1.2,muted=true;
+  const actions=[];
+  Object.defineProperty(h.successor,"playbackRate",{
+    get:()=>rate,
+    set(value){
+      assert.equal(muted,true,"rate is restored while the successor is muted");
+      assert.equal(h.p.sessionId,oldSession,"the incumbent still owns playback");
+      rate=value;
+      actions.push("rate");
+    }
+  });
+  Object.defineProperty(h.successor,"muted",{
+    get:()=>muted,
+    set(value){
+      assert.equal(h.incumbent.muted,true,"the predecessor is muted before unmuting the successor");
+      assert.equal(rate,1);
+      muted=value;
+      actions.push("unmute");
+    }
+  });
+  h.expose();
+  assert.deepEqual(actions,["rate","unmute"]);
+  assert.equal(h.successor.muted,false);
+});
+
+test("prepared exposure keeps the incumbent if the browser refuses the viewer's speed",()=>{
+  const h=harness({native:false});
+  h.successor.muted=true;
+  Object.defineProperty(h.successor,"playbackRate",{get:()=>1.2,set(){}});
+  const failures=[];
+  h.context.failPreparedReplacement=(p,state,reason)=>failures.push(reason);
+  assert.equal(h.context.exposePreparedReplacement(h.p,h.state,h.incumbent,h.successor,2317000),false);
+  assert.deepEqual(failures,["successor could not apply viewer playback rate"]);
+  assert.equal(h.p.sessionId,oldSession);
+  assert.equal(h.incumbent.muted,false);
+  assert.equal(h.successor.muted,true);
+  assert.equal(h.incumbent.id,"video");
+});
+
 function captionHarness() {
   const h = harness({ native: false }), c = h.context;
   for (const video of [h.incumbent, h.successor]) {
