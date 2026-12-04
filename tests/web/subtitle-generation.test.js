@@ -84,7 +84,7 @@ test("old attempt progress cannot replace the current claim",async()=>{
 // Activity state the job-route helpers touch, as the page declares it.
 function activityState(ctx){
   vm.runInContext(fs.readFileSync(path.join(WEB,"pages/activity-ui.js"),"utf8").match(/const ACTIVITY_UI=\{[\s\S]*?\n\};/)[0]+"globalThis.ACTIVITY_UI=ACTIVITY_UI;",ctx);
-  Object.assign(ctx,{ACTIVITY_DATA:{recEvents:new Map(),jobDetail:new Map(),acting:new Set()},ACTIVITY_ANALYSIS:{},ACTIVITY_CLUSTER:{},ACTIVITY_STARTS:{epoch:0},ACTIVITY_SNAPSHOT:null});
+  Object.assign(ctx,{ACTIVITY_DATA:{recEvents:new Map(),jobDetail:new Map(),acting:new Set()},ACTIVITY_ANALYSIS:{},ACTIVITY_CLUSTER:{},ACTIVITY_STARTS:{epoch:0},ACTIVITY_SNAPSHOT:null,ACTIVITY_EPOCH:0});
 }
 test("Activity job link opens Work with exactly that job, and keeps unrelated history state",()=>{
   const h=harness();activityState(h.ctx);h.ctx.history.state={scroll:42};

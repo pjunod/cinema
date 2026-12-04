@@ -15,6 +15,9 @@ const ACTIVITY_DATA={
   acting:new Set(),
 };
 const ACTIVITY_TAB_IDS=["now","work","starts","nodes"];
+// Bumped on sign-out. A read or a batch started under an older value belongs to
+// the previous account: it stores nothing and releases no busy flag of the new one.
+let ACTIVITY_EPOCH=0;
 
 async function viewActivity(generation=++PAGE_RENDER_GENERATION){
   layoutChrome("activity",'<div id="activity-root"></div>');
@@ -40,11 +43,12 @@ function normalizeActivityJobRoute(route){
 }
 // Sign-out: nothing of one account's view or data may paint for the next.
 function resetActivityWork(){
+  ACTIVITY_EPOCH++;
   Object.assign(ACTIVITY_UI,{tab:"now",scope:"",paused:false});
   ACTIVITY_UI.open.clear();ACTIVITY_UI.selected.clear();ACTIVITY_UI.frozen.clear();
   Object.assign(ACTIVITY_UI.work,{group:"all",state:"active",node:"",by:"",q:"",limit:50});
   Object.assign(ACTIVITY_UI.starts,{outcome:"all",slow:false,q:"",route:"",node:""});
-  Object.assign(ACTIVITY_DATA,{detail:null,detailAt:0,detailError:null,overview:null,overviewAt:0,overviewError:null,work:null,workAt:0,workError:null,workKey:"",starts:null,startsAt:0,startsError:null});
+  Object.assign(ACTIVITY_DATA,{detail:null,detailAt:0,detailError:null,overview:null,overviewAt:0,overviewError:null,work:null,workAt:0,workError:null,workKey:"",starts:null,startsAt:0,startsError:null,detailBusy:false,overviewBusy:false,workBusy:false,startsBusy:false});
   ACTIVITY_DATA.recEvents.clear();ACTIVITY_DATA.jobDetail.clear();ACTIVITY_DATA.acting.clear();
   Object.assign(ACTIVITY_ANALYSIS,{settings:null,settingsAt:0,coverage:null,coverageAt:0,repairs:null,repairsAt:0,busy:false});
   Object.assign(ACTIVITY_CLUSTER,{status:null,at:0,busy:false,error:null});
@@ -76,18 +80,18 @@ async function activityPoll(generation,first){
 }
 function activityCurrent(generation){return generation===PAGE_RENDER_GENERATION&&location.hash==="#/activity";}
 async function activityLoadDetail(generation){
-  const s=ACTIVITY_DATA;if(s.detailBusy||document.visibilityState==="hidden")return;
+  const s=ACTIVITY_DATA,epoch=ACTIVITY_EPOCH;if(s.detailBusy||document.visibilityState==="hidden")return;
   s.detailBusy=true;ACTIVITY_DETAIL_BUSY=generation;
   try{
     const d=await api("/activity/detail");
-    if(!activityCurrent(generation))return;
+    if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;
     s.detail=d;s.detailAt=Date.now();s.detailError=null;ACTIVITY_SNAPSHOT=d;
     if(d.dvr){dvrSetOverview(d.dvr);ACTIVITY_DVR.rows=d.dvr.active||[];}else ACTIVITY_DVR.rows=[];
     ACTIVITY_DVR.loaded=true;ACTIVITY_DVR.error=null;
     paintActivity(activityPillSummary());
     loadDvrRecent(generation);
-  }catch(e){if(e&&e.status===401)return;if(activityCurrent(generation))s.detailError=e.message||String(e);}
-  finally{s.detailBusy=false;ACTIVITY_DETAIL_BUSY=0;activityRepaint();}
+  }catch(e){if(e&&e.status===401)return;if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.detailError=e.message||String(e);}
+  finally{if(epoch===ACTIVITY_EPOCH){s.detailBusy=false;ACTIVITY_DETAIL_BUSY=0;activityRepaint();}}
 }
 // Recordings and Live TV ask Activity to refresh after acting on a capture.
 function renderActivityBody(generation=PAGE_RENDER_GENERATION){return activityLoadDetail(generation);}
@@ -95,11 +99,11 @@ function paintDvrHost(){if(location.hash==="#/activity")activityRepaint();else p
 function openDvrActivity(id){ACTIVITY_UI.tab="now";ACTIVITY_UI.open.add("rec:"+id);if(location.hash==="#/activity")activityRepaint();else location.hash="#/activity";}
 function dvrDetailRoute(){return location.hash.startsWith("#/recordings");}
 async function activityLoadOverview(generation){
-  const s=ACTIVITY_DATA;if(s.overviewBusy)return;
+  const s=ACTIVITY_DATA,epoch=ACTIVITY_EPOCH;if(s.overviewBusy)return;
   s.overviewBusy=true;
-  try{const o=await api("/cluster/jobs/overview");if(!activityCurrent(generation))return;s.overview=o;s.overviewAt=Date.now();s.overviewError=null;}
-  catch(e){if(activityCurrent(generation))s.overviewError=e.message||String(e);}
-  finally{s.overviewBusy=false;activityRepaint();}
+  try{const o=await api("/cluster/jobs/overview");if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation))return;s.overview=o;s.overviewAt=Date.now();s.overviewError=null;}
+  catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.overviewError=e.message||String(e);}
+  finally{if(epoch===ACTIVITY_EPOCH){s.overviewBusy=false;activityRepaint();}}
 }
 async function activityLoadRecEvents(id,generation){
   const cached=ACTIVITY_DATA.recEvents.get(id);

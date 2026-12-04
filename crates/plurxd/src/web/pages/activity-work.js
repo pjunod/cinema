@@ -39,29 +39,32 @@ function activityWorkQuery(){
   return String(p);
 }
 async function activityLoadWork(generation,force){
-  const s=ACTIVITY_DATA,url=activityWorkQuery();
+  const s=ACTIVITY_DATA,url=activityWorkQuery(),epoch=ACTIVITY_EPOCH;
   if(s.workBusy)return;
   if(!force&&s.workKey===url&&Date.now()-s.workAt<3000)return;
   s.workBusy=true;
   try{
     const page=await api(`/cluster/jobs?${url}`);
-    if(!activityCurrent(generation)||url!==activityWorkQuery())return;
+    if(epoch!==ACTIVITY_EPOCH||!activityCurrent(generation)||url!==activityWorkQuery())return;
     s.work=page;s.workKey=url;s.workAt=Date.now();s.workError=null;
-  }catch(e){if(activityCurrent(generation))s.workError=e.message||String(e);}
-  finally{s.workBusy=false;activityRepaint();}
+  }catch(e){if(epoch===ACTIVITY_EPOCH&&activityCurrent(generation))s.workError=e.message||String(e);}
+  finally{if(epoch===ACTIVITY_EPOCH){s.workBusy=false;activityRepaint();}}
+  if(epoch!==ACTIVITY_EPOCH)return;
   if(ACTIVITY_UI.work.group==="analysis")activityLoadAnalysis(generation);
 }
 async function activityLoadAnalysis(generation){
-  const a=ACTIVITY_ANALYSIS,now=Date.now();if(a.busy)return;
+  const a=ACTIVITY_ANALYSIS,now=Date.now(),epoch=ACTIVITY_EPOCH;if(a.busy)return;
   a.busy=true;
+  // Each answer lands only in the session that asked for it.
+  const mine=f=>v=>{if(epoch===ACTIVITY_EPOCH)f(v);};
   try{
     const jobs=[];
-    if(now-a.settingsAt>30000)jobs.push(api("/settings").then(v=>{a.settings=v;a.settingsAt=now;}));
-    if(now-a.coverageAt>30000)jobs.push(api("/analysis/coverage").then(v=>{a.coverage=v;a.coverageAt=now;}).catch(()=>{a.coverageAt=now;}));
-    if(now-a.repairsAt>60000)jobs.push(activityLoadRepairs().then(v=>{a.repairs=v;a.repairsAt=now;}).catch(()=>{a.repairsAt=now;}));
+    if(now-a.settingsAt>30000)jobs.push(api("/settings").then(mine(v=>{a.settings=v;a.settingsAt=now;})));
+    if(now-a.coverageAt>30000)jobs.push(api("/analysis/coverage").then(mine(v=>{a.coverage=v;a.coverageAt=now;}),mine(()=>{a.coverageAt=now;})));
+    if(now-a.repairsAt>60000)jobs.push(activityLoadRepairs().then(mine(v=>{a.repairs=v;a.repairsAt=now;}),mine(()=>{a.repairsAt=now;})));
     await Promise.all(jobs);
   }catch(e){}
-  finally{a.busy=false;if(activityCurrent(generation))activityRepaint();}
+  finally{if(epoch===ACTIVITY_EPOCH){a.busy=false;if(activityCurrent(generation))activityRepaint();}}
 }
 // Repairs appear only when there is something to repair. Both checks are the
 // servers' own dry runs: nothing changes until the operator applies them.
@@ -104,17 +107,30 @@ function activityMeasureCoverage(){return activityAct("coverage","Measuring cove
 async function activityApplyReconcile(){
   const r=ACTIVITY_ANALYSIS.repairs;if(!r||!r.reconcile.length)return;
   if(!confirm(`Re-create ${r.reconcile.length} queued ${r.reconcile.length===1?"request":"requests"} for the current analysis engine? Nothing is deleted; finished results are untouched.`))return;
+  const epoch=ACTIVITY_EPOCH;
   return activityAct("repair:reconcile","Requests re-created",async()=>{
-    let n=0;for(let i=0;i<r.reconcile.length;i+=100){const done=await api("/analysis/reconcile",{method:"POST",body:{dry_run:false,reassign_unavailable:false,candidates:r.reconcile.slice(i,i+100).map(({request_id,candidate_id})=>({request_id,candidate_id}))}});n+=(done.results||[]).filter(x=>x.status==="reconciled").length;}
-    ACTIVITY_ANALYSIS.repairsAt=0;return {note:`${n} re-created for the current engine`};
+    let n=0;
+    // The preview is spent whatever happens: a partial apply leaves rows that
+    // changed, so the next poll reads a fresh dry run before anything is offered.
+    try{
+      for(let i=0;i<r.reconcile.length;i+=100){
+        if(epoch!==ACTIVITY_EPOCH)return {note:"Stopped: signed out"};
+        const done=await api("/analysis/reconcile",{method:"POST",body:{dry_run:false,reassign_unavailable:false,candidates:r.reconcile.slice(i,i+100).map(({request_id,candidate_id})=>({request_id,candidate_id}))}});
+        n+=(done.results||[]).filter(x=>x.status==="reconciled").length;
+      }
+    }catch(e){throw new Error(`${n} re-created, then: ${e.message||e}`);}
+    finally{if(epoch===ACTIVITY_EPOCH)ACTIVITY_ANALYSIS.repairsAt=0;}
+    return {note:`${n} re-created for the current engine`};
   });
 }
 async function activityApplyLegacy(){
   const r=ACTIVITY_ANALYSIS.repairs;if(!r||!r.legacy.length)return;
   if(!confirm(`Index ${r.legacy.length} ${r.legacy.length===1?"file":"files"} again whose older index stopped early? Indexes that are complete are not replaced.`))return;
   return activityAct("repair:legacy","Repairs queued",async()=>{
-    const done=await api("/analysis/reopen",{method:"POST",body:{dry_run:false,limit:500,component:"fragment_index",repair_revision:"video-completion-v1",candidates:r.legacy}});
-    ACTIVITY_ANALYSIS.repairsAt=0;return {note:`${(done.results||[]).filter(x=>x.status==="created").length} repairs queued`};
+    let done;
+    try{done=await api("/analysis/reopen",{method:"POST",body:{dry_run:false,limit:500,component:"fragment_index",repair_revision:"video-completion-v1",candidates:r.legacy}});}
+    finally{ACTIVITY_ANALYSIS.repairsAt=0;}
+    return {note:`${(done.results||[]).filter(x=>x.status==="created").length} repairs queued`};
   });
 }
 
@@ -169,11 +185,15 @@ function activityGroupHeaderHtml(group,o){
 function activityAnalysisHeaderHtml(o){
   const a=ACTIVITY_ANALYSIS,s=a.settings||{},g=o&&o.groups.find(x=>x.id==="analysis");
   const cov=a.coverage&&a.coverage.last,tot=cov&&cov.total,running=a.coverage&&a.coverage.running;
-  const files=tot?Number(tot.files)||0:0,ready=tot?Number(tot.indexed)||0:0,failed=tot?(Number(tot.refused)||0):0,queued=tot?Math.max(0,files-ready-failed-(Number(tot.unsupported)||0)):0;
+  const files=tot?Number(tot.files)||0:0,ready=tot?Number(tot.indexed)||0:0,failed=tot?(Number(tot.refused)||0):0;
+  // Files whose node did not answer are unknown: neither ready nor queued.
+  const unknown=tot?(Number(tot.unobserved)||0)+(Number(tot.unavailable)||0):0;
+  const queued=tot?Math.max(0,files-ready-failed-unknown-(Number(tot.unsupported)||0)):0;
   const pct=n=>files?Math.max(0,Math.min(100,n/files*100)).toFixed(1):0;
   const head=tot?`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px">${esc(actNum(ready))} of ${esc(actNum(files))} files ready</b><span class="muted" style="font-size:13px">measured ${esc(cov.finished_at_ms?actAgo(cov.finished_at_ms):"earlier")}${cov.node_id&&activityClustered()?` on ${esc(activityNodeName(cov.node_id))}`:""} · ${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">measure again</a>`}</span></div>
     <div class="act-cover" role="img" aria-label="${esc(`${pct(ready)}% ready, ${pct(queued)}% queued, ${pct(failed)}% failed`)}"><i style="width:${pct(ready)}%;background:var(--good)"></i><i style="width:${pct(queued)}%;background:var(--accent)"></i><i style="width:${pct(failed)}%;background:var(--bad)"></i></div>
-    <div class="act-legend"><span><i style="background:var(--good)"></i>Ready ${esc(actNum(ready))}</span><span><i style="background:var(--accent)"></i>Queued or running ${esc(actNum(queued))}</span><span><i style="background:var(--bad)"></i>Failed ${esc(actNum(failed))}</span>${g&&g.pace_per_min&&g.queued?`<span>At ${esc(activityPaceText(g))} the queue empties.</span>`:""}</div>`
+    <div class="act-legend"><span><i style="background:var(--good)"></i>Ready ${esc(actNum(ready))}</span><span><i style="background:var(--accent)"></i>Queued or running ${esc(actNum(queued))}</span><span><i style="background:var(--bad)"></i>Failed ${esc(actNum(failed))}</span>${unknown?`<span class="warn">Unknown ${esc(actNum(unknown))}: their node did not answer</span>`:""}${g&&g.pace_per_min&&g.queued?`<span>At ${esc(activityPaceText(g))} the queue empties.</span>`:""}</div>`
+    :cov&&cov.error?`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px" class="bad">Coverage measurement failed</b><span class="muted" style="font-size:13px">${esc(cov.error)}${cov.node_id&&activityClustered()?` · on ${esc(activityNodeName(cov.node_id))}`:""} · ${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">try again</a>`}</span></div>`
     :`<div style="display:flex;gap:16px;align-items:baseline;flex-wrap:wrap"><b style="font-size:19px">Coverage not measured yet</b><span class="muted" style="font-size:13px">${running?`measuring ${esc(actNum(running.files_done))} of ${esc(actNum(running.files_total))}…`:`<a href="#/activity" onclick="activityMeasureCoverage();return false">measure now</a> · walks the whole catalogue in the background`}</span></div>`;
   const opt=(id,value,list,save)=>`<select id="${id}" onchange="${esc(save)}">${list.map(([v,l])=>`<option value="${esc(v)}"${String(value)===String(v)?" selected":""}>${esc(l)}</option>`).join("")}</select>`;
   const mins=s.vod_index_mins??15,readers=s.source_readers_per_root??2,tries=s.analysis_max_attempts??5;
@@ -202,7 +222,18 @@ function activityJobState(j){
   return actState("good","Done");
 }
 function activityOrdinal(n){const s=["th","st","nd","rd"],v=n%100;return n+(s[(v-20)%10]||s[v]||s[0]);}
-function activityJobProgressRow(j){return (ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.analysis&&ACTIVITY_DATA.detail.analysis.progress||[]).find(p=>p.durable_job_id===j.id&&(j.fence==null||p.durable_fence===j.fence));}
+// A progress row is this job's live progress only if it names this execution
+// (job id and fence), comes from the node that holds the lease, was written
+// within the last 30 s of the observation, and the lease is still live.
+function activityJobProgressRow(j){
+  const a=ACTIVITY_DATA.detail&&ACTIVITY_DATA.detail.analysis;
+  if(!j||j.state!=="running"||!a||!Array.isArray(a.progress))return undefined;
+  const now=Number.isFinite(a.now_ms)?a.now_ms:Date.now();
+  if(Number.isFinite(j.lease_expires_ms)&&j.lease_expires_ms<=Date.now())return undefined;
+  return a.progress.find(p=>p.durable_job_id===j.id&&p.durable_fence!=null&&p.durable_fence===j.fence
+    &&(!j.owner_node_id||p.node_id===j.owner_node_id)
+    &&Number.isFinite(p.updated_at_ms)&&Math.abs(now-p.updated_at_ms)<=30000);
+}
 function activityJobProgressHtml(j){
   const p=activityJobProgressRow(j);
   if(j.state==="running"&&p){
@@ -249,7 +280,7 @@ function activityJobDetailHtml(j){
   const stage=job.state==="running"&&p?actSection("Stage",String(p.stage||"").replace(/_/g," "),[["Stage","22%"],["Read","22%","mono"],["Speed","14%","mono"],["Elapsed","14%","mono"],["Time left","28%","mono"]],[[esc(String(p.stage||"").replace(/_/g," ")),esc(p.total_bytes?`${fmtBytes(p.bytes_read)} of ${fmtBytes(p.total_bytes)}`:fmtBytes(p.bytes_read)||"—"),esc(p.throughput_bps?`${fmtBytes(p.throughput_bps)}/s`:"—"),esc(actSpan(p.elapsed_ms)),esc(p.eta_ms!=null?`about ${actSpan(p.eta_ms)}`:"—")]],"")
     :`<div class="act-dsec"><div class="act-dhead"><b>Stage</b><span>${esc(job.state==="queued"?(j.reason||activityJobWaitText(job)):job.state==="running"?"Running · no progress reported":job.state==="failed"?`Stopped after ${actPlural(charged,"try","tries")}`:job.state)}</span></div></div>`;
   const now=job.observed_at_ms||Date.now();
-  const hist=attempts.slice().reverse().map(a=>[esc(activityNodeName(a.node_id)),esc(({succeeded:"Succeeded",failed:"Failed",yielded:"Yielded",retry:"Failed · retried",lease_expired:"Lease lapsed",cancelled:"Cancelled"})[a.outcome]||(a.outcome?String(a.outcome):"Running")),a.error_code?`${esc(analysisErrorInfo(a.error_code).title)} <span class="mono muted">${esc(a.error_code)}</span>`:esc(a.outcome==="yielded"?"Gave its slot to playback":"—"),esc(actClock(a.started_at_ms)),esc(actSpan((a.finished_at_ms??now)-a.started_at_ms))]);
+  const hist=attempts.slice().reverse().map(a=>[esc(activityNodeName(a.node_id)),esc(({succeeded:"Succeeded",failed:"Failed",yielded:"Yielded",retry:"Failed · retried",lease_expired:"Lease lapsed",cancelled:"Cancelled"})[a.outcome]||(a.outcome?String(a.outcome):"Running")),a.error_code?`${esc(analysisErrorInfo(a.error_code).title)} <span class="mono muted">${esc(a.error_code)}</span>`:esc(a.outcome==="yielded"||a.outcome==="failed"||a.outcome==="retry"?"Reason not recorded":"—"),esc(actClock(a.started_at_ms)),esc(actSpan((a.finished_at_ms??now)-a.started_at_ms))]);
   const history=actSection("History",detail?actPlural(hist.length,"attempt"):(cached&&cached.error?"unavailable":"loading…"),[["Node","14%"],["Outcome","16%"],["Reason","36%"],["Started","18%","mono"],["Elapsed","16%","mono"]],hist,cached&&cached.error?`Could not load: ${cached.error}`:"No attempts yet.");
   const note=yields&&!charged?"A yield hands work back without counting as a failure.":job.state==="failed"&&job.error_code?analysisErrorInfo(job.error_code).next:"";
   return actBox(facts+stage+history+actFoot(note,activityJobActions(job,true)));

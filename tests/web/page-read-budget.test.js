@@ -314,7 +314,7 @@ function activityDetailHarness(api, location, document) {
   const harness = new Function(
     "api", "location", "document", "state",
     `const ACTIVITY_DATA={detail:null,detailAt:0,detailError:null,detailBusy:false};
-     let ACTIVITY_SNAPSHOT=null,ACTIVITY_DETAIL_BUSY=0;
+     let ACTIVITY_SNAPSHOT=null,ACTIVITY_DETAIL_BUSY=0,ACTIVITY_EPOCH=0;
      const ACTIVITY_DVR={rows:[],loaded:false,error:null};
      function dvrSetOverview(){} function loadDvrRecent(){}
      function activityPillSummary(){return [];} function paintActivity(){state.pills++;}

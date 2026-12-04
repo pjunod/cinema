@@ -53,6 +53,11 @@ function activityChevron(key,label="Show details"){
   return `<button class="chev quiet" aria-expanded="${open}" aria-label="${esc(label)}" onclick="activityToggle(${esc(JSON.stringify(key))})">${open?"▾":"▸"}</button>`;
 }
 
+// A <details> inside a row's detail remembers itself the same way rows do.
+function activityDetailToggle(el){
+  const key=el.getAttribute("data-detail-key");if(!key)return;
+  if(el.open)ACTIVITY_UI.open.add(key);else ACTIVITY_UI.open.delete(key);
+}
 // ---- morph -----------------------------------------------------------------
 // Make `from` look like `to` while keeping every node that can be kept. Children
 // are matched by `data-key` when they carry one and by position otherwise, which
