@@ -52,6 +52,10 @@ test('every movie-start request is classed as playback and Live TV as live_tv',(
     '/hls/0f0e/keepalive':'playback',
     '/sessions/5':'playback',
     '/stream/9/status':'playback',
+    '/library-channels/abc/sessions':'playback',
+    '/playback-handoffs':'playback',
+    '/files/7/directory':'browse',
+    '/library-channels/abc':'browse',
     '/live-tv/channels/7.1/sessions':'live_tv',
     '/live-tv/sessions/abc/keepalive':'live_tv',
     '/live-tv/starts/abc':'live_tv',
@@ -113,6 +117,15 @@ test('Live TV requests are recorded as live_tv with the typed code, and an unans
   assert.deepEqual([lost.kind,lost.facts.route,lost.facts.method,lost.facts.failure],['error','live_tv','PUT','browser_network']);
 });
 
+test('a Live TV answer that settles after a sign-out is not recorded',async()=>{
+  const f=environment();
+  f.replies.push(async()=>{f.run('AUTH_GENERATION=2');return {ok:false,status:503,headers:{get:()=>null},json:async()=>({code:'drm_unsupported'})};});
+  await assert.rejects(f.run('liveTvRequest("/live-tv/channels/7.1/sessions","POST",45000,true,false,{})'));
+  f.replies.push(async()=>{f.run('AUTH_GENERATION=3');throw new TypeError('Failed to fetch');});
+  await assert.rejects(f.run('liveTvRequest("/live-tv/sessions/abc/keepalive","PUT",15000)'));
+  assert.equal(f.requests().length,0);
+});
+
 test('a start that fails before media attaches still records a failed playback event',()=>{
   const f=environment();
   f.run('PLAYER={method:"transcode",fileId:7,sessionId:null,mediaAttachment:null};newAttempt("cold-start");');
@@ -127,5 +140,16 @@ test('a late failure from a superseded attempt or another sign-in does not mark 
   f.run('PLAYER={method:"transcode",fileId:7,sessionId:null,mediaAttachment:null};newAttempt("cold-start");var OLD=PLAYER.attemptId;newAttempt("resume");');
   f.run('clientLog({level:"error",event:"stream_refused",attempt:OLD,session:null})');
   f.run('AUTH_GENERATION=2;clientLog({level:"error",event:"stream_refused",attempt:PLAYER.attemptId,session:null})');
+  assert.equal(f.events().filter(e=>e.domain==='playback').length,0);
+});
+
+test('once media attaches the attempt no longer owns events, so a fenced attachment stays fenced',()=>{
+  const f=environment();
+  const margin=fs.readFileSync(WEB+'player/decode-margin.js','utf8');
+  // The production retirement line, not a copy of it.
+  assert.match(margin,/CinemaDiagnostics\?\.attach\(token,AUTH_GENERATION\);\}catch\(_\)\{\}\n(?:\s*\/\/.*\n)*\s*p\.diagnosticAttempt=null;/);
+  f.run('PLAYER={method:"transcode",fileId:7,sessionId:null,mediaAttachment:null};newAttempt("cold-start");');
+  f.run('PLAYER.mediaAttachment={id:1};CinemaDiagnostics.attach(PLAYER.mediaAttachment,AUTH_GENERATION);PLAYER.diagnosticAttempt=null;');
+  f.run('PLAYER.mediaAttachment=null;clientLog({level:"error",event:"stream_refused",attempt:PLAYER.attemptId,session:null})');
   assert.equal(f.events().filter(e=>e.domain==='playback').length,0);
 });

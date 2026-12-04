@@ -151,6 +151,7 @@
     "model_changed",
     "model_self_test_failed",
     "model_unverified",
+    "native_playback_failed",
     "network_error",
     "no_capable_node",
     "no_external_ids",

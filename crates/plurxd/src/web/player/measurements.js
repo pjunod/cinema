@@ -182,7 +182,8 @@ function newAttempt(reason){
   PLAYER.attemptId=`a${++ATTEMPT_SEQ}`;
   PLAYER.attemptReason=reason||"cold-start";
   PLAYER.attemptAt=performance.now();
-  // The attempt owns its diagnostic events until a media attachment exists.
+  // The attempt owns its diagnostic events until a media attachment exists
+  // (beginPlaybackMediaAttachment retires it).
   // A start can fail before anything attaches — the session create refused —
   // and that failure is the one a report most needs.
   PLAYER.diagnosticAttempt={id:PLAYER.attemptId};

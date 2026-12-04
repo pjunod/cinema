@@ -456,6 +456,9 @@ function beginPlaybackMediaAttachment(p,{sourceVideo=false}={}){
   if(typeof translationAttachmentDidBegin==="function")translationAttachmentDidBegin(p,token);
   if(typeof sharedCaptionAttachmentDidBegin==="function")sharedCaptionAttachmentDidBegin(p,token);
   try{window.CinemaDiagnostics?.attach(token,AUTH_GENERATION);}catch(_){}
+  // The attempt owned its events only until media attached. Retire it, so a
+  // later fence that nulls mediaAttachment fences diagnostics too.
+  p.diagnosticAttempt=null;
   // A deliberate reopen mints a new attachment. Clear the retired attempt
   // only after the old attachment can no longer pass its identity closure.
   p.terminalStop=null;

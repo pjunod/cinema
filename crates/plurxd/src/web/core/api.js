@@ -12,8 +12,9 @@ function diagnosticRouteFor(path){
   if(p.startsWith("/auth")||p==="/me") return "auth";
   if(p.startsWith("/diagnostics")) return "diagnostics";
   if(p.startsWith("/live-tv/")||p==="/live-tv") return "live_tv";
-  if(p.startsWith("/sessions")||p.startsWith("/stream")||p.startsWith("/hls/")
-    ||/\/files\/[^/]+\/(?:decision|direct|stream\.mp4|hls\/)/.test(p)) return "playback";
+  if(p.startsWith("/sessions")||p.startsWith("/stream")||p.startsWith("/hls/")||p.startsWith("/playback-handoffs")
+    ||/^\/library-channels\/[^/]+\/sessions(?:\/|$)/.test(p)
+    ||/\/files\/[^/]+\/(?:decision|direct|stream\.mp4|hls)(?:\/|$)/.test(p)) return "playback";
   if(p.startsWith("/settings")) return "settings";
   return "browse";
 }
