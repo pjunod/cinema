@@ -563,8 +563,14 @@ impl PlexSession {
         if let Some(prepared) = live.prepared.as_mut() {
             prepared.committed = true;
         }
+        // The successor's own first-fetch seed never outranks what the
+        // viewer reported (the commit exchange itself is a report); only a
+        // newer report of its own does.
         if let Some(seed) = seed {
-            if live.reported.is_none_or(|own| own.at < seed.at) {
+            if live
+                .reported
+                .is_none_or(|own| own.seeded || own.at < seed.at)
+            {
                 live.reported = Some(seed);
             }
         }

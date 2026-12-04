@@ -683,14 +683,17 @@ pub(crate) struct Served {
     pub(crate) delivery: PlexDelivery,
 }
 
-/// Where the viewer last said it is (playback §6 "T4a"): an accepted
-/// control exchange or an applied beat.
+/// Where the viewer is (playback §6 "T4a"): an accepted control exchange
+/// or an applied beat, or, until the first of those, the start of the first
+/// segment it fetched.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reported {
     pub(crate) position_ms: i64,
     /// Playback rate 0 or a `hold` demand.
     pub(crate) paused: bool,
     pub(crate) at: Instant,
+    /// Seeded from the first segment fetch, not reported by the viewer.
+    pub(crate) seeded: bool,
 }
 
 struct Live {
@@ -701,9 +704,9 @@ struct Live {
     ending: Option<&'static str>,
     highest_segment: Option<u32>,
     delivered_bytes: i64,
-    /// The viewer's own last report; the timeline, the status and End's
-    /// stopped timeline carry it. The segment estimate stands in only
-    /// before the first report.
+    /// The viewer's own last report, seeded at the first segment fetch;
+    /// the timeline, the status and End's stopped timeline carry it.
+    /// `None` until a segment was fetched: then Plex hears no position.
     reported: Option<Reported>,
     /// The control fence: the client instance and its highest sequence.
     control: Option<(String, u64)>,
@@ -1114,10 +1117,29 @@ impl PlexSession {
             .is_ok_and(|r| r.is_ok())
     }
 
-    /// A segment this session served: progress for the timeline and status.
+    /// A segment this session served: progress for the status. The first
+    /// one fetched seeds the viewer's position at that segment's start, so
+    /// a client that reports late (Apple sends control only on a change,
+    /// and its first beat about 10 s in) is never reported ahead of where
+    /// it started, and goes `paused` after [`REPORT_STALE`] without a
+    /// report.
     pub(crate) fn served_segment(&self, number: u32, bytes: i64) {
+        let start = self
+            .served()
+            .and_then(|served| served.index.segment_start_ms(number));
+        let now = Instant::now();
         let mut live = self.live.lock().expect("plex session");
-        live.active(Instant::now());
+        live.active(now);
+        if live.reported.is_none() {
+            if let Some(start) = start {
+                live.reported = Some(Reported {
+                    position_ms: start,
+                    paused: false,
+                    at: now,
+                    seeded: true,
+                });
+            }
+        }
         live.highest_segment = Some(live.highest_segment.map_or(number, |h| h.max(number)));
         live.delivered_bytes = live.delivered_bytes.saturating_add(bytes);
     }
@@ -1144,38 +1166,38 @@ impl PlexSession {
             position_ms: position_ms.max(0),
             paused,
             at: now,
+            seeded: false,
         });
     }
 
-    /// What this session tells Plex at `now`: the last reported position,
-    /// paused when the viewer paused or stopped reporting more than
-    /// [`REPORT_STALE`] ago; before any report, playing at the segment
-    /// estimate.
-    pub(crate) fn own_position(&self, now: Instant) -> (TimelineState, i64) {
+    /// What this session tells Plex at `now`: the last reported (or
+    /// seeded) position, paused when the viewer paused or nothing was
+    /// reported for more than [`REPORT_STALE`]. `None` before any segment
+    /// was fetched: Plex is told no position rather than a made-up one
+    /// (a paused 0 could reset its `viewOffset`).
+    pub(crate) fn own_position(&self, now: Instant) -> Option<(TimelineState, i64)> {
         let duration = self.served().map_or(i64::MAX, |served| served.duration_ms);
-        let reported = self.live.lock().expect("plex session").reported;
-        match reported {
-            Some(r) => (
-                if r.paused || now.saturating_duration_since(r.at) > REPORT_STALE {
-                    TimelineState::Paused
-                } else {
-                    TimelineState::Playing
-                },
-                r.position_ms.min(duration),
-            ),
-            None => (TimelineState::Playing, self.fetched_ms()),
-        }
+        let r = self.live.lock().expect("plex session").reported?;
+        Some((
+            if r.paused || now.saturating_duration_since(r.at) > REPORT_STALE {
+                TimelineState::Paused
+            } else {
+                TimelineState::Playing
+            },
+            r.position_ms.min(duration),
+        ))
     }
 
     /// What Plex hears from this session at `now`. An uncommitted successor
     /// is not what the viewer watches: it is paused where its predecessor
-    /// is (`None` once the predecessor is gone).
+    /// is, and silent once the predecessor is gone or has no position.
     pub(crate) fn plex_position(&self, now: Instant) -> Option<(TimelineState, i64)> {
         match self.uncommitted_predecessor() {
             Some(predecessor) => {
-                predecessor.map(|p| (TimelineState::Paused, p.own_position(now).1))
+                let (_, position) = predecessor?.own_position(now)?;
+                Some((TimelineState::Paused, position))
             }
-            None => Some(self.own_position(now)),
+            None => self.own_position(now),
         }
     }
 
@@ -1364,9 +1386,11 @@ impl PlexSession {
         let Some(served) = self.served() else {
             return;
         };
-        let (state, position) = self
-            .plex_position(now)
-            .unwrap_or((TimelineState::Paused, 0));
+        // No position known (nothing fetched yet, or an uncommitted
+        // successor whose predecessor is gone): nothing is reported.
+        let Some((state, position)) = self.plex_position(now) else {
+            return;
+        };
         if let Err(error) = self
             .client
             .timeline(

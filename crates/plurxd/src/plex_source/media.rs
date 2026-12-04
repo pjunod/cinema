@@ -468,7 +468,7 @@ fn status(session: &PlexSession) -> Response {
     // The viewer's own position; how far it fetched stays the estimate.
     let reported = session
         .plex_position(Instant::now())
-        .map_or(0, |(_, position)| position);
+        .map(|(_, position)| position);
     let position = session.fetched_ms();
     let segments = u64::from(served.index.segments());
     let status = SharedVodStatus {
@@ -486,7 +486,7 @@ fn status(session: &PlexSession) -> Response {
         producer_hold: None,
         producer_decision: None,
         control_demand: None,
-        reported_position_ms: Some(reported),
+        reported_position_ms: reported,
         client_runway_ms: None,
         render_state: None,
         server_ready_state: "ready".into(),

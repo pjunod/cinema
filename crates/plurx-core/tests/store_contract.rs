@@ -161,6 +161,9 @@ mod sharing_catalogue_source;
 #[path = "store_contract/sharing_member_floor.rs"]
 mod sharing_member_floor;
 #[cfg(feature = "hiqlite-contract-tests")]
+#[path = "store_contract/sharing_plex_progress.rs"]
+mod sharing_plex_progress;
+#[cfg(feature = "hiqlite-contract-tests")]
 #[path = "store_contract/sharing_principal_runtime.rs"]
 mod sharing_principal_runtime;
 #[cfg(feature = "hiqlite-contract-tests")]

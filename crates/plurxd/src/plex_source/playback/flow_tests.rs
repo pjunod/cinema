@@ -893,8 +893,13 @@ async fn an_idle_plex_session_ends_and_settles_and_a_touched_one_does_not() {
     assert!(!session.idle_at(started + IDLE_TIMEOUT * 10));
     drop(open);
 
-    // A request touches it: the deadline moves with it.
+    // A request touches it: the deadline moves with it. The viewer fetched
+    // its first segment, so the session has a position (playback §6).
     tokio::time::sleep(Duration::from_millis(20)).await;
+    let (status, _, _, _) = h
+        .call(Method::GET, &format!("{base}/seg0.ts"), VIEWER, &[], None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
     let (status, _, _, _) = h
         .call(Method::GET, &format!("{base}/status"), VIEWER, &[], None)
         .await;
@@ -921,7 +926,7 @@ async fn an_idle_plex_session_ends_and_settles_and_a_touched_one_does_not() {
         .pms
         .asked("/:/timeline")
         .iter()
-        .any(|t| t.contains("state=stopped")));
+        .any(|t| t.contains("state=stopped") && t.contains("time=0&")));
     assert!(h.state().sharing.plex_sessions.get(session_id).is_none());
     let (status, _, _, _) = h
         .call(
@@ -1557,7 +1562,7 @@ mod successors {
 
     /// One control exchange from a player at `height`, accepting the shared
     /// successor; `dual` is its `dual_player_preparation`.
-    fn exchange(
+    pub(super) fn exchange(
         answer: &Value,
         sequence: u64,
         height: i64,
@@ -1584,13 +1589,13 @@ mod successors {
         })
     }
 
-    fn ack(action_id: &str, state: &str) -> Value {
+    pub(super) fn ack(action_id: &str, state: &str) -> Value {
         json!({"action_id": action_id, "state": state, "buffered_through_ms": 4000,
                "committed_media_origin_ms": 0, "first_frame_unix_ms": clock_ms()})
     }
 
     /// A control exchange through the public router: status and body.
-    async fn control(h: &Harness, session: Uuid, body: &Value) -> (StatusCode, Vec<u8>) {
+    pub(super) async fn control(h: &Harness, session: Uuid, body: &Value) -> (StatusCode, Vec<u8>) {
         let (status, _, bytes, _) = h
             .call(
                 Method::POST,
@@ -1608,7 +1613,7 @@ mod successors {
     }
 
     /// A started session, and the client's first exchange (its own ask).
-    async fn playing(h: &Harness, player: &str) -> (Value, Uuid) {
+    pub(super) async fn playing(h: &Harness, player: &str) -> (Value, Uuid) {
         let (status, answer, code) = h.start(VIEWER, &start_request(player)).await;
         assert_eq!(status, StatusCode::OK, "{code:?} {answer}");
         let session = session_of(&answer);
@@ -1619,7 +1624,9 @@ mod successors {
     }
 
     /// Ask for `height` from `sequence` on until the answer leaves
-    /// `staging`: the answer, and the sequence it came at.
+    /// `staging`, as a client re-asks: the answer, and the sequence it came
+    /// at. [`END_BOUND`] only keeps a successor that never publishes from
+    /// hanging the test; how many asks that takes depends on the machine.
     async fn ask_until_settled(
         h: &Harness,
         answer: &Value,
@@ -1627,7 +1634,8 @@ mod successors {
         mut sequence: u64,
         height: i64,
     ) -> (Value, u64) {
-        for _ in 0..200 {
+        let deadline = tokio::time::Instant::now() + END_BOUND;
+        while tokio::time::Instant::now() < deadline {
             let (status, body) =
                 control(h, session, &exchange(answer, sequence, height, true, None)).await;
             assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
@@ -1641,7 +1649,7 @@ mod successors {
         panic!("the successor never left staging");
     }
 
-    fn offered(answer: &Value) -> (String, Uuid) {
+    pub(super) fn offered(answer: &Value) -> (String, Uuid) {
         assert_eq!(
             answer["delivery"]["preparation"],
             json!("offered"),
@@ -1656,7 +1664,7 @@ mod successors {
         )
     }
 
-    fn incarnation(h: &Harness, session: Uuid) -> Uuid {
+    pub(super) fn incarnation(h: &Harness, session: Uuid) -> Uuid {
         h.state()
             .sharing
             .plex_sessions
@@ -1665,7 +1673,7 @@ mod successors {
             .incarnation
     }
 
-    fn stopped(h: &Harness, incarnation: Uuid) -> bool {
+    pub(super) fn stopped(h: &Harness, incarnation: Uuid) -> bool {
         h.pms
             .asked(STOP)
             .iter()
@@ -2103,13 +2111,18 @@ mod successors {
             }
         };
         let mut sequence = 2;
+        // As in `ask_until_settled`: re-ask while staging, bounded in time.
+        let deadline = tokio::time::Instant::now() + END_BOUND;
         let offer = loop {
             let body = relayed(sequence).await;
             if body["delivery"]["preparation"] != json!("staging") {
                 break body;
             }
             sequence += 1;
-            assert!(sequence < 200, "the successor never left staging");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the successor never left staging"
+            );
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
         let (_, successor) = offered(&offer);
@@ -2245,8 +2258,8 @@ mod progress {
             .collect()
     }
 
-    /// One timeline report as of `now`: what Plex was told.
-    async fn report(h: &Harness, session: Uuid, now: Instant) -> (String, i64) {
+    /// One timeline report as of `now`: what Plex was told, if anything.
+    async fn reported(h: &Harness, session: Uuid, now: Instant) -> Option<(String, i64)> {
         let held = h
             .state()
             .sharing
@@ -2255,7 +2268,37 @@ mod progress {
             .expect("registered");
         let from = h.pms.asked("/:/timeline").len();
         held.report_at(now).await;
-        timelines_since(h, from).pop().expect("a timeline report")
+        let mut sent = timelines_since(h, from);
+        assert!(sent.len() <= 1, "{sent:?}");
+        sent.pop()
+    }
+
+    /// One timeline report as of `now`: what Plex was told.
+    async fn report(h: &Harness, session: Uuid, now: Instant) -> (String, i64) {
+        reported(h, session, now).await.expect("a timeline report")
+    }
+
+    /// Fetch segment `n` of a session through the public router.
+    async fn fetch(h: &Harness, session: Uuid, n: u32) {
+        let (status, _, _, _) = h
+            .call(
+                Method::GET,
+                &format!("/api/v1/hls/{session}/seg{n}.ts"),
+                VIEWER,
+                &[],
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The timelines Plex saw for one Plex session (incarnation).
+    fn timelines_of(h: &Harness, incarnation: Uuid) -> Vec<String> {
+        h.pms
+            .asked("/:/timeline")
+            .into_iter()
+            .filter(|uri| uri.contains(&incarnation.to_string()))
+            .collect()
     }
 
     async fn status_of(h: &Harness, session: Uuid) -> Value {
@@ -2276,11 +2319,8 @@ mod progress {
     async fn a_beat_on_a_live_plex_session_is_history_and_the_next_timeline_carries_it() {
         let h = harness().await;
         let (_, session) = started(&h, "tv-progress").await;
-        // Before any report, Plex hears the segment estimate, as before.
-        assert_eq!(
-            report(&h, session, Instant::now()).await,
-            ("playing".into(), 0)
-        );
+        // Nothing fetched and nothing reported: Plex is told no position.
+        assert_eq!(reported(&h, session, Instant::now()).await, None);
 
         let (status, body, code) = beat(&h, "1", session, 1, 12_000).await;
         assert_eq!(status, StatusCode::OK, "{code:?} {body}");
@@ -2440,5 +2480,241 @@ mod progress {
             .await
             .expect("history")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_resume_reports_the_first_fetched_segment_never_the_highest() {
+        let h = harness().await;
+        // A session ended before any fetch: Plex is stopped, and told no
+        // position (never a paused 0, which could reset its viewOffset).
+        let (_, idle) = started(&h, "tv-unfetched").await;
+        let idle_incarnation = super::successors::incarnation(&h, idle);
+        assert_eq!(
+            h.release(&format!("/api/v1/hls/{idle}")).await,
+            StatusCode::NO_CONTENT
+        );
+        h.settled().await;
+        assert!(super::successors::stopped(&h, idle_incarnation));
+        assert!(
+            timelines_of(&h, idle_incarnation).is_empty(),
+            "{:?}",
+            timelines_of(&h, idle_incarnation)
+        );
+
+        // A resume near the end fetches from segment 40 on; the client
+        // reports nothing yet (Apple's first beat comes about 10 s in).
+        let (_, session) = started(&h, "tv-resume").await;
+        let held = h
+            .state()
+            .sharing
+            .plex_sessions
+            .get(session)
+            .expect("registered");
+        let start = held
+            .served()
+            .expect("served")
+            .index
+            .segment_start_ms(40)
+            .expect("segment 40");
+        assert_eq!(start, 320_000);
+        for n in [40, 41, 42, 43] {
+            fetch(&h, session, n).await;
+        }
+        assert_eq!(
+            report(&h, session, Instant::now()).await,
+            ("playing".into(), start)
+        );
+        let status = status_of(&h, session).await;
+        assert_eq!(status["status"]["reported_position_ms"], json!(start));
+        // Staleness counts from the seed: a client that never reports is
+        // paused there, not playing until its idle end.
+        let later = Instant::now() + REPORT_STALE + Duration::from_secs(1);
+        assert_eq!(report(&h, session, later).await, ("paused".into(), start));
+        // End's stopped timeline is at the seed too.
+        let incarnation = super::successors::incarnation(&h, session);
+        assert_eq!(
+            h.release(&format!("/api/v1/hls/{session}")).await,
+            StatusCode::NO_CONTENT
+        );
+        h.settled().await;
+        let stopped: Vec<_> = timelines_of(&h, incarnation)
+            .into_iter()
+            .filter(|t| t.contains("state=stopped"))
+            .collect();
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert!(
+            stopped[0].contains(&format!("time={start}&")),
+            "{stopped:?}"
+        );
+    }
+
+    /// Successors and the viewer's position (§5.2 with §6).
+    mod successors {
+        use super::super::successors::{
+            ack, control, exchange, incarnation, offered, playing, stopped,
+        };
+        use super::*;
+
+        /// `exchange` with the client at `position_ms`.
+        fn at(mut body: Value, position_ms: i64) -> Value {
+            body["position_ms"] = json!(position_ms);
+            body["buffered_from_ms"] = json!(position_ms);
+            body["buffered_through_ms"] = json!(position_ms + 4000);
+            if let Some(ack) = body["acknowledgement"].as_object_mut() {
+                ack.insert("buffered_through_ms".into(), json!(position_ms + 4000));
+            }
+            body
+        }
+
+        /// A started session with a staged and offered successor: the Start
+        /// answer, predecessor, successor, action id and next sequence. Every
+        /// exchange reports the client at `position_ms`.
+        async fn offered_successor(
+            h: &Harness,
+            player: &str,
+            position_ms: i64,
+        ) -> (Value, Uuid, Uuid, String, u64) {
+            let (answer, predecessor) = playing(h, player).await;
+            for sequence in 2..202 {
+                let (status, body) = control(
+                    h,
+                    predecessor,
+                    &at(exchange(&answer, sequence, 480, true, None), position_ms),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let body: Value = serde_json::from_slice(&body).expect("answer");
+                if body["delivery"]["preparation"] != json!("staging") {
+                    let (action_id, successor) = offered(&body);
+                    return (answer, predecessor, successor, action_id, sequence + 1);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("the successor never left staging");
+        }
+
+        #[tokio::test]
+        async fn a_beat_on_an_uncommitted_successor_is_refused() {
+            let h = harness().await;
+            let (_, predecessor, successor, _, _) =
+                offered_successor(&h, "tv-beat-successor", 12_000).await;
+            let held = h
+                .state()
+                .sharing
+                .plex_sessions
+                .get(successor)
+                .expect("successor");
+            assert!(held.awaiting_commit());
+            let (status, _, code) = beat(&h, "1", successor, 1, 12_000).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(code, Some("sharing_progress_session_binding_unavailable"));
+            // The predecessor, which the viewer still watches, binds it.
+            let (status, _, code) = beat(&h, "1", predecessor, 1, 12_000).await;
+            assert_eq!(status, StatusCode::OK, "{code:?}");
+        }
+
+        #[tokio::test]
+        async fn a_committed_successor_starts_from_the_predecessors_last_report() {
+            let h = harness().await;
+            let (answer, predecessor, successor, action_id, sequence) =
+                offered_successor(&h, "tv-seeded", 30_000).await;
+            // The successor's own first fetch seeds it, but a seed never
+            // outranks what the viewer reported.
+            fetch(&h, successor, 0).await;
+            let held = h
+                .state()
+                .sharing
+                .plex_sessions
+                .get(successor)
+                .expect("successor");
+            assert!(
+                held.live
+                    .lock()
+                    .expect("live")
+                    .reported
+                    .expect("seed")
+                    .seeded
+            );
+            let commit = at(
+                exchange(
+                    &answer,
+                    sequence,
+                    480,
+                    true,
+                    Some(ack(&action_id, "committed")),
+                ),
+                31_000,
+            );
+            let (status, body) = control(&h, predecessor, &commit).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            assert!(!held.awaiting_commit());
+            // The commit exchange is the predecessor's last report: the
+            // successor carries it, its age included.
+            let seeded = held.live.lock().expect("live").reported.expect("seeded");
+            assert_eq!((seeded.position_ms, seeded.seeded), (31_000, false));
+            if let Some(last) = h
+                .state()
+                .sharing
+                .plex_sessions
+                .get(predecessor)
+                .and_then(|p| p.live.lock().expect("live").reported)
+            {
+                assert_eq!(seeded.at, last.at, "the report's age carries over");
+            }
+            assert_eq!(
+                report(&h, successor, Instant::now()).await,
+                ("playing".into(), 31_000)
+            );
+            assert_eq!(
+                report(
+                    &h,
+                    successor,
+                    seeded.at + REPORT_STALE + Duration::from_secs(1)
+                )
+                .await,
+                ("paused".into(), 31_000)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_withdrawn_successor_whose_predecessor_is_gone_sends_no_timeline() {
+            let h = harness().await;
+            let (_, _, successor, _, _) = offered_successor(&h, "tv-orphan", 20_000).await;
+            let held = h
+                .state()
+                .sharing
+                .plex_sessions
+                .get(successor)
+                .expect("successor");
+            let successor_incarnation = incarnation(&h, successor);
+            assert!(held.awaiting_commit());
+            // While the predecessor is held, Plex hears the successor paused
+            // where the predecessor is.
+            assert_eq!(
+                report(&h, successor, Instant::now()).await,
+                ("paused".into(), 20_000)
+            );
+            // The brief window in which the predecessor is already gone: the
+            // successor reports nothing (never a paused 0).
+            held.live
+                .lock()
+                .expect("live")
+                .prepared
+                .as_mut()
+                .expect("prepared")
+                .predecessor = std::sync::Weak::new();
+            let before = timelines_of(&h, successor_incarnation).len();
+            assert_eq!(reported(&h, successor, Instant::now()).await, None);
+            // Withdrawn: Plex is stopped, and told no stopped timeline.
+            held.request_end("replaced");
+            assert!(held.settled_within(END_BOUND).await);
+            assert!(stopped(&h, successor_incarnation));
+            assert_eq!(
+                timelines_of(&h, successor_incarnation).len(),
+                before,
+                "{:?}",
+                timelines_of(&h, successor_incarnation)
+            );
+        }
     }
 }
