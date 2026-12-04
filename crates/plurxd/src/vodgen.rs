@@ -2267,7 +2267,9 @@ mod tests {
     /// extension blocks.
     #[tokio::test]
     async fn a_mid_file_seek_keeps_every_extension_block() {
-        use plurx_core::transcode::{copy_index_pipe_args, copy_pipe_args_with_dolby_vision, CopyVideoOptions};
+        use plurx_core::transcode::{
+            copy_index_pipe_args, copy_pipe_args_with_dolby_vision, CopyVideoOptions,
+        };
         // The synthetic film as a file on disk, and everything production
         // derives from it: the index pipe, the startup copy pipe that
         // establishes the rendition, and the repositioned copy pipe.
@@ -2286,9 +2288,12 @@ mod tests {
         let pipe_from = |start: f64| {
             copy_pipe_args_with_dolby_vision(&file, start, None, true, Pacing::unpaced(), video)
         };
-        let startup = testfixtures::run(std::process::Command::new(testfixtures::ffmpeg()).args(pipe_from(0.0)));
+        let startup = testfixtures::run(
+            std::process::Command::new(testfixtures::ffmpeg()).args(pipe_from(0.0)),
+        );
         let indexed = testfixtures::run(
-            std::process::Command::new(testfixtures::ffmpeg()).args(copy_index_pipe_args(&file, video)),
+            std::process::Command::new(testfixtures::ffmpeg())
+                .args(copy_index_pipe_args(&file, video)),
         );
         let film = film_from(startup, indexed, "fingerprint+cm4plus-file").await;
         // The startup pipe itself already carries every source block.

@@ -1038,7 +1038,8 @@ pub enum BlockKeeping {
 
 /// Every delivered frame's extension blocks against the source frame with
 /// the same presentation time, block by block. `delivered` and `source` are
-/// fragmented MP4 (init then fragments) in the same timescale. `offset` is
+/// fragmented MP4 (init then fragments); delivered times are read in the
+/// source's video timescale. `offset` (in that timescale) is
 /// added to a delivered presentation time to find its source frame; `None`
 /// derives it once, from the source frame whose blocks the first delivered
 /// frame carries (a seek or a remux that restarts the clock), and then holds
@@ -1056,9 +1057,23 @@ pub fn assert_dv_blocks_kept(
 ) -> usize {
     use crate::transcode::dv_ext_blocks::{fmp4_frame_blocks, ExtBlock};
     let source = fmp4_frame_blocks(source).expect("source blocks read");
-    let delivered = fmp4_frame_blocks(delivered)
+    let mut delivered = fmp4_frame_blocks(delivered)
         .unwrap_or_else(|e| panic!("{route}: delivered RPUs unreadable: {e}"));
     assert!(!delivered.is_empty(), "{route}: no video frames delivered");
+    // A remux may write another video timescale: compare in the source's.
+    let scale = source.first().map_or(1, |f| i128::from(f.timescale));
+    for frame in &mut delivered {
+        let ticks = frame.presentation * scale;
+        let own = i128::from(frame.timescale.max(1));
+        assert_eq!(
+            ticks % own,
+            0,
+            "{route}: delivered time {} in 1/{own} s is no source tick (1/{scale} s)",
+            frame.presentation
+        );
+        frame.presentation = ticks / own;
+        frame.timescale = u32::try_from(scale).expect("timescale");
+    }
     let kept = |blocks: &[ExtBlock]| -> Vec<ExtBlock> {
         match keeping {
             BlockKeeping::Every => blocks.to_vec(),

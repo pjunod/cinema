@@ -110,6 +110,8 @@ fn payload_bytes(block: &ExtMetadataBlock) -> Result<Vec<u8>, ExtBlockError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameBlocks {
     pub presentation: i128,
+    /// Ticks per second of `presentation`: a remux may change it.
+    pub timescale: u32,
     pub blocks: Vec<ExtBlock>,
 }
 
@@ -135,6 +137,12 @@ pub fn fmp4_frame_blocks(bytes: &[u8]) -> Result<Vec<FrameBlocks>, ExtBlockError
                     .video()
                     .ok_or_else(|| ExtBlockError::Unreadable("no video track".into()))?;
                 let width = usize::from(video.nal_length_size);
+                let timescale = init
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == video.id)
+                    .map(|t| t.timescale)
+                    .ok_or_else(|| ExtBlockError::Unreadable("no video timescale".into()))?;
                 let mut failure = None;
                 // Read-only: the closure hands every sample back unchanged.
                 let mut copy = fragment.clone();
@@ -146,6 +154,7 @@ pub fn fmp4_frame_blocks(bytes: &[u8]) -> Result<Vec<FrameBlocks>, ExtBlockError
                         match sample_blocks(sample, width) {
                             Ok(blocks) => frames.push(FrameBlocks {
                                 presentation: time.presentation(),
+                                timescale,
                                 blocks,
                             }),
                             Err(e) => {

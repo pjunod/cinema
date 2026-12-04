@@ -181,9 +181,13 @@ fn hvcc_parameter_sets(init: &[u8]) -> Result<Vec<&[u8]>, Box<dyn Error>> {
         .windows(4)
         .position(|w| w == b"hvcC")
         .ok_or("init carries no hvcC")?;
-    let size = u32::from_be_bytes(init[at - 4..at].try_into()?) as usize;
+    let size = u32::from_be_bytes(
+        init.get(at.checked_sub(4).ok_or("hvcC with no box size")?..at)
+            .ok_or("hvcC with no box size")?
+            .try_into()?,
+    ) as usize;
     let record = init
-        .get(at + 4..at - 4 + size)
+        .get(at + 4..(at - 4).checked_add(size).ok_or("hvcC size overflows")?)
         .ok_or("hvcC past the init")?;
     let mut cursor = 23; // 22 configuration bytes, then numOfArrays
     let arrays = *record.get(22).ok_or("short hvcC")?;
