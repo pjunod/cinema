@@ -214,7 +214,7 @@ pub(crate) async fn observe_hls_session_response(
             code = response
                 .extensions()
                 .get::<ApiErrorCode>()
-                .map_or("untyped", |code| code.0),
+                .map_or("untyped", |code| code.code()),
             session = session.as_deref().unwrap_or("unknown"),
             arrival_loss_generation = arrival.loss_generation,
             arrival_ready = arrival.ready,

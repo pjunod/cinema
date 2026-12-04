@@ -3533,7 +3533,7 @@ pub(crate) fn control_error(
         .into_response();
     response
         .extensions_mut()
-        .insert(crate::http::error::ApiErrorCode(code));
+        .insert(crate::http::error::ApiErrorCode::new(code));
     response
 }
 

@@ -3580,7 +3580,7 @@ async fn serving_gate(
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
                 response
                     .extensions_mut()
-                    .insert(error::ApiErrorCode("restart_drain_active"));
+                    .insert(error::ApiErrorCode::new("restart_drain_active"));
                 return response;
             }
         }
@@ -3609,7 +3609,7 @@ async fn serving_gate(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
     }
     if let Some(code) = policy.code {
-        response.extensions_mut().insert(error::ApiErrorCode(code));
+        response.extensions_mut().insert(error::ApiErrorCode::new(code));
     }
     response
 }

@@ -173,15 +173,37 @@ impl ApiError {
 /// The typed `code` an [`ApiError`] answered with, carried on the response so
 /// a layer that never sees the error itself (the playback failure log in
 /// `http::hls::fence`) can still say which refusal a client received.
+///
+/// Every typed code is one the diagnostic vocabulary lists
+/// (`plurx_core::diagnostics::api_error_code`): a client's report names the
+/// refusal it received only by that list. Built only through [`Self::new`],
+/// which refuses an unlisted code under test, so a new code cannot reach a
+/// client without joining the list
+/// (`crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ApiErrorCode(pub(crate) &'static str);
+pub(crate) struct ApiErrorCode(&'static str);
+
+impl ApiErrorCode {
+    pub(crate) fn new(code: &'static str) -> Self {
+        #[cfg(test)]
+        assert!(
+            plurx_core::diagnostics::api_error_code(code),
+            "typed code `{code}` is missing from crates/plurx-core/tests/fixtures/diagnostics-codes-v1.json"
+        );
+        Self(code)
+    }
+
+    pub(crate) fn code(self) -> &'static str {
+        self.0
+    }
+}
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = self.code();
         let mut response = self.render();
         if let Some(code) = code {
-            response.extensions_mut().insert(ApiErrorCode(code));
+            response.extensions_mut().insert(ApiErrorCode::new(code));
         }
         response
     }

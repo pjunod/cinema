@@ -528,7 +528,7 @@ async fn a_held_read_runs_after_recovery_while_creates_and_control_fail_fast() {
     );
     assert_ne!(
         response.extensions().get::<crate::http::error::ApiErrorCode>(),
-        Some(&crate::http::error::ApiErrorCode("serving_fenced")),
+        Some(&crate::http::error::ApiErrorCode::new("serving_fenced")),
         "the held read ran after recovery instead of being fenced"
     );
     assert_ne!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
