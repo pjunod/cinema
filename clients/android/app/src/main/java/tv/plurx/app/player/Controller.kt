@@ -1919,8 +1919,8 @@ class Controller internal constructor(
     fun positionForPlaybackIntent(): Long =
         playbackIntent.positionForPlaybackIntent(realPosition(), openingDestinationMs)
 
-    fun presentedWatchPositionMs(): Long? =
-        if (establishedPlayback && openingDestinationMs == null) realPosition() else null
+    fun watchPositionAfterOpeningMs(): Long? =
+        if (displayModeStartRequested && openingDestinationMs == null) realPosition() else null
 
     /** An explicit Retry is a new viewer command, unlike an automatic reopen. */
     fun prepareViewerRetry(): Long {
