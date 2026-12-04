@@ -3594,532 +3594,50 @@ impl TranscodeManager {
             selection = ?dv_processing,
             "worker selected DV processing or retained existing delivery"
         );
-        let result = async {
-        let note_phase = |phase: &'static str, started: std::time::Instant| {
-            tracing::debug!(
-                target: "plurxd::transcode",
-                file_id = file.id,
-                phase,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "encoded recipe preparation phase completed"
-            );
-        };
-        let phase_started = std::time::Instant::now();
-        let source = if source_evidence.is_some() {
-            crate::fragment_index_cluster::open_source_playback_fence(file, None).await
-        } else {
-            crate::fragment_index_cluster::open_source_fence(file, None).await
-        }
-        .map_err(|error| {
-            vod_refusal_error(
-                "vod_source_rescan_required",
-                format!("the source could not be held for encoded preparation: {error}"),
-            )
-        })?;
-        if let Some((evidence, proof)) = source_evidence {
-            if !evidence.matches(proof.assignment(), source.object_version()) {
-                return Err(
-                    "Source held-probe evidence differs from actual file/assignment".into(),
-                );
-            }
-        }
-        note_phase("source_fence", phase_started);
-        // Bind preparation, burn extraction, key construction, and the final
-        // producer open to the same inspected object, not scanner seconds.
-        let source_object_version = source.object_version().to_owned();
-        let source_height = file.height.filter(|height| *height >= 2).ok_or_else(|| {
-            vod_refusal_error(
-                "vod_video_geometry_unknown",
-                "the source has no usable video height",
-            )
-        })?;
-        let target_height = match req.kind {
-            SessionKind::Transcode { height } if height > 0 => {
-                if req.candidate_context.is_some() {
-                    height
-                } else {
-                    height.min(source_height)
-                }
-            }
-            SessionKind::Copy { .. } => source_height,
-            _ => {
-                return Err(vod_refusal_error(
-                    "vod_invalid_height",
-                    "the requested height must be positive",
-                ));
-            }
-        }
-        .max(2)
-            & !1;
-        if plurx_core::transcode::output_size(file, target_height).is_none() {
-            return Err(vod_refusal_error(
-                "vod_video_geometry_unknown",
-                "the source has no usable video dimensions",
-            ));
-        }
-        if req
-            .audio_index
-            .is_some_and(|index| index < 0 || index as usize >= file.audio_streams.len())
-        {
-            return Err(vod_refusal_error(
-                "vod_audio_track_missing",
-                "the requested audio track no longer exists",
-            ));
-        }
-        let subtitle_burn = req
-            .subtitle_burn
-            .map(|index| {
-                let stream = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| file.subtitle_streams.get(index))
-                    .ok_or_else(|| {
-                        vod_refusal_error(
-                            "vod_subtitle_track_missing",
-                            "the requested subtitle track no longer exists",
-                        )
-                    })?;
-                Ok::<_, String>(plurx_core::transcode::SubtitleBurn {
-                    subtitle_index: index,
-                    bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
-                })
-            })
-            .transpose()?;
-        if let Some(burn) = &subtitle_burn {
-            // A Source recipe reads the filter listing its own operation
-            // proved; Local keeps the process-wide preflight.
-            let filters = match source_evidence.and_then(|(evidence, _)| evidence.burn()) {
-                Some(artifacts) => {
-                    if artifacts.bitmap() != burn.bitmap {
-                        return Err(vod_refusal_error(
-                            "vod_subtitle_track_missing",
-                            "the Source burn sidecar differs from the selected track",
-                        ));
-                    }
-                    artifacts.filters()
-                }
-                None if source_evidence.is_some() => {
-                    return Err(vod_refusal_error(
-                        "vod_subtitle_burn_unavailable",
-                        "the Source preparation made no burn sidecar",
-                    ));
-                }
-                None => crate::pipeprobe::burn_filters().await,
-            };
-            if let Some(reason) = filters.refusal(burn.bitmap) {
-                return Err(unsupported_build_error(reason));
-            }
-        }
-        let probe = if let Some((_, proof)) = source_evidence {
-            self.store.source_index_probe_evidence(proof).await
-        } else if let Some(probe) = plan.and_then(|plan| plan.probe_for(file)) {
-            // The plan read this revision's probe with the file (D3b).
-            Ok(probe.map(str::to_owned))
-        } else {
-            self.store.get_file_probe_json(file.id).await
-        }
-        .map_err(|error| {
-            start_infrastructure_error(format!("reading the stored source probe: {error}"))
-        })?;
-        let needs_legacy_reporter =
-            source_evidence.is_none() && self.decode_probe_identity.is_none();
-        let legacy_clock_reporter = if needs_legacy_reporter {
-            Some(
-                crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
-                    .await
-                    .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?,
-            )
-        } else {
-            None
-        };
-        let phase_started = std::time::Instant::now();
-        let (held_probe, held_decode_facts) = if let Some((evidence, _)) = source_evidence {
-            // Source's actual operation supplied this evidence; no Local cache
-            // or stored-account probe can authorize the foreign descriptor.
-            (evidence.document().to_owned(), None)
-        } else {
-            let probe = async {
-                let held_plan_handle = source.handle.try_clone().map(Arc::new).map_err(|error| {
-                    vod_refusal_error(
-                        "vod_source_rescan_required",
-                        format!("the held source could not be retained for verification: {error}"),
-                    )
-                })?;
-                let collected = self.probe_vod_source_once(file, held_plan_handle).await?;
-                Ok::<_, String>(match collected {
-                    Some(mut collected) => (std::mem::take(&mut collected.document), Some(collected)),
-                    // Platforms without a sealed probe keep their existing source
-                    // verification and stored-facts planning behavior.
-                    None => (
-                        crate::ffmpeg::held_source_probe_json_bound(
-                            &source.handle,
-                            VOD_START_HELD_PROBE,
-                            legacy_clock_reporter
-                                .as_ref()
-                                .expect("legacy held reporter captured"),
-                        )
-                        .await
-                        .map_err(|error| {
-                            vod_refusal_error(
-                                "vod_source_rescan_required",
-                                format!(
-                                    "the held source could not be verified against its scan: {error}"
-                                ),
-                            )
-                        })?,
-                        None,
-                    ),
-                })
-            };
-            // Every soundtrack of one split copy start holds the same source
-            // revision: one held verification serves them all.
-            let shared = req
-                .continuous_media
-                .as_ref()
-                .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
-                .then(|| split_held_probe(file.id, source.object_version()))
-                .flatten();
-            match shared {
-                Some(cell) => {
-                    let (verified, held) = cell
-                        .get_or_try_init(|| async {
-                            probe.await.map(|held| (source.object_version().to_owned(), held))
-                        })
-                        .await?;
-                    if verified != source.object_version() {
-                        // Another start verified a different revision first.
-                        return Err(vod_refusal_error(
-                            "vod_source_rescan_required",
-                            "the source changed while its soundtracks were being prepared",
-                        ));
-                    }
-                    held.clone()
-                }
-                None => probe.await?,
-            }
-        };
-        let split_copy_audio = file.audio_streams.iter()
-            .find(|stream| Some(stream.index) == req.audio_index && split_soundtrack_should_copy(req, stream))
-            .and_then(|stream| Some((source.handle.try_clone().ok()?, stream)));
-        note_phase("held_source_probe", phase_started);
-        let clock_reporter = if let Some((evidence, _)) = source_evidence {
-            evidence.clock_reporter().clone()
-        } else if let Some(probe) = self.decode_probe_identity.as_ref() {
-            let captured =
-                crate::ffmpeg::EncodedExecutable::capture_at(probe.executable().to_owned())
-                    .await
-                    .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
-            if captured.digest != probe.content_digest() {
-                return Err(vod_refusal_error(
-                    "vod_engine_unattested",
-                    "the held source timing reporter changed",
-                ));
-            }
-            captured
-        } else {
-            legacy_clock_reporter.expect("native fallback captures its reporter before the query")
-        };
-        if !clock_reporter.is_current().await {
-            return Err(vod_refusal_error(
-                "vod_engine_unattested",
-                "the held source timing reporter changed",
-            ));
-        }
-        let source_clock = if let Some((evidence, _)) = source_evidence {
-            evidence.source_clock()
-        } else {
-            crate::transcode::source_preparation::held_source_clock(&held_probe)
-                .map_err(|error| vod_refusal_error("vod_source_rescan_required", error))?
-        };
-        let comparison = probe
-            .as_deref()
-            .map(|stored| crate::ffmpeg::compare_probe_documents(stored, &held_probe))
-            .transpose()
-            .map_err(|error| {
-                vod_refusal_error(
-                    "vod_source_rescan_required",
-                    format!("the stored source probe cannot be verified: {error}"),
-                )
-            })?;
-        if comparison
-            .as_ref()
-            .is_some_and(|result| result.admitted_on_reporter_drift)
-        {
-            // Attributable by design. This source was admitted on its media
-            // facts rather than on the whole document, because the stored scan
-            // and this node's FFprobe are different builds. Reanalyzing the
-            // item restores the stricter comparison.
-            crate::ffmpeg::note_reporter_drift_admission();
-            tracing::info!(
-                target: "plurxd::transcode",
-                file_id = file.id,
-                "admitted a held source on its media facts: its stored scan came from a \
-                 different FFprobe build"
-            );
-        }
-        if !comparison.as_ref().is_some_and(|result| result.same) {
-            // Why this refused belongs in the product. `ps auxwww` on the box
-            // is not an acceptable answer for work this server refuses, and
-            // neither is a log line only an operator with a shell can read.
-            // The normalized field paths are built to be safe to show —
-            // bounded to eight, no values, no pathname, no container tag text
-            // — and they come from the same normalized documents the verdict
-            // used, so the explanation cannot contradict the decision. The
-            // typed code is unchanged, so every client keeps its existing
-            // terminal classification; only the sentence gets useful.
-            let detail = match comparison.as_ref() {
-                // A file that was never probed takes this branch too. It is
-                // an unknown source, not a changed one, and saying so is the
-                // difference between a five-minute repair and a snapshot dig.
-                None => "this file has no stored probe".to_string(),
-                Some(result) => format!(
-                    "the stored probe differs from the source at {}",
-                    result.rendered_differences()
-                ),
-            };
-            tracing::warn!(
-                target: "plurxd::transcode",
-                file_id = file.id,
-                detail = %detail,
-                "refusing an encoded session: the held source does not match its stored probe"
-            );
-            return Err(vod_refusal_error(
-                "vod_source_rescan_required",
-                format!("{detail}; reanalyze this item before playback"),
-            ));
-        }
-        let mut grid = crate::vodencode::frame_grid(probe.as_deref()).ok_or_else(|| {
-            vod_refusal_error(
-                "vod_frame_cadence_unknown",
-                "the source probe has no usable video cadence; rescan the file",
-            )
-        })?;
-        let shared_audio_role = req
-            .continuous_media
-            .as_ref()
-            .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio);
-        let (mut encoder, mut grade) = if shared_audio_role {
-            // This process maps no video. It needs neither a GPU permit nor a
-            // video tone-map proof merely because its source contains HDR.
-            (Encoder::Software, OutputGrade::Sdr)
-        } else {
-            self.encoder_and_grade_preferring(
-                file,
-                req.hdr10,
-                target_height,
-                subtitle_burn.is_some(),
-                hwaccel,
-            )
-            .await?
-        };
-        // After the encoder and grade, deliberately. `encoder_and_grade_for`
-        // can refuse this source outright (an unknown Dolby Vision profile, an
-        // unproven Profile 5 renderer), and a refusal must not first start a
-        // detached full-source extraction and answer "pending" while it runs.
-        // A `Nothing` answer chooses the encoder and grade again without the
-        // burn: the HTTP layer admits an HDR delivery whose burn track the
-        // store holds as `empty`, and that session must keep its range.
-        let source_sidecar = source_evidence.and_then(|(evidence, _)| evidence.burn());
-        let (subtitle_burn, burn_file) = match subtitle_burn {
-            // The Source's own sidecar, extracted by its owned preparation
-            // from this same held object. Local's cache, its detached flight
-            // and its stored-track shortcuts are never consulted for it.
-            Some(burn) if source_evidence.is_some() => {
-                let artifacts = source_sidecar.ok_or_else(|| {
-                    vod_refusal_error(
-                        "vod_subtitle_burn_unavailable",
-                        "the Source preparation made no burn sidecar",
-                    )
-                })?;
-                let handle = artifacts.sidecar().map_err(|error| {
-                    start_infrastructure_error(format!(
-                        "retaining the Source burn sidecar: {error}"
-                    ))
-                })?;
-                (Some(burn), Some(handle))
-            }
-            Some(burn) => {
-                // The only caller that passes the short budget. A start has 50 s
-                // for everything; a cold burn sidecar on a remux of this size needs
-                // 400. Refusing in seconds with a pending answer is the only thing
-                // that leaves the viewer better off — including on the speculative
-                // prepared-successor path, which would otherwise hold a preparation
-                // slot for the length of a full-film demux.
-                // Read lazily: a warm sidecar never reads the setting.
-                let stored = self.subtitle_source_access();
-                match crate::subtitles::ensure_burn_source(
-                    &self.subtitle_cache,
-                    file,
-                    burn.subtitle_index,
-                    Some(&source_object_version),
-                    crate::subtitles::SIDECAR_JOIN_BUDGET,
-                    &stored,
-                    SESSION_START_CLASS,
-                )
-                .await?
-                {
-                    crate::subtitles::BurnSource::File(handle) => (Some(burn), Some(handle)),
-                    crate::subtitles::BurnSource::Nothing => {
-                        tracing::info!(
-                            target: "plurxd::transcode",
-                            file_id = file.id,
-                            subtitle_index = burn.subtitle_index,
-                            "the selected subtitle track has no cues; starting without an overlay"
-                        );
-                        // The HTTP HDR guard now lets an `empty` track through
-                        // on an HDR delivery, so the grade chosen for a burn
-                        // is no longer always the burn-free one: choose again
-                        // without the burn, and keep the range.
-                        (encoder, grade) = self
-                            .encoder_and_grade_preferring(
-                                file,
-                                req.hdr10,
-                                target_height,
-                                false,
-                                hwaccel,
-                            )
-                            .await?;
-                        (None, None)
-                    }
-                }
-            }
-            None => (None, None),
-        };
-        let software_threads = crate::vodencode::frozen_software_threads(
-            &Workload::of(file, target_height),
-            self.software_budget_planned(plan).await,
-        );
-        let mut options = self.live_lookup_options(
-            self.rate_control_snapshot(),
-            encoder,
+        let inputs = VodPlannerInputs {
+            req,
             file,
+            source_evidence,
+            hwaccel,
+        };
+        // Each stage is a boxed future of its own, so this poll frame holds
+        // none of their temporaries and the stack beneath it is only the
+        // running stage's (debug builds give every temporary its own slot).
+        let OpenedVodPlannerSource {
+            source,
+            source_object_version,
             target_height,
-            0.0,
-            req.audio_index,
             subtitle_burn,
-            Some(software_threads),
-            grade,
-        );
-        options = self.encoded_start_audio_options(req, file, options)?;
-        if let Some(context) = req.candidate_context.as_ref() {
-            options.normalized_geometry = context.normalized_geometry;
-            if let Some(profile) = context.profile {
-                options.auto_quality_rate_profile = Some(profile);
-                options.video_bitrate_kbps = profile.video_bitrate_kbps();
-                options.effective_rate_control = plurx_core::transcode::EffectiveRateControl::Vbr;
-            }
-        }
-        options.output_codec =
-            Self::selected_output_codec(req.candidate_context.as_deref(), encoder);
-        // Catalog identity describes the muxed candidate. Verify that exact
-        // plan before deriving the video-only or shared-AAC execution recipe.
-        let phase_started = std::time::Instant::now();
-        let catalog_plan = if let Some(context) = req
-            .candidate_context
-            .as_ref()
-            .filter(|_| req.continuous_media.is_some())
-        {
-            let catalog_encoder = if shared_audio_role {
-                self.encoder_and_grade_preferring(file, false, target_height, false, hwaccel)
-                    .await?
-                    .0
-            } else {
-                encoder
-            };
-            let mut catalog_options = self.live_lookup_options(
-                self.rate_control_snapshot(),
-                catalog_encoder,
-                file,
+            probe,
+            legacy_clock_reporter,
+        } = self.open_vod_planner_source(inputs, plan).await?;
+        let HeldVodProbe {
+            held_probe,
+            held_decode_facts,
+            split_copy_audio,
+            clock_reporter,
+            source_clock,
+            grid,
+        } = self
+            .verify_held_vod_source(inputs, &source, probe.as_deref(), legacy_clock_reporter)
+            .await?;
+        let VodPlannerOptions {
+            encoder,
+            options,
+            catalog_plan,
+            subtitle,
+            held_plan_handle,
+        } = self
+            .vod_planner_options(
+                inputs,
+                plan,
+                &source,
+                &source_object_version,
                 target_height,
-                0.0,
-                req.audio_index,
-                None,
-                Some(software_threads),
-                OutputGrade::Sdr,
-            );
-            // The catalog row was resolved with the request's audio claim,
-            // so its muxed recipe carries the same audio delivery.
-            catalog_options = self.encoded_start_audio_options(req, file, catalog_options)?;
-            catalog_options.normalized_geometry = context.normalized_geometry;
-            if let Some(profile) = context.profile {
-                catalog_options.auto_quality_rate_profile = Some(profile);
-                catalog_options.video_bitrate_kbps = profile.video_bitrate_kbps();
-                catalog_options.effective_rate_control =
-                    plurx_core::transcode::EffectiveRateControl::Vbr;
-            }
-            catalog_options.output_codec =
-                Self::selected_output_codec(Some(context), catalog_encoder);
-            Some(
-                self.resolve_vod_movie_plan(
-                    file,
-                    &catalog_options,
-                    catalog_encoder,
-                    Arc::new(
-                        source
-                            .handle
-                            .try_clone()
-                            .map_err(|error| start_infrastructure_error(error.to_string()))?,
-                    ),
-                )
-                .await?,
+                subtitle_burn,
             )
-        } else {
-            None
-        };
-        note_phase("catalog_decoder_plan", phase_started);
-        if let Some(media) = req.continuous_media.as_ref() {
-            options.effective_rate_control = plurx_core::transcode::EffectiveRateControl::Vbr;
-            if media.role == ContinuousMediaRole::SharedAudio {
-                options.pipeline = Pipeline::Cpu;
-                options.tone_map = ToneMap::None;
-            }
-            if media.role == ContinuousMediaRole::Video {
-                options.video_sample_envelope =
-                    plurx_core::transcode::VideoSampleEnvelope::ContinuousAvcHigh50;
-                options.normalized_geometry = true;
-            }
-        }
-        constrain_finite_vod_rate(req, file, &mut options)?;
-        let subtitle = if let Some(subtitle) = burn_file {
-            #[cfg(unix)]
-            {
-                options.subtitle_file = Some("/dev/fd/5".into());
-            }
-            #[cfg(windows)]
-            {
-                options.subtitle_file = Some(
-                    plurx_core::fs_secure::std_file_path(&subtitle).map_err(|error| {
-                        vod_refusal_error(
-                            "vod_decoder_plan_refused",
-                            format!("the held subtitle path could not be resolved: {error}"),
-                        )
-                    })?,
-                );
-            }
-            Some(Arc::new(subtitle))
-        } else {
-            None
-        };
-        let held_plan_handle = source.handle.try_clone().map(Arc::new).map_err(|error| {
-            vod_refusal_error(
-                "vod_decoder_plan_refused",
-                format!("the held source could not be retained for decoder planning: {error}"),
-            )
-        })?;
-        let phase_started = std::time::Instant::now();
-        let engine = if let Some((evidence, _)) = source_evidence {
-            evidence.engine()
-        } else {
-            crate::ffmpeg::EncodedEngine::capture(
-                options
-                    .subtitle_burn
-                    .as_ref()
-                    .is_some_and(|burn| !burn.bitmap)
-                    .then_some(self.runtime_cache.as_path()),
-            )
-            .await
-            .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?
-        };
-        note_phase("encoded_engine_capture", phase_started);
+            .await?;
+        let engine = self.capture_vod_planner_engine(inputs, &options).await?;
         // The engine retained by Encoding is also the font authority for this plan.
         // Local finite VOD has no shared Source evidence, but owns the same capture.
         let held_font_digest = engine.font_digest();
@@ -4127,130 +3645,53 @@ impl TranscodeManager {
         #[cfg(target_os = "linux")]
         let source_offsets = Arc::new(tokio::sync::Semaphore::new(1));
         #[cfg(target_os = "linux")]
-        let source_frame_probe = if let Some(prepared) = held_decode_facts.as_ref().filter(|_| dv_tools.is_some()) {
-            let selected = prepared.absolute_video_stream().ok_or("held video stream unavailable")?;
-            self.source_frame_probe(file, Arc::new(source.handle.try_clone().map_err(|error| error.to_string())?), Arc::clone(&source_offsets), prepared, selected)?
-        } else { None };
-        let plan = if let Some(prepared) = held_decode_facts {
-            self.resolve_vod_prepared_source(
-                file,
-                &options,
-                encoder,
-                held_plan_handle,
-                prepared,
-                held_font_digest,
-            )
-            .await?
-        } else {
-            self.resolve_vod_movie_plan_with_fonts(
-                file,
-                &options,
-                encoder,
-                held_plan_handle,
-                held_font_digest,
+        let source_frame_probe =
+            if let Some(prepared) = held_decode_facts.as_ref().filter(|_| dv_tools.is_some()) {
+                let selected = prepared
+                    .absolute_video_stream()
+                    .ok_or("held video stream unavailable")?;
+                self.source_frame_probe(
+                    file,
+                    Arc::new(
+                        source
+                            .handle
+                            .try_clone()
+                            .map_err(|error| error.to_string())?,
+                    ),
+                    Arc::clone(&source_offsets),
+                    prepared,
+                    selected,
+                )?
+            } else {
+                None
+            };
+        let VodExecutionPlan {
+            plan,
+            options,
+            grid,
+            reorder_frames,
+            shared_audio,
+            resources,
+        } = self
+            .resolve_vod_execution_plan(
+                inputs,
                 plan,
+                &planning,
+                processed_trial,
+                encoder,
+                options,
+                grid,
+                held_plan_handle,
+                held_decode_facts,
+                held_font_digest,
+                catalog_plan.as_ref(),
+                target_height,
+                phase_started,
             )
-            .await?
-        };
-        note_phase("execution_decoder_plan", phase_started);
-        // Encoding retains these execution options for publication and
-        // diagnostics. Its graph must agree with the immutable plan.
-        options.pipeline = plan.options().pipeline;
-        options.strict_dolby = plan.options().strict_dolby.clone();
-        if let Some(frame_rate) = plan
-            .output_contract()
-            .normalized_geometry()
-            .and_then(|geometry| geometry.rate_profile.and(geometry.frame_rate))
-        {
-            grid = plurx_core::transcode::VodFrameGrid::new(
-                frame_rate.numerator(),
-                frame_rate.denominator(),
-            )
-            .ok_or_else(|| {
-                vod_refusal_error(
-                    "vod_frame_cadence_unknown",
-                    "the normalized output cadence has no valid immutable grid",
-                )
-            })?;
-        }
-        // The VOD builder still derives its raster from the retained file.
-        // Do not attach a held-facts experiment if these two rasters differ.
-        let output = plan.output_contract();
-        let same_raster = transcode::output_size(file, options.target_height)
-            == output
-                .effective_width()
-                .zip(output.effective_height())
-                .map(|(width, height)| (i64::from(width), i64::from(height)));
-        let cadence = same_raster
-            .then(|| transcode::Rational::new(grid.numerator, grid.denominator))
-            .flatten();
-        let plan = plan.with_sdr_avc_qualification(&self.caps, cadence, options.force_idr).with_vaapi_hdr_policy(&self.caps);
-        let reorder_frames = Self::vod_reorder_from_snapshot(&planning);
-        if let Some(context) = req.candidate_context.as_ref().filter(|_| !processed_trial) {
-            // Continuous roles verify the muxed catalog plan; every other
-            // candidate verifies the qualified execution plan itself.
-            self.validate_prepared_candidate_recipe(
-                catalog_plan.as_ref().unwrap_or(&plan),
-                req.presentation,
-                reorder_frames,
-                context,
-            )?;
-        }
-        let shared_audio = if req
-            .continuous_media
-            .as_ref()
-            .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
-        {
-            Some(
-                plurx_core::transcode::VodSharedAudioRecipe::from_plan(&plan).ok_or_else(|| {
-                    vod_refusal_error(
-                        "vod_continuous_audio_invalid",
-                        "the resolved source has no bounded shared AAC recipe",
-                    )
-                })?,
-            )
-        } else {
-            None
-        };
-        let resources = TranscodeResourceEstimate::of(&plan, &Workload::of(file, target_height));
-        if !source.unchanged().await {
-            return Err(vod_refusal_error(
-                "vod_source_rescan_required",
-                "the source changed during encoded recipe preparation; rescan it before playback",
-            ));
-        }
-        let subtitle_digest = if let Some(subtitle) = &subtitle {
-            Some(
-                crate::vodencode::digest_subtitle(subtitle)
-                    .await
-                    .map_err(start_infrastructure_error)?,
-            )
-        } else {
-            None
-        };
-        if !source.unchanged().await {
-            return Err(vod_refusal_error(
-                "vod_source_rescan_required",
-                "the source changed while attesting the encoded engine; rescan it before playback",
-            ));
-        }
-        let executable = crate::ffmpeg::EncodedExecutable::capture()
-            .await
-            .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
-        let executable = executable
-            .bind_linux_plan(&plan)
-            .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
-        if !executable.matches_macos_plan(&plan) {
-            return Err(vod_refusal_error(
-                "vod_engine_unattested",
-                "the encoder differs from the frozen Mac processing plan; check compatibility again",
-            ));
-        }
-        let mut engine = engine;
-        engine
-            .bind_clock_pair(&clock_reporter, &executable)
-            .await
-            .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
+            .await?;
+        let (subtitle_digest, executable, engine) =
+            Self::attest_vod_execution(&source, subtitle.as_ref(), &plan, engine, &clock_reporter)
+                .await?;
         #[cfg(target_os = "linux")]
         let mut prepared_credit: Option<crate::vodencode::EncodePermit> = None;
         #[cfg(not(target_os = "linux"))]
@@ -4457,7 +3898,10 @@ impl TranscodeManager {
                         DvSelection::Selected(Box::new(selected)), Some(Arc::new(runtime))), credit))
                 }.await;
                 match attempt {
-                    Ok((selected, credit)) => { retained = selected; prepared_credit = credit; },
+                    Ok((selected, credit)) => {
+                        retained = selected;
+                        prepared_credit = credit;
+                    }
                     // The trial's whole purpose was that window: its refusal
                     // is the qualification's answer, reported with the
                     // ordinary start, not an ordinary recipe nobody asked for.
@@ -4465,12 +3909,17 @@ impl TranscodeManager {
                         // Waiting answers stay recognisable to the upgrade:
                         // a pending measurement, or another play's slot.
                         if pending_fel_qualification(&reason).is_some()
-                            || Self::is_reconstruction_slot_busy(&reason) { return Err(reason); }
+                            || Self::is_reconstruction_slot_busy(&reason)
+                        {
+                            return Err(reason);
+                        }
                         return Err(format!("processed window refused: {reason}"));
                     }
                 }
             }
-            if copy_attempt && retained.4.is_none() { return Ok(None); }
+            if copy_attempt && retained.4.is_none() {
+                return Ok(None);
+            }
             retained
         };
         let mut encoding = crate::vodencode::Encoding {
@@ -4518,7 +3967,9 @@ impl TranscodeManager {
             hooks: Box::new(crate::vodencode::NoopEncodingHooks),
         };
         if let Some((handle, stream)) = split_copy_audio {
-            if !encoding.prefer_split_source_audio(&handle, &held_probe, stream).await
+            if !encoding
+                .prefer_split_source_audio(&handle, &held_probe, stream)
+                .await
                 && matches!(req.vod_copy_layout, Some(VodCopyLayout::SplitV1 { .. }))
             {
                 return Err(vod_refusal_error(
@@ -4528,10 +3979,831 @@ impl TranscodeManager {
             }
         }
         let encoding = Arc::new(encoding);
-        if let Some((sink, _)) = prepared_admission.as_mut() { **sink = prepared_credit; }
+        if let Some((sink, _)) = prepared_admission.as_mut() {
+            **sink = prepared_credit;
+        }
         Ok(Some(encoding))
-        }.await;
-        result
+    }
+
+    /// Hold the source, check the request against its stored facts and read
+    /// its stored probe: the planner's first stage.
+    #[inline(never)]
+    fn open_vod_planner_source<'a>(
+        &'a self,
+        inputs: VodPlannerInputs<'a>,
+        plan: Option<&'a crate::http::hls::start_plan::StartPlan>,
+    ) -> VodPlannerStage<'a, OpenedVodPlannerSource> {
+        Box::pin(async move {
+            let VodPlannerInputs {
+                req,
+                file,
+                source_evidence,
+                ..
+            } = inputs;
+            let phase_started = std::time::Instant::now();
+            let source = if source_evidence.is_some() {
+                crate::fragment_index_cluster::open_source_playback_fence(file, None).await
+            } else {
+                crate::fragment_index_cluster::open_source_fence(file, None).await
+            }
+            .map_err(|error| {
+                vod_refusal_error(
+                    "vod_source_rescan_required",
+                    format!("the source could not be held for encoded preparation: {error}"),
+                )
+            })?;
+            if let Some((evidence, proof)) = source_evidence {
+                if !evidence.matches(proof.assignment(), source.object_version()) {
+                    return Err(
+                        "Source held-probe evidence differs from actual file/assignment".into(),
+                    );
+                }
+            }
+            note_vod_planner_phase(file.id, "source_fence", phase_started);
+            // Bind preparation, burn extraction, key construction, and the final
+            // producer open to the same inspected object, not scanner seconds.
+            let source_object_version = source.object_version().to_owned();
+            let source_height = file.height.filter(|height| *height >= 2).ok_or_else(|| {
+                vod_refusal_error(
+                    "vod_video_geometry_unknown",
+                    "the source has no usable video height",
+                )
+            })?;
+            let target_height = match req.kind {
+                SessionKind::Transcode { height } if height > 0 => {
+                    if req.candidate_context.is_some() {
+                        height
+                    } else {
+                        height.min(source_height)
+                    }
+                }
+                SessionKind::Copy { .. } => source_height,
+                _ => {
+                    return Err(vod_refusal_error(
+                        "vod_invalid_height",
+                        "the requested height must be positive",
+                    ));
+                }
+            }
+            .max(2)
+                & !1;
+            if plurx_core::transcode::output_size(file, target_height).is_none() {
+                return Err(vod_refusal_error(
+                    "vod_video_geometry_unknown",
+                    "the source has no usable video dimensions",
+                ));
+            }
+            if req
+                .audio_index
+                .is_some_and(|index| index < 0 || index as usize >= file.audio_streams.len())
+            {
+                return Err(vod_refusal_error(
+                    "vod_audio_track_missing",
+                    "the requested audio track no longer exists",
+                ));
+            }
+            let subtitle_burn = req
+                .subtitle_burn
+                .map(|index| {
+                    let stream = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| file.subtitle_streams.get(index))
+                        .ok_or_else(|| {
+                            vod_refusal_error(
+                                "vod_subtitle_track_missing",
+                                "the requested subtitle track no longer exists",
+                            )
+                        })?;
+                    Ok::<_, String>(plurx_core::transcode::SubtitleBurn {
+                        subtitle_index: index,
+                        bitmap: plurx_core::tracks::is_bitmap_subtitle(&stream.codec),
+                    })
+                })
+                .transpose()?;
+            if let Some(burn) = &subtitle_burn {
+                // A Source recipe reads the filter listing its own operation
+                // proved; Local keeps the process-wide preflight.
+                let filters = match source_evidence.and_then(|(evidence, _)| evidence.burn()) {
+                    Some(artifacts) => {
+                        if artifacts.bitmap() != burn.bitmap {
+                            return Err(vod_refusal_error(
+                                "vod_subtitle_track_missing",
+                                "the Source burn sidecar differs from the selected track",
+                            ));
+                        }
+                        artifacts.filters()
+                    }
+                    None if source_evidence.is_some() => {
+                        return Err(vod_refusal_error(
+                            "vod_subtitle_burn_unavailable",
+                            "the Source preparation made no burn sidecar",
+                        ));
+                    }
+                    None => crate::pipeprobe::burn_filters().await,
+                };
+                if let Some(reason) = filters.refusal(burn.bitmap) {
+                    return Err(unsupported_build_error(reason));
+                }
+            }
+            let probe = if let Some((_, proof)) = source_evidence {
+                self.store.source_index_probe_evidence(proof).await
+            } else if let Some(probe) = plan.and_then(|plan| plan.probe_for(file)) {
+                // The plan read this revision's probe with the file (D3b).
+                Ok(probe.map(str::to_owned))
+            } else {
+                self.store.get_file_probe_json(file.id).await
+            }
+            .map_err(|error| {
+                start_infrastructure_error(format!("reading the stored source probe: {error}"))
+            })?;
+            let needs_legacy_reporter =
+                source_evidence.is_none() && self.decode_probe_identity.is_none();
+            let legacy_clock_reporter = if needs_legacy_reporter {
+                Some(
+                    crate::ffmpeg::EncodedExecutable::capture_program(&crate::ffmpeg::ffprobe_bin())
+                        .await
+                        .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?,
+                )
+            } else {
+                None
+            };
+            Ok(OpenedVodPlannerSource {
+                source,
+                source_object_version,
+                target_height,
+                subtitle_burn,
+                probe,
+                legacy_clock_reporter,
+            })
+        })
+    }
+
+    /// Probe the held descriptor and verify it against the stored probe, and
+    /// attest the timing reporter that read it.
+    ///
+    /// The result borrows only the request's file (`'a`); the source fence is
+    /// borrowed for the stage alone (`'s`), so the caller can still move it.
+    #[inline(never)]
+    fn verify_held_vod_source<'a: 's, 's>(
+        &'s self,
+        inputs: VodPlannerInputs<'a>,
+        source: &'s crate::fragment_index_cluster::SourceFence,
+        probe: Option<&'s str>,
+        legacy_clock_reporter: Option<crate::ffmpeg::EncodedExecutable>,
+    ) -> VodPlannerStage<'s, HeldVodProbe<'a>> {
+        Box::pin(async move {
+            let VodPlannerInputs {
+                req,
+                file,
+                source_evidence,
+                ..
+            } = inputs;
+            let phase_started = std::time::Instant::now();
+            let (held_probe, held_decode_facts) = if let Some((evidence, _)) = source_evidence {
+                // Source's actual operation supplied this evidence; no Local cache
+                // or stored-account probe can authorize the foreign descriptor.
+                (evidence.document().to_owned(), None)
+            } else {
+                // Boxed by its constructor: the held probe's collection future
+                // stays out of this stage's state and of the shared cell's.
+                let probe =
+                    self.probe_held_vod_source(file, source, legacy_clock_reporter.as_ref());
+                // Every soundtrack of one split copy start holds the same source
+                // revision: one held verification serves them all.
+                let shared = req
+                    .continuous_media
+                    .as_ref()
+                    .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
+                    .then(|| split_held_probe(file.id, source.object_version()))
+                    .flatten();
+                match shared {
+                    Some(cell) => {
+                        let (verified, held) = cell
+                            .get_or_try_init(|| async {
+                                probe
+                                    .await
+                                    .map(|held| (source.object_version().to_owned(), held))
+                            })
+                            .await?;
+                        if verified != source.object_version() {
+                            // Another start verified a different revision first.
+                            return Err(vod_refusal_error(
+                                "vod_source_rescan_required",
+                                "the source changed while its soundtracks were being prepared",
+                            ));
+                        }
+                        held.clone()
+                    }
+                    None => probe.await?,
+                }
+            };
+            let split_copy_audio = file
+                .audio_streams
+                .iter()
+                .find(|stream| {
+                    Some(stream.index) == req.audio_index
+                        && split_soundtrack_should_copy(req, stream)
+                })
+                .and_then(|stream| Some((source.handle.try_clone().ok()?, stream)));
+            note_vod_planner_phase(file.id, "held_source_probe", phase_started);
+            let clock_reporter = if let Some((evidence, _)) = source_evidence {
+                evidence.clock_reporter().clone()
+            } else if let Some(probe) = self.decode_probe_identity.as_ref() {
+                let captured =
+                    crate::ffmpeg::EncodedExecutable::capture_at(probe.executable().to_owned())
+                        .await
+                        .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
+                if captured.digest != probe.content_digest() {
+                    return Err(vod_refusal_error(
+                        "vod_engine_unattested",
+                        "the held source timing reporter changed",
+                    ));
+                }
+                captured
+            } else {
+                legacy_clock_reporter
+                    .expect("native fallback captures its reporter before the query")
+            };
+            if !clock_reporter.is_current().await {
+                return Err(vod_refusal_error(
+                    "vod_engine_unattested",
+                    "the held source timing reporter changed",
+                ));
+            }
+            let source_clock = if let Some((evidence, _)) = source_evidence {
+                evidence.source_clock()
+            } else {
+                crate::transcode::source_preparation::held_source_clock(&held_probe)
+                    .map_err(|error| vod_refusal_error("vod_source_rescan_required", error))?
+            };
+            let comparison = probe
+                .map(|stored| crate::ffmpeg::compare_probe_documents(stored, &held_probe))
+                .transpose()
+                .map_err(|error| {
+                    vod_refusal_error(
+                        "vod_source_rescan_required",
+                        format!("the stored source probe cannot be verified: {error}"),
+                    )
+                })?;
+            if comparison
+                .as_ref()
+                .is_some_and(|result| result.admitted_on_reporter_drift)
+            {
+                // Attributable by design. This source was admitted on its media
+                // facts rather than on the whole document, because the stored scan
+                // and this node's FFprobe are different builds. Reanalyzing the
+                // item restores the stricter comparison.
+                crate::ffmpeg::note_reporter_drift_admission();
+                tracing::info!(
+                    target: "plurxd::transcode",
+                    file_id = file.id,
+                    "admitted a held source on its media facts: its stored scan came from a \
+                     different FFprobe build"
+                );
+            }
+            if !comparison.as_ref().is_some_and(|result| result.same) {
+                // Why this refused belongs in the product. `ps auxwww` on the box
+                // is not an acceptable answer for work this server refuses, and
+                // neither is a log line only an operator with a shell can read.
+                // The normalized field paths are built to be safe to show —
+                // bounded to eight, no values, no pathname, no container tag text
+                // — and they come from the same normalized documents the verdict
+                // used, so the explanation cannot contradict the decision. The
+                // typed code is unchanged, so every client keeps its existing
+                // terminal classification; only the sentence gets useful.
+                let detail = match comparison.as_ref() {
+                    // A file that was never probed takes this branch too. It is
+                    // an unknown source, not a changed one, and saying so is the
+                    // difference between a five-minute repair and a snapshot dig.
+                    None => "this file has no stored probe".to_string(),
+                    Some(result) => format!(
+                        "the stored probe differs from the source at {}",
+                        result.rendered_differences()
+                    ),
+                };
+                tracing::warn!(
+                    target: "plurxd::transcode",
+                    file_id = file.id,
+                    detail = %detail,
+                    "refusing an encoded session: the held source does not match its stored probe"
+                );
+                return Err(vod_refusal_error(
+                    "vod_source_rescan_required",
+                    format!("{detail}; reanalyze this item before playback"),
+                ));
+            }
+            let grid = crate::vodencode::frame_grid(probe).ok_or_else(|| {
+                vod_refusal_error(
+                    "vod_frame_cadence_unknown",
+                    "the source probe has no usable video cadence; rescan the file",
+                )
+            })?;
+            Ok(HeldVodProbe {
+                held_probe,
+                held_decode_facts,
+                split_copy_audio,
+                clock_reporter,
+                source_clock,
+                grid,
+            })
+        })
+    }
+
+    /// Probe the held descriptor once: the sealed decode-fact collection, or
+    /// the legacy bounded probe on platforms without one.
+    #[inline(never)]
+    fn probe_held_vod_source<'a>(
+        &'a self,
+        file: &'a plurx_core::domain::MediaFile,
+        source: &'a crate::fragment_index_cluster::SourceFence,
+        legacy_clock_reporter: Option<&'a crate::ffmpeg::EncodedExecutable>,
+    ) -> VodPlannerStage<'a, SplitHeldProbe> {
+        Box::pin(async move {
+            let held_plan_handle = source.handle.try_clone().map(Arc::new).map_err(|error| {
+                vod_refusal_error(
+                    "vod_source_rescan_required",
+                    format!("the held source could not be retained for verification: {error}"),
+                )
+            })?;
+            let collected = self.probe_vod_source_once(file, held_plan_handle).await?;
+            Ok(match collected {
+                Some(mut collected) => (std::mem::take(&mut collected.document), Some(collected)),
+                // Platforms without a sealed probe keep their existing source
+                // verification and stored-facts planning behavior.
+                None => (
+                    crate::ffmpeg::held_source_probe_json_bound(
+                        &source.handle,
+                        VOD_START_HELD_PROBE,
+                        legacy_clock_reporter.expect("legacy held reporter captured"),
+                    )
+                    .await
+                    .map_err(|error| {
+                        vod_refusal_error(
+                            "vod_source_rescan_required",
+                            format!(
+                                "the held source could not be verified against its scan: {error}"
+                            ),
+                        )
+                    })?,
+                    None,
+                ),
+            })
+        })
+    }
+
+    /// Choose the encoder, grade, burn sidecar and execution options for the
+    /// held source, and resolve the muxed catalog plan a continuous role verifies.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)] // the held source's facts the options read
+    fn vod_planner_options<'a>(
+        &'a self,
+        inputs: VodPlannerInputs<'a>,
+        plan: Option<&'a crate::http::hls::start_plan::StartPlan>,
+        source: &'a crate::fragment_index_cluster::SourceFence,
+        source_object_version: &'a str,
+        target_height: i64,
+        subtitle_burn: Option<plurx_core::transcode::SubtitleBurn>,
+    ) -> VodPlannerStage<'a, VodPlannerOptions> {
+        Box::pin(async move {
+            let VodPlannerInputs {
+                req,
+                file,
+                source_evidence,
+                hwaccel,
+            } = inputs;
+            let shared_audio_role = req
+                .continuous_media
+                .as_ref()
+                .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio);
+            let (mut encoder, mut grade) = if shared_audio_role {
+                // This process maps no video. It needs neither a GPU permit nor a
+                // video tone-map proof merely because its source contains HDR.
+                (Encoder::Software, OutputGrade::Sdr)
+            } else {
+                self.encoder_and_grade_preferring(
+                    file,
+                    req.hdr10,
+                    target_height,
+                    subtitle_burn.is_some(),
+                    hwaccel,
+                )
+                .await?
+            };
+            // After the encoder and grade, deliberately. `encoder_and_grade_for`
+            // can refuse this source outright (an unknown Dolby Vision profile, an
+            // unproven Profile 5 renderer), and a refusal must not first start a
+            // detached full-source extraction and answer "pending" while it runs.
+            // A `Nothing` answer chooses the encoder and grade again without the
+            // burn: the HTTP layer admits an HDR delivery whose burn track the
+            // store holds as `empty`, and that session must keep its range.
+            let source_sidecar = source_evidence.and_then(|(evidence, _)| evidence.burn());
+            let (subtitle_burn, burn_file) = match subtitle_burn {
+                // The Source's own sidecar, extracted by its owned preparation
+                // from this same held object. Local's cache, its detached flight
+                // and its stored-track shortcuts are never consulted for it.
+                Some(burn) if source_evidence.is_some() => {
+                    let artifacts = source_sidecar.ok_or_else(|| {
+                        vod_refusal_error(
+                            "vod_subtitle_burn_unavailable",
+                            "the Source preparation made no burn sidecar",
+                        )
+                    })?;
+                    let handle = artifacts.sidecar().map_err(|error| {
+                        start_infrastructure_error(format!(
+                            "retaining the Source burn sidecar: {error}"
+                        ))
+                    })?;
+                    (Some(burn), Some(handle))
+                }
+                Some(burn) => {
+                    // The only caller that passes the short budget. A start has 50 s
+                    // for everything; a cold burn sidecar on a remux of this size needs
+                    // 400. Refusing in seconds with a pending answer is the only thing
+                    // that leaves the viewer better off — including on the speculative
+                    // prepared-successor path, which would otherwise hold a preparation
+                    // slot for the length of a full-film demux.
+                    // Read lazily: a warm sidecar never reads the setting.
+                    let stored = self.subtitle_source_access();
+                    match crate::subtitles::ensure_burn_source(
+                        &self.subtitle_cache,
+                        file,
+                        burn.subtitle_index,
+                        Some(source_object_version),
+                        crate::subtitles::SIDECAR_JOIN_BUDGET,
+                        &stored,
+                        SESSION_START_CLASS,
+                    )
+                    .await?
+                    {
+                        crate::subtitles::BurnSource::File(handle) => (Some(burn), Some(handle)),
+                        crate::subtitles::BurnSource::Nothing => {
+                            tracing::info!(
+                                target: "plurxd::transcode",
+                                file_id = file.id,
+                                subtitle_index = burn.subtitle_index,
+                                "the selected subtitle track has no cues; starting without an overlay"
+                            );
+                            // The HTTP HDR guard now lets an `empty` track through
+                            // on an HDR delivery, so the grade chosen for a burn
+                            // is no longer always the burn-free one: choose again
+                            // without the burn, and keep the range.
+                            (encoder, grade) = self
+                                .encoder_and_grade_preferring(
+                                    file,
+                                    req.hdr10,
+                                    target_height,
+                                    false,
+                                    hwaccel,
+                                )
+                                .await?;
+                            (None, None)
+                        }
+                    }
+                }
+                None => (None, None),
+            };
+            let software_threads = crate::vodencode::frozen_software_threads(
+                &Workload::of(file, target_height),
+                self.software_budget_planned(plan).await,
+            );
+            let mut options = self.live_lookup_options(
+                self.rate_control_snapshot(),
+                encoder,
+                file,
+                target_height,
+                0.0,
+                req.audio_index,
+                subtitle_burn,
+                Some(software_threads),
+                grade,
+            );
+            options = self.encoded_start_audio_options(req, file, options)?;
+            if let Some(context) = req.candidate_context.as_ref() {
+                options.normalized_geometry = context.normalized_geometry;
+                if let Some(profile) = context.profile {
+                    options.auto_quality_rate_profile = Some(profile);
+                    options.video_bitrate_kbps = profile.video_bitrate_kbps();
+                    options.effective_rate_control =
+                        plurx_core::transcode::EffectiveRateControl::Vbr;
+                }
+            }
+            options.output_codec =
+                Self::selected_output_codec(req.candidate_context.as_deref(), encoder);
+            // Catalog identity describes the muxed candidate. Verify that exact
+            // plan before deriving the video-only or shared-AAC execution recipe.
+            let phase_started = std::time::Instant::now();
+            let catalog_plan = if let Some(context) = req
+                .candidate_context
+                .as_ref()
+                .filter(|_| req.continuous_media.is_some())
+            {
+                let catalog_encoder = if shared_audio_role {
+                    self.encoder_and_grade_preferring(file, false, target_height, false, hwaccel)
+                        .await?
+                        .0
+                } else {
+                    encoder
+                };
+                let mut catalog_options = self.live_lookup_options(
+                    self.rate_control_snapshot(),
+                    catalog_encoder,
+                    file,
+                    target_height,
+                    0.0,
+                    req.audio_index,
+                    None,
+                    Some(software_threads),
+                    OutputGrade::Sdr,
+                );
+                // The catalog row was resolved with the request's audio claim,
+                // so its muxed recipe carries the same audio delivery.
+                catalog_options = self.encoded_start_audio_options(req, file, catalog_options)?;
+                catalog_options.normalized_geometry = context.normalized_geometry;
+                if let Some(profile) = context.profile {
+                    catalog_options.auto_quality_rate_profile = Some(profile);
+                    catalog_options.video_bitrate_kbps = profile.video_bitrate_kbps();
+                    catalog_options.effective_rate_control =
+                        plurx_core::transcode::EffectiveRateControl::Vbr;
+                }
+                catalog_options.output_codec =
+                    Self::selected_output_codec(Some(context), catalog_encoder);
+                Some(
+                    self.resolve_vod_movie_plan(
+                        file,
+                        &catalog_options,
+                        catalog_encoder,
+                        Arc::new(
+                            source
+                                .handle
+                                .try_clone()
+                                .map_err(|error| start_infrastructure_error(error.to_string()))?,
+                        ),
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            note_vod_planner_phase(file.id, "catalog_decoder_plan", phase_started);
+            if let Some(media) = req.continuous_media.as_ref() {
+                options.effective_rate_control = plurx_core::transcode::EffectiveRateControl::Vbr;
+                if media.role == ContinuousMediaRole::SharedAudio {
+                    options.pipeline = Pipeline::Cpu;
+                    options.tone_map = ToneMap::None;
+                }
+                if media.role == ContinuousMediaRole::Video {
+                    options.video_sample_envelope =
+                        plurx_core::transcode::VideoSampleEnvelope::ContinuousAvcHigh50;
+                    options.normalized_geometry = true;
+                }
+            }
+            constrain_finite_vod_rate(req, file, &mut options)?;
+            let subtitle = if let Some(subtitle) = burn_file {
+                #[cfg(unix)]
+                {
+                    options.subtitle_file = Some("/dev/fd/5".into());
+                }
+                #[cfg(windows)]
+                {
+                    options.subtitle_file = Some(
+                        plurx_core::fs_secure::std_file_path(&subtitle).map_err(|error| {
+                            vod_refusal_error(
+                                "vod_decoder_plan_refused",
+                                format!("the held subtitle path could not be resolved: {error}"),
+                            )
+                        })?,
+                    );
+                }
+                Some(Arc::new(subtitle))
+            } else {
+                None
+            };
+            let held_plan_handle = source.handle.try_clone().map(Arc::new).map_err(|error| {
+                vod_refusal_error(
+                    "vod_decoder_plan_refused",
+                    format!("the held source could not be retained for decoder planning: {error}"),
+                )
+            })?;
+            Ok(VodPlannerOptions {
+                encoder,
+                options,
+                catalog_plan,
+                subtitle,
+                held_plan_handle,
+            })
+        })
+    }
+
+    /// Capture the encoded engine that is this plan's font authority.
+    #[inline(never)]
+    fn capture_vod_planner_engine<'a>(
+        &'a self,
+        inputs: VodPlannerInputs<'a>,
+        options: &'a TranscodeOptions,
+    ) -> VodPlannerStage<'a, crate::ffmpeg::EncodedEngine> {
+        Box::pin(async move {
+            let VodPlannerInputs {
+                file,
+                source_evidence,
+                ..
+            } = inputs;
+            let phase_started = std::time::Instant::now();
+            let engine = if let Some((evidence, _)) = source_evidence {
+                evidence.engine()
+            } else {
+                crate::ffmpeg::EncodedEngine::capture(
+                    options
+                        .subtitle_burn
+                        .as_ref()
+                        .is_some_and(|burn| !burn.bitmap)
+                        .then_some(self.runtime_cache.as_path()),
+                )
+                .await
+                .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?
+            };
+            note_vod_planner_phase(file.id, "encoded_engine_capture", phase_started);
+            Ok(engine)
+        })
+    }
+
+    /// Resolve the immutable execution plan from the held source and qualify
+    /// it; the cadence follows a normalized output.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)] // the held source's facts and the chosen options
+    fn resolve_vod_execution_plan<'a>(
+        &'a self,
+        inputs: VodPlannerInputs<'a>,
+        plan: Option<&'a crate::http::hls::start_plan::StartPlan>,
+        planning: &'a plurx_core::store::PlaybackPlanningSnapshot,
+        processed_trial: bool,
+        encoder: Encoder,
+        mut options: TranscodeOptions,
+        mut grid: plurx_core::transcode::VodFrameGrid,
+        held_plan_handle: Arc<std::fs::File>,
+        held_decode_facts: Option<crate::decode_facts::FreshSourceProbe>,
+        held_font_digest: Option<&'a str>,
+        catalog_plan: Option<&'a ResolvedTranscode>,
+        target_height: i64,
+        phase_started: std::time::Instant,
+    ) -> VodPlannerStage<'a, VodExecutionPlan> {
+        Box::pin(async move {
+            let VodPlannerInputs { req, file, .. } = inputs;
+            let plan = if let Some(prepared) = held_decode_facts {
+                self.resolve_vod_prepared_source(
+                    file,
+                    &options,
+                    encoder,
+                    held_plan_handle,
+                    prepared,
+                    held_font_digest,
+                )
+                .await?
+            } else {
+                self.resolve_vod_movie_plan_with_fonts(
+                    file,
+                    &options,
+                    encoder,
+                    held_plan_handle,
+                    held_font_digest,
+                    plan,
+                )
+                .await?
+            };
+            note_vod_planner_phase(file.id, "execution_decoder_plan", phase_started);
+            // Encoding retains these execution options for publication and
+            // diagnostics. Its graph must agree with the immutable plan.
+            options.pipeline = plan.options().pipeline;
+            options.strict_dolby = plan.options().strict_dolby.clone();
+            if let Some(frame_rate) = plan
+                .output_contract()
+                .normalized_geometry()
+                .and_then(|geometry| geometry.rate_profile.and(geometry.frame_rate))
+            {
+                grid = plurx_core::transcode::VodFrameGrid::new(
+                    frame_rate.numerator(),
+                    frame_rate.denominator(),
+                )
+                .ok_or_else(|| {
+                    vod_refusal_error(
+                        "vod_frame_cadence_unknown",
+                        "the normalized output cadence has no valid immutable grid",
+                    )
+                })?;
+            }
+            // The VOD builder still derives its raster from the retained file.
+            // Do not attach a held-facts experiment if these two rasters differ.
+            let output = plan.output_contract();
+            let same_raster = transcode::output_size(file, options.target_height)
+                == output
+                    .effective_width()
+                    .zip(output.effective_height())
+                    .map(|(width, height)| (i64::from(width), i64::from(height)));
+            let cadence = same_raster
+                .then(|| transcode::Rational::new(grid.numerator, grid.denominator))
+                .flatten();
+            let plan = plan
+                .with_sdr_avc_qualification(&self.caps, cadence, options.force_idr)
+                .with_vaapi_hdr_policy(&self.caps);
+            let reorder_frames = Self::vod_reorder_from_snapshot(planning);
+            if let Some(context) = req.candidate_context.as_ref().filter(|_| !processed_trial) {
+                // Continuous roles verify the muxed catalog plan; every other
+                // candidate verifies the qualified execution plan itself.
+                self.validate_prepared_candidate_recipe(
+                    catalog_plan.unwrap_or(&plan),
+                    req.presentation,
+                    reorder_frames,
+                    context,
+                )?;
+            }
+            let shared_audio = if req
+                .continuous_media
+                .as_ref()
+                .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
+            {
+                Some(
+                    plurx_core::transcode::VodSharedAudioRecipe::from_plan(&plan).ok_or_else(
+                        || {
+                            vod_refusal_error(
+                                "vod_continuous_audio_invalid",
+                                "the resolved source has no bounded shared AAC recipe",
+                            )
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
+            let resources =
+                TranscodeResourceEstimate::of(&plan, &Workload::of(file, target_height));
+            Ok(VodExecutionPlan {
+                plan,
+                options,
+                grid,
+                reorder_frames,
+                shared_audio,
+                resources,
+            })
+        })
+    }
+
+    /// Bind the plan to the attested executable and clock reporter while the
+    /// held source is unchanged, and digest the held subtitle.
+    #[inline(never)]
+    fn attest_vod_execution<'a>(
+        source: &'a crate::fragment_index_cluster::SourceFence,
+        subtitle: Option<&'a Arc<std::fs::File>>,
+        plan: &'a ResolvedTranscode,
+        engine: crate::ffmpeg::EncodedEngine,
+        clock_reporter: &'a crate::ffmpeg::EncodedExecutable,
+    ) -> VodPlannerStage<
+        'a,
+        (
+            Option<String>,
+            crate::ffmpeg::EncodedExecutable,
+            crate::ffmpeg::EncodedEngine,
+        ),
+    > {
+        Box::pin(async move {
+            if !source.unchanged().await {
+                return Err(vod_refusal_error(
+                    "vod_source_rescan_required",
+                    "the source changed during encoded recipe preparation; rescan it before playback",
+                ));
+            }
+            let subtitle_digest = if let Some(subtitle) = &subtitle {
+                Some(
+                    crate::vodencode::digest_subtitle(subtitle)
+                        .await
+                        .map_err(start_infrastructure_error)?,
+                )
+            } else {
+                None
+            };
+            if !source.unchanged().await {
+                return Err(vod_refusal_error(
+                    "vod_source_rescan_required",
+                    "the source changed while attesting the encoded engine; rescan it before playback",
+                ));
+            }
+            let executable = crate::ffmpeg::EncodedExecutable::capture()
+                .await
+                .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
+            let executable = executable
+                .bind_linux_plan(plan)
+                .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
+            if !executable.matches_macos_plan(plan) {
+                return Err(vod_refusal_error(
+                    "vod_engine_unattested",
+                    "the encoder differs from the frozen Mac processing plan; check compatibility again",
+                ));
+            }
+            let mut engine = engine;
+            engine
+                .bind_clock_pair(clock_reporter, &executable)
+                .await
+                .map_err(|error| vod_refusal_error("vod_engine_unattested", error))?;
+            Ok((subtitle_digest, executable, engine))
+        })
     }
 
     async fn prepare_vod_companion(
@@ -7485,6 +7757,74 @@ mod retained_recovery_tests;
 #[cfg(target_os = "linux")]
 #[path = "processed_reuse_tests.rs"]
 mod processed_reuse_tests;
+
+/// One stage of the VOD encoding planner. A stage's future is built inside
+/// its own non-inlined constructor and boxed there, so its state and its
+/// unoptimized poll temporaries never enter the planner's poll frame; the
+/// planner's stack is its own small frame plus the stage that is running.
+type VodPlannerStage<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// The planner's request inputs, shared by every stage.
+#[derive(Clone, Copy)]
+struct VodPlannerInputs<'a> {
+    req: &'a SessionRequest,
+    file: &'a plurx_core::domain::MediaFile,
+    source_evidence: Option<(
+        &'a crate::transcode::source_preparation::SourceHeldProbeEvidence,
+        &'a plurx_core::sharing_source_sessions::SourceSessionWriteAuthority,
+    )>,
+    hwaccel: Option<&'a str>,
+}
+
+/// The held source, its stored probe and the request's checked output facts.
+struct OpenedVodPlannerSource {
+    source: crate::fragment_index_cluster::SourceFence,
+    source_object_version: String,
+    target_height: i64,
+    subtitle_burn: Option<plurx_core::transcode::SubtitleBurn>,
+    probe: Option<String>,
+    legacy_clock_reporter: Option<crate::ffmpeg::EncodedExecutable>,
+}
+
+/// The held object's own probe facts, verified against the stored probe.
+struct HeldVodProbe<'a> {
+    held_probe: String,
+    held_decode_facts: Option<crate::decode_facts::FreshSourceProbe>,
+    split_copy_audio: Option<(std::fs::File, &'a plurx_core::domain::AudioStream)>,
+    clock_reporter: crate::ffmpeg::EncodedExecutable,
+    source_clock: plurx_core::transcode::VodSourceClock,
+    grid: plurx_core::transcode::VodFrameGrid,
+}
+
+/// The chosen encoder and execution options, with the held subtitle sidecar.
+struct VodPlannerOptions {
+    encoder: Encoder,
+    options: TranscodeOptions,
+    catalog_plan: Option<ResolvedTranscode>,
+    subtitle: Option<Arc<std::fs::File>>,
+    held_plan_handle: Arc<std::fs::File>,
+}
+
+/// The qualified execution plan and the options and cadence agreeing with it.
+struct VodExecutionPlan {
+    plan: ResolvedTranscode,
+    options: TranscodeOptions,
+    grid: plurx_core::transcode::VodFrameGrid,
+    reorder_frames: bool,
+    shared_audio: Option<plurx_core::transcode::VodSharedAudioRecipe>,
+    resources: TranscodeResourceEstimate,
+}
+
+fn note_vod_planner_phase(file_id: i64, phase: &'static str, started: std::time::Instant) {
+    tracing::debug!(
+        target: "plurxd::transcode",
+        file_id,
+        phase,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "encoded recipe preparation phase completed"
+    );
+}
 
 /// A held-source verification for one split copy start's soundtracks.
 type SplitHeldProbe = (String, Option<crate::decode_facts::FreshSourceProbe>);

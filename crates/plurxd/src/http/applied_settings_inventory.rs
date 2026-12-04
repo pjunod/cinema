@@ -783,6 +783,7 @@ const PLANNED_HELPERS: &[&str] = &[
     "create_cluster_session_for_receiver",
     "create_cluster_session_with_priority",
     "create_session_inner",
+    "open_vod_planner_source",
     "prepare_vod_encoding_noting",
     "prepare_vod_encoding_with_source",
     "prepare_vod_encoding_with_source_scoped",
@@ -790,6 +791,7 @@ const PLANNED_HELPERS: &[&str] = &[
     "remote_placement_ready",
     "resolve_held_movie_plan_with_fonts",
     "resolve_movie_plan_with_processing_exclusion",
+    "resolve_vod_execution_plan",
     "resolve_vod_movie_plan_with_fonts",
     "restore_candidate_context_with_deadline",
     "restore_catalog_context_planned",
@@ -801,6 +803,7 @@ const PLANNED_HELPERS: &[&str] = &[
     "try_vod_session",
     "validate_candidate_planning_binding",
     "validate_hevc_copy_transport",
+    "vod_planner_options",
     "vod_preparation_snapshot_planned",
     "vod_settings_planned",
 ];
@@ -849,15 +852,18 @@ const PLAN_CALLS: &[(&str, &str, &str, &str)] = &[
     ("transcode/manager/create.rs", "prepare_vod_encoding_noting", "refuse_unadmittable_encoding", "plan"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_with_preference", "prepare_vod_encoding_noting", "None"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_with_source", "prepare_vod_encoding_with_source_scoped", "plan"),
-    ("transcode/manager/create.rs", "prepare_vod_encoding_with_source_scoped", "resolve_vod_movie_plan_with_fonts", "plan"),
-    ("transcode/manager/create.rs", "prepare_vod_encoding_with_source_scoped", "software_budget_planned", "plan"),
+    ("transcode/manager/create.rs", "prepare_vod_encoding_with_source_scoped", "open_vod_planner_source", "plan"),
+    ("transcode/manager/create.rs", "prepare_vod_encoding_with_source_scoped", "resolve_vod_execution_plan", "plan"),
+    ("transcode/manager/create.rs", "prepare_vod_encoding_with_source_scoped", "vod_planner_options", "plan"),
     ("transcode/manager/create.rs", "prepare_vod_encoding_with_source_scoped", "vod_preparation_snapshot_planned", "plan"),
     ("transcode/manager/create.rs", "processed_planning_authority", "validate_candidate_planning_binding", "None"),
     ("transcode/manager/create.rs", "refuse_unadmittable_encoding", "software_budget_planned", "plan"),
+    ("transcode/manager/create.rs", "resolve_vod_execution_plan", "resolve_vod_movie_plan_with_fonts", "plan"),
     ("transcode/manager/create.rs", "resurrect_vod_from_recipe_before", "restore_candidate_context_with_deadline", "None"),
     ("transcode/manager/create.rs", "start_live_recovery_session", "start_copy_with_audio_offset", "plan"),
     ("transcode/manager/create.rs", "start_live_recovery_session", "start_with_audio_offset", "plan"),
     ("transcode/manager/create.rs", "try_vod_session", "prepare_vod_encoding_noting", "plan"),
+    ("transcode/manager/create.rs", "vod_planner_options", "software_budget_planned", "plan"),
     ("transcode/manager/create.rs", "vod_settings", "vod_settings_planned", "None"),
     ("transcode/manager/plan.rs", "resolve_held_movie_plan", "resolve_held_movie_plan_with_fonts", "None"),
     ("transcode/manager/plan.rs", "resolve_held_movie_plan_with_fonts", "resolve_movie_plan_with_processing_exclusion", "plan"),
@@ -885,6 +891,30 @@ fn argument_list(text: &str, open: usize) -> &str {
         }
     }
     panic!("unterminated argument list");
+}
+
+/// The byte length of a definition's generic parameter list (`<'a, T: Fn() -> U>`)
+/// at the start of `rest`, or 0 when it has none.
+fn generic_parameters(rest: &str) -> usize {
+    let bytes = rest.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return 0;
+    }
+    let mut depth = 0;
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated generic parameter list");
 }
 
 fn require_fixed_plan_slot(attributes: &[syn::Attribute]) -> syn::Result<()> {
@@ -989,13 +1019,20 @@ fn every_plan_argument_is_pinned_by_call() {
                 {
                     continue;
                 }
+                let prefix = text[..pos].trim_end();
+                // A definition may declare generics (`fn stage<'a>(`) before
+                // its parameters; a call names the helper bare.
+                let end = if prefix.ends_with("fn") {
+                    end + generic_parameters(&text[end..])
+                } else {
+                    end
+                };
                 let rest = &text[end..];
                 if !rest.trim_start().starts_with('(') {
                     continue;
                 }
                 let open = end + (rest.len() - rest.trim_start().len());
                 let arguments = argument_list(text, open);
-                let prefix = text[..pos].trim_end();
                 if prefix.ends_with("fn") {
                     let parameter = plan_parameter(helper, arguments)
                         .unwrap_or_else(|error| panic!("{path}::{helper}: {error}"));
@@ -1041,6 +1078,14 @@ fn every_plan_argument_is_pinned_by_call() {
             assert!(origin, "{path}::{caller}: {argument}");
         }
     }
+}
+
+#[test]
+fn a_generic_definition_still_declares_its_plan_slot() {
+    assert_eq!(generic_parameters("(&self)"), 0);
+    let rest = "<'a, F: Fn() -> u8>(&'a self, plan: Option<&'a StartPlan>)";
+    let skipped = generic_parameters(rest);
+    assert_eq!(&rest[skipped..], "(&'a self, plan: Option<&'a StartPlan>)");
 }
 
 #[test]

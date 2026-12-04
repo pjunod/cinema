@@ -4761,3 +4761,14 @@ async fn controlled_continuous_start_defers_companion_until_primary_presentation
     assert_eq!(second["audio"], first["audio"]);
     assert!(serve.end(&parent, Terminal::Deleted).await);
 }
+
+/// The held-subtitle digest reads through a heap buffer. Inline, its 64 KiB
+/// lived in this future's state and in every unoptimized poll frame that
+/// built it, the VOD encoding planner's included.
+#[test]
+fn the_subtitle_digest_future_does_not_carry_its_read_buffer() {
+    let file = tempfile::tempfile().expect("subtitle fixture");
+    let future = crate::vodencode::digest_subtitle(&file);
+    let bytes = std::mem::size_of_val(&future);
+    assert!(bytes < 8 * 1024, "digest future holds {bytes} bytes");
+}
