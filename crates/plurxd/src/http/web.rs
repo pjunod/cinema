@@ -1046,7 +1046,10 @@ mod tests {
             row_with("function activityStreamDetails"),
             "pages/activity-stream.js"
         );
-        assert_eq!(row_with("function activityWatchRow"), "pages/activity-now.js");
+        assert_eq!(
+            row_with("function activityWatchRow"),
+            "pages/activity-now.js"
+        );
     }
 
     #[test]
