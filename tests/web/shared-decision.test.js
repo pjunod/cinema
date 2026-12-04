@@ -332,6 +332,25 @@ test("Shared Start keeps a bounded typed refusal instead of reporting a decision
 });
 
 
+test("a Plex server's refusal keeps its typed reason and the viewer's authorization",async()=>{
+ for(const [code,status,message]of [["sharing_plex_remote_not_allowed",422,"This Plex server does not allow playback away from its home network."],
+   ["sharing_plex_viewer_link_required",409,"Link your own Plex account"],["sharing_plex_viewer_address_unverified",409,"cannot confirm where you are watching from"],
+   ["sharing_plex_subtitle_unsupported",422,"can only be burned in"]]){
+  const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code,message:"untrusted peer detail"}),u,o.method==='GET'?200:status),{warn(){}});
+  const c=(await h.details(ref)).files[0].context;
+  await assert.rejects(h.start(c,startBody(h)),e=>e.status===status&&e.code===code&&e.message.includes(message)&&!e.message.includes("untrusted"));
+  // Not an authorization loss: the same context starts again.
+  const before=h.requests.length;await assert.rejects(h.start(c,startBody(h)),e=>e.code===code);assert.equal(h.requests.length,before+1);
+ }
+ // A Plex answer is a VOD from zero; anything else is refused before it binds.
+ const plex={...startReply(),start_seconds:0,encoder:"plex",ladder:[{height:404,total_kbps:2128,peak_kbps:3128}]};
+ const p=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify(plex),u)),pc=(await p.details(ref)).files[0].context;
+ assert.equal((await p.start(pc,startBody(p))).vod,true);
+ const q=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({...plex,vod:false,media_origin_ms:undefined}),u)),qc=(await q.details(ref)).files[0].context;
+ await assert.rejects(q.start(qc,startBody(q)));
+});
+
+
 test("Shared Start sends the viewer start clock and a typed not-yet reaches the create ladder",async()=>{
  const P=require("../../"+WEB+"playback-policy.js");
  const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify(startReply()),u)),c=(await h.details(ref)).files[0].context;

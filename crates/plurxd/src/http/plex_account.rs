@@ -100,5 +100,7 @@ pub async fn unlink(
         .unlink(user.id)
         .await
         .map_err(api_error)?;
+    // Playback under the link, or of the imports it made, ends now.
+    state.sharing.plex_sessions.end_for_user(user.id);
     dto(&state, user.id).await
 }

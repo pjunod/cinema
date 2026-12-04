@@ -202,10 +202,29 @@ fn content_stamp(section: &Section) -> i64 {
     i64::from_be_bytes(digest[..8].try_into().expect("eight bytes")) & i64::MAX
 }
 
+/// The part a Start plays, as the server lists it now.
+#[derive(Debug, Clone)]
+pub(crate) struct PlayablePart {
+    pub(crate) rating_key: String,
+    pub(crate) media_index: u32,
+    pub(crate) part_index: u32,
+    pub(crate) part_key: String,
+    pub(crate) source_height: Option<i64>,
+    pub(crate) video_codec: Option<String>,
+    /// Catalogue audio track index → Plex stream id.
+    pub(crate) audio: BTreeMap<i64, i64>,
+    /// Catalogue subtitle track index → Plex stream id.
+    pub(crate) subtitles: BTreeMap<i64, i64>,
+}
+
 /// Reads one Plex import's server with the import's own token.
 pub(crate) struct PlexReader<'a> {
     connections: &'a PlexConnections,
     client: PmsClient,
+    /// The connection this reader dialled, and the identity it dialled as:
+    /// playback opens its own client on the same verified selection.
+    target: ServerTarget,
+    info: ClientInfo,
     token: PlexToken,
     record: PlexImportRecord,
     summary: ImportSummary,
@@ -261,6 +280,8 @@ impl<'a> PlexReader<'a> {
         Ok(Self {
             connections,
             client,
+            target,
+            info,
             token,
             record,
             summary: import.summary.clone(),
@@ -436,7 +457,7 @@ impl<'a> PlexReader<'a> {
         PeerError::Unavailable
     }
 
-    async fn plex_members(
+    pub(crate) async fn plex_members(
         state: &AppState,
     ) -> Result<Option<plurx_core::plex_source::PlexSourceMembers>, PeerError> {
         if !state.cluster.sharing().is_clustered() {
@@ -705,6 +726,99 @@ impl<'a> PlexReader<'a> {
         Ok(details)
     }
 
+    /// The part a Start names (playback §4): the item is read again, it must
+    /// still be in the library the reference names, and the part's revision
+    /// must still be the one the locator was issued for. A changed file is
+    /// refused as the Cinema path refuses a revision mismatch: unavailable.
+    pub(crate) async fn playable_part(
+        &self,
+        state: &AppState,
+        reference: &plurx_core::sharing_catalogue::SharedReference,
+        file_id: &SourceId,
+        revision: &plurx_core::sharing_catalogue_details::FileRevision,
+    ) -> Result<PlayablePart, PeerError> {
+        let page = self
+            .client
+            .item(&self.token, reference.item_id.as_str())
+            .await
+            .map_err(|e| self.fail(e))?
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        self.check_section(state, &page).await?;
+        let m = page
+            .items
+            .first()
+            .filter(|m| m.rating_key == reference.item_id.as_str())
+            .ok_or(PeerError::InvalidResponse)?;
+        if Self::library_of(m, &page).as_ref() != Some(&reference.library_id) {
+            return Err(PeerError::Authentication);
+        }
+        let (media_index, media, part_index, part) = m
+            .media
+            .iter()
+            .enumerate()
+            .flat_map(|(mi, media)| {
+                media
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(move |(pi, part)| (mi, media, pi, part))
+            })
+            .find(|(_, _, _, part)| part.id.to_string() == file_id.as_str())
+            .ok_or(PeerError::Rejected(axum::http::StatusCode::NOT_FOUND))?;
+        if catalogue::revision(m, media.id, part).as_ref() != Some(revision) {
+            return Err(PeerError::Unavailable);
+        }
+        if !plurx_plex::playback::valid_part_key(&part.key) {
+            return Err(PeerError::InvalidResponse);
+        }
+        // Catalogue index → Plex stream id, for the tracks the catalogue
+        // lists: a sidecar subtitle has no index and is not offered.
+        let streams = |kind: i64| -> BTreeMap<i64, i64> {
+            part.streams
+                .iter()
+                .filter(|s| s.stream_type == kind && s.key.is_none())
+                .filter_map(|s| Some((s.index?, s.id)))
+                .collect()
+        };
+        let video = part.streams.iter().find(|s| s.stream_type == 1);
+        Ok(PlayablePart {
+            rating_key: m.rating_key.clone(),
+            media_index: u32::try_from(media_index).map_err(|_| PeerError::InvalidResponse)?,
+            part_index: u32::try_from(part_index).map_err(|_| PeerError::InvalidResponse)?,
+            part_key: part.key.clone(),
+            source_height: video
+                .and_then(|v| v.height)
+                .or(media.height)
+                .filter(|h| *h > 0),
+            video_codec: video
+                .and_then(|v| v.codec.clone())
+                .or_else(|| media.video_codec.clone()),
+            audio: streams(2),
+            subtitles: streams(3),
+        })
+    }
+
+    /// The import's Plex record this reader opened.
+    pub(crate) fn record(&self) -> &PlexImportRecord {
+        &self.record
+    }
+
+    /// The import's server token, opened from its sealed envelope.
+    pub(crate) fn token(&self) -> &PlexToken {
+        &self.token
+    }
+
+    /// The verified connection this reader dialled.
+    pub(crate) fn target(&self) -> &ServerTarget {
+        &self.target
+    }
+
+    /// A client on the same verified connection with a playback deadline:
+    /// a transcode start answers slower than a catalogue read.
+    pub(crate) fn playback_client(&self, timeout: Duration) -> Result<PmsClient, PeerError> {
+        PmsClient::new(&self.info, &self.target, timeout).map_err(|e| self.fail(e))
+    }
+
     pub(crate) async fn batch(
         &self,
         state: &AppState,
@@ -897,37 +1011,8 @@ mod tests {
 
     #[tokio::test]
     async fn plex_imports_answer_catalogue_reads_and_disable_on_a_rebuilt_server() {
-        // A file-backed store, so the receiver's locator key (which signs
-        // Plex art) can be installed as coordinated activation would.
-        let directory = tempfile::tempdir().expect("fixture directory");
-        let path = directory.path().join("receiver.sqlite");
-        let store: Arc<dyn plurx_core::store::Store> =
-            Arc::new(plurx_core::store::SqliteStore::open(&path).expect("store"));
-        let mut state = crate::http::test_app_state();
-        state.store = store.clone();
-        state.catalogue = plurx_core::store::CatalogueReader::authority(store);
-        let local = state.store.sharing_identity(1000).await.expect("identity");
-        let envelope = plurx_core::sharing_file_locators::FileLocatorKey::generate_sealed(
-            &state.sharing.key,
-            &local,
-        )
-        .expect("key");
-        let writer = rusqlite::Connection::open(&path).expect("writer");
-        writer
-            .execute_batch(
-                plurx_core::store::sharing_file_locators::CANDIDATE_FILE_LOCATOR_KEY_SCHEMA,
-            )
-            .expect("key schema");
-        writer
-            .execute(
-                "INSERT INTO sharing_file_locator_keys VALUES(1,?1,?2,?3)",
-                rusqlite::params![
-                    local.server_id.to_string(),
-                    local.catalogue_epoch.to_string(),
-                    envelope.as_stored()
-                ],
-            )
-            .expect("install key");
+        let receiver = super::super::test_support::receiver().await;
+        let state = receiver.state.clone();
         let viewer = state
             .store
             .create_user("plex-catalogue-viewer", "fixture-hash", false)

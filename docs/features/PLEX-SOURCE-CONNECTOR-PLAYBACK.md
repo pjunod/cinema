@@ -42,7 +42,7 @@ T3b measurements changed. The review itself is logged in
   It is written before the decision request, so a crash still owes a stop.
 - **Budget.** At most 2 unsettled transcodes per import, counted in the activation transaction across the cluster.
 - **Transitions:**
-  - `starting → active` sets the delivery Plex chose.
+  - `starting → active` records the delivery Plex chose and publishes the Start answer (route ready, request resolved) in one transaction, so an exact Start retry replays it.
   - A refusal retires the session (`media_sessions` row, request and pointer; Plex row to `ending`) and then settles the Plex row as `absent`. These are two transactions. A crash between them leaves an `ending` row, which the sweep settles.
 - **Renew** carries the full authority in its SQL: login and policy, `SCOPE`, Plex switch, floor, exact owner node and epoch (PF-23). Only an `active` row renews, the lease never moves back, and a refused renewal ends the session.
 - **Retire** is fenced by the exact owner node, epoch and floor, and needs no login authority. It only ever ends access, and it must still work after unlink, user delete or import disable have removed that authority.
@@ -55,14 +55,14 @@ T3b measurements changed. The review itself is logged in
   - A non-global address is allowed only when the dialled connection is `Local` and the viewer shares an attached subnet with the dialled PMS address.
   - Loopback, link-local and unspecified addresses are refused. v4-mapped addresses are normalised.
   - A request from an untrusted peer that carries `X-Forwarded-For`, `Forwarded`, `X-Real-IP` or `Via` is refused: it is evidence of an unconfigured proxy.
-  - The refusal is `409 plex_viewer_address_unverified`.
+  - The refusal is `409 sharing_plex_viewer_address_unverified`.
   - A session admitted as local ends if a later request arrives from outside the admitted subnet.
 - **Playing account (D1, D3).**
   - An owned server plays under the viewer's own link when it is the linking account, otherwise under the admin's link.
-  - A shared server plays only for the linking account (`409 plex_viewer_link_required`) until T4.
+  - A shared server plays only for the linking account (`409 sharing_plex_viewer_link_required`) until T4.
   - The sealed token is re-resolved on every renewal. Unlink, user delete, assignment removal and import disable end the import's sessions.
 - **Decision.**
-  - Only `generalDecisionCode` 2013 is `plex_remote_not_allowed` (403, final).
+  - Only `generalDecisionCode` 2013 is `sharing_plex_remote_not_allowed` (422, final). It is not 403: on the shared wire, 401/403 mean the viewer's authority is gone, and clients retire it (A-C7792419).
   - An HLS start also needs `transcodeDecisionCode` 1001. Anything else is refused and logged.
   - For owned servers, after the first timeline Cinema reads `/status/sessions` with the owner's token. A `lan` classification of a forwarded public address stops the session (D2).
   - Shared servers cannot be checked (F16); see ask A-3AC020F3.
@@ -90,6 +90,9 @@ T3b measurements changed. The review itself is logged in
   - `token_refused` only on a 401 from `stop` itself. Any other failure retries with backoff, then `expired` at lease expiry plus 5 minutes.
   - Ownership is the `media_sessions` lease. A missing or lapsed route lets any node settle.
   - The sweep re-selects the connection through the verified selection, never the row's stored text.
+- **Subtitles.** T3b-2 burns any selected subtitle (`subtitle_burn` or `subtitle`) and reports it as burned. T3b-3 serves text subtitles as sidecars (A-D71FE0BC).
+- **Codes.** Wire codes on the shared playback surface carry the `sharing_plex_` prefix. Unprefixed `plex_*` names are admin-route codes and log reasons (A-B67E92AA).
 - **Routing.**
   - The Plex media layer runs before `receiver_media`.
   - Until T3b-2b, a non-owner answers 503 with `Retry-After` for resources and DELETE, and `control_unavailable` for control. A Plex session never falls through to Local HLS.
+  - Node drain and removal do not wait for Plex sessions. They use no local encoder and cannot move until T3b-2b. A lapsed owner's sessions are stopped and settled by any node's sweep, and the viewer's client starts again (A-44B9A942).

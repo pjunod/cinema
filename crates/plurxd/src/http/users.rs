@@ -405,6 +405,7 @@ pub async fn delete(
         return Err(ApiError::Conflict("cannot delete the last admin".into()));
     }
     proof_revocation.finish(&state).await?;
+    state.sharing.plex_sessions.end_for_user(id);
     let plex_accounts = state.plex_accounts.clone();
     tokio::spawn(async move { plex_accounts.forget_deleted_user(id, plex_link).await });
     Ok(Json(serde_json::json!({ "ok": true })))

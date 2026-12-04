@@ -1,0 +1,157 @@
+//! The Plex End sweep (docs/features/PLEX-SOURCE-CONNECTOR-PLAYBACK.md §4
+//! "End and sweep").
+//!
+//! Every node reads the Plex rows that still owe, or may owe, a Plex End.
+//! A row whose route has no live owner (its lease lapsed, or the route is
+//! gone) and that no actor on this node holds is ended here: its route is
+//! retired, Plex is told through the import's current verified connection
+//! (never the row's stored text), and the row is settled. Ownership is the
+//! route lease, so any node may finish what a lapsed owner left.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use plurx_core::sharing_plex_sessions::{PlexSessionOwner, PlexSessionState, UnsettledPlexSession};
+use plurx_plex::playback::SessionWire;
+use plurx_plex::PmsError;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::state::{clock_ms, AppState};
+
+use super::end::{decide, end_once, EndAttempt, Settlement};
+use super::reader::PlexReader;
+
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
+const PLAYBACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Attempts per incarnation, so failures back off toward `expired`.
+pub(crate) type Attempts = HashMap<Uuid, u32>;
+
+/// Run the sweep until shutdown.
+pub(crate) async fn run(state: AppState, shutdown: CancellationToken) {
+    let mut attempts = Attempts::new();
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(SWEEP_EVERY) => {}
+        }
+        sweep_once(&state, &mut attempts).await;
+    }
+}
+
+/// One pass over the unsettled rows.
+pub(crate) async fn sweep_once(state: &AppState, attempts: &mut Attempts) {
+    let rows = match state.store.unsettled_plex_sessions(256).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(target: "plurx::sharing", %error, "Plex session sweep could not read");
+            return;
+        }
+    };
+    let now = clock_ms();
+    attempts.retain(|incarnation, _| rows.iter().any(|r| r.incarnation_id == *incarnation));
+    for row in rows {
+        if state.sharing.plex_sessions.owns(row.incarnation_id) {
+            continue;
+        }
+        let live_owner =
+            row.owner_node_id.is_some() && row.lease_expires_at_ms.is_some_and(|lease| lease > now);
+        if live_owner && row.state != PlexSessionState::Ending {
+            continue;
+        }
+        let attempt = attempts.entry(row.incarnation_id).or_insert(0);
+        if let Some(settlement) = end_orphan(state, &row, *attempt).await {
+            let members = PlexReader::plex_members(state).await.ok().flatten();
+            super::playback::settle(state, row.incarnation_id, settlement, members.as_ref()).await;
+            attempts.remove(&row.incarnation_id);
+        } else {
+            *attempt = attempt.saturating_add(1);
+        }
+    }
+}
+
+/// What a Plex row recorded as the viewer, as Plex was told it: only a
+/// globally routable viewer was forwarded.
+fn forwarded(row: &UnsettledPlexSession) -> Option<IpAddr> {
+    let ip: IpAddr = row.viewer_address.as_deref()?.parse().ok()?;
+    super::address::forwarded_for_recorded(ip)
+}
+
+/// One End attempt for an orphan. `None` retries on a later pass.
+async fn end_orphan(
+    state: &AppState,
+    row: &UnsettledPlexSession,
+    attempt: u32,
+) -> Option<Settlement> {
+    let now = clock_ms();
+    let lease = row.lease_expires_at_ms.unwrap_or(row.updated_at_ms);
+    if row.state != PlexSessionState::Ending {
+        if let (Some(node), Some(epoch)) = (&row.owner_node_id, row.owner_epoch) {
+            let members = PlexReader::plex_members(state).await.ok()?;
+            // Retire needs no login authority: it only ends access.
+            state
+                .store
+                .retire_plex_session(
+                    &PlexSessionOwner {
+                        incarnation_id: row.incarnation_id,
+                        owner_node_id: node.clone(),
+                        owner_epoch: epoch,
+                        now_ms: now,
+                    },
+                    "revoked",
+                    members.as_ref(),
+                )
+                .await
+                .ok()?;
+        }
+    }
+    // Stopping is impossible once the import or its token is gone: nobody
+    // holds a credential Plex would accept for this session.
+    let stoppable = match state.store.plex_import(row.import_id).await {
+        Ok(Some(record)) => state
+            .sharing
+            .key
+            .open_plex(
+                plurx_core::secrets::PlexSecret::ServerToken {
+                    import: row.import_id,
+                    client_identifier: &record.client_identifier,
+                },
+                &record.token,
+            )
+            .is_ok(),
+        Ok(None) => false,
+        Err(_) => return None,
+    };
+    let import = match state.store.sharing_import(row.import_id).await {
+        Ok(import) => import,
+        Err(_) => return None,
+    };
+    let Some(import) = import.filter(|_| stoppable) else {
+        return Some(Settlement::TokenRefused);
+    };
+    let wire = SessionWire::new(&row.plex_session.to_string(), forwarded(row)).ok()?;
+    // The connection is chosen again through the verified selection.
+    let reader =
+        match PlexReader::open(&state.sharing.plex, &state.sharing.key, state, &import).await {
+            Ok(reader) => reader,
+            Err(_) => {
+                return settled(decide(
+                    Err(PmsError::Transport("no verified connection".into())),
+                    attempt,
+                    now,
+                    lease,
+                ))
+            }
+        };
+    let client = reader.playback_client(PLAYBACK_TIMEOUT).ok()?;
+    settled(end_once(&client, reader.token(), &wire, None, attempt, now, lease).await)
+}
+
+fn settled(attempt: EndAttempt) -> Option<Settlement> {
+    match attempt {
+        EndAttempt::Settled(settlement) => Some(settlement),
+        EndAttempt::Retry(_) => None,
+    }
+}

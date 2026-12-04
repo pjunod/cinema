@@ -70,6 +70,18 @@ pub(super) fn plex_activation_predicate(floor: &str) -> String {
 /// $3 user, $4 recipe, $5 session.
 const ROUTE: &str = "EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$1 AND s.user_id=$3 AND s.recipe_json=$4 AND s.session_id=$5 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM media_playback_pointers p WHERE p.user_id=$3 AND p.current_incarnation_id=s.incarnation_id))";
 
+/// Route, request and Plex row before the Start answer is published.
+const PLEX_UNPUBLISHED: &str = "s.publication_ready_at_ms=9223372036854775807 AND s.response_json='{}' AND r.state='starting' AND r.response_json IS NULL AND p.state='starting'";
+/// The same three after publication of response $13 with delivery $10.
+const PLEX_PUBLISHED: &str = "s.publication_ready_at_ms=0 AND s.response_json=$13 AND r.state='resolved' AND r.response_json=$13 AND p.state='active' AND p.delivery=$10";
+
+/// Exact live owner with its request and Plex row in `state`. Parameters:
+/// $2 user, $3 scope, $6 incarnation, $7 node, $8 epoch, $9 now,
+/// $10 delivery, $11 recipe, $12 fingerprint, $13 response.
+pub(super) fn plex_publication(state: &str) -> String {
+    format!("EXISTS(SELECT 1 FROM media_sessions s JOIN media_session_requests r ON r.incarnation_id=s.incarnation_id AND r.user_id=s.user_id JOIN sharing_plex_sessions p ON p.incarnation_id=s.incarnation_id WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.request_fingerprint=$12 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9 AND r.owner_node_id=$7 AND r.request_fingerprint=$12 AND r.playback_id=s.playback_id AND p.import_id=json_extract($3,'$.import_id') AND ({state}))")
+}
+
 /// Plex adjunct statements for one activation transaction: the guard runs
 /// first, the binding after the route and pointer are written.
 #[derive(Clone)]
@@ -239,14 +251,16 @@ pub trait PlexSessionStore: Send + Sync {
         &self,
         intent: PlexSessionIntent,
     ) -> Result<Option<PlexSessionWriteAuthority>, StoreError>;
-    /// `starting → active` with the delivery Plex chose, under the full
-    /// authority and the exact live owner. Replay of the same choice is
-    /// `Written`; another delivery refuses.
+    /// `starting → active` with the delivery Plex chose, and the Start
+    /// answer published (route ready, request resolved), in one transaction
+    /// under the full authority and the exact live owner. Exact replay is
+    /// `Written` and read-only; another delivery or response refuses.
     async fn activate_plex_session(
         &self,
         authority: &PlexSessionWriteAuthority,
         owner: &PlexSessionOwner,
         delivery: PlexDelivery,
+        response_json: &str,
         members: Option<&PlexSourceMembers>,
     ) -> Result<PlexSessionWrite, StoreError>;
     /// Extend an `active` session's lease and job lease under the full
@@ -381,8 +395,19 @@ impl<T: Backend> PlexSessionStore for T {
         authority: &PlexSessionWriteAuthority,
         owner: &PlexSessionOwner,
         delivery: PlexDelivery,
+        response_json: &str,
         members: Option<&PlexSourceMembers>,
     ) -> Result<PlexSessionWrite, StoreError> {
+        if !(2..=64 * 1024).contains(&response_json.len()) {
+            return Err(invalid());
+        }
+        let response: serde_json::Value =
+            serde_json::from_str(response_json).map_err(|_| invalid())?;
+        if !response.is_object()
+            || serde_json::to_string(&response).map_err(|_| invalid())? != response_json
+        {
+            return Err(invalid());
+        }
         if self.sharing_is_replicated() != members.is_some() {
             return Ok(PlexSessionWrite::Unsupported);
         }
@@ -399,18 +424,31 @@ impl<T: Backend> PlexSessionStore for T {
             owner.now_ms.into(),
             delivery.as_str().to_owned().into(),
             recipe.into(),
+            authority.intent.recipe.request_fingerprint()?.into(),
+            response_json.to_owned().into(),
         ]);
-        let Some(floor) = floor(members, actual, 12, &mut values) else {
+        let Some(floor) = floor(members, actual, 14, &mut values) else {
             return Ok(PlexSessionWrite::Unsupported);
         };
-        let pre = format!("{} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9) AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$6 AND p.import_id=json_extract($3,'$.import_id') AND (p.state='starting' OR (p.state='active' AND p.delivery=$10))) AND ({floor})", plex_authority_predicate());
+        let pre = format!(
+            "{} AND {} AND ({floor})",
+            plex_authority_predicate(),
+            plex_publication(&format!("({PLEX_UNPUBLISHED}) OR ({PLEX_PUBLISHED})"))
+        );
+        let post = plex_publication(PLEX_PUBLISHED);
         let delivery = delivery.as_str().to_owned();
+        let response = || -> Value { response_json.to_owned().into() };
         let statements = vec![
-            assert_statement(&pre, values),
-            ("UPDATE sharing_plex_sessions SET state='active',delivery=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND state='starting'".into(), vec![delivery.clone().into(), owner.now_ms.into(), owner.incarnation_id.into()]),
-            assert_statement("EXISTS(SELECT 1 FROM sharing_plex_sessions WHERE incarnation_id=$1 AND state='active' AND delivery=$2)", vec![owner.incarnation_id.into(), delivery.into()]),
+            assert_statement(&pre, values.clone()),
+            ("UPDATE media_sessions SET publication_ready_at_ms=0,response_json=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND owner_node_id=$4 AND owner_epoch=$5 AND state='active' AND publication_ready_at_ms=9223372036854775807".into(), vec![response(), owner.now_ms.into(), owner.incarnation_id.into(), owner.owner_node_id.clone().into(), owner.owner_epoch.into()]),
+            ("UPDATE media_session_requests SET state='resolved',response_json=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND user_id=$4 AND owner_node_id=$5 AND state='starting'".into(), vec![response(), owner.now_ms.into(), owner.incarnation_id.into(), authority.intent.user_id.into(), owner.owner_node_id.clone().into()]),
+            ("UPDATE sharing_plex_sessions SET state='active',delivery=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND state='starting'".into(), vec![delivery.into(), owner.now_ms.into(), owner.incarnation_id.into()]),
+            assert_statement(&format!("{} AND {post}", plex_authority_predicate()), values[..13].to_vec()),
         ];
-        guarded(self, statements, |counts| matches!(counts, [0, 0 | 1, 0])).await
+        guarded(self, statements, |counts| {
+            matches!(counts, [0, 1, 1, 1, 0] | [0, 0, 0, 0, 0])
+        })
+        .await
     }
 
     async fn renew_plex_session(
@@ -942,6 +980,49 @@ mod tests {
             }
         };
         let current = fresh(first).await;
+        let answer = r#"{"session":"one"}"#;
+        let request = || async {
+            let now = super::super::sharing::wall_clock_ms().expect("clock");
+            f.store
+                .claim_media_session_request(
+                    &PlaybackPrincipal::LocalUser { user_id: f.user_id },
+                    "request-one",
+                    &current
+                        .intent
+                        .recipe
+                        .request_fingerprint()
+                        .expect("fingerprint"),
+                    "one",
+                    &current.intent.recipe.plex_session.to_string(),
+                    now,
+                    now + 30_000,
+                )
+                .await
+                .expect("claim")
+        };
+        // Before publication a Start retry joins the in-flight owner.
+        assert!(matches!(
+            request().await,
+            MediaSessionRequestClaim::InFlight { .. }
+        ));
+        assert!(f
+            .store
+            .activate_plex_session(
+                &current,
+                &owner(&current, 1),
+                PlexDelivery::Direct,
+                "{}x",
+                None
+            )
+            .await
+            .is_err());
+        let published = || async {
+            f.store
+                .sharing_read("SELECT json_array(s.publication_ready_at_ms,s.response_json,r.state,r.response_json,p.state,p.delivery,p.updated_at_ms) AS payload FROM media_sessions s JOIN media_session_requests r ON r.incarnation_id=s.incarnation_id JOIN sharing_plex_sessions p ON p.incarnation_id=s.incarnation_id WHERE s.incarnation_id=$1", vec![current.intent.recipe.plex_session.into()])
+                .await
+                .expect("published")
+        };
+        let mut snapshots = Vec::new();
         for _ in 0..2 {
             assert_eq!(
                 f.store
@@ -949,27 +1030,58 @@ mod tests {
                         &current,
                         &owner(&current, 1),
                         PlexDelivery::Direct,
+                        answer,
                         None
                     )
                     .await
                     .expect("activate"),
                 PlexSessionWrite::Written
             );
+            snapshots.push(published().await);
+        }
+        // Exact replay is read-only.
+        assert_eq!(snapshots[0], snapshots[1]);
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshots[0][0]).expect("snapshot");
+        assert_eq!(
+            snapshot.as_array().expect("array")[..6],
+            serde_json::json!([0, answer, "resolved", answer, "active", "direct"])
+                .as_array()
+                .expect("expected")[..]
+        );
+        // A Start retry now replays the published answer.
+        match request().await {
+            MediaSessionRequestClaim::Resolved(route) => {
+                assert_eq!(route.response_json, answer);
+                assert_eq!(route.publication_ready_at_ms, 0);
+            }
+            other => panic!("expected the published answer, got {other:?}"),
+        }
+        for (delivery, response) in [
+            (PlexDelivery::Transcode, answer),
+            (PlexDelivery::Direct, r#"{"session":"other"}"#),
+        ] {
+            assert_eq!(
+                f.store
+                    .activate_plex_session(&current, &owner(&current, 1), delivery, response, None)
+                    .await
+                    .expect("other answer"),
+                PlexSessionWrite::Refused
+            );
         }
         assert_eq!(
             f.store
-                .activate_plex_session(&current, &owner(&current, 1), PlexDelivery::Transcode, None)
-                .await
-                .expect("other delivery"),
-            PlexSessionWrite::Refused
-        );
-        assert_eq!(
-            f.store
-                .activate_plex_session(&current, &owner(&current, 2), PlexDelivery::Direct, None)
+                .activate_plex_session(
+                    &current,
+                    &owner(&current, 2),
+                    PlexDelivery::Direct,
+                    answer,
+                    None
+                )
                 .await
                 .expect("moved epoch"),
             PlexSessionWrite::Refused
         );
+        assert_eq!(published().await, snapshots[0]);
 
         // Renew under the full authority and exact owner.
         let renew = |authority: &PlexSessionWriteAuthority, epoch: i64| {
@@ -1046,7 +1158,7 @@ mod tests {
             .expect("route");
         assert_eq!(
             route,
-            vec![r#"["ended","revoked",0,0,"failed"]"#.to_owned()]
+            vec![r#"["ended","revoked",0,0,"resolved"]"#.to_owned()]
         );
 
         // A `starting` row retires too (a refused decision), then settles.
@@ -1200,6 +1312,15 @@ mod goldens {
             digest(&super::plex_activation_predicate("1")),
             "a9538c149ada08d046dc9907500dd62563ad4a7ec5f84603381a095f4c0ee44a",
             "Plex activation guard changed; review it, then pin the new digest"
+        );
+        assert_eq!(
+            digest(&super::plex_publication(&format!(
+                "({}) OR ({})",
+                super::PLEX_UNPUBLISHED,
+                super::PLEX_PUBLISHED
+            ))),
+            "377939cfd692f0018301e496b812b56e99d9cd530c3c0131ce2bdbcf3d7aacb4",
+            "Plex publication guard changed; review it, then pin the new digest"
         );
     }
 }

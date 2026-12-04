@@ -24,6 +24,12 @@ const SHARED_DECISION=(()=>{
       // re-encode, still answers this; every other Dolby Vision title plays.
       sharing_start_dolby_vision_unsupported:"The sharing host cannot prepare this Dolby Vision title yet.",
       sharing_decision_unavailable:"The sharing host could not determine how to play this file.",
+      // A Plex server's own refusals. None is 401/403: those retire this
+      // viewer's authorization, and a Plex refusal leaves it intact.
+      sharing_plex_remote_not_allowed:"This Plex server does not allow playback away from its home network.",
+      sharing_plex_viewer_link_required:"Link your own Plex account to play from this Plex server.",
+      sharing_plex_viewer_address_unverified:"This server cannot confirm where you are watching from, so it cannot play from this Plex server.",
+      sharing_plex_subtitle_unsupported:"Subtitles from this Plex server can only be burned in. Choose burned-in subtitles to play with them.",
       // The sharing host's own refusal of the title, relayed by this server.
       copy_range_input_limit:"This file's video is too large for the sharing host to stream as it is. Convert it to play.",
       copy_observation_skew:"The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play.",

@@ -595,17 +595,43 @@ fn shared_status_body(
     tuple: &ReceiverTuple,
     status: &SharedVodStatus,
 ) -> serde_json::Value {
+    shared_status_envelope(
+        &recipe.reference,
+        &recipe.file_id,
+        &recipe.file_revision,
+        recipe.lifecycle_generation,
+        tuple.session,
+        tuple.incarnation,
+        tuple.owner_epoch,
+        status,
+    )
+}
+
+/// The six-key Shared status envelope for any receiver session: its tuple,
+/// the complete Start reference, and the status it reports. Plex sessions
+/// answer the same grammar.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn shared_status_envelope(
+    item: &plurx_core::sharing_catalogue::SharedReference,
+    file_id: &plurx_core::sharing::SourceId,
+    revision: &plurx_core::sharing_catalogue_details::FileRevision,
+    lifecycle_generation: i64,
+    session: Uuid,
+    incarnation: Uuid,
+    control_epoch: u64,
+    status: &SharedVodStatus,
+) -> serde_json::Value {
     serde_json::json!({
         "subject": "shared",
         "reference": {
-            "item": recipe.reference,
-            "file_id": recipe.file_id,
-            "revision": recipe.file_revision,
-            "lifecycle_generation": recipe.lifecycle_generation,
+            "item": item,
+            "file_id": file_id,
+            "revision": revision,
+            "lifecycle_generation": lifecycle_generation,
         },
-        "session_id": tuple.session,
-        "incarnation_id": tuple.incarnation,
-        "control_epoch": tuple.owner_epoch,
+        "session_id": session,
+        "incarnation_id": incarnation,
+        "control_epoch": control_epoch,
         "status": status,
     })
 }

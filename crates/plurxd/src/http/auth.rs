@@ -537,7 +537,7 @@ async fn login_jellyfin_user_inner(
     Ok(AuthenticatedLogin { token, user })
 }
 
-pub(super) fn client_ip(
+pub(crate) fn client_ip(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
     trusted: &[ipnet::IpNet],

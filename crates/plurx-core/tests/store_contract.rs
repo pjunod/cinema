@@ -39109,12 +39109,40 @@ async fn plex_session_contract_runs_through_dyn_store() {
         );
         assert_eq!(
             store
-                .activate_plex_session(&authority, &owner(1), PlexDelivery::Direct, None)
+                .activate_plex_session(
+                    &authority,
+                    &owner(1),
+                    PlexDelivery::Direct,
+                    r#"{"session":"plex"}"#,
+                    None
+                )
                 .await
                 .expect("active"),
             PlexSessionWrite::Written,
             "backend {backend}"
         );
+        // A Start retry with the same request now gets the published answer.
+        let retried = now();
+        match store
+            .claim_media_session_request(
+                &activation.principal,
+                "plex-request",
+                &activation.request_fingerprint,
+                &activation.playback_id,
+                &activation.incarnation_id,
+                retried,
+                retried + 30_000,
+            )
+            .await
+            .expect("retry")
+        {
+            MediaSessionRequestClaim::Resolved(route) => assert_eq!(
+                (route.response_json.as_str(), route.publication_ready_at_ms),
+                (r#"{"session":"plex"}"#, 0),
+                "backend {backend}"
+            ),
+            other => panic!("{backend}: expected the published answer, got {other:?}"),
+        }
         let renewal = PlexSessionRenewal {
             owner: owner(1),
             lease_expires_at_ms: now() + 30_000,
