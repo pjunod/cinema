@@ -1104,6 +1104,8 @@ const MEDIA_SESSION_METHODS: &[&str] = &[
     // Sharing acceptance contracts exercise principal/receiver authority and renewal.
     "activate_source_media_session",
     "activate_receiver_media_session",
+    // Plex playback: plex_session_contract_runs_through_dyn_store.
+    "activate_plex_media_session",
     "renew_source_media_session",
     "settle_media_session_activation",
     "publish_media_session_activation",
@@ -23087,7 +23089,12 @@ fn contract_inventory_matches_every_store_method() {
     // connector): get, list, put, delete, compare-and-set delete and the
     // compare-and-set check stamp. Named in PLEX_ACCOUNT_METHODS and covered
     // on both backends by plex_account_contract_runs_through_dyn_store.
-    assert_eq!(declared.len(), 683, "review the Store method count");
+    // 683 -> 684: `MediaSessionStore`'s `activate_plex_media_session`, the
+    // Plex twin of the receiver activation (Plex playback design §3). Named
+    // in MEDIA_SESSION_METHODS and covered by
+    // plex_session_contract_runs_through_dyn_store. The Plex session writers
+    // live on `PlexSessionStore`, outside this inventory, like Cinema's.
+    assert_eq!(declared.len(), 684, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
@@ -38831,6 +38838,324 @@ async fn plex_server_epoch_contract_runs_through_dyn_store() {
             Some(joined),
             "backend {backend}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plex_session_contract_runs_through_dyn_store() {
+    for_each_backend(|store, backend| async move {
+        use plurx_core::plex_source::{
+            plex_import_credential, NewPlexImport, PlexImportOutcome, PlexOwnerKind,
+        };
+        use plurx_core::secrets::{PlexSecret, SharingSecretPurpose};
+        use plurx_core::sharing::{Assignment, SharingIdentity, SourceId};
+        use plurx_core::sharing_catalogue::SharedReference;
+        use plurx_core::sharing_catalogue_details::FileRevision;
+        use plurx_core::sharing_plex_sessions::{
+            PlexDelivery, PlexEndSettled, PlexProducerKind, PlexSessionIntent, PlexSessionOwner,
+            PlexSessionRenewal, PlexSessionRow, PlexSessionWrite, PlexSourceRecipe,
+        };
+        use plurx_core::store::sharing_catalogue::ReceiverCatalogueScope;
+        let now = || {
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_millis(),
+            )
+            .expect("millis")
+        };
+        let user = store
+            .create_user("plex-session-contract", "hash", false)
+            .await
+            .expect("user");
+        let hash = "e".repeat(64);
+        store
+            .create_token(&hash, user.id, None)
+            .await
+            .expect("login");
+        let key = CredentialKey::generate();
+        let id = uuid::Uuid::new_v4();
+        let source = SharingIdentity {
+            server_id: uuid::Uuid::new_v4(),
+            catalogue_epoch: uuid::Uuid::new_v4(),
+            created_at_ms: 0,
+        };
+        let claim_id = uuid::Uuid::new_v4();
+        let remote_grant_id = uuid::Uuid::new_v4();
+        let created = store
+            .create_plex_import(
+                NewPlexImport {
+                    id,
+                    source: source.clone(),
+                    source_name: "Plex Movies".into(),
+                    claim_id,
+                    remote_grant_id,
+                    credential: key
+                        .seal_sharing(
+                            SharingSecretPurpose::Credential,
+                            uuid::Uuid::new_v4(),
+                            id,
+                            plex_import_credential().expose(),
+                        )
+                        .expect("seal credential"),
+                    client_identifier: "session-server".into(),
+                    library_identity: "1".into(),
+                    owner_kind: PlexOwnerKind::Owned,
+                    connections_json: "[]".into(),
+                    token: key
+                        .seal_plex(
+                            PlexSecret::ServerToken {
+                                import: id,
+                                client_identifier: "session-server",
+                            },
+                            "server-token",
+                        )
+                        .expect("seal token"),
+                    linked_user_id: user.id,
+                    now_ms: 1_000,
+                },
+                None,
+            )
+            .await
+            .expect("create");
+        let library = SourceId::parse("1").expect("library");
+        let mut scope = ReceiverCatalogueScope {
+            import_id: id,
+            source_server_id: source.server_id,
+            catalogue_epoch: source.catalogue_epoch,
+            lifecycle_generation: 1,
+            assignment_generation: 1,
+            endpoint_generation: 1,
+            claim_id,
+            remote_grant_id,
+            libraries: vec![library.clone()],
+        };
+        let plex_session = uuid::Uuid::new_v4();
+        let intent = |scope: &ReceiverCatalogueScope| PlexSessionIntent {
+            scope: scope.clone(),
+            user_id: user.id,
+            login_hash: hash.clone(),
+            recipe: PlexSourceRecipe {
+                kind: PlexProducerKind::PlexSource,
+                version: 1,
+                reference: SharedReference {
+                    import_id: id,
+                    server_id: source.server_id,
+                    catalogue_epoch: source.catalogue_epoch,
+                    library_id: library.clone(),
+                    item_id: SourceId::parse("42").expect("item"),
+                },
+                lifecycle_generation: scope.lifecycle_generation,
+                file_id: SourceId::parse("7").expect("file"),
+                file_revision: FileRevision::parse(&"b".repeat(64)).expect("revision"),
+                plex_session,
+                parent_login_hash: hash.clone(),
+                request_json: "{\"caps_v2\":{}}".into(),
+            },
+        };
+        let owner = |epoch: i64| PlexSessionOwner {
+            incarnation_id: plex_session,
+            owner_node_id: "node-a".into(),
+            owner_epoch: epoch,
+            now_ms: now(),
+        };
+        if backend.starts_with("hiqlite") {
+            // Without the `plex_source_v1` member witness a cluster has no
+            // Plex import, so no Plex authority, and refuses every Plex write.
+            assert_eq!(created, PlexImportOutcome::Unsupported, "backend {backend}");
+            assert!(store
+                .prepare_plex_session_authority(intent(&scope))
+                .await
+                .expect("prepare")
+                .is_none());
+            assert_eq!(
+                store
+                    .retire_plex_session(&owner(1), "revoked", None)
+                    .await
+                    .expect("retire"),
+                PlexSessionWrite::Unsupported
+            );
+            assert_eq!(
+                store
+                    .settle_plex_session(plex_session, PlexEndSettled::Absent, now(), None)
+                    .await
+                    .expect("settle"),
+                PlexSessionWrite::Unsupported
+            );
+            assert!(store
+                .unsettled_plex_sessions(8)
+                .await
+                .expect("unsettled")
+                .is_empty());
+            return;
+        }
+        assert_eq!(created, PlexImportOutcome::Created, "backend {backend}");
+        // No assignment yet: the viewer holds no Plex authority.
+        assert!(store
+            .prepare_plex_session_authority(intent(&scope))
+            .await
+            .expect("prepare")
+            .is_none());
+        let summary = store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present")
+            .summary;
+        store
+            .assign_share_viewers(
+                id,
+                summary.assignment_generation,
+                vec![Assignment {
+                    library_id: library.clone(),
+                    user_id: user.id,
+                }],
+                2_000,
+            )
+            .await
+            .expect("assign");
+        let summary = store
+            .sharing_import(id)
+            .await
+            .expect("import")
+            .expect("present")
+            .summary;
+        scope.lifecycle_generation = summary.lifecycle_generation;
+        scope.assignment_generation = summary.assignment_generation;
+        scope.endpoint_generation = summary.endpoint_generation;
+        let authority = store
+            .prepare_plex_session_authority(intent(&scope))
+            .await
+            .expect("prepare")
+            .expect("authorized");
+        let recipe = &authority.intent().recipe;
+        let started = now();
+        let activation = MediaSessionActivation {
+            incarnation_id: plex_session.to_string(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+            principal: plurx_core::playback_principal::PlaybackPrincipal::LocalUser {
+                user_id: user.id,
+            },
+            playback_id: "plex-playback".into(),
+            recovery_epoch: uuid::Uuid::new_v4().to_string(),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: true,
+            request_id: Some("plex-request".into()),
+            request_fingerprint: recipe.request_fingerprint().expect("fingerprint"),
+            owner_node_id: "node-a".into(),
+            recipe_json: serde_json::to_string(recipe).expect("recipe"),
+            response_json: "{}".into(),
+            publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
+            media_origin_ms: 0,
+            now_ms: started,
+            lease_expires_at_ms: started + 30_000,
+            expected_desired_revision: None,
+        };
+        assert!(matches!(
+            store
+                .claim_media_session_request(
+                    &activation.principal,
+                    "plex-request",
+                    &activation.request_fingerprint,
+                    &activation.playback_id,
+                    &activation.incarnation_id,
+                    started,
+                    started + 30_000
+                )
+                .await
+                .expect("claim"),
+            MediaSessionRequestClaim::Acquired { .. }
+        ));
+        assert!(store
+            .assign_media_session_request_owner(
+                &activation.principal,
+                "plex-request",
+                &activation.incarnation_id,
+                "node-a",
+                started
+            )
+            .await
+            .expect("owner"));
+        let row = PlexSessionRow {
+            playing_account: format!("user:{}", user.id),
+            playing_user_id: Some(user.id),
+            connection: "https://10-0-0-2.example.plex.direct:32400".into(),
+            rating_key: "42".into(),
+            part_key: "/library/parts/7/1/file.mkv".into(),
+            proposal: PlexDelivery::Transcode,
+            viewer_address: None,
+        };
+        for _ in 0..2 {
+            assert!(
+                store
+                    .activate_plex_media_session(&authority, &activation, &row, None)
+                    .await
+                    .expect("activate")
+                    .is_some(),
+                "activation and its exact replay on {backend}"
+            );
+        }
+        let unsettled = store.unsettled_plex_sessions(8).await.expect("unsettled");
+        assert_eq!(unsettled.len(), 1, "backend {backend}");
+        assert_eq!(
+            (
+                unsettled[0].playing_user_id,
+                unsettled[0].owner_epoch,
+                unsettled[0].delivery
+            ),
+            (Some(user.id), Some(1), PlexDelivery::Transcode)
+        );
+        assert_eq!(
+            store
+                .activate_plex_session(&authority, &owner(1), PlexDelivery::Direct, None)
+                .await
+                .expect("active"),
+            PlexSessionWrite::Written,
+            "backend {backend}"
+        );
+        let renewal = PlexSessionRenewal {
+            owner: owner(1),
+            lease_expires_at_ms: now() + 30_000,
+        };
+        assert_eq!(
+            store
+                .renew_plex_session(&authority, &renewal, None)
+                .await
+                .expect("renew"),
+            PlexSessionWrite::Written,
+            "backend {backend}"
+        );
+        assert_eq!(
+            store
+                .retire_plex_session(&owner(1), "revoked", None)
+                .await
+                .expect("retire"),
+            PlexSessionWrite::Written,
+            "backend {backend}"
+        );
+        assert_eq!(
+            store
+                .renew_plex_session(&authority, &renewal, None)
+                .await
+                .expect("renew after retire"),
+            PlexSessionWrite::Refused,
+            "backend {backend}"
+        );
+        assert_eq!(
+            store
+                .settle_plex_session(plex_session, PlexEndSettled::Stopped, now(), None)
+                .await
+                .expect("settle"),
+            PlexSessionWrite::Written,
+            "backend {backend}"
+        );
+        assert!(store
+            .unsettled_plex_sessions(8)
+            .await
+            .expect("settled")
+            .is_empty());
     })
     .await;
 }

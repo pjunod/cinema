@@ -1193,6 +1193,11 @@ impl SharingManager {
     ) -> Result<bool, crate::sharing_client::PeerError> {
         use crate::sharing_client::{PeerConnection, PeerError, GRANT_END_FEATURE};
         use plurx_core::{secrets::SharingSecretPurpose, sharing::SharingIdentity};
+        // A Plex server holds no Cinema grant: there is nothing to tell it,
+        // and its random `remote_grant_id` names nothing at any peer.
+        if import.summary.kind == plurx_core::sharing::ImportKind::Plex {
+            return Ok(true);
+        }
         let Some(grant) = import.summary.remote_grant_id else {
             return Ok(true);
         };
@@ -3416,6 +3421,25 @@ mod tests {
         assert!(matches!(
             manager.peer_credential(local, &stored),
             Err(crate::sharing_client::PeerError::ProtocolUnsupported)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_disabled_plex_import_owes_no_grant_end() {
+        let state = crate::http::test_app_state();
+        let import_id = crate::http::plex_import_test_fixture(&state, 1).await;
+        let mut stored = state
+            .store
+            .sharing_import(import_id)
+            .await
+            .expect("read")
+            .expect("present");
+        stored.summary.state = "disabled".into();
+        assert!(stored.summary.remote_grant_id.is_some());
+        // Delivered at once, with no peer contacted and no credential opened.
+        assert!(matches!(
+            state.sharing.deliver_import_end(&state, stored).await,
+            Ok(true)
         ));
     }
 }

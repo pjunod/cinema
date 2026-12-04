@@ -1,0 +1,1205 @@
+//! Plex playback session store (Plex plan §3.3, playback design §3).
+//!
+//! Plex sessions reuse Cinema's `SCOPE` text and login policy predicate, but
+//! carry their own switch (`plex_source_enabled`), a kind pin (the import has
+//! a `sharing_plex_imports` row) and, on a cluster, the `plex_source_v1`
+//! member floor. Cinema's authority, writers and SQL are untouched.
+//!
+//! The route's incarnation id is the recipe's `plex_session`, so a
+//! `sharing_plex_sessions` row is self-identifying. Refusals abort their
+//! transaction through a fixed malformed-JSON assertion, as Cinema's do.
+use super::{
+    sharing::{Backend, Statement, Value},
+    sharing_receiver_sessions::{policy_json_sql, SCOPE},
+    SharingCatalogueStore,
+};
+use crate::{
+    domain::{MediaSessionActivation, MEDIA_SESSION_PUBLICATION_BLOCKED},
+    error::StoreError,
+    playback_principal::PlaybackPrincipal,
+    plex_source::PlexSourceMembers,
+    sharing::{invalid, is_hash},
+    sharing_plex_sessions::{
+        PlexDelivery, PlexEndSettled, PlexSessionIntent, PlexSessionOwner, PlexSessionRenewal,
+        PlexSessionRow, PlexSessionState, PlexSessionWrite, PlexSessionWriteAuthority,
+        UnsettledPlexSession,
+    },
+};
+use async_trait::async_trait;
+use serde::Deserialize;
+use uuid::Uuid;
+
+/// Plex's own switch, normalized exactly as Cinema's `SWITCH`.
+const PLEX_SWITCH: &str = "EXISTS(SELECT 1 FROM settings WHERE key='plex_source_enabled' AND CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=64 THEN lower(trim(value)) IN('1','true','yes','on') ELSE 0 END)";
+/// A Cinema import cannot mint or keep a Plex authority.
+const PLEX_KIND: &str =
+    "EXISTS(SELECT 1 FROM sharing_plex_imports pi WHERE pi.import_id=json_extract($3,'$.import_id'))";
+/// Unsettled Plex sessions per import, counted across the cluster.
+const PLEX_SESSION_BUDGET: i64 = 2;
+/// Fixed assertion: its malformed JSON is evaluated only when the predicate
+/// refuses, aborting the whole transaction.
+const REFUSED: &str = "INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,connection,rating_key,part_key,delivery,state,created_at_ms,updated_at_ms) SELECT json_extract('plex_session_authority_refused','$'),'','','','','','','transcode','starting',0,0 WHERE NOT ";
+
+fn assert_statement(predicate: &str, values: Vec<Value>) -> Statement {
+    (format!("{REFUSED}({predicate})"), values)
+}
+
+pub(crate) fn plex_write_refused(error: &StoreError) -> bool {
+    error.to_string().contains("malformed JSON")
+}
+
+/// Login, policy, `SCOPE`, Plex switch and kind pin. Parameters: $1 login
+/// hash, $2 user, $3 scope JSON, $4 policy JSON, $5 login last-seen.
+pub(super) fn plex_authority_predicate() -> String {
+    format!("EXISTS(SELECT 1 FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND u.id=$2 AND t.last_seen_at>=$5 AND {SCOPE} AND {PLEX_SWITCH} AND {PLEX_KIND} AND NOT EXISTS(SELECT key,value FROM json_each({}) EXCEPT SELECT key,value FROM json_each($4)) AND NOT EXISTS(SELECT key,value FROM json_each($4) EXCEPT SELECT key,value FROM json_each({})))", policy_json_sql(), policy_json_sql())
+}
+
+/// Exact `starting` row for the row JSON parameter `r`.
+fn exact_row(r: &str) -> String {
+    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.state='starting' AND p.end_settled IS NULL")
+}
+
+/// Activation guard. Parameters: $1-$5 authority, $6 incarnation, $7 recipe,
+/// $8 session, $9 row JSON; `floor` may use $10-$12.
+pub(super) fn plex_activation_predicate(floor: &str) -> String {
+    let exact = exact_row("$9");
+    format!("{} AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND NOT (s.user_id=$2 AND s.recipe_json=$7 AND s.session_id=$8 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=s.incarnation_id AND {exact}))) AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE (p.incarnation_id=$6 OR p.plex_session=$6) AND NOT (p.incarnation_id=$6 AND {exact} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6))) AND (SELECT count(*) FROM sharing_plex_sessions p WHERE p.import_id=json_extract($3,'$.import_id') AND p.state<>'ended' AND p.incarnation_id<>$6)<{PLEX_SESSION_BUDGET} AND ({floor})", plex_authority_predicate())
+}
+
+/// The live blocked route and its pointer. Parameters: $1 incarnation,
+/// $3 user, $4 recipe, $5 session.
+const ROUTE: &str = "EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$1 AND s.user_id=$3 AND s.recipe_json=$4 AND s.session_id=$5 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM media_playback_pointers p WHERE p.user_id=$3 AND p.current_incarnation_id=s.incarnation_id))";
+
+/// Plex adjunct statements for one activation transaction: the guard runs
+/// first, the binding after the route and pointer are written.
+#[derive(Clone)]
+pub(crate) struct PlexActivationStatements {
+    pub(crate) guard: Statement,
+    pub(crate) binding: Vec<Statement>,
+}
+
+/// `Ok(None)` refuses before any write. `now` is the caller's single clock
+/// read for this activation.
+pub(crate) fn plex_activation_statements(
+    replicated: bool,
+    authority: &PlexSessionWriteAuthority,
+    activation: &MediaSessionActivation,
+    row: &PlexSessionRow,
+    members: Option<&PlexSourceMembers>,
+    now: i64,
+) -> Result<Option<PlexActivationStatements>, StoreError> {
+    if !row.valid() {
+        return Err(invalid());
+    }
+    if replicated != members.is_some() {
+        return Ok(None);
+    }
+    let intent = &authority.intent;
+    let recipe = &intent.recipe;
+    let recipe_json = serde_json::to_string(recipe).map_err(|_| invalid())?;
+    if activation.principal
+        != (PlaybackPrincipal::LocalUser {
+            user_id: intent.user_id,
+        })
+        || activation.publication_ready_at_ms != MEDIA_SESSION_PUBLICATION_BLOCKED
+        || activation.recipe_json != recipe_json
+        || activation.now_ms > now
+        || now.saturating_sub(activation.now_ms) > 5000
+        || now.saturating_sub(authority.observed_at_ms) > 5000
+        || authority
+            .login_expires_at_s
+            .is_some_and(|deadline| now / 1000 >= deadline)
+        || activation.media_origin_ms != 0
+        || activation.incarnation_id != recipe.plex_session.to_string()
+        || activation.request_fingerprint != recipe.request_fingerprint()?
+        || activation.request_id.is_none()
+        || !activation.fence_predecessor
+    {
+        return Ok(None);
+    }
+    let row_json = serde_json::json!({
+        "import_id": recipe.reference.import_id,
+        "plex_session": recipe.plex_session,
+        "playing_account": row.playing_account,
+        "playing_user_id": row.playing_user_id,
+        "connection": row.connection,
+        "rating_key": row.rating_key,
+        "part_key": row.part_key,
+        "delivery": row.proposal.as_str(),
+        "viewer_address": row.viewer_address,
+    })
+    .to_string();
+    let mut values = authority_values(authority)?;
+    values.extend([
+        activation.incarnation_id.clone().into(),
+        recipe_json.clone().into(),
+        activation.session_id.clone().into(),
+        row_json.clone().into(),
+    ]);
+    let Some(floor) = floor(members, now, 10, &mut values) else {
+        return Ok(None);
+    };
+    let guard = assert_statement(&plex_activation_predicate(&floor), values);
+    let binding_values: Vec<Value> = vec![
+        activation.incarnation_id.clone().into(),
+        row_json.into(),
+        intent.user_id.into(),
+        recipe_json.into(),
+        activation.session_id.clone().into(),
+    ];
+    let mut insert_values = binding_values.clone();
+    insert_values.push(activation.now_ms.into());
+    Ok(Some(PlexActivationStatements {
+        guard,
+        binding: vec![
+            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,viewer_address,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
+            assert_statement(
+                &format!("EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1 AND {}) AND {ROUTE}", exact_row("$2")),
+                binding_values,
+            ),
+        ],
+    }))
+}
+
+/// The `plex_source_v1` floor guard at `first..first+2`, or `1` on a
+/// single-node store. `None` when the witness is stale or unusable.
+fn floor(
+    members: Option<&PlexSourceMembers>,
+    now: i64,
+    first: usize,
+    values: &mut Vec<Value>,
+) -> Option<String> {
+    let Some(members) = members else {
+        return Some("1".into());
+    };
+    let (guard, roster, cutoff, observed) =
+        members.write_guard(now, first, first + 1, first + 2).ok()?;
+    values.extend([roster.into(), cutoff.into(), observed.into()]);
+    Some(guard)
+}
+
+fn authority_values(authority: &PlexSessionWriteAuthority) -> Result<Vec<Value>, StoreError> {
+    let intent = &authority.intent;
+    Ok(vec![
+        intent.login_hash.clone().into(),
+        intent.user_id.into(),
+        serde_json::to_string(&intent.scope)
+            .map_err(|_| invalid())?
+            .into(),
+        authority.policy_json.clone().into(),
+        authority.last_seen.into(),
+    ])
+}
+
+fn bounded(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+/// The owner's clock read is recent and not ahead of the actual clock.
+fn owner_fresh(owner: &PlexSessionOwner, actual: i64) -> bool {
+    bounded(&owner.owner_node_id, 256)
+        && owner.owner_epoch > 0
+        && owner.now_ms > 0
+        && owner.now_ms <= actual
+        && actual.saturating_sub(owner.now_ms) <= 5000
+}
+
+/// The authority is a fresh observation for this owner's session.
+fn authority_fresh(
+    authority: &PlexSessionWriteAuthority,
+    owner: &PlexSessionOwner,
+    actual: i64,
+) -> bool {
+    owner.incarnation_id == authority.intent.recipe.plex_session
+        && authority.observed_at_ms <= actual
+        && actual.saturating_sub(authority.observed_at_ms) <= 5000
+        && !authority
+            .login_expires_at_s
+            .is_some_and(|deadline| actual / 1000 >= deadline)
+}
+
+async fn guarded<T: Backend>(
+    store: &T,
+    statements: Vec<Statement>,
+    accept: impl Fn(&[usize]) -> bool,
+) -> Result<PlexSessionWrite, StoreError> {
+    match store.sharing_txn(statements).await {
+        Ok(counts) if accept(&counts) => Ok(PlexSessionWrite::Written),
+        Ok(_) => Err(invalid()),
+        Err(error) if plex_write_refused(&error) => Ok(PlexSessionWrite::Refused),
+        Err(error) => Err(error),
+    }
+}
+
+#[async_trait]
+pub trait PlexSessionStore: Send + Sync {
+    /// Same validation and login/policy/scope read as Cinema's, under the
+    /// Plex switch and kind pin. `None` when not currently authorized.
+    async fn prepare_plex_session_authority(
+        &self,
+        intent: PlexSessionIntent,
+    ) -> Result<Option<PlexSessionWriteAuthority>, StoreError>;
+    /// `starting → active` with the delivery Plex chose, under the full
+    /// authority and the exact live owner. Replay of the same choice is
+    /// `Written`; another delivery refuses.
+    async fn activate_plex_session(
+        &self,
+        authority: &PlexSessionWriteAuthority,
+        owner: &PlexSessionOwner,
+        delivery: PlexDelivery,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError>;
+    /// Extend an `active` session's lease and job lease under the full
+    /// authority and exact owner/epoch. A refusal ends the session.
+    async fn renew_plex_session(
+        &self,
+        authority: &PlexSessionWriteAuthority,
+        renewal: &PlexSessionRenewal,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError>;
+    /// Cleanup: end the exact owner's route (request, lease, pointer, pins,
+    /// grants) and move the Plex row to `ending`, which still owes a Plex
+    /// stop. Needs no login authority. Idempotent.
+    async fn retire_plex_session(
+        &self,
+        owner: &PlexSessionOwner,
+        terminal_reason: &str,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError>;
+    /// `ending → ended`, or `starting|active → ended` once no live route
+    /// remains. Replaying the same settlement is `Written`.
+    async fn settle_plex_session(
+        &self,
+        incarnation_id: Uuid,
+        settled: PlexEndSettled,
+        now_ms: i64,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError>;
+    /// Plex rows not yet `ended`, oldest first, with their route owner.
+    async fn unsettled_plex_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<UnsettledPlexSession>, StoreError>;
+}
+
+#[async_trait]
+impl<T: Backend> PlexSessionStore for T {
+    async fn prepare_plex_session_authority(
+        &self,
+        intent: PlexSessionIntent,
+    ) -> Result<Option<PlexSessionWriteAuthority>, StoreError> {
+        let now = super::sharing::wall_clock_ms()?;
+        let reference = &intent.recipe.reference;
+        if intent.user_id <= 0
+            || !is_hash(&intent.login_hash)
+            || intent.recipe.parent_login_hash != intent.login_hash
+            || intent.recipe.version != 1
+            || intent.recipe.plex_session.get_version_num() != 4
+            || intent.scope.import_id != reference.import_id
+            || intent.scope.source_server_id != reference.server_id
+            || intent.scope.catalogue_epoch != reference.catalogue_epoch
+            || intent.scope.lifecycle_generation != intent.recipe.lifecycle_generation
+            || intent.scope.libraries.as_slice() != [reference.library_id.clone()]
+            || !(2..=24 * 1024).contains(&intent.recipe.request_json.len())
+        {
+            return Err(invalid());
+        }
+        let request: serde_json::Value =
+            serde_json::from_str(&intent.recipe.request_json).map_err(|_| invalid())?;
+        if !request.is_object()
+            || serde_json::to_string(&request).map_err(|_| invalid())? != intent.recipe.request_json
+        {
+            return Err(invalid());
+        }
+        if !self
+            .receiver_catalogue_authorized(
+                &intent.login_hash,
+                intent.user_id,
+                std::slice::from_ref(&intent.scope),
+                now / 1000,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        let scope = serde_json::to_string(&intent.scope).map_err(|_| invalid())?;
+        let sql = format!("SELECT json_object('last_seen',t.last_seen_at,'policy',{}) AS payload FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=$1 AND u.id=$2 AND {SCOPE} AND {PLEX_SWITCH} AND {PLEX_KIND} AND NOT EXISTS(SELECT 1 FROM settings WHERE key IN ('{}','{}','{}') AND (typeof(value)!='text' OR length(CAST(value AS BLOB))>64))", policy_json_sql(), super::keys::AUTH_TOKEN_EXPIRY_ENABLED, super::keys::AUTH_TOKEN_IDLE_DAYS, super::keys::AUTH_TOKEN_EXPIRY_SINCE);
+        let rows = self
+            .sharing_read(
+                &sql,
+                vec![
+                    intent.login_hash.clone().into(),
+                    intent.user_id.into(),
+                    scope.into(),
+                ],
+            )
+            .await?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Policy {
+            enabled: Option<String>,
+            days: Option<String>,
+            since: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Row {
+            last_seen: i64,
+            policy: Policy,
+        }
+        let [row] = rows.as_slice() else {
+            return if rows.is_empty() {
+                Ok(None)
+            } else {
+                Err(invalid())
+            };
+        };
+        let value: serde_json::Value = serde_json::from_str(row).map_err(|_| invalid())?;
+        let policy_json = serde_json::to_string(value.get("policy").ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        let row: Row = serde_json::from_value(value).map_err(|_| invalid())?;
+        let login_expires_at_s = crate::auth::TokenIdlePolicy::from_settings(
+            row.policy.enabled.as_deref(),
+            row.policy.days.as_deref(),
+            row.policy.since.as_deref(),
+        )
+        .map(|p| p.expires_at(row.last_seen));
+        if login_expires_at_s.is_some_and(|deadline| now / 1000 >= deadline) {
+            return Ok(None);
+        }
+        Ok(Some(PlexSessionWriteAuthority {
+            intent,
+            policy_json,
+            last_seen: row.last_seen,
+            login_expires_at_s,
+            observed_at_ms: now,
+        }))
+    }
+
+    async fn activate_plex_session(
+        &self,
+        authority: &PlexSessionWriteAuthority,
+        owner: &PlexSessionOwner,
+        delivery: PlexDelivery,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError> {
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexSessionWrite::Unsupported);
+        }
+        let actual = super::sharing::wall_clock_ms()?;
+        if !owner_fresh(owner, actual) || !authority_fresh(authority, owner, actual) {
+            return Ok(PlexSessionWrite::Refused);
+        }
+        let recipe = serde_json::to_string(&authority.intent.recipe).map_err(|_| invalid())?;
+        let mut values = authority_values(authority)?;
+        values.extend([
+            owner.incarnation_id.into(),
+            owner.owner_node_id.clone().into(),
+            owner.owner_epoch.into(),
+            owner.now_ms.into(),
+            delivery.as_str().to_owned().into(),
+            recipe.into(),
+        ]);
+        let Some(floor) = floor(members, actual, 12, &mut values) else {
+            return Ok(PlexSessionWrite::Unsupported);
+        };
+        let pre = format!("{} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9) AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$6 AND p.import_id=json_extract($3,'$.import_id') AND (p.state='starting' OR (p.state='active' AND p.delivery=$10))) AND ({floor})", plex_authority_predicate());
+        let delivery = delivery.as_str().to_owned();
+        let statements = vec![
+            assert_statement(&pre, values),
+            ("UPDATE sharing_plex_sessions SET state='active',delivery=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND state='starting'".into(), vec![delivery.clone().into(), owner.now_ms.into(), owner.incarnation_id.into()]),
+            assert_statement("EXISTS(SELECT 1 FROM sharing_plex_sessions WHERE incarnation_id=$1 AND state='active' AND delivery=$2)", vec![owner.incarnation_id.into(), delivery.into()]),
+        ];
+        guarded(self, statements, |counts| matches!(counts, [0, 0 | 1, 0])).await
+    }
+
+    async fn renew_plex_session(
+        &self,
+        authority: &PlexSessionWriteAuthority,
+        renewal: &PlexSessionRenewal,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError> {
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexSessionWrite::Unsupported);
+        }
+        let owner = &renewal.owner;
+        let actual = super::sharing::wall_clock_ms()?;
+        if !owner_fresh(owner, actual)
+            || !authority_fresh(authority, owner, actual)
+            || renewal.lease_expires_at_ms <= actual
+            || renewal.lease_expires_at_ms > actual.saturating_add(30_000)
+        {
+            return Ok(PlexSessionWrite::Refused);
+        }
+        let recipe = serde_json::to_string(&authority.intent.recipe).map_err(|_| invalid())?;
+        let mut values = authority_values(authority)?;
+        values.extend([
+            owner.incarnation_id.into(),
+            owner.owner_node_id.clone().into(),
+            owner.owner_epoch.into(),
+            owner.now_ms.into(),
+            renewal.lease_expires_at_ms.into(),
+            recipe.into(),
+            crate::cluster::coordination::removed_job_owner_key(&owner.owner_node_id).into(),
+        ]);
+        let Some(floor) = floor(members, actual, 13, &mut values) else {
+            return Ok(PlexSessionWrite::Unsupported);
+        };
+        // The lease never moves backwards; the job lease is the exact fence.
+        let pre = format!("{} AND EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9 AND s.lease_expires_at_ms<=$10 AND j.owner_node_id=$7 AND j.fence=$8 AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision<9223372036854775807) AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$6 AND p.import_id=json_extract($3,'$.import_id') AND p.state='active') AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$12) AND $10>$9 AND ({floor})", plex_authority_predicate());
+        let lease = renewal.lease_expires_at_ms;
+        let exact = || -> Vec<Value> {
+            vec![
+                lease.into(),
+                owner.now_ms.into(),
+                owner.incarnation_id.into(),
+                owner.owner_node_id.clone().into(),
+                owner.owner_epoch.into(),
+            ]
+        };
+        let statements = vec![
+            assert_statement(&pre, values),
+            ("UPDATE media_session_requests SET claim_expires_at_ms=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND owner_node_id=$4 AND state='starting' AND claim_expires_at_ms<$1".into(), vec![lease.into(), owner.now_ms.into(), owner.incarnation_id.into(), owner.owner_node_id.clone().into()]),
+            ("UPDATE job_leases SET expires_at_ms=$1,revision=revision+1,updated_at_ms=$2 WHERE resource='session:'||$3 AND owner_node_id=$4 AND fence=$5".into(), exact()),
+            ("UPDATE media_sessions SET lease_expires_at_ms=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND owner_node_id=$4 AND owner_epoch=$5 AND state='active'".into(), exact()),
+            assert_statement("EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id WHERE s.incarnation_id=$1 AND s.owner_node_id=$2 AND s.owner_epoch=$3 AND s.lease_expires_at_ms=$4 AND j.owner_node_id=$2 AND j.fence=$3 AND j.expires_at_ms=$4)", vec![owner.incarnation_id.into(), owner.owner_node_id.clone().into(), owner.owner_epoch.into(), lease.into()]),
+        ];
+        guarded(self, statements, |counts| {
+            matches!(counts, [0, 0 | 1, 1, 1, 0])
+        })
+        .await
+    }
+
+    async fn retire_plex_session(
+        &self,
+        owner: &PlexSessionOwner,
+        terminal_reason: &str,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError> {
+        if !crate::domain::valid_media_session_terminal_reason(terminal_reason) {
+            return Err(invalid());
+        }
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexSessionWrite::Unsupported);
+        }
+        let actual = super::sharing::wall_clock_ms()?;
+        if !owner_fresh(owner, actual) {
+            return Ok(PlexSessionWrite::Refused);
+        }
+        let identity = || -> Vec<Value> {
+            vec![
+                owner.incarnation_id.into(),
+                owner.owner_node_id.clone().into(),
+                owner.owner_epoch.into(),
+            ]
+        };
+        let mut values = identity();
+        let Some(floor) = floor(members, actual, 4, &mut values) else {
+            return Ok(PlexSessionWrite::Unsupported);
+        };
+        let now = owner.now_ms;
+        let inc = || -> Value { owner.incarnation_id.into() };
+        let pre = format!("EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$1 AND s.owner_node_id=$2 AND s.owner_epoch=$3 AND json_valid(s.recipe_json) AND json_extract(s.recipe_json,'$.kind')='plex_source' AND json_extract(s.recipe_json,'$.plex_session')=$1) AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1) AND ({floor})");
+        let statements = vec![
+            assert_statement(&pre, values),
+            ("UPDATE media_sessions SET state='ended',terminal_reason=$1,lease_expires_at_ms=CASE WHEN lease_expires_at_ms<$2 THEN lease_expires_at_ms ELSE $2 END,publication_ready_at_ms=9223372036854775807,updated_at_ms=$2 WHERE incarnation_id=$3 AND owner_node_id=$4 AND owner_epoch=$5 AND state<>'ended'".into(), vec![terminal_reason.to_owned().into(), now.into(), inc(), owner.owner_node_id.clone().into(), owner.owner_epoch.into()]),
+            ("UPDATE media_session_requests SET state='failed',claim_expires_at_ms=CASE WHEN claim_expires_at_ms<$1 THEN claim_expires_at_ms ELSE $1 END,updated_at_ms=$1 WHERE incarnation_id=$2 AND owner_node_id=$3 AND state='starting'".into(), vec![now.into(), inc(), owner.owner_node_id.clone().into()]),
+            ("DELETE FROM job_leases WHERE resource='session:'||$1 AND owner_node_id=$2 AND fence=$3".into(), identity()),
+            ("DELETE FROM cache_consumer_pins WHERE consumer_kind='media_session' AND consumer_id=$1 AND consumer_epoch=$2".into(), vec![inc(), owner.owner_epoch.into()]),
+            ("DELETE FROM media_playback_pointers WHERE current_incarnation_id=$1".into(), vec![inc()]),
+            ("UPDATE sharing_delivery_grants SET state='revoked' WHERE incarnation_id=$1 AND state='active'".into(), vec![inc()]),
+            ("UPDATE sharing_plex_sessions SET state='ending',updated_at_ms=$1 WHERE incarnation_id=$2 AND state IN('starting','active')".into(), vec![now.into(), inc()]),
+            assert_statement("EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$1 AND s.owner_node_id=$2 AND s.owner_epoch=$3 AND s.state='ended') AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1 AND p.state IN('ending','ended')) AND NOT EXISTS(SELECT 1 FROM job_leases WHERE resource='session:'||$1 AND owner_node_id=$2 AND fence=$3) AND NOT EXISTS(SELECT 1 FROM media_playback_pointers WHERE current_incarnation_id=$1)", identity()),
+        ];
+        guarded(self, statements, |counts| {
+            counts.len() == 9 && counts[0] == 0 && counts[8] == 0
+        })
+        .await
+    }
+
+    async fn settle_plex_session(
+        &self,
+        incarnation_id: Uuid,
+        settled: PlexEndSettled,
+        now_ms: i64,
+        members: Option<&PlexSourceMembers>,
+    ) -> Result<PlexSessionWrite, StoreError> {
+        if self.sharing_is_replicated() != members.is_some() {
+            return Ok(PlexSessionWrite::Unsupported);
+        }
+        let actual = super::sharing::wall_clock_ms()?;
+        if now_ms <= 0 || now_ms > actual || actual.saturating_sub(now_ms) > 5000 {
+            return Ok(PlexSessionWrite::Refused);
+        }
+        let settled = settled.as_str().to_owned();
+        let mut values: Vec<Value> =
+            vec![incarnation_id.into(), settled.clone().into(), now_ms.into()];
+        let Some(floor) = floor(members, actual, 4, &mut values) else {
+            return Ok(PlexSessionWrite::Unsupported);
+        };
+        // A row still `starting` or `active` settles only once its route is
+        // no longer live: ended, expired or gone.
+        let settleable = |alias: &str, now: &str| {
+            format!("{alias}.state='ending' OR ({alias}.state IN('starting','active') AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id={alias}.incarnation_id AND s.state='active' AND s.lease_expires_at_ms>{now}))")
+        };
+        let pre = format!(
+            "EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1 AND (({}) OR (p.state='ended' AND p.end_settled=$2))) AND ({floor})",
+            settleable("p", "$3")
+        );
+        let statements = vec![
+            assert_statement(&pre, values),
+            (
+                format!(
+                    "UPDATE sharing_plex_sessions SET state='ended',end_settled=$1,updated_at_ms=$2 WHERE incarnation_id=$3 AND ({})",
+                    settleable("sharing_plex_sessions", "$2")
+                ),
+                vec![settled.clone().into(), now_ms.into(), incarnation_id.into()],
+            ),
+            assert_statement(
+                "EXISTS(SELECT 1 FROM sharing_plex_sessions WHERE incarnation_id=$1 AND state='ended' AND end_settled=$2)",
+                vec![incarnation_id.into(), settled.into()],
+            ),
+        ];
+        guarded(self, statements, |counts| matches!(counts, [0, 0 | 1, 0])).await
+    }
+
+    async fn unsettled_plex_sessions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<UnsettledPlexSession>, StoreError> {
+        if !(1..=256).contains(&limit) {
+            return Err(invalid());
+        }
+        let rows = self.sharing_read("SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id WHERE p.state<>'ended' ORDER BY p.created_at_ms,p.incarnation_id LIMIT $1", vec![i64::try_from(limit).map_err(|_| invalid())?.into()]).await?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Row {
+            incarnation_id: Uuid,
+            import_id: Uuid,
+            plex_session: Uuid,
+            playing_account: String,
+            playing_user_id: Option<i64>,
+            connection: String,
+            rating_key: String,
+            part_key: String,
+            delivery: String,
+            viewer_address: Option<String>,
+            state: String,
+            created_at_ms: i64,
+            updated_at_ms: i64,
+            owner_node_id: Option<String>,
+            owner_epoch: Option<i64>,
+            lease_expires_at_ms: Option<i64>,
+        }
+        rows.iter()
+            .map(|row| {
+                let row: Row = serde_json::from_str(row).map_err(|_| invalid())?;
+                Ok(UnsettledPlexSession {
+                    incarnation_id: row.incarnation_id,
+                    import_id: row.import_id,
+                    plex_session: row.plex_session,
+                    playing_account: row.playing_account,
+                    playing_user_id: row.playing_user_id,
+                    connection: row.connection,
+                    rating_key: row.rating_key,
+                    part_key: row.part_key,
+                    delivery: PlexDelivery::parse(&row.delivery).ok_or_else(invalid)?,
+                    viewer_address: row.viewer_address,
+                    state: PlexSessionState::parse(&row.state).ok_or_else(invalid)?,
+                    created_at_ms: row.created_at_ms,
+                    updated_at_ms: row.updated_at_ms,
+                    owner_node_id: row.owner_node_id,
+                    owner_epoch: row.owner_epoch,
+                    lease_expires_at_ms: row.lease_expires_at_ms,
+                })
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::MediaSessionRequestClaim,
+        sharing::SourceId,
+        sharing_catalogue::SharedReference,
+        sharing_catalogue_details::FileRevision,
+        sharing_plex_sessions::{PlexProducerKind, PlexSourceRecipe},
+        store::{
+            sharing_catalogue::ReceiverCatalogueScope, MediaSessionStore, SqliteStore, UserStore,
+        },
+    };
+
+    struct Fixture {
+        store: SqliteStore,
+        user_id: i64,
+        hash: String,
+        scope: ReceiverCatalogueScope,
+    }
+
+    async fn fixture() -> Fixture {
+        let store = SqliteStore::open_in_memory().expect("memory");
+        let user = store
+            .create_user("plex-viewer", "fixture-hash", false)
+            .await
+            .expect("user");
+        let hash = "c".repeat(64);
+        store
+            .create_token(&hash, user.id, None)
+            .await
+            .expect("login");
+        let scope = ReceiverCatalogueScope {
+            import_id: Uuid::new_v4(),
+            source_server_id: Uuid::new_v4(),
+            catalogue_epoch: Uuid::new_v4(),
+            lifecycle_generation: 1,
+            assignment_generation: 1,
+            endpoint_generation: 1,
+            claim_id: Uuid::new_v4(),
+            remote_grant_id: Uuid::new_v4(),
+            libraries: vec![SourceId::parse("1").expect("library")],
+        };
+        store.sharing_txn(vec![
+            ("INSERT INTO settings(key,value) VALUES('plex_source_enabled','true')".into(), vec![]),
+            ("INSERT INTO sharing_viewers(user_id,viewer_id) VALUES($1,$2)".into(), vec![user.id.into(), Uuid::new_v4().into()]),
+            ("INSERT INTO sharing_imports(id,source_server_id,catalogue_epoch,source_name,claim_id,remote_grant_id,credential_envelope,endpoints_json,assignment_generation,lifecycle_generation,endpoint_generation,state,created_at_ms,updated_at_ms) VALUES($1,$2,$3,'Plex',$4,$5,'fixture never opened','[]',1,1,1,'active',1000,1000)".into(), vec![scope.import_id.into(), scope.source_server_id.into(), scope.catalogue_epoch.into(), scope.claim_id.into(), scope.remote_grant_id.into()]),
+            ("INSERT INTO sharing_plex_imports(import_id,client_identifier,library_identity,owner_kind,connections_json,token_envelope,linked_user_id,updated_at_ms) VALUES($1,'client','1','owned','[]','fixture never opened',$2,1000)".into(), vec![scope.import_id.into(), user.id.into()]),
+            ("INSERT INTO sharing_assignments VALUES($1,'1',$2,1)".into(), vec![scope.import_id.into(), user.id.into()]),
+        ]).await.expect("Plex import fixture");
+        Fixture {
+            store,
+            user_id: user.id,
+            hash,
+            scope,
+        }
+    }
+
+    fn intent(f: &Fixture) -> PlexSessionIntent {
+        PlexSessionIntent {
+            scope: f.scope.clone(),
+            user_id: f.user_id,
+            login_hash: f.hash.clone(),
+            recipe: PlexSourceRecipe {
+                kind: PlexProducerKind::PlexSource,
+                version: 1,
+                reference: SharedReference {
+                    import_id: f.scope.import_id,
+                    server_id: f.scope.source_server_id,
+                    catalogue_epoch: f.scope.catalogue_epoch,
+                    library_id: f.scope.libraries[0].clone(),
+                    item_id: SourceId::parse("42").expect("item"),
+                },
+                lifecycle_generation: 1,
+                file_id: SourceId::parse("7").expect("file"),
+                file_revision: FileRevision::parse(&"a".repeat(64)).expect("revision"),
+                plex_session: Uuid::new_v4(),
+                parent_login_hash: f.hash.clone(),
+                request_json: "{\"caps_v2\":{}}".into(),
+            },
+        }
+    }
+
+    fn row() -> PlexSessionRow {
+        PlexSessionRow {
+            playing_account: "admin:1".into(),
+            playing_user_id: None,
+            connection: "https://10-0-0-2.example.plex.direct:32400".into(),
+            rating_key: "42".into(),
+            part_key: "/library/parts/7/1/file.mkv".into(),
+            proposal: PlexDelivery::Transcode,
+            viewer_address: Some("203.0.113.9".into()),
+        }
+    }
+
+    /// A claimed, owned request and the activation for it.
+    async fn activation(
+        f: &Fixture,
+        authority: &PlexSessionWriteAuthority,
+        playback: &str,
+    ) -> MediaSessionActivation {
+        let recipe = &authority.intent.recipe;
+        let now = super::super::sharing::wall_clock_ms().expect("clock");
+        let activation = MediaSessionActivation {
+            incarnation_id: recipe.plex_session.to_string(),
+            session_id: Uuid::new_v4().to_string(),
+            principal: PlaybackPrincipal::LocalUser { user_id: f.user_id },
+            playback_id: playback.into(),
+            recovery_epoch: Uuid::new_v4().to_string(),
+            expected_predecessor_incarnation_id: None,
+            fence_predecessor: true,
+            request_id: Some(format!("request-{playback}")),
+            request_fingerprint: recipe.request_fingerprint().expect("fingerprint"),
+            owner_node_id: "node-a".into(),
+            recipe_json: serde_json::to_string(recipe).expect("recipe"),
+            response_json: "{}".into(),
+            publication_ready_at_ms: MEDIA_SESSION_PUBLICATION_BLOCKED,
+            media_origin_ms: 0,
+            now_ms: now,
+            lease_expires_at_ms: now + 30_000,
+            expected_desired_revision: None,
+        };
+        let request = activation.request_id.clone().expect("request");
+        assert!(matches!(
+            f.store
+                .claim_media_session_request(
+                    &activation.principal,
+                    &request,
+                    &activation.request_fingerprint,
+                    &activation.playback_id,
+                    &activation.incarnation_id,
+                    now,
+                    now + 30_000
+                )
+                .await
+                .expect("claim"),
+            MediaSessionRequestClaim::Acquired { .. }
+        ));
+        assert!(f
+            .store
+            .assign_media_session_request_owner(
+                &activation.principal,
+                &request,
+                &activation.incarnation_id,
+                "node-a",
+                now
+            )
+            .await
+            .expect("owner"));
+        activation
+    }
+
+    async fn census(store: &SqliteStore) -> String {
+        store.sharing_read("SELECT json_array((SELECT count(*) FROM media_sessions),(SELECT count(*) FROM media_playback_pointers),(SELECT count(*) FROM job_leases),(SELECT count(*) FROM sharing_plex_sessions)) AS payload", vec![]).await.expect("census").remove(0)
+    }
+
+    fn owner(authority: &PlexSessionWriteAuthority, epoch: i64) -> PlexSessionOwner {
+        PlexSessionOwner {
+            incarnation_id: authority.intent.recipe.plex_session,
+            owner_node_id: "node-a".into(),
+            owner_epoch: epoch,
+            now_ms: super::super::sharing::wall_clock_ms().expect("clock"),
+        }
+    }
+
+    #[tokio::test]
+    async fn plex_session_activation_binds_the_row_under_plex_authority_only() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        for refuse in [
+            "none",
+            "switch",
+            "cinema_kind",
+            "assignment",
+            "epoch",
+            "login",
+        ] {
+            let f = fixture().await;
+            let authority = f
+                .store
+                .prepare_plex_session_authority(intent(&f))
+                .await
+                .expect("prepare")
+                .expect("authorized");
+            let activation = activation(&f, &authority, "playback").await;
+            // Ordinary Local activation cannot bypass the Plex guard.
+            assert!(f.store.activate_media_session(&activation).await.is_err());
+            let mutation = match refuse {
+                "switch" => {
+                    Some("UPDATE settings SET value='false' WHERE key='plex_source_enabled'")
+                }
+                "cinema_kind" => Some("DELETE FROM sharing_plex_imports"),
+                "assignment" => Some("DELETE FROM sharing_assignments"),
+                "epoch" => Some("UPDATE sharing_imports SET catalogue_epoch='different-epoch'"),
+                "login" => Some("DELETE FROM tokens"),
+                _ => None,
+            };
+            if let Some(sql) = mutation {
+                f.store
+                    .sharing_txn(vec![(sql.into(), vec![])])
+                    .await
+                    .expect("race");
+                assert!(
+                    f.store
+                        .prepare_plex_session_authority(intent(&f))
+                        .await
+                        .expect("prepare after race")
+                        .is_none(),
+                    "{refuse}"
+                );
+            }
+            // A cluster without the Plex member witness refuses before writing.
+            assert!(plex_activation_statements(
+                true,
+                &authority,
+                &activation,
+                &row(),
+                None,
+                super::super::sharing::wall_clock_ms().expect("clock"),
+            )
+            .expect("statements")
+            .is_none());
+            let outcome = f
+                .store
+                .activate_plex_media_session(&authority, &activation, &row(), None)
+                .await
+                .expect("guarded activation");
+            let succeeded = refuse == "none";
+            assert_eq!(outcome.is_some(), succeeded, "{refuse}");
+            assert_eq!(
+                census(&f.store).await,
+                if succeeded { "[1,1,1,1]" } else { "[0,0,0,0]" },
+                "{refuse}"
+            );
+            if !succeeded {
+                continue;
+            }
+            let before = f.store.unsettled_plex_sessions(8).await.expect("unsettled");
+            assert_eq!(before.len(), 1);
+            let session = &before[0];
+            assert_eq!(
+                (
+                    session.incarnation_id,
+                    session.plex_session,
+                    session.import_id,
+                    session.state,
+                    session.delivery,
+                    session.viewer_address.as_deref(),
+                    session.owner_node_id.as_deref(),
+                    session.owner_epoch,
+                ),
+                (
+                    authority.intent.recipe.plex_session,
+                    authority.intent.recipe.plex_session,
+                    f.scope.import_id,
+                    PlexSessionState::Starting,
+                    PlexDelivery::Transcode,
+                    Some("203.0.113.9"),
+                    Some("node-a"),
+                    Some(1),
+                )
+            );
+            // Exact replay is read-only; a different row refuses.
+            assert!(f
+                .store
+                .activate_plex_media_session(&authority, &activation, &row(), None)
+                .await
+                .expect("replay")
+                .is_some());
+            assert_eq!(
+                f.store
+                    .unsettled_plex_sessions(8)
+                    .await
+                    .expect("after replay"),
+                before
+            );
+            let mut other = row();
+            other.rating_key = "43".into();
+            assert!(f
+                .store
+                .activate_plex_media_session(&authority, &activation, &other, None)
+                .await
+                .expect("mismatched replay")
+                .is_none());
+            assert_eq!(census(&f.store).await, "[1,1,1,1]");
+        }
+    }
+
+    #[tokio::test]
+    async fn plex_session_budget_lifecycle_and_settlement_are_exact() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let mut authorities = Vec::new();
+        for playback in ["one", "two", "three"] {
+            let authority = f
+                .store
+                .prepare_plex_session_authority(intent(&f))
+                .await
+                .expect("prepare")
+                .expect("authorized");
+            let activation = activation(&f, &authority, playback).await;
+            let outcome = f
+                .store
+                .activate_plex_media_session(&authority, &activation, &row(), None)
+                .await
+                .expect("activation");
+            // At most two unsettled Plex sessions per import.
+            assert_eq!(outcome.is_some(), playback != "three", "{playback}");
+            authorities.push(authority);
+        }
+        assert_eq!(census(&f.store).await, "[2,2,2,2]");
+        let first = &authorities[0];
+
+        // starting → active records Plex's delivery; replay is idempotent.
+        let fresh = |authority: &PlexSessionWriteAuthority| {
+            let f = &f;
+            let intent = authority.intent.clone();
+            async move {
+                f.store
+                    .prepare_plex_session_authority(intent)
+                    .await
+                    .expect("prepare")
+                    .expect("authorized")
+            }
+        };
+        let current = fresh(first).await;
+        for _ in 0..2 {
+            assert_eq!(
+                f.store
+                    .activate_plex_session(
+                        &current,
+                        &owner(&current, 1),
+                        PlexDelivery::Direct,
+                        None
+                    )
+                    .await
+                    .expect("activate"),
+                PlexSessionWrite::Written
+            );
+        }
+        assert_eq!(
+            f.store
+                .activate_plex_session(&current, &owner(&current, 1), PlexDelivery::Transcode, None)
+                .await
+                .expect("other delivery"),
+            PlexSessionWrite::Refused
+        );
+        assert_eq!(
+            f.store
+                .activate_plex_session(&current, &owner(&current, 2), PlexDelivery::Direct, None)
+                .await
+                .expect("moved epoch"),
+            PlexSessionWrite::Refused
+        );
+
+        // Renew under the full authority and exact owner.
+        let renew = |authority: &PlexSessionWriteAuthority, epoch: i64| {
+            let owner = owner(authority, epoch);
+            PlexSessionRenewal {
+                lease_expires_at_ms: owner.now_ms + 30_000,
+                owner,
+            }
+        };
+        assert_eq!(
+            f.store
+                .renew_plex_session(&current, &renew(&current, 1), None)
+                .await
+                .expect("renew"),
+            PlexSessionWrite::Written
+        );
+        assert_eq!(
+            f.store
+                .renew_plex_session(&current, &renew(&current, 2), None)
+                .await
+                .expect("moved epoch"),
+            PlexSessionWrite::Refused
+        );
+        // The second session is still `starting`: renewal needs `active`.
+        let second = fresh(&authorities[1]).await;
+        assert_eq!(
+            f.store
+                .renew_plex_session(&second, &renew(&second, 1), None)
+                .await
+                .expect("starting"),
+            PlexSessionWrite::Refused
+        );
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE settings SET value='false' WHERE key='plex_source_enabled'".into(),
+                vec![],
+            )])
+            .await
+            .expect("switch off");
+        assert_eq!(
+            f.store
+                .renew_plex_session(&current, &renew(&current, 1), None)
+                .await
+                .expect("switch off"),
+            PlexSessionWrite::Refused
+        );
+
+        // Retire needs no login authority, only the exact owner.
+        assert_eq!(
+            f.store
+                .retire_plex_session(&owner(&current, 2), "revoked", None)
+                .await
+                .expect("moved epoch"),
+            PlexSessionWrite::Refused
+        );
+        assert!(f
+            .store
+            .retire_plex_session(&owner(&current, 1), "stopped", None)
+            .await
+            .is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                f.store
+                    .retire_plex_session(&owner(&current, 1), "revoked", None)
+                    .await
+                    .expect("retire"),
+                PlexSessionWrite::Written
+            );
+        }
+        let route = f
+            .store
+            .sharing_read("SELECT json_array(s.state,s.terminal_reason,(SELECT count(*) FROM job_leases WHERE resource='session:'||s.incarnation_id),(SELECT count(*) FROM media_playback_pointers WHERE current_incarnation_id=s.incarnation_id),(SELECT state FROM media_session_requests WHERE incarnation_id=s.incarnation_id)) AS payload FROM media_sessions s WHERE s.incarnation_id=$1", vec![current.intent.recipe.plex_session.into()])
+            .await
+            .expect("route");
+        assert_eq!(
+            route,
+            vec![r#"["ended","revoked",0,0,"failed"]"#.to_owned()]
+        );
+
+        // A `starting` row retires too (a refused decision), then settles.
+        assert_eq!(
+            f.store
+                .retire_plex_session(&owner(&second, 1), "revoked", None)
+                .await
+                .expect("retire starting"),
+            PlexSessionWrite::Written
+        );
+        let unsettled = f.store.unsettled_plex_sessions(8).await.expect("unsettled");
+        assert_eq!(
+            unsettled
+                .iter()
+                .map(|s| (s.incarnation_id, s.state))
+                .collect::<Vec<_>>(),
+            vec![
+                (current.intent.recipe.plex_session, PlexSessionState::Ending),
+                (second.intent.recipe.plex_session, PlexSessionState::Ending),
+            ]
+        );
+        let now = || super::super::sharing::wall_clock_ms().expect("clock");
+        for settled in [PlexEndSettled::Stopped, PlexEndSettled::Stopped] {
+            assert_eq!(
+                f.store
+                    .settle_plex_session(current.intent.recipe.plex_session, settled, now(), None)
+                    .await
+                    .expect("settle"),
+                PlexSessionWrite::Written
+            );
+        }
+        assert_eq!(
+            f.store
+                .settle_plex_session(
+                    current.intent.recipe.plex_session,
+                    PlexEndSettled::Expired,
+                    now(),
+                    None
+                )
+                .await
+                .expect("other settlement"),
+            PlexSessionWrite::Refused
+        );
+        assert_eq!(
+            f.store
+                .settle_plex_session(
+                    second.intent.recipe.plex_session,
+                    PlexEndSettled::Absent,
+                    now(),
+                    None
+                )
+                .await
+                .expect("settle absent"),
+            PlexSessionWrite::Written
+        );
+        assert!(f
+            .store
+            .unsettled_plex_sessions(8)
+            .await
+            .expect("settled")
+            .is_empty());
+        // The budget is free again.
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE settings SET value='on' WHERE key='plex_source_enabled'".into(),
+                vec![],
+            )])
+            .await
+            .expect("switch on");
+        let third = f
+            .store
+            .prepare_plex_session_authority(intent(&f))
+            .await
+            .expect("prepare")
+            .expect("authorized");
+        let activation = activation(&f, &third, "four").await;
+        assert!(f
+            .store
+            .activate_plex_media_session(&third, &activation, &row(), None)
+            .await
+            .expect("activation")
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn plex_session_settles_a_starting_row_only_once_its_route_is_gone() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        let authority = f
+            .store
+            .prepare_plex_session_authority(intent(&f))
+            .await
+            .expect("prepare")
+            .expect("authorized");
+        let activation = activation(&f, &authority, "playback").await;
+        assert!(f
+            .store
+            .activate_plex_media_session(&authority, &activation, &row(), None)
+            .await
+            .expect("activation")
+            .is_some());
+        let incarnation = authority.intent.recipe.plex_session;
+        let now = || super::super::sharing::wall_clock_ms().expect("clock");
+        assert_eq!(
+            f.store
+                .settle_plex_session(incarnation, PlexEndSettled::Absent, now(), None)
+                .await
+                .expect("live route"),
+            PlexSessionWrite::Refused
+        );
+        f.store
+            .sharing_txn(vec![(
+                "UPDATE media_sessions SET lease_expires_at_ms=1".into(),
+                vec![],
+            )])
+            .await
+            .expect("expire route");
+        assert_eq!(
+            f.store
+                .settle_plex_session(incarnation, PlexEndSettled::Expired, now(), None)
+                .await
+                .expect("expired route"),
+            PlexSessionWrite::Written
+        );
+        assert!(f
+            .store
+            .unsettled_plex_sessions(1)
+            .await
+            .expect("list")
+            .is_empty());
+        assert!(f.store.unsettled_plex_sessions(0).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod goldens {
+    use sha2::{Digest, Sha256};
+
+    fn digest(text: &str) -> String {
+        hex::encode(Sha256::digest(text.as_bytes()))
+    }
+
+    #[test]
+    fn plex_session_authority_and_activation_guard_are_pinned() {
+        assert_eq!(
+            digest(&super::plex_authority_predicate()),
+            "c41222cbe93f4c66e009d018b3e22d00803cd71536292610cc42c1dfd4d8e33b",
+            "Plex authority predicate changed; review it, then pin the new digest"
+        );
+        assert_eq!(
+            digest(&super::plex_activation_predicate("1")),
+            "a9538c149ada08d046dc9907500dd62563ad4a7ec5f84603381a095f4c0ee44a",
+            "Plex activation guard changed; review it, then pin the new digest"
+        );
+    }
+}

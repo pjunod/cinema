@@ -1,0 +1,153 @@
+{
+  "MediaContainer": {
+    "Metadata": [
+      {
+        "Media": [
+          {
+            "Part": [
+              {
+                "Stream": [
+                  {
+                    "bitDepth": 8,
+                    "bitrate": 1818,
+                    "codec": "h264",
+                    "decision": "transcode",
+                    "displayTitle": "1080p (H.264)",
+                    "extendedDisplayTitle": "1080p (H.264)",
+                    "frameRate": 24.0,
+                    "height": 404,
+                    "id": "3",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-av",
+                    "streamType": 1,
+                    "width": 720
+                  },
+                  {
+                    "bitrate": 232,
+                    "bitrateMode": "vbr",
+                    "channels": 2,
+                    "codec": "mp3",
+                    "decision": "transcode",
+                    "displayTitle": "English (AAC Stereo)",
+                    "extendedDisplayTitle": "English (AAC Stereo)",
+                    "id": "4",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "segments-av",
+                    "selected": true,
+                    "streamType": 2
+                  },
+                  {
+                    "codec": "srt",
+                    "decision": "ignore",
+                    "displayTitle": "English (SRT)",
+                    "extendedDisplayTitle": "English (SRT)",
+                    "id": "5",
+                    "ignore": "1",
+                    "language": "English",
+                    "languageCode": "eng",
+                    "languageTag": "en",
+                    "location": "sidecar-subs",
+                    "selected": true,
+                    "streamType": 3
+                  }
+                ],
+                "audioProfile": "lc",
+                "bitrate": 2050,
+                "container": "mpegts",
+                "decision": "transcode",
+                "duration": 360021,
+                "height": 404,
+                "id": "2",
+                "protocol": "hls",
+                "selected": true,
+                "videoProfile": "high",
+                "width": 720
+              }
+            ],
+            "audioChannels": 2,
+            "audioCodec": "mp3",
+            "audioProfile": "lc",
+            "bitrate": 2050,
+            "container": "mpegts",
+            "duration": 360021,
+            "height": 404,
+            "id": "2",
+            "protocol": "hls",
+            "selected": true,
+            "videoCodec": "h264",
+            "videoFrameRate": "24p",
+            "videoProfile": "high",
+            "videoResolution": "SD",
+            "width": 720
+          }
+        ],
+        "Player": {
+          "local": false,
+          "machineIdentifier": "0123456789abcdef0123456789abcdef01234567",
+          "platform": "Chrome",
+          "product": "Cinema T0 spike",
+          "profile": "Web",
+          "relayed": false,
+          "secure": true,
+          "state": "playing",
+          "title": "Cinema T0 spike",
+          "userID": 907127915,
+          "version": "0.0.1"
+        },
+        "Session": {
+          "bandwidth": 2153,
+          "id": "00000000-0000-4000-8000-000000000009",
+          "location": "wan"
+        },
+        "TranscodeSession": {
+          "audioChannels": 2,
+          "audioCodec": "mp3",
+          "audioDecision": "transcode",
+          "complete": false,
+          "container": "mpegts",
+          "context": "streaming",
+          "duration": 360021,
+          "error": false,
+          "key": "/transcode/sessions/00000000-0000-4000-8000-000000000009",
+          "maxOffsetAvailable": 24.0,
+          "minOffsetAvailable": 0.0,
+          "progress": 6.699999809265137,
+          "protocol": "hls",
+          "remaining": 41,
+          "size": -1,
+          "sourceAudioCodec": "aac",
+          "sourceVideoCodec": "h264",
+          "speed": 7.900000095367432,
+          "subtitleDecision": "ignore",
+          "throttled": false,
+          "timeStamp": 1796364938.3038456,
+          "transcodeHwRequested": false,
+          "videoCodec": "h264",
+          "videoDecision": "transcode"
+        },
+        "addedAt": 1796340089,
+        "art": "/library/metadata/2/art/1796340090",
+        "chapterSource": "media",
+        "duration": 360021,
+        "guid": "local://2",
+        "key": "/library/metadata/2",
+        "librarySectionID": "1",
+        "librarySectionKey": "/library/sections/1",
+        "librarySectionTitle": "Movies",
+        "ratingKey": "2",
+        "sessionKey": "3",
+        "thumb": "/library/metadata/2/thumb/1796340090",
+        "title": "Spike Test Movie",
+        "type": "movie",
+        "updatedAt": 1796340090,
+        "viewOffset": 1000,
+        "year": 2026
+      }
+    ],
+    "size": 1
+  }
+}

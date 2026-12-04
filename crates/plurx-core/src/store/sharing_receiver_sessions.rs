@@ -20,7 +20,7 @@ use serde::Deserialize;
 fn now_ms() -> Result<i64, StoreError> {
     super::sharing::wall_clock_ms()
 }
-fn policy_json_sql() -> String {
+pub(super) fn policy_json_sql() -> String {
     let read = |key: &str| format!("(SELECT value FROM settings WHERE key='{key}')");
     format!(
         "json_object('enabled',{},'days',{},'since',{})",
@@ -29,7 +29,7 @@ fn policy_json_sql() -> String {
         read(super::keys::AUTH_TOKEN_EXPIRY_SINCE)
     )
 }
-const SCOPE: &str = "EXISTS(SELECT 1 FROM sharing_imports i JOIN sharing_viewers v ON v.user_id=u.id WHERE i.id=json_extract($3,'$.import_id') AND i.source_server_id=json_extract($3,'$.source_server_id') AND i.catalogue_epoch=json_extract($3,'$.catalogue_epoch') AND i.lifecycle_generation=json_extract($3,'$.lifecycle_generation') AND i.assignment_generation>=json_extract($3,'$.assignment_generation') AND i.endpoint_generation>=json_extract($3,'$.endpoint_generation') AND i.claim_id=json_extract($3,'$.claim_id') AND i.remote_grant_id=json_extract($3,'$.remote_grant_id') AND i.state='active' AND NOT EXISTS(SELECT 1 FROM json_each($3,'$.libraries') l WHERE NOT EXISTS(SELECT 1 FROM sharing_assignments a WHERE a.import_id=i.id AND a.user_id=u.id AND a.enabled=1 AND a.remote_library_id=l.value)))";
+pub(super) const SCOPE: &str = "EXISTS(SELECT 1 FROM sharing_imports i JOIN sharing_viewers v ON v.user_id=u.id WHERE i.id=json_extract($3,'$.import_id') AND i.source_server_id=json_extract($3,'$.source_server_id') AND i.catalogue_epoch=json_extract($3,'$.catalogue_epoch') AND i.lifecycle_generation=json_extract($3,'$.lifecycle_generation') AND i.assignment_generation>=json_extract($3,'$.assignment_generation') AND i.endpoint_generation>=json_extract($3,'$.endpoint_generation') AND i.claim_id=json_extract($3,'$.claim_id') AND i.remote_grant_id=json_extract($3,'$.remote_grant_id') AND i.state='active' AND NOT EXISTS(SELECT 1 FROM json_each($3,'$.libraries') l WHERE NOT EXISTS(SELECT 1 FROM sharing_assignments a WHERE a.import_id=i.id AND a.user_id=u.id AND a.enabled=1 AND a.remote_library_id=l.value)))";
 const SWITCH: &str = "EXISTS(SELECT 1 FROM settings WHERE key='sharing_enabled' AND CASE WHEN typeof(value)='text' AND length(CAST(value AS BLOB))<=64 THEN lower(trim(value)) IN('1','true','yes','on') ELSE 0 END)";
 
 #[async_trait]

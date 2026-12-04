@@ -57,6 +57,8 @@ pub mod sharing_receiver_orphans;
 pub mod sharing_receiver_progress;
 pub mod sharing_receiver_retirement;
 pub use sharing_receiver_retirement::SharingReceiverRetirementStore;
+pub mod sharing_plex_sessions;
+pub use sharing_plex_sessions::PlexSessionStore;
 pub mod sharing_receiver_sessions;
 pub use sharing_receiver_progress::SharingReceiverProgressStore;
 #[cfg(any(test, feature = "hiqlite-store"))]
@@ -6111,6 +6113,20 @@ pub trait MediaSessionStore: Send + Sync + 'static {
         Ok(None)
     }
 
+    /// Plex activation: current login/import/Plex-switch proof and the
+    /// `sharing_plex_sessions` row (state `starting`) commit atomically with
+    /// the ordinary blocked route. `members` is the cluster's Plex floor
+    /// witness; `None` on a single-node store.
+    async fn activate_plex_media_session(
+        &self,
+        _authority: &crate::sharing_plex_sessions::PlexSessionWriteAuthority,
+        _activation: &MediaSessionActivation,
+        _row: &crate::sharing_plex_sessions::PlexSessionRow,
+        _members: Option<&crate::plex_source::PlexSourceMembers>,
+    ) -> Result<Option<MediaSessionActivationOutcome>, StoreError> {
+        Ok(None)
+    }
+
     /// Stage a successor that exists without being current.
     ///
     /// `Ok(None)` means the CAS lost, and there are exactly three ways to lose
@@ -6967,6 +6983,7 @@ pub trait Store:
     + SharingSourceCatalogueStore
     + SharingSourceDetailsStore
     + SharingReceiverSessionStore
+    + PlexSessionStore
     + SharingIngressCustodyStore
     + SharingReceiverDeliveryStore
     + SharingReceiverIngressStore
@@ -7031,6 +7048,7 @@ impl<T> Store for T where
         + SharingSourceCatalogueStore
         + SharingSourceDetailsStore
         + SharingReceiverSessionStore
+        + PlexSessionStore
         + SharingIngressCustodyStore
         + SharingReceiverDeliveryStore
         + SharingReceiverIngressStore

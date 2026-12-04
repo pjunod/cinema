@@ -13037,7 +13037,7 @@ impl MembershipManager {
     }
 
     /// The heartbeat's turn of [`Self::coordinate_purpose_keys`], every ten
-    /// seconds on every node: the sharing switch is looked at in this node's
+    /// seconds on every node: the receiving switches are looked at in this node's
     /// own replica first, as the clock guard's `enforcement_hint` looks at
     /// its switch, and only a switch this replica holds on pays the
     /// factory's authoritative read and what follows it. Sharing is off on
@@ -13049,12 +13049,16 @@ impl MembershipManager {
         let Some(inner) = &self.inner else {
             return Ok(());
         };
-        let hint = inner
-            .store
-            .local_setting_hint("sharing_enabled")
-            .await
-            .map_err(|_| MembershipError::Incompatible)?;
-        if !crate::store::stored_switch(hint.as_deref(), false) {
+        let mut wanted = false;
+        for switch in PURPOSE_KEY_SWITCHES {
+            let hint = inner
+                .store
+                .local_setting_hint(switch)
+                .await
+                .map_err(|_| MembershipError::Incompatible)?;
+            wanted |= crate::store::stored_switch(hint.as_deref(), false);
+        }
+        if !wanted {
             return Ok(());
         }
         self.coordinate_purpose_keys().await
@@ -13067,12 +13071,16 @@ impl MembershipManager {
         let Some(inner) = &self.inner else {
             return Ok(());
         };
-        let saved = inner
-            .store
-            .get_setting("sharing_enabled")
-            .await
-            .map_err(|_| MembershipError::Incompatible)?;
-        if !crate::store::stored_switch(saved.as_deref(), false) {
+        let mut wanted = false;
+        for switch in PURPOSE_KEY_SWITCHES {
+            let saved = inner
+                .store
+                .get_setting(switch)
+                .await
+                .map_err(|_| MembershipError::Incompatible)?;
+            wanted |= crate::store::stored_switch(saved.as_deref(), false);
+        }
+        if !wanted {
             return Ok(());
         }
         let master = inner
@@ -15961,3 +15969,8 @@ mod tests;
 
 #[cfg(test)]
 mod media_relay_acquisition_tests;
+
+/// The switches under which this cluster receives shared files and so needs
+/// its file-locator and revision keys: Cinema sharing, or Plex imports
+/// (plan §11). Either one alone installs them; neither turns them off.
+const PURPOSE_KEY_SWITCHES: [&str; 2] = ["sharing_enabled", "plex_source_enabled"];
