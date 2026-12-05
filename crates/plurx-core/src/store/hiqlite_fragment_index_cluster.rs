@@ -2366,6 +2366,11 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
             return Err(StoreError::Task("invalid analysis claim".to_owned()));
         }
         let component = mode.component_clause();
+        // The analysis lane is the `analysis` group: a pause stops new claims.
+        let unpaused = super::background_jobs_observation::analysis_lane_unpaused_sql(
+            "analysis_requests",
+            "$3",
+        );
         let excluded = super::fragment_index_cluster::analysis_claim_exclusions_json(
             excluded_video_identities,
         )?;
@@ -2463,7 +2468,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                             AND state = 'queued' AND not_before_ms <= $3
                             AND ($4 IS NULL OR component <> 'fragment_index' OR pipeline_version = $4)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                            AND {capacity} AND {viewer} AND {exclusion}
+                            AND {capacity} AND {viewer} AND {exclusion} AND {unpaused}
                           ORDER BY {order} LIMIT 1"
                     ),
                     params!(
@@ -2498,7 +2503,7 @@ impl ClusterFragmentIndexStore for HiqliteAuthStore {
                         AND {component}
                         AND ($6 IS NULL OR component <> 'fragment_index' OR pipeline_version = $6)
                             AND pipeline_version NOT LIKE 'coordination-contract:%'
-                        AND {capacity} AND {viewer}"
+                        AND {capacity} AND {viewer} AND {unpaused}"
                             ),
                             params!(
                                 node_id,

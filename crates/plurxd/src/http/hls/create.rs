@@ -4957,13 +4957,28 @@ async fn create_with_purpose(
     let client_build = client_build_label(req.caps.as_ref(), &headers);
     let requested_id = req.request_id.clone();
     let note = crate::playstart::CreateNote::shared();
+    // The device names the row on the Activity page, as direct play's does.
+    // Labelled inside the owned task, so a create that outlives the viewer's
+    // allowance is still named when it lands.
+    let client = crate::delivery::client_label(&headers);
+    let transcode = Arc::clone(&state.transcode);
+    let labelled = async move {
+        let result =
+            create_with_purpose_inner(user, state, id, headers, remote, req, purpose).await;
+        if let (Ok(reply), Some(client)) = (&result, client) {
+            transcode
+                .note_session_client(&reply.response.session_id, client)
+                .await;
+        }
+        result
+    };
     let mut create = crate::media_pool::OwnedCreate::spawn(
         &budget,
         crate::playstart::scope_create_note(
             Arc::clone(&note),
             budget.scope(plurx_core::store::scope_http_store_operations(
                 counts.clone(),
-                create_with_purpose_inner(user, state, id, headers, remote, req, purpose),
+                labelled,
             )),
         ),
     );

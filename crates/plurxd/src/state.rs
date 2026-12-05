@@ -4,7 +4,11 @@
 mod cache_preparation;
 #[path = "library_work.rs"]
 mod library_work;
+#[path = "maintenance_runs.rs"]
+mod maintenance_runs;
 pub use library_work::ScanAdmission;
+use maintenance_runs::RunTrigger;
+pub use maintenance_runs::{JobRun, MaintenanceJob, MaintenanceRuns, RunNowError, RunResult};
 #[path = "subtitle_work.rs"]
 mod subtitle_work;
 
@@ -2109,6 +2113,11 @@ pub struct JobManager {
     now_producing: Mutex<Option<ProducingNow>>,
     /// Set to ask the running pass to stop after the title it is on.
     stop_producing: std::sync::atomic::AtomicBool,
+    /// The title the pass is working on right now, cancelled by Activity's
+    /// Skip: that title is abandoned and cancelled in the queue, and the pass
+    /// moves on to its next claim. A fresh token per claim, so a Skip can
+    /// never reach past the title it was pressed against.
+    producing_title: std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>,
     /// Jobs this node proved it cannot currently read. Claim filtering keeps
     /// the refusal local: a peer with the same absolute path mounted may take
     /// the row immediately, while this process avoids reclaiming and burning
@@ -2164,6 +2173,9 @@ pub struct JobManager {
     /// cannot block scans or disk cleanup; this flag is the corresponding
     /// single-flight guarantee when a slow provider outlives its interval.
     retrying_artwork: std::sync::atomic::AtomicBool,
+    /// Maintenance jobs this process is running now. A run record from this
+    /// node that is not here was left by a process that stopped.
+    maintenance_running: Arc<std::sync::Mutex<std::collections::HashSet<MaintenanceJob>>>,
     /// EPUB parsing uses `spawn_blocking`, which cannot be cancelled by the
     /// artwork lease. Keep timed-out reads single-flight until the blocking
     /// worker itself exits so a slow mount cannot accumulate detached reads.
@@ -3400,6 +3412,7 @@ impl Drop for ProducingGuard {
     fn drop(&mut self) {
         self.0.producing.store(false, Ordering::Relaxed);
         self.0.stop_producing.store(false, Ordering::Relaxed);
+        self.0.end_producing_title();
         // The label has to go with the flag. A pass that ends between titles
         // would otherwise leave the activity feed claiming an encode that is
         // not happening — worse than saying nothing, because it is wrong.
@@ -4566,6 +4579,7 @@ impl JobManager {
             finished_analysis_rows: std::sync::Mutex::new(Vec::new()),
             now_producing: Mutex::new(None),
             stop_producing: std::sync::atomic::AtomicBool::new(false),
+            producing_title: std::sync::Mutex::new(None),
             pretranscode_refusals: Mutex::new(HashMap::new()),
             fragment_index_refusals: Mutex::new(HashMap::new()),
             analysis_executor_refusals: std::sync::Mutex::new(HashMap::new()),
@@ -4580,6 +4594,7 @@ impl JobManager {
             subtitle_backfill_enqueued_process: AtomicU64::new(0),
             backfilling_genres: std::sync::atomic::AtomicBool::new(false),
             retrying_artwork: std::sync::atomic::AtomicBool::new(false),
+            maintenance_running: Arc::default(),
             book_cover_workers: metadata::book::CoverMaterializationWorkers::default(),
             last_genre_backfill: Mutex::new(None),
         }
@@ -6508,6 +6523,65 @@ impl JobManager {
         true
     }
 
+    /// Whether [`Self::stop_producing`] has asked the running pass to stop.
+    #[cfg(test)]
+    pub(crate) fn producer_stop_requested(&self) -> bool {
+        self.stop_producing.load(Ordering::Relaxed)
+    }
+
+    /// Activity's Skip: abandon the title the pass is encoding or preparing
+    /// now and go on to the next one. Unlike [`Self::stop_producing`] this
+    /// does not wait for the title: its partial output is discarded and its
+    /// job is cancelled (a later discovery pass or play may queue it again).
+    /// Returns whether a title was in progress to skip.
+    pub async fn skip_producing_title(&self) -> bool {
+        if !self.producing.load(Ordering::Relaxed) || self.now_producing.lock().await.is_none() {
+            return false;
+        }
+        let Ok(title) = self.producing_title.lock() else {
+            return false;
+        };
+        match title.as_ref() {
+            Some(token) if !token.is_cancelled() => {
+                token.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A fresh skip token for the claim the pass is about to make.
+    fn begin_producing_title(&self) -> tokio_util::sync::CancellationToken {
+        let token = tokio_util::sync::CancellationToken::new();
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = Some(token.clone());
+        }
+        token
+    }
+
+    fn end_producing_title(&self) {
+        if let Ok(mut title) = self.producing_title.lock() {
+            *title = None;
+        }
+    }
+
+    /// Publish a running title with its skip token, for tests that put the
+    /// server in the state an admin presses Skip in.
+    #[cfg(test)]
+    pub(crate) async fn set_producing_for_test(
+        &self,
+        now: Option<ProducingNow>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.producing.store(now.is_some(), Ordering::Relaxed);
+        self.set_producing(now.clone()).await;
+        if now.is_some() {
+            Some(self.begin_producing_title())
+        } else {
+            self.end_producing_title();
+            None
+        }
+    }
+
     /// Snapshot of all libraries' scan statuses, with live progress attached
     /// to any scan currently running.
     pub async fn all_statuses(&self) -> HashMap<i64, ScanStatus> {
@@ -7468,6 +7542,7 @@ impl JobManager {
     /// local cadence override so real-daemon tests can wait on scheduler-owned
     /// prerequisites without adding a full minute to every fixture.
     pub async fn schedule_loop(self: Arc<Self>, transcode: Arc<TranscodeManager>) {
+        self.close_interrupted_runs().await;
         self.scan_on_startup().await;
         #[cfg(feature = "cluster-integration-tests")]
         let interval = std::env::var("PLURX_TEST_SCHEDULER_TICK_MS")
@@ -7542,11 +7617,15 @@ impl JobManager {
                 return;
             }
         };
+        let run = self.begin_run(RunTrigger::Startup);
+        let mut queued = 0;
         for library in libraries {
             if self.trigger_scan_as(library.id, ScanTrigger::Startup).await {
+                queued += 1;
                 tracing::info!(library = library.id, name = %library.name, "startup scan started");
             }
         }
+        self.record_startup_scan(run, queued).await;
     }
 
     /// Independent durable consumers: discovery keeps its existing cadence,
@@ -7822,32 +7901,8 @@ impl JobManager {
                 // cannot retry every minute forever.
                 DueJob::RetryProbes => {
                     if let Some(lease) = self.acquire_job("repair:probe".to_owned()).await? {
-                        let lost = lease.loss_token();
-                        let publisher = lease.publisher(self.store.as_ref());
-                        self.stamp(keys::JOB_LAST_PROBE_RETRY, &publisher).await;
-                        let result: Result<(), StoreError> = tokio::select! {
-                            result = async {
-                                let files = self.store.files_missing_probe(None).await?;
-                                if !files.is_empty() {
-                                    let report =
-                                        scan::reprobe_files_with_publication(&publisher, &files)
-                                            .await?;
-                                    tracing::info!(
-                                        attempted = report.attempted,
-                                        repaired = report.repaired,
-                                        still_failing = report.still_failing,
-                                        "scheduled re-probe finished"
-                                    );
-                                }
-                                Ok(())
-                            } => result,
-                            () = lost.cancelled() => Err(StoreError::Task(
-                                "cluster probe-repair lease was lost".to_owned(),
-                            )),
-                        };
-                        drop(publisher);
-                        let _ = lease.release().await;
-                        result?;
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_probe_retry(lease, run).await?;
                     }
                 }
                 DueJob::RetryArtwork => {
@@ -7858,23 +7913,11 @@ impl JobManager {
                     tokio::spawn(async move { state.artwork_retry_pass().await });
                 }
                 DueJob::CleanupTranscode => {
-                    self.stamp_local(keys::JOB_LAST_TRANSCODE_CLEANUP).await;
-                    // Startup clears proven previous-process scratch under the daemon
-                    // lock before admission. Retirement alone owns live-process paths.
-                    // The cache is swept here as well as before each producer
-                    // run, and the redundancy is the point: production and
-                    // eviction are different settings, and a server whose
-                    // producer was turned off after filling the cache still has
-                    // to be able to get its disk back.
-                    if let Some((root, node)) = transcode.cache_location() {
-                        crate::cachekeep::sweep_with_readers(
-                            &self.store,
-                            root,
-                            node,
-                            transcode.cache_readers(),
-                            now(),
-                        )
-                        .await;
+                    // A Run now still sweeping is this tick's work done; a
+                    // second record would only replace its result.
+                    if let Some(running) = self.mark_running(MaintenanceJob::TranscodeCleanup) {
+                        let run = self.begin_run(RunTrigger::Scheduled);
+                        self.run_transcode_cleanup(transcode, run, running).await;
                     }
                 }
                 DueJob::PruneTelemetry => {
@@ -8007,32 +8050,11 @@ impl JobManager {
             tracing::debug!("an artwork retry pass is already running; skipping this one");
             return;
         }
-        let _guard = ArtworkRetryGuard(Arc::clone(&self));
+        let guard = ArtworkRetryGuard(Arc::clone(&self));
         match self.acquire_job("provider:artwork".to_owned()).await {
             Ok(Some(lease)) => {
-                let lost = lease.loss_token();
-                let publisher = lease.publisher(self.store.as_ref());
-                self.stamp(keys::JOB_LAST_ARTWORK_RETRY, &publisher).await;
-                let result = tokio::select! {
-                    result = self.sweep_artwork_with_publication(
-                        keys::ARTWORK_RETRY_BACKOFF_SECS,
-                        &publisher,
-                    ) => result,
-                    () = lost.cancelled() => Err(StoreError::Task(
-                        "cluster artwork lease was lost".to_owned(),
-                    )),
-                };
-                match result {
-                    Ok(report) => tracing::debug!(
-                        repaired = report.repaired,
-                        "cluster artwork retry publication complete"
-                    ),
-                    Err(error) => {
-                        tracing::warn!(error = %error, "artwork retry sweep failed");
-                    }
-                }
-                drop(publisher);
-                let _ = lease.release().await;
+                let run = self.begin_run(RunTrigger::Scheduled);
+                self.run_artwork_retry(lease, guard, run).await;
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(error = %error, "artwork retry lease failed"),
@@ -8157,12 +8179,17 @@ impl JobManager {
         };
         let publisher = lease.publisher(self.store.as_ref());
         self.stamp(keys::JOB_LAST_CACHE_PRODUCE, &publisher).await;
+        let _running = self.mark_running(MaintenanceJob::CacheProduce);
+        let run = self.begin_run(RunTrigger::Scheduled);
+        self.record_cache_produce(&run, &publisher, None).await;
         let lost = lease.loss_token();
         use crate::produce;
         let discoveries = match self.prediction_discoveries().await {
             Ok(discoveries) => discoveries,
             Err(error) => {
                 tracing::warn!(%error, "candidate generator could not read demand");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -8207,6 +8234,8 @@ impl JobManager {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(%error, "candidate generation could not read transcode policy");
+                self.record_cache_produce(&run, &publisher, Some(Err(error.to_string())))
+                    .await;
                 drop(publisher);
                 let _ = lease.release().await;
                 return;
@@ -8352,6 +8381,12 @@ impl JobManager {
                 ..PlaybackEvent::default()
             },
         );
+        self.record_cache_produce(
+            &run,
+            &publisher,
+            Some(Ok(RunResult::CacheProduce { enqueued, skipped })),
+        )
+        .await;
         drop(publisher);
         let _ = lease.release().await;
     }
@@ -13000,7 +13035,9 @@ impl JobManager {
     ) -> bool {
         let result = fence
             .settle(plurx_core::store::background_jobs::JobSettlement::Yield {
-                error_code: None,
+                // The attempt keeps the code (`background_job_attempts.error_code`),
+                // which is how the jobs page says why this attempt yielded.
+                error_code: Some(code.to_owned()),
                 checkpoint: None,
                 not_before_ms: retry_at_ms,
             })
@@ -13380,10 +13417,8 @@ impl JobManager {
                     self.yield_fragment_index_job(
                         &fence,
                         &job,
-                        // A yield writes no durable code, but the lost-write
-                        // log is the one place this distinction can still be
-                        // read, and it is the distinction the code above
-                        // exists to make.
+                        // The yielded attempt records this code, so the jobs
+                        // page can tell a refusal from a timed-out mount.
                         code,
                         if timed_out {
                             now.saturating_add(retry_ms)
@@ -14326,6 +14361,8 @@ impl JobManager {
             {
                 break;
             }
+            // Activity's Skip for whatever this iteration claims.
+            let title_skip = self.begin_producing_title();
             if !transcode.pretranscode_worker_idle() {
                 *reasons.entry("foreground_or_offline_busy").or_default() += 1;
                 break;
@@ -14518,6 +14555,7 @@ impl JobManager {
                                 deadline.into(),
                                 || {
                                     !self.stop_producing.load(Ordering::Relaxed)
+                                        && !title_skip.is_cancelled()
                                         && transcode.encoded_preparation_still_idle(observation)
                                 },
                                 operation,
@@ -14533,7 +14571,8 @@ impl JobManager {
                                 fence.loss_token().is_cancelled()
                                     || std::time::Instant::now() >= deadline
                                     || !transcode.encoded_preparation_still_idle(observation),
-                                self.stop_producing.load(Ordering::Relaxed),
+                                self.stop_producing.load(Ordering::Relaxed)
+                                    || title_skip.is_cancelled(),
                             )
                             .await;
                         match reason {
@@ -14636,6 +14675,7 @@ impl JobManager {
                             deadline.into(),
                             || {
                                 !self.stop_producing.load(Ordering::Relaxed)
+                                    && !title_skip.is_cancelled()
                                     && transcode
                                         .copy_preparation_still_idle(&admission, observation)
                             },
@@ -14652,7 +14692,8 @@ impl JobManager {
                             fence.loss_token().is_cancelled()
                                 || std::time::Instant::now() >= deadline
                                 || !transcode.copy_preparation_still_idle(&admission, observation),
-                            self.stop_producing.load(Ordering::Relaxed),
+                            self.stop_producing.load(Ordering::Relaxed)
+                                || title_skip.is_cancelled(),
                         )
                         .await;
                     match reason {
@@ -14773,16 +14814,27 @@ impl JobManager {
                 total: PRODUCE_MAX_PER_PASS,
             }))
             .await;
-            let result = transcode
-                .produce_pretranscode_job(
-                    &file,
-                    job.target_height,
-                    deadline,
-                    &lost,
-                    source_snapshot,
-                    fence.clone(),
-                )
-                .await;
+            // The encode ends on a lost lease or on Activity's Skip; the
+            // producer resumes from published boundaries either way, so the
+            // same cancellation path serves both.
+            let title_cancel = lost.child_token();
+            let produce = transcode.produce_pretranscode_job(
+                &file,
+                job.target_height,
+                deadline,
+                &title_cancel,
+                source_snapshot,
+                fence.clone(),
+            );
+            tokio::pin!(produce);
+            let result = loop {
+                tokio::select! {
+                    result = &mut produce => break result,
+                    () = title_skip.cancelled(), if !title_cancel.is_cancelled() => {
+                        title_cancel.cancel();
+                    }
+                }
+            };
             match result {
                 Ok(PretranscodeProduceOutcome::Ready(made)) => {
                     produced += 1;
@@ -14797,6 +14849,20 @@ impl JobManager {
                         parts = made.parts,
                         "distributed speculative transcode ready"
                     );
+                }
+                // Skipped from Activity: cancelled rather than yielded, so the
+                // queue does not hand the same title straight back. A later
+                // discovery pass may enqueue it again.
+                _ if title_skip.is_cancelled() && !lost.is_cancelled() => {
+                    if let Err(error) = fence
+                        .cancel_job(self.store.as_ref(), "operator_skipped", clock_ms())
+                        .await
+                    {
+                        tracing::warn!(job = job.id, %error, "skipped speculative transcode could not be cancelled");
+                    }
+                    tracing::info!(job = job.id, title = %title, "speculative transcode skipped by an operator");
+                    skipped += 1;
+                    *reasons.entry("operator_skipped").or_default() += 1;
                 }
                 Ok(PretranscodeProduceOutcome::Yielded(_)) if lost.is_cancelled() => {
                     skipped += 1;

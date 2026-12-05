@@ -104,6 +104,8 @@ pub use downloaded_subtitles::{
     valid_downloaded_vtt, MAX_DOWNLOADED_SUBTITLES, MAX_DOWNLOADED_SUBTITLE_BYTES,
 };
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
+pub mod access_tokens;
+pub use access_tokens::AccessTokenStore;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -275,6 +277,8 @@ pub mod background_jobs;
 pub(crate) mod encoded_output_publications;
 pub use background_jobs::{AnalysisViewerInterest, ArtifactViewerInterest, BackgroundJobStore};
 mod background_job_turns;
+#[cfg(test)]
+mod background_jobs_activity_tests;
 pub mod background_jobs_artwork;
 mod background_jobs_copy_output;
 mod background_jobs_delivery;
@@ -481,6 +485,10 @@ pub enum TokenAuthentication {
 pub struct TokenAuthenticationProof {
     pub authentication: TokenAuthentication,
     pub lease: Option<TokenAuthenticationLease>,
+    /// The bearer is a personal access token, not a sign-in. It must never
+    /// stand in as a cached proof of any kind: its end date, revocation and
+    /// password check are read from the Store on every request.
+    pub personal_access_token: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -542,6 +550,20 @@ impl TokenAuthenticationProof {
         Self {
             authentication,
             lease: None,
+            personal_access_token: false,
+        }
+    }
+
+    /// A native miss on `tokens`: a live personal access token's account, or
+    /// unknown. Never cacheable (see [`Self::personal_access_token`]).
+    pub fn personal_access_token(user: Option<User>) -> Self {
+        match user {
+            Some(user) => Self {
+                authentication: TokenAuthentication::Authenticated(user),
+                lease: None,
+                personal_access_token: true,
+            },
+            None => Self::uncached(TokenAuthentication::Unknown),
         }
     }
 
@@ -565,6 +587,7 @@ impl TokenAuthenticationProof {
             expires_at.min(policy.expires_at(last_seen_at))
         });
         Self {
+            personal_access_token: false,
             authentication: TokenAuthentication::Authenticated(user),
             lease: (expires_at > observed_at).then_some(TokenAuthenticationLease {
                 observed_at,
@@ -2334,6 +2357,16 @@ pub mod keys {
     pub const JOB_LAST_PROBE_RETRY: &str = "jobs.last_probe_retry";
     pub const JOB_LAST_TRANSCODE_CLEANUP: &str = "jobs.last_transcode_cleanup";
     pub const JOB_LAST_ARTWORK_RETRY: &str = "jobs.last_artwork_retry";
+    /// What each Maintenance job last did: a JSON run record (when it started
+    /// and finished, which node ran it, what it found or why it failed) for
+    /// Settings › Maintenance's Status column. The stamps above stay the
+    /// scheduler's clock; these are the report. The transcode-cleanup record
+    /// is node-local (suffixed `.node.<id>`) like its stamp.
+    pub const JOB_RUN_PROBE_RETRY: &str = "jobs.run.probe_retry";
+    pub const JOB_RUN_ARTWORK_RETRY: &str = "jobs.run.artwork_retry";
+    pub const JOB_RUN_TRANSCODE_CLEANUP: &str = "jobs.run.transcode_cleanup";
+    pub const JOB_RUN_SCAN_ON_STARTUP: &str = "jobs.run.scan_on_startup";
+    pub const JOB_RUN_CACHE_PRODUCE: &str = "jobs.run.cache_produce";
     /// Node-local playback telemetry retention, in days. Missing means
     /// [`TELEMETRY_RETAIN_DEFAULT_DAYS`]; `0` disables both writes and pruning.
     /// This is deliberately on by default: it is bounded local bookkeeping and
@@ -6967,6 +7000,7 @@ pub trait Store:
     + FileGrantStore
     + PlaybackHandoffStore
     + DelegationStore
+    + AccessTokenStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7031,6 +7065,7 @@ impl<T> Store for T where
         + FileGrantStore
         + PlaybackHandoffStore
         + DelegationStore
+        + AccessTokenStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore

@@ -1344,7 +1344,7 @@ pub(super) async fn progress(
         )
         .await?;
     } else if play.native_incarnation_id.is_none() {
-        state.direct_plays.touch_key(&direct_key(&play));
+        state.direct_plays.touch_key(&direct_key(&play), None);
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1800,7 +1800,7 @@ pub(super) async fn ping(
         let session = super::transport::route(&state, &play).await?;
         renew_passive_presence(&state, &session, &play).await;
     } else {
-        state.direct_plays.touch_key(&direct_key(&play));
+        state.direct_plays.touch_key(&direct_key(&play), None);
     }
     Ok(StatusCode::NO_CONTENT)
 }
