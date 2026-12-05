@@ -17,6 +17,7 @@
   - T0 is measured (§14, F1-F15).
   - T1 (account link) is in review as #2201; T2 is in progress.
   - Owner decision D3 (PF-25) is taken.
+  - T5 is in review (native half split to `main`).
 - **Read further only for:**
   - owner decisions still open: `### 2.1 Owner decisions`
   - the architecture: `## 3. Architecture — Plex is a second source kind behind the shared viewer contract`
@@ -490,6 +491,13 @@ Typed reasons mapped to the existing availability states plus a `reason`. On the
 Copy that names "Cinema" for an unreachable source (`shared-libraries.js` 72,
 249, and the Apple and Android equivalents) uses the source label and kind.
 
+*As built (T5):* the `plex_*` reasons are log reasons; the wire keeps generic
+codes plus a neutral `reason`, and a dead import token is `409
+sharing_plex_token_rejected` (A-30C5F960, A-29363311). `viewer_link_required`
+says only the importer plays, until T4c (A-9890ACD9). Native copy names the web
+app (A-1B232D3E). `plex_library_unshared` is left to T4c: the admin assignment
+editor shows a vanished section. Detail: API doc.
+
 ## 11. Cluster, switches, budgets, observability
 
 - **Switch:**
@@ -519,13 +527,14 @@ Copy that names "Cinema" for an unreachable source (`shared-libraries.js` 72,
   Plex `sharing_imports` insert. `plex_accounts` writes are not gated: an
   older member neither reads nor acts on that table. The effort reaches main
   as one unit.
-- **Budgets:** per import, ≤N concurrent Plex transcodes (default 2) and ≤M
-  direct proxies (default 4); per Plex server, a request budget for catalogue
-  reads (default 20 rps) with typed `busy`.
-- **Observability:** metrics `plex_requests_total{endpoint,status}`,
-  `plex_sessions{kind}`, `plex_decisions_total{result}`; logs carry import,
-  endpoint and connection class, never tokens; a test asserts token
-  absence.
+- **Budgets:** per import, ≤2 concurrent Plex transcodes (a constant;
+  direct proxies wait for direct play). *Amended (T5, A-D66818FD):* the
+  catalogue budget is a concurrency budget (one read in flight per import,
+  four per node, 30 s cache), not 20 rps; revisit in T4c.
+- **Observability:** *Amended (T5):* `plurx_plex_source_{requests_total,
+  sessions,decisions_total,refusals_total}`, closed labels, node-local; logs
+  never carry tokens (tested). See
+  [PLEX-SOURCE-CONNECTOR-OPERATIONS.md](PLEX-SOURCE-CONNECTOR-OPERATIONS.md).
 
 ## 12. Build sequence and file ownership
 

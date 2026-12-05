@@ -910,8 +910,25 @@ itself until you catch up.
 **Plex-compat (Tier 1):** a Plex Media Server API façade + GDM discovery so
 Kodi-family Plex clients (Composite, PKC), `python-plexapi`, and Home Assistant
 browse and play directly against plurx — validated end-to-end with
-`python-plexapi`. plex.tv is never contacted. Detail: [CLIENTS.md](CLIENTS.md),
+`python-plexapi`. The façade never contacts plex.tv. Detail: [CLIENTS.md](CLIENTS.md),
 [ARCHITECTURE.md](ARCHITECTURE.md) §5.
+
+**Plex servers as shared libraries (Plex source connector, REQ-PLEX-4):** the
+opposite direction. A user links their own Plex account in Settings → Account
+(a plex.tv PIN), and an administrator imports a Plex server their account
+reaches; its libraries are then assigned to viewers and browse and play like
+any other shared library, through Plex's own transcoder. Plex's entitlement
+is never bypassed: remote playback needs Plex Pass on the server or a Remote
+Watch Pass, and on an owned server a viewer whose own Plex account the server
+is shared with plays under that account, so Plex's sharing filters and their
+own Plex history apply. A server shared *with* the administrator plays only
+for that administrator until per-viewer playback of shared servers lands.
+Excluded from v1: direct play, Plex Live TV/DVR, music and photos, writing
+back to Plex beyond its own timeline. Failures name the cause in neutral
+words (an unreachable server, a rejected sign-in, refused access), and a
+rejected import token shows on the administrator's server list with
+*Refresh*. Detail: [features/PLEX-SOURCE-CONNECTOR-PLAN.md](features/PLEX-SOURCE-CONNECTOR-PLAN.md),
+operations: [features/PLEX-SOURCE-CONNECTOR-OPERATIONS.md](features/PLEX-SOURCE-CONNECTOR-OPERATIONS.md).
 
 **Jellyfin-compat (experimental, off by default):** a `/jellyfin` façade so
 Infuse 8.5.6 and Jellyfin for Android TV 0.19.10 connect to plurx as if it
@@ -1154,7 +1171,9 @@ Listed so the inventory above is unambiguous — these are deliberate, with reas
   DVR recording writes to its explicitly configured recording root (§4a);
   deleting a saved recording is a separate confirmed action.
 - **Does not phone home or need the cloud.** No accounts hosted elsewhere, no
-  plex.tv contact, no telemetry. It runs on a LAN with no internet.
+  telemetry. It runs on a LAN with no internet. plex.tv is contacted only by
+  the Plex source connector (§8), server-side, after a user links their own
+  Plex account.
 - **Does not push anything to other applications.** The integration in §11 is
   inbound, plus one read: other apps tell plurx to index, and plurx *asks*
   Curator for its calendar if you paired one. plurx never tells another

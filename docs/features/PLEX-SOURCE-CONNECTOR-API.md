@@ -26,7 +26,7 @@ The response body is the same for all three:
 | `linked` | A Plex account is linked |
 | `username` | The plex.tv username, when linked |
 | `linked_at_ms`, `last_checked_at_ms` | When the link was made and last confirmed by plex.tv |
-| `last_error` | Why the last check failed, if it did |
+| `last_error` | Why the last check failed, if it did: `"token_rejected"` (plex.tv refused the link; the web card says so and offers *Link again*). Clients show an unknown value as a generic problem, never raw |
 | `pending` | A link in progress: `code` to enter at `link_url` (`https://plex.tv/link`), `expires_at_ms`, and `error` once it has stopped |
 
 **Linking.** `POST …/link` asks plex.tv for a four-character PIN and returns
@@ -188,11 +188,11 @@ and on control (`400 invalid_control`).
 
 | Code | Status | Meaning |
 |---|---|---|
-| `sharing_plex_viewer_link_required` | 409 | The server is shared with the importing account; only that account plays it |
+| `sharing_plex_viewer_link_required` | 409 | The server is shared with the importing account; only that account plays it. Until shared servers play under viewers' own links (T4c) the sentence says so instead of asking for a link (A-9890ACD9) |
 | `sharing_plex_viewer_relink_required` | 409 | plex.tv refused the viewer's own linked account; the viewer links it again (the settings card shows `last_error: "token_rejected"`). Never played under the administrator's account instead |
 | `sharing_plex_viewer_not_permitted` | 409 | The viewer's own Plex account cannot play this title from this server: their share does not show it or the server refused it access (403), or plex.tv stopped listing the server during the Start. Final; never played under the administrator's account |
 | `sharing_plex_viewer_token_rejected` | 409 | The server rejected the viewer's own token, freshly fetched from plex.tv, which still lists the server. Final |
-| `sharing_plex_token_rejected` | 409 | The import's own token cannot play: the server rejected it, or the account that imported the server unlinked (nobody starts under the import's token then, not even as the administrator). An administrator refreshes the Plex import |
+| `sharing_plex_token_rejected` | 409 | The import's own token cannot play: the server rejected it (on the decision's or the Start's catalogue read as well as Plex's decision), or the account that imported the server unlinked (nobody starts under the import's token then, not even as the administrator). The importing administrator refreshes the Plex import; any other administrator removes it and imports it again. The `message` is chosen for the viewer: an administrator is told that, anyone else whom to ask (A-29363311) |
 | `sharing_plex_account_unavailable` | 503 | plex.tv could not be asked which servers the viewer's linked account reaches. A linked viewer of an owned server cannot start while plex.tv is down |
 | `sharing_plex_viewer_address_unverified` | 409 | The viewer's address cannot be confirmed (loopback, an unconfigured proxy, or a private address Plex could not tell apart from its own network) |
 | `sharing_plex_remote_not_allowed` | 422 | Plex refused remote playback: neither the server owner has Plex Pass nor the viewer a Remote Watch Pass. Final; not 403, which would retire the viewer's authorization |
@@ -221,6 +221,24 @@ play on.
 Wire codes on this surface carry the `sharing_plex_` prefix; the unprefixed
 `plex_*` codes below are the admin routes' and log reasons.
 
+**Neutral reasons on generic codes (T5, A-30C5F960).** A Plex failure that is
+not a typed refusal keeps the generic code and carries a `reason` from a
+closed, source-neutral set, with a sentence this server chose for it:
+
+| `reason` | On | From Plex | Sentence (meaning) |
+|---|---|---|---|
+| `source_unreachable` | `503 sharing_source_unavailable` (browse), `503 sharing_decision_unavailable` | transport failure or a different server answered (`plex_server_unreachable` in the log) | The server isn't reachable right now; try again later |
+| `source_credentials_rejected` | `503 sharing_source_unavailable` (browse only) | PMS 401 on the import's token (`plex_token_rejected`). The decision and Start answer `409 sharing_plex_token_rejected` instead | The server no longer accepts this server's sign-in; an administrator reconnects it |
+| `source_access_refused` | both | PMS 403 (`plex_access_refused`), or a viewer's own token rejected on a catalogue read | The server refused access; its owner may have changed what is shared |
+| `source_protocol` | both | an answer of unexpected shape (`plex_protocol`) | The server answered in a way this server does not understand |
+
+A 429 or 503 from Plex stays `sharing_metadata_capacity` /
+`sharing_decision_busy`; any other status stays a bare
+`sharing_source_unavailable` / `sharing_decision_unavailable`. Every `message`
+on these routes is a sentence this server wrote; no Plex text (error bodies,
+`generalDecisionText`) is ever copied into it. Native apps show the
+`message` as sent; the web client keys its own copy on `code` and `reason`.
+
 ## Admin routes (admin bearer)
 
 | Method | Path | What it does |
@@ -232,8 +250,13 @@ Wire codes on this surface carry the `sharing_plex_` prefix; the unprefixed
 **Listing.** `GET /sharing/plex/servers` answers
 `{"servers": [{client_identifier, name, owned, online, connections, import}]}`.
 `connections` counts the HTTPS connections Cinema may try (plain HTTP is never
-used). `import` is `null` or `{id, state, rebuilt}`; `rebuilt: true` means the
-import was disabled because the server's library database was rebuilt.
+used). `import` is `null` or `{id, state, rebuilt, token_rejected, importer}`;
+`rebuilt: true` means the import was disabled because the server's library
+database was rebuilt. `token_rejected: true` (active imports only) means the
+import's own token no longer plays: a server rejected it on this node since
+its last refresh (node-local; a refresh clears it, as does an accepted read),
+or the account that imported it unlinked. `importer` says whether the
+calling administrator imported it: only they can refresh it.
 
 **Importing.** The server must be one the admin's account reaches and must
 answer on one of its listed HTTPS connections as itself (its `/identity`

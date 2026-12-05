@@ -28,6 +28,7 @@ a document to this folder.
 | [PLEX-SOURCE-CONNECTOR-PLAN.md](PLEX-SOURCE-CONNECTOR-PLAN.md) | How Cinema links a Plex account and imports owned and shared Plex servers as Shared Libraries: seam, adapter, playback, entitlement and build order. | open |
 | [PLEX-SOURCE-CONNECTOR-API.md](PLEX-SOURCE-CONNECTOR-API.md) | HTTP routes of the Plex source connector: linking a user's own Plex account, listing and importing Plex servers. | open |
 | [PLEX-SOURCE-CONNECTOR-PLAYBACK.md](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) | Plex playback implementation design (T3b): session store, decision, address rule, HLS relay, control, End. | open |
+| [PLEX-SOURCE-CONNECTOR-OPERATIONS.md](PLEX-SOURCE-CONNECTOR-OPERATIONS.md) | Running the Plex source connector: egress, linking and importing, trusted proxies, budgets and timeouts, metrics, and a troubleshooting table keyed by every code and log reason. | open |
 | [PLEX-SOURCE-CONNECTOR-REVIEW.md](PLEX-SOURCE-CONNECTOR-REVIEW.md) | Fable's reviews of the Plex source connector plan and the disposition of every finding. | open |
 | [SHARED-LIBRARIES-DESIGN.md](SHARED-LIBRARIES-DESIGN.md) | Why Cinema shares selected libraries over private Tailscale; scope and deferred Plex/Watch Together work. | open |
 | [SHARED-LIBRARIES-IMPLEMENTATION.md](SHARED-LIBRARIES-IMPLEMENTATION.md) | Revised S0–S8 build contract, authority, deployment, playback integration and acceptance evidence. | open |
