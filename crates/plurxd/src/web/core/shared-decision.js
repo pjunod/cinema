@@ -30,6 +30,13 @@ const SHARED_DECISION=(()=>{
       sharing_plex_viewer_link_required:"Link your own Plex account to play from this Plex server.",
       sharing_plex_viewer_address_unverified:"This server cannot confirm where you are watching from, so it cannot play from this Plex server.",
       sharing_plex_subtitle_unsupported:"Subtitles from this Plex server can only be burned in. Choose burned-in subtitles to play with them.",
+      // The account a Plex title plays as (T4b): the viewer's own link, or
+      // the import's. The import's copy reads right for the administrator.
+      sharing_plex_viewer_relink_required:"Plex no longer accepts your linked Plex account. Link it again in Settings to play from this Plex server.",
+      sharing_plex_viewer_not_permitted:"Your Plex account cannot play this title from this Plex server.",
+      sharing_plex_viewer_token_rejected:"This Plex server refused your Plex account. Try again later, or ask the server's owner to check your access.",
+      sharing_plex_token_rejected:"This Plex server refused Cinema's sign-in. An administrator needs to refresh the Plex import in Settings.",
+      sharing_plex_account_unavailable:"Plex could not confirm your linked Plex account right now. Try again shortly.",
       // The sharing host's own refusal of the title, relayed by this server.
       copy_range_input_limit:"This file's video is too large for the sharing host to stream as it is. Convert it to play.",
       copy_observation_skew:"The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play.",

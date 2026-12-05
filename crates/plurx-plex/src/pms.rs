@@ -28,9 +28,16 @@ pub const PROBE_PARALLELISM: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PmsError {
-    /// The server refused the token.
+    /// The server refused the token (401): it is no longer valid for this
+    /// server.
     #[error("the Plex server refused the sign-in")]
     Unauthorized,
+    /// The server refused this request to a token it accepts (403): an
+    /// entitlement, not a sign-in (a remote viewer's part, F7, or another
+    /// account's sessions). Kept apart from [`PmsError::Unauthorized`] so a
+    /// caller never treats a refusal of access as a rejected token.
+    #[error("the Plex server refused access")]
+    Forbidden,
     #[error("not found on the Plex server")]
     NotFound,
     #[error("the Plex server answered HTTP {0}")]
@@ -415,7 +422,8 @@ impl PmsClient {
             .await
             .map_err(|e| PmsError::Transport(e.without_url().to_string()))?;
         match res.status().as_u16() {
-            401 | 403 => return Err(PmsError::Unauthorized),
+            401 => return Err(PmsError::Unauthorized),
+            403 => return Err(PmsError::Forbidden),
             404 => return Err(PmsError::NotFound),
             s if !(200..300).contains(&s) => return Err(PmsError::Status(s)),
             _ => {}

@@ -333,7 +333,7 @@ async fn a_remote_refusal_is_final_and_typed() {
         )
         .await
         .expect_err("part bytes refused");
-    assert!(matches!(err, PmsError::Status(403)), "{err:?}");
+    assert!(matches!(err, PmsError::Forbidden), "{err:?}");
 }
 
 #[tokio::test]
@@ -464,4 +464,60 @@ async fn the_owner_reads_how_plex_classified_a_session() {
         .await
         .expect("status")
         .is_none());
+}
+
+/// A token Plex no longer accepts (401) and a request Plex refuses to a
+/// token it accepts (403) stay apart on every call: bodies (stop, timeline,
+/// the owner's status) and streams (segments) alike. Only the first is a
+/// rejected sign-in.
+#[tokio::test]
+async fn a_rejected_token_and_a_refused_request_stay_distinct() {
+    async fn refuse(h: HeaderMap) -> Response {
+        match h.get("x-plex-token").and_then(|v| v.to_str().ok()) {
+            Some("revoked") => StatusCode::UNAUTHORIZED.into_response(),
+            _ => StatusCode::FORBIDDEN.into_response(),
+        }
+    }
+    let app = Router::new()
+        .without_v07_checks()
+        .route(
+            "/video/:/transcode/universal/session/{session}/base/{name}",
+            get(refuse),
+        )
+        .route("/video/:/transcode/universal/stop", get(refuse))
+        .route("/:/timeline", get(refuse))
+        .route("/status/sessions", get(refuse));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let pms = client(&format!("http://{addr}"));
+    let wire = SessionWire::new(SESSION, None).expect("wire");
+    for (token, unauthorized) in [("revoked", true), ("shared", false)] {
+        let token = PlexToken::new(token).expect("token");
+        let expected = |error: &PmsError| {
+            if unauthorized {
+                matches!(error, PmsError::Unauthorized)
+            } else {
+                matches!(error, PmsError::Forbidden)
+            }
+        };
+        let Err(segment) = pms.segment(&token, &wire, 0).await else {
+            panic!("segment refused");
+        };
+        assert!(expected(&segment), "{segment:?}");
+        let stop = pms.stop(&token, &wire).await.expect_err("stop refused");
+        assert!(expected(&stop), "{stop:?}");
+        let timeline = pms
+            .timeline(&token, &wire, "2", TimelineState::Playing, 0, 1000)
+            .await
+            .expect_err("timeline refused");
+        assert!(expected(&timeline), "{timeline:?}");
+        let status = pms
+            .session_location(&token, &wire)
+            .await
+            .expect_err("status refused");
+        assert!(expected(&status), "{status:?}");
+    }
 }

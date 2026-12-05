@@ -59,7 +59,19 @@ struct Pms {
     /// Held by a test to keep Plex's item read waiting: a Start that has
     /// not reached Plex's decision yet.
     metadata_gate: Arc<tokio::sync::Mutex<()>>,
+    /// The token each request carried, by path and query (T4b).
+    tokens: Arc<Mutex<Vec<(String, String)>>>,
+    /// Tokens the server answers with this status instead (401 rejected,
+    /// 403 refused access).
+    refused: Arc<Mutex<HashMap<String, StatusCode>>>,
+    /// Tokens whose account's share hides movie 1.
+    hidden: Arc<Mutex<Vec<String>>>,
 }
+
+/// The import's own token, the owner's on an owned server.
+const SERVER_TOKEN: &str = "server-token";
+/// A viewer's own token for the server, as plex.tv lists it.
+const VIEWER_TOKEN: &str = "viewer-server-token";
 
 /// One request to the fake: its path and query, and its forwarded viewer.
 type Asked = (String, Option<String>);
@@ -69,6 +81,17 @@ impl Pms {
         self.forwarded(prefix)
             .into_iter()
             .map(|(uri, _)| uri)
+            .collect()
+    }
+
+    /// The tokens requests under `prefix` carried, in order.
+    fn tokens(&self, prefix: &str) -> Vec<String> {
+        self.tokens
+            .lock()
+            .expect("tokens")
+            .iter()
+            .filter(|(uri, _)| uri.starts_with(prefix))
+            .map(|(_, token)| token.clone())
             .collect()
     }
 
@@ -92,7 +115,19 @@ fn answer(pms: &Pms, uri: &Uri, h: &HeaderMap, body: impl FnOnce() -> Response) 
         .lock()
         .expect("seen")
         .push((uri.to_string(), viewer));
-    if h.get("x-plex-token").is_none_or(|v| v != "server-token") {
+    let token = h
+        .get("x-plex-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    pms.tokens
+        .lock()
+        .expect("tokens")
+        .push((uri.to_string(), token.clone()));
+    if let Some(status) = pms.refused.lock().expect("refused").get(&token) {
+        return status.into_response();
+    }
+    if token != SERVER_TOKEN && token != VIEWER_TOKEN {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     body()
@@ -117,7 +152,25 @@ async fn serve() -> (String, Pms) {
             get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
                 let gate = Arc::clone(&p.metadata_gate);
                 let _open = gate.lock().await;
-                answer(&p, &uri, &h, || json_body("pms/metadata-movie-1.json"))
+                let hidden = h
+                    .get("x-plex-token")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|t| p.hidden.lock().expect("hidden").iter().any(|h| h == t));
+                answer(&p, &uri, &h, || {
+                    if hidden {
+                        StatusCode::NOT_FOUND.into_response()
+                    } else {
+                        json_body("pms/metadata-movie-1.json")
+                    }
+                })
+            }),
+        )
+        .route(
+            "/status/sessions",
+            get(|State(p): State<Pms>, uri: Uri, h: HeaderMap| async move {
+                answer(&p, &uri, &h, || {
+                    json_body("pms-playback/status-sessions-owner.json")
+                })
             }),
         )
         .route(
@@ -195,6 +248,8 @@ async fn serve() -> (String, Pms) {
 struct Harness {
     receiver: Receiver,
     login: &'static str,
+    /// The user `login` belongs to.
+    viewer: i64,
     import: Uuid,
     locator: String,
     pms: Pms,
@@ -213,10 +268,24 @@ impl Harness {
         headers: &[(&str, &str)],
         body: Option<&Value>,
     ) -> (StatusCode, HeaderMap, Vec<u8>, Option<&'static str>) {
+        self.call_as(self.login, method, uri, peer, headers, body)
+            .await
+    }
+
+    /// A request under another login.
+    async fn call_as(
+        &self,
+        login: &str,
+        method: Method,
+        uri: &str,
+        peer: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> (StatusCode, HeaderMap, Vec<u8>, Option<&'static str>) {
         let mut request = Request::builder()
             .method(method)
             .uri(uri)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.login));
+            .header(header::AUTHORIZATION, format!("Bearer {login}"));
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
@@ -431,6 +500,7 @@ async fn harness() -> Harness {
     Harness {
         receiver,
         login,
+        viewer: viewer.id,
         import,
         locator,
         pms,
@@ -940,23 +1010,29 @@ async fn an_idle_plex_session_ends_and_settles_and_a_touched_one_does_not() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// T4b: the account a Plex title plays as.
+mod accounts;
+
 /// Gap 3: the pre-session decision for a Plex file, through the public
 /// router, then the Start it describes.
 mod decision {
     use super::*;
 
-    fn decision_uri(h: &Harness, query: &str) -> String {
+    pub(super) fn decision_uri(h: &Harness, query: &str) -> String {
         format!(
             "/api/v1/shared/imports/{}/files/{}/decision{query}",
             h.import, h.locator
         )
     }
 
-    fn caps() -> Value {
+    pub(super) fn caps() -> Value {
         json!({"caps": start_request("caps")["caps"]})
     }
 
-    async fn decide(h: &Harness, query: &str) -> (StatusCode, Value, Option<&'static str>) {
+    pub(super) async fn decide(
+        h: &Harness,
+        query: &str,
+    ) -> (StatusCode, Value, Option<&'static str>) {
         let (status, _, bytes, code) = h
             .call(
                 Method::POST,
@@ -1627,7 +1703,7 @@ mod successors {
     /// `staging`, as a client re-asks: the answer, and the sequence it came
     /// at. [`END_BOUND`] only keeps a successor that never publishes from
     /// hanging the test; how many asks that takes depends on the machine.
-    async fn ask_until_settled(
+    pub(super) async fn ask_until_settled(
         h: &Harness,
         answer: &Value,
         session: Uuid,
@@ -1785,7 +1861,7 @@ mod successors {
         // Plex sees the uncommitted successor paused; the predecessor, the
         // only one playing, never reports paused.
         let paused = timelines(&h, "state=paused");
-        held.report().await;
+        held.report(h.state()).await;
         assert!(timelines(&h, "state=paused") > paused);
 
         // The commit: the successor is the ordinary session, the predecessor
@@ -1811,7 +1887,7 @@ mod successors {
         assert!(!stopped(&h, successor_incarnation));
         // Committed, it reports what the viewer watches.
         let playing_reports = timelines(&h, "state=playing");
-        held.report().await;
+        held.report(h.state()).await;
         assert!(timelines(&h, "state=playing") > playing_reports);
         let route = crate::media_sessions::read_media_session_route(
             &*h.state().store,
@@ -2267,7 +2343,7 @@ mod progress {
             .get(session)
             .expect("registered");
         let from = h.pms.asked("/:/timeline").len();
-        held.report_at(now).await;
+        held.report_at(now).await.expect("timeline");
         let mut sent = timelines_since(h, from);
         assert!(sent.len() <= 1, "{sent:?}");
         sent.pop()

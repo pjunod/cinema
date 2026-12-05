@@ -84,6 +84,13 @@ pub(crate) async fn facts(
         )
         .await
         .map_err(Refusal::Peer)?;
+    // The account the Start would play as (T4b), with the Start's own
+    // refusals: a viewer's link plex.tv rejects, an item their share hides,
+    // a token the server rejects, plex.tv unreachable. Advisory like the
+    // rest: the Start chooses again.
+    super::account::confirm(state, &reader, user, &part.rating_key)
+        .await
+        .map_err(Refusal::Typed)?;
     let file_id = reference
         .file_id
         .as_str()

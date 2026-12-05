@@ -2681,6 +2681,7 @@ const TABLES: &[TablePlan] = &[
             "updated_at_ms",
             "player_key",
             "predecessor",
+            "playing_account_uuid",
         ],
         order_by: "incarnation_id",
         minimum_schema: 154,
@@ -4245,6 +4246,9 @@ fn value_projection(table: TablePlan, schema_version: i64, qualify: bool) -> Str
                 || (table.name == "sharing_plex_sessions"
                     && *column == "predecessor"
                     && schema_version < super::sqlite::PLEX_PREDECESSOR_SCHEMA)
+                || (table.name == "sharing_plex_sessions"
+                    && *column == "playing_account_uuid"
+                    && schema_version < super::sqlite::PLEX_ACCOUNT_UUID_SCHEMA)
             {
                 "NULL".to_owned()
             } else if table.name == "offline_packages"

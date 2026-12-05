@@ -7,6 +7,7 @@
 //! that user's own requests.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +25,81 @@ const LINK_START_SPACING: Duration = Duration::from_secs(10);
 const POLL_EVERY: Duration = Duration::from_secs(2);
 /// Upper bound on a PIN's life, whatever plex.tv says.
 const MAX_PIN_LIFE: Duration = Duration::from_secs(30 * 60);
+/// How long a viewer's plex.tv resources answer is reused (T4b; the PF-21
+/// TTL): it bridges the decision to the Start. A server the answer does not
+/// list stays unlisted for as long.
+const RESOURCES_TTL: Duration = Duration::from_secs(60);
+/// How long an unreachable plex.tv is remembered before it is asked again.
+const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
+/// One plex.tv resources request, whatever the client's own timeout: a
+/// Start waits on it.
+const RESOURCES_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// plex.tv resources requests for viewers' own links, by outcome
+/// (`plurx_plex_source_requests_total`). `plurx_plex_requests_total` is the
+/// Plex-compat façade's census, a different surface.
+static TV_RESOURCES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+const TV_OUTCOMES: [&str; 3] = ["ok", "rejected", "unreachable"];
+
+/// The Plex source connector's plex.tv requests, for `/metrics`.
+pub(crate) fn prometheus() -> String {
+    let mut out = String::from(
+        "# HELP plurx_plex_source_requests_total plex.tv requests the Plex source connector made for viewers' own links, by endpoint and outcome.\n\
+         # TYPE plurx_plex_source_requests_total counter\n",
+    );
+    for (index, outcome) in TV_OUTCOMES.iter().enumerate() {
+        out.push_str(&format!(
+            "plurx_plex_source_requests_total{{endpoint=\"tv_resources\",outcome=\"{outcome}\"}} {}\n",
+            TV_RESOURCES[index].load(Ordering::Relaxed)
+        ));
+    }
+    out
+}
+
+/// Where a viewer's own link stands for one Plex server (T4b, design
+/// §2.1). The token is never stored: it lives in this answer and in the
+/// session that plays with it.
+#[derive(Clone)]
+pub enum ServerAccess {
+    /// The viewer has no link.
+    NotLinked,
+    /// The link's resources do not list the server (or list it without a
+    /// token).
+    NotListed,
+    /// The link's resources list the server with this account's own token.
+    Listed {
+        account_uuid: String,
+        token: PlexToken,
+    },
+}
+
+/// One user's plex.tv resources answer, for the link it was read with.
+struct CachedResources {
+    /// The sealed link token the answer was read with: a re-link (even to
+    /// the same account) seals anew, so its answer never matches.
+    sealed: String,
+    account_uuid: String,
+    read_at: Instant,
+    answer: Result<Vec<plurx_plex::Resource>, CachedFailure>,
+}
+
+#[derive(Clone, Copy)]
+enum CachedFailure {
+    Rejected,
+    Unreachable,
+}
+
+impl CachedResources {
+    fn current(&self, link: &PlexAccountLink, now: Instant) -> bool {
+        let ttl = match self.answer {
+            Err(CachedFailure::Unreachable) => UNREACHABLE_TTL,
+            Ok(_) | Err(CachedFailure::Rejected) => RESOURCES_TTL,
+        };
+        self.sealed == link.token.as_stored()
+            && self.account_uuid == link.account_uuid
+            && now.saturating_duration_since(self.read_at) < ttl
+    }
+}
 
 /// A link the user has started and not finished.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +177,10 @@ pub struct PlexAccountManager {
     generation: std::sync::atomic::AtomicU64,
     poll_every: Duration,
     start_spacing: Duration,
+    /// Viewers' plex.tv resources, per user (T4b). Each user's slot is its
+    /// own lock, held across the fetch: one plex.tv request per user at a
+    /// time, and the others wait for its answer.
+    resources: std::sync::Mutex<HashMap<i64, Arc<Mutex<Option<CachedResources>>>>>,
 }
 
 fn now_ms() -> i64 {
@@ -130,6 +210,7 @@ impl PlexAccountManager {
             generation: std::sync::atomic::AtomicU64::new(0),
             poll_every: POLL_EVERY,
             start_spacing: LINK_START_SPACING,
+            resources: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -303,18 +384,34 @@ impl PlexAccountManager {
         }
     }
 
-    /// Unlink: sign this server out of the account (best effort) and delete
-    /// the row only if it is still the link that was read.
-    pub async fn unlink(&self, user_id: i64) -> Result<(), PlexLinkError> {
+    /// Unlink (T4b order): forget any link in progress, then delete the
+    /// row only if it is still the link that was read. Activation and
+    /// renewal of every session under that link are refused from this
+    /// commit on, on every node. Returns the removed link: the caller ends
+    /// the sessions it played, then signs this server out with it
+    /// ([`PlexAccountManager::sign_out`]), so each stop still held a token
+    /// Plex accepted.
+    pub async fn unlink(&self, user_id: i64) -> Result<Option<PlexAccountLink>, PlexLinkError> {
         self.attempts.lock().await.remove(&user_id);
+        self.evict(user_id);
         let Some(link) = self
             .store
             .get_plex_account(user_id)
             .await
             .map_err(|_| PlexLinkError::Store)?
         else {
-            return Ok(());
+            return Ok(None);
         };
+        let removed = self
+            .store
+            .delete_plex_account_if_current(user_id, &link.token)
+            .await
+            .map_err(|_| PlexLinkError::Store)?;
+        Ok(removed.then_some(link))
+    }
+
+    /// Sign this server out of a removed link's account, best effort.
+    pub async fn sign_out(&self, link: &PlexAccountLink) {
         if let (Ok(client), Ok(token)) = (self.client().await, link.reveal_token(&self.key)) {
             if let Some(token) = PlexToken::new(token.expose()) {
                 if let Err(error) = client.sign_out(&token).await {
@@ -322,11 +419,6 @@ impl PlexAccountManager {
                 }
             }
         }
-        self.store
-            .delete_plex_account_if_current(user_id, &link.token)
-            .await
-            .map_err(|_| PlexLinkError::Store)?;
-        Ok(())
     }
 
     /// After a user is deleted (their link went with them), stop any link in
@@ -334,6 +426,7 @@ impl PlexAccountManager {
     /// best effort, using the link read before the delete.
     pub async fn forget_deleted_user(&self, user_id: i64, removed: Option<PlexAccountLink>) {
         self.attempts.lock().await.remove(&user_id);
+        self.evict(user_id);
         let Some(link) = removed else {
             return;
         };
@@ -379,6 +472,126 @@ impl PlexAccountManager {
         }
     }
 
+    /// Where `user_id`'s own link stands for the server `client_identifier`
+    /// (T4b, design §2.1). The plex.tv resources answer is reused for
+    /// [`RESOURCES_TTL`] (an unreachable plex.tv for [`UNREACHABLE_TTL`]),
+    /// per user and per link, one request per user at a time, each bounded
+    /// by [`RESOURCES_TIMEOUT`]. The flag says whether plex.tv was asked
+    /// now: a freshly fetched token that the server rejects is final, a
+    /// reused one is fetched once more ([`PlexAccountManager::evict`]).
+    ///
+    /// A plex.tv 401 records `last_error = "token_rejected"` on the link it
+    /// read (only that link, never a newer one) and answers
+    /// [`PlexServersError::Rejected`]: the viewer relinks.
+    pub async fn server_access(
+        &self,
+        user_id: i64,
+        client_identifier: &str,
+    ) -> Result<(ServerAccess, bool), PlexServersError> {
+        let Some(link) = self
+            .store
+            .get_plex_account(user_id)
+            .await
+            .map_err(|_| PlexServersError::Store)?
+        else {
+            return Ok((ServerAccess::NotLinked, false));
+        };
+        let slot = Arc::clone(
+            self.resources
+                .lock()
+                .expect("plex resources")
+                .entry(user_id)
+                .or_default(),
+        );
+        let mut cached = slot.lock().await;
+        let sealed = link.token.as_stored();
+        let fresh = !cached
+            .as_ref()
+            .is_some_and(|c| c.current(&link, Instant::now()));
+        if fresh {
+            let answer = self.fetch_resources(&link).await;
+            *cached = Some(CachedResources {
+                sealed: sealed.to_owned(),
+                account_uuid: link.account_uuid.clone(),
+                read_at: Instant::now(),
+                answer,
+            });
+        }
+        let cached = cached.as_ref().expect("just read");
+        let resources = match &cached.answer {
+            Ok(resources) => resources,
+            Err(CachedFailure::Rejected) => return Err(PlexServersError::Rejected),
+            Err(CachedFailure::Unreachable) => return Err(PlexServersError::Unreachable),
+        };
+        let access = resources
+            .iter()
+            .find(|r| r.client_identifier == client_identifier && r.is_server())
+            .and_then(|r| r.access_token.clone())
+            .map_or(ServerAccess::NotListed, |token| ServerAccess::Listed {
+                account_uuid: cached.account_uuid.clone(),
+                token,
+            });
+        Ok((access, fresh))
+    }
+
+    /// One plex.tv resources request for `link`, recorded by outcome.
+    async fn fetch_resources(
+        &self,
+        link: &PlexAccountLink,
+    ) -> Result<Vec<plurx_plex::Resource>, CachedFailure> {
+        let outcome = async {
+            let token = link
+                .reveal_token(&self.key)
+                .ok()
+                .and_then(|t| PlexToken::new(t.expose()))
+                .ok_or(CachedFailure::Unreachable)?;
+            let client = self
+                .client()
+                .await
+                .map_err(|_| CachedFailure::Unreachable)?;
+            match tokio::time::timeout(RESOURCES_TIMEOUT, client.servers(&token)).await {
+                Ok(Ok(servers)) => Ok(servers),
+                Ok(Err(TvError::Unauthorized)) => Err(CachedFailure::Rejected),
+                Ok(Err(error)) => {
+                    tracing::warn!("plex: listing a viewer's servers failed: {error}");
+                    Err(CachedFailure::Unreachable)
+                }
+                Err(_) => {
+                    tracing::warn!("plex: listing a viewer's servers timed out");
+                    Err(CachedFailure::Unreachable)
+                }
+            }
+        }
+        .await;
+        let index = match outcome {
+            Ok(_) => 0,
+            Err(CachedFailure::Rejected) => 1,
+            Err(CachedFailure::Unreachable) => 2,
+        };
+        TV_RESOURCES[index].fetch_add(1, Ordering::Relaxed);
+        if matches!(outcome, Err(CachedFailure::Rejected)) {
+            // Only plex.tv's own refusal marks the link; the settings card
+            // then asks the viewer to link again.
+            if let Err(error) = self
+                .store
+                .set_plex_account_check(link.user_id, &link.token, now_ms(), Some("token_rejected"))
+                .await
+            {
+                tracing::warn!("plex: could not record a rejected link: {error}");
+            }
+        }
+        outcome
+    }
+
+    /// Forget `user_id`'s resources answer: on unlink, on user delete, and
+    /// when the server rejected a token it listed.
+    pub fn evict(&self, user_id: i64) {
+        self.resources
+            .lock()
+            .expect("plex resources")
+            .remove(&user_id);
+    }
+
     pub async fn status(&self, user_id: i64) -> Result<PlexAccountStatus, PlexLinkError> {
         let linked = self
             .store
@@ -420,6 +633,12 @@ mod tests {
         expired: Arc<AtomicBool>,
         signouts: Arc<AtomicUsize>,
         pins: Arc<AtomicUsize>,
+        /// plex.tv `resources`: how often it was asked, whether it refuses
+        /// the link (401) or is down (500), and a gate a test holds.
+        resources: Arc<AtomicUsize>,
+        rejected: Arc<AtomicBool>,
+        down: Arc<AtomicBool>,
+        gate: Arc<Mutex<()>>,
     }
 
     fn json(body: &str) -> Response {
@@ -457,6 +676,21 @@ mod tests {
                         ),
                         _ => StatusCode::UNAUTHORIZED.into_response(),
                     }
+                }),
+            )
+            .route(
+                "/api/v2/resources",
+                get(|State(f): State<Fake>| async move {
+                    let gate = Arc::clone(&f.gate);
+                    let _open = gate.lock().await;
+                    f.resources.fetch_add(1, Ordering::SeqCst);
+                    if f.rejected.load(Ordering::SeqCst) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    if f.down.load(Ordering::SeqCst) {
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    json(r#"[{"name":"Home","clientIdentifier":"server-1","provides":"server","owned":false,"accessToken":"viewer-server-token"}]"#)
                 }),
             )
             .route(
@@ -553,8 +787,12 @@ mod tests {
             .expect("opens for its owner");
         assert_eq!(opened.expose(), "account-token");
 
-        mgr.unlink(user).await.expect("unlink");
+        let removed = mgr.unlink(user).await.expect("unlink").expect("removed");
         assert!(store.get_plex_account(user).await.expect("get").is_none());
+        // The row goes first; this server signs out only when asked to,
+        // once the link's sessions have stopped.
+        assert_eq!(fake.signouts.load(Ordering::SeqCst), 0);
+        mgr.sign_out(&removed).await;
         assert_eq!(fake.signouts.load(Ordering::SeqCst), 1);
     }
 
@@ -613,6 +851,117 @@ mod tests {
             }
         })
         .await;
+    }
+
+    async fn linked(mgr: &PlexAccountManager, store: &Arc<dyn Store>, user: i64) {
+        store
+            .put_plex_account(&PlexAccountLink {
+                user_id: user,
+                account_uuid: "acct-uuid".into(),
+                username: "plex-person".into(),
+                token: mgr
+                    .key
+                    .seal_plex(
+                        PlexSecret::Account {
+                            user_id: user,
+                            account_uuid: "acct-uuid",
+                        },
+                        "account-token",
+                    )
+                    .expect("seal"),
+                linked_at_ms: 1,
+                last_checked_at_ms: 1,
+                last_error: None,
+            })
+            .await
+            .expect("link");
+    }
+
+    /// T4b: a viewer's resources are read once per user and reused, with
+    /// concurrent asks waiting on one plex.tv request; eviction and a new
+    /// link read them again. A refusal marks the link it read; an
+    /// unreachable plex.tv is retried after a short while, not for a minute.
+    #[tokio::test]
+    async fn a_viewers_resources_are_read_once_shared_and_reread_when_evicted() {
+        let fake = Fake::default();
+        let (mgr, store, user) = manager(fake.clone()).await;
+        assert!(matches!(
+            mgr.server_access(user, "server-1").await.expect("unlinked"),
+            (ServerAccess::NotLinked, false)
+        ));
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 0);
+        linked(&mgr, &store, user).await;
+
+        // Single flight: two asks while plex.tv has not answered, one request.
+        let held = fake.gate.lock().await;
+        let (a, b) = tokio::join!(mgr.server_access(user, "server-1"), async {
+            drop(held);
+            mgr.server_access(user, "server-2").await
+        });
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 1);
+        let (a, a_fresh) = a.expect("listed");
+        let (b, b_fresh) = b.expect("not listed");
+        assert!(a_fresh != b_fresh, "one fetched, the other reused it");
+        match a {
+            ServerAccess::Listed {
+                account_uuid,
+                token,
+            } => {
+                assert_eq!(account_uuid, "acct-uuid");
+                assert_eq!(token.expose(), "viewer-server-token");
+            }
+            _ => panic!("server-1 is listed"),
+        }
+        assert!(matches!(b, ServerAccess::NotListed));
+        mgr.server_access(user, "server-1").await.expect("cached");
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 1);
+        mgr.evict(user);
+        assert!(mgr.server_access(user, "server-1").await.expect("again").1);
+        assert_eq!(fake.resources.load(Ordering::SeqCst), 2);
+
+        // Down: an unavailable answer, nothing recorded on the link.
+        mgr.evict(user);
+        fake.down.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            mgr.server_access(user, "server-1").await,
+            Err(PlexServersError::Unreachable)
+        ));
+        let row = store
+            .get_plex_account(user)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.last_error, None);
+        fake.down.store(false, Ordering::SeqCst);
+
+        // Refused: the link it read records why, and the viewer relinks.
+        mgr.evict(user);
+        fake.rejected.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            mgr.server_access(user, "server-1").await,
+            Err(PlexServersError::Rejected)
+        ));
+        let row = store
+            .get_plex_account(user)
+            .await
+            .expect("get")
+            .expect("row");
+        assert_eq!(row.last_error.as_deref(), Some("token_rejected"));
+        // A new link is read afresh, whatever was remembered for the old one.
+        fake.rejected.store(false, Ordering::SeqCst);
+        linked(&mgr, &store, user).await;
+        let asked = fake.resources.load(Ordering::SeqCst);
+        assert!(matches!(
+            mgr.server_access(user, "server-1")
+                .await
+                .expect("relinked")
+                .0,
+            ServerAccess::Listed { .. }
+        ));
+        assert_eq!(fake.resources.load(Ordering::SeqCst), asked + 1);
+        assert!(prometheus().contains(
+            "plurx_plex_source_requests_total{endpoint=\"tv_resources\",outcome=\"rejected\"}"
+        ));
     }
 
     #[test]

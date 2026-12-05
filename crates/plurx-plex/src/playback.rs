@@ -625,6 +625,7 @@ impl PmsClient {
         if !accept.contains(&status) {
             return Err(match status {
                 401 => PmsError::Unauthorized,
+                403 => PmsError::Forbidden,
                 404 => PmsError::NotFound,
                 s => PmsError::Status(s),
             });

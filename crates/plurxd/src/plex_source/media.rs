@@ -398,7 +398,7 @@ async fn serve(
         SharingHlsResourceKind::Master => playlist(&served.master),
         SharingHlsResourceKind::Index => playlist(served.index.body()),
         SharingHlsResourceKind::MediaSegment => match served.index.segment(&resource) {
-            Some(number) => segment(session, number).await,
+            Some(number) => segment(state, session, number).await,
             None => plain(StatusCode::NOT_FOUND),
         },
         _ => plain(StatusCode::NOT_FOUND),
@@ -406,7 +406,7 @@ async fn serve(
 }
 
 /// One segment the index lists, streamed from Plex as it arrives.
-async fn segment(session: Arc<PlexSession>, number: u32) -> Response {
+async fn segment(state: &AppState, session: Arc<PlexSession>, number: u32) -> Response {
     let body = match session
         .client
         .segment(&session.token, &session.wire, number)
@@ -414,6 +414,9 @@ async fn segment(session: Arc<PlexSession>, number: u32) -> Response {
     {
         Ok(body) => body,
         Err(PmsError::NotFound) => return plain(StatusCode::NOT_FOUND),
+        // The account lost access (T4b): the session ends, and this and
+        // every later resource answers as an ended route, never 401/403.
+        Err(error) if session.access_refused(state, &error) => return plain(StatusCode::NOT_FOUND),
         Err(error) => {
             tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
                 segment = number, %error, "Plex segment failed");

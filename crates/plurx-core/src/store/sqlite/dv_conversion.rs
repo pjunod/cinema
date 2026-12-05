@@ -1827,6 +1827,8 @@ mod tests {
             "ADD COLUMN player_key",
             // v157: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
+            // v158: the Plex session's playing account, dropped with its table.
+            "ADD COLUMN playing_account_uuid",
         ];
 
         assert!(

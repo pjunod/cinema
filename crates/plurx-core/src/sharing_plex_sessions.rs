@@ -119,9 +119,18 @@ impl PlexDelivery {
 /// The `sharing_plex_sessions` row written in the activation transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlexSessionRow {
-    /// Whose token plays, e.g. `admin:7` or `user:9`.
+    /// Whose token plays (T4b): `user:{id}` the importing account's own
+    /// link with the import token, `viewer:{id}` a viewer's own link with
+    /// their own server token, `admin:{id}` the importing administrator's
+    /// link for a viewer Plex does not know.
     pub playing_account: String,
+    /// The user whose own link plays (`user:` and `viewer:`); `None` under
+    /// `admin:`.
     pub playing_user_id: Option<i64>,
+    /// That link's Plex `account_uuid` when it was chosen (v158). Set
+    /// exactly when `playing_user_id` is: renewal and activation require
+    /// the link to still be that account.
+    pub playing_account_uuid: Option<String>,
     pub connection: String,
     pub rating_key: String,
     pub part_key: String,
@@ -144,6 +153,13 @@ impl PlexSessionRow {
         };
         text(&self.playing_account, 128)
             && self.playing_user_id.is_none_or(|id| id > 0)
+            // A playing user always names the account it plays as, and only
+            // a playing user names one.
+            && self.playing_user_id.is_some() == self.playing_account_uuid.is_some()
+            && self
+                .playing_account_uuid
+                .as_deref()
+                .is_none_or(|uuid| text(uuid, 128))
             && text(&self.connection, 512)
             && self.rating_key.len() <= 32
             && !self.rating_key.is_empty()
@@ -265,6 +281,9 @@ pub struct UnsettledPlexSession {
     pub plex_session: Uuid,
     pub playing_account: String,
     pub playing_user_id: Option<i64>,
+    /// The Plex account the row plays as; `None` under `admin:` and on
+    /// rows written before v158.
+    pub playing_account_uuid: Option<String>,
     pub connection: String,
     pub rating_key: String,
     pub part_key: String,

@@ -55,6 +55,7 @@ use crate::playback_control::{ControlRequestV1, EffectiveSelection, VOD_LEASE_TI
 use crate::sharing_client::PeerError;
 use crate::state::{clock_ms, AppState};
 
+use super::account::{PlayingAccount, TokenSource};
 use super::address::{admit, attached_networks, ViewerAddress};
 use super::end::{end_once, EndAttempt, LastPosition, Settlement};
 use super::hls::{normalise_index, PlexIndex};
@@ -149,17 +150,6 @@ pub(crate) fn viewer_address_unverified() -> ApiError {
 fn reader_failure(error: PeerError) -> ApiError {
     match error {
         PeerError::Busy { .. } => capacity(),
-        _ => unavailable(),
-    }
-}
-
-/// A PMS failure during Start. Tokens never reach logs; the incarnation is
-/// the session's log identity, never the viewer's bearer session.
-fn pms_failure(incarnation: Uuid, stage: &'static str, error: &PmsError) -> ApiError {
-    tracing::warn!(target: "plurx::sharing", %incarnation, stage, %error, "Plex playback start failed");
-    match error {
-        PmsError::Status(429 | 503) => capacity(),
-        PmsError::Protocol(_) => unsupported(),
         _ => unavailable(),
     }
 }
@@ -503,7 +493,24 @@ pub(super) async fn launch(
         Kind::Fresh => supersede(state, user_id, &player_key, plex_session).await,
         Kind::Successor { .. } => false,
     };
-    let (members, authority) = if superseded {
+    // The account it plays as (T4b): chosen here, after the claim, so an
+    // exact retry above replayed without asking plex.tv. A successor keeps
+    // its predecessor's account (D3), and never asks.
+    let account = match &kind {
+        Kind::Fresh => {
+            match super::account::confirm(state, &reader, user_id, &part.rating_key).await {
+                Ok(account) => account,
+                Err(error) => {
+                    fail_claim().await;
+                    return Err(error);
+                }
+            }
+        }
+        Kind::Successor { predecessor, .. } => predecessor.account.clone(),
+    };
+    // A viewer's account may have waited on plex.tv: like a supersession,
+    // it proves its authority again before it activates.
+    let (members, authority) = if superseded || account.source == TokenSource::Viewer {
         let proven = async {
             let members = PlexReader::plex_members(state).await.ok()?;
             let authority = state
@@ -526,13 +533,6 @@ pub(super) async fn launch(
     let record = reader.record();
     let owned_server = record.owner_kind == plurx_core::plex_source::PlexOwnerKind::Owned;
     let linked_user_id = record.linked_user_id;
-    // D3: the viewer's own link when the viewer is the linking account,
-    // otherwise the importing administrator's.
-    let (playing_account, playing_user_id) = if user_id == linked_user_id {
-        (format!("user:{linked_user_id}"), Some(linked_user_id))
-    } else {
-        (format!("admin:{linked_user_id}"), None)
-    };
     let now = clock_ms();
     let activation = MediaSessionActivation {
         incarnation_id: incarnation.clone(),
@@ -554,8 +554,9 @@ pub(super) async fn launch(
         expected_desired_revision: None,
     };
     let row = PlexSessionRow {
-        playing_account,
-        playing_user_id,
+        playing_account: account.label(),
+        playing_user_id: account.playing_user_id(),
+        playing_account_uuid: account.account_uuid.clone(),
         connection: reader.target().base_url.clone(),
         rating_key: part.rating_key.clone(),
         part_key: part.part_key.clone(),
@@ -613,7 +614,11 @@ pub(super) async fn launch(
         intent,
         viewer,
         client,
-        token: reader.token().clone(),
+        token: account.token.clone(),
+        // D2 reads the owner's `/status/sessions`: the import's token is the
+        // owner's on an owned server, whichever account plays (F18).
+        owner_token: owned_server.then(|| reader.token().clone()),
+        account,
         wire,
         rating_key: part.rating_key.clone(),
         live: Mutex::new(Live {
@@ -740,7 +745,13 @@ pub(crate) struct PlexSession {
     intent: PlexSessionIntent,
     pub(crate) viewer: ViewerAddress,
     pub(crate) client: Arc<PmsClient>,
+    /// The playing account's token: every call of the session's own
+    /// transcode (decision, start, index, segments, timeline, stop).
     pub(crate) token: PlexToken,
+    /// The owner's token on an owned server, for the D2 check only.
+    owner_token: Option<PlexToken>,
+    /// The account the session plays as (T4b); a successor keeps it.
+    pub(crate) account: PlayingAccount,
     pub(crate) wire: SessionWire,
     rating_key: String,
     live: Mutex<Live>,
@@ -815,7 +826,7 @@ impl PlexSession {
                 return Err(error);
             }
             Err(error) => {
-                let answer = pms_failure(self.incarnation, "decision", &error);
+                let answer = self.start_failure(state, "decision", &error);
                 self.abandon(state);
                 return Err(answer);
             }
@@ -828,12 +839,12 @@ impl PlexSession {
             self.client
                 .start_master(&self.token, &self.wire, &proposal.params)
                 .await
-                .map_err(|e| pms_failure(self.incarnation, "start", &e))?;
+                .map_err(|e| self.start_failure(state, "start", &e))?;
             let raw = self
                 .client
                 .session_index(&self.token, &self.wire)
                 .await
-                .map_err(|e| pms_failure(self.incarnation, "index", &e))?;
+                .map_err(|e| self.start_failure(state, "index", &e))?;
             normalise_index(&raw).map_err(|error| {
                 tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation,
                     %error, "Plex playback start failed");
@@ -982,6 +993,42 @@ impl PlexSession {
         // The stored answer is canonical JSON, as the store requires.
         let value = serde_json::to_value(&projected).ok()?;
         Some((serde_json::to_string(&value).ok()?, projected))
+    }
+
+    /// A PMS failure during Start. Tokens never reach logs; the incarnation
+    /// is the session's log identity, never the viewer's bearer session.
+    /// Only a 401 is a rejected token (T4b): it forgets a viewer's token and
+    /// answers the account's own code; a 403 refuses access, not the sign-in.
+    fn start_failure(&self, state: &AppState, stage: &'static str, error: &PmsError) -> ApiError {
+        tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation, stage,
+            %error, "Plex playback start failed");
+        match error {
+            PmsError::Unauthorized => {
+                self.account.rejected(state);
+                self.account.rejected_answer()
+            }
+            PmsError::Status(429 | 503) => capacity(),
+            PmsError::Protocol(_) => unsupported(),
+            _ => unavailable(),
+        }
+    }
+
+    /// Plex refused the playing token mid-session (T4b): a 401 rejected it,
+    /// a 403 refused this session access. Either ends the session
+    /// (`revoked`); only a 401 forgets a viewer's token. Later requests
+    /// answer as an ended route, never 401/403 (A-C7792419); the client
+    /// reopens, and its fresh decision answers the typed code.
+    pub(crate) fn access_refused(&self, state: &AppState, error: &PmsError) -> bool {
+        if !matches!(error, PmsError::Unauthorized | PmsError::Forbidden) {
+            return false;
+        }
+        tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation, %error,
+            reason = "plex_access_refused", "Plex refused the session's account; ending it");
+        if matches!(error, PmsError::Unauthorized) {
+            self.account.rejected(state);
+        }
+        self.request_end("revoked");
+        true
     }
 
     /// A refused decision: Plex holds no transcode. The route ends, Plex is
@@ -1376,20 +1423,23 @@ impl PlexSession {
     }
 
     /// The viewer's progress on Plex's timeline, which keeps the transcode
-    /// alive (F11). A failed report changes nothing.
-    async fn report(&self) {
-        self.report_at(Instant::now()).await;
+    /// alive (F11). A failed report changes nothing, unless Plex refused the
+    /// account (T4b), which ends the session.
+    async fn report(&self, state: &AppState) {
+        if let Err(error) = self.report_at(Instant::now()).await {
+            self.access_refused(state, &error);
+        }
     }
 
     /// The timeline report as of `now` (playback §6 "T4a").
-    pub(crate) async fn report_at(&self, now: Instant) {
+    pub(crate) async fn report_at(&self, now: Instant) -> Result<(), PmsError> {
         let Some(served) = self.served() else {
-            return;
+            return Ok(());
         };
         // No position known (nothing fetched yet, or an uncommitted
         // successor whose predecessor is gone): nothing is reported.
         let Some((state, position)) = self.plex_position(now) else {
-            return;
+            return Ok(());
         };
         if let Err(error) = self
             .client
@@ -1405,7 +1455,9 @@ impl PlexSession {
         {
             tracing::debug!(target: "plurx::sharing", incarnation = %self.incarnation, %error,
                 "Plex timeline report failed");
+            return Err(error);
         }
+        Ok(())
     }
 
     /// D2 on an owned server: a forwarded viewer that Plex classified `lan`
@@ -1413,7 +1465,7 @@ impl PlexSession {
     async fn classified_local(&self) -> Option<bool> {
         let location = self
             .client
-            .session_location(&self.token, &self.wire)
+            .session_location(self.owner_token.as_ref()?, &self.wire)
             .await
             .ok()??;
         Some(location.location.as_deref() == Some("lan"))
@@ -1625,7 +1677,7 @@ async fn run(state: AppState, session: Arc<PlexSession>) {
         if session.tick(&state, Instant::now()).await.is_err() {
             break;
         }
-        session.report().await;
+        session.report(&state).await;
         if check_d2 && d2_attempts < D2_ATTEMPTS {
             d2_attempts += 1;
             match session.classified_local().await {
@@ -1735,7 +1787,11 @@ impl PlexSessions {
             .any(|s| s.incarnation == incarnation)
     }
 
-    fn end_where(&self, reason: &'static str, which: impl Fn(&PlexSession) -> bool) {
+    fn end_where(
+        &self,
+        reason: &'static str,
+        which: impl Fn(&PlexSession) -> bool,
+    ) -> Vec<Arc<PlexSession>> {
         let ending: Vec<_> = self
             .sessions
             .lock()
@@ -1744,28 +1800,65 @@ impl PlexSessions {
             .filter(|s| which(s))
             .cloned()
             .collect();
-        for session in ending {
+        for session in &ending {
             session.request_end(reason);
         }
+        ending
     }
 
-    /// Unlink or user delete: the user's own playback, and every playback
-    /// of the imports their link made.
-    pub(crate) fn end_for_user(&self, user_id: i64) {
-        self.end_where("revoked", |s| {
-            s.user_id() == user_id || s.linked_user_id == user_id
-        });
+    /// End the sessions `which` names and wait until each has settled (its
+    /// stop sent with its own token), at most `limit` in all.
+    async fn end_and_wait(&self, which: impl Fn(&PlexSession) -> bool, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut settled = true;
+        for session in self.end_where("revoked", which) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !session.settled_within(left).await {
+                tracing::warn!(target: "plurx::sharing", incarnation = %session.incarnation,
+                    "Plex session not settled before its account was signed out");
+                settled = false;
+            }
+        }
+        settled
+    }
+
+    /// Unlink (T4b, amendment 4): playback under the user's own link (as
+    /// the importer or as a viewer), and every playback of the imports
+    /// their link made, ends and is waited for before the account is signed
+    /// out. The user's playback under another administrator's account
+    /// plays on. Other nodes' sessions end at their next renewal, which the
+    /// link's removal refuses.
+    pub(crate) async fn end_for_unlink(&self, user_id: i64, limit: Duration) -> bool {
+        self.end_and_wait(
+            |s| s.account.own_of(user_id) || s.linked_user_id == user_id,
+            limit,
+        )
+        .await
+    }
+
+    /// User delete: every playback of the user, and of the imports their
+    /// link made.
+    pub(crate) async fn end_for_deleted_user(&self, user_id: i64, limit: Duration) -> bool {
+        self.end_and_wait(
+            |s| s.user_id() == user_id || s.linked_user_id == user_id,
+            limit,
+        )
+        .await
     }
 
     /// Import disable.
     pub(crate) fn end_for_import(&self, import_id: Uuid) {
-        self.end_where("revoked", |s| s.import_id == import_id);
+        let _ = self.end_where("revoked", |s| s.import_id == import_id);
     }
+
+    /// How long an unlink or a user delete waits for the sessions it ends
+    /// to settle before the account is signed out (amendment 4).
+    pub(crate) const END_WAIT: Duration = Duration::from_secs(10);
 
     /// An assignment change: every playback of `import_id` whose viewer is
     /// no longer assigned its library.
     pub(crate) fn end_unassigned(&self, import_id: Uuid, assignments: &[Assignment]) {
-        self.end_where("revoked", |s| {
+        let _ = self.end_where("revoked", |s| {
             s.import_id == import_id
                 && !assignments.iter().any(|a| {
                     a.user_id == s.user_id() && a.library_id == s.intent.recipe.reference.library_id

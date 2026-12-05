@@ -61,7 +61,7 @@ pub(super) fn plex_authority_predicate() -> String {
 
 /// Exact `starting` row for the row JSON parameter `r`.
 fn exact_row(r: &str) -> String {
-    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.player_key=json_extract({r},'$.player_key') AND p.predecessor IS json_extract({r},'$.predecessor') AND p.state='starting' AND p.end_settled IS NULL")
+    format!("p.import_id=json_extract({r},'$.import_id') AND p.plex_session=json_extract({r},'$.plex_session') AND p.playing_account=json_extract({r},'$.playing_account') AND p.playing_user_id IS json_extract({r},'$.playing_user_id') AND p.playing_account_uuid IS json_extract({r},'$.playing_account_uuid') AND (p.playing_user_id IS NULL OR p.playing_account_uuid IS NOT NULL) AND p.connection=json_extract({r},'$.connection') AND p.rating_key=json_extract({r},'$.rating_key') AND p.part_key=json_extract({r},'$.part_key') AND p.delivery=json_extract({r},'$.delivery') AND p.viewer_address IS json_extract({r},'$.viewer_address') AND p.player_key=json_extract({r},'$.player_key') AND p.predecessor IS json_extract({r},'$.predecessor') AND p.state='starting' AND p.end_settled IS NULL")
 }
 
 /// The import's transcode budget (playback §5.1). Parameters: $2 user,
@@ -69,20 +69,29 @@ fn exact_row(r: &str) -> String {
 ///
 /// An ordinary Start is admitted while fewer than 2 other rows of the import
 /// are unsettled. A successor names its predecessor P: P must be the same
-/// import's, user's and player's live session, and no other unsettled row
+/// import's, user's and player's live session playing as the same account
+/// (T4b: a successor keeps its predecessor's), and no other unsettled row
 /// may name P. It is admitted while fewer than 2 rows other than P are
 /// unsettled and the import stays at or below 3 with it, so two players
 /// switching at once can never reach 4.
 fn plex_budget() -> String {
     let unsettled = "SELECT count(*) FROM sharing_plex_sessions p WHERE p.import_id=json_extract($3,'$.import_id') AND p.state<>'ended' AND p.incarnation_id<>$6";
-    format!("CASE WHEN json_extract($9,'$.predecessor') IS NULL THEN ({unsettled})<{PLEX_SESSION_BUDGET} ELSE json_extract($9,'$.predecessor')<>$6 AND EXISTS(SELECT 1 FROM sharing_plex_sessions q JOIN media_sessions s ON s.incarnation_id=q.incarnation_id WHERE q.incarnation_id=json_extract($9,'$.predecessor') AND q.import_id=json_extract($3,'$.import_id') AND q.player_key=json_extract($9,'$.player_key') AND q.state='active' AND s.user_id=$2 AND s.state='active') AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions q WHERE q.predecessor=json_extract($9,'$.predecessor') AND q.state<>'ended' AND q.incarnation_id<>$6) AND ({unsettled} AND p.incarnation_id<>json_extract($9,'$.predecessor'))<{PLEX_SESSION_BUDGET} AND ({unsettled})<{PLEX_SUCCESSOR_CEILING} END")
+    format!("CASE WHEN json_extract($9,'$.predecessor') IS NULL THEN ({unsettled})<{PLEX_SESSION_BUDGET} ELSE json_extract($9,'$.predecessor')<>$6 AND EXISTS(SELECT 1 FROM sharing_plex_sessions q JOIN media_sessions s ON s.incarnation_id=q.incarnation_id WHERE q.incarnation_id=json_extract($9,'$.predecessor') AND q.import_id=json_extract($3,'$.import_id') AND q.player_key=json_extract($9,'$.player_key') AND q.playing_account=json_extract($9,'$.playing_account') AND q.playing_account_uuid IS json_extract($9,'$.playing_account_uuid') AND q.state='active' AND s.user_id=$2 AND s.state='active') AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions q WHERE q.predecessor=json_extract($9,'$.predecessor') AND q.state<>'ended' AND q.incarnation_id<>$6) AND ({unsettled} AND p.incarnation_id<>json_extract($9,'$.predecessor'))<{PLEX_SESSION_BUDGET} AND ({unsettled})<{PLEX_SUCCESSOR_CEILING} END")
 }
 
 /// Activation guard. Parameters: $1-$5 authority, $6 incarnation, $7 recipe,
 /// $8 session, $9 row JSON; `floor` may use $10-$12.
 pub(super) fn plex_activation_predicate(floor: &str) -> String {
     let exact = exact_row("$9");
-    format!("{} AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND NOT (s.user_id=$2 AND s.recipe_json=$7 AND s.session_id=$8 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=s.incarnation_id AND {exact}))) AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE (p.incarnation_id=$6 OR p.plex_session=$6) AND NOT (p.incarnation_id=$6 AND {exact} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6))) AND ({}) AND ({floor})", plex_authority_predicate(), plex_budget())
+    format!("{} AND {} AND NOT EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6 AND NOT (s.user_id=$2 AND s.recipe_json=$7 AND s.session_id=$8 AND s.state='active' AND s.publication_ready_at_ms=9223372036854775807 AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=s.incarnation_id AND {exact}))) AND NOT EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE (p.incarnation_id=$6 OR p.plex_session=$6) AND NOT (p.incarnation_id=$6 AND {exact} AND EXISTS(SELECT 1 FROM media_sessions s WHERE s.incarnation_id=$6))) AND ({}) AND ({floor})", plex_authority_predicate(), playing_link("json_extract($9,'$.playing_user_id')", "json_extract($9,'$.playing_account_uuid')"), plex_budget())
+}
+
+/// A session that plays under a user's own link (T4b) needs that link to
+/// still be the account it chose: an unlink, a user delete or a re-link to
+/// another Plex account refuses activation and every renewal, on any node
+/// (PF-23). `admin:` rows play under the import's link and pass.
+fn playing_link(user: &str, uuid: &str) -> String {
+    format!("({user} IS NULL OR EXISTS(SELECT 1 FROM plex_accounts a WHERE a.user_id={user} AND a.account_uuid={uuid}))")
 }
 
 /// The live blocked route and its pointer. Parameters: $1 incarnation,
@@ -209,6 +218,7 @@ pub(crate) fn plex_activation_statements(
         "plex_session": recipe.plex_session,
         "playing_account": row.playing_account,
         "playing_user_id": row.playing_user_id,
+        "playing_account_uuid": row.playing_account_uuid,
         "connection": row.connection,
         "rating_key": row.rating_key,
         "part_key": row.part_key,
@@ -241,7 +251,7 @@ pub(crate) fn plex_activation_statements(
     Ok(Some(PlexActivationStatements {
         guard,
         binding: vec![
-            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,connection,rating_key,part_key,delivery,viewer_address,player_key,predecessor,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),json_extract($2,'$.player_key'),json_extract($2,'$.predecessor'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
+            (format!("INSERT INTO sharing_plex_sessions(incarnation_id,import_id,plex_session,playing_account,playing_user_id,playing_account_uuid,connection,rating_key,part_key,delivery,viewer_address,player_key,predecessor,state,end_settled,created_at_ms,updated_at_ms) SELECT $1,json_extract($2,'$.import_id'),json_extract($2,'$.plex_session'),json_extract($2,'$.playing_account'),json_extract($2,'$.playing_user_id'),json_extract($2,'$.playing_account_uuid'),json_extract($2,'$.connection'),json_extract($2,'$.rating_key'),json_extract($2,'$.part_key'),json_extract($2,'$.delivery'),json_extract($2,'$.viewer_address'),json_extract($2,'$.player_key'),json_extract($2,'$.predecessor'),'starting',NULL,$6,$6 WHERE {ROUTE} ON CONFLICT DO NOTHING"), insert_values),
             assert_statement(
                 &format!("EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$1 AND {}) AND {ROUTE}", exact_row("$2")),
                 binding_values,
@@ -580,7 +590,7 @@ impl<T: Backend> PlexSessionStore for T {
             return Ok(PlexSessionWrite::Unsupported);
         };
         // The lease never moves backwards; the job lease is the exact fence.
-        let pre = format!("{} AND EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9 AND s.lease_expires_at_ms<=$10 AND j.owner_node_id=$7 AND j.fence=$8 AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision<9223372036854775807) AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$6 AND p.import_id=json_extract($3,'$.import_id') AND p.state='active') AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$12) AND $10>$9 AND ({floor})", plex_authority_predicate());
+        let pre = format!("{} AND EXISTS(SELECT 1 FROM media_sessions s JOIN job_leases j ON j.resource='session:'||s.incarnation_id WHERE s.incarnation_id=$6 AND s.user_id=$2 AND s.recipe_json=$11 AND s.owner_node_id=$7 AND s.owner_epoch=$8 AND s.state='active' AND s.lease_expires_at_ms>$9 AND s.lease_expires_at_ms<=$10 AND j.owner_node_id=$7 AND j.fence=$8 AND j.expires_at_ms=s.lease_expires_at_ms AND j.revision<9223372036854775807) AND EXISTS(SELECT 1 FROM sharing_plex_sessions p WHERE p.incarnation_id=$6 AND p.import_id=json_extract($3,'$.import_id') AND p.state='active' AND {}) AND NOT EXISTS(SELECT 1 FROM settings WHERE key=$12) AND $10>$9 AND ({floor})", plex_authority_predicate(), playing_link("p.playing_user_id", "p.playing_account_uuid"));
         let lease = renewal.lease_expires_at_ms;
         let exact = || -> Vec<Value> {
             vec![
@@ -783,7 +793,7 @@ impl<T: Backend> PlexSessionStore for T {
 }
 
 /// Unsettled rows with their route owner; callers add the filter.
-const UNSETTLED_ROWS: &str = "SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'player_key',p.player_key,'predecessor',p.predecessor,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id";
+const UNSETTLED_ROWS: &str = "SELECT json_object('incarnation_id',p.incarnation_id,'import_id',p.import_id,'plex_session',p.plex_session,'playing_account',p.playing_account,'playing_user_id',p.playing_user_id,'playing_account_uuid',p.playing_account_uuid,'connection',p.connection,'rating_key',p.rating_key,'part_key',p.part_key,'delivery',p.delivery,'viewer_address',p.viewer_address,'player_key',p.player_key,'predecessor',p.predecessor,'state',p.state,'created_at_ms',p.created_at_ms,'updated_at_ms',p.updated_at_ms,'owner_node_id',s.owner_node_id,'owner_epoch',s.owner_epoch,'lease_expires_at_ms',s.lease_expires_at_ms) AS payload FROM sharing_plex_sessions p LEFT JOIN media_sessions s ON s.incarnation_id=p.incarnation_id";
 
 fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreError> {
     #[derive(Deserialize)]
@@ -794,6 +804,7 @@ fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreErr
         plex_session: Uuid,
         playing_account: String,
         playing_user_id: Option<i64>,
+        playing_account_uuid: Option<String>,
         connection: String,
         rating_key: String,
         part_key: String,
@@ -817,6 +828,7 @@ fn unsettled_rows(rows: &[String]) -> Result<Vec<UnsettledPlexSession>, StoreErr
                 plex_session: row.plex_session,
                 playing_account: row.playing_account,
                 playing_user_id: row.playing_user_id,
+                playing_account_uuid: row.playing_account_uuid,
                 connection: row.connection,
                 rating_key: row.rating_key,
                 part_key: row.part_key,
@@ -922,6 +934,7 @@ mod tests {
         PlexSessionRow {
             playing_account: "admin:1".into(),
             playing_user_id: None,
+            playing_account_uuid: None,
             connection: "https://10-0-0-2.example.plex.direct:32400".into(),
             rating_key: "42".into(),
             part_key: "/library/parts/7/1/file.mkv".into(),
@@ -1281,6 +1294,170 @@ mod tests {
         assert!(!start("c2", 'c', None).await.1);
         publish(&a2).await;
         assert!(!start("a4", 'a', Some(session(&a2))).await.1);
+    }
+
+    /// T4b: a session that plays under a user's own link activates and
+    /// renews only while that link is still the account it chose. An
+    /// unlink, a re-link to another Plex account, or a legacy row that
+    /// names no account (written before v158) refuses the renewal, so the
+    /// session ends on whichever node owns it. A successor keeps its
+    /// predecessor's account: another account is not its budget slot.
+    #[tokio::test]
+    async fn a_session_under_a_users_own_link_lives_only_while_that_link_does() {
+        let _clock = super::super::sharing::LogicalClock::install();
+        let f = fixture().await;
+        f.store
+            .sharing_txn(vec![(
+                "INSERT INTO plex_accounts(user_id,account_uuid,username,token,linked_at_ms,last_checked_at_ms) VALUES($1,'acct','plex-viewer','sealed elsewhere',1,1)".into(),
+                vec![f.user_id.into()],
+            )])
+            .await
+            .expect("link");
+        let own = |uuid: Option<&str>| PlexSessionRow {
+            playing_account: format!("viewer:{}", f.user_id),
+            playing_user_id: Some(f.user_id),
+            playing_account_uuid: uuid.map(str::to_owned),
+            ..row()
+        };
+        // A playing user always names its account, and only a playing user.
+        assert!(!own(None).valid());
+        assert!(!PlexSessionRow {
+            playing_account_uuid: Some("acct".into()),
+            ..row()
+        }
+        .valid());
+        let prepare = || async {
+            f.store
+                .prepare_plex_session_authority(intent(&f))
+                .await
+                .expect("prepare")
+                .expect("authorized")
+        };
+        let again = |authority: &PlexSessionWriteAuthority| {
+            let intent = authority.intent.clone();
+            let f = &f;
+            async move {
+                f.store
+                    .prepare_plex_session_authority(intent)
+                    .await
+                    .expect("prepare")
+                    .expect("authorized")
+            }
+        };
+        // Another account than the link's is never activated.
+        let authority = prepare().await;
+        let activation_a = activation(&f, &authority, "own-other").await;
+        assert!(f
+            .store
+            .activate_plex_media_session(&authority, &activation_a, &own(Some("other")), None)
+            .await
+            .expect("activation")
+            .is_none());
+        let authority = prepare().await;
+        let activation_b = activation(&f, &authority, "own").await;
+        assert!(f
+            .store
+            .activate_plex_media_session(&authority, &activation_b, &own(Some("acct")), None)
+            .await
+            .expect("activation")
+            .is_some());
+        let current = again(&authority).await;
+        assert_eq!(
+            f.store
+                .activate_plex_session(
+                    &current,
+                    &owner(&current, 1),
+                    PlexDelivery::Transcode,
+                    r#"{"session":"own"}"#,
+                    None
+                )
+                .await
+                .expect("publish"),
+            PlexSessionWrite::Written
+        );
+        let renew = |authority: &PlexSessionWriteAuthority| {
+            let owner = owner(authority, 1);
+            PlexSessionRenewal {
+                lease_expires_at_ms: owner.now_ms + 30_000,
+                owner,
+            }
+        };
+        let renewed = |sql: &'static str| {
+            let f = &f;
+            let authority = authority.clone();
+            async move {
+                f.store
+                    .sharing_txn(vec![(sql.into(), vec![])])
+                    .await
+                    .expect("change");
+                let current = again(&authority).await;
+                f.store
+                    .renew_plex_session(&current, &renew(&current), None)
+                    .await
+                    .expect("renew")
+            }
+        };
+        assert_eq!(
+            renewed("UPDATE plex_accounts SET account_uuid=account_uuid WHERE 0").await,
+            PlexSessionWrite::Written
+        );
+        // A legacy row that names no account fails its renewal.
+        assert_eq!(
+            renewed("UPDATE sharing_plex_sessions SET playing_account_uuid=NULL").await,
+            PlexSessionWrite::Refused
+        );
+        assert_eq!(
+            renewed("UPDATE sharing_plex_sessions SET playing_account_uuid='acct'").await,
+            PlexSessionWrite::Written
+        );
+        // A re-link to another Plex account is not the account it chose.
+        assert_eq!(
+            renewed("UPDATE plex_accounts SET account_uuid='acct-2'").await,
+            PlexSessionWrite::Refused
+        );
+        assert_eq!(
+            renewed("UPDATE plex_accounts SET account_uuid='acct'").await,
+            PlexSessionWrite::Written
+        );
+
+        // A successor names the same account as its predecessor, or none.
+        let predecessor = authority.intent.recipe.plex_session;
+        for (playback, row, admitted) in [
+            (
+                "successor-admin",
+                PlexSessionRow {
+                    predecessor: Some(predecessor),
+                    ..row()
+                },
+                false,
+            ),
+            (
+                "successor-own",
+                PlexSessionRow {
+                    predecessor: Some(predecessor),
+                    ..own(Some("acct"))
+                },
+                true,
+            ),
+        ] {
+            let authority = prepare().await;
+            let activation = activation(&f, &authority, playback).await;
+            assert_eq!(
+                f.store
+                    .activate_plex_media_session(&authority, &activation, &row, None)
+                    .await
+                    .expect("successor activation")
+                    .is_some(),
+                admitted,
+                "{playback}"
+            );
+        }
+
+        // Unlinked: the next renewal is refused.
+        assert_eq!(
+            renewed("DELETE FROM plex_accounts").await,
+            PlexSessionWrite::Refused
+        );
     }
 
     #[tokio::test]
@@ -1827,7 +2004,7 @@ mod goldens {
         );
         assert_eq!(
             digest(&super::plex_activation_predicate("1")),
-            "e5d9353f7f85ed52e484699fc352020db7fb74145581daaec9537d2780be2023",
+            "ead89feca958b5a032ac310902db1261ad6625f215f9a27fbf37a35730e21010",
             "Plex activation guard changed; review it, then pin the new digest"
         );
         assert_eq!(

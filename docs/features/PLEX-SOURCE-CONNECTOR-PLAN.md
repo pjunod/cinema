@@ -257,6 +257,19 @@ scrubbed recorded fixtures from T0, and any shape change is a typed
   actor's memory for that session. They are never stored; an owner that
   takes over a session re-fetches them, and settles the End by expiry if it
   cannot.
+  *Amended (T4b, review amendment 8):* the manager also keeps each viewer's
+  plex.tv resources answer **in memory** for 60 s (an unreachable plex.tv
+  for 8 s), keyed by user and sealed link, one request per user at a time,
+  each bounded at 5 s and counted in `plurx_plex_source_requests_total`
+  (`endpoint="tv_resources"`); it bridges the decision to the Start and is
+  evicted on unlink, user delete and a PMS 401 under that viewer's token.
+  The token in it is the same never-stored server token. The sweep and a
+  superseding Start's End may use a viewer's token for that **viewer's own**
+  session only: the row records the Plex account it played as
+  (`playing_account_uuid`, v158), and a token is fetched for it only while
+  the viewer's current link is still that account; otherwise no stop is
+  sent and the row settles `expired`. This is still the viewer's own
+  playback, so the "own requests only" rule below holds.
 - Only the linking user's own requests can cause their account token to be
   used: their own link status, and playback they start themselves. No admin
   route reads or uses another user's Plex account; the admin's server list

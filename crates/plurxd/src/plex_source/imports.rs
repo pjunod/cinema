@@ -175,7 +175,7 @@ async fn observe(
     let client = PmsClient::new(&info, &target, Duration::from_secs(8))
         .map_err(|_| PlexImportError::Unreachable)?;
     let sections = client.sections(&token).await.map_err(|error| match error {
-        PmsError::Unauthorized => PlexImportError::Rejected,
+        PmsError::Unauthorized | PmsError::Forbidden => PlexImportError::Rejected,
         _ => PlexImportError::Unreachable,
     })?;
     let observed: BTreeMap<String, String> = sections
