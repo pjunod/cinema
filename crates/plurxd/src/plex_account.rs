@@ -181,6 +181,8 @@ pub struct PlexAccountManager {
     /// own lock, held across the fetch: one plex.tv request per user at a
     /// time, and the others wait for its answer.
     resources: std::sync::Mutex<HashMap<i64, Arc<Mutex<Option<CachedResources>>>>>,
+    /// How long one resources request may take ([`RESOURCES_TIMEOUT`]).
+    resources_timeout: Duration,
 }
 
 fn now_ms() -> i64 {
@@ -211,7 +213,16 @@ impl PlexAccountManager {
             poll_every: POLL_EVERY,
             start_spacing: LINK_START_SPACING,
             resources: std::sync::Mutex::new(HashMap::new()),
+            resources_timeout: RESOURCES_TIMEOUT,
         }
+    }
+
+    /// A slower plex.tv than production tolerates, so a test can make a
+    /// Start wait past the store's authority window without a timeout.
+    #[cfg(test)]
+    pub(crate) fn with_resources_timeout(mut self, timeout: Duration) -> Self {
+        self.resources_timeout = timeout;
+        self
     }
 
     #[cfg(test)]
@@ -390,7 +401,8 @@ impl PlexAccountManager {
     /// commit on, on every node. Returns the removed link: the caller ends
     /// the sessions it played, then signs this server out with it
     /// ([`PlexAccountManager::sign_out`]), so each stop still held a token
-    /// Plex accepted.
+    /// Plex accepted. `None` when there was no link, or when a concurrent
+    /// re-link replaced it first (that link stays, and nothing is ended).
     pub async fn unlink(&self, user_id: i64) -> Result<Option<PlexAccountLink>, PlexLinkError> {
         self.attempts.lock().await.remove(&user_id);
         self.evict(user_id);
@@ -407,6 +419,11 @@ impl PlexAccountManager {
             .delete_plex_account_if_current(user_id, &link.token)
             .await
             .map_err(|_| PlexLinkError::Store)?;
+        // Again after the delete: a Start between the first eviction and
+        // the delete could have cached the removed link's server token.
+        // (The cache is keyed by the sealed link, so a later re-link never
+        // reuses it either way.)
+        self.evict(user_id);
         Ok(removed.then_some(link))
     }
 
@@ -549,7 +566,7 @@ impl PlexAccountManager {
                 .client()
                 .await
                 .map_err(|_| CachedFailure::Unreachable)?;
-            match tokio::time::timeout(RESOURCES_TIMEOUT, client.servers(&token)).await {
+            match tokio::time::timeout(self.resources_timeout, client.servers(&token)).await {
                 Ok(Ok(servers)) => Ok(servers),
                 Ok(Err(TvError::Unauthorized)) => Err(CachedFailure::Rejected),
                 Ok(Err(error)) => {

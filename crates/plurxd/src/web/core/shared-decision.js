@@ -35,7 +35,7 @@ const SHARED_DECISION=(()=>{
       sharing_plex_viewer_relink_required:"Plex no longer accepts your linked Plex account. Link it again in Settings to play from this Plex server.",
       sharing_plex_viewer_not_permitted:"Your Plex account cannot play this title from this Plex server.",
       sharing_plex_viewer_token_rejected:"This Plex server refused your Plex account. Try again later, or ask the server's owner to check your access.",
-      sharing_plex_token_rejected:"This Plex server refused Cinema's sign-in. An administrator needs to refresh the Plex import in Settings.",
+      sharing_plex_token_rejected:"Cinema's sign-in to this Plex server is no longer valid. An administrator needs to refresh the Plex import in Settings.",
       sharing_plex_account_unavailable:"Plex could not confirm your linked Plex account right now. Try again shortly.",
       // The sharing host's own refusal of the title, relayed by this server.
       copy_range_input_limit:"This file's video is too large for the sharing host to stream as it is. Convert it to play.",

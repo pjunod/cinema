@@ -40,6 +40,8 @@ struct Tv {
     resources: Arc<AtomicUsize>,
     signouts: Arc<Mutex<Vec<Vec<String>>>>,
     pms: Pms,
+    /// How long `resources` takes to answer.
+    delay: Arc<Mutex<Duration>>,
 }
 
 impl Tv {
@@ -58,6 +60,8 @@ async fn tv_serve(tv: Tv) -> String {
             "/api/v2/resources",
             get(|State(tv): State<Tv>, h: HeaderMap| async move {
                 tv.resources.fetch_add(1, Ordering::SeqCst);
+                let delay = *tv.delay.lock().expect("delay");
+                tokio::time::sleep(delay).await;
                 let own = h.get("x-plex-token").is_some_and(|v| v == "account-token");
                 match *tv.mode.lock().expect("mode") {
                     Mode::Rejected => StatusCode::UNAUTHORIZED.into_response(),
@@ -157,13 +161,19 @@ async fn viewers(h: &mut Harness) -> Accounts {
         resources: Arc::default(),
         signouts: Arc::default(),
         pms: h.pms.clone(),
+        delay: Arc::default(),
     };
     let base = tv_serve(tv.clone()).await;
-    h.receiver.state.plex_accounts = Arc::new(PlexAccountManager::new(
-        Arc::clone(&state.store),
-        Arc::clone(&state.sharing.key),
-        base,
-    ));
+    h.receiver.state.plex_accounts = Arc::new(
+        PlexAccountManager::new(
+            Arc::clone(&state.store),
+            Arc::clone(&state.sharing.key),
+            base,
+        )
+        // A slow plex.tv is answered, not timed out (see the authority
+        // window test).
+        .with_resources_timeout(END_BOUND),
+    );
     Accounts {
         tv,
         admin: admin.id,
@@ -408,6 +418,139 @@ async fn a_hidden_item_and_a_rejected_viewer_token_refuse_finally() {
     );
     assert!(h.pms.asked("/video/:/transcode/").is_empty());
     assert_eq!(h.unsettled().await, 0);
+}
+
+/// Choosing the account can wait on plex.tv longer than the store accepts
+/// an authority observation (5 s): every fresh Start proves its authority
+/// again, so a viewer plex.tv answers slowly about still starts, here under
+/// the administrator's account.
+#[tokio::test]
+async fn a_slow_plex_tv_answer_still_starts_under_the_administrator() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    a.tv.set(Mode::NotListed);
+    *a.tv.delay.lock().expect("delay") = Duration::from_millis(6_000);
+    let (session, held) = play(&h, "tv-slow").await;
+    assert_eq!(held.account.source, TokenSource::Admin);
+    assert_eq!(a.tv.asked(), 1);
+    assert_eq!(
+        h.release(&format!("/api/v1/hls/{session}")).await,
+        StatusCode::NO_CONTENT
+    );
+    h.settled().await;
+}
+
+/// The import's token plays only while the account that imported the
+/// server is linked: without it, neither that account itself nor a viewer
+/// who would play as the administrator starts. Permanent, so 409, not 503.
+#[tokio::test]
+async fn without_the_importers_link_nobody_starts_under_the_import() {
+    // A bystander's link keeps the Plex switch on throughout.
+    let bystander = |h: &Harness| {
+        let state = h.state().clone();
+        async move {
+            let user = state
+                .store
+                .create_user("plex-bystander", "fixture-hash", false)
+                .await
+                .expect("bystander");
+            state
+                .store
+                .put_plex_account(&link(&state, user.id, "bystander", "bystander-token"))
+                .await
+                .expect("bystander link");
+        }
+    };
+    // The importing account itself, unlinked.
+    let h = harness().await;
+    bystander(&h).await;
+    h.state()
+        .store
+        .delete_plex_account(h.viewer)
+        .await
+        .expect("importer unlinks");
+    let (status, _, code) = super::decision::decide(&h, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_token_rejected"));
+    let (status, _, code) = h.start(VIEWER, &start_request("importer-unlinked")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_token_rejected"));
+    assert!(h.pms.asked("/video/:/transcode/").is_empty());
+    assert_eq!(h.unsettled().await, 0);
+
+    // A viewer who would play as the administrator, after the
+    // administrator who imported the server unlinked.
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    a.tv.set(Mode::NotListed);
+    h.state()
+        .store
+        .delete_plex_account(a.admin)
+        .await
+        .expect("administrator unlinks");
+    let (status, _, code) = super::decision::decide(&h, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_token_rejected"));
+    let (status, _, code) = h.start(VIEWER, &start_request("admin-unlinked")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_token_rejected"));
+    assert!(h.pms.asked("/video/:/transcode/").is_empty());
+    assert_eq!(h.unsettled().await, 0);
+}
+
+/// A 403 at the Start's own Plex decision under the viewer's account is
+/// their share refusing the title, final like a hidden item; under the
+/// administrator's account it stays the transient refusal it was.
+#[tokio::test]
+async fn a_start_plex_refuses_under_the_viewers_account_is_not_permitted() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    h.pms.refused_at.lock().expect("refused at").push((
+        DECISION,
+        VIEWER_TOKEN.into(),
+        StatusCode::FORBIDDEN,
+    ));
+    let (status, _, code) = h.start(VIEWER, &start_request("tv-forbidden")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_viewer_not_permitted"));
+    // The refused Start ended its session (stop sent, row settled).
+    h.settled().await;
+    assert_eq!(h.unsettled().await, 0);
+
+    a.tv.set(Mode::NotListed);
+    h.state().plex_accounts.evict(h.viewer);
+    h.pms.refused_at.lock().expect("refused at").push((
+        DECISION,
+        SERVER_TOKEN.into(),
+        StatusCode::FORBIDDEN,
+    ));
+    let (status, _, code) = h.start(VIEWER, &start_request("admin-forbidden")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{code:?}");
+    // The refused Start ended its session (stop sent, row settled).
+    h.settled().await;
+    assert_eq!(h.unsettled().await, 0);
+}
+
+/// D1: on a shared server only the account that imported it plays until
+/// T4c, even for a viewer plex.tv would list; plex.tv is not asked.
+#[tokio::test]
+async fn a_listed_viewer_of_a_shared_import_needs_t4c_and_plex_tv_is_not_asked() {
+    let mut h = harness().await;
+    let a = viewers(&mut h).await;
+    writer(&h)
+        .execute(
+            "UPDATE sharing_plex_imports SET owner_kind='shared' WHERE import_id=?1",
+            rusqlite::params![h.import.to_string()],
+        )
+        .expect("shared server");
+    let (status, _, code) = super::decision::decide(&h, "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_viewer_link_required"));
+    let (status, _, code) = h.start(VIEWER, &start_request("tv-shared")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(code, Some("sharing_plex_viewer_link_required"));
+    assert_eq!(a.tv.asked(), 0);
+    assert!(h.pms.asked("/video/:/transcode/").is_empty());
 }
 
 /// The viewer's own session ends before this server signs out of their

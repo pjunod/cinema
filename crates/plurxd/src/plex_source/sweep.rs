@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::plex_account::ServerAccess;
 use crate::state::{clock_ms, AppState};
 
+use super::account::{PlayingAccount, TokenSource};
 use super::end::{decide, end_once, EndAttempt, Settlement};
 use super::reader::PlexReader;
 
@@ -200,9 +201,12 @@ pub(crate) async fn token_for_row(
     reader: &PlexReader<'_>,
     row: &UnsettledPlexSession,
 ) -> Option<PlexToken> {
-    let viewer = row.playing_account.starts_with("viewer:");
-    let Some(user) = row.playing_user_id.filter(|_| viewer) else {
-        return Some(reader.token().clone());
+    let user = match PlayingAccount::parse_label(&row.playing_account) {
+        Some((TokenSource::Viewer, user)) if row.playing_user_id == Some(user) => user,
+        // A viewer row that does not read back exactly has no account to
+        // fetch a token for: no stop rather than another account's.
+        Some((TokenSource::Viewer, _)) => return None,
+        _ => return Some(reader.token().clone()),
     };
     match state
         .plex_accounts

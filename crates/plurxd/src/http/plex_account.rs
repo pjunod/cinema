@@ -96,7 +96,8 @@ pub async fn link(
 /// delete), so every node refuses activation and renewal under it at once;
 /// then playback under the link, and of the imports it made, ends here and
 /// is waited for (at most 10 s), so each stop still holds a token Plex
-/// accepts; then this server signs out with the token read before.
+/// accepts; then this server signs out with the token read before. When a
+/// concurrent re-link replaced the link first, nothing ends.
 pub async fn unlink(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
@@ -106,15 +107,17 @@ pub async fn unlink(
         .unlink(user.id)
         .await
         .map_err(api_error)?;
-    state
-        .sharing
-        .plex_sessions
-        .end_for_unlink(
-            user.id,
-            crate::plex_source::playback::PlexSessions::END_WAIT,
-        )
-        .await;
+    // Nothing removed (no link, or a concurrent re-link won the compare
+    // and delete): the current link's playback goes on.
     if let Some(link) = removed {
+        state
+            .sharing
+            .plex_sessions
+            .end_for_unlink(
+                user.id,
+                crate::plex_source::playback::PlexSessions::END_WAIT,
+            )
+            .await;
         state.plex_accounts.sign_out(&link).await;
     }
     dto(&state, user.id).await

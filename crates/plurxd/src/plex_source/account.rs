@@ -9,7 +9,9 @@
 //! matches decides:
 //!
 //! 1. The viewer is the account that imported the server: [`TokenSource::Importer`],
-//!    the import's own token. plex.tv is not asked.
+//!    the import's own token. plex.tv is not asked. Without that account's
+//!    link the import's token plays for nobody (`sharing_plex_token_rejected`,
+//!    rules 1 and 4).
 //! 2. A shared server plays for nobody else until T4c
 //!    (`sharing_plex_viewer_link_required`).
 //! 3. The viewer's own link lists the owned server with a token:
@@ -17,7 +19,8 @@
 //!    `sharing_plex_viewer_relink_required` (no fallback, A-0D767D4F); an
 //!    unreachable plex.tv with `sharing_plex_account_unavailable`.
 //! 4. Otherwise (no link, or a link Plex does not list the server for):
-//!    [`TokenSource::Admin`], the import's token (A-2B136608).
+//!    [`TokenSource::Admin`], the import's token (A-2B136608), while the
+//!    importing account is still linked.
 //!
 //! A viewer's token is then proven on the item itself ([`confirm`]): an item
 //! the viewer's share does not show refuses finally
@@ -59,16 +62,38 @@ pub(crate) struct PlayingAccount {
     pub(crate) token: PlexToken,
 }
 
+impl TokenSource {
+    /// The prefix of a row's `playing_account`.
+    fn prefix(self) -> &'static str {
+        match self {
+            TokenSource::Importer => "user",
+            TokenSource::Viewer => "viewer",
+            TokenSource::Admin => "admin",
+        }
+    }
+}
+
 impl PlayingAccount {
     /// The row's `playing_account`: `user:` (Importer), `viewer:` and
     /// `admin:`.
     pub(crate) fn label(&self) -> String {
-        let prefix = match self.source {
-            TokenSource::Importer => "user",
-            TokenSource::Viewer => "viewer",
-            TokenSource::Admin => "admin",
-        };
-        format!("{prefix}:{}", self.user_id)
+        format!("{}:{}", self.source.prefix(), self.user_id)
+    }
+
+    /// A row's `playing_account` read back: its source and user, `None`
+    /// for anything [`PlayingAccount::label`] never writes.
+    pub(crate) fn parse_label(label: &str) -> Option<(TokenSource, i64)> {
+        let (prefix, text) = label.split_once(':')?;
+        let source = [
+            TokenSource::Importer,
+            TokenSource::Viewer,
+            TokenSource::Admin,
+        ]
+        .into_iter()
+        .find(|source| source.prefix() == prefix)?;
+        let user: i64 = text.parse().ok()?;
+        // Exactly what `label` writes: no sign, no leading zeros.
+        (user.to_string() == text).then_some((source, user))
     }
 
     /// The row's `playing_user_id`: whose own link plays.
@@ -133,13 +158,14 @@ pub(crate) fn viewer_token_rejected() -> ApiError {
     )
 }
 
-/// The server rejected the import's own token: an administrator refreshes
+/// The import's own token cannot play: the server rejected it, or the
+/// account that imported the server unlinked. An administrator refreshes
 /// the import. The copy reads right for the administrator too.
 pub(crate) fn token_rejected() -> ApiError {
     refusal(
         StatusCode::CONFLICT,
         "sharing_plex_token_rejected",
-        "This Plex server refused Cinema's sign-in; an administrator needs to refresh the Plex import",
+        "Cinema's sign-in to this Plex server is no longer valid; an administrator needs to refresh the Plex import",
     )
 }
 
@@ -168,21 +194,20 @@ pub(crate) async fn choose(
     user: i64,
 ) -> Result<(PlayingAccount, bool), ApiError> {
     let record = reader.record();
-    let admin = || PlayingAccount {
-        source: TokenSource::Admin,
-        user_id: record.linked_user_id,
-        account_uuid: None,
-        token: reader.token().clone(),
-    };
-    if user == record.linked_user_id {
-        // The importing account's own link names the account; without it
-        // the import fails closed (renewal requires it).
-        let link = state
+    // The import's token plays only while its importing account is still
+    // linked: after that account unlinks, nobody starts under it (the
+    // administrator refreshes or re-imports). A store error is transient.
+    let importer_link = || async {
+        state
             .store
-            .get_plex_account(user)
+            .get_plex_account(record.linked_user_id)
             .await
             .map_err(|_| start_unavailable())?
-            .ok_or_else(start_unavailable)?;
+            .ok_or_else(token_rejected)
+    };
+    if user == record.linked_user_id {
+        // The importing account's own link names the account.
+        let link = importer_link().await?;
         return Ok((
             PlayingAccount {
                 source: TokenSource::Importer,
@@ -218,8 +243,19 @@ pub(crate) async fn choose(
             fresh,
         )),
         // A viewer Plex does not know plays under the administrator's
-        // account on an owned server (A-2B136608).
-        Ok((ServerAccess::NotLinked | ServerAccess::NotListed, _)) => Ok((admin(), false)),
+        // account on an owned server (A-2B136608), while it is linked.
+        Ok((ServerAccess::NotLinked | ServerAccess::NotListed, _)) => {
+            importer_link().await?;
+            Ok((
+                PlayingAccount {
+                    source: TokenSource::Admin,
+                    user_id: record.linked_user_id,
+                    account_uuid: None,
+                    token: reader.token().clone(),
+                },
+                false,
+            ))
+        }
         Err(PlexServersError::Rejected) => Err(relink_required()),
         Err(PlexServersError::Unreachable | PlexServersError::Store) => Err(account_unavailable()),
     }
@@ -298,6 +334,22 @@ mod tests {
             [importer.label(), viewer.label(), admin.label()],
             ["user:7", "viewer:7", "admin:7"]
         );
+        for account in [&importer, &viewer, &admin] {
+            assert_eq!(
+                PlayingAccount::parse_label(&account.label()),
+                Some((account.source, 7))
+            );
+        }
+        for odd in [
+            "viewer",
+            "viewer:",
+            "viewer:x",
+            "viewer:07",
+            "owner:7",
+            "viewer:+7",
+        ] {
+            assert_eq!(PlayingAccount::parse_label(odd), None, "{odd}");
+        }
         assert_eq!(
             [
                 importer.playing_user_id(),

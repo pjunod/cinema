@@ -486,13 +486,9 @@ pub(super) async fn launch(
     // playing: that one is stopped first, so the import's budget counts
     // only what is still unsettled. A successor supersedes nothing: its
     // predecessor plays on until the client commits.
-    // The wait can outlast the authority's freshness (the store refuses an
-    // observation older than 5 s), so a Start that superseded proves its
-    // authority again before it activates.
-    let superseded = match &kind {
-        Kind::Fresh => supersede(state, user_id, &player_key, plex_session).await,
-        Kind::Successor { .. } => false,
-    };
+    if matches!(kind, Kind::Fresh) {
+        supersede(state, user_id, &player_key, plex_session).await;
+    }
     // The account it plays as (T4b): chosen here, after the claim, so an
     // exact retry above replayed without asking plex.tv. A successor keeps
     // its predecessor's account (D3), and never asks.
@@ -508,9 +504,13 @@ pub(super) async fn launch(
         }
         Kind::Successor { predecessor, .. } => predecessor.account.clone(),
     };
-    // A viewer's account may have waited on plex.tv: like a supersession,
-    // it proves its authority again before it activates.
-    let (members, authority) = if superseded || account.source == TokenSource::Viewer {
+    // Choosing the account may have waited on plex.tv (up to its timeout,
+    // longer behind another request's fetch for the same user), whatever
+    // account it chose, and a supersession waits on the predecessor's End:
+    // every fresh Start proves its authority again before it activates (the
+    // store refuses an observation older than 5 s). A successor asked
+    // nothing and superseded nothing.
+    let (members, authority) = if matches!(kind, Kind::Fresh) {
         let proven = async {
             let members = PlexReader::plex_members(state).await.ok()?;
             let authority = state
@@ -999,6 +999,8 @@ impl PlexSession {
     /// is the session's log identity, never the viewer's bearer session.
     /// Only a 401 is a rejected token (T4b): it forgets a viewer's token and
     /// answers the account's own code; a 403 refuses access, not the sign-in.
+    /// Under a viewer's own account a 403 is their share refusing the title,
+    /// final like an item the share hides (`sharing_plex_viewer_not_permitted`).
     fn start_failure(&self, state: &AppState, stage: &'static str, error: &PmsError) -> ApiError {
         tracing::warn!(target: "plurx::sharing", incarnation = %self.incarnation, stage,
             %error, "Plex playback start failed");
@@ -1006,6 +1008,9 @@ impl PlexSession {
             PmsError::Unauthorized => {
                 self.account.rejected(state);
                 self.account.rejected_answer()
+            }
+            PmsError::Forbidden if self.account.source == TokenSource::Viewer => {
+                super::account::not_permitted()
             }
             PmsError::Status(429 | 503) => capacity(),
             PmsError::Protocol(_) => unsupported(),

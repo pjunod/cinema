@@ -66,7 +66,13 @@ struct Pms {
     refused: Arc<Mutex<HashMap<String, StatusCode>>>,
     /// Tokens whose account's share hides movie 1.
     hidden: Arc<Mutex<Vec<String>>>,
+    /// Requests under a path prefix with a token answered with this status
+    /// instead: one call refused while the others serve.
+    refused_at: Arc<Mutex<Vec<RefusedAt>>>,
 }
+
+/// A path prefix, a token, and the status that request is answered with.
+type RefusedAt = (&'static str, String, StatusCode);
 
 /// The import's own token, the owner's on an owned server.
 const SERVER_TOKEN: &str = "server-token";
@@ -125,6 +131,16 @@ fn answer(pms: &Pms, uri: &Uri, h: &HeaderMap, body: impl FnOnce() -> Response) 
         .expect("tokens")
         .push((uri.to_string(), token.clone()));
     if let Some(status) = pms.refused.lock().expect("refused").get(&token) {
+        return status.into_response();
+    }
+    let path = uri.to_string();
+    if let Some((_, _, status)) = pms
+        .refused_at
+        .lock()
+        .expect("refused at")
+        .iter()
+        .find(|(prefix, t, _)| path.starts_with(prefix) && *t == token)
+    {
         return status.into_response();
     }
     if token != SERVER_TOKEN && token != VIEWER_TOKEN {

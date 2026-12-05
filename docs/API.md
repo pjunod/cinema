@@ -4828,7 +4828,8 @@ burned), the playing-account refusals `409 sharing_plex_viewer_relink_required`
 (the viewer's own Plex account cannot play the title), `409
 sharing_plex_viewer_token_rejected` (the server rejected the viewer's freshly
 fetched token), `409 sharing_plex_token_rejected` (the server rejected the
-import's token; an administrator refreshes the import) and `503
+import's token, or the importing account unlinked; an administrator refreshes
+the import) and `503
 sharing_plex_account_unavailable` (plex.tv unreachable), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
 sharing_start_capacity` and `503 sharing_start_unavailable`. Its `/decision`
 is answered from the Plex catalogue without a transcoder call: always
