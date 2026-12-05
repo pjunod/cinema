@@ -1,7 +1,7 @@
 
 [[fixes]]
 id = "apple.shared-start-typed-refusals"
-commits = ["bdfe61693eb352de6da3962eebb5738928f780a3"]
+commits = ["bdfe61693eb352de6da3962eebb5738928f780a3", "b703f85f050d84a6e38636f46469c3e068e71d17"]
 source = "clients/apple/Sources/SharedDecisionClient.swift"
 source_anchor = "static func error(status: Int, body: Data) -> APIError"
 test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
@@ -9,6 +9,7 @@ test_anchor = "func testFixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedCla
 
 [[fixes]]
 id = "apple.shared-start-not-yet-ladder"
+commits = []
 supplements = "apple.shared-start-typed-refusals"
 source = "clients/apple/Sources/SharedPlayerController.swift"
 source_anchor = "media = try await SharedStartRetry.run {"
@@ -17,6 +18,7 @@ test_anchor = "func testSharedStartLadderIsBoundedAndReusesTheSameRequest()"
 
 [[fixes]]
 id = "apple.sharing-import-unmanaged-rows"
+commits = []
 supplements = "apple.shared-start-typed-refusals"
 source = "clients/apple/Sources/SharedSharingManagementClient.swift"
 source_anchor = "struct Reply: Decodable { let imports: [SharedSharingImportRow] }"
@@ -25,6 +27,7 @@ test_anchor = "func testImportListKeepsRowsTheAppCannotManageReadOnly()"
 
 [[fixes]]
 id = "android.shared-start-typed-refusals"
+commits = []
 supplements = "apple.shared-start-typed-refusals"
 source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt"
 source_anchor = "internal fun typedRefusal(status: Int, body: okhttp3.ResponseBody?): Exception"
@@ -33,6 +36,7 @@ test_anchor = "fun fixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRet
 
 [[fixes]]
 id = "android.shared-start-not-yet-ladder"
+commits = []
 supplements = "apple.shared-start-typed-refusals"
 source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
 source_anchor = "val ladder = if (previous == null) SharedStartLadder(clock) else null"
@@ -41,6 +45,7 @@ test_anchor = "fun sharedStartLadderIsBoundedAndReusesTheSameRequest()"
 
 [[fixes]]
 id = "android.sharing-import-unmanaged-rows"
+commits = []
 supplements = "apple.shared-start-typed-refusals"
 source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedSharingManagementClient.kt"
 source_anchor = "unmanaged += SharedSharingUnmanagedImport.from(row)"
