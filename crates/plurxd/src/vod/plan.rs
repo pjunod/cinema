@@ -35,9 +35,14 @@ pub(super) fn rendition_key(recipe: &Recipe, identity: &SourceIdentity) -> Strin
         u8::from(recipe.video.preserves_dolby_vision()),
         u8::from(recipe.video.promotes_parameter_sets()),
     ]);
-    if recipe.encoding.is_none() && !copy_has_audio(recipe) {
-        // Persisted silent copy plans could promise audio beyond video EOF.
-        hasher.update(b"silent-copy-plan-v1\0");
+    if recipe.encoding.is_none() {
+        // The copy pipe can map the first audio stream even with incomplete
+        // probe data. Version every muxed copy key before writing new bytes.
+        hasher.update(b"muxed-copy-audio-first-v1\0");
+        if !copy_has_audio(recipe) {
+            // Persisted silent copy plans could promise audio beyond video EOF.
+            hasher.update(b"silent-copy-plan-v1\0");
+        }
     }
     hasher.update(recipe.file.audio_offset_ms.to_le_bytes());
     if let Some(audio) = &recipe.audio_delivery {

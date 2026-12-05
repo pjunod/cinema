@@ -6044,6 +6044,7 @@ pub fn merge_retaining_bounded(
         retain_parameter_sets,
         Some(limits),
         None,
+        false,
     )
 }
 
@@ -6055,7 +6056,15 @@ pub fn merge_retaining(
     sequence: u32,
     retain_parameter_sets: bool,
 ) -> Result<Segment, Fmp4Error> {
-    merge_retaining_inner(fragments, init, sequence, retain_parameter_sets, None, None)
+    merge_retaining_inner(
+        fragments,
+        init,
+        sequence,
+        retain_parameter_sets,
+        None,
+        None,
+        false,
+    )
 }
 
 /// Exact span from earliest PTS to latest sample end across merged tracks.
@@ -6105,6 +6114,7 @@ pub(crate) fn merge_retaining_measured(
         retain_parameter_sets,
         None,
         Some(&mut duration),
+        false,
     )
     .map_err(MeasuredMergeError::Media)?;
     Ok((segment, duration.map_err(MeasuredMergeError::Presentation)?))
@@ -6207,6 +6217,7 @@ fn merge_retaining_inner(
     retain_parameter_sets: bool,
     limits: Option<MergeMemoryLimits>,
     measured: Option<&mut Result<PresentationDuration, PresentationError>>,
+    audio_first: bool,
 ) -> Result<Segment, Fmp4Error> {
     let bounded = limits
         .map(|limits| merge_budget::preflight(fragments, init, retain_parameter_sets, limits))
@@ -6395,8 +6406,26 @@ fn merge_retaining_inner(
 
     // Each track's data is contiguous in the merged mdat, which is what lets
     // its whole contribution be one `trun` with one data offset.
+    // In muxed copy VOD a single video run can be tens of megabytes.
+    // Media3 reads in offset order and cannot feed the first audio sample
+    // until it receives the preceding bytes. Send the compact soundtrack
+    // first while keeping one run per track and the original box order.
+    let lead_audio = if audio_first {
+        plans.iter().position(|plan| {
+            init.track(plan.track_id)
+                .is_some_and(|track| track.kind == TrackKind::Audio)
+        })
+    } else {
+        None
+    };
+    let payload_order = || {
+        lead_audio
+            .into_iter()
+            .chain((0..plans.len()).filter(|&index| Some(index) != lead_audio))
+    };
     let mut base = 0usize;
-    for (i, plan) in plans.iter().enumerate() {
+    for i in payload_order() {
+        let plan = &plans[i];
         let offset = moof_size + 8 + base;
         if offset > i32::MAX as usize {
             return Err(Fmp4Error::Unsupported(
@@ -6458,8 +6487,8 @@ fn merge_retaining_inner(
     out.extend_from_slice(&moof);
     out.extend_from_slice(&(mdat_size as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
-    for plan in &plans {
-        for slice in &plan.slices {
+    for i in payload_order() {
+        for slice in &plans[i].slices {
             let frag = &fragments[slice.fragment];
             let end = slice.start.saturating_add(slice.source_len);
             if end > frag.bytes.len() {
@@ -7253,6 +7282,7 @@ pub struct Segmenter {
     encoded_audio_boundaries: bool,
     counts: SegmentCounts,
     retain_hevc_parameter_sets: bool,
+    audio_first: bool,
 }
 
 impl Segmenter {
@@ -7273,6 +7303,7 @@ impl Segmenter {
             encoded_audio_boundaries: false,
             counts: SegmentCounts::default(),
             retain_hevc_parameter_sets: false,
+            audio_first: false,
         }
     }
 
@@ -7304,6 +7335,23 @@ impl Segmenter {
     pub fn retaining_hevc_parameter_sets(mut self, retain: bool) -> Segmenter {
         self.retain_hevc_parameter_sets = retain;
         self
+    }
+
+    pub(crate) fn writing_audio_first(mut self, audio_first: bool) -> Segmenter {
+        self.audio_first = audio_first;
+        self
+    }
+
+    fn merge_unbounded(&self, fragments: &[Fragment], sequence: u32) -> Result<Segment, Fmp4Error> {
+        merge_retaining_inner(
+            fragments,
+            &self.init,
+            sequence,
+            self.retain_hevc_parameter_sets,
+            None,
+            None,
+            self.audio_first,
+        )
     }
 
     /// A segmenter that cuts where a plan already decided, rather than
@@ -7662,12 +7710,7 @@ impl Segmenter {
                     )));
                 }
             }
-            let segment = merge_retaining(
-                fragments,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-            )?;
+            let segment = self.merge_unbounded(fragments, index as u32 + 1)?;
             published.push(Published {
                 index,
                 segment,
@@ -7843,12 +7886,7 @@ impl Segmenter {
                 limits.merge,
             )?
         } else {
-            merge_retaining(
-                &self.pending,
-                &self.init,
-                index as u32 + 1,
-                self.retain_hevc_parameter_sets,
-            )?
+            self.merge_unbounded(&self.pending, index as u32 + 1)?
         };
         self.pending.clear();
         self.pending_bytes = 0;

@@ -1451,7 +1451,8 @@ impl<S: Sink> GenerationRun<'_, S> {
                     "placing the generation against its plan: {error}"
                 )))
             })?
-            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets);
+            .retaining_hevc_parameter_sets(self.generation.retain_hevc_parameter_sets)
+            .writing_audio_first(self.generation.encoded_frame_ticks.is_none());
         self.segmenter = Some(segmenter);
 
         // Drop the first `discards` video-carrying fragments — the index
