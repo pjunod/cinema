@@ -3268,10 +3268,9 @@ async fn a_live_play_takes_the_slot_from_a_qualification_or_says_it_was_held_by_
 }
 
 /// The reconstructed 8.1 is served only for a title whose own verdict, for
-/// this renderer, recipe and encoder, admits it. Until a verdict exists, or
-/// when it refuses, the play keeps the plain conversion and says why; a
-/// missing verdict asks for the title to be measured, once per throttle
-/// window; a node whose encoder has no qualified recipe never serves it.
+/// this reconstruction, recipe and encoder class, admits it. Until a verdict
+/// exists, or when it refuses, the play keeps the plain conversion and says
+/// why; a node whose encoder has no qualified recipe never serves it.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise_says_why() {
@@ -3279,15 +3278,8 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         DolbyVisionFacts, ItemKind, LibraryKind, NewItem, NewLibrary, ProbeResult,
     };
     use plurx_core::transcode::dv_fel_qualification::{self as q, FelVerdict, VerdictState};
-    let base = crate::test_tempdir().expect("runtime");
     let store: Arc<dyn Store> =
         Arc::new(plurx_core::store::SqliteStore::open_in_memory().expect("isolated store"));
-    let manager = TranscodeManager::new(
-        Arc::clone(&store),
-        base.path().join("runtime"),
-        EncoderCaps::default(),
-        Pipeline::Cpu,
-    );
     let library = store
         .create_library(&NewLibrary {
             name: "fel".into(),
@@ -3326,10 +3318,15 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         .expect("file");
     let file = store.get_file(id).await.expect("file").expect("file");
     let scanner = "a".repeat(64);
+    let class = |gpu: &str| q::EncoderClass {
+        family: "vaapi".into(),
+        gpu: gpu.into(),
+        driver: "Mesa 26.0".into(),
+    };
     let identity = q::identity(
         &scanner,
         plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
-        "encoder",
+        &class("1002:15bf"),
     );
     let verdict = |admitted| FelVerdict {
         schema: q::SCHEMA,
@@ -3343,6 +3340,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         dropped_p99: 9.6,
         p99_tolerance: 0.0,
         measured_at_ms: 3,
+        derived_from: None,
         windows: vec![
             q::WindowScore {
                 start_ms: 0,
@@ -3357,15 +3355,12 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
     };
     let document = |verdict: &FelVerdict| serde_json::json!({ q::PROBE_KEY: verdict }).to_string();
     // Admitting verdict: served.
-    manager
-        .fel_route_decision(&file, Some(&document(&verdict(true))), &scanner, &identity)
-        .await
+    TranscodeManager::fel_route_decision(&file, Some(&document(&verdict(true))), &identity)
         .expect("served");
     // Refusing verdict: the measured reason.
-    let refused = manager
-        .fel_route_decision(&file, Some(&document(&verdict(false))), &scanner, &identity)
-        .await
-        .expect_err("refused");
+    let refused =
+        TranscodeManager::fel_route_decision(&file, Some(&document(&verdict(false))), &identity)
+            .expect_err("refused");
     assert!(
         refused.contains("adds less than re-encoding loses for this title"),
         "{refused}"
@@ -3374,50 +3369,18 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         refused.contains("2.90 reconstructed vs 1.79 without the EL"),
         "{refused}"
     );
-    // A verdict for another encoder is no verdict: measure, and say so. The
-    // request rotates the title's scan demand (here already bound to the
-    // scanner, as after a scan); a second play inside the throttle window
-    // does not rotate it again.
-    let revision = |demands: Vec<plurx_core::store::dv_title_jobs::TitleDemand>| {
-        demands
-            .into_iter()
-            .find(|d| d.file_id == id)
-            .map(|d| d.probe_revision)
-            .expect("demand")
-    };
-    let unbound = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
-    // The requalification below rebinds at the current generation, so this
-    // test binds at it too: a lower literal would be refused afterwards.
-    let generation = crate::dv_tools::TITLE_SCANNER_GENERATION;
-    let bound = store
-        .bind_dv_title_demand(unbound, &scanner, generation, 1_000)
-        .await
-        .expect("bind")
-        .expect("bound");
+    // A verdict for another encoder class is no verdict: being measured. A
+    // play only says so; the measurement is the head request's or the
+    // sweep's, never a rescan.
     let other = q::identity(
         &scanner,
         plurx_core::transcode::RECONSTRUCTED_P81_RECIPE,
-        "another GPU",
+        &class("8086:7d51"),
     );
-    let measure = || async {
-        manager
-            .fel_route_decision(&file, Some(&document(&verdict(true))), &scanner, &other)
-            .await
-            .expect_err("measured first")
-    };
-    assert_eq!(measure().await, TranscodeManager::fel_being_measured());
-    let requested = revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand"));
-    assert!(requested > bound, "{bound} -> {requested}");
-    let rebound = store
-        .bind_dv_title_demand(requested, &scanner, generation, 1_000)
-        .await
-        .expect("bind")
-        .expect("bound");
-    assert_eq!(measure().await, TranscodeManager::fel_being_measured());
     assert_eq!(
-        revision(store.dv_title_demands(&scanner, 0, crate::media_sessions::unix_ms()).await.expect("demand")),
-        rebound,
-        "throttled"
+        TranscodeManager::fel_route_decision(&file, Some(&document(&verdict(true))), &other)
+            .expect_err("measured first"),
+        TranscodeManager::fel_being_measured()
     );
     // Capability decides before any verdict.
     for state in [VerdictState::Missing, VerdictState::Current(verdict(true))] {

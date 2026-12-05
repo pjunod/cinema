@@ -240,10 +240,12 @@ impl TranscodeManager {
         let clock = Clock::from_document(&document)?;
         let grid = plurx_core::transcode::VodFrameGrid::new(clock.rate.0, clock.rate.1)
             .ok_or("native FEL head has no usable picture grid")?;
-        let backend = self.fel_identity(&tools.backend_digest()).await?;
+        let backend = self
+            .fel_identity(&tools.fel_reconstruction_identity())
+            .await?;
         let request = default_native_request(file, &document, clock, backend)?;
         if !matches!(
-            qualification::verdict_state(Some(stored), file.size, file.mtime, &request.identity),
+            qualification::verdict_for(Some(stored), &request),
             qualification::VerdictState::Current(verdict) if verdict.admitted,
         ) {
             return Err("the exact native FEL recipe is not admitted".into());
@@ -687,7 +689,7 @@ impl TranscodeManager {
             .expect("FEL backend observation")
             .clone()?;
         let request = native_fel_request_from_probe(&source.file, probe, identity).ok()?;
-        native_fel_verdict(&source.file, probe, &request)
+        native_fel_verdict(probe, &request)
     }
 
     pub(super) async fn warm_native_fel_head(
@@ -703,10 +705,10 @@ impl TranscodeManager {
 
 impl NativeFelHead {
     async fn current(&self, file: &MediaFile, generation: i64, probe: Option<&str>) -> bool {
-        use plurx_core::transcode::dv_fel_qualification::{verdict_state, VerdictState};
+        use plurx_core::transcode::dv_fel_qualification::{verdict_for, VerdictState};
         self.required.file_id == file.id
             && self.required.settings_generation == generation
-            && matches!(verdict_state(probe, file.size, file.mtime, &self.required.request.identity),
+            && matches!(verdict_for(probe, &self.required.request),
                 VerdictState::Current(verdict) if verdict.admitted)
             && self.source.unchanged().await
             && self.source.reopen(file).await.is_ok()
@@ -974,8 +976,28 @@ impl TranscodeManager {
             target.retry_after = now + HEAD_RETRY;
             target.file_id
         };
+        self.request_native_fel_measurement(file_id, node, tools, scanner, now_ms, true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Ask for `file_id`'s native FEL head, measured on its existing title
+    /// aggregate when the title has no covering verdict: no rescan. With
+    /// `render_admitted`, an admitting verdict still asks for the head to be
+    /// rendered (the play target); without, any covering verdict ends it (the
+    /// stale-verdict sweep). Off, unconverted, or not a P7 FEL title: nothing.
+    /// Whether a request was made.
+    pub(crate) async fn request_native_fel_measurement(
+        &self,
+        file_id: i64,
+        node: &str,
+        tools: &crate::vodencode::dv_runtime::ToolSet,
+        scanner: &str,
+        now_ms: i64,
+        render_admitted: bool,
+    ) -> Result<bool, String> {
         if !self.fel_qualification_capable() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(planning) = self
             .store
@@ -983,7 +1005,7 @@ impl TranscodeManager {
             .await
             .map_err(|error| error.to_string())?
         else {
-            return Ok(());
+            return Ok(false);
         };
         let file = &planning.file;
         let preferences = Self::vod_dv_preferences_from_snapshot(&planning);
@@ -992,22 +1014,26 @@ impl TranscodeManager {
             || file.dolby_vision.profile != Some(7)
             || file.dolby_vision.el_present != Some(true)
         {
-            return Ok(());
+            return Ok(false);
         }
         let Some(probe) = planning.probe_json.as_deref() else {
-            return Ok(());
+            return Ok(false);
         };
         if self
             .warm_native_fel_head(file, planning.generation, Some(probe))
             .await
             .is_some()
         {
-            return Ok(());
+            return Ok(false);
         }
-        let identity = self.fel_identity(&tools.backend_digest()).await?;
+        let identity = self
+            .fel_identity(&tools.fel_reconstruction_identity())
+            .await?;
         let request = native_fel_request_from_probe(file, probe, identity)?;
-        if native_fel_verdict(file, probe, &request) == Some(false) {
-            return Ok(());
+        match native_fel_verdict(probe, &request) {
+            Some(false) => return Ok(false),
+            Some(true) if !render_admitted => return Ok(false),
+            _ => {}
         }
         self.store
             .request_dv_fel_head(plurx_core::store::dv_title_jobs::FelHeadRequest {
@@ -1021,7 +1047,25 @@ impl TranscodeManager {
             })
             .await
             .map_err(|error| error.to_string())?;
-        Ok(())
+        Ok(true)
+    }
+}
+
+impl TranscodeManager {
+    /// This node's stored verdict covering `file`'s native FEL recipe:
+    /// `Some(admitted)`, or `None` when unmeasured or this node cannot name
+    /// its FEL identity. A read only; it never asks for a measurement.
+    pub(crate) async fn native_fel_stored_verdict(
+        &self,
+        file: &MediaFile,
+        probe: &str,
+    ) -> Option<bool> {
+        let identity = self
+            .fel_identity(&crate::dv_tools::fel_reconstruction_identity())
+            .await
+            .ok()?;
+        let request = native_fel_request_from_probe(file, probe, identity).ok()?;
+        native_fel_verdict(probe, &request)
     }
 }
 
@@ -1037,12 +1081,11 @@ fn native_fel_request_from_probe(
 }
 
 fn native_fel_verdict(
-    file: &MediaFile,
     probe: &str,
     request: &plurx_core::transcode::dv_fel_qualification::FelRecipeRequest,
 ) -> Option<bool> {
-    use plurx_core::transcode::dv_fel_qualification::{verdict_state, VerdictState};
-    match verdict_state(Some(probe), file.size, file.mtime, &request.identity) {
+    use plurx_core::transcode::dv_fel_qualification::{verdict_for, VerdictState};
+    match verdict_for(Some(probe), request) {
         VerdictState::Missing => None,
         VerdictState::Current(verdict) => Some(verdict.admitted),
     }

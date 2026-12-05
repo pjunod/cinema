@@ -79,6 +79,10 @@ pub struct PictureFacts<'a> {
     pub delivered: DeliveredPicture,
     pub upgrade: UpgradeOutlook,
     pub title_scan: TitleScan,
+    /// This node's stored FEL verdict covering the title's native recipe:
+    /// `Some(admitted)` once measured, `None` while unmeasured. Only a Full
+    /// FEL upgrade reads it.
+    pub fel_verdict: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -197,7 +201,11 @@ fn stage(
     }
 }
 
-fn stages_for(destination: DvDestination, scan: &TitleScan) -> Vec<PictureStage> {
+fn stages_for(
+    destination: DvDestination,
+    scan: &TitleScan,
+    fel_verdict: Option<bool>,
+) -> Vec<PictureStage> {
     let (scan_state, scan_detail, job_id) = match scan {
         TitleScan::Recorded | TitleScan::NotApplicable => (StageState::Done, None, None),
         TitleScan::Pending { job_id, running } => (
@@ -217,19 +225,29 @@ fn stages_for(destination: DvDestination, scan: &TitleScan) -> Vec<PictureStage>
         job_id,
     )];
     if destination == DvDestination::Profile81 {
-        // The recipe measurement needs the frozen play plan, so it runs on
-        // the first play after the scan; Prepare cannot do it ahead.
-        stages.push(stage(
-            "qualify_fel",
-            "Qualify the FEL",
-            if scanned {
-                StageState::Current
-            } else {
-                StageState::Todo
-            },
-            Some("Measured during the first play".to_owned()),
-            None,
-        ));
+        // A stored verdict is the measurement, kept across plays; without
+        // one it runs on the first play after the scan, as the frozen play
+        // plan decides the recipe. Prepare cannot do it ahead.
+        stages.push(match fel_verdict {
+            Some(_) => stage(
+                "qualify_fel",
+                "Qualify the FEL",
+                StageState::Done,
+                Some("Measured".to_owned()),
+                None,
+            ),
+            None => stage(
+                "qualify_fel",
+                "Qualify the FEL",
+                if scanned {
+                    StageState::Current
+                } else {
+                    StageState::Todo
+                },
+                Some("Measured during the first play".to_owned()),
+                None,
+            ),
+        });
     }
     stages.push(stage(
         "ready",
@@ -284,7 +302,7 @@ pub fn picture_outlook(facts: &PictureFacts<'_>) -> PictureOutlook {
             // Every destination is better once the title scan has run: Profile
             // 8.1 must know the layer is full and qualify its recipe, and
             // HDR10-E and SDR map shot by shot only from the title's statistics.
-            let stages = stages_for(*destination, &facts.title_scan);
+            let stages = stages_for(*destination, &facts.title_scan, facts.fel_verdict);
             match &facts.title_scan {
                 TitleScan::NotQueued => PictureOutlook {
                     next: Some(format!("{what} after a title scan")),
@@ -355,6 +373,7 @@ mod tests {
             delivered: dv(7),
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::Recorded,
+            fel_verdict: None,
         });
         assert_eq!(row.now, "Dolby Vision · full FEL");
         assert_eq!(row.state, PictureState::Enhanced);
@@ -371,6 +390,7 @@ mod tests {
                 display_target_nits: None,
             },
             title_scan: TitleScan::NotQueued,
+            fel_verdict: None,
         });
         assert_eq!(row.now, "Dolby Vision 8.1");
         assert_eq!(row.next.as_deref(), Some("Full FEL after a title scan"));
@@ -379,6 +399,26 @@ mod tests {
         let ids: Vec<_> = row.stages.iter().map(|stage| stage.id).collect();
         assert_eq!(ids, ["title_scan", "qualify_fel", "ready"]);
         assert_eq!(row.stages[0].state, StageState::Todo);
+    }
+
+    #[test]
+    fn a_stored_fel_verdict_reads_as_qualified_not_as_measured_on_the_next_play() {
+        let facts = |fel_verdict| PictureFacts {
+            source: p7_fel(Some(TitleElKind::Fel)),
+            delivered: dv(8),
+            upgrade: UpgradeOutlook::Admitted {
+                destination: DvDestination::Profile81,
+                display_target_nits: None,
+            },
+            title_scan: TitleScan::Recorded,
+            fel_verdict,
+        };
+        let unmeasured = picture_outlook(&facts(None));
+        assert_eq!(unmeasured.stages[1].id, "qualify_fel");
+        assert_eq!(unmeasured.stages[1].state, StageState::Current);
+        let measured = picture_outlook(&facts(Some(true)));
+        assert_eq!(measured.stages[1].state, StageState::Done);
+        assert_eq!(measured.stages[1].detail.as_deref(), Some("Measured"));
     }
 
     #[test]
@@ -394,6 +434,7 @@ mod tests {
                 job_id: "job-1".into(),
                 running: false,
             },
+            fel_verdict: None,
         });
         assert_eq!(row.state, PictureState::Preparing);
         assert_eq!(row.action, None);
@@ -412,6 +453,7 @@ mod tests {
                 display_target_nits: None,
             },
             title_scan: TitleScan::Requested,
+            fel_verdict: None,
         });
         assert_eq!(row.state, PictureState::Preparing);
         assert_eq!(
@@ -437,6 +479,7 @@ mod tests {
                 display_target_nits: Some(600),
             },
             title_scan: TitleScan::Recorded,
+            fel_verdict: None,
         });
         assert_eq!(row.now, "HDR10");
         assert_eq!(
@@ -457,6 +500,7 @@ mod tests {
                 setting: "playback.dolby_vision_fel_reencode",
             },
             title_scan: TitleScan::Recorded,
+            fel_verdict: None,
         });
         assert_eq!(row.state, PictureState::OffInSettings);
         assert_eq!(
@@ -476,6 +520,7 @@ mod tests {
             delivered: HDR10,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
+            fel_verdict: None,
         });
         assert_eq!(row.now, "HDR10");
         assert_eq!(row.state, PictureState::None);
@@ -492,6 +537,7 @@ mod tests {
             delivered: SDR,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
+            fel_verdict: None,
         });
         assert_eq!(row.now, "SDR, tone-mapped");
         let sdr = picture_outlook(&PictureFacts {
@@ -499,6 +545,7 @@ mod tests {
             delivered: SDR,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
+            fel_verdict: None,
         });
         assert_eq!(sdr.now, "SDR");
     }
@@ -512,6 +559,7 @@ mod tests {
                 reason: "client does not report HLS fMP4 HEVC (hvc1)".into(),
             },
             title_scan: TitleScan::Recorded,
+            fel_verdict: None,
         });
         assert_eq!(row.state, PictureState::None);
         assert!(row.next.is_none());
@@ -524,6 +572,7 @@ mod tests {
             delivered: SDR,
             upgrade: UpgradeOutlook::None,
             title_scan: TitleScan::NotApplicable,
+            fel_verdict: None,
         });
         let json = serde_json::to_value(&row).expect("row JSON");
         assert_eq!(json, serde_json::json!({"now": "SDR", "state": "none"}));

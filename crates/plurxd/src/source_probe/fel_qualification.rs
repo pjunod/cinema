@@ -1141,7 +1141,7 @@ async fn qualify_due(
         return Ok(Qualification::NotDue);
     }
     let renderer = Renderer {
-        scanner: tools.backend_digest(),
+        scanner: tools.fel_reconstruction_identity(),
         path: &tools.renderer,
         tools: Some(tools),
         env: tools.renderer_env.clone(),
@@ -1247,6 +1247,11 @@ async fn qualify_with_mode(
             return Ok(Qualification::NotDue);
         }
     };
+    let encoder_class = state
+        .transcode
+        .fel_encoder_class(encoder)
+        .await
+        .map_err(|reason| format!("FEL qualification has no encoder class: {reason}"))?;
     // Read the latest durable request set, not only the title job's enqueue snapshot.
     let current_document = state
         .store
@@ -1266,12 +1271,7 @@ async fn qualify_with_mode(
         if expected.is_some_and(|identity| identity != native.identity) {
             return Err("the scheduled native FEL recipe changed".into());
         }
-        match q::verdict_state(
-            Some(&current_document),
-            file.size,
-            file.mtime,
-            &native.identity,
-        ) {
+        match q::verdict_for(Some(&current_document), &native) {
             q::VerdictState::Missing => native,
             q::VerdictState::Current(_) => pending_here.cloned().unwrap_or(native),
         }
@@ -1294,11 +1294,10 @@ async fn qualify_with_mode(
         .validate_picture(clock.raster.0, clock.raster.1, clock.rate)
         .map_err(str::to_owned)?;
     let identity = request.identity.clone();
-    if let q::VerdictState::Current(verdict) =
-        q::verdict_state(Some(&current_document), file.size, file.mtime, &identity)
-    {
-        // An identical late/idempotent request is satisfied by this exact
-        // receipt; consume only that request without re-running a renderer.
+    if let q::VerdictState::Current(verdict) = q::verdict_for(Some(&current_document), &request) {
+        // A late/idempotent request is satisfied by the receipt that answers
+        // it (its own, or a measurement on the right side of its rate);
+        // consume only that request without re-running a renderer.
         if pending.iter().any(|r| r.identity == identity) {
             state
                 .store
@@ -1306,8 +1305,12 @@ async fn qualify_with_mode(
                     file.id,
                     file.size,
                     file.mtime,
-                    &serde_json::to_value(q::FelRecipeVerdict { request, verdict })
-                        .map_err(|e| e.to_string())?,
+                    &serde_json::to_value(q::FelRecipeVerdict {
+                        request,
+                        verdict,
+                        encoder: Some(encoder_class),
+                    })
+                    .map_err(|e| e.to_string())?,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1417,6 +1420,7 @@ async fn qualify_with_mode(
             &serde_json::to_value(q::FelRecipeVerdict {
                 request,
                 verdict: verdict.clone(),
+                encoder: Some(encoder_class),
             })
             .map_err(|e| e.to_string())?,
         )
@@ -2194,7 +2198,7 @@ mod tests {
             .expect("deployed helper bundle");
         let backend = state
             .transcode
-            .fel_identity_for_encoder(&tools.backend_digest(), encoder)
+            .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), encoder)
             .await
             .expect("physical encoder identity");
         let admission = state
@@ -2851,7 +2855,12 @@ mod tests {
                 file.mtime,
                 &serde_json::to_value(q::FelRecipeVerdict {
                     request: native.clone(),
-                    verdict
+                    verdict,
+                    encoder: Some(q::EncoderClass {
+                        family: "Vaapi".into(),
+                        gpu: "0x1002:0x15bf".into(),
+                        driver: "Mesa 26.0".into(),
+                    }),
                 })
                 .expect("receipt JSON"),
             )

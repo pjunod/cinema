@@ -3586,12 +3586,6 @@ pub trait BackgroundJobStore: Send + Sync {
         node: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError>;
-    async fn request_dv_fel_requalification(
-        &self,
-        file_id: i64,
-        scanner: &str,
-        generation: i64,
-    ) -> Result<bool, StoreError>;
     async fn request_dv_fel_head(
         &self,
         request: super::dv_title_jobs::FelHeadRequest,
@@ -3600,6 +3594,20 @@ pub trait BackgroundJobStore: Send + Sync {
     /// Settled FEL titles whose verdict another FEL identity measured.
     async fn dv_fel_stale_titles(&self, identity: &str, limit: u32)
         -> Result<Vec<i64>, StoreError>;
+    /// Pre-v4 verdicts on current sources measured under exactly the v3
+    /// `legacy_identity`, with their file ids: what a node whose own v3
+    /// identity that is may carry over to its v4 identity. Bounded.
+    async fn dv_fel_legacy_verdicts(
+        &self,
+        legacy_identity: &str,
+        limit: u32,
+    ) -> Result<
+        Vec<(
+            i64,
+            crate::transcode::dv_fel_qualification::FelRecipeVerdict,
+        )>,
+        StoreError,
+    >;
     /// Reopen settled Profile 7 enhancement-layer titles whose M7 outcome is
     /// missing, or `unsupported` under another M7 `identity` or fitted table
     /// (under `fit_version`), marking each reopen `pending` for both.
@@ -5079,14 +5087,6 @@ LIMIT 1
     ) -> Result<bool, StoreError> {
         super::dv_title_jobs::title_can_preempt(self, candidate_id, current_id, node, now_ms).await
     }
-    async fn request_dv_fel_requalification(
-        &self,
-        file_id: i64,
-        scanner: &str,
-        generation: i64,
-    ) -> Result<bool, StoreError> {
-        super::dv_title_jobs::request_requalification(self, file_id, scanner, generation).await
-    }
     async fn request_dv_fel_head(
         &self,
         request: super::dv_title_jobs::FelHeadRequest,
@@ -5102,6 +5102,19 @@ LIMIT 1
         limit: u32,
     ) -> Result<Vec<i64>, StoreError> {
         super::dv_title_jobs::stale_fel_titles(self, identity, limit).await
+    }
+    async fn dv_fel_legacy_verdicts(
+        &self,
+        legacy_identity: &str,
+        limit: u32,
+    ) -> Result<
+        Vec<(
+            i64,
+            crate::transcode::dv_fel_qualification::FelRecipeVerdict,
+        )>,
+        StoreError,
+    > {
+        super::dv_title_jobs::legacy_fel_verdicts(self, legacy_identity, limit).await
     }
     async fn reopen_stale_dv_m7_titles(
         &self,

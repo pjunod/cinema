@@ -91,6 +91,18 @@ pub(crate) async fn picture_for_decision(
             }
         }
     };
+    // Full FEL's qualify stage reads this node's stored verdict, so a title
+    // already measured does not read as one the next play will measure.
+    let fel_verdict = match (&upgrade, probe_json) {
+        (
+            UpgradeOutlook::Admitted {
+                destination: plurx_core::transcode::dv_processing::DvDestination::Profile81,
+                ..
+            },
+            Some(probe),
+        ) => stored_fel_verdict(state, file, probe).await,
+        _ => None,
+    };
     Some(picture_outlook(&PictureFacts {
         source: SourcePicture {
             dv_profile: file
@@ -107,7 +119,19 @@ pub(crate) async fn picture_for_decision(
         },
         upgrade,
         title_scan,
+        fel_verdict,
     }))
+}
+
+#[cfg(target_os = "linux")]
+async fn stored_fel_verdict(state: &AppState, file: &MediaFile, probe: &str) -> Option<bool> {
+    state.transcode.native_fel_stored_verdict(file, probe).await
+}
+
+/// Hosts other than Linux never upgrade to Full FEL.
+#[cfg(not(target_os = "linux"))]
+async fn stored_fel_verdict(_: &AppState, _: &MediaFile, _: &str) -> Option<bool> {
+    None
 }
 
 /// The processed upgrade the HLS create would register for this delivery.

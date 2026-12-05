@@ -768,12 +768,20 @@ pub(super) async fn put_fel_verdict<T: QueueSql>(
         let encoded = encode(&body)?;
         store.queue_transaction(vec![(r#"
 UPDATE files SET probe_json=json_set(
- json_remove(probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.identity')),
+ json_remove(probe_json,'$.plurx_dv_fel_v1'),
+ '$.plurx_dv_fel_requests_v3',
+  COALESCE((SELECT json_group_object(key,json(value)) FROM json_each(
+   CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_requests_v3')='object'
+    THEN json_extract(files.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END)
+   WHERE key!=json_extract($1,'$.identity')
+    AND (json_type($1,'$.row.encoder') IS NOT 'object' OR json_extract(value,'$.recipe_version')>=4)), '{}'),
  '$.plurx_dv_fel_variants_v3',json_set(
   COALESCE((SELECT json_group_object(key,json(value)) FROM (
    SELECT key,value FROM json_each(CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_variants_v3')='object'
     THEN json_extract(files.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END)
-   WHERE key!=json_extract($1,'$.identity') ORDER BY json_extract(value,'$.verdict.measured_at_ms') DESC,key LIMIT 7)), '{}'),
+   WHERE key!=json_extract($1,'$.identity')
+    AND (json_type($1,'$.row.encoder') IS NOT 'object' OR json_type(value,'$.encoder')='object')
+   ORDER BY json_extract(value,'$.verdict.measured_at_ms') DESC,key LIMIT 7)), '{}'),
   '$.'||json_extract($1,'$.identity'),json(json_extract($1,'$.row'))))
 WHERE id=json_extract($1,'$.file') AND size=json_extract($1,'$.size') AND mtime=json_extract($1,'$.mtime')
  AND dv_profile=7 AND dv_el_present=1 AND json_valid(probe_json)
@@ -813,49 +821,6 @@ RETURNING 'true' AS result_json",
                 crate::transcode::dv_fel_qualification::PROBE_KEY
             ),
             encode(&body)?,
-            true,
-            true,
-        )
-        .await?;
-    Ok(!rows.is_empty())
-}
-
-/// Request a fresh title read for FEL requalification. The same scanner
-/// retains authority while the new revision fences old jobs and aggregate reuse.
-pub(super) async fn request_requalification<T: QueueSql>(
-    store: &T,
-    file_id: i64,
-    scanner: &str,
-    generation: i64,
-) -> Result<bool, StoreError> {
-    if file_id <= 0 || !digest(scanner) || generation <= 0 {
-        return Err(StoreError::Task("invalid FEL re-qualification".into()));
-    }
-    let body = encode(&serde_json::json!({
-        "id": uuid::Uuid::new_v4().to_string(),
-        "file_id": file_id,
-        "scanner": scanner,
-        "generation": generation,
-        "rescan": true
-    }))?;
-    let rows = store
-        .queue_sql(
-            r#"
-INSERT INTO background_job_commands(id,operation,request_json,result_json)
-SELECT json_extract($1,'$.id'),'bind_dv_title',json($1),json_object(
- 'file_id',d.file_id,'previous_revision',d.revision,'revision',seq.seq+1,'rotate',1,
- 'prepare_until_ms',d.prepare_until_ms)
-FROM dv_title_jobs_demand d JOIN sqlite_sequence seq ON seq.name='dv_title_jobs_demand'
-WHERE d.file_id=json_extract($1,'$.file_id') AND seq.seq<9223372036854775807
- AND d.scanner_digest=json_extract($1,'$.scanner')
- AND d.scanner_generation<=json_extract($1,'$.generation')
- AND NOT EXISTS(SELECT 1 FROM background_jobs job WHERE job.kind='dv_title_scan'
-  AND job.state IN ('queued','running','cancelling')
-  AND json_extract(job.payload_json,'$.file_id')=d.file_id)
-RETURNING result_json
-"#
-            .into(),
-            body,
             true,
             true,
         )
@@ -967,6 +932,53 @@ WHERE d.file_id=json_extract($1,'$.payload.file_id')
         ])
         .await?;
     Ok(store.background_job(&episode).await?.is_some())
+}
+
+/// Pre-v4 verdict rows (no encoder class) on each title's current source
+/// whose v3 backend identity is exactly `legacy_identity`. Bounded, oldest
+/// title first.
+pub(super) async fn legacy_fel_verdicts<T: QueueSql>(
+    store: &T,
+    legacy_identity: &str,
+    limit: u32,
+) -> Result<
+    Vec<(
+        i64,
+        crate::transcode::dv_fel_qualification::FelRecipeVerdict,
+    )>,
+    StoreError,
+> {
+    if !digest(legacy_identity) || limit == 0 || limit > 512 {
+        return Err(StoreError::Task("invalid FEL legacy verdict query".into()));
+    }
+    #[derive(Deserialize)]
+    struct Row {
+        file_id: i64,
+        row: crate::transcode::dv_fel_qualification::FelRecipeVerdict,
+    }
+    let rows = store
+        .queue_sql(
+            "SELECT json_object('file_id',f.id,'row',json(variant.value)) AS result_json
+FROM files f, json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
+ THEN json_extract(f.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END) variant
+WHERE f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+ AND json_type(variant.value,'$.encoder') IS NULL
+ AND json_extract(variant.value,'$.request.backend_identity')=json_extract($1,'$.identity')
+ AND json_extract(variant.value,'$.request.source_size')=f.size
+ AND json_extract(variant.value,'$.request.source_mtime')=f.mtime
+ORDER BY f.id LIMIT json_extract($1,'$.limit')"
+                .into(),
+            encode(&serde_json::json!({"identity": legacy_identity, "limit": limit}))?,
+            false,
+            true,
+        )
+        .await?;
+    // A row this build cannot read is not one it can carry over.
+    Ok(rows
+        .iter()
+        .filter_map(|row| decode::<Row>(row).ok())
+        .map(|row| (row.file_id, row.row))
+        .collect())
 }
 
 /// Settled Profile 7 FEL titles whose stored verdict was measured under
@@ -1276,7 +1288,8 @@ UPDATE files SET probe_json=json_set(probe_json,
  '$.plurx_dv_fel_requests_v3',json_set(COALESCE((SELECT json_group_object(key,json(value))
  FROM json_each(CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_requests_v3')='object'
  THEN json_extract(files.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END)
- WHERE json_extract(value,'$.source_size')=files.size AND json_extract(value,'$.source_mtime')=files.mtime),'{}'),
+ WHERE json_extract(value,'$.source_size')=files.size AND json_extract(value,'$.source_mtime')=files.mtime
+  AND (json_extract($1,'$.request.recipe_version') IS NULL OR json_extract(value,'$.recipe_version')>=4)),'{}'),
  '$.'||json_extract($1,'$.identity'),json(json_extract($1,'$.request'))))
 WHERE id=json_extract($1,'$.file') AND size=json_extract($1,'$.size') AND mtime=json_extract($1,'$.mtime')
  AND dv_profile=7 AND dv_el_present=1 AND json_valid(probe_json)
@@ -1284,7 +1297,8 @@ WHERE id=json_extract($1,'$.file') AND size=json_extract($1,'$.size') AND mtime=
  AND (json_type(probe_json,'$.plurx_dv_fel_requests_v3.'||json_extract($1,'$.identity')) IS NOT NULL
  OR (SELECT count(*) FROM json_each(CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_requests_v3')='object'
  THEN json_extract(files.probe_json,'$.plurx_dv_fel_requests_v3') ELSE '{}' END)
- WHERE json_extract(value,'$.source_size')=files.size AND json_extract(value,'$.source_mtime')=files.mtime)<8)
+ WHERE json_extract(value,'$.source_size')=files.size AND json_extract(value,'$.source_mtime')=files.mtime
+  AND (json_extract($1,'$.request.recipe_version') IS NULL OR json_extract(value,'$.recipe_version')>=4))<8)
 "#.into(),encoded.clone()),(r#"
 UPDATE dv_title_jobs_demand AS d SET terminal=0 WHERE d.file_id=json_extract($1,'$.file') AND d.terminal=1
  AND NOT EXISTS(SELECT 1 FROM background_jobs j WHERE j.kind='dv_title_scan' AND j.state IN ('cancelling','cancelled','failed')
