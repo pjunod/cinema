@@ -1410,6 +1410,8 @@ layer; "B-only" means no client parses that wire.
 | `resource_unsupported` (typed 422) | 1 | yes, `sharing_protocol_fixture_resource_unsupported` | B-only | B-only | B-only |
 | `playback_ids` (per-session) | 1 | yes, `sharing_protocol_fixture_per_session_playback_ids` | B-only (B to Source) | B-only | B-only |
 | `receiver_recovery` | 1 + 4 rendered | yes, `sharing_protocol_fixture_receiver_recovery_status` | yes, `sharingRecoveryHTML` | B-only (web node card) | B-only |
+| `start_refusals` (decision and initial Start answers, `retry_codes`, `sentences`, `fallback`) | 16 + 2 codes + 19 sentences | yes, `viewer_sentences_match_the_fixture_for_every_start_and_decision_code` (every `actor_error`, `unavailable` and both `invalid` answers) | yes, `shared-decision.test.js` (retry class = `streamFailure`) | yes, `SharedPlaybackControlTests` (`SharedRefusal`, `SharedStartRetry`) | yes, `SharedDecisionClientTest` (`RefusalException`, `SharedStartRetry`) |
+| `import_rows` (admin import list; null `pairing_code` = read-only, any other bad row fails the list) | 8 | client-only | not read (web renders its own list) | yes, `SharedSharingManagementTests` | yes, `SharedSharingManagementTest` |
 
 Executed 2026-10-04 on the pinned toolchain: plurx-core `--lib` filters
 `sharing_protocol sharing_shared_protocol sharing_file_resources
