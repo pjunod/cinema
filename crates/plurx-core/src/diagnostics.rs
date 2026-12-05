@@ -897,12 +897,12 @@ mod tests {
     use super::*;
     #[test]
     fn the_code_list_is_sorted_unique_snake_case_and_keeps_its_reserved_values_apart() {
-        let list: Value = serde_json::from_str(API_ERROR_CODES_JSON).unwrap();
+        let list: Value = serde_json::from_str(API_ERROR_CODES_JSON).expect("the code list parses");
         let codes: Vec<&str> = list["codes"]
             .as_array()
-            .unwrap()
+            .expect("codes is an array")
             .iter()
-            .map(|c| c.as_str().unwrap())
+            .map(|c| c.as_str().expect("each code is a string"))
             .collect();
         assert!(codes.windows(2).all(|w| w[0] < w[1]), "sorted and unique");
         let snake = |c: &str| {
