@@ -213,14 +213,13 @@ fn write_splice_parameter_sets(
 
 impl Hdr10SpliceFormat {
     pub fn new(ordinary: &Init, producer: &Init) -> Result<Self, Fmp4Error> {
-        for init in [ordinary, producer] {
-            if copy_video_sample_entry_facts(init)?.sample_entry != *b"hvc1"
-                || dolby_vision_record(init)?.is_some()
-            {
-                return Err(unsupported(
-                    "HDR10 splice needs clear hvc1 without Dolby Vision",
-                ));
-            }
+        if copy_video_sample_entry_facts(producer)?.sample_entry != *b"hvc1"
+            || dolby_vision_record(ordinary)?.is_some()
+            || dolby_vision_record(producer)?.is_some()
+        {
+            return Err(unsupported(
+                "HDR10 splice needs a clear HEVC copy and a clear hvc1 producer",
+            ));
         }
         if hevc_hdr10_sample_entry_facts(ordinary)? != hevc_hdr10_sample_entry_facts(producer)? {
             return Err(unsupported(
@@ -415,11 +414,6 @@ impl SpliceVideoFormat {
             .video()
             .ok_or_else(|| unsupported("HDR10 splice has no ordinary video"))?
             .timescale;
-        if copy_video_sample_entry_facts(ordinary)?.sample_entry != *b"hvc1" {
-            return Err(unsupported(
-                "HDR10 in-band splice needs an ordinary hvc1 copy",
-            ));
-        }
         Self::with_range(
             ordinary,
             timescale,
