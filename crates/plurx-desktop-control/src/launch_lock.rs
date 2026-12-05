@@ -1,6 +1,8 @@
 //! Read-only launch lock shared by the unprivileged wrapper and privileged worker.
 //! The daemon inherits a shared lock across exec. Installation takes an exclusive
-//! nonblocking lock only AFTER verified clean exit, closing guard-to-exec races.
+//! lock only AFTER verified clean exit, closing guard-to-exec races; it never
+//! blocks on the lock, and retries only for the few seconds a holder may need
+//! to finish exiting.
 //!
 //! The shared lock stands for one daemon generation and nothing else. It has to
 //! cross the wrapper's exec, so the wrapper clears close-on-exec and names the
@@ -253,7 +255,7 @@ pub(crate) fn acquire_exclusive_within(i: &InstallationV1, wait: Duration) -> Re
                     let holders = holders(&i.paths.state.join(LOCK_NAME));
                     return Err(Error::new(
                         ErrorCode::Busy,
-                        format!("{}; held by {}", error.message, describe(&holders)),
+                        format!("{}; open in {}", error.message, describe(&holders)),
                     ));
                 }
                 std::thread::sleep(INSTALL_LOCK_POLL);
@@ -268,17 +270,29 @@ fn describe(holders: &[(u32, String)]) -> String {
     }
     holders
         .iter()
-        .map(|(pid, name)| format!("{name} (pid {pid})"))
+        .map(|(pid, name)| format!("{} (pid {pid})", printable(name)))
         .collect::<Vec<_>>()
         .join(", ")
 }
-/// Best-effort diagnosis only: processes with the lock inode open, never
-/// authority for any decision.
+/// A process chooses its own name; only plain characters reach the journal.
+fn printable(name: &str) -> String {
+    let kept: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(32)
+        .collect();
+    if kept.is_empty() {
+        "unnamed".into()
+    } else {
+        kept
+    }
+}
+/// Best-effort diagnosis only: processes with the lock file open, never
+/// authority for any decision. Reads link text and never follows a
+/// descriptor, so a process's unreachable mount cannot stall the refusal.
 #[cfg(target_os = "linux")]
 fn holders(lock: &Path) -> Vec<(u32, String)> {
-    let Ok(target) = std::fs::metadata(lock) else {
-        return Vec::new();
-    };
+    let lock = std::fs::canonicalize(lock).unwrap_or_else(|_| lock.to_path_buf());
     let own = std::process::id();
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
@@ -296,8 +310,8 @@ fn holders(lock: &Path) -> Vec<(u32, String)> {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|fd| std::fs::metadata(fd.path()).ok())
-            .any(|m| m.dev() == target.dev() && m.ino() == target.ino());
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|target| target == lock);
         if open {
             let name = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
             found.push((pid, name.trim().to_string()));
@@ -311,7 +325,7 @@ fn holders(lock: &Path) -> Vec<(u32, String)> {
         return Vec::new();
     };
     let args = ["-F".into(), "pc".into(), "--".into(), lock.into()];
-    let Ok((_, text)) = crate::supervisor::output("/usr/sbin/lsof", &args, Duration::from_secs(3))
+    let Ok((_, text)) = crate::supervisor::output("/usr/sbin/lsof", &args, Duration::from_secs(10))
     else {
         return Vec::new();
     };

@@ -922,6 +922,14 @@ mod tests {
         value["command"] = serde_json::json!("sh");
         assert!(serde_json::from_value::<CandidateV1>(value).is_err());
     }
+    /// An inheritable shared lock reaches every child forked while it is held,
+    /// so tests that hold one or fork behind one run one at a time.
+    static INHERITANCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        INHERITANCE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     /// Stands in for a media child the daemon started and did not outlive.
     #[allow(
         clippy::disallowed_methods,
@@ -935,6 +943,7 @@ mod tests {
     }
     #[test]
     fn a_child_of_the_stopped_daemon_does_not_hold_the_installation_lock() {
+        let _serial = serial();
         let scratch = Scratch::new();
         let i = installation(&scratch.0);
         launch_lock::initialize(&i).expect("fixture launch lock");
@@ -950,6 +959,7 @@ mod tests {
     }
     #[test]
     fn a_process_that_keeps_the_installation_lock_is_named_in_the_refusal() {
+        let _serial = serial();
         let scratch = Scratch::new();
         let i = installation(&scratch.0);
         launch_lock::initialize(&i).expect("fixture launch lock");
@@ -973,6 +983,7 @@ mod tests {
     #[test]
     fn the_daemon_confines_only_its_own_installation_lock() {
         use std::os::fd::AsRawFd;
+        let _serial = serial();
         let scratch = Scratch::new();
         let i = installation(&scratch.0);
         launch_lock::initialize(&i).expect("fixture launch lock");
@@ -988,7 +999,37 @@ mod tests {
         assert!(close_on_exec(), "the daemon's lock stops at the daemon");
     }
     #[test]
+    fn the_daemon_confines_the_descriptor_its_wrapper_named_and_forgets_the_name() {
+        let _serial = serial();
+        let scratch = Scratch::new();
+        let i = installation(&scratch.0);
+        launch_lock::initialize(&i).expect("fixture launch lock");
+        let named = || std::env::var_os(launch_lock::INHERITED_FD_ENV);
+        assert!(
+            !launch_lock::confine_inherited_from_environment(&i.paths.state)
+                .expect("an older wrapper names nothing"),
+        );
+        let daemon = launch_lock::acquire(&i, false).expect("wrapper shared lock");
+        let fd = daemon.inherited_fd();
+        std::env::set_var(launch_lock::INHERITED_FD_ENV, "not a descriptor");
+        assert!(launch_lock::confine_inherited_from_environment(&i.paths.state).is_err());
+        std::env::set_var(launch_lock::INHERITED_FD_ENV, fd.to_string());
+        assert!(
+            launch_lock::confine_inherited_from_environment(&i.paths.state)
+                .expect("the wrapper's descriptor"),
+        );
+        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0);
+        assert!(named().is_none(), "no child reads a number closed in it");
+        let mut child = lingering_child();
+        drop(daemon);
+        let installation = launch_lock::acquire_for_installation(&i);
+        child.kill().expect("stop fixture child");
+        child.wait().expect("reap fixture child");
+        installation.expect("the named descriptor stayed with the daemon");
+    }
+    #[test]
     fn source_transaction_holds_start_and_package_replacement_cannot_overlap_daemon_lock() {
+        let _serial = serial();
         let scratch = Scratch::new();
         let i = installation(&scratch.0);
         let c = candidate();
