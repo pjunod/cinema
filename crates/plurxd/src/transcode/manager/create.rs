@@ -34,7 +34,7 @@ fn may_prefer_prepared_native_fel(req: &SessionRequest) -> bool {
         && req
             .audio_delivery
             .as_ref()
-            .and_then(crate::copyseg::native_fel_eac3_channels)
+            .and_then(crate::copyseg::selected_split_eac3_channels)
             .is_none()
         && may_start_native_fel(req)
 }
@@ -67,7 +67,7 @@ fn may_start_native_fel(req: &SessionRequest) -> bool {
         )
         && req.audio_delivery.as_ref().is_none_or(|delivery| {
             matches!(&delivery.action, AudioAction::Encode { codec, .. } if codec == "aac")
-                || crate::copyseg::native_fel_eac3_channels(delivery).is_some()
+                || crate::copyseg::selected_split_eac3_channels(delivery).is_some()
         })
         && req.candidate_context.as_ref().is_some_and(|context| {
             context.retained_output.is_none()

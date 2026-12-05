@@ -207,7 +207,7 @@ const ORDINARY_NEED_MARGIN: f64 = 2.0;
 /// an undecided split holds some: the split yields first.
 const SPLIT_YIELDS: &str = "an undecided native split holds scratch an ordinary write needs";
 
-pub(crate) fn native_fel_eac3_channels(
+pub(crate) fn selected_split_eac3_channels(
     delivery: &plurx_core::playback::audio::AudioDelivery,
 ) -> Option<u16> {
     match &delivery.action {
@@ -476,28 +476,7 @@ impl NativeSplitAuthor {
         init: Init,
         eac3_channels: Option<u16>,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        use fmp4::track_projection::CopyTrackProjection;
-
-        let (tracks, audio_facts) = if let Some(channels) = eac3_channels {
-            let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
-            (
-                tracks,
-                SplitAudioFacts {
-                    codec: facts.codec,
-                    channels: facts.channels,
-                },
-            )
-        } else {
-            let tracks = CopyTrackProjection::new(init)?;
-            let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
-            (
-                tracks,
-                SplitAudioFacts {
-                    codec: facts.codec,
-                    channels: facts.channels,
-                },
-            )
-        };
+        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
         let video = std::sync::Arc::new(fmp4::video_splice::SpliceVideoFormat::new(
             tracks.video_init(),
             48_000,
@@ -595,6 +574,23 @@ struct UnprocessedSplitAuthor {
     source_frames: u64,
 }
 
+fn project_split_tracks(
+    init: Init,
+    eac3_channels: Option<u16>,
+) -> Result<(fmp4::track_projection::CopyTrackProjection, SplitAudioFacts), fmp4::Fmp4Error> {
+    use fmp4::track_projection::CopyTrackProjection;
+
+    let (tracks, codec, channels) = if let Some(channels) = eac3_channels {
+        let (tracks, facts) = CopyTrackProjection::new_with_eac3(init, channels)?;
+        (tracks, facts.codec, facts.channels)
+    } else {
+        let tracks = CopyTrackProjection::new(init)?;
+        let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
+        (tracks, facts.codec, facts.channels)
+    };
+    Ok((tracks, SplitAudioFacts { codec, channels }))
+}
+
 enum RollingSplitAuthor {
     NativeFel(NativeSplitAuthor),
     Unprocessed(UnprocessedSplitAuthor),
@@ -607,14 +603,10 @@ impl RollingSplitAuthor {
         eac3_channels: Option<u16>,
     ) -> Result<Self, fmp4::Fmp4Error> {
         if unprocessed {
-            let tracks = fmp4::track_projection::CopyTrackProjection::new(init)?;
-            let facts = fmp4::aac_lc_sample_entry_facts(tracks.audio_init())?;
+            let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
             Ok(Self::Unprocessed(UnprocessedSplitAuthor {
                 tracks,
-                audio_facts: SplitAudioFacts {
-                    codec: facts.codec,
-                    channels: facts.channels,
-                },
+                audio_facts,
                 audio_end: None,
                 video_end: None,
                 source_frames: 0,
@@ -1012,6 +1004,54 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
                 .map(|(sample, bytes)| (sample.duration, bytes))),
         "split playback must preserve the selected audio packets and times"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn rolling_hdr10_split_preserves_the_negotiated_eac3_soundtrack() {
+    use plurx_core::transcode::split_master::VideoRange;
+
+    let mut reader = FragmentReader::new();
+    reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
+    let Some(Unit::Init(init)) = reader.next_unit().expect("E-AC-3 fixture init") else {
+        panic!("missing fixture init");
+    };
+    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("E-AC-3 fixture media") else {
+        panic!("missing fixture media");
+    };
+    let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
+        .expect("join the fixture tracks");
+
+    let source_video =
+        fmp4::copy_video_sample_entry_facts(&init).expect("source video sample entry");
+    assert!(RollingSplitAuthor::new(init.clone(), true, None).is_err());
+    assert!(RollingSplitAuthor::new(init.clone(), true, Some(2)).is_err());
+    let mut author = RollingSplitAuthor::new(init, true, Some(6)).expect("selected E-AC-3 encode");
+    let (video_init, _, audio_facts) = author.inits();
+    let video_facts = RollingSplitVideoFacts::of(video_init).expect("verified video sample entry");
+    assert_eq!(video_facts.range, VideoRange::Pq);
+    assert_eq!(
+        video_facts.codec.split('.').next().map(str::as_bytes),
+        Some(source_video.sample_entry.as_slice())
+    );
+    assert_eq!((audio_facts.codec, audio_facts.channels), ("ec-3", 6));
+
+    let projected = author
+        .segment(&opening.bytes, 1)
+        .expect("split HDR10 media");
+    for media in [&projected.audio, &projected.video] {
+        let track = &media.tracks[0];
+        let source = fragment.track(track.track_id).expect("original track");
+        assert_eq!(track.base_decode_time, source.base_decode_time);
+        assert!(media
+            .samples_with_bytes(track.track_id)
+            .into_iter()
+            .map(|(sample, bytes)| (sample.duration, bytes))
+            .eq(fragment
+                .samples_with_bytes(track.track_id)
+                .into_iter()
+                .map(|(sample, bytes)| (sample.duration, bytes))));
+    }
 }
 
 #[cfg(test)]
