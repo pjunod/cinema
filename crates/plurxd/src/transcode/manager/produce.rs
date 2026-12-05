@@ -3556,19 +3556,99 @@ impl TranscodeManager {
     }
 }
 
-/// The identity of the output a preparation produces: its payload without
-/// the requesting session's candidate catalog.
+/// The identity of the job a preparation needs: its payload, with the
+/// requesting session's candidate catalog reduced to what decides whether
+/// the job can run and what it builds.
+///
+/// - The planning binding: the job restores its candidate against the
+///   snapshot current when it runs, and a catalog bound to another
+///   generation cannot restore. Playbacks of one generation share a job; a
+///   newer generation gets its own instead of joining one that will stop.
+/// - The selected candidate the job restores.
+/// - Whether the display reported a peak: a stripping copy for one that did
+///   not carries generated HDR10+ ([`crate::hdr10plus_copy_serving`]), a
+///   different output from the same intent.
+///
+/// Everything else in the catalog (the presentation-target revision, client
+/// build and other descriptive caps) moves between playbacks without
+/// changing the output. A catalog that does not parse keys the job whole.
 fn output_preparation_key(
     payload: &plurx_core::store::background_jobs::JobPayload,
 ) -> Result<String, String> {
     let mut value = serde_json::to_value(payload).map_err(|error| error.to_string())?;
-    value
+    let object = value
         .as_object_mut()
-        .ok_or("output preparation payload is not an object")?
-        .remove("candidate_catalog");
+        .ok_or("output preparation payload is not an object")?;
+    if let Some(catalog) = object.remove("candidate_catalog") {
+        object.insert(
+            "candidate_catalog_identity".to_owned(),
+            output_catalog_identity(catalog),
+        );
+    }
     Ok(hex::encode(Sha256::digest(
         serde_json::to_vec(&value).map_err(|error| error.to_string())?,
     )))
+}
+
+/// The part of a queued candidate catalog [`output_preparation_key`] keys by.
+fn output_catalog_identity(catalog: serde_json::Value) -> serde_json::Value {
+    serde_json::from_value::<crate::media_sessions::CandidateCatalogContext>(catalog.clone())
+        .ok()
+        .and_then(|context| {
+            Some(serde_json::json!({
+                "binding": serde_json::to_value(&context.binding).ok()?,
+                "candidate_id": context.candidate.id,
+                "candidate_recipe_digest": context.candidate.recipe_digest,
+                "display_peak_known": crate::hdr10plus_copy_serving::display_peak_known(
+                    Some(&context.caps)
+                ),
+            }))
+        })
+        .unwrap_or(catalog)
+}
+
+#[cfg(test)]
+mod output_preparation_key_tests {
+    use super::output_catalog_identity;
+
+    fn catalog(generation: i64, revision: u32, max_nits: Option<u32>, build: &str) -> serde_json::Value {
+        let mut caps = serde_json::to_value(plurx_core::playback::DeviceCaps::default())
+            .expect("caps");
+        caps["display"] = serde_json::json!({
+            "hdr": true,
+            "dolby_vision": true,
+            "max_nits": max_nits,
+            "presentation_target": { "width_px": 2880, "height_px": 1620, "revision": revision },
+        });
+        caps["client"] = serde_json::json!({ "kind": "web", "build": build });
+        serde_json::json!({
+            "binding": { "generation": generation, "source_digest": "a".repeat(64) },
+            "candidate": {
+                "average_bps": 85237164, "complete_cache": false, "decoder_compatible": true,
+                "grade": "hdr10", "height": 2160, "id": "7d911979132361905d91044f2431dcae",
+                "peak_bps": null,
+                "recipe_digest": [3, 172, 50, 99, 243, 232, 45, 146, 47, 184, 129, 74, 239, 33,
+                    223, 232, 150, 226, 252, 45, 157, 211, 142, 93, 4, 40, 4, 195, 21, 65, 12, 159],
+                "route": "remux", "sustainable": true, "target_height": 2160, "width": 3840,
+            },
+            "caps": caps,
+        })
+    }
+
+    /// The production duplicates: one viewer's successive playbacks differ
+    /// only in the presentation-target revision and client build, and share
+    /// a job. A new planning generation, or a display with or without a
+    /// known peak (generated HDR10+ or not), does not.
+    #[test]
+    fn one_job_per_output_generation_and_hdr10plus_variant() {
+        let base = output_catalog_identity(catalog(75, 1, Some(1000), "a"));
+        assert!(base.get("binding").is_some(), "the catalog parses: {base}");
+        assert_eq!(base, output_catalog_identity(catalog(75, 4, Some(1000), "b")));
+        assert_ne!(base, output_catalog_identity(catalog(76, 1, Some(1000), "a")));
+        assert_ne!(base, output_catalog_identity(catalog(75, 1, None, "a")));
+        // Different peaks in the same targetable range build the same copy.
+        assert_eq!(base, output_catalog_identity(catalog(75, 1, Some(2000), "a")));
+    }
 }
 
 fn output_preparation_has_catalog(payload: &plurx_core::store::background_jobs::JobPayload) -> bool {
