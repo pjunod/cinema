@@ -691,7 +691,7 @@ async fn physical_title_job_qualifies_a_p7_fel_title_and_stores_its_verdict() {
             .expect("probe");
         let identity = state
             .transcode
-            .fel_identity(&tools.backend_digest())
+            .fel_identity(&tools.fel_reconstruction_identity())
             .await
             .expect("identity");
         let q::VerdictState::Current(verdict) =

@@ -75,6 +75,35 @@ pub(crate) const REFIT_MODE_VERSION: &str = "plurx-refit-mode-v3";
 pub(crate) const REFIT_MODE_SOURCES: &str =
     "f18bb061740d61d0c704eb102e70f63b0f7d84baaeb41de08a6ba88b9b40a449";
 
+/// The version of the picture a FEL qualification measures: the
+/// `pq-bilinear` reconstruction `segment_decode_render` exports and the
+/// absolute-light conversion the measurement reads it through. Stored FEL
+/// verdicts are keyed to it (with the recipe and encoder class), not to the
+/// whole helper bundle, so an M7, refit or title-scanner change, or a rebuild
+/// that renders the same bytes, keeps every title's verdict. Bump it only
+/// when what the reconstruction exports changes; [`FEL_RECONSTRUCTION_SOURCES`]
+/// makes any change to its sources fail a test until someone decides which.
+pub(crate) const FEL_RECONSTRUCTION_VERSION: &str = "plurx-fel-reconstruction-v1";
+
+/// The reviewed FEL reconstruction's identity, whichever bundle carries it:
+/// what a reader with no captured tool set (the Picture row) keys a stored
+/// verdict lookup with.
+pub(crate) fn fel_reconstruction_identity() -> String {
+    hash(
+        format!("plurx-dv-fel-reconstruction-identity-v1\0{FEL_RECONSTRUCTION_VERSION}").as_bytes(),
+    )
+}
+/// Source hash reviewed for [`FEL_RECONSTRUCTION_VERSION`], over
+/// `fel_renderer.h`, `fel_compose.h`, `nlq_clipping.h`, `dv_metadata.h`,
+/// `rgb48.h`, `yuv420p10.h`, `base_dv_renderer.h` and
+/// `segment_decode_render.c`, then the `PLURX_DV_DEPENDENCY_INPUTS` line of
+/// `Dockerfile` (the parser the renderer links) and
+/// `tools/dv_quality/bt2020_pq_rgb48.filter`. A change that renders the same
+/// `pq-bilinear` bytes is re-pinned without a bump.
+#[cfg(test)]
+pub(crate) const FEL_RECONSTRUCTION_SOURCES: &str =
+    "da03bf112ae68ee8d5b4aeffa65d92a07f0c339d6d1d1e144674e3c96f3ba53a";
+
 /// Advance with each new title scanner release. All eligible workers must
 /// have the store guard before the first advance. At one generation the
 /// store keeps a title on the digest that bound it, so a scanner whose
@@ -527,6 +556,13 @@ impl ToolSet {
             .as_bytes(),
         )
     }
+    /// What a FEL qualification verdict depends on from this bundle: the
+    /// reviewed version of the reconstruction it measures, not the bundle's
+    /// whole digest (which every M7, refit or scanner change moves). HEVC
+    /// decoding is bit-exact, so the decoder build is not part of it.
+    pub(crate) fn fel_reconstruction_identity(&self) -> String {
+        fel_reconstruction_identity()
+    }
     /// The decoder ABI, as the Developer card reports it.
     pub(crate) fn decoder_abi(&self) -> &str {
         &self.decoder_abi
@@ -858,6 +894,51 @@ mod title_scanner_identity_tests {
         );
     }
 
+    /// A stored FEL verdict is a claim about the picture the reconstruction
+    /// exports, so any change to its sources must decide whether that picture
+    /// changed (bump the version, every title is measured again) or not
+    /// (re-pin, every verdict is kept).
+    #[test]
+    fn fel_reconstruction_version_is_reviewed_against_its_sources() {
+        use sha2::{Digest, Sha256};
+        let mut sources = Sha256::new();
+        for bytes in [
+            &include_bytes!("../../../tools/dv_processing/fel_renderer.h")[..],
+            include_bytes!("../../../tools/dv_processing/fel_compose.h"),
+            include_bytes!("../../../tools/dv_processing/nlq_clipping.h"),
+            include_bytes!("../../../tools/dv_processing/dv_metadata.h"),
+            include_bytes!("../../../tools/dv_processing/rgb48.h"),
+            include_bytes!("../../../tools/dv_processing/yuv420p10.h"),
+            include_bytes!("../../../tools/dv_processing/base_dv_renderer.h"),
+            include_bytes!("../../../tools/dv_processing/segment_decode_render.c"),
+        ] {
+            sources.update(bytes);
+        }
+        let parser = include_str!("../../../Dockerfile")
+            .lines()
+            .find(|line| line.starts_with("ARG PLURX_DV_DEPENDENCY_INPUTS="))
+            .expect("the Dockerfile pins the DV dependency inputs");
+        sources.update(parser.as_bytes());
+        sources.update(include_bytes!(
+            "../../../tools/dv_quality/bt2020_pq_rgb48.filter"
+        ));
+        assert_eq!(
+            hex::encode(sources.finalize()),
+            FEL_RECONSTRUCTION_SOURCES,
+            "the FEL reconstruction changed: if the pq-bilinear picture it exports \
+             changed, bump FEL_RECONSTRUCTION_VERSION (every title is measured again); \
+             either way re-pin FEL_RECONSTRUCTION_SOURCES"
+        );
+        let tools = ToolSet::lifecycle_fixture(backend(b"renderer one"));
+        let other = ToolSet::lifecycle_fixture(backend(b"renderer two"));
+        // Another bundle that renders the same reconstruction keeps verdicts.
+        assert_ne!(tools.backend_digest(), other.backend_digest());
+        assert_eq!(
+            tools.fel_reconstruction_identity(),
+            other.fel_reconstruction_identity()
+        );
+    }
+
     /// A carried-forward verdict is a claim about the scanner's sources, so
     /// any change to them must review the predecessor list before re-pinning.
     #[test]
@@ -917,8 +998,9 @@ mod title_scanner_identity_tests {
         }
     }
 
-    /// Every title-demand reader and writer uses the scanner key; FEL verdicts
-    /// keep the backend key because they measure the renderer.
+    /// Every title-demand reader and writer uses the scanner key, and every
+    /// FEL verdict the reconstruction key. The whole-backend key appears only
+    /// as the v3 identity a node carries its own old verdicts over from.
     #[test]
     fn title_demand_call_sites_use_the_scanner_key() {
         for (name, source) in [
@@ -926,29 +1008,19 @@ mod title_scanner_identity_tests {
             ("dv_title.rs", include_str!("source_probe/dv_title.rs")),
         ] {
             assert!(source.contains("title_scanner_digest()"), "{name}");
-            // The backend key appears only as the FEL identity it measures.
             assert_eq!(
                 source.matches("backend_digest()").count(),
                 source
-                    .matches("fel_identity(&tools.backend_digest())")
+                    .matches("fel_legacy_v3_identity(&tools.backend_digest())")
                     .count(),
                 "{name}"
             );
         }
         let create = include_str!("transcode/manager/create.rs");
-        assert!(create.contains("self.fel_identity(&tools.backend_digest())"));
-        // FEL qualification is now a recipe request that carries no title
-        // demand, so the creator has no scanner-keyed call left. The backend
-        // key may still appear there only as the FEL identity it measures.
-        assert_eq!(
-            create.matches("backend_digest()").count(),
-            create
-                .matches("fel_identity(&tools.backend_digest())")
-                .count()
-                + create
-                    .matches("fel_identity_for_encoder(&tools.backend_digest(), ")
-                    .count()
-        );
+        assert!(create.contains("self.fel_identity(&tools.fel_reconstruction_identity())"));
+        // FEL qualification is a recipe request that carries no title demand,
+        // and its verdicts are keyed to the reconstruction, not the bundle.
+        assert_eq!(create.matches("backend_digest()").count(), 0);
         assert!(!create.contains("dv_title_demand"));
         // The index build is the remaining title-demand writer outside the probe.
         assert!(include_str!("fragindex.rs")
