@@ -1771,6 +1771,7 @@ fn pending_fel_qualification_heap_bytes(pending: &super::PendingFelQualification
         source_mtime: _,
         envelope: _,
         output: _,
+        recipe_version: _,
     } = request;
     source_object_version
         .capacity()
