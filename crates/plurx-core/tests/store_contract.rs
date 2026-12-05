@@ -107,6 +107,8 @@ async fn storage_domain_pending_is_superseded_by_legacy_sqlite_replace() {
     );
 }
 
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/applied_view.rs"]
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
@@ -135,8 +137,6 @@ mod jellyfin_play;
 mod library_schedule;
 #[path = "store_contract/offload.rs"]
 mod offload;
-#[path = "store_contract/access_tokens.rs"]
-mod access_tokens;
 #[path = "store_contract/planning_capacity.rs"]
 mod planning_capacity;
 #[path = "store_contract/playback_device_caps.rs"]

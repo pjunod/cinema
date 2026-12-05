@@ -4,11 +4,11 @@
 //! change; it never answers another audience; edits keep the secret out of
 //! every list.
 use super::*;
-use plurx_core::store::delegation::DelegationClient;
 use plurx_core::store::access_tokens::{
     ApiKeyUpdate, FingerprintOutcome, NewPersonalAccessToken,
     PERSONAL_ACCESS_TOKENS_PER_ACCOUNT_MAX,
 };
+use plurx_core::store::delegation::DelegationClient;
 use plurx_core::store::{DeleteTokenByPrefixOutcome, TokenAudience, TokenAuthentication};
 
 fn digest(label: &str) -> String {
@@ -63,7 +63,13 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
             .await
             .expect("stale mint"));
         assert!(store
-            .personal_access_token_create(pat(&first, owner.id, "laptop", Some(now + 3_600), "hash-one"))
+            .personal_access_token_create(pat(
+                &first,
+                owner.id,
+                "laptop",
+                Some(now + 3_600),
+                "hash-one"
+            ))
             .await
             .expect("mint"));
         assert!(store
@@ -73,11 +79,21 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
 
         // A native bearer for its account, with its current role; never a
         // Jellyfin or handoff credential, and never a row of `tokens`.
-        assert_eq!(native_user(&store, &first).await, Some(owner.id), "{backend}");
-        for audience in [TokenAudience::JellyfinCompatibility, TokenAudience::PlaybackHandoff] {
+        assert_eq!(
+            native_user(&store, &first).await,
+            Some(owner.id),
+            "{backend}"
+        );
+        for audience in [
+            TokenAudience::JellyfinCompatibility,
+            TokenAudience::PlaybackHandoff,
+        ] {
             assert!(
                 matches!(
-                    store.authenticate_token_for(&first, audience).await.expect("auth"),
+                    store
+                        .authenticate_token_for(&first, audience)
+                        .await
+                        .expect("auth"),
                     TokenAuthentication::Unknown
                 ),
                 "{backend}: a personal access token answered {audience:?}"
@@ -102,7 +118,10 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
         assert_eq!(first_row.username, "pat-owner");
         assert!(first_row.is_admin);
         assert_eq!(first_row.expires_at, Some(now + 3_600));
-        assert!(first_row.last_used_at.is_some(), "{backend}: use was recorded");
+        assert!(
+            first_row.last_used_at.is_some(),
+            "{backend}: use was recorded"
+        );
         assert!(store
             .personal_access_tokens(Some(other.id))
             .await
@@ -146,7 +165,11 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
             FingerprintOutcome::Ended,
             "{backend}"
         );
-        assert_eq!(native_user(&store, &first).await, None, "{backend}: still ended");
+        assert_eq!(
+            native_user(&store, &first).await,
+            None,
+            "{backend}: still ended"
+        );
         let row = store
             .personal_access_tokens(Some(owner.id))
             .await
@@ -160,7 +183,13 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
         let replaced = digest("pat-second-replaced");
         assert_eq!(
             store
-                .personal_access_token_replace(owner.id, &second[..8], &replaced, "stale-hash", None)
+                .personal_access_token_replace(
+                    owner.id,
+                    &second[..8],
+                    &replaced,
+                    "stale-hash",
+                    None
+                )
                 .await
                 .expect("stale replace"),
             FingerprintOutcome::PasswordChanged
@@ -212,7 +241,11 @@ async fn personal_access_tokens_authenticate_until_revoked_ended_or_password_cha
             .expect("mint other"));
         assert!(store.delete_user(other.id).await.expect("delete user"));
         assert_eq!(native_user(&store, &last).await, None, "{backend}");
-        assert!(store.personal_access_tokens(None).await.expect("all").is_empty());
+        assert!(store
+            .personal_access_tokens(None)
+            .await
+            .expect("all")
+            .is_empty());
     })
     .await;
 }
@@ -243,7 +276,12 @@ async fn personal_access_tokens_are_bounded_per_account() {
         let first = digest("pat-bound-0");
         assert_eq!(
             store
-                .personal_access_token_update(owner.id, &first[..8], None, Some(Some(unix_seconds() - 1)))
+                .personal_access_token_update(
+                    owner.id,
+                    &first[..8],
+                    None,
+                    Some(Some(unix_seconds() - 1))
+                )
                 .await
                 .expect("end one"),
             FingerprintOutcome::Done
@@ -263,7 +301,11 @@ async fn personal_access_tokens_are_bounded_per_account() {
 async fn api_key_edits_keep_the_key_and_enforce_its_end_date() {
     for_each_backend(|store, backend| async move {
         let key = store
-            .create_api_key("automation", "edit-key-hash", &[scopes::STATUS_READ.to_owned()])
+            .create_api_key(
+                "automation",
+                &digest("edit-key"),
+                &[scopes::STATUS_READ.to_owned()],
+            )
             .await
             .expect("create key");
         assert_eq!(store.api_key_expiry(key.id).await.expect("expiry"), None);
@@ -272,16 +314,16 @@ async fn api_key_edits_keep_the_key_and_enforce_its_end_date() {
             scopes: Some(vec![scopes::SCAN_TRIGGER.to_owned()]),
             disabled: Some(true),
             expires_at: Some(Some(12_345)),
-            key_hash: Some("edit-key-hash-2".into()),
+            key_hash: Some(digest("edit-key-2")),
         };
         assert!(store.api_key_update(key.id, update).await.expect("update"));
         assert!(store
-            .api_key_for_hash("edit-key-hash")
+            .api_key_for_hash(&digest("edit-key"))
             .await
             .expect("old")
             .is_none());
         let edited = store
-            .api_key_for_hash("edit-key-hash-2")
+            .api_key_for_hash(&digest("edit-key-2"))
             .await
             .expect("new")
             .expect("key");
@@ -289,7 +331,10 @@ async fn api_key_edits_keep_the_key_and_enforce_its_end_date() {
         assert_eq!(edited.name, "sonarr");
         assert_eq!(edited.scopes, vec![scopes::SCAN_TRIGGER.to_owned()]);
         assert!(edited.disabled);
-        assert_eq!(store.api_key_expiry(key.id).await.expect("expiry"), Some(12_345));
+        assert_eq!(
+            store.api_key_expiry(key.id).await.expect("expiry"),
+            Some(12_345)
+        );
         assert_eq!(
             store.api_key_expiries().await.expect("expiries"),
             vec![(key.id, 12_345)]

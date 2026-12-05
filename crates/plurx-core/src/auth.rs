@@ -224,9 +224,7 @@ mod tests {
         assert_ne!(token, generate_personal_access_token().expect("second"));
         // Neither of the other kinds is mistaken for one, and it is not a key.
         assert!(!is_personal_access_token(&generate_token().expect("login")));
-        assert!(!is_personal_access_token(
-            &generate_api_key().expect("key")
-        ));
+        assert!(!is_personal_access_token(&generate_api_key().expect("key")));
         assert!(!is_api_key(&token));
     }
 

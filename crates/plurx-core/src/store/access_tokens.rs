@@ -142,8 +142,11 @@ pub trait AccessTokenStore: Send + Sync {
     async fn delegation_rename(&self, id: &str, name: &str) -> Result<bool, StoreError>;
     /// Give an active app connection a new client secret. People stay
     /// connected; the old secret stops working in the same write.
-    async fn delegation_replace_secret(&self, id: &str, secret_hash: &str)
-        -> Result<bool, StoreError>;
+    async fn delegation_replace_secret(
+        &self,
+        id: &str,
+        secret_hash: &str,
+    ) -> Result<bool, StoreError>;
 }
 
 /// Bound on the cross-account sign-in list.
@@ -250,7 +253,10 @@ async fn fingerprint_count<T: Backend + ?Sized>(
             vec![user_id.into(), fingerprint.to_owned().into()],
         )
         .await?;
-    rows.first().map(|r| decode(r)).transpose()?.ok_or_else(invalid)
+    rows.first()
+        .map(|r| decode(r))
+        .transpose()?
+        .ok_or_else(invalid)
 }
 
 async fn unchanged_outcome<T: Backend + ?Sized>(
@@ -258,11 +264,13 @@ async fn unchanged_outcome<T: Backend + ?Sized>(
     user_id: i64,
     fingerprint: &str,
 ) -> Result<FingerprintOutcome, StoreError> {
-    Ok(match fingerprint_count(store, user_id, fingerprint).await? {
-        0 => FingerprintOutcome::NotFound,
-        1 => FingerprintOutcome::PasswordChanged,
-        _ => FingerprintOutcome::Ambiguous,
-    })
+    Ok(
+        match fingerprint_count(store, user_id, fingerprint).await? {
+            0 => FingerprintOutcome::NotFound,
+            1 => FingerprintOutcome::PasswordChanged,
+            _ => FingerprintOutcome::Ambiguous,
+        },
+    )
 }
 
 /// The statement-level guard every addressed write shares: exactly one of
@@ -555,7 +563,8 @@ impl<T: Backend> AccessTokenStore for T {
                     vec![
                         token_hash.to_owned().into(),
                         now.into(),
-                        now.saturating_sub(crate::auth::ACTIVITY_REFRESH_SECS).into(),
+                        now.saturating_sub(crate::auth::ACTIVITY_REFRESH_SECS)
+                            .into(),
                     ],
                 )])
                 .await;
@@ -652,7 +661,11 @@ impl<T: Backend> AccessTokenStore for T {
                 vec![key_id.into()],
             )
             .await?;
-        let exists: i64 = key_rows.first().map(|r| decode(r)).transpose()?.unwrap_or(0);
+        let exists: i64 = key_rows
+            .first()
+            .map(|r| decode(r))
+            .transpose()?
+            .unwrap_or(0);
         if exists != 1 {
             return Ok(false);
         }

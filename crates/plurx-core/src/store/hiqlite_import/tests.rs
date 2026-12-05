@@ -559,7 +559,8 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // v140), leaving the count unchanged. Progressive subtitle operations,
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
-    assert_eq!(names.len(), 128, "review every imported durable table");
+    // 130 with personal access tokens and API-key end dates (SQLite v152).
+    assert_eq!(names.len(), 130, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

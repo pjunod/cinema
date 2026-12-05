@@ -25741,12 +25741,18 @@ async fn a_settings_minted_personal_access_token_opens_admin_routes_until_revoke
     assert_eq!(status, StatusCode::OK, "{issued}");
     let secret = issued["secret"].as_str().expect("secret").to_owned();
     assert!(secret.starts_with("plt_"), "{secret}");
-    let fingerprint = issued["token"]["fingerprint"].as_str().expect("fp").to_owned();
+    let fingerprint = issued["token"]["fingerprint"]
+        .as_str()
+        .expect("fp")
+        .to_owned();
     assert_eq!(fingerprint, plurx_core::auth::hash_token(&secret)[..8]);
     // Ninety days unless chosen otherwise.
     let ends = issued["token"]["expires_at"].as_i64().expect("default end");
     let now = users::unix_now();
-    assert!((now + 89 * 86_400..=now + 91 * 86_400).contains(&ends), "{ends}");
+    assert!(
+        (now + 89 * 86_400..=now + 91 * 86_400).contains(&ends),
+        "{ends}"
+    );
 
     // It is the account: an administrator route opens.
     let (status, body) = call(&app, get("/api/v1/users", Some(&secret))).await;
@@ -25777,7 +25783,11 @@ async fn a_settings_minted_personal_access_token_opens_admin_routes_until_revoke
     // Nor start a playback handoff, which belongs to a sign-in.
     let (status, body) = call(
         &app,
-        post("/api/v1/playback-handoffs", Some(&secret), json!({"file_id":1})),
+        post(
+            "/api/v1/playback-handoffs",
+            Some(&secret),
+            json!({"file_id":1}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -25790,14 +25800,22 @@ async fn a_settings_minted_personal_access_token_opens_admin_routes_until_revoke
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "interactive_sign_in_required");
     // Shortening needs no password; lasting longer ("never") needs it.
-    let (status, body) = call(&app, patch(&uri, Some(&admin), json!({"expires_at":ends - 86_400}))).await;
+    let (status, body) = call(
+        &app,
+        patch(&uri, Some(&admin), json!({"expires_at":ends - 86_400})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (status, body) = call(&app, patch(&uri, Some(&admin), json!({"expires_at":null}))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["code"], "password_required");
     let (status, body) = call(
         &app,
-        patch(&uri, Some(&admin), json!({"expires_at":null,"password":"wrong-one"})),
+        patch(
+            &uri,
+            Some(&admin),
+            json!({"expires_at":null,"password":"wrong-one"}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -25871,7 +25889,9 @@ async fn a_personal_access_token_ends_at_its_date_with_the_password_and_its_role
         .await
         .expect("end it");
     assert_eq!(
-        call(&app, get("/api/v1/users", Some(&dated_secret))).await.0,
+        call(&app, get("/api/v1/users", Some(&dated_secret)))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED,
         "a token past its end date still opened an admin route"
     );
@@ -26037,19 +26057,27 @@ async fn an_api_key_is_renamed_rescoped_disabled_dated_and_replaced_in_place() {
 
     // status:read only: the key is real, the scope is missing.
     assert_eq!(
-        call(&app, post("/api/v1/scan", Some(&key), body.clone())).await.0,
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     let (status, edited) = call(
         &app,
-        patch(&uri, Some(&admin), json!({"name":"sonarr","scopes":["scan:trigger"]})),
+        patch(
+            &uri,
+            Some(&admin),
+            json!({"name":"sonarr","scopes":["scan:trigger"]}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{edited}");
     assert_eq!(edited["name"], "sonarr");
     assert_eq!(edited["scopes"], json!(["scan:trigger"]));
     assert_ne!(
-        call(&app, post("/api/v1/scan", Some(&key), body.clone())).await.0,
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
         StatusCode::FORBIDDEN,
         "the new scope did not take"
     );
@@ -26057,14 +26085,18 @@ async fn an_api_key_is_renamed_rescoped_disabled_dated_and_replaced_in_place() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     // A key is not a user: it cannot edit keys.
     assert_eq!(
-        call(&app, patch(&uri, Some(&key), json!({"name":"x"}))).await.0,
+        call(&app, patch(&uri, Some(&key), json!({"name":"x"})))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
 
     // Disabled, then enabled again.
     call(&app, patch(&uri, Some(&admin), json!({"disabled":true}))).await;
     assert_eq!(
-        call(&app, post("/api/v1/scan", Some(&key), body.clone())).await.0,
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
     let (_, edited) = call(&app, patch(&uri, Some(&admin), json!({"disabled":false}))).await;
@@ -26086,14 +26118,18 @@ async fn an_api_key_is_renamed_rescoped_disabled_dated_and_replaced_in_place() {
         .await
         .expect("end the key");
     assert_eq!(
-        call(&app, post("/api/v1/scan", Some(&key), body.clone())).await.0,
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED,
         "an ended key still opened a key route"
     );
     let (_, edited) = call(&app, patch(&uri, Some(&admin), json!({"expires_at":null}))).await;
     assert!(edited["expires_at"].is_null());
     assert_ne!(
-        call(&app, post("/api/v1/scan", Some(&key), body.clone())).await.0,
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
 
@@ -26108,7 +26144,9 @@ async fn an_api_key_is_renamed_rescoped_disabled_dated_and_replaced_in_place() {
     assert!(new.starts_with("plx_"));
     assert_eq!(replaced["name"], "sonarr");
     assert_eq!(
-        call(&app, post("/api/v1/scan", Some(&key), body.clone())).await.0,
+        call(&app, post("/api/v1/scan", Some(&key), body.clone()))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
     assert_ne!(
@@ -26119,8 +26157,12 @@ async fn an_api_key_is_renamed_rescoped_disabled_dated_and_replaced_in_place() {
 
 #[tokio::test]
 async fn the_access_tokens_overview_lists_every_kind_and_marks_the_callers_sign_in() {
-    let app = test_app();
+    let (app, state) = test_app_with_state();
     let admin = setup_admin(&app).await;
+    // The idle sign-out is on by default once its clock has started.
+    users::start_token_expiry_clock(state.store.as_ref(), users::unix_now())
+        .await
+        .expect("start the clock");
     let tv = login_device(&app, "Living room").await;
     scan_key(&app, &admin, json!(["scan:trigger"])).await;
     mint_pat(&app, &admin, "supersecret", json!({"name":"laptop"})).await;
@@ -26134,7 +26176,10 @@ async fn the_access_tokens_overview_lists_every_kind_and_marks_the_callers_sign_
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{client}");
-    let client_id = client["client"]["id"].as_str().expect("client id").to_owned();
+    let client_id = client["client"]["id"]
+        .as_str()
+        .expect("client id")
+        .to_owned();
 
     // Administrators only.
     assert_eq!(
@@ -26234,10 +26279,16 @@ async fn a_personal_access_token_never_becomes_a_cached_admin_proof() {
         .set_cluster_revocation_capability_ready(true);
     let (_, issued) = mint_pat(&app, &admin, "supersecret", json!({"name":"ops"})).await;
     let secret = issued["secret"].as_str().expect("secret").to_owned();
-    let fingerprint = issued["token"]["fingerprint"].as_str().expect("fp").to_owned();
+    let fingerprint = issued["token"]["fingerprint"]
+        .as_str()
+        .expect("fp")
+        .to_owned();
 
     // Used on ordinary admin routes and on the recovery read: authorized.
-    assert_eq!(call(&app, get("/api/v1/users", Some(&secret))).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, get("/api/v1/users", Some(&secret))).await.0,
+        StatusCode::OK
+    );
     let (status, body) = call(&app, get("/api/v1/cluster/status", Some(&secret))).await;
     assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
@@ -26250,7 +26301,11 @@ async fn a_personal_access_token_never_becomes_a_cached_admin_proof() {
         .await
         .expect("end it");
     let (status, body) = call(&app, get("/api/v1/cluster/status", Some(&secret))).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "an ended token answered from a cache: {body}");
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "an ended token answered from a cache: {body}"
+    );
 }
 
 #[tokio::test]
@@ -26261,7 +26316,10 @@ async fn a_personal_access_token_mints_no_credential_and_stays_out_of_urls() {
     let secret = issued["secret"].as_str().expect("secret").to_owned();
 
     for (uri, body) in [
-        ("/api/v1/keys", json!({"name":"k","scopes":["scan:trigger"]})),
+        (
+            "/api/v1/keys",
+            json!({"name":"k","scopes":["scan:trigger"]}),
+        ),
         (
             "/api/v1/delegation/clients",
             json!({"name":"c","redirect":"https://c.example/api/v1/auth/cinema/callback"}),
@@ -26277,7 +26335,11 @@ async fn a_personal_access_token_mints_no_credential_and_stays_out_of_urls() {
     // them all here).
     let (status, _) = call(
         &app,
-        post("/api/v1/keys", Some(&admin), json!({"name":"k","scopes":["scan:trigger"]})),
+        post(
+            "/api/v1/keys",
+            Some(&admin),
+            json!({"name":"k","scopes":["scan:trigger"]}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -26285,18 +26347,29 @@ async fn a_personal_access_token_mints_no_credential_and_stays_out_of_urls() {
     // Never in a URL: the query carrier ignores it, so the request has no
     // credential at all.
     assert_eq!(
-        call(&app, get(&format!("/api/v1/me?token={secret}"), None)).await.0,
+        call(&app, get(&format!("/api/v1/me?token={secret}"), None))
+            .await
+            .0,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(call(&app, get("/api/v1/me", Some(&secret))).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&secret))).await.0,
+        StatusCode::OK
+    );
 
     // Signing out with it is refused before anything happens, and it keeps
     // working until revoked where it is managed.
     let (status, body) = call(&app, post("/api/v1/auth/logout", Some(&secret), json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["code"], "personal_access_token");
-    assert_eq!(call(&app, get("/api/v1/me", Some(&secret))).await.0, StatusCode::OK);
-    assert_eq!(call(&app, get("/api/v1/me", Some(&admin))).await.0, StatusCode::OK);
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&secret))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&app, get("/api/v1/me", Some(&admin))).await.0,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -26328,5 +26401,9 @@ async fn an_api_key_is_made_with_its_end_date_in_one_request() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (_, listed) = call(&app, get("/api/v1/keys", Some(&admin))).await;
-    assert_eq!(listed.as_array().map(Vec::len), Some(1), "a refused key was not created");
+    assert_eq!(
+        listed.as_array().map(Vec::len),
+        Some(1),
+        "a refused key was not created"
+    );
 }
