@@ -457,36 +457,34 @@ impl TranscodeManager {
         let digest = output_preparation_key(&payload)?;
         let now = crate::media_sessions::unix_ms();
         let proposed_id = uuid::Uuid::new_v4().to_string();
-        let outcome = self
-            .store
-            .enqueue_job(EnqueueJob {
-                id: proposed_id.clone(),
-                payload: payload.clone(),
-                dedupe_key: digest.clone(),
-                priority: 1,
-                not_before_ms: now,
-                now_ms: now,
-                request: JobRequest {
-                    scope: scope.to_owned(),
-                    // Retain one waiter per playback on the shared preparation.
-                    request_id: hex::encode(Sha256::digest(format!("{digest}:{playback_id}"))),
-                    request_digest: digest.clone(),
-                    consumer_kind: consumer_kind.to_owned(),
-                    consumer_ref: file_id.to_string(),
-                    target_node_id: Some(node.to_owned()),
-                    // Viewer demand does not outlive the request retention
-                    // window: a row nothing executes expires instead of
-                    // holding a slot of the shared active-row cap forever.
-                    deadline_ms: Some(
-                        now.saturating_add(
+        let outcome =
+            self.store
+                .enqueue_job(EnqueueJob {
+                    id: proposed_id.clone(),
+                    payload: payload.clone(),
+                    dedupe_key: digest.clone(),
+                    priority: 1,
+                    not_before_ms: now,
+                    now_ms: now,
+                    request: JobRequest {
+                        scope: scope.to_owned(),
+                        // Retain one waiter per playback on the shared preparation.
+                        request_id: hex::encode(Sha256::digest(format!("{digest}:{playback_id}"))),
+                        request_digest: digest.clone(),
+                        consumer_kind: consumer_kind.to_owned(),
+                        consumer_ref: file_id.to_string(),
+                        target_node_id: Some(node.to_owned()),
+                        // Viewer demand does not outlive the request retention
+                        // window: a row nothing executes expires instead of
+                        // holding a slot of the shared active-row cap forever.
+                        deadline_ms: Some(now.saturating_add(
                             plurx_core::store::background_jobs::REQUEST_RETENTION_MS,
-                        ),
-                    ),
-                    retain_identity: false,
-                },
-            })
-            .await
-            .map_err(|error| error.to_string())?;
+                        )),
+                        retain_identity: false,
+                    },
+                })
+                .await
+                .map_err(|error| error.to_string())?;
         let joined = match outcome {
             // Accepted can also mean a new waiter joined an existing job.
             EnqueueOutcome::Accepted { job_id, .. } => {
@@ -773,9 +771,7 @@ impl TranscodeManager {
         file: &plurx_core::domain::MediaFile,
         settings: &crate::vodserve::VodSettings,
     ) -> Result<Option<(String, bool)>, String> {
-        use plurx_core::store::background_jobs::{
-            CopyOutputIntent, CopyOutputProfile, JobPayload,
-        };
+        use plurx_core::store::background_jobs::{CopyOutputIntent, CopyOutputProfile, JobPayload};
         let SessionKind::Copy {
             aac,
             preserve_dolby_vision,
@@ -3611,9 +3607,14 @@ fn output_catalog_identity(catalog: serde_json::Value) -> serde_json::Value {
 mod output_preparation_key_tests {
     use super::output_catalog_identity;
 
-    fn catalog(generation: i64, revision: u32, max_nits: Option<u32>, build: &str) -> serde_json::Value {
-        let mut caps = serde_json::to_value(plurx_core::playback::DeviceCaps::default())
-            .expect("caps");
+    fn catalog(
+        generation: i64,
+        revision: u32,
+        max_nits: Option<u32>,
+        build: &str,
+    ) -> serde_json::Value {
+        let mut caps =
+            serde_json::to_value(plurx_core::playback::DeviceCaps::default()).expect("caps");
         caps["display"] = serde_json::json!({
             "hdr": true,
             "dolby_vision": true,
@@ -3643,15 +3644,26 @@ mod output_preparation_key_tests {
     fn one_job_per_output_generation_and_hdr10plus_variant() {
         let base = output_catalog_identity(catalog(75, 1, Some(1000), "a"));
         assert!(base.get("binding").is_some(), "the catalog parses: {base}");
-        assert_eq!(base, output_catalog_identity(catalog(75, 4, Some(1000), "b")));
-        assert_ne!(base, output_catalog_identity(catalog(76, 1, Some(1000), "a")));
+        assert_eq!(
+            base,
+            output_catalog_identity(catalog(75, 4, Some(1000), "b"))
+        );
+        assert_ne!(
+            base,
+            output_catalog_identity(catalog(76, 1, Some(1000), "a"))
+        );
         assert_ne!(base, output_catalog_identity(catalog(75, 1, None, "a")));
         // Different peaks in the same targetable range build the same copy.
-        assert_eq!(base, output_catalog_identity(catalog(75, 1, Some(2000), "a")));
+        assert_eq!(
+            base,
+            output_catalog_identity(catalog(75, 1, Some(2000), "a"))
+        );
     }
 }
 
-fn output_preparation_has_catalog(payload: &plurx_core::store::background_jobs::JobPayload) -> bool {
+fn output_preparation_has_catalog(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> bool {
     use plurx_core::store::background_jobs::JobPayload;
     matches!(
         payload,

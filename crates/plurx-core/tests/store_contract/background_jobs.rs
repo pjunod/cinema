@@ -7089,10 +7089,13 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             },
         };
         let first = uuid::Uuid::new_v4().to_string();
-        assert!(matches!(
-            store.enqueue_job(enqueue(&first, "a", payload(74, 1000))).await.expect("first"),
-            EnqueueOutcome::Accepted { ref job_id, .. } if *job_id == first
-        ), "{backend}");
+        assert!(
+            matches!(
+                store.enqueue_job(enqueue(&first, "a", payload(74, 1000))).await.expect("first"),
+                EnqueueOutcome::Accepted { ref job_id, .. } if *job_id == first
+            ),
+            "{backend}"
+        );
         let second = uuid::Uuid::new_v4().to_string();
         match store
             .enqueue_job(enqueue(&second, "b", payload(76, 1000)))
@@ -7100,15 +7103,29 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             .expect("second")
         {
             EnqueueOutcome::Accepted { job_id, .. } => {
-                assert_eq!(job_id, first, "{backend}: the later playback joins the queued job");
+                assert_eq!(
+                    job_id, first,
+                    "{backend}: the later playback joins the queued job"
+                );
             }
             other => panic!("{backend}: a catalog-only difference must join, got {other:?}"),
         }
-        assert!(store.background_job(&second).await.expect("lookup").is_none(), "{backend}");
+        assert!(
+            store
+                .background_job(&second)
+                .await
+                .expect("lookup")
+                .is_none(),
+            "{backend}"
+        );
         assert!(
             matches!(
                 store
-                    .enqueue_job(enqueue(&uuid::Uuid::new_v4().to_string(), "c", payload(76, 2000)))
+                    .enqueue_job(enqueue(
+                        &uuid::Uuid::new_v4().to_string(),
+                        "c",
+                        payload(76, 2000)
+                    ))
                     .await
                     .expect("other output"),
                 EnqueueOutcome::Conflict
@@ -7116,7 +7133,11 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             "{backend}: a different output under the same key still conflicts"
         );
 
-        let before = store.background_job(&first).await.expect("job").expect("row");
+        let before = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
         let refresh = |payload: JobPayload, now_ms: i64| RefreshOutputJobCatalog {
             job_id: first.clone(),
             dedupe_key: key.clone(),
@@ -7124,18 +7145,30 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             now_ms,
         };
         assert!(
-            !store.refresh_output_job_catalog(refresh(payload(76, 2000), 1001)).await.expect("refresh"),
+            !store
+                .refresh_output_job_catalog(refresh(payload(76, 2000), 1001))
+                .await
+                .expect("refresh"),
             "{backend}: a different output is never swapped in"
         );
         assert!(
-            store.refresh_output_job_catalog(refresh(payload(76, 1000), 1001)).await.expect("refresh"),
+            store
+                .refresh_output_job_catalog(refresh(payload(76, 1000), 1001))
+                .await
+                .expect("refresh"),
             "{backend}"
         );
-        let refreshed = store.background_job(&first).await.expect("job").expect("row");
+        let refreshed = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
         assert_eq!(refreshed.revision, before.revision + 1, "{backend}");
         assert_eq!(refreshed.state, JobState::Queued, "{backend}");
         match &refreshed.supported_payload().expect("payload") {
-            JobPayload::EncodedOutputPrepare { candidate_catalog, .. } => assert_eq!(
+            JobPayload::EncodedOutputPrepare {
+                candidate_catalog, ..
+            } => assert_eq!(
                 candidate_catalog,
                 &Some(serde_json::json!({ "binding": { "generation": 76 } })),
                 "{backend}"
@@ -7143,7 +7176,10 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             other => panic!("{backend}: {other:?}"),
         }
         assert!(
-            !store.refresh_output_job_catalog(refresh(payload(76, 1000), 1002)).await.expect("same"),
+            !store
+                .refresh_output_job_catalog(refresh(payload(76, 1000), 1002))
+                .await
+                .expect("same"),
             "{backend}: an unchanged catalog writes nothing"
         );
 
@@ -7186,10 +7222,17 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             other => panic!("{backend}: claim {other:?}"),
         };
         assert!(
-            !store.refresh_output_job_catalog(refresh(payload(80, 1000), 1005)).await.expect("running"),
+            !store
+                .refresh_output_job_catalog(refresh(payload(80, 1000), 1005))
+                .await
+                .expect("running"),
             "{backend}: a claimed job keeps the catalog it restores from"
         );
-        let running = store.background_job(&first).await.expect("job").expect("row");
+        let running = store
+            .background_job(&first)
+            .await
+            .expect("job")
+            .expect("row");
         assert_eq!(running.revision, claimed.revision, "{backend}");
     })
     .await;
