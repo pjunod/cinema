@@ -82,7 +82,8 @@ Five surfaces, five different rules:
   and permanent item identities. Implementation and qualification remain open (§25).
 - **Plex-compat** — XML at Plex's own absolute paths, `X-Plex-Token` carrying
   a plurx token. Tier 1: the endpoint set the Kodi-family clients actually
-  use. plex.tv is never contacted.
+  use. The façade never contacts plex.tv (REQ-PLEX-3); only the Plex source
+  connector does, server-side (REQ-PLEX-4).
 - **Web app and health** — unauthenticated static assets, plus the three
   endpoints a load balancer and a Prometheus scraper need.
 - **Internal RPCs** — node-to-node only, signed with per-node Ed25519 cluster
@@ -4396,8 +4397,10 @@ that can never connect. The port can be overridden by environment variable; an
 unparseable value or a port the kernel refuses disables the responder with a
 warning rather than failing startup.
 
-**plex.tv is never contacted.** There is no PIN-link flow and no sign-in
-redirect anywhere in the crate. Tier 2 — emulating plex.tv so Infuse, VidHub,
+**The façade never contacts plex.tv** (REQ-PLEX-3). There is no PIN-link flow
+and no sign-in redirect anywhere in `plurx-compat-plex`. The separate Plex
+source connector (REQ-PLEX-4, `plurx-plex`) does contact plex.tv, server-side,
+to link a user's own Plex account and import Plex servers as shared sources. Tier 2 — emulating plex.tv so Infuse, VidHub,
 Symfonium and the official Plex apps work — is deferred.
 
 **What the façade does not expose.** Books and Home libraries have no honest
@@ -4831,12 +4834,32 @@ fetched token), `409 sharing_plex_token_rejected` (the server rejected the
 import's token, or the importing account unlinked; an administrator refreshes
 the import) and `503
 sharing_plex_account_unavailable` (plex.tv unreachable), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
-sharing_start_capacity` and `503 sharing_start_unavailable`. Its `/decision`
+sharing_start_capacity` and `503 sharing_start_unavailable`. A dead import token answers the decision as well as the Start with `409
+sharing_plex_token_rejected`; its `message` tells an administrator what to do
+and anyone else whom to ask. Its `/decision`
 is answered from the Plex catalogue without a transcoder call: always
 `method: "transcode"` with `play_url` equal to `delivery.sessions_url`, SDR
 MPEG-TS, AAC audio of at most two channels, every subtitle burned; the viewer refusals above
 are answered there too. A fresh Start from the same `playback_id` replaces
 that player's live Plex session, and a session idle for 300 s ends.
+
+**Source failure reasons.** When this server reads a Source's own server
+directly (a Plex import), a failure that is not a typed refusal keeps its
+generic code (`503 sharing_source_unavailable` on catalogue reads, `503
+sharing_decision_unavailable` on `/decision`) and adds a `reason` field from a
+closed, source-neutral set: `source_unreachable`, `source_credentials_rejected`
+(the import's own credential), `source_access_refused`, `source_protocol`. A
+viewer's own credential rejected is answered as `source_access_refused`, never
+as the import's credential gone. The field is additive: Cinema peer failures
+carry none, and a client that reads only `code` sees the answer it always did.
+A client must treat an unknown `reason` as absent.
+
+**Viewer-facing `message`.** On the shared decision, Start and catalogue
+routes `message` is always a literal sentence this server wrote, chosen per
+code, per `reason`, and (for `sharing_plex_token_rejected`) per whether the
+viewer is an administrator. It never contains text from Plex or from a peer
+server (error bodies, decision texts). Native apps show it as sent; the web
+client keeps its own closed code table and ignores it.
 
 Shared Start reads `x-plurx-startup-remaining-ms`. B forwards it only to peers
 advertising `start_budget_v1`; one ingress clock bounds discovery and answer

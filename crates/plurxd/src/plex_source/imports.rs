@@ -81,6 +81,15 @@ pub(crate) struct PlexServerImport {
     /// Disabled because the server's database was rebuilt: importing again
     /// brings it back under the new epoch.
     pub rebuilt: bool,
+    /// The import's own token no longer plays (plan §10 "Admin sees
+    /// Refresh"): a server rejected it on this node since its last refresh,
+    /// or the account that imported it unlinked. Viewers are answered
+    /// `sharing_plex_token_rejected` meanwhile.
+    pub token_rejected: bool,
+    /// Whether the calling administrator imported it: only they can
+    /// refresh it; anyone else disconnects it, imports it again and
+    /// assigns its libraries again.
+    pub importer: bool,
 }
 
 fn source_name(name: &str) -> String {
@@ -263,11 +272,25 @@ pub(crate) async fn servers(
                             .plex_server_epoch(&record.client_identifier)
                             .await
                             .map_err(|_| PlexImportError::Store)?;
+                        let active = summary.state == "active";
+                        let token_rejected = active
+                            && (state
+                                .sharing
+                                .plex
+                                .token_rejected(record.import_id, record.updated_at_ms)
+                                || state
+                                    .store
+                                    .get_plex_account(record.linked_user_id)
+                                    .await
+                                    .map_err(|_| PlexImportError::Store)?
+                                    .is_none());
                         Some(PlexServerImport {
                             id: summary.id,
                             rebuilt: summary.state == "disabled"
                                 && current.is_some_and(|c| c.epoch != summary.catalogue_epoch),
                             state: summary.state,
+                            token_rejected,
+                            importer: record.linked_user_id == admin,
                         })
                     }
                 }

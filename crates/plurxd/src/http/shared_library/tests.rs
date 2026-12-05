@@ -4090,3 +4090,56 @@ async fn sharing_private_history_answers_pass_the_receiver_content_guard() {
         assert!(!body.contains(".into_response())"), "{handler}");
     }
 }
+
+/// A Cinema peer's failures keep exactly the answer they always had; only a
+/// Source's own server failure carries the additive, neutral `reason`.
+#[tokio::test]
+async fn sharing_source_failures_carry_a_neutral_reason_and_cinema_failures_none() {
+    use crate::sharing_client::{PeerError, SourceCredential, SourceFailure};
+    async fn body(error: ApiError) -> (StatusCode, serde_json::Value) {
+        let response = axum::response::IntoResponse::into_response(error);
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("json"))
+    }
+    let (status, cinema) = body(peer_failure(PeerError::Unavailable)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        cinema,
+        serde_json::json!({"code":"sharing_source_unavailable","message":"sharing source unavailable"})
+    );
+    for (reason, credential, wire) in [
+        (
+            SourceFailure::Unreachable,
+            SourceCredential::Import,
+            "source_unreachable",
+        ),
+        (
+            SourceFailure::CredentialsRejected,
+            SourceCredential::Import,
+            "source_credentials_rejected",
+        ),
+        (
+            SourceFailure::CredentialsRejected,
+            SourceCredential::Viewer,
+            "source_access_refused",
+        ),
+        (
+            SourceFailure::Protocol,
+            SourceCredential::Import,
+            "source_protocol",
+        ),
+    ] {
+        let (status, value) =
+            body(peer_failure(PeerError::SourceFailed { reason, credential })).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(value["code"], "sharing_source_unavailable");
+        assert_eq!(value["reason"], wire);
+        assert_eq!(value["message"], reason.answered(credential).sentence());
+    }
+}

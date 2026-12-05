@@ -530,8 +530,16 @@ Implements the endpoint set the Kodi-family clients actually use: `/identity`,
 else, so the transcode-decision, `/:/progress` and `/playlists` endpoints an
 older draft of this section listed are absent. Responses are XML
 `MediaContainer`; content negotiation is not implemented. `X-Plex-Token`
-values are plurx tokens. plex.tv is never contacted (REQ-PLEX-3); plex.tv *emulation* for
+values are plurx tokens. The façade never contacts plex.tv (REQ-PLEX-3); plex.tv *emulation* for
 Infuse/official apps is deferred Tier 2 (see [CLIENTS.md](CLIENTS.md) §3).
+
+The opposite direction, Cinema as a Plex *client*, is the Plex source connector
+(REQ-PLEX-4): `plurx-plex` links a user's Plex account through plex.tv and reads
+an imported Plex Media Server, and `plurxd`'s `plex_source` serves that server as
+a Shared Libraries source kind (`ImportKind::Plex`) through the same catalogue,
+decision and Start surfaces as a Cinema peer. It is the only component that talks
+to plex.tv. Its tokens stay server-side, and its failures reach generic surfaces
+only as neutral reasons ([features/PLEX-SOURCE-CONNECTOR-PLAN.md](features/PLEX-SOURCE-CONNECTOR-PLAN.md)).
 
 It's a façade over shared services rather than a fork so that a bug fixed in the
 decision engine is fixed for both a native client and Kodi at once — there is one

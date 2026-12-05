@@ -7,7 +7,6 @@
 //! that user's own requests.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,27 +33,6 @@ const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
 /// One plex.tv resources request, whatever the client's own timeout: a
 /// Start waits on it.
 const RESOURCES_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// plex.tv resources requests for viewers' own links, by outcome
-/// (`plurx_plex_source_requests_total`). `plurx_plex_requests_total` is the
-/// Plex-compat façade's census, a different surface.
-static TV_RESOURCES: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-const TV_OUTCOMES: [&str; 3] = ["ok", "rejected", "unreachable"];
-
-/// The Plex source connector's plex.tv requests, for `/metrics`.
-pub(crate) fn prometheus() -> String {
-    let mut out = String::from(
-        "# HELP plurx_plex_source_requests_total plex.tv requests the Plex source connector made for viewers' own links, by endpoint and outcome.\n\
-         # TYPE plurx_plex_source_requests_total counter\n",
-    );
-    for (index, outcome) in TV_OUTCOMES.iter().enumerate() {
-        out.push_str(&format!(
-            "plurx_plex_source_requests_total{{endpoint=\"tv_resources\",outcome=\"{outcome}\"}} {}\n",
-            TV_RESOURCES[index].load(Ordering::Relaxed)
-        ));
-    }
-    out
-}
 
 /// Where a viewer's own link stands for one Plex server (T4b, design
 /// §2.1). The token is never stored: it lives in this answer and in the
@@ -580,12 +558,6 @@ impl PlexAccountManager {
             }
         }
         .await;
-        let index = match outcome {
-            Ok(_) => 0,
-            Err(CachedFailure::Rejected) => 1,
-            Err(CachedFailure::Unreachable) => 2,
-        };
-        TV_RESOURCES[index].fetch_add(1, Ordering::Relaxed);
         if matches!(outcome, Err(CachedFailure::Rejected)) {
             // Only plex.tv's own refusal marks the link; the settings card
             // then asks the viewer to link again.
@@ -976,9 +948,10 @@ mod tests {
             ServerAccess::Listed { .. }
         ));
         assert_eq!(fake.resources.load(Ordering::SeqCst), asked + 1);
-        assert!(prometheus().contains(
-            "plurx_plex_source_requests_total{endpoint=\"tv_resources\",outcome=\"rejected\"}"
-        ));
+        // Counted where plurx-plex sends every request (T5 metrics).
+        assert!(plurx_plex::metrics::requests()
+            .iter()
+            .any(|(e, o, n)| *e == "tv_resources" && *o == "unauthorized" && *n > 0));
     }
 
     #[test]

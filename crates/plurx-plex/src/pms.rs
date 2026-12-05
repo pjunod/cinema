@@ -51,6 +51,17 @@ pub enum PmsError {
     WrongServer,
 }
 
+impl From<crate::metrics::SendError> for PmsError {
+    fn from(error: crate::metrics::SendError) -> Self {
+        match error {
+            crate::metrics::SendError::Transport(text) => PmsError::Transport(text),
+            crate::metrics::SendError::Deadline => {
+                PmsError::Transport("the Plex server did not answer".into())
+            }
+        }
+    }
+}
+
 /// Where requests go: a base URL and, for a `plex.direct` name, the address
 /// its host must resolve to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,10 +428,9 @@ impl PmsClient {
         req: reqwest::RequestBuilder,
         limit: usize,
     ) -> Result<(Vec<u8>, Option<String>), PmsError> {
-        let mut res = req
-            .send()
+        let mut res = crate::metrics::send(req, None)
             .await
-            .map_err(|e| PmsError::Transport(e.without_url().to_string()))?;
+            .map_err(PmsError::from)?;
         match res.status().as_u16() {
             401 => return Err(PmsError::Unauthorized),
             403 => return Err(PmsError::Forbidden),

@@ -301,9 +301,11 @@ async fn start(
                 playback_id: request.playback_id,
                 headers,
                 peer,
+                viewer_admin: user.is_admin,
             },
         )
-        .await;
+        .await
+        .inspect_err(crate::plex_source::metrics::refused);
     }
     let (intent, wrapper) = prepare(
         scope,

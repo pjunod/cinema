@@ -1029,6 +1029,9 @@ async fn an_idle_plex_session_ends_and_settles_and_a_touched_one_does_not() {
 /// T4b: the account a Plex title plays as.
 mod accounts;
 
+/// T5: failure reasons and the rejected import token.
+mod failures;
+
 /// Gap 3: the pre-session decision for a Plex file, through the public
 /// router, then the Start it describes.
 mod decision {

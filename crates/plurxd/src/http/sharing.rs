@@ -1137,7 +1137,8 @@ pub(crate) fn peer_error_code(error: &crate::sharing_client::PeerError) -> &'sta
         | PeerError::StartNotPrepared { .. }
         | PeerError::StartNotYet { .. }
         | PeerError::DolbyVisionUnsupported
-        | PeerError::SourceRefused { .. } => "sharing_peer_unavailable",
+        | PeerError::SourceRefused { .. }
+        | PeerError::SourceFailed { .. } => "sharing_peer_unavailable",
     }
 }
 fn peer_error(error: crate::sharing_client::PeerError) -> ApiError {

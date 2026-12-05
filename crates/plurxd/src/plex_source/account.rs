@@ -13,7 +13,7 @@
 //!    link the import's token plays for nobody (`sharing_plex_token_rejected`,
 //!    rules 1 and 4).
 //! 2. A shared server plays for nobody else until T4c
-//!    (`sharing_plex_viewer_link_required`).
+//!    (`sharing_plex_viewer_link_required`, whose sentence says so).
 //! 3. The viewer's own link lists the owned server with a token:
 //!    [`TokenSource::Viewer`], that token. A plex.tv 401 refuses with
 //!    `sharing_plex_viewer_relink_required` (no fallback, A-0D767D4F); an
@@ -60,6 +60,13 @@ pub(crate) struct PlayingAccount {
     /// records it, and renewal requires the link to still be it.
     pub(crate) account_uuid: Option<String>,
     pub(crate) token: PlexToken,
+    /// The import whose server plays, and its adjunct's `updated_at_ms`:
+    /// which import token a rejection marks for its administrator.
+    pub(crate) import_id: uuid::Uuid,
+    pub(crate) import_updated_at_ms: i64,
+    /// Whether the viewer who started is an administrator: they are told
+    /// what to do about a rejected import token, a viewer whom to ask.
+    pub(crate) viewer_admin: bool,
 }
 
 impl TokenSource {
@@ -107,10 +114,24 @@ impl PlayingAccount {
     }
 
     /// The server rejected this token (a PMS 401): a viewer's token is
-    /// forgotten, so the next Start asks plex.tv again.
+    /// forgotten, so the next Start asks plex.tv again; the import's is
+    /// marked for its administrator, until a refresh replaces it.
     pub(crate) fn rejected(&self, state: &AppState) {
         if self.source == TokenSource::Viewer {
             state.plex_accounts.evict(self.user_id);
+        } else {
+            state
+                .sharing
+                .plex
+                .mark_token_rejected(self.import_id, self.import_updated_at_ms);
+        }
+    }
+
+    /// The server accepted this token (Plex answered a Start's decision):
+    /// the import's own token is no longer marked rejected on this node.
+    pub(crate) fn accepted(&self, state: &AppState) {
+        if self.source != TokenSource::Viewer {
+            state.sharing.plex.clear_token_rejected(self.import_id);
         }
     }
 
@@ -120,7 +141,7 @@ impl PlayingAccount {
     pub(crate) fn rejected_answer(&self) -> ApiError {
         match self.source {
             TokenSource::Viewer => viewer_token_rejected(),
-            TokenSource::Importer | TokenSource::Admin => token_rejected(),
+            TokenSource::Importer | TokenSource::Admin => token_rejected(self.viewer_admin),
         }
     }
 }
@@ -134,7 +155,7 @@ pub(crate) fn relink_required() -> ApiError {
     refusal(
         StatusCode::CONFLICT,
         "sharing_plex_viewer_relink_required",
-        "Plex no longer accepts your linked account; link it again",
+        "Plex no longer accepts your linked Plex account. Link it again under Settings → Account in the Cinema web app.",
     )
 }
 
@@ -159,15 +180,26 @@ pub(crate) fn viewer_token_rejected() -> ApiError {
 }
 
 /// The import's own token cannot play: the server rejected it, or the
-/// account that imported the server unlinked. An administrator refreshes
-/// the import. The copy reads right for the administrator too.
-pub(crate) fn token_rejected() -> ApiError {
+/// account that imported the server unlinked. The importing administrator
+/// refreshes the import; any other administrator disconnects it under
+/// Settings → Sharing, imports it again and assigns its libraries again (a
+/// live import cannot be imported over; the revived import has no viewer
+/// assignments).
+/// The sentence is chosen for the viewer (A-29363311): an administrator is
+/// told what to do, anyone else whom to ask. Native apps show it as sent.
+pub(crate) fn token_rejected(viewer_admin: bool) -> ApiError {
     refusal(
         StatusCode::CONFLICT,
         "sharing_plex_token_rejected",
-        "Cinema's sign-in to this Plex server is no longer valid; an administrator needs to refresh the Plex import",
+        if viewer_admin {
+            TOKEN_REJECTED_ADMIN
+        } else {
+            TOKEN_REJECTED_VIEWER
+        },
     )
 }
+pub(crate) const TOKEN_REJECTED_VIEWER: &str = "This Plex server no longer accepts Cinema's sign-in. An administrator needs to refresh the Plex import.";
+pub(crate) const TOKEN_REJECTED_ADMIN: &str = "This Plex server no longer accepts Cinema's sign-in. The administrator who imported it can refresh it under Settings → Account → Your Plex servers in the Cinema web app; anyone else disconnects it under Settings → Sharing, imports it again and assigns its libraries again.";
 
 /// plex.tv could not be asked which servers the viewer's link reaches.
 pub(crate) fn account_unavailable() -> ApiError {
@@ -192,8 +224,11 @@ pub(crate) async fn choose(
     state: &AppState,
     reader: &PlexReader<'_>,
     user: i64,
+    viewer_admin: bool,
 ) -> Result<(PlayingAccount, bool), ApiError> {
     let record = reader.record();
+    let import_id = record.import_id;
+    let import_updated_at_ms = record.updated_at_ms;
     // The import's token plays only while its importing account is still
     // linked: after that account unlinks, nobody starts under it (the
     // administrator refreshes or re-imports). A store error is transient.
@@ -203,7 +238,7 @@ pub(crate) async fn choose(
             .get_plex_account(record.linked_user_id)
             .await
             .map_err(|_| start_unavailable())?
-            .ok_or_else(token_rejected)
+            .ok_or_else(|| token_rejected(viewer_admin))
     };
     if user == record.linked_user_id {
         // The importing account's own link names the account.
@@ -214,6 +249,9 @@ pub(crate) async fn choose(
                 user_id: user,
                 account_uuid: Some(link.account_uuid),
                 token: reader.token().clone(),
+                import_id,
+                import_updated_at_ms,
+                viewer_admin,
             },
             false,
         ));
@@ -239,6 +277,9 @@ pub(crate) async fn choose(
                 user_id: user,
                 account_uuid: Some(account_uuid),
                 token,
+                import_id,
+                import_updated_at_ms,
+                viewer_admin,
             },
             fresh,
         )),
@@ -252,6 +293,9 @@ pub(crate) async fn choose(
                     user_id: record.linked_user_id,
                     account_uuid: None,
                     token: reader.token().clone(),
+                    import_id,
+                    import_updated_at_ms,
+                    viewer_admin,
                 },
                 false,
             ))
@@ -270,9 +314,10 @@ pub(crate) async fn confirm(
     state: &AppState,
     reader: &PlexReader<'_>,
     user: i64,
+    viewer_admin: bool,
     rating_key: &str,
 ) -> Result<PlayingAccount, ApiError> {
-    let (mut account, mut fresh) = choose(state, reader, user).await?;
+    let (mut account, mut fresh) = choose(state, reader, user, viewer_admin).await?;
     if account.source != TokenSource::Viewer {
         return Ok(account);
     }
@@ -285,7 +330,7 @@ pub(crate) async fn confirm(
                 if fresh {
                     return Err(viewer_token_rejected());
                 }
-                let (again, _) = choose(state, reader, user).await?;
+                let (again, _) = choose(state, reader, user, viewer_admin).await?;
                 if again.source != TokenSource::Viewer {
                     // plex.tv no longer lists the server: refused within
                     // this Start, never moved to the administrator's account.
@@ -322,6 +367,9 @@ mod tests {
             user_id: 7,
             account_uuid: (source != TokenSource::Admin).then(|| "acct".into()),
             token: PlexToken::new("token").expect("token"),
+            import_id: uuid::Uuid::nil(),
+            import_updated_at_ms: 1,
+            viewer_admin: false,
         }
     }
 
@@ -384,6 +432,14 @@ mod tests {
                 code(account.rejected_answer()),
                 (StatusCode::CONFLICT, Some("sharing_plex_token_rejected"))
             );
+            // The administrator is told what to do; anyone else whom to ask.
+            let text = |account: &PlayingAccount| account.rejected_answer().refusal_text();
+            assert_eq!(text(&account), TOKEN_REJECTED_VIEWER);
+            let admin_viewer = PlayingAccount {
+                viewer_admin: true,
+                ..account.clone()
+            };
+            assert_eq!(text(&admin_viewer), TOKEN_REJECTED_ADMIN);
         }
     }
 }

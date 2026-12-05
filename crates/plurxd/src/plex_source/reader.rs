@@ -30,7 +30,7 @@ use plurx_plex::pms::{select_connection, ListQuery, ListSort, Metadata, Metadata
 use plurx_plex::{ClientInfo, PlexToken, PmsClient, PmsError, ServerTarget};
 use sha2::{Digest, Sha256};
 
-use crate::sharing_client::PeerError;
+use crate::sharing_client::{PeerError, SourceCredential, SourceFailure};
 use crate::state::AppState;
 
 use super::catalogue;
@@ -55,6 +55,11 @@ struct Selected {
 pub(crate) struct PlexConnections {
     info: tokio::sync::OnceCell<ClientInfo>,
     selected: std::sync::Mutex<HashMap<uuid::Uuid, Selected>>,
+    /// Imports whose own token the server rejected (a PMS 401) on this
+    /// node, with the adjunct's `updated_at_ms` it was rejected under. A
+    /// refresh writes a new token and a new `updated_at_ms`, which retires
+    /// the mark without touching it; a later accepted read clears it.
+    rejected: std::sync::Mutex<HashMap<uuid::Uuid, i64>>,
 }
 
 impl PlexConnections {
@@ -99,6 +104,34 @@ impl PlexConnections {
         );
     }
 
+    /// The server rejected `import`'s own token, as stored at `updated_at_ms`.
+    pub(crate) fn mark_token_rejected(&self, import: uuid::Uuid, updated_at_ms: i64) {
+        self.rejected
+            .lock()
+            .expect("plex rejected tokens")
+            .insert(import, updated_at_ms);
+    }
+
+    /// The server accepted `import`'s own token again (a sections read or
+    /// a Start's decision).
+    pub(crate) fn clear_token_rejected(&self, import: uuid::Uuid) {
+        let mut rejected = self.rejected.lock().expect("plex rejected tokens");
+        if !rejected.is_empty() {
+            rejected.remove(&import);
+        }
+    }
+
+    /// Whether this node saw the server reject `import`'s token as it is
+    /// stored now (`updated_at_ms`): what an administrator is shown so they
+    /// know to refresh. Node-local, like every transport observation.
+    pub(crate) fn token_rejected(&self, import: uuid::Uuid, updated_at_ms: i64) -> bool {
+        self.rejected
+            .lock()
+            .expect("plex rejected tokens")
+            .get(&import)
+            .is_some_and(|at| *at == updated_at_ms)
+    }
+
     /// Forget a connection that failed, or one an import's refresh replaced,
     /// so the next read probes again.
     pub(crate) fn forget_selection(&self, import: uuid::Uuid) {
@@ -130,8 +163,10 @@ impl PlexConnections {
     }
 }
 
-/// A PMS failure as the catalogue paths report it. Tokens never reach logs.
-fn peer(import: uuid::Uuid, error: PmsError) -> PeerError {
+/// A PMS failure as the catalogue paths report it, read with `credential`.
+/// The Plex reason stays in the log; the answer carries only the neutral
+/// [`SourceFailure`]. Tokens never reach logs.
+pub(crate) fn peer(import: uuid::Uuid, error: PmsError, credential: SourceCredential) -> PeerError {
     let reason = match &error {
         PmsError::Unauthorized => "plex_token_rejected",
         PmsError::Forbidden => "plex_access_refused",
@@ -140,13 +175,19 @@ fn peer(import: uuid::Uuid, error: PmsError) -> PeerError {
         PmsError::NotFound | PmsError::Status(_) => "plex_status",
         PmsError::Protocol(_) => "plex_protocol",
     };
-    tracing::warn!(target: "plurx::sharing", %import, reason, %error, "Plex catalogue read failed");
+    tracing::warn!(target: "plurx::sharing", %import, reason, ?credential, %error, "Plex catalogue read failed");
+    let failed = |reason| PeerError::SourceFailed { reason, credential };
     match error {
         PmsError::Status(429 | 503) => PeerError::Busy {
             retry_after_secs: 2,
         },
-        PmsError::Protocol(_) => PeerError::InvalidResponse,
-        _ => PeerError::Unavailable,
+        PmsError::Unauthorized => failed(SourceFailure::CredentialsRejected),
+        PmsError::Forbidden => failed(SourceFailure::AccessRefused),
+        PmsError::WrongServer | PmsError::Transport(_) => failed(SourceFailure::Unreachable),
+        PmsError::Protocol(_) => failed(SourceFailure::Protocol),
+        // A missing item is answered by the catalogue's own absence rules;
+        // any other status is the server failing, reason unknown.
+        PmsError::NotFound | PmsError::Status(_) => PeerError::Unavailable,
     }
 }
 
@@ -270,13 +311,13 @@ impl<'a> PlexReader<'a> {
                     .collect();
                 let target = select_connection(&info, targets, &record.client_identifier)
                     .await
-                    .map_err(|error| peer(id, error))?;
+                    .map_err(|error| peer(id, error, SourceCredential::Import))?;
                 connections.remember(&record, target.clone());
                 target
             }
         };
-        let client =
-            PmsClient::new(&info, &target, PMS_TIMEOUT).map_err(|error| peer(id, error))?;
+        let client = PmsClient::new(&info, &target, PMS_TIMEOUT)
+            .map_err(|error| peer(id, error, SourceCredential::Import))?;
         let art_key = Self::art_key(key, state).await;
         Ok(Self {
             connections,
@@ -435,11 +476,16 @@ impl<'a> PlexReader<'a> {
         })
     }
 
+    /// A failed read with the import's own token.
     fn fail(&self, error: PmsError) -> PeerError {
         if matches!(error, PmsError::Transport(_) | PmsError::WrongServer) {
             self.connections.forget_selection(self.record.import_id);
         }
-        peer(self.record.import_id, error)
+        if matches!(error, PmsError::Unauthorized) {
+            self.connections
+                .mark_token_rejected(self.record.import_id, self.record.updated_at_ms);
+        }
+        peer(self.record.import_id, error, SourceCredential::Import)
     }
 
     /// The import's server rotated (PF-23): disable the import, which bumps
@@ -483,6 +529,7 @@ impl<'a> PlexReader<'a> {
             .sections(&self.token)
             .await
             .map_err(|e| self.fail(e))?;
+        self.connections.clear_token_rejected(self.record.import_id);
         let observed: BTreeMap<String, String> = sections
             .iter()
             .filter_map(|s| Some((s.key.clone(), s.uuid.clone()?)))
@@ -1181,6 +1228,41 @@ mod tests {
             .expect("epoch")
             .expect("recorded");
         assert_ne!(rotated.epoch, epoch.epoch);
+    }
+
+    #[test]
+    fn pms_failures_answer_neutral_reasons_by_the_credential_used() {
+        use crate::sharing_client::{SourceCredential, SourceFailure};
+        let import = uuid::Uuid::nil();
+        let failed = |error, credential| peer(import, error, credential);
+        for credential in [SourceCredential::Import, SourceCredential::Viewer] {
+            for (error, reason) in [
+                (PmsError::Unauthorized, SourceFailure::CredentialsRejected),
+                (PmsError::Forbidden, SourceFailure::AccessRefused),
+                (PmsError::WrongServer, SourceFailure::Unreachable),
+                (
+                    PmsError::Transport("refused".into()),
+                    SourceFailure::Unreachable,
+                ),
+                (PmsError::Protocol("shape".into()), SourceFailure::Protocol),
+            ] {
+                assert!(
+                    matches!(
+                        failed(error, credential),
+                        PeerError::SourceFailed { reason: r, credential: c } if r == reason && c == credential
+                    ),
+                    "{reason:?} {credential:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            failed(PmsError::Status(503), SourceCredential::Import),
+            PeerError::Busy { .. }
+        ));
+        assert!(matches!(
+            failed(PmsError::Status(500), SourceCredential::Import),
+            PeerError::Unavailable
+        ));
     }
 
     #[test]

@@ -39,6 +39,29 @@ pub(crate) struct DecisionInput<'a> {
     pub(crate) request: &'a SourceDecisionRequest,
     pub(crate) headers: &'a HeaderMap,
     pub(crate) peer: Option<SocketAddr>,
+    /// Whether the viewer is an administrator (A-29363311).
+    pub(crate) viewer_admin: bool,
+}
+
+impl DecisionInput<'_> {
+    /// A catalogue read failure, as the Start would answer it: a rejected
+    /// import token is the Start's own `sharing_plex_token_rejected`, so a
+    /// dead import is never reported as an unreachable server; a viewer's
+    /// own token rejected is theirs. Anything else is an upstream failure.
+    fn peer(&self, error: PeerError) -> Refusal {
+        use crate::sharing_client::{SourceCredential, SourceFailure};
+        match error {
+            PeerError::SourceFailed {
+                reason: SourceFailure::CredentialsRejected,
+                credential: SourceCredential::Import,
+            } => Refusal::Typed(super::account::token_rejected(self.viewer_admin)),
+            PeerError::SourceFailed {
+                reason: SourceFailure::CredentialsRejected,
+                credential: SourceCredential::Viewer,
+            } => Refusal::Typed(super::account::viewer_token_rejected()),
+            other => Refusal::Peer(other),
+        }
+    }
 }
 
 /// The facts of one Plex decision, after the import's local checks.
@@ -62,7 +85,7 @@ pub(crate) async fn facts(
     };
     let reader = PlexReader::open(&state.sharing.plex, &state.sharing.key, state, import)
         .await
-        .map_err(Refusal::Peer)?;
+        .map_err(|error| input.peer(error))?;
     if !reader.viewer_allowed(user) {
         return Err(Refusal::Typed(viewer_link_required()));
     }
@@ -83,12 +106,12 @@ pub(crate) async fn facts(
             &reference.revision,
         )
         .await
-        .map_err(Refusal::Peer)?;
+        .map_err(|error| input.peer(error))?;
     // The account the Start would play as (T4b), with the Start's own
     // refusals: a viewer's link plex.tv rejects, an item their share hides,
     // a token the server rejects, plex.tv unreachable. Advisory like the
     // rest: the Start chooses again.
-    super::account::confirm(state, &reader, user, &part.rating_key)
+    super::account::confirm(state, &reader, user, input.viewer_admin, &part.rating_key)
         .await
         .map_err(Refusal::Typed)?;
     let file_id = reference

@@ -68,8 +68,27 @@ function sharedCatalogueItemHtml(item,expected,capture=null,sourceName="",histor
   return `<a class="poster k-${kind}${!watched&&!prog?" unw":""}" href="${esc(sharedCatalogueHref(ref))}" title="${esc(item.title)}"><div class="artbox"><div class="art">${art||'<span class="shared-art-placeholder" aria-hidden="true">◇</span>'}</div>${watched}</div><div class="meta"><div class="t">${esc(item.title)}</div><div class="s"><span class="stxt">${esc(sub)}</span>${res}</div>${sourceName?`<div class="shared-card-source" title="${esc(sourceName)}">${esc(sourceName)}</div>`:""}</div>${prog}</a>`;
 }
 function sharedCatalogueSourcePill(name){return `<span class="pill acc sx-src">${esc(name)}</span>`;}
-function sharedCatalogueUnreachableHtml(name,admin,library=true){
-  return `<div class="empty" role="status"><strong>${esc(name)}${/s$/i.test(name)?"’":"’s"} Cinema isn’t reachable right now.</strong><br>${library?"This library comes back by itself when their Cinema reconnects.":"This comes back by itself when their Cinema reconnects."} <button class="ghost sm" onclick="render()">Try again</button>${admin?'<br><span class="hint">Admins can check the connection in <a href="#/settings/sharing">Settings → Sharing</a>.</span>':""}</div>`;
+// Why a shared source cannot be read, in words that fit every kind of
+// source (REQ-PLEX-4): the server's closed, neutral `reason` when it gives
+// one, otherwise unreachable. Only an unreachable source comes back by
+// itself; the others need its owner or an administrator.
+const SHARED_SOURCE_REASONS=Object.freeze({
+  source_unreachable:{title:"isn’t reachable right now.",library:"This library comes back by itself when it reconnects.",item:"This comes back by itself when it reconnects.",admin:'Admins can check the connection in <a href="#/settings/sharing">Settings → Sharing</a>.'},
+  source_credentials_rejected:{title:"no longer accepts Cinema’s sign-in.",library:"An administrator needs to reconnect it.",item:"An administrator needs to reconnect it.",admin:'Admins can refresh it in <a href="#/settings/account">Settings → Account</a>, where it was imported.'},
+  source_access_refused:{title:"refused access to this library.",library:"Its owner may have changed what is shared.",item:"Its owner may have changed what is shared.",admin:'Admins can check what it shares in <a href="#/settings/sharing">Settings → Sharing</a>.'},
+  source_protocol:{title:"answered in a way Cinema does not understand.",library:"Try again later.",item:"Try again later.",admin:'Admins can check the connection in <a href="#/settings/sharing">Settings → Sharing</a>.'}});
+function sharedCatalogueUnreachableHtml(name,admin,library=true,reason=null){
+  const why=SHARED_SOURCE_REASONS[typeof reason==="string"&&Object.hasOwn(SHARED_SOURCE_REASONS,reason)?reason:"source_unreachable"];
+  return `<div class="empty" role="status"><strong>${esc(name)} ${why.title}</strong><br>${library?why.library:why.item} <button class="ghost sm" onclick="render()">Try again</button>${admin?`<br><span class="hint">${why.admin}</span>`:""}</div>`;
+}
+// A Play that failed: a typed refusal is its own sentence (the closed map in
+// core/shared-decision.js); an unreachable or unexplained one says the source
+// is away, in words that fit every kind of source.
+function sharedCataloguePlayFailureHtml(source,error){
+  const reason=typeof error?.reason==="string"?error.reason:null;
+  const away=!error?.code||((error.code==="sharing_source_unavailable"||error.code==="sharing_decision_unavailable")&&(!reason||reason==="source_unreachable"));
+  const head=away?`<strong>${esc(source)} isn’t reachable right now.</strong> This can’t play until it reconnects. `:"";
+  return `<div class="sx-note bad" role="status">${head}<button class="ghost sm" onclick="render()">Try again</button><span class="hint">${esc(error?.message||"")}</span></div>`;
 }
 function sharedCatalogueError(error){return `<div class="empty" role="status">Shared source unavailable. ${esc(error.message||"Try again.")} <button class="ghost sm" onclick="render()">Retry</button></div>`;}
 function sharedCatalogueSourceName(group){return typeof group.source_name==="string"&&group.source_name.trim()?group.source_name:"Shared source";}
@@ -83,7 +102,7 @@ function sharedCatalogueFileHtml(file,index,many,launch){
 }
 // The local item page: poster, facts, one large Play or Resume, then the
 // file details. Edit, artwork refresh and file management are not offered:
-// the title belongs to the other Cinema.
+// the title belongs to its source.
 function sharedCatalogueDetailHtml(detail,ref,capture,trail=null){
   const item=detail.item,launch=detail.delivery_status==="available",watch=detail.watch||{};
   const presentation=item.presentation||{},first=detail.files[0],runtime=presentation.runtime_ms||detail.files.find(f=>f.duration_ms)?.duration_ms;
@@ -136,8 +155,8 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
       let libraryName="Shared library",watchable=true;
       try{const reply=await sharedCatalogueRead(`${base}/libraries`,capture,true);if(sharedCatalogueGroupKey(reply)!==sharedCatalogueGroupKey(ref)||!Array.isArray(reply.libraries)||reply.libraries.length>64)throw new Error("Shared source changed");const lib=reply.libraries.find(l=>l.library_id===ref.library_id);if(typeof lib?.name==="string"&&lib.name)libraryName=lib.name;watchable=lib?.kind!=="shows";}
       catch(error){
-        // The other Cinema is away: keep the page in place with the standard empty box.
-        paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin));
+        // The source is away: keep the page in place with the standard empty box.
+        paint(pageHead([{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{label:"Library"}],"")+`<h2 class="phtitle">${esc(source)}${sharedCatalogueSourcePill(source)}</h2>`+sharedCatalogueUnreachableHtml(source,admin,true,error?.reason));
         if(sharedCatalogueCurrent(capture)) setPagePhase(capture.route,generation,"settled");return;
       }
       const libHref=sharedCatalogueHref(ref,"library"),crumbs=[{href:"#/",label:"Home"},{href:"#/shared",label:"Shared libraries"},{href:libHref,label:libraryName}];
@@ -149,7 +168,7 @@ async function viewSharedCatalogue(generation=++PAGE_RENDER_GENERATION){
         await sharedCatalogueLoadPage(`${base}/libraries/${ref.library_id}/items`,ref,capture,"shared-items",{q:parsed.q,sort:parsed.sort,show:watchable?parsed.show:"all"},page=>{
           if(Array.isArray(page.sorts)&&page.sorts.length>1){const bar=document.getElementById("shared-libbar");if(bar&&!document.getElementById("shared-sort")){bar.innerHTML=sharedCatalogueLibbarHtml(parsed,page.sorts.filter(s=>SHARED_SORTS.some(([v])=>v===s)),watchable);sharedCatalogueWireLibbar(parsed,ref,capture);}}
           const count=document.getElementById("libcount");if(count&&Number.isSafeInteger(page.total))count.textContent=`${page.total.toLocaleString()} ${page.total===1?"item":"items"}`;
-        },()=>paint(`${head}${sharedCatalogueUnreachableHtml(source,admin)}`));
+        },error=>paint(`${head}${sharedCatalogueUnreachableHtml(source,admin,true,error?.reason)}`));
       }
     }
   }catch(error){paint(sharedCatalogueError(error));}
@@ -208,14 +227,14 @@ async function sharedCatalogueIndex(groups,capture,paint,admin){
         const sections=[];
         for(const lib of libraries)sections.push(await (async()=>{
           const ref={import_id:group.import_id,server_id:group.server_id,catalogue_epoch:group.catalogue_epoch,library_id:lib.library_id};
-          let page;try{page=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries/${lib.library_id}/items?limit=12`,capture);}catch(_){page=null;}
+          let page,failure=null;try{page=await sharedCatalogueRead(`/shared/imports/${group.import_id}/libraries/${lib.library_id}/items?limit=12`,capture);}catch(error){page=null;failure=error;}
           const libName=typeof lib.name==="string"&&lib.name?lib.name:"Shared library",href=sharedCatalogueHref(ref,"library");
           const total=Number.isSafeInteger(page?.total)?page.total.toLocaleString():"";
           const cards=Array.isArray(page?.items)?page.items.slice(0,12).map(item=>sharedCatalogueItemHtml(item,ref,capture)).join(""):"";
-          return `<h2 class="section"><a href="${esc(href)}">${esc(libName)}</a>${sharedCatalogueSourcePill(name)} <a class="muted" style="font-size:12px" href="${esc(href)}">· view all${total?` (${total})`:""}</a></h2>${page?`<div class="grid">${cards||'<div class="empty">No items.</div>'}</div>`:sharedCatalogueUnreachableHtml(name,admin)}`;
+          return `<h2 class="section"><a href="${esc(href)}">${esc(libName)}</a>${sharedCatalogueSourcePill(name)} <a class="muted" style="font-size:12px" href="${esc(href)}">· view all${total?` (${total})`:""}</a></h2>${page?`<div class="grid">${cards||'<div class="empty">No items.</div>'}</div>`:sharedCatalogueUnreachableHtml(name,admin,true,failure?.reason)}`;
         })());
         html=sections.join("")||`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2><div class="empty">No libraries are currently available.</div>`;
-      }catch(_){html=`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2>${sharedCatalogueUnreachableHtml(name,admin)}`;}
+      }catch(error){html=`<h2 class="section">${esc(name)}${sharedCatalogueSourcePill(name)}</h2>${sharedCatalogueUnreachableHtml(name,admin,true,error?.reason)}`;}
       if(!sharedCatalogueCurrent(capture))return;
       const el=document.getElementById(`shared-source-${index}`);if(el){el.innerHTML=html;SHARED_ARTWORK.hydrate(el);}
     }
@@ -226,7 +245,7 @@ async function sharedCatalogueIndex(groups,capture,paint,admin){
 async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
   let detail;
   try{detail=await sharedCatalogueRead(`${base}/items/${ref.item_id}`,capture);}
-  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueUnreachableHtml(trail.source,trail.admin,false)));return;}
+  catch(error){paint(pageHead(trail.crumbs.concat([{label:"Title"}]),"")+(error?.status===404?'<div class="empty" role="status">This title is no longer shared with you.</div>':sharedCatalogueUnreachableHtml(trail.source,trail.admin,false,error?.reason)));return;}
   const item=detail.item,current=sharedCatalogueReference(item?.reference);
   if(sharedCatalogueGroupKey(current)!==sharedCatalogueGroupKey(ref)||current.library_id!==ref.library_id||current.item_id!==ref.item_id) throw new Error("Shared source changed");
   if(!Array.isArray(detail.files)||detail.files.length>64) throw new Error("Shared details unavailable");
@@ -246,7 +265,7 @@ async function sharedCatalogueItemPage(parsed,ref,base,capture,paint,trail){
     button.onclick=async()=>{if(!launch||!sharedCatalogueCurrent(capture))return;button.disabled=true;
       const note=document.getElementById("shared-play-note");if(note)note.innerHTML="";
       try{await sharedCataloguePlay(ref,file.file_id,capture,fromStart);}
-      catch(error){if(sharedCatalogueCurrent(capture)&&note)note.innerHTML=`<div class="sx-note bad" role="status"><strong>${esc(trail.source)}${/s$/i.test(trail.source)?"’":"’s"} Cinema isn’t reachable right now.</strong> This can’t play until it reconnects. <button class="ghost sm" onclick="render()">Try again</button><span class="hint">${esc(error.message||"")}</span></div>`;}
+      catch(error){if(sharedCatalogueCurrent(capture)&&note)note.innerHTML=sharedCataloguePlayFailureHtml(trail.source,error);}
       finally{if(sharedCatalogueCurrent(capture))button.disabled=!launch;}
     };
   }

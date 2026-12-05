@@ -1551,7 +1551,33 @@ fn import_id(value: &str) -> Result<uuid::Uuid, ApiError> {
     }
     Ok(id)
 }
+/// A Source's own server failed for a reason the viewer is told: the
+/// generic `code` with the additive, source-neutral `reason` field and a
+/// sentence chosen for it (A-30C5F960). Clients that read only `code` see
+/// exactly the answer they always did.
+pub(crate) fn source_failed(
+    status: StatusCode,
+    code: &'static str,
+    reason: crate::sharing_client::SourceFailure,
+    credential: crate::sharing_client::SourceCredential,
+) -> ApiError {
+    let reason = reason.answered(credential);
+    ApiError::typed_detail(
+        status,
+        code,
+        reason.sentence(),
+        json!({"reason": reason.reason()}),
+    )
+}
 fn peer_failure(error: crate::sharing_client::PeerError) -> ApiError {
+    if let crate::sharing_client::PeerError::SourceFailed { reason, credential } = error {
+        return source_failed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sharing_source_unavailable",
+            reason,
+            credential,
+        );
+    }
     // The Source answered "not in your scope" (deleted, moved out or
     // unexported). That is a typed absence, not an offline Source.
     if matches!(

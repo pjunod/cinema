@@ -419,6 +419,7 @@ impl PlexSession {
                 request_id,
                 playback_id,
                 viewer: self.viewer,
+                viewer_admin: self.account.viewer_admin,
                 reader,
                 kind: Kind::Successor {
                     predecessor: Arc::clone(self),

@@ -14,7 +14,7 @@ function harness(handler=null,diagnosticConsole=console,cryptoApi=undefined,page
  let BROWSER_OUTPUT_CHANNELS=null;
  function decodeLimits(){return [];}function measuredPresentationTarget(){return null;}
  const PLAYBACK_ID="http-browser-fixture";function vodClientContract(){return {session:{}};}function capsDocumentIsUsable(caps){return caps?.v===2;}
- `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},};`,ctx);return {...ctx.h,requests};}
+ `+fs.readFileSync(WEB+'core/file-context.js','utf8')+'\n'+functions+'\n'+fn('player/session.js','newRequestId')+'\n'+fn('player/directed-change.js','openSession')+'\n'+fs.readFileSync(WEB+'core/shared-decision.js','utf8')+`\nthis.h={openSession,newRequestId,details:SHARED_DECISION.details,decision:SHARED_DECISION.decision,start:SHARED_DECISION.start,progress:SHARED_DECISION.progress,successor:SHARED_DECISION.successor,status:sharedPlaybackStatusMetrics,retire:sharedDecisionRetire,caps:currentCapsDocument,factory:sharedPlaybackFileContextFromDetail,key:playbackFileKey,change(){TOKEN="next";AUTH_GENERATION++;sharedDecisionRetire();},leave(){PAGE_RENDER_GENERATION++;sharedDecisionRetire();},origin(){API="https://other.test/api/v1";},overflow(){PLAY_CAPS.acodec="a".repeat(128*1024);},admin(value){globalThis.ME={is_admin:value};},};`,ctx);return {...ctx.h,requests};}
 test("actual v2 builder preserves complete engine fields and exact Source identities",async()=>{
  for(const id of ['0','9007199254740993','9223372036854775807']){
   const h=harness((url,o)=>response(o.method==='GET'?detail(id):wire(id),url)),r=await h.details(ref),c=r.files[0].context,d=await h.decision(c,{force:'original',audio:4095,subtitle:-1,audio_offset_ms:-15000});
@@ -343,10 +343,30 @@ test("a Plex file's transcode decision validates with the Start as its play URL"
  // The Start URL is the only non-progressive play URL a decision may name.
  for(const change of [s=>s.replaceAll(base+'/hls/sessions',base+'/hls/other'),s=>s.replace('"play_url":"'+base+'/hls/sessions"','"play_url":"'+base+'/hls/sessions?x=1"')]){const x=harness((u,o)=>response(o.method==='GET'?detail():change(plexWire()),u)),f=(await x.details(ref)).files[0].context;await assert.rejects(x.decision(f));}
 });
+test("a sharing host's own-server failure keeps its neutral reason; unknown reasons and Cinema answers keep the code's sentence",async()=>{
+ for(const [code,reason,message]of [["sharing_decision_unavailable","source_unreachable","isn't reachable right now"],
+   ["sharing_decision_unavailable","source_credentials_rejected","no longer accepts Cinema's sign-in"],
+   ["sharing_decision_unavailable","source_access_refused","refused access"],
+   ["sharing_source_unavailable","source_protocol","does not understand"],
+   ["sharing_decision_unavailable","plex_server_unreachable","could not determine how to play this file"],
+   ["sharing_decision_unavailable",null,"could not determine how to play this file"]]){
+  const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code,message:"untrusted peer detail",...(reason?{reason}:{})}),u,o.method==='GET'?200:503),{warn(){}});
+  const c=(await h.details(ref)).files[0].context;
+  await assert.rejects(h.decision(c),e=>e.code===code&&e.message.includes(message)&&!e.message.includes("untrusted")&&!/Plex/.test(e.message)&&(e.reason??null)===(reason&&reason.startsWith("source_")?reason:null));
+ }
+});
+test("a dead Plex import token tells an administrator what to do and anyone else whom to ask",async()=>{
+ for(const [admin,message]of [[false,"An administrator needs to refresh the Plex import."],[true,"can refresh it under Settings → Account → Your Plex servers; anyone else disconnects it under Settings → Sharing, imports it again and assigns its libraries again."]]){
+  const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code:"sharing_plex_token_rejected",message:"untrusted"}),u,o.method==='GET'?200:409),{warn(){}});
+  const c=(await h.details(ref)).files[0].context;
+  h.admin(admin);
+  await assert.rejects(h.start(c,startBody(h)),e=>e.status===409&&e.code==="sharing_plex_token_rejected"&&e.message.includes(message));
+ }
+});
 test("a Plex server's refusal keeps its typed reason and the viewer's authorization",async()=>{
  for(const [code,status,message]of [["sharing_plex_remote_not_allowed",422,"This Plex server does not allow playback away from its home network."],
-   ["sharing_plex_viewer_link_required",409,"Link your own Plex account"],["sharing_plex_viewer_address_unverified",409,"cannot confirm where you are watching from"],
-   ["sharing_plex_subtitle_unsupported",422,"can only be burned in"],["sharing_plex_viewer_relink_required",409,"Link it again in Settings"],
+   ["sharing_plex_viewer_link_required",409,"Only the Plex account that imported this Plex server can play from it."],["sharing_plex_viewer_address_unverified",409,"cannot confirm where you are watching from"],
+   ["sharing_plex_subtitle_unsupported",422,"can only be burned in"],["sharing_plex_viewer_relink_required",409,"Link it again under Settings → Account"],
    ["sharing_plex_viewer_not_permitted",409,"Your Plex account cannot play this title"],["sharing_plex_viewer_token_rejected",409,"refused your Plex account"],
    ["sharing_plex_token_rejected",409,"An administrator needs to refresh the Plex import"],["sharing_plex_account_unavailable",503,"could not confirm your linked Plex account"]]){
   const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code,message:"untrusted peer detail"}),u,o.method==='GET'?200:status),{warn(){}});
