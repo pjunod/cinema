@@ -1101,6 +1101,44 @@ impl LiveTvError {
             Self::CapabilityExpired(_) => "capability_expired",
         }
     }
+
+    /// How a channel worker's cluster-features row counts this error. The
+    /// caller's mistakes and settings races (an unknown or DRM channel, Live TV
+    /// off, a stale capability) say nothing about the worker and are not
+    /// counted; a full tuner or encoder is a refusal; anything else is the
+    /// worker failing to reach or hold the device.
+    pub(crate) fn worker_outcome(&self) -> Option<crate::cluster_features::Reason> {
+        use crate::cluster_features::Reason;
+        match self {
+            Self::ChannelNotFound(_)
+            | Self::DrmUnsupported(_)
+            | Self::CodecUnsupported(_)
+            | Self::Disabled(_)
+            | Self::Conflict(_)
+            | Self::CapabilityExpired(_)
+            | Self::InvalidConfig(_) => None,
+            Self::Capacity(_) | Self::EncoderCapacity(_) | Self::TunerUnavailable(_) => {
+                Some(Reason::Refused)
+            }
+            Self::DeviceUnavailable(_)
+            | Self::InvalidResponse(_)
+            | Self::OwnerUnavailable(_)
+            | Self::StartupTimeout(_)
+            | Self::SourceFormatChanged(_)
+            | Self::StreamFailed(_) => Some(Reason::Failed),
+        }
+    }
+
+    /// Record this error on the channel worker's cluster-features row.
+    fn record_worker_outcome(&self) {
+        if let Some(reason) = self.worker_outcome() {
+            crate::cluster_features::record(
+                crate::cluster_features::Feature::LivetvWorkers,
+                reason,
+                self.code(),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -4016,10 +4054,25 @@ impl LiveTvManager {
         self.guide_cache.persisted_status()
     }
 
-    /// Whether this node last proved the Live TV device (the
-    /// `plurx_live_tv_device_ready` gauge).
+    /// Whether this node proved the Live TV device within the snapshot TTL
+    /// (the `plurx_live_tv_device_ready` gauge). A freshness reading for
+    /// `/metrics`, not health: a node that has not been asked for the lineup
+    /// in the last 30 s reads false.
     pub(crate) fn device_ready(&self) -> bool {
         self.metrics.device_ready()
+    }
+
+    /// Tuner connections this node holds as a channel worker (the
+    /// `plurx_live_tv_transports` gauge), however many viewers and recordings
+    /// share each.
+    pub(crate) fn held_tuner_streams(&self) -> u64 {
+        let held = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transports
+            .len();
+        u64::try_from(held).unwrap_or(u64::MAX)
     }
 
     pub(crate) async fn config(&self) -> Result<LiveTvConfig, LiveTvError> {
@@ -4110,7 +4163,25 @@ impl LiveTvManager {
         }
     }
 
+    /// This node's device snapshot. A failure to read the device is recorded
+    /// on this node's Live TV worker row: whoever asked (a lineup reader, a
+    /// peer probing candidates, a recording), this node could not reach it.
     pub(crate) async fn local_snapshot(
+        &self,
+        config: &LiveTvConfig,
+        force: bool,
+        probe_graph: bool,
+    ) -> Result<LiveTvSnapshot, LiveTvError> {
+        let snapshot = self.read_local_snapshot(config, force, probe_graph).await;
+        if let Err(error) = &snapshot {
+            error.record_worker_outcome();
+        }
+        snapshot
+    }
+
+    /// [`Self::local_snapshot`] without recording: a start records its own
+    /// outcome once, in [`Self::start_local`].
+    async fn read_local_snapshot(
         &self,
         config: &LiveTvConfig,
         force: bool,
@@ -4406,8 +4477,16 @@ impl LiveTvManager {
         // A refused replay is not authority to fail the original operation.
         // Spawned workers close their own claim; reservations that never
         // spawned expire through the ledger's bounded pending-start window.
-        if result.is_err() {
-            self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
+        match &result {
+            Ok(_) => crate::cluster_features::record(
+                crate::cluster_features::Feature::LivetvWorkers,
+                crate::cluster_features::Reason::Started,
+                "",
+            ),
+            Err(error) => {
+                self.metrics.starts_failed.fetch_add(1, Ordering::Relaxed);
+                error.record_worker_outcome();
+            }
         }
         result
     }
@@ -4443,7 +4522,7 @@ impl LiveTvManager {
         // or newly protected channel cannot consume a tuner.
         let snapshot = tokio::time::timeout_at(
             started + STARTUP_TIMEOUT,
-            self.local_snapshot(&config, true, false),
+            self.read_local_snapshot(&config, true, false),
         )
         .await
         .map_err(|_| {
@@ -6840,7 +6919,7 @@ impl LiveTvMetrics {
             "# HELP plurx_live_tv_enabled Whether runtime Live TV is enabled.\n\
              # TYPE plurx_live_tv_enabled gauge\n\
              plurx_live_tv_enabled {}\n\
-             # HELP plurx_live_tv_device_ready Whether the configured owner last proved the device.\n\
+             # HELP plurx_live_tv_device_ready Whether this node proved the device within the last 30 seconds.\n\
              # TYPE plurx_live_tv_device_ready gauge\n\
              plurx_live_tv_device_ready {}\n\
              # HELP plurx_live_tv_lineup_channels Sanitized lineup channels by support.\n\

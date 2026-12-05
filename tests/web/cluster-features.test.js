@@ -70,8 +70,9 @@ function report() {
       { id: "clock_guard", setting: { kind: "enforced", enabled: true }, nodes: [
         cell("node-a", "idle", { refused: 0 }), cell("node-b", "idle", {}), cell("node-c", "idle", {}),
       ] },
-      { id: "livetv_ownership", setting: { kind: "always" }, nodes: [
-        cell("node-a", "working", { owned: 2 }), cell("node-b", "not_applicable", {}), cell("node-c", "not_applicable", {}),
+      { id: "livetv_workers", setting: { kind: "toggle", enabled: true }, nodes: [
+        cell("node-a", "working", { started: 5 }, { active: 2 }), cell("node-b", "idle", {}, { active: 0 }),
+        cell("node-c", "refusing_some", { started: 1, failed: 1 }, { active: 1 }),
       ] },
       { id: "a_future_feature", setting: { kind: "always" }, nodes: [cell("node-a", "a_future_state", {})] },
     ],
@@ -127,8 +128,10 @@ test("a cell words the server's state and counts, and a node that did not answer
   assert.equal(row("clock_guard").setting, "Enforced");
   assert.deepEqual(row("clock_guard").cells.slice(0, 3).map((c) => c.label), ["Healthy", "Healthy", "Healthy"]);
   assert.equal(row("clock_guard").cells[0].counts, "0 refused");
-  assert.deepEqual(row("livetv_ownership").cells.slice(0, 3).map((c) => [c.label, c.counts]),
-    [["Owner of 2", "2 streams"], ["No tuner", "—"], ["No tuner", "—"]]);
+  // Any node may be a channel worker: one streaming, one idle (never "Cannot
+  // admit" for want of a recent tuner probe), one with a failed start.
+  assert.deepEqual(row("livetv_workers").cells.slice(0, 3).map((c) => [c.label, c.counts]),
+    [["Streaming 2", "5 started"], ["Idle", "0 since start"], ["Refusing some", "1 started · 1 failed"]]);
   // A feature that does not apply on a node (SQLite has no replica to read)
   // is the dashed off pill with nothing to count, and never reaches the banner.
   const sqlite = report();

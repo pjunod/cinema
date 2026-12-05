@@ -37,7 +37,7 @@ pub(crate) enum Feature {
     ReplicaReads,
     ClockGuard,
     JobDistribution,
-    LivetvOwnership,
+    LivetvWorkers,
     ActivityAggregation,
 }
 
@@ -60,7 +60,6 @@ pub(crate) enum Reason {
     Local,
     LeaderFallback,
     Done,
-    Owned,
     Reported,
     Unreachable,
 }
@@ -87,7 +86,7 @@ impl Feature {
         Self::ReplicaReads,
         Self::ClockGuard,
         Self::JobDistribution,
-        Self::LivetvOwnership,
+        Self::LivetvWorkers,
         Self::ActivityAggregation,
     ];
 
@@ -103,7 +102,7 @@ impl Feature {
             Self::ReplicaReads => "replica_reads",
             Self::ClockGuard => "clock_guard",
             Self::JobDistribution => "job_distribution",
-            Self::LivetvOwnership => "livetv_ownership",
+            Self::LivetvWorkers => "livetv_workers",
             Self::ActivityAggregation => "activity_aggregation",
         }
     }
@@ -127,7 +126,7 @@ impl Feature {
             Self::ReplicaReads => &[Local, LeaderFallback],
             Self::ClockGuard => &[Refused],
             Self::JobDistribution => &[Done, Failed],
-            Self::LivetvOwnership => &[Owned],
+            Self::LivetvWorkers => &[Started, Refused, Failed],
             Self::ActivityAggregation => &[Reported, Unreachable],
         }
     }
@@ -171,7 +170,6 @@ impl Reason {
             Self::Local => "local",
             Self::LeaderFallback => "leader_fallback",
             Self::Done => "done",
-            Self::Owned => "owned",
             Self::Reported => "reported",
             Self::Unreachable => "unreachable",
         }
@@ -187,7 +185,6 @@ impl Reason {
             | Self::Served
             | Self::Local
             | Self::Done
-            | Self::Owned
             | Self::Reported => ReasonKind::Success,
             Self::LeaderFallback => ReasonKind::Fallback,
             Self::AdmissionRefused
@@ -972,6 +969,10 @@ pub(crate) struct FeatureCell {
     pub last_refusal_unix: Option<i64>,
     #[serde(default)]
     pub recent_refusals: Vec<RecentRefusal>,
+    /// Work the node is carrying now, for a feature with a gauge (Live TV:
+    /// tuner streams held). Absent from older peers and other features.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1059,16 +1060,10 @@ pub(crate) fn derive_state(
 struct FeatureFacts {
     setting: FeatureSetting,
     applicable: bool,
-    /// A state read from the node itself rather than derived from outcome
-    /// counters (Live TV ownership is a gauge, not an event).
-    observed: Option<Observed>,
-}
-
-/// A feature's state as the node observes it now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Observed {
-    Working,
-    CannotAdmit,
+    /// Work this node is carrying now, read from the node itself rather than
+    /// from outcome events: the tuner streams a Live TV channel worker holds.
+    /// `None` for a feature with no such gauge.
+    active: Option<u64>,
 }
 
 /// The operator toggles this build has for registry features, read once per
@@ -1079,22 +1074,21 @@ struct FeatureToggles {
     shared_subtitles: bool,
     replica_reads: bool,
     clock_enforced: bool,
-    /// Live TV: enabled, owned by this node, device proved. `None` when the
-    /// settings could not be read.
-    live_tv: Option<(bool, bool, bool)>,
+    /// Whether Live TV is enabled; `false` when the settings could not be
+    /// read. Any node may be chosen as a channel worker, so there is no
+    /// per-node ownership to read.
+    live_tv: bool,
 }
 
 async fn feature_toggles(state: &crate::state::AppState) -> FeatureToggles {
     let on = |key: &'static str| async move {
         state.applied.setting(key).await.ok().flatten().as_deref() == Some("1")
     };
-    let live_tv = state.live_tv.config().await.ok().map(|config| {
-        (
-            config.enabled,
-            config.owner_node_id == state.node_id,
-            state.live_tv.device_ready(),
-        )
-    });
+    let live_tv = state
+        .live_tv
+        .config()
+        .await
+        .is_ok_and(|config| config.enabled);
     FeatureToggles {
         remote_placement: on(plurx_core::store::keys::CLUSTER_MEDIA_POOL_ENABLED).await,
         session_takeover: on(plurx_core::store::keys::CLUSTER_SESSION_TAKEOVER_ENABLED).await,
@@ -1131,9 +1125,7 @@ fn feature_facts(
             enabled: toggles.clock_enforced,
             ..FeatureSetting::enforced()
         },
-        Feature::LivetvOwnership => {
-            FeatureSetting::toggle(toggles.live_tv.is_some_and(|(enabled, _, _)| enabled))
-        }
+        Feature::LivetvWorkers => FeatureSetting::toggle(toggles.live_tv),
         _ => FeatureSetting::always(),
     };
     let applicable = match feature {
@@ -1142,20 +1134,16 @@ fn feature_facts(
         Feature::RemotePlacement => cfg!(target_os = "linux") && state.resource_runtime.is_some(),
         // Only a replicated reader has a local replica to read.
         Feature::ReplicaReads => state.catalogue.bounded_read_counts().is_some(),
-        // One node owns the tuner; on the others there is nothing to show.
-        Feature::LivetvOwnership => toggles.live_tv.is_some_and(|(_, owner, _)| owner),
         _ => true,
     };
-    let observed = match (feature, toggles.live_tv) {
-        (Feature::LivetvOwnership, Some((_, _, true))) => Some(Observed::Working),
-        // The owner that has not proved its device cannot start a tuner.
-        (Feature::LivetvOwnership, Some((_, _, false))) => Some(Observed::CannotAdmit),
+    let active = match feature {
+        Feature::LivetvWorkers => Some(state.live_tv.held_tuner_streams()),
         _ => None,
     };
     FeatureFacts {
         setting,
         applicable,
-        observed,
+        active,
     }
 }
 
@@ -1189,7 +1177,7 @@ fn local_features_from(
             let FeatureFacts {
                 setting,
                 applicable,
-                observed,
+                active,
             } = facts(feature);
             let counters = recorder.cell(now_unix, feature);
             let mut state = derive_state(feature, &setting, applicable, &counters.outcomes_window);
@@ -1200,14 +1188,17 @@ fn local_features_from(
                 state = cell_state::CANNOT_ADMIT;
             }
             let live = applicable && setting.enabled;
-            match observed.filter(|_| live) {
-                Some(Observed::Working) => state = cell_state::WORKING,
-                Some(Observed::CannotAdmit) => state = cell_state::CANNOT_ADMIT,
-                None => {}
+            // Work the node is carrying right now is a success the window may
+            // not hold yet (a stream started an hour ago). It can lift the
+            // state, never lower it: refusals stay visible beside it.
+            if live && active.is_some_and(|held| held > 0) {
+                if state == cell_state::IDLE {
+                    state = cell_state::WORKING;
+                } else if state == cell_state::CANNOT_ADMIT {
+                    state = cell_state::REFUSING_SOME;
+                }
             }
-            let ready = live
-                && (!feature.admission_gated() || can_admit)
-                && observed != Some(Observed::CannotAdmit);
+            let ready = live && (!feature.admission_gated() || can_admit);
             LocalFeature {
                 id: feature.id().to_owned(),
                 cell: FeatureCell {
@@ -1219,6 +1210,7 @@ fn local_features_from(
                     last_success_unix: counters.last_success_unix,
                     last_refusal_unix: counters.last_refusal_unix,
                     recent_refusals: counters.recent_refusals,
+                    active: active.filter(|_| live),
                 },
                 setting,
             }
@@ -1321,6 +1313,7 @@ pub(crate) fn assemble(now_unix: i64, reports: Vec<NodeReport>) -> ClusterFeatur
                     last_success_unix: None,
                     last_refusal_unix: None,
                     recent_refusals: Vec::new(),
+                    active: None,
                 });
             }
         }

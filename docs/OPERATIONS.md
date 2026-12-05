@@ -5631,7 +5631,7 @@ curl -s $HOST/metrics | grep plurx_live_tv
 | Metric | Read it as |
 |---|---|
 | `plurx_live_tv_enabled` | the replicated runtime setting, not "is it working" |
-| `plurx_live_tv_device_ready` | whether the configured **owner** last proved the device |
+| `plurx_live_tv_device_ready` | whether this node proved the device within the last 30 s (freshness of its lineup snapshot, not health: any node may be a channel worker) |
 | `plurx_live_tv_lineup_channels{support="ready"\|"drm_unsupported"}` | how much of the lineup is playable at all |
 | `plurx_live_tv_sessions{state="starting"\|"active"}` | process-local, so read it on the owner |
 | `plurx_live_tv_starts_total{outcome="created"\|"recovered"\|"failed"}` | a climbing `failed` with a flat `created` is the shape of a device problem |

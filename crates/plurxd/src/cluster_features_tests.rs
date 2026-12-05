@@ -6,7 +6,7 @@ fn facts(_: Feature) -> FeatureFacts {
     FeatureFacts {
         setting: FeatureSetting::always(),
         applicable: true,
-        observed: None,
+        active: None,
     }
 }
 
@@ -35,7 +35,7 @@ fn registry_ids_and_reasons_are_the_contracts() {
             "replica_reads",
             "clock_guard",
             "job_distribution",
-            "livetv_ownership",
+            "livetv_workers",
             "activity_aggregation",
         ]
     );
@@ -544,42 +544,83 @@ fn sampled_core_counters_record_only_what_happened_since_the_last_sample() {
 }
 
 #[test]
-fn live_tv_ownership_is_read_from_the_owner_not_from_events() {
-    let recorder = Recorder::default();
-    let owner = |observed| {
+fn an_idle_live_tv_worker_is_idle_and_held_streams_are_its_work() {
+    let worker = |enabled: bool, held: u64| {
         move |feature: Feature| FeatureFacts {
-            setting: FeatureSetting::toggle(true),
+            setting: FeatureSetting::toggle(enabled),
             applicable: true,
-            observed: (feature == Feature::LivetvOwnership).then_some(observed),
+            active: (feature == Feature::LivetvWorkers).then_some(held),
         }
     };
-    let ready = local_features_from(
-        &recorder,
+    // Enabled, nothing tuned, nothing failed: idle and ready on every node,
+    // whatever the tuner cache last saw. This is the regression: every node
+    // read `cannot_admit` and raised the page banner.
+    let recorder = Recorder::default();
+    let idle = local_features_from(&recorder, T0, "node-a".into(), None, worker(true, 0));
+    let cell = cell_of(&idle, Feature::LivetvWorkers);
+    assert_eq!((cell.state.as_str(), cell.ready), ("idle", true));
+    assert_eq!(cell.active, Some(0));
+    assert!(refusing_features(&idle).is_empty());
+    // Tuner streams held now are work even before a start enters the window.
+    let streaming = local_features_from(&recorder, T0, "node-a".into(), None, worker(true, 2));
+    let cell = cell_of(&streaming, Feature::LivetvWorkers);
+    assert_eq!((cell.state.as_str(), cell.active), ("working", Some(2)));
+    // A worker whose starts only fail cannot admit; one still carrying
+    // streams is refusing some, never hidden as working.
+    recorder.record_at(
         T0,
-        "node-a".into(),
+        Feature::LivetvWorkers,
+        Reason::Failed,
+        "the HDHomeRun did not answer",
         None,
-        owner(Observed::Working),
     );
-    let cell = cell_of(&ready, Feature::LivetvOwnership);
-    assert_eq!((cell.state.as_str(), cell.ready), ("working", true));
-    let unproved = local_features_from(
-        &recorder,
-        T0,
-        "node-a".into(),
-        None,
-        owner(Observed::CannotAdmit),
-    );
-    let cell = cell_of(&unproved, Feature::LivetvOwnership);
-    assert_eq!((cell.state.as_str(), cell.ready), ("cannot_admit", false));
-    assert_eq!(refusing_features(&unproved), ["livetv_ownership"]);
-    // Another node owns Live TV: nothing to show here.
-    let elsewhere = local_features_from(&recorder, T0, "node-b".into(), None, |_| FeatureFacts {
-        setting: FeatureSetting::toggle(true),
-        applicable: false,
-        observed: None,
-    });
+    let failing = local_features_from(&recorder, T0, "node-a".into(), None, worker(true, 0));
     assert_eq!(
-        cell_of(&elsewhere, Feature::LivetvOwnership).state,
-        "not_applicable"
+        cell_of(&failing, Feature::LivetvWorkers).state,
+        "cannot_admit"
     );
+    assert_eq!(refusing_features(&failing), ["livetv_workers"]);
+    let partly = local_features_from(&recorder, T0, "node-a".into(), None, worker(true, 1));
+    assert_eq!(
+        cell_of(&partly, Feature::LivetvWorkers).state,
+        "refusing_some"
+    );
+    // Live TV off: off, and no gauge on the wire.
+    let off = local_features_from(&recorder, T0, "node-a".into(), None, worker(false, 3));
+    let cell = cell_of(&off, Feature::LivetvWorkers);
+    assert_eq!((cell.state.as_str(), cell.active), ("off", None));
+}
+
+#[test]
+fn live_tv_start_errors_count_only_the_workers_own_failures() {
+    use crate::live_tv::LiveTvError as E;
+    let m = String::new;
+    for error in [
+        E::ChannelNotFound(m()),
+        E::DrmUnsupported(m()),
+        E::CodecUnsupported(m()),
+        E::Disabled(m()),
+        E::Conflict(m()),
+        E::CapabilityExpired(m()),
+        E::InvalidConfig(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), None, "{error:?} is the caller's");
+    }
+    for error in [
+        E::Capacity(m()),
+        E::EncoderCapacity(m()),
+        E::TunerUnavailable(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Refused), "{error:?}");
+    }
+    for error in [
+        E::DeviceUnavailable(m()),
+        E::InvalidResponse(m()),
+        E::OwnerUnavailable(m()),
+        E::StartupTimeout(m()),
+        E::SourceFormatChanged(m()),
+        E::StreamFailed(m()),
+    ] {
+        assert_eq!(error.worker_outcome(), Some(Reason::Failed), "{error:?}");
+    }
 }
