@@ -68,3 +68,29 @@ test('import posts the client identifier and reloads the list; an unlinked admin
   assert.equal(calls[1][0],'/sharing/plex/servers');
   assert.match(el.outerHTML,/Link your Plex account above/);
 });
+
+test('a link Plex rejects says so in words and offers Link again; the linked copy promises only what plays',()=>{
+  const ctx=context();
+  const rejected=ctx.plexAccountCardHtml({linked:true,username:'p',last_error:'token_rejected'});
+  assert.match(rejected,/Plex no longer accepts this link/);assert.match(rejected,/plexLink\(this\)">Link again/);
+  assert.match(rejected,/Unlink/);assert.doesNotMatch(rejected,/token_rejected/);
+  const odd=ctx.plexAccountCardHtml({linked:true,username:'p',last_error:'<b>other'});
+  assert.match(odd,/Plex reported a problem/);assert.doesNotMatch(odd,/<b>|other/);
+  const healthy=ctx.plexAccountCardHtml({linked:true,username:'p'});
+  assert.match(healthy,/pill ok/);assert.match(healthy,/Link again/);
+  // Shared servers play only for the account that imported them until T4c.
+  assert.doesNotMatch(healthy,/Shared Plex servers you can reach/);
+  assert.match(healthy,/imported from their own account/);
+});
+
+test('an import whose sign-in Plex rejected asks its importer to refresh and anyone else to re-import',()=>{
+  const ctx=context({ME:{is_admin:true}});
+  const row=(importer)=>({client_identifier:'bbb',name:'Friend',owned:true,online:true,connections:1,
+    import:{id:'11111111-1111-1111-1111-111111111111',state:'active',rebuilt:false,token_rejected:true,importer}});
+  ctx.SETTINGS_DATA.plexServers={servers:[row(true)]};
+  const mine=ctx.plexAccountPanel({linked:true,username:'p'});
+  assert.match(mine,/sign-in rejected/);assert.match(mine,/plexServerRefresh\(this,'11111111/);
+  ctx.SETTINGS_DATA.plexServers={servers:[row(false)]};
+  const theirs=ctx.plexAccountPanel({linked:true,username:'p'});
+  assert.match(theirs,/sign-in rejected/);assert.doesNotMatch(theirs,/plexServerRefresh/);assert.match(theirs,/#\/settings\/sharing/);
+});
