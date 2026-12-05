@@ -1351,7 +1351,10 @@ impl TranscodeManager {
         if budget < 2 {
             return None;
         }
-        let mut waiting = self.admissions.software_pool().queue_for_capacity();
+        let mut waiting = self
+            .admissions
+            .software_pool()
+            .queue_for_capacity(crate::admission::demand_purpose::PROGRESSIVE_SPEECH);
         let deadline = tokio::time::Instant::now() + crate::admission::QUEUE_WAIT;
         loop {
             if cancel.is_cancelled()

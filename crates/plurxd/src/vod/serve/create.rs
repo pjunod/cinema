@@ -1180,8 +1180,12 @@ impl VodServe {
         // as ordinary encoders. Keep the waiter alive across every attempt so
         // background indexing yields and cannot reclaim its released budget.
         // Speculative renewals never preempt an active viewer or wait here.
-        let mut waiting = (wait_for_capacity && priority == crate::admission::Priority::Live)
-            .then(|| first.admissions.queue_for_slot());
+        let mut waiting =
+            (wait_for_capacity && priority == crate::admission::Priority::Live).then(|| {
+                first
+                    .admissions
+                    .queue_for_slot(crate::admission::demand_purpose::VOD_FIRST_START)
+            });
         let deadline = Instant::now() + crate::admission::QUEUE_WAIT;
         loop {
             if let Some(permits) = Self::try_reserve_media_group(
@@ -2247,6 +2251,7 @@ impl VodServe {
                     reader.nonpreemptive_trial = nonpreemptive_trial;
                     reader.companion_bootstrap = child.companion_bootstrap;
                     reader.authority_only = child.companion_bootstrap;
+                    reader.playback_id = Some(Arc::from(req.playback_id.as_str()));
                     reader
                 });
             } else {
@@ -2282,6 +2287,7 @@ impl VodServe {
                     reader.nonpreemptive_trial = nonpreemptive_trial;
                     reader.companion_bootstrap = child.companion_bootstrap;
                     reader.authority_only = child.companion_bootstrap;
+                    reader.playback_id = Some(Arc::from(req.playback_id.as_str()));
                     reader.on_demand_only = current_split
                         && split
                         && child.rendition.recipe.audio_index != default_soundtrack;
@@ -3196,7 +3202,11 @@ impl VodServe {
             // and the stop is left alone.
             obsolete_window_flight = crate::subtitles::session_window_flight(&session_id);
         }
-        replacement_readers.insert(session_id.clone(), Reader::new(start_entry));
+        replacement_readers.insert(session_id.clone(), {
+            let mut reader = Reader::new(start_entry);
+            reader.playback_id = Some(Arc::from(req.playback_id.as_str()));
+            reader
+        });
         *rendition.dormant_since.lock().expect("dormant lock") = None;
         // A live entry with this id is replaced rather than refused, and the
         // replacement carries a fresh `ControlState` — so a staged M6

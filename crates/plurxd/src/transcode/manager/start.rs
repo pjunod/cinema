@@ -286,7 +286,10 @@ impl TranscodeManager {
         sw_budget: usize,
         max_hw: usize,
     ) -> Result<LiveAdmission, String> {
-        let mut queued = (priority == Priority::Live).then(|| self.admissions.queue_for_slot());
+        let mut queued = (priority == Priority::Live).then(|| {
+            self.admissions
+                .queue_for_slot(crate::admission::demand_purpose::LIVE_START)
+        });
         let deadline = Instant::now() + max_wait;
 
         if preferred != Encoder::Software {

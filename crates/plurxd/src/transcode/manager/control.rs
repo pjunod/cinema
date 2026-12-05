@@ -1314,8 +1314,21 @@ impl TranscodeManager {
         self.admissions.clone()
     }
 
-    pub(crate) fn foreground_media_waiting(&self) -> bool {
-        self.admissions.live_capacity_is_waiting()
+    /// The blocked foreground demand that may claim `playback_id`'s prepared
+    /// successor's capacity, if any.
+    ///
+    /// Invariant: only another playback's (or an anonymous) capacity-blocked
+    /// live wait can cancel a prepared successor. The switching viewer's own
+    /// waits (its incumbent's next generation, or work for the successor) are
+    /// excluded by owner, and nothing admitted under a speculative prime
+    /// registers a live wait at all: a speculative prime admits its root,
+    /// soundtracks, companion, split soundtracks and their source copies at
+    /// `Priority::Speculative`, and is scoped to its own playback besides.
+    pub(crate) fn foreground_media_waiting(
+        &self,
+        playback_id: &str,
+    ) -> Option<crate::admission::LiveDemand> {
+        self.admissions.live_capacity_waiting_excluding(playback_id)
     }
 
     /// Record that the durable row now names this ask.

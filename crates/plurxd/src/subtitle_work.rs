@@ -11,7 +11,9 @@ async fn admit_foreground_subtitle(
     admissions: &crate::admission::Admissions,
     budget: usize,
 ) -> Option<crate::admission::TranscodePermit> {
-    let mut waiting = admissions.software_pool().queue_for_capacity();
+    let mut waiting = admissions
+        .software_pool()
+        .queue_for_capacity(crate::admission::demand_purpose::SUBTITLE);
     let deadline = tokio::time::Instant::now() + crate::admission::QUEUE_WAIT;
     loop {
         if let Some(permit) = admissions.try_admit_bundle(

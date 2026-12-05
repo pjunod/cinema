@@ -105,6 +105,10 @@ pub(super) struct Reader {
     /// deliberately separate from the ordinary reader frontier: moving the
     /// frontier to a marker would make speculative work outrank the playhead.
     pub(super) marker_prewarm: Arc<StdMutex<MarkerPrewarmLedger>>,
+    /// The playback this reader serves, when its attachment knows it. A
+    /// producer's live wait is attributed to it, so the playback's own
+    /// prepared successor does not mistake it for another viewer's demand.
+    pub(super) playback_id: Option<Arc<str>>,
 }
 
 impl Reader {
@@ -134,6 +138,7 @@ impl Reader {
             control_sequence: None,
             last_served: None,
             marker_prewarm: Arc::new(StdMutex::new(MarkerPrewarmLedger::default())),
+            playback_id: None,
         }
     }
 

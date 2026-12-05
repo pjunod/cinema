@@ -225,12 +225,15 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
         let held = admissions
             .try_admit_software(4, 4, Priority::Live)
             .expect("real occupied resource pool");
-        let mut blocked = admissions.queue_for_slot();
+        let mut blocked = admissions.queue_for_slot(crate::admission::demand_purpose::TEST);
         assert!(admissions
             .try_admit_software(4, 1, Priority::Live)
             .is_none());
         blocked.mark_capacity_blocked();
-        assert!(state.transcode.foreground_media_waiting());
+        assert!(state
+            .transcode
+            .foreground_media_waiting(&active.preparation.playback_id)
+            .is_some());
         // The captured clone has no cached proof/witness. Production must
         // consult the actual current entry after accepted wait publication.
         assert!(active.cached_recovery_owner.is_none());
@@ -277,7 +280,10 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
             assert!(pending.cancelled());
             drop(blocked);
             drop(held);
-            assert!(!state.transcode.foreground_media_waiting());
+            assert!(!state
+                .transcode
+                .foreground_media_waiting(&active.preparation.playback_id)
+                .is_some());
             return;
         }
         if let Some(lock) = revocation.strip_prefix("contended_") {
@@ -339,7 +345,10 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
                 .await;
             drop(blocked);
             drop(held);
-            assert!(!state.transcode.foreground_media_waiting());
+            assert!(!state
+                .transcode
+                .foreground_media_waiting(&active.preparation.playback_id)
+                .is_some());
             return;
         }
         // Acceptance is visible before the HTTP path can refresh the
@@ -575,7 +584,10 @@ async fn cached_wait_watcher_fixture(watcher_revocation: Option<&str>) {
         .expect("actual watcher retires revoked keeper");
         drop(blocked);
         drop(held);
-        assert!(!state.transcode.foreground_media_waiting());
+        assert!(!state
+            .transcode
+            .foreground_media_waiting(&active.preparation.playback_id)
+            .is_some());
         return;
     }
     // A newly accepted revision cannot use an older keeper witness.

@@ -1017,6 +1017,7 @@ impl Session {
     /// but has no missing bytes for this rendition's producer to generate.
     pub(super) fn attachment_reader(&self, frontier: u32) -> Reader {
         let mut reader = Reader::new(frontier);
+        reader.playback_id = Some(Arc::from(self.playback_id.as_str()));
         reader.authority_only =
             self.retained_output.is_some() || self.children.iter().any(|child| child.controlled);
         reader

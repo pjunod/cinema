@@ -461,6 +461,15 @@ pub(super) fn register_test_preparation(
     cancelled
 }
 
+/// Arm the real foreground watch on a successor registered with
+/// [`register_test_preparation`].
+#[cfg(test)]
+pub(super) fn arm_test_preparation_foreground_watch(staged_incarnation_id: &str) {
+    arm_preparation_foreground_watch(
+        active_preparation(staged_incarnation_id).expect("a registered test preparation"),
+    );
+}
+
 fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
     tokio::spawn(async move {
         let mut reported_cached_contention = false;
@@ -480,7 +489,14 @@ fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
             if active_preparation(&active.preparation.incarnation_id).is_none() {
                 return;
             }
-            if active.state.transcode.foreground_media_waiting() {
+            // Only another playback's (or an anonymous) blocked foreground
+            // demand may claim this successor's capacity; see
+            // `TranscodeManager::foreground_media_waiting`.
+            if let Some(claim) = active
+                .state
+                .transcode
+                .foreground_media_waiting(&active.preparation.playback_id)
+            {
                 // Proof is published after this watcher starts. Decide from
                 // the current registered owner, atomically with taking cleanup.
                 let (cancelled, contention_notice) = {
@@ -537,6 +553,14 @@ fn arm_preparation_foreground_watch(active: ActivePreparedSuccessor) {
                         "Cached recovery preserves existing wait witness under lock contention");
                 }
                 if let Some(active) = cancelled {
+                    crate::playback_control::record_preparation_foreground_claim(&claim);
+                    tracing::info!(target: "plurxd::http::hls", context = "auto_prepare",
+                        phase = "foreground_watch", outcome = "foreground_claimed",
+                        successor = %crate::transcode::session_log_id(&active.preparation.session_id),
+                        preparation = %crate::transcode::session_log_id(&active.preparation.incarnation_id),
+                        playback = %crate::transcode::session_log_id(&active.preparation.playback_id),
+                        claim_purpose = claim.purpose, claim_owner = %claim.owner.log_label(),
+                        "Blocked foreground demand claimed prepared successor capacity");
                     settle_cancelled_preparation(
                         active,
                         "foreground playback claimed prepared capacity",
@@ -3390,7 +3414,10 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         // A local VOD prime resurrects the whole create pipeline: it runs on
         // its own worker task, never beneath this candidate's staging frames.
         let mut local_vod_prime = None;
-        let prime = async {
+        // Everything the prime admits serves this playback. Its own work is
+        // never foreground pressure against its own successor.
+        let prime_owner = crate::admission::DemandOwner::playback(&preparation.playback_id);
+        let prime = crate::admission::scope_demand_owner(prime_owner, async {
             if successor_owner == state.node_id {
                 if staged_request.presentation == crate::transcode::Presentation::Live {
                     prime_live_prepared_session(
@@ -3445,7 +3472,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
                     .await
                     .is_ok()
             }
-        };
+        });
         // This frame still owns the reservation guard through prime/readiness.
         // Neither inner bool operation cancels this token on failure, so a
         // ready cancellation is outside displacement, even if it also caused

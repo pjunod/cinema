@@ -1162,7 +1162,8 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                                 let priority =
                                     reader_admission_priority(&shared.pool, rendition, &readers);
                                 current_demand = priority.is_some();
-                                priority.map(|priority| (priority, readers))
+                                let owner = reader_demand_owner(&shared.pool, rendition, &readers);
+                                priority.map(|priority| (priority, owner, readers))
                             })
                             .await
                     }
@@ -1200,10 +1201,16 @@ pub(super) async fn driver_pass(shared: &Arc<Shared>, rendition: &Arc<Rendition>
                     let Some(admissions) = rendition.source_owners.copy_admissions() else {
                         return;
                     };
+                    let owner = {
+                        let readers = rendition.readers.lock().await;
+                        reader_demand_owner(&shared.pool, rendition, &readers)
+                    };
                     if let crate::vodencode::SourceCopyPermitRead::Admitted(permit) =
-                        crate::vodencode::EncodePermit::try_source_copy(
+                        crate::vodencode::EncodePermit::try_source_copy_as(
                             &admissions,
                             shared.store.as_ref(),
+                            crate::admission::Priority::Live,
+                            owner,
                         )
                         .await
                     {
@@ -1455,6 +1462,45 @@ pub(super) fn reader_admission_priority(
         }
     }
     priority
+}
+
+/// Whom a producer generation's live wait serves: the one playback every
+/// demanding reader of this rendition belongs to. Demand shared by several
+/// playbacks, a pool waiter with no reader, or a reader whose attachment did
+/// not record its playback is anonymous, which any prepared successor yields
+/// to, exactly as before owners existed.
+pub(super) fn reader_demand_owner(
+    pool: &WaitPool,
+    rendition: &Rendition,
+    readers: &HashMap<String, Reader>,
+) -> crate::admission::DemandOwner {
+    use crate::admission::DemandOwner;
+    let waiters = pool.demands(&rendition.key);
+    let mut owners = readers
+        .values()
+        .filter(|reader| {
+            !reader.authority_only
+                && !reader.on_demand_only
+                && !reader.draining_after_prepared_commit
+        })
+        .map(|reader| reader.playback_id.as_ref())
+        .chain(
+            waiters
+                .iter()
+                .filter_map(|request| match readers.get(&request.session) {
+                    Some(reader) if !reader.authority_only => Some(reader.playback_id.as_ref()),
+                    None => Some(None),
+                    _ => None,
+                }),
+        );
+    let Some(Some(first)) = owners.next() else {
+        return DemandOwner::Anonymous;
+    };
+    if owners.all(|owner| owner == Some(first)) {
+        DemandOwner::Playback(Arc::clone(first))
+    } else {
+        DemandOwner::Anonymous
+    }
 }
 
 pub(super) fn playback_demands(

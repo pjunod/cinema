@@ -1319,6 +1319,86 @@ async fn superseding_the_predecessor_cancels_its_registered_preparation() {
     );
 }
 
+/// Fill the fixture's own resource pool, then hold one live wait for `owner`
+/// blocked on it: the exact pressure `foreground_media_waiting` reads.
+fn blocked_foreground_wait(
+    fixture: &HlsDeliveryFixture,
+    demand: crate::admission::LiveDemand,
+) -> (crate::admission::SwPermit, crate::admission::LiveWait) {
+    use crate::admission::Priority;
+    let admissions = fixture.state.transcode.preparation_admissions_for_test();
+    let held = admissions
+        .try_admit_software(4, 4, Priority::Live)
+        .expect("occupy the real pool");
+    let mut blocked = admissions.queue_for_slot_as(demand);
+    assert!(admissions
+        .try_admit_software(4, 1, Priority::Live)
+        .is_none());
+    blocked.mark_capacity_blocked();
+    (held, blocked)
+}
+
+/// The lab's manual 1080p -> 720p switch: a capacity-blocked live wait that
+/// serves the switching playback itself (its incumbent's next generation)
+/// must not cancel its own prepared successor. Several watch ticks pass and
+/// the successor, its token and the attributed claim counter are untouched.
+#[tokio::test]
+async fn a_playbacks_own_blocked_wait_does_not_claim_its_prepared_successor() {
+    use crate::admission::{demand_purpose, DemandOwner, LiveDemand};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback_id = unique_playback_id("foreground-own-wait");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback_id).await;
+    let (preparation, _executor, cancelled) =
+        registered_preparation(&fixture, &session_id, &route).await;
+    let own = LiveDemand::owned(
+        DemandOwner::playback(&playback_id),
+        demand_purpose::VOD_PRODUCER_GENERATION,
+    );
+    let (_held, _blocked) = blocked_foreground_wait(&fixture, own.clone());
+    let claims_before = crate::playback_control::preparation_foreground_claim_count(&own);
+    arm_test_preparation_foreground_watch(&preparation.incarnation_id);
+    // Six 25 ms watch ticks under real, owned capacity pressure.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !cancelled.is_cancelled(),
+        "the viewer's own demand is the switch it asked for, not a competitor"
+    );
+    assert!(active_preparation(&preparation.incarnation_id).is_some());
+    assert_eq!(
+        crate::playback_control::preparation_foreground_claim_count(&own),
+        claims_before,
+        "no foreground claim is recorded for the successor's own playback"
+    );
+}
+
+/// The same pressure from another playback still claims the capacity.
+#[tokio::test]
+async fn another_playbacks_blocked_wait_claims_the_prepared_successor() {
+    use crate::admission::{demand_purpose, DemandOwner, LiveDemand};
+    let dir = crate::test_tempdir().expect("state dir");
+    let playback_id = unique_playback_id("foreground-other-wait");
+    let (fixture, session_id, route) = staging_fixture_for_playback(dir.path(), &playback_id).await;
+    let (preparation, _executor, cancelled) =
+        registered_preparation(&fixture, &session_id, &route).await;
+    let other = LiveDemand::owned(
+        DemandOwner::playback(&unique_playback_id("foreground-other-viewer")),
+        demand_purpose::SOURCE_COPY,
+    );
+    let (_held, _blocked) = blocked_foreground_wait(&fixture, other.clone());
+    let claims_before = crate::playback_control::preparation_foreground_claim_count(&other);
+    let cancels_before = cancelled_total("foreground_claimed");
+    arm_test_preparation_foreground_watch(&preparation.incarnation_id);
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled.cancelled())
+        .await
+        .expect("another viewer's blocked demand claims the prepared capacity");
+    assert!(active_preparation(&preparation.incarnation_id).is_none());
+    assert!(cancelled_total("foreground_claimed") > cancels_before);
+    assert!(
+        crate::playback_control::preparation_foreground_claim_count(&other) > claims_before,
+        "the claim is attributed to the waiting purpose and owner"
+    );
+}
+
 /// The `keep` guard, run with an entry actually present.
 ///
 /// Every activation runs the supersession cancel, including the committed

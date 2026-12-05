@@ -307,7 +307,8 @@ pub(crate) async fn admit_frozen_preparation(
     if Instant::now() >= deadline {
         return Err(false);
     }
-    let mut waiting = admissions.queue_for_slot();
+    let mut waiting =
+        admissions.queue_for_slot(crate::admission::demand_purpose::VOD_PROCESSED_WINDOW);
     loop {
         if Instant::now() >= deadline {
             return Err(false);
@@ -938,16 +939,43 @@ impl EncodePermit {
         admissions: &Admissions,
         store: &dyn plurx_core::store::Store,
     ) -> SourceCopyPermitRead {
-        let mut waiting = admissions.queue_for_slot();
+        Self::try_source_copy_as(
+            admissions,
+            store,
+            Priority::Live,
+            crate::admission::DemandOwner::current(),
+        )
+        .await
+    }
+
+    /// [`Self::try_source_copy`] at `priority`, for `owner`. Only a live
+    /// attempt registers a wait: a copy admitted for a speculative prime must
+    /// never register foreground pressure, which would cancel the very
+    /// successor it is preparing.
+    pub(crate) async fn try_source_copy_as(
+        admissions: &Admissions,
+        store: &dyn plurx_core::store::Store,
+        priority: Priority,
+        owner: crate::admission::DemandOwner,
+    ) -> SourceCopyPermitRead {
+        let mut waiting = (priority == Priority::Live).then(|| {
+            admissions.queue_for_slot_as(crate::admission::LiveDemand::owned(
+                owner,
+                crate::admission::demand_purpose::SOURCE_COPY,
+            ))
+        });
         let Some((hardware_limit, software_budget)) = source_copy_policy(store).await else {
             return SourceCopyPermitRead::Unavailable;
         };
         if software_budget < SOURCE_COPY_CPU_THREADS {
             return SourceCopyPermitRead::Capacity;
         }
-        let result = Self::try_source_copy_under(admissions, hardware_limit, software_budget);
+        let result =
+            Self::try_source_copy_under(admissions, hardware_limit, software_budget, priority);
         if matches!(result, SourceCopyPermitRead::Capacity) {
-            waiting.mark_capacity_blocked();
+            if let Some(waiting) = waiting.as_mut() {
+                waiting.mark_capacity_blocked();
+            }
         }
         result
     }
@@ -967,7 +995,7 @@ impl EncodePermit {
         store: &dyn plurx_core::store::Store,
         deadline: Instant,
     ) -> SourceCopyPermitRead {
-        let mut waiting = admissions.queue_for_slot();
+        let mut waiting = admissions.queue_for_slot(crate::admission::demand_purpose::SOURCE_COPY);
         let Some((hardware_limit, software_budget)) = source_copy_policy(store).await else {
             return SourceCopyPermitRead::Unavailable;
         };
@@ -975,9 +1003,12 @@ impl EncodePermit {
             return SourceCopyPermitRead::Capacity;
         }
         loop {
-            if let admitted @ SourceCopyPermitRead::Admitted(_) =
-                Self::try_source_copy_under(admissions, hardware_limit, software_budget)
-            {
+            if let admitted @ SourceCopyPermitRead::Admitted(_) = Self::try_source_copy_under(
+                admissions,
+                hardware_limit,
+                software_budget,
+                Priority::Live,
+            ) {
                 return admitted;
             }
             waiting.mark_capacity_blocked();
@@ -993,6 +1024,7 @@ impl EncodePermit {
         admissions: &Admissions,
         hardware_limit: usize,
         software_budget: usize,
+        priority: Priority,
     ) -> SourceCopyPermitRead {
         let resources = TranscodeResourceEstimate {
             hardware_slot: false,
@@ -1002,12 +1034,9 @@ impl EncodePermit {
         if software_budget < SOURCE_COPY_CPU_THREADS {
             return SourceCopyPermitRead::Capacity;
         }
-        let Some(bundle) = admissions.try_admit_bundle(
-            hardware_limit,
-            software_budget,
-            &resources,
-            Priority::Live,
-        ) else {
+        let Some(bundle) =
+            admissions.try_admit_bundle(hardware_limit, software_budget, &resources, priority)
+        else {
             return SourceCopyPermitRead::Capacity;
         };
         SourceCopyPermitRead::Admitted(bundle.into())
@@ -1160,7 +1189,8 @@ impl Encoding {
         self.speculative.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn priority(&self) -> Priority {
+    /// The priority this encoding's own admissions run at.
+    pub(crate) fn priority(&self) -> Priority {
         if self.is_speculative() {
             Priority::Speculative
         } else {
@@ -1179,9 +1209,11 @@ impl Encoding {
 
     /// Revalidate demand after the asynchronous policy read. The returned
     /// guard remains held while registering the queue and attempting admission.
+    /// The demand names the playback its live wait serves, so a viewer's own
+    /// producer generation is never mistaken for another viewer's pressure.
     pub(crate) async fn try_permit_guarded<G>(
         &self,
-        demand: impl std::future::Future<Output = Option<(Priority, G)>>,
+        demand: impl std::future::Future<Output = Option<(Priority, crate::admission::DemandOwner, G)>>,
     ) -> Option<EncodePermit> {
         self.hooks.before_admission().await;
         self.try_permit_with_priority(
@@ -1193,7 +1225,7 @@ impl Encoding {
             async {
                 demand
                     .await
-                    .map(|(priority, guard)| (Some(priority), guard))
+                    .map(|(priority, owner, guard)| (Some(priority), Some(owner), guard))
             },
         )
         .await
@@ -1207,7 +1239,7 @@ impl Encoding {
             Output = Result<(Option<String>, Option<String>), plurx_core::error::StoreError>,
         >,
     ) -> Option<EncodePermit> {
-        self.try_permit_with_priority(policy, None, async { Some((None, ())) })
+        self.try_permit_with_priority(policy, None, async { Some((None, None, ())) })
             .await
     }
 
@@ -1220,7 +1252,7 @@ impl Encoding {
                 plurx_core::store::keys::SW_POOL_THREADS,
             ),
             Some(Priority::Background),
-            async { Some((None, ())) },
+            async { Some((None, None, ())) },
         )
         .await
     }
@@ -1231,7 +1263,9 @@ impl Encoding {
             Output = Result<(Option<String>, Option<String>), plurx_core::error::StoreError>,
         >,
         preparation_priority: Option<Priority>,
-        demand: impl std::future::Future<Output = Option<(Option<Priority>, G)>>,
+        demand: impl std::future::Future<
+            Output = Option<(Option<Priority>, Option<crate::admission::DemandOwner>, G)>,
+        >,
     ) -> Option<EncodePermit> {
         // Pool policy is current node state, not immutable media identity.
         // A failed policy read closes admission; an existing child's permit
@@ -1248,7 +1282,7 @@ impl Encoding {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             return None;
         };
-        let Some((demand_priority, _demand_guard)) = demand.await else {
+        let Some((demand_priority, demand_owner, _demand_guard)) = demand.await else {
             self.cancel_wait();
             self.last_refusal
                 .lock()
@@ -1270,7 +1304,15 @@ impl Encoding {
             .or(preparation_priority)
             .unwrap_or_else(|| self.priority());
         if priority == Priority::Live {
-            queued.get_or_insert_with(|| self.admissions.queue_for_slot());
+            // Whom the wait serves is current demand, not whoever first queued.
+            let live = crate::admission::LiveDemand::owned(
+                demand_owner.unwrap_or_else(crate::admission::DemandOwner::current),
+                crate::admission::demand_purpose::VOD_PRODUCER_GENERATION,
+            );
+            match queued.as_mut() {
+                Some(waiting) => waiting.set_demand(live),
+                None => *queued = Some(self.admissions.queue_for_slot_as(live)),
+            }
         } else {
             // A previous consumer may have left a Live wait on this cached
             // encoding. Its replacement's preparation must not inherit it.
@@ -2244,6 +2286,51 @@ mod source_copy_admission_tests {
         drop(admitted);
         assert_eq!(admissions.software_in_use(), 0);
         assert!(!admissions.live_capacity_is_waiting());
+    }
+
+    /// A split soundtrack's copy admitted under a speculative prime registers
+    /// no live wait, so it can never be foreground pressure that cancels the
+    /// successor it is preparing; the same copy as live demand does.
+    #[tokio::test]
+    async fn a_speculative_source_copy_registers_no_live_wait_under_background() {
+        let store = plurx_core::store::SqliteStore::open_in_memory().expect("policy store");
+        store
+            .put_setting(plurx_core::store::keys::SW_POOL_THREADS, "4")
+            .await
+            .expect("policy");
+        let admissions = Admissions::new();
+        let held = admissions
+            .try_admit_software(4, 4, Priority::Background)
+            .expect("background owns the pool");
+        let before = admissions.live_waits_registered();
+        assert!(matches!(
+            EncodePermit::try_source_copy_as(
+                &admissions,
+                &store,
+                Priority::Speculative,
+                crate::admission::DemandOwner::playback("successor"),
+            )
+            .await,
+            SourceCopyPermitRead::Capacity
+        ));
+        assert_eq!(
+            admissions.live_waits_registered(),
+            before,
+            "a speculative copy must not register foreground demand"
+        );
+        assert!(matches!(
+            EncodePermit::try_source_copy_as(
+                &admissions,
+                &store,
+                Priority::Live,
+                crate::admission::DemandOwner::playback("viewer"),
+            )
+            .await,
+            SourceCopyPermitRead::Capacity
+        ));
+        assert_eq!(admissions.live_waits_registered(), before + 1);
+        assert!(!admissions.live_is_waiting());
+        drop(held);
     }
 
     /// The handoff gap `admit_live` closes. A copy start waiting for CPU must
