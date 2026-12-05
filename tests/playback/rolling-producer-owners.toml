@@ -5055,6 +5055,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 # attempt_settlement.rs 8 -> 9: the same 10 ms terminal-latch poll interval.
 # Settings UI batch (#2259): test-only timeouts and a 25 ms poll sleep in the
 # Activity stop and Maintenance Run-now fixtures. No production timer.
+# Dolby Vision title job stage (#2243): +1 each in state/tests.rs and
+# source_probe/title_work_tests.rs, test-only Duration constructors (a 30 ms
+# heartbeat gap and a 900 ms phase inside the admitted-probe loop). They only
+# space observations; no task, timer task, deadline or process.
 [module_structures.occurrences]
 "crates/plurx-core/src/process/bounded.rs" = 8
 "crates/plurx-core/src/process/bounded/pause.rs" = 18
@@ -5302,10 +5306,10 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/source_probe/fel_qualification.rs" = 21
 "crates/plurxd/src/source_probe/fel_qualification/child_group.rs" = 2
 "crates/plurxd/src/source_probe/refit_work_tests.rs" = 6
-"crates/plurxd/src/source_probe/title_work_tests.rs" = 11
+"crates/plurxd/src/source_probe/title_work_tests.rs" = 12
 "crates/plurxd/src/startup_tests.rs" = 32
 "crates/plurxd/src/state.rs" = 20
-"crates/plurxd/src/state/tests.rs" = 47
+"crates/plurxd/src/state/tests.rs" = 48
 "crates/plurxd/src/store_result.rs" = 1
 "crates/plurxd/src/subtitle_models/admitted_work/tests.rs" = 5
 "crates/plurxd/src/subtitle_models/mod.rs" = 3
@@ -7737,7 +7741,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/live_tv.rs" = 2
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 3
 "crates/plurxd/src/live_tv/caption_probe.rs" = 5
-"crates/plurxd/src/live_tv/tests.rs" = 4
+"crates/plurxd/src/live_tv/tests.rs" = 6
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 5
 "crates/plurxd/src/macos_video.rs" = 7
 "crates/plurxd/src/macos_video/p5.rs" = 5
@@ -7990,7 +7994,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/https/transport.rs" = 3
 "crates/plurxd/src/live_tv.rs" = 14
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 1
-"crates/plurxd/src/live_tv/tests.rs" = 12
+"crates/plurxd/src/live_tv/tests.rs" = 15
 "crates/plurxd/src/live_tv/videotoolbox_tests.rs" = 1
 "crates/plurxd/src/live_tv/webhook.rs" = 2
 "crates/plurxd/src/main.rs" = 8

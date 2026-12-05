@@ -286,12 +286,16 @@ async fn held_title(context: &TitleContext<'_>) -> Result<HeldTitle, String> {
     let source = open_source_playback_fence(context.file, None).await?;
     let probe = M7SourceProbe::from_probe_json(&context.demand.probe_json)
         .map_err(|error| error.to_string())?;
+    super::title_work::report_stage(
+        context.progress,
+        crate::state::dv_title_stage::FINGERPRINTING,
+    );
     let hash = super::run_source_admitted_probe(
         &context.state.transcode,
         context.admission,
         context.cancel,
         context.shutdown,
-        None,
+        context.progress,
         context.fence,
         || async {
             source.unchanged().await
@@ -566,12 +570,13 @@ async fn measure_new_title(
         .tempdir_in(&context.state.runtime_cache_dir)
         .map_err(string)?;
     let expected_version = title.source.object_version().to_owned();
+    super::title_work::report_stage(context.progress, crate::state::dv_title_stage::PLANNING);
     let prepared = Box::pin(super::run_source_admitted_probe(
         &context.state.transcode,
         context.admission,
         context.cancel,
         context.shutdown,
-        None,
+        context.progress,
         context.fence,
         || async {
             context.tools.is_current().await
