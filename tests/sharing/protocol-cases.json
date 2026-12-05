@@ -216,5 +216,62 @@
     "status": {"last_scan_at_ms":1800000000000,"in_flight":["b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1"],"retired_total":2,"stranded":[{"incarnation_id":"c0c0c0c0-c0c0-40c0-80c0-c0c0c0c0c0c0","reason":"dispatch_unknown","observed_at_ms":1800000000000}]},
     "stranded_max": 32,
     "rendered": ["2 retired","1 in progress","1 stranded","c0c0c0c0-c0c0-40c0-80c0-c0c0c0c0c0c0: dispatch unknown"]
+  },
+  "start_refusals": {
+    "note": "B's answers to a viewer's shared decision and initial Start. sentences: what a viewer reads for each code, B's message and the web's table alike (fallback for a code neither names). body: an object is sent as JSON, a string as raw text, null as no body. code: what the client keeps (null = the bare status). retry: whether the shared Start ladder re-posts it; retry_codes is that whole class (the web's, narrower than a Local create's).",
+    "retry_codes": ["startup_timeout","media_session_overloaded"],
+    "fallback": "Shared playback could not prepare.",
+    "sentences": {
+      "sharing_start_unresolved": "The sharing host could not confirm playback preparation.",
+      "sharing_start_unavailable": "The sharing host is unavailable for playback.",
+      "sharing_start_deadline": "The sharing host took too long to prepare playback.",
+      "sharing_start_capacity": "The sharing host is busy. Try again shortly.",
+      "sharing_start_conflict": "This shared playback request changed. Reopen the item and try again.",
+      "sharing_start_unsupported": "This shared playback change is not available yet.",
+      "sharing_start_dolby_vision_unsupported": "The sharing host cannot prepare this Dolby Vision title yet.",
+      "sharing_decision_unavailable": "The sharing host could not determine how to play this file.",
+      "sharing_decision_busy": "The sharing host is busy. Try again shortly.",
+      "copy_range_input_limit": "This file's video is too large for the sharing host to stream as it is. Convert it to play.",
+      "copy_observation_skew": "The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play.",
+      "hevc_configuration_unsupported": "This file's HEVC video settings are ones the sharing host cannot stream as they are. Convert it to play.",
+      "source_declaration_unsupported": "This file's video header describes it differently from its pictures, so the sharing host cannot stream it as it is. Convert it to play.",
+      "copy_target_exceeded": "This file's keyframes are too far apart for the sharing host to stream it as it is. Convert it to play.",
+      "copy_clock_unknown": "The sharing host could not read this file's timing to stream it.",
+      "copy_sync_unverified": "The sharing host could not line up this file's audio and video at that position.",
+      "sharing_invalid_request": "This shared playback request is no longer valid. Reopen the item and try again.",
+      "startup_timeout": "The sharing host is still preparing this stream.",
+      "media_session_overloaded": "The sharing host is busy starting other streams. Retrying shortly."
+    },
+    "rows": [
+      {"id":"dolby-vision-unsupported","layer":"client","route":"start","status":422,"body":{"code":"sharing_start_dolby_vision_unsupported","message":"The sharing host cannot prepare this Dolby Vision title yet."},"code":"sharing_start_dolby_vision_unsupported","retry":false},
+      {"id":"source-title-refusal","layer":"client","route":"start","status":422,"body":{"code":"copy_range_input_limit","message":"This file's video is too large for the sharing host to stream as it is. Convert it to play."},"code":"copy_range_input_limit","retry":false},
+      {"id":"start-conflict","layer":"client","route":"start","status":409,"body":{"code":"sharing_start_conflict","message":"This shared playback request changed. Reopen the item and try again."},"code":"sharing_start_conflict","retry":false},
+      {"id":"start-capacity","layer":"client","route":"start","status":429,"body":{"code":"sharing_start_capacity","message":"The sharing host is busy. Try again shortly."},"code":"sharing_start_capacity","retry":false},
+      {"id":"start-deadline","layer":"client","route":"start","status":503,"body":{"code":"sharing_start_deadline","message":"The sharing host took too long to prepare playback."},"code":"sharing_start_deadline","retry":false},
+      {"id":"startup-timeout","layer":"client","route":"start","status":503,"body":{"code":"startup_timeout","message":"The sharing host is still preparing this stream."},"code":"startup_timeout","retry":true},
+      {"id":"overloaded","layer":"client","route":"start","status":503,"body":{"code":"media_session_overloaded","message":"The sharing host is busy starting other streams. Retrying shortly."},"code":"media_session_overloaded","retry":true},
+      {"id":"local-only-not-yet","layer":"client","route":"start","status":503,"body":{"code":"vod_index_pending","message":"Shared playback could not prepare."},"code":"vod_index_pending","retry":false},
+      {"id":"decision-busy","layer":"client","route":"decision","status":503,"body":{"code":"sharing_decision_busy","message":"The sharing host is busy. Try again shortly."},"code":"sharing_decision_busy","retry":false},
+      {"id":"decision-unavailable","layer":"client","route":"decision","status":503,"body":{"code":"sharing_decision_unavailable","message":"The sharing host could not determine how to play this file."},"code":"sharing_decision_unavailable","retry":false},
+      {"id":"start-invalid-request","layer":"client","route":"start","status":400,"body":{"code":"sharing_invalid_request","message":"This shared playback request is no longer valid. Reopen the item and try again."},"code":"sharing_invalid_request","retry":false},
+      {"id":"decision-invalid-request","layer":"client","route":"decision","status":400,"body":{"code":"sharing_invalid_request","message":"This shared playback request is no longer valid. Reopen the item and try again."},"code":"sharing_invalid_request","retry":false},
+      {"id":"bodiless","layer":"client","route":"start","status":503,"body":null,"code":null,"retry":false},
+      {"id":"not-json","layer":"client","route":"start","status":503,"body":"Service Unavailable","code":null,"retry":false},
+      {"id":"unauthorized-stays-status","layer":"client","route":"start","status":401,"body":{"code":"session_expired","message":"Signed out"},"code":null,"retry":false},
+      {"id":"forbidden-stays-status","layer":"client","route":"decision","status":403,"body":{"code":"forbidden","message":"Forbidden"},"code":null,"retry":false}
+    ]
+  },
+  "import_rows": {
+    "note": "Rows of GET /api/v1/sharing/imports, each listed after the managed row. A row whose pairing_code is null is of an import kind the app does not manage (never paired with a Cinema): unmanaged = kept read-only, with its canonical UUID id and the name and state when legible (no control or bidirectional formatting characters in a name). Every other row is a Cinema import held to its full shape: managed = the app's actions apply; error = the whole list fails, as it always has.",
+    "rows": [
+      {"id":"managed","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-000000000003","source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":"Source A","claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":"10000000-0000-4000-8000-000000000005","state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":"1234567890abcdef"},"expected":"managed"},
+      {"id":"null-pairing-code-only","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-00000000000a","source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":"Source C","claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":"10000000-0000-4000-8000-000000000005","state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":null},"expected":"unmanaged","source_name":"Source C","state":"active"},
+      {"id":"other-kind-no-endpoints","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-000000000006","source_server_id":"00000000-0000-4000-8000-000000000007","catalogue_epoch":"00000000-0000-4000-8000-000000000008","source_name":"Source B","claim_id":"10000000-0000-4000-8000-000000000009","remote_grant_id":null,"state":"active","assignment_generation":1,"lifecycle_generation":1,"endpoint_generation":1,"observed_endpoint_revision":null,"endpoints":[]},"pairing_code":null},"expected":"unmanaged","source_name":"Source B","state":"active"},
+      {"id":"illegible-name-kept-row","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-00000000000b","source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":7,"claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":"10000000-0000-4000-8000-000000000005","state":"pending","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":null},"expected":"unmanaged","source_name":null,"state":"pending"},
+      {"id":"bidi-name-left-out","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-00000000000c","source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":"\u202eSource D","claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":"10000000-0000-4000-8000-000000000005","state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":null},"expected":"unmanaged","source_name":null,"state":"active"},
+      {"id":"other-kind-unreadable-id","layer":"client","row":{"import":{"id":42,"source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":"Source E","claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":"10000000-0000-4000-8000-000000000005","state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":null},"expected":"error"},
+      {"id":"cinema-row-failing-validation","layer":"client","row":{"import":{"id":"10000000-0000-4000-8000-00000000000d","source_server_id":"00000000-0000-4000-8000-000000000001","catalogue_epoch":"00000000-0000-4000-8000-000000000002","source_name":"Source F","claim_id":"10000000-0000-4000-8000-000000000004","remote_grant_id":null,"state":"active","assignment_generation":2,"lifecycle_generation":4,"endpoint_generation":2,"observed_endpoint_revision":null,"endpoints":[{"ipv4":"100.64.1.2","ipv6":null,"ts_fqdn":"cinema.example.ts.net","port":8443,"spki_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},"pairing_code":"1234567890abcdef"},"expected":"error"},
+      {"id":"unknown-shape","layer":"client","row":{"unexpected":true},"expected":"error"}
+    ]
   }
 }

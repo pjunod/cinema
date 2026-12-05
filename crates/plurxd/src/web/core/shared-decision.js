@@ -36,6 +36,9 @@ const SHARED_DECISION=(()=>{
       // A busy host past the decision's wait: stopped with Try again, never a
       // "still starting" surface, because nothing retries a decision itself.
       sharing_decision_busy:"The sharing host is busy. Try again shortly.",
+      // A request the viewer's server cannot verify, such as a locator from
+      // before the share changed.
+      sharing_invalid_request:"This shared playback request is no longer valid. Reopen the item and try again.",
       // A local create's retryable "not yet" codes, which B answers only to a
       // Start that sent its start clock.
       startup_timeout:"The sharing host is still preparing this stream.",
