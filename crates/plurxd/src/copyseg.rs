@@ -552,18 +552,11 @@ impl NativeSplitAuthor {
         init: Init,
         eac3_channels: Option<u16>,
     ) -> Result<Self, fmp4::Fmp4Error> {
-        Self::with_video_format(init, eac3_channels, |ordinary| {
-            fmp4::video_splice::SpliceVideoFormat::new(ordinary, 48_000)
-        })
-    }
-
-    fn with_video_format(
-        init: Init,
-        eac3_channels: Option<u16>,
-        format: impl FnOnce(&Init) -> Result<fmp4::video_splice::SpliceVideoFormat, fmp4::Fmp4Error>,
-    ) -> Result<Self, fmp4::Fmp4Error> {
         let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
-        let video = std::sync::Arc::new(format(tracks.video_init())?);
+        let video = std::sync::Arc::new(fmp4::video_splice::SpliceVideoFormat::new(
+            tracks.video_init(),
+            48_000,
+        )?);
         Ok(Self {
             tracks,
             audio_facts,
@@ -651,6 +644,7 @@ impl NativeSplitAuthor {
 
 struct UnprocessedSplitAuthor {
     tracks: fmp4::track_projection::CopyTrackProjection,
+    video_format: Option<std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>>,
     audio_facts: SplitAudioFacts,
     audio_end: Option<u64>,
     video_end: Option<u64>,
@@ -686,17 +680,30 @@ impl RollingSplitAuthor {
         eac3_channels: Option<u16>,
     ) -> Result<Self, fmp4::Fmp4Error> {
         if unprocessed {
-            let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
-            Ok(Self::Unprocessed(UnprocessedSplitAuthor {
-                tracks,
-                audio_facts,
-                audio_end: None,
-                video_end: None,
-                source_frames: 0,
-            }))
+            Self::new_unprocessed(init, eac3_channels, false)
         } else {
             NativeSplitAuthor::with_selected_audio(init, eac3_channels).map(Self::NativeFel)
         }
+    }
+
+    fn new_unprocessed(
+        init: Init,
+        eac3_channels: Option<u16>,
+        in_band_hdr10: bool,
+    ) -> Result<Self, fmp4::Fmp4Error> {
+        let (tracks, audio_facts) = project_split_tracks(init, eac3_channels)?;
+        let video_format = in_band_hdr10
+            .then(|| fmp4::video_splice::SpliceVideoFormat::new_hdr10(tracks.video_init()))
+            .transpose()?
+            .map(std::sync::Arc::new);
+        Ok(Self::Unprocessed(UnprocessedSplitAuthor {
+            tracks,
+            video_format,
+            audio_facts,
+            audio_end: None,
+            video_end: None,
+            source_frames: 0,
+        }))
     }
 
     fn inits(&self) -> (&Init, &Init, SplitAudioFacts) {
@@ -705,10 +712,36 @@ impl RollingSplitAuthor {
                 (author.video.init(), author.audio_init(), author.audio_facts)
             }
             Self::Unprocessed(author) => (
-                author.tracks.video_init(),
+                author
+                    .video_format
+                    .as_ref()
+                    .map_or(author.tracks.video_init(), |format| format.init()),
                 author.tracks.audio_init(),
                 author.audio_facts,
             ),
+        }
+    }
+
+    fn init_ids(&self) -> Result<NativeSplitInitIds, fmp4::Fmp4Error> {
+        match self {
+            Self::NativeFel(author) => NativeSplitInitIds::of(author),
+            Self::Unprocessed(_) => {
+                let (video, audio, audio_facts) = self.inits();
+                Ok(NativeSplitInitIds::from_pair(
+                    video,
+                    audio,
+                    audio_facts,
+                    Some(RollingSplitVideoFacts::of(video)?),
+                ))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn video_format(&self) -> Option<&std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>> {
+        match self {
+            Self::NativeFel(author) => Some(&author.video),
+            Self::Unprocessed(author) => author.video_format.as_ref(),
         }
     }
 
@@ -1091,32 +1124,6 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
 
 #[cfg(test)]
 #[test]
-fn linux_hdr10_split_keeps_varying_parameter_sets_in_ordinary_projection() {
-    use crate::transcode::RollingHlsLayout;
-
-    for retains_hevc_parameter_sets in [false, true] {
-        let fresh = NativeSplitInventory::default()
-            .with_unprocessed_projection()
-            .with_hdr10_in_band(true, retains_hevc_parameter_sets);
-        assert_eq!(fresh.offers_hdr10_in_band(), !retains_hevc_parameter_sets);
-
-        let takeover = NativeSplitInventory::default()
-            .with_unprocessed_projection()
-            .with_hdr10_in_band(false, retains_hevc_parameter_sets)
-            .with_expected_layout(Some(RollingHlsLayout::SplitV1 {
-                video: "a".repeat(64),
-                audio: "b".repeat(64),
-                audio_index: 0,
-            }));
-        assert_eq!(
-            takeover.offers_hdr10_in_band(),
-            !retains_hevc_parameter_sets
-        );
-    }
-}
-
-#[cfg(test)]
-#[test]
 fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
     let mut reader = FragmentReader::new();
     reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
@@ -1128,13 +1135,9 @@ fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
     };
     let opening = fmp4::merge_retaining(std::slice::from_ref(&fragment), &init, 1, true)
         .expect("join fixture media");
-    let mut author = NativeSplitAuthor::with_video_format(
-        init,
-        Some(6),
-        fmp4::video_splice::SpliceVideoFormat::new_hdr10,
-    )
-    .expect("author the Linux in-band presentation");
-    let ids = NativeSplitInitIds::of(&author).expect("verify the issued initialization");
+    let mut author = RollingSplitAuthor::new_unprocessed(init.clone(), Some(6), true)
+        .expect("author the Linux in-band presentation");
+    let ids = author.init_ids().expect("verify the issued initialization");
     let facts = ids
         .video_facts
         .expect("verify the clear HDR10 sample entry");
@@ -1142,35 +1145,23 @@ fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
     assert!(facts.supplemental_codecs.is_none());
     assert_eq!((ids.audio_codec, ids.audio_channels), ("ec-3", 6));
 
-    let segment = author.segment(&opening.bytes, 1).expect("seed split video");
-    let output = author.video.init().video().expect("public video");
-    let authored = segment.public_video.track(output.id).expect("video extent");
-    let ordinary = segment.ordinary.track(output.id).expect("ordinary extent");
+    let segment = author
+        .segment(&opening.bytes, 1)
+        .expect("split ordinary video");
+    let output = author.inits().0.video().expect("public video");
+    let authored = segment.video.track(output.id).expect("video extent");
+    let source_video = init.video().expect("source video");
+    let ordinary = fragment.track(source_video.id).expect("ordinary extent");
     assert_eq!(authored.base_decode_time, ordinary.base_decode_time);
-    assert!(authored
-        .samples()
-        .map(|sample| (sample.duration, sample.cto))
-        .eq(ordinary
-            .samples()
-            .map(|sample| (sample.duration, sample.cto))));
-    let first = segment.public_video.samples_with_bytes(output.id)[0]
-        .1
-        .expect("seeded picture");
-    let mut units = first;
-    let mut kinds = Vec::new();
-    while !units.is_empty() {
-        let (length, remaining) = units.split_at(4);
-        let size = u32::from_be_bytes(length.try_into().expect("NAL length field")) as usize;
-        let (nal, rest) = remaining.split_at(size);
-        kinds.push((nal[0] >> 1) & 63);
-        units = rest;
-    }
-    for kind in [32, 33, 34] {
-        assert!(
-            kinds.contains(&kind),
-            "missing in-band parameter set {kind}"
-        );
-    }
+    assert!(segment
+        .video
+        .samples_with_bytes(output.id)
+        .into_iter()
+        .map(|(sample, bytes)| ((sample.duration, sample.cto), bytes))
+        .eq(fragment
+            .samples_with_bytes(source_video.id)
+            .into_iter()
+            .map(|(sample, bytes)| ((sample.duration, sample.cto), bytes))));
     let audio = &segment.audio.tracks[0];
     let input_audio = fragment.track(audio.track_id).expect("source soundtrack");
     assert_eq!(audio.base_decode_time, input_audio.base_decode_time);
@@ -1596,7 +1587,6 @@ pub(crate) struct NativeSplitInventory {
     eac3_channels: Option<u16>,
     project_unprocessed: bool,
     prefer_hdr10_in_band: bool,
-    allow_fixed_hdr10_parameters: bool,
     init_ids: std::sync::OnceLock<NativeSplitInitIds>,
     #[cfg(target_os = "linux")]
     video_format: std::sync::OnceLock<std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>>,
@@ -1717,11 +1707,7 @@ impl NativeSplitInitIds {
             author.video.init(),
             author.audio_init(),
             author.audio_facts,
-            Some(if author.video.is_clear_hdr10() {
-                RollingSplitVideoFacts::of(author.video.init())?
-            } else {
-                RollingSplitVideoFacts::of_native(author)?
-            }),
+            Some(RollingSplitVideoFacts::of_native(author)?),
         ))
     }
 
@@ -2283,20 +2269,9 @@ impl NativeSplitInventory {
         self
     }
 
-    pub(crate) fn with_hdr10_in_band(
-        mut self,
-        requested: bool,
-        retains_hevc_parameter_sets: bool,
-    ) -> Self {
+    pub(crate) fn with_hdr10_in_band(mut self, requested: bool) -> Self {
         self.prefer_hdr10_in_band = requested;
-        self.allow_fixed_hdr10_parameters = !retains_hevc_parameter_sets;
         self
-    }
-
-    fn offers_hdr10_in_band(&self) -> bool {
-        self.project_unprocessed
-            && self.allow_fixed_hdr10_parameters
-            && (self.prefer_hdr10_in_band || self.requires_split())
     }
 
     pub(crate) fn with_unprocessed_projection(mut self) -> Self {
@@ -3057,27 +3032,21 @@ impl SessionDir {
             inventory
                 .writer_owns_layout
                 .store(true, std::sync::atomic::Ordering::Release);
-            let in_band = inventory.offers_hdr10_in_band();
+            let in_band = inventory.project_unprocessed
+                && (inventory.prefer_hdr10_in_band || inventory.requires_split());
             // Reconstruct the in-band format on a takeover only when its
             // video init exactly matches the previously issued identity.
             let in_band_author = in_band
                 .then(|| {
-                    NativeSplitAuthor::with_video_format(
-                        init.clone(),
-                        inventory.eac3_channels,
-                        fmp4::video_splice::SpliceVideoFormat::new_hdr10,
-                    )
-                    .and_then(|author| {
-                        let ids = NativeSplitInitIds::of(&author)?;
-                        Ok((RollingSplitAuthor::NativeFel(author), ids))
-                    })
-                    .ok()
-                    .filter(|(_, ids)| match &inventory.expected_layout {
-                        Some(crate::transcode::RollingHlsLayout::SplitV1 { video, .. }) => {
-                            video == &ids.video
-                        }
-                        _ => true,
-                    })
+                    RollingSplitAuthor::new_unprocessed(init.clone(), inventory.eac3_channels, true)
+                        .and_then(|author| Ok((author.init_ids()?, author)))
+                        .ok()
+                        .filter(|(ids, _)| match &inventory.expected_layout {
+                            Some(crate::transcode::RollingHlsLayout::SplitV1 { video, .. }) => {
+                                video == &ids.video
+                            }
+                            _ => true,
+                        })
                 })
                 .flatten();
             let author = in_band_author.map_or_else(
@@ -3087,28 +3056,12 @@ impl SessionDir {
                         inventory.project_unprocessed,
                         inventory.eac3_channels,
                     )
-                    .and_then(|author| {
-                        let ids = match &author {
-                            RollingSplitAuthor::NativeFel(native) => {
-                                NativeSplitInitIds::of(native)?
-                            }
-                            RollingSplitAuthor::Unprocessed(_) => {
-                                let (video, audio, audio_facts) = author.inits();
-                                NativeSplitInitIds::from_pair(
-                                    video,
-                                    audio,
-                                    audio_facts,
-                                    Some(RollingSplitVideoFacts::of(video)?),
-                                )
-                            }
-                        };
-                        Ok((author, ids))
-                    })
+                    .and_then(|author| Ok((author.init_ids()?, author)))
                 },
                 Ok,
             );
             match author {
-                Ok((author, ids)) => {
+                Ok((ids, author)) => {
                     if let Some(crate::transcode::RollingHlsLayout::SplitV1 {
                         video,
                         audio,
@@ -3144,10 +3097,8 @@ impl SessionDir {
                             ));
                         }
                         #[cfg(target_os = "linux")]
-                        if let RollingSplitAuthor::NativeFel(native) = &author {
-                            let _ = inventory
-                                .video_format
-                                .set(std::sync::Arc::clone(&native.video));
+                        if let Some(format) = author.video_format() {
+                            let _ = inventory.video_format.set(std::sync::Arc::clone(format));
                         }
                         self.split_author = Some(author);
                         return Ok(());

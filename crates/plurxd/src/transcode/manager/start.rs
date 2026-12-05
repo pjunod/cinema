@@ -3934,10 +3934,7 @@ impl TranscodeManager {
                 let split = if options.convert_dolby_vision {
                     split
                 } else {
-                    split.with_unprocessed_projection().with_hdr10_in_band(
-                            linux_hdr10_in_band,
-                            video_options.retains_hevc_parameter_sets(),
-                        )
+                    split.with_unprocessed_projection().with_hdr10_in_band(linux_hdr10_in_band)
                 };
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
