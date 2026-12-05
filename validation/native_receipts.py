@@ -124,7 +124,9 @@ BUILD_SPECS = {
     # PR #2179 runs the Google TV feature gate in android and android-release.
     # PR #2195 adds only the cluster features test to web-unit-check.
     # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
-    'Makefile': '603cb2795477ddbc39f0ed42ebd3d5fc36bcf915bb3893fb80037029bde86d1b',
+    # PR #2259 adds two Node tests to web-unit-check and the separate
+    # activity-browser-check target; no native recipe changes.
+    'Makefile': '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

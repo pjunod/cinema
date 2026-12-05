@@ -456,6 +456,7 @@
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: 1,
             item_id: 1,
             item_title: "Watchdog Fixture".into(),

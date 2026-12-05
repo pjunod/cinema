@@ -107,6 +107,8 @@ async fn storage_domain_pending_is_superseded_by_legacy_sqlite_replace() {
     );
 }
 
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/applied_view.rs"]
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
@@ -918,6 +920,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "enqueue_job",
     "enqueue_job_fenced",
     "retry_background_job",
+    // The Activity page: background_retry_pins_to_one_node_in_its_enqueue
+    // (both backends) and store::background_jobs_activity_tests (SQLite).
+    "front_background_job",
+    "pin_background_job",
+    "job_overview",
+    "list_job_rows",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -20717,6 +20725,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
     assert_eq!(
         imported_tables,
         [
+            "access_tokens_key_expiry",
+            "access_tokens_personal",
             "analysis_attempts",
             "analysis_lifecycle_counters",
             "analysis_requests",

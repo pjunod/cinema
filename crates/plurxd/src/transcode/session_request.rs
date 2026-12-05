@@ -509,6 +509,9 @@ pub(crate) fn is_init_object(name: &str) -> bool {
 pub struct DeliveryCandidate {
     pub id: String,
     pub started_unix: i64,
+    /// The session's [`crate::delivery::client_label`], when its create
+    /// named one.
+    pub client: Option<&'static str>,
 }
 
 /// The durable identity a session reserves its recovery budget against.

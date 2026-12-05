@@ -980,6 +980,8 @@ pub struct VodDeliveryInfo {
     pub item_id: i64,
     pub item_title: String,
     pub user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], if known.
+    pub client: Option<&'static str>,
     pub target_height: i64,
     pub started_unix: i64,
     pub idle_seconds: u64,

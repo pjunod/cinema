@@ -41,9 +41,12 @@ pub struct LeaveRequest {
 
 pub async fn issue_join_token(
     _admin: AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(request): Json<IssueJoinTokenRequest>,
 ) -> Result<Json<IssuedJoinToken>, ApiError> {
+    // Admitting a node is minting a credential: a person does it.
+    super::access_tokens::require_interactive(&presented)?;
     let seconds = request.expires_in_seconds.unwrap_or(600).clamp(60, 3_600);
     state
         .cluster
@@ -56,9 +59,12 @@ pub async fn issue_join_token(
 
 pub async fn issue_learner_join_token(
     _admin: AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(request): Json<IssueJoinTokenRequest>,
 ) -> Result<Json<IssuedJoinToken>, ApiError> {
+    // Admitting a node is minting a credential: a person does it.
+    super::access_tokens::require_interactive(&presented)?;
     let seconds = request.expires_in_seconds.unwrap_or(600).clamp(60, 3_600);
     state
         .cluster
@@ -186,6 +192,17 @@ pub async fn enter_maintenance(
     _admin: AdminUser,
     State(state): State<AppState>,
     Path(node_id): Path<String>,
+) -> Result<Json<MembershipStatus>, ApiError> {
+    enter_maintenance_here(state, node_id).await
+}
+
+/// Enter maintenance on this process. The caller is either this node's own
+/// admin route or the signed intake request another node forwarded here on
+/// an admin's behalf (`activity_controls`): either way the process being
+/// fenced is the one preparing its fence.
+pub(crate) async fn enter_maintenance_here(
+    state: AppState,
+    node_id: String,
 ) -> Result<Json<MembershipStatus>, ApiError> {
     if node_id != state.node_id {
         // Preserve the unclustered API contract: SQLite has no maintenance
@@ -327,6 +344,14 @@ pub async fn exit_maintenance(
     _admin: AdminUser,
     State(state): State<AppState>,
     Path(node_id): Path<String>,
+) -> Result<Json<MembershipStatus>, ApiError> {
+    exit_maintenance_here(state, node_id).await
+}
+
+/// Leave maintenance on this process; see [`enter_maintenance_here`].
+pub(crate) async fn exit_maintenance_here(
+    state: AppState,
+    node_id: String,
 ) -> Result<Json<MembershipStatus>, ApiError> {
     if node_id != state.node_id {
         state.cluster.membership_status().await.map_err(api_error)?;

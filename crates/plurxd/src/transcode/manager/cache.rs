@@ -958,6 +958,7 @@ impl TranscodeManager {
             native_split: None,
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id: file.id,
             item_id: file.item_id,
             item_title: item_title.to_owned(),
