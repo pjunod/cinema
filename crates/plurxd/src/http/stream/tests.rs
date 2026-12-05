@@ -14,7 +14,7 @@ async fn remux_owner_ends_the_stream_on_an_admin_stop() {
             loss_generation: 0,
         });
     let streams = crate::progressive::Streams::new();
-    let (stream, registry_guard) = streams.register("player", 7, ("paul", None), 42, 5, 1.0);
+    let (_stream, registry_guard) = streams.register("player", 7, ("paul", None), 42, 5, 1.0);
     let (_guard, fenced, owner) = spawn_remux_process_owner_with_source(
         child,
         child_job,
