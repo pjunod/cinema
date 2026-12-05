@@ -1850,6 +1850,13 @@ docker-startup-budget-check: ## Prove the resolved Compose startup budget before
 # next node. It prints nothing (plain source build, nothing pushed) with no
 # registry configured, a dirty checkout, or an overlay that pins its own image
 # (the Pi runtime). Neither step can fail the deploy.
+#
+# With PLURX_BUILD_POLICY=remote in deploy/.env the node never compiles:
+# `fleet-image pull` has the image builders build a missing commit
+# (.forgejo/workflows/fleet-image.yml), waits, and prints `use`, or it fails
+# and the running stack is left alone. Any local build first passes
+# `fleet-image room`, which refuses it when Docker's disk has less than
+# PLURX_BUILD_MIN_FREE_GIB (default 40) free.
 .PHONY: docker-up
 docker-up: ## Build + (re)start Compose after its startup budget passes
 	cd deploy && hardware="$$(mktemp "$${TMPDIR:-/tmp}/plurx-hardware.XXXXXX")" \
@@ -1864,10 +1871,32 @@ docker-up: ## Build + (re)start Compose after its startup budget passes
 	     "use "*) \
 	       PLURX_HEALTH_START_PERIOD="$$period" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --no-build --pull never ;; \
 	     *) \
-	       PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --build \
+	       python3 ../scripts/fleet-image room \
+	       && PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_HEALTH_START_PERIOD="$$period" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" PLURX_NODE_HOSTNAME="$(HOST_SHORTNAME)" docker compose up -d --build \
 	         && case "$$shared" in "share "*) python3 ../scripts/fleet-image push --expect "$${shared#share }" ;; esac ;; \
 	     esac
 	@echo "up: $(VERSION) ($(BUILD_REF))"
+
+# The off-host image builder (.forgejo/workflows/fleet-image.yml) runs this on
+# a clean checkout of the requested commit. It builds exactly the image
+# `docker-up` would build here, from the base Compose file (hardware overlays
+# never change the build), and shares it as `build-<sha>-<arch>`. A commit
+# already shared and verified is not built again. PLURX_IMAGE should name a
+# builder-only tag so a builder that also runs a deployment never retags the
+# image that deployment uses.
+.PHONY: fleet-image-build
+fleet-image-build: ## Build this clean commit's image once and share it (the off-host builder)
+	cd deploy && export COMPOSE_FILE=docker-compose.yml \
+	  && export PLURX_BUILD_POLICY=local \
+	  && shared="$$(python3 ../scripts/fleet-image pull)" \
+	  && case "$$shared" in \
+	     "use "*) echo "fleet-image-build: $(BUILD_SHA) is already shared" ;; \
+	     "share "*) \
+	       python3 ../scripts/fleet-image room \
+	       && PLURX_MEDIA_RUNTIME_REPOSITORY_DEFAULT="$(PLURX_MEDIA_RUNTIME_REPOSITORY)" PLURX_BUILD_REF="$(BUILD_REF)" PLURX_BUILD_SHA="$(BUILD_SHA)" SOURCE_DATE_EPOCH="$(SOURCE_DATE_EPOCH)" docker compose build plurxd \
+	       && python3 ../scripts/fleet-image push --strict --expect "$${shared#share }" ;; \
+	     *) echo >&2 "fleet-image-build: this checkout cannot be shared (see above)"; exit 1 ;; \
+	     esac
 
 # Fleet voters consume the already-qualified registry image. Pulling is safe
 # while the old container is running; the replacement still waits for the

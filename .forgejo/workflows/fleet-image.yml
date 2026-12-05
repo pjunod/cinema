@@ -1,0 +1,62 @@
+name: fleet image
+# A node with PLURX_BUILD_POLICY=remote dispatches this when the fleet
+# registry has no image for the commit it is deploying (scripts/fleet-image),
+# finds the run by this title, and pulls `build-<sha>-amd64` once it succeeds.
+run-name: fleet image ${{ inputs.sha }}
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Exact 40-character commit to build and share (pushed to any branch)
+        required: true
+        type: string
+
+# Two nodes asking for the same commit get one build: the second run waits,
+# then finds the image already shared and verified, and exits.
+concurrency:
+  group: fleet-image-${{ inputs.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build and share the plurxd image
+    if: github.server_url != 'https://github.com'
+    # The image builders: the fastest x86_64 hosts, never the host that serves
+    # the forge. Building on the runner host's own Docker keeps the BuildKit
+    # Cargo cache mounts between commits, so a new commit is an incremental
+    # build rather than a cold one.
+    runs-on: [self-hosted, Linux, X64, lab, plurx-image-build]
+    timeout-minutes: 120
+    steps:
+      - name: Refuse anything but a full commit
+        env:
+          SHA: ${{ inputs.sha }}
+        run: |
+          case "$SHA" in
+            *[!0-9a-f]*|'') echo "::error::sha must be a 40-character lowercase commit"; exit 1 ;;
+          esac
+          test "${#SHA}" -eq 40 || { echo "::error::sha must be a 40-character lowercase commit"; exit 1; }
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          # Tags name the build (`git describe`); blobs arrive only for the tree.
+          fetch-depth: 0
+          filter: blob:none
+      - name: Check out exactly the requested commit
+        env:
+          SHA: ${{ inputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          username: fleet
+          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+      - name: Build once and share the commit's image
+        env:
+          PLURX_REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+          # A builder-only local tag: a builder host that also runs a
+          # deployment must never have that deployment's image tag moved.
+          PLURX_IMAGE: plurx/plurxd:fleet-image-builder
+          DOCKER_DEFAULT_PLATFORM: linux/amd64
+        run: make fleet-image-build

@@ -815,6 +815,8 @@ assert.equal(context.ACT_TIMER, null);
         tracked_dirty: bool = False,
         discovery_image: str | None = None,
         shared_image: str = "",
+        pull_exit: int = 0,
+        room_exit: int = 0,
     ) -> tuple[int, Path, Path, Path, Path, Path]:
         """Run a real rollout recipe with the checker and Docker stubbed."""
 
@@ -834,7 +836,8 @@ assert.equal(context.ACT_TIMER, null);
         (stubs / "python3").write_text(
             "#!/bin/sh\n"
             'case "$*" in\n'
-            '  *"fleet-image pull"*) printf "%s" "${STUB_SHARED_IMAGE:-}" ;;\n'
+            f'  *"fleet-image pull"*) printf "%s" "${{STUB_SHARED_IMAGE:-}}"; exit {pull_exit} ;;\n'
+            f'  *"fleet-image room"*) printf room > "{directory / "fleet-image-room-ran"}"; exit {room_exit} ;;\n'
             f'  *"fleet-image push"*) printf "%s" "$PLURX_IMAGE" > "{directory / "fleet-image-push-ran"}" ;;\n'
             f'  *docker-hardware*) printf "%s" "$3" > "{directory / 'hardware-output-path'}"; '
             f'echo docker-compose.yml; exit {hardware_exit} ;;\n'
@@ -974,6 +977,33 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(code, 0)
         self.assertTrue(up_marker.exists())
         self.assertTrue((up_marker.parent / "fleet-image-push-ran").exists())
+        self.assertTrue((up_marker.parent / "fleet-image-room-ran").exists())
+
+    def test_docker_up_refuses_a_local_build_without_room_or_a_refused_remote_build(self):
+        # `fleet-image room` refuses a build that would fill Docker's disk, and
+        # under PLURX_BUILD_POLICY=remote `fleet-image pull` fails rather than
+        # let this host compile. Either way nothing is built or restarted.
+        rollout = [
+            line
+            for line in make_dry_run_commands("docker-up")
+            if "docker compose up -d --build" in line
+        ][0]
+        self.assertLess(rollout.index("fleet-image room"), rollout.index("docker compose up -d --build"))
+        self.assertGreater(rollout.index("fleet-image room"),
+                           rollout.index("docker compose up -d --no-build --pull never"))
+        code, _, _, _, up_marker, _ = self._run_rollout_recipe(
+            "docker-up", "docker compose up -d --build", proof_exit=0,
+            shared_image="share " + "a" * 40, room_exit=1,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(up_marker.exists())
+        self.assertFalse((up_marker.parent / "fleet-image-push-ran").exists())
+        code, _, _, proof_marker, up_marker, _ = self._run_rollout_recipe(
+            "docker-up", "docker compose up -d --build", proof_exit=0, pull_exit=1,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(any(marker.exists() for marker in (proof_marker, up_marker)))
+        self.assertFalse((up_marker.parent / "fleet-image-room-ran").exists())
 
     def test_docker_up_starts_a_shared_commit_image_without_building(self):
         # Another node already built this commit: the source deploy must not

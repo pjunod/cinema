@@ -12,9 +12,9 @@ commit-addressed copy in the fleet registry (the same LAN Forgejo registry
 `pull` runs after the hardware overlay is resolved (COMPOSE_FILE exported)
 and prints one verdict on stdout:
 
-    use <image id>   another node built this commit; it was pulled, its
-                     revision label and platform match, and the local Compose
-                     tag now points at it. Start it with --no-build.
+    use <image id>   the commit's image was pulled, its revision label and
+                     platform match, and the local Compose tag now points at
+                     it. Start it with --no-build.
     share <sha>      this node should build, then `push --expect <sha>`.
     (nothing)        build locally and push nothing.
 
@@ -33,23 +33,53 @@ Sharing applies only when it is safe to name the image by its commit:
 
 The `build-` tags are deliberately separate from the `sha-`/`main` tags that
 `scripts/registry-push` publishes after the full post-merge validation: a
-node-built image is the same commit, not a qualified one. Neither subcommand
-can fail a deploy: a missing registry setting, a registry outage, a refused
-push or any unexpected error is reported on stderr and the deploy carries on
-with the local build.
+node-built image is the same commit, not a qualified one.
 
-The registry host comes from `PLURX_REGISTRY` in the environment or in
-`deploy/.env` (the gitignored per-host settings file). Without it `make
-docker-up` behaves exactly as it always has.
+Build policy. `PLURX_BUILD_POLICY` chooses where a missing image is built:
+
+- `local` (the default): this node builds it, as above. Sharing is an
+  optimisation here, so nothing in it can fail a deploy: a missing registry
+  setting, a registry outage, a refused push or any unexpected error is
+  reported on stderr and the deploy carries on with the local build.
+- `remote`: this node never compiles. When the registry has no image for the
+  commit, `pull` dispatches `.forgejo/workflows/fleet-image.yml`, which builds
+  it on the fleet's image builders and shares it, waits for that run, then
+  pulls the result. It needs a clean checkout whose commit is on the forge
+  (any branch), and a forge token that may dispatch workflows
+  (`PLURX_FORGE_TOKEN_FILE`). Anything that would have meant a local build
+  stops the deploy instead, with the reason, and leaves the running stack
+  alone. This is for hosts that must keep their disk and CPU for what they
+  serve.
+
+`room` runs just before a local build of the standard image and refuses it
+when Docker's data directory has less than `PLURX_BUILD_MIN_FREE_GIB` free
+(default 40; 0 turns the check off). A plurxd release build writes tens of
+GiB of Cargo output into BuildKit cache mounts there, and a host whose root
+filesystem also carries other services must not be filled by one.
+
+`push --strict` (the builder workflow) exits non-zero instead of carrying on
+when sharing fails, because sharing is that job's whole purpose.
+
+Settings come from the environment or from `deploy/.env` (the gitignored
+per-host settings file): `PLURX_REGISTRY`, `PLURX_BUILD_POLICY`,
+`PLURX_FORGE_TOKEN_FILE`, `PLURX_FORGE_REPO_URL` (default: this checkout's
+`origin`), `PLURX_REMOTE_BUILD_TIMEOUT` (seconds, default 7200) and
+`PLURX_BUILD_MIN_FREE_GIB`. Without `PLURX_REGISTRY` and with the default
+policy, `make docker-up` behaves exactly as it always has.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,10 +94,29 @@ REGISTRY_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$")
 SHA_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 MISSING_PATTERN = re.compile(r"manifest unknown|name unknown|not found", re.IGNORECASE)
 TRANSFER_TIMEOUT = 900
+POLICIES = ("local", "remote")
+# The image builders are the fleet's x86_64 hosts; see fleet-image.yml.
+REMOTE_ARCHITECTURES = ("amd64",)
+WORKFLOW = "fleet-image.yml"
+WORKFLOW_REF = "main"
+FINISHED = ("success", "failure", "cancelled", "skipped")
+REMOTE_TIMEOUT = 7200
+POLL_SECONDS = 20
+PROGRESS_SECONDS = 300
+DEFAULT_MIN_FREE_GIB = 40.0
+GIB = 1024 ** 3
 
 
 class Skip(Exception):
     """Sharing does not apply; the deploy continues with a local build."""
+
+
+class Unreachable(Skip):
+    """The registry did not answer; whether the image exists is unknown."""
+
+
+class Refuse(Exception):
+    """The deploy must stop here rather than build on this host."""
 
 
 def note(message: str) -> None:
@@ -96,13 +145,24 @@ def env_file_value(name: str, path: Path = DEPLOY_ENV) -> str:
     return value
 
 
+def setting(name: str, default: str = "") -> str:
+    return os.environ.get(name, "").strip() or env_file_value(name) or default
+
+
 def registry() -> str:
-    host = os.environ.get("PLURX_REGISTRY", "").strip() or env_file_value("PLURX_REGISTRY")
+    host = setting("PLURX_REGISTRY")
     if not host:
         raise Skip("PLURX_REGISTRY is not set; building locally without sharing")
     if not REGISTRY_PATTERN.match(host):
         raise Skip(f"PLURX_REGISTRY {host!r} is not a host[:port]; building locally without sharing")
     return host
+
+
+def build_policy() -> str:
+    policy = setting("PLURX_BUILD_POLICY", "local").lower()
+    if policy not in POLICIES:
+        raise Refuse(f"PLURX_BUILD_POLICY is {policy!r}; use one of {', '.join(POLICIES)}")
+    return policy
 
 
 def clean_head() -> str:
@@ -167,24 +227,22 @@ def verify(ref: str, sha: str, arch: str) -> str:
     return image_id
 
 
-def pull() -> str:
-    ref = shared_ref(sha := clean_head(), arch := architecture())
-    require_standard_image()
-    share = f"share {sha}"
-    note(f"looking for {ref}")
+def fetch(ref: str, sha: str, arch: str) -> str | None:
+    """Pull and verify the shared image: its ID, or None when nobody has shared it.
+
+    Raises Unreachable when the registry fails for any other reason, and Skip
+    when what it holds under that name is not this commit for this platform.
+    """
     result = run("docker", "pull", "--platform", f"linux/{arch}", ref, timeout=TRANSFER_TIMEOUT)
     if result.returncode != 0:
         detail = result.stderr.strip()
         if MISSING_PATTERN.search(detail):
-            note("no node has shared this commit yet; building it here and sharing it")
-        else:
-            note(f"registry pull failed ({detail}); building locally")
-        return share
-    try:
-        image_id = verify(ref, sha, arch)
-    except Skip as skip:
-        note(f"{skip}; building locally and replacing it")
-        return share
+            return None
+        raise Unreachable(f"registry pull failed ({detail})")
+    return verify(ref, sha, arch)
+
+
+def adopt(image_id: str, ref: str) -> str:
     # Move the tag Compose would otherwise use, so a later plain `compose up`,
     # smoke or packaging step that names it gets this image, not the last build.
     (local,) = compose_images("plurxd")
@@ -193,6 +251,176 @@ def pull() -> str:
         note(f"cannot tag {local}: {tagged.stderr.strip()}")
     note(f"using shared image {ref} ({image_id}); skipping the local build")
     return f"use {image_id}"
+
+
+def pull_local() -> str:
+    ref = shared_ref(sha := clean_head(), arch := architecture())
+    require_standard_image()
+    share = f"share {sha}"
+    note(f"looking for {ref}")
+    try:
+        image_id = fetch(ref, sha, arch)
+    except Unreachable as unreachable:
+        note(f"{unreachable}; building locally")
+        return share
+    except Skip as skip:
+        note(f"{skip}; building locally and replacing it")
+        return share
+    if image_id is None:
+        note("no node has shared this commit yet; building it here and sharing it")
+        return share
+    return adopt(image_id, ref)
+
+
+def refusal(skip: Skip) -> str:
+    """A Skip's reason without the local-build fallback it would normally announce."""
+    return str(skip).split("; building locally", 1)[0]
+
+
+def pull_remote() -> str:
+    """Never build here: use the commit's shared image, building it off-host first if needed."""
+    try:
+        sha = clean_head()
+        arch = architecture()
+        ref = shared_ref(sha, arch)
+        require_standard_image()
+    except Skip as skip:
+        raise Refuse(f"PLURX_BUILD_POLICY=remote never builds on this host, but {refusal(skip)}. "
+                     "Commit and push the change (or set PLURX_BUILD_POLICY=local)") from None
+    if arch not in REMOTE_ARCHITECTURES:
+        raise Refuse(f"the off-host image builders produce linux/{'/'.join(REMOTE_ARCHITECTURES)} "
+                     f"only, and this host is linux/{arch}; set PLURX_BUILD_POLICY=local here")
+    note(f"looking for {ref}")
+    try:
+        image_id = fetch(ref, sha, arch)
+    except Unreachable as unreachable:
+        raise Refuse(f"{unreachable}; not deploying, and not building here") from None
+    except Skip as skip:
+        # Something else sits under this commit's name; the builder replaces it.
+        note(f"{skip}; asking the image builders to rebuild it")
+        image_id = None
+    if image_id is None:
+        request(sha)
+        try:
+            image_id = fetch(ref, sha, arch)
+        except Skip as skip:
+            raise Refuse(f"the off-host build finished, but {skip}") from None
+        if image_id is None:
+            raise Refuse(f"the off-host build finished, but {ref} is not in the registry")
+    return adopt(image_id, ref)
+
+
+def pull() -> str:
+    if build_policy() == "remote":
+        return pull_remote()
+    return pull_local()
+
+
+def forge() -> dict[str, str]:
+    url = setting("PLURX_FORGE_REPO_URL")
+    if not url:
+        origin = run("git", "remote", "get-url", "origin")
+        url = origin.stdout.strip() if origin.returncode == 0 else ""
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path.strip("/").removesuffix(".git")
+    if parts.scheme not in ("http", "https") or not parts.hostname or path.count("/") != 1:
+        raise Refuse(f"cannot tell the forge repository from {url or '(no origin)'!r}; "
+                     "set PLURX_FORGE_REPO_URL to its http(s) URL in deploy/.env")
+    base = f"{parts.scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "")
+    token_file = setting("PLURX_FORGE_TOKEN_FILE")
+    if not token_file:
+        raise Refuse("PLURX_BUILD_POLICY=remote needs PLURX_FORGE_TOKEN_FILE in deploy/.env: a "
+                     "file holding a forge token that may dispatch workflows (write:repository)")
+    try:
+        token = Path(os.path.expanduser(token_file)).read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise Refuse(f"cannot read PLURX_FORGE_TOKEN_FILE {token_file}: {error.strerror}") from None
+    if not token:
+        raise Refuse(f"PLURX_FORGE_TOKEN_FILE {token_file} is empty")
+    return {"api": f"{base}/api/v1/repos/{path}", "web": f"{base}/{path}", "token": token}
+
+
+def api(config: dict[str, str], method: str, path: str, body: dict | None = None):
+    request = urllib.request.Request(
+        f"{config['api']}/{path}",
+        method=method,
+        data=None if body is None else json.dumps(body).encode("utf-8"),
+        headers={"Authorization": f"token {config['token']}", "Accept": "application/json",
+                 "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        payload = response.read()
+    return json.loads(payload) if payload.strip() else None
+
+
+def workflow_runs(config: dict[str, str]) -> list[dict]:
+    listing = api(config, "GET", f"actions/runs?page=1&limit=30&workflow_id={WORKFLOW}") or {}
+    return [run for run in listing.get("workflow_runs") or [] if run.get("workflow_id") in (None, WORKFLOW)]
+
+
+def run_link(config: dict[str, str], run: dict) -> str:
+    return run.get("html_url") or f"{config['web']}/actions/runs/{run.get('index_in_repo') or run['id']}"
+
+
+def ours(run: dict, sha: str) -> bool:
+    # The workflow's run-name carries the commit; older forges omit the title.
+    title = run.get("display_title") or run.get("title") or ""
+    return not title or sha in title
+
+
+def request(sha: str) -> None:
+    """Have the image builders build and share `sha`, and wait for that run."""
+    config = forge()
+    try:
+        api(config, "GET", f"git/commits/{sha}")
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            raise Refuse(f"commit {sha[:12]} is not on the forge, so the image builders cannot "
+                         "build it; push it (any branch) and run this again") from None
+        raise Refuse(f"the forge refused the commit lookup (HTTP {error.code})") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise Refuse(f"cannot reach the forge at {config['api']}: {error}") from None
+    try:
+        before = {run["id"] for run in workflow_runs(config)}
+        api(config, "POST", f"actions/workflows/{WORKFLOW}/dispatches",
+            {"ref": WORKFLOW_REF, "inputs": {"sha": sha}})
+    except urllib.error.HTTPError as error:
+        raise Refuse(f"the forge refused to start {WORKFLOW} (HTTP {error.code}); the token in "
+                     "PLURX_FORGE_TOKEN_FILE must be allowed to dispatch workflows") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise Refuse(f"cannot reach the forge at {config['api']}: {error}") from None
+    timeout = int(setting("PLURX_REMOTE_BUILD_TIMEOUT", str(REMOTE_TIMEOUT)))
+    poll = float(setting("PLURX_REMOTE_POLL_SECONDS", str(POLL_SECONDS)))
+    note(f"no image for {sha[:12]} yet; asked the image builders for it "
+         f"(waiting up to {timeout // 60} min; this host compiles nothing)")
+    deadline = time.monotonic() + timeout
+    announced = None
+    progress = time.monotonic() + PROGRESS_SECONDS
+    current = None
+    while time.monotonic() < deadline:
+        time.sleep(poll)
+        try:
+            fresh = [run for run in workflow_runs(config) if run["id"] not in before and ours(run, sha)]
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+            note(f"forge did not answer ({error}); still waiting")
+            continue
+        if not fresh:
+            continue
+        current = min(fresh, key=lambda run: run["id"])
+        if current["id"] != announced:
+            announced = current["id"]
+            note(f"building on the image builders: {run_link(config, current)}")
+        if current.get("status") in FINISHED:
+            if current["status"] == "success":
+                note("the image builders shared it")
+                return
+            raise Refuse(f"the off-host build ended {current['status']}: {run_link(config, current)}")
+        if time.monotonic() >= progress:
+            progress = time.monotonic() + PROGRESS_SECONDS
+            note(f"still building ({current.get('status')}): {run_link(config, current)}")
+    where = run_link(config, current) if current else f"{config['web']}/actions?workflow={WORKFLOW}"
+    raise Refuse(f"no finished off-host build after {timeout // 60} min ({where}); "
+                 "run `make docker-up` again once it is done")
 
 
 def push(expected: str) -> None:
@@ -215,21 +443,97 @@ def push(expected: str) -> None:
     note(f"shared {ref}; other {arch} nodes deploying {sha[:12]} will pull it")
 
 
+def min_free_gib() -> float:
+    raw = setting("PLURX_BUILD_MIN_FREE_GIB", str(DEFAULT_MIN_FREE_GIB))
+    try:
+        floor = float(raw)
+    except ValueError:
+        raise Refuse(f"PLURX_BUILD_MIN_FREE_GIB is {raw!r}, not a number of GiB") from None
+    if floor < 0:
+        raise Refuse(f"PLURX_BUILD_MIN_FREE_GIB is {raw!r}; use 0 to turn the check off")
+    return floor
+
+
+def room() -> None:
+    """Refuse a local build of the standard image when Docker's disk is nearly full."""
+    floor = min_free_gib()
+    if floor == 0:
+        return
+    try:
+        require_standard_image()
+    except Skip:
+        note("this host builds its own pinned image; the free-space floor is for the standard image")
+        return
+    info = run("docker", "info", "--format", "{{.DockerRootDir}}")
+    root = info.stdout.strip()
+    if info.returncode != 0 or not root:
+        raise Refuse(f"cannot find Docker's data directory to check its free space: {info.stderr.strip()}")
+    try:
+        stats = os.statvfs(root)
+    except FileNotFoundError:
+        # Docker Desktop keeps its data inside a VM; there is no local path to measure.
+        note(f"Docker's data directory {root} is not on this filesystem; not checking free space")
+        return
+    except OSError as error:
+        raise Refuse(f"cannot check free space under {root}: {error.strerror}") from None
+    free = stats.f_bavail * stats.f_frsize / GIB
+    if free < floor:
+        raise Refuse(
+            f"only {free:.1f} GiB free under {root}, and a plurxd image build needs about "
+            f"{floor:g} GiB (PLURX_BUILD_MIN_FREE_GIB). Not building here. Build off-host instead "
+            "(PLURX_BUILD_POLICY=remote in deploy/.env), or free space first: "
+            "`docker builder prune -f --filter type=exec.cachemount` drops the Cargo build caches")
+    note(f"{free:.1f} GiB free under {root}; building here")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
-    parser.add_argument("action", choices=("pull", "push"))
+    parser.add_argument("action", choices=("pull", "push", "room"))
     parser.add_argument("--expect", default="", help="push: the commit pull reported as shareable")
+    parser.add_argument("--strict", action="store_true",
+                        help="push: fail when sharing fails (the off-host builder)")
     args = parser.parse_args(argv)
     try:
+        if args.action == "room":
+            room()
+            return 0
         if args.action == "pull":
-            print(pull())
-        else:
+            try:
+                print(pull())
+            except Skip as skip:
+                if build_policy() == "remote":
+                    raise Refuse(f"{refusal(skip)}; PLURX_BUILD_POLICY=remote, so not building here") from None
+                note(str(skip))
+            return 0
+        try:
             push(args.expect)
-    except Skip as skip:
-        note(str(skip) if args.action == "pull" else f"{skip}; other nodes will build it themselves")
-    except Exception as error:  # noqa: BLE001 - sharing is an optimisation and never fails a deploy
+        except Skip as skip:
+            if args.strict:
+                raise Refuse(f"not shared: {skip}") from None
+            note(f"{skip}; other nodes will build it themselves")
+        return 0
+    except Refuse as refuse:
+        note(str(refuse))
+        return 1
+    except Exception as error:  # noqa: BLE001 - see below
+        if args.action == "pull" and not remote_policy_safe():
+            note(f"unexpected {type(error).__name__}: {error}; PLURX_BUILD_POLICY=remote, "
+                 "so not building here")
+            return 1
+        if args.action == "push" and args.strict:
+            note(f"unexpected {type(error).__name__}: {error}; not shared")
+            return 1
+        # Sharing is an optimisation for a local build and never fails that deploy.
         note(f"unexpected {type(error).__name__}: {error}; continuing with the local build")
-    return 0
+        return 0
+
+
+def remote_policy_safe() -> bool:
+    """True when an unexpected pull failure may fall back to a local build."""
+    try:
+        return build_policy() != "remote"
+    except Refuse:
+        return False
 
 
 if __name__ == "__main__":

@@ -456,6 +456,49 @@ for the next node.
   five most recent and removing those older than seven days. Check its preview
   matches no `main` or `sha-` version before saving.
 
+### Hosts that never compile
+
+A node that also serves something that must not run out of disk or CPU, such
+as the host carrying the forge, can hand every build to the image builders:
+
+```bash
+PLURX_REGISTRY=forge.lan:3000
+PLURX_BUILD_POLICY=remote
+PLURX_FORGE_TOKEN_FILE=~/.config/plurx/forge-token   # a token allowed to dispatch workflows
+```
+
+`make docker-up` stays the one command. When the registry already has the
+commit's `build-` image, it is pulled and started as above. When it does not,
+`scripts/fleet-image` starts `.forgejo/workflows/fleet-image.yml` for that
+commit and waits. The workflow builds the image on a runner labelled
+`plurx-image-build` (the fleet's fastest x86_64 hosts) and shares it. The
+node then pulls it, and so does every other node deploying that commit. The
+node itself compiles nothing.
+
+- **The commit must be on the forge.** Push the branch first; the builders
+  check out that exact commit. A dirty tree, an unpushed commit or a host that
+  pins its own image stops the deploy with the reason instead of building.
+- **Any failure stops the deploy; it never falls back to a local build.** A
+  forge or registry outage, a failed build or a wait longer than
+  `PLURX_REMOTE_BUILD_TIMEOUT` (seconds, default 7200) exits non-zero and leaves
+  the running stack untouched. The run's link is printed.
+- **x86_64 only.** The builders produce `linux/amd64`; an ARM host keeps the
+  default `PLURX_BUILD_POLICY=local`.
+- **The forge repository** comes from the checkout's `origin`;
+  `PLURX_FORGE_REPO_URL` overrides it.
+
+### Free-space floor for local builds
+
+A plurxd release build writes tens of GiB of Cargo output into BuildKit cache
+mounts under Docker's data directory, which on most hosts is the root
+filesystem. Before any local build of the standard image, `make docker-up`
+runs `scripts/fleet-image room`, which refuses the build when that directory
+has less than `PLURX_BUILD_MIN_FREE_GIB` free (default 40, set in
+`deploy/.env`; `0` turns the check off). The refusal names the free space and
+the two ways out: build off-host (above), or drop the Cargo build caches with
+`docker builder prune -f --filter type=exec.cachemount`. The next local build
+after that prune is a full one.
+
 ### Project name
 
 The compose file pins `name: plurx`. Left to itself, Compose names the project

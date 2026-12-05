@@ -290,26 +290,31 @@ arch = "X64"
 # other registrations. This grants no heavy replicated-cluster eligibility.
 labels = ["lab", "unit-memory-12g", "unit-memory-16g", "baremetal", "ubuntu-26.04"]
 
+# The three general registrations are also the fleet's image builders
+# (`plurx-image-build`, .forgejo/workflows/fleet-image.yml): the fastest
+# bare-metal x86_64 host, building on its own Docker so the Cargo cache mounts
+# carry over between commits. Nodes with PLURX_BUILD_POLICY=remote never
+# compile; they ask these runners for the commit's image and pull it.
 [[runners]]
 name = "gha-media1-general-02"
 host = "media1"
 os = "Linux"
 arch = "X64"
-labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
+labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04", "plurx-image-build"]
 
 [[runners]]
 name = "gha-media1-general-03"
 host = "media1"
 os = "Linux"
 arch = "X64"
-labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
+labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04", "plurx-image-build"]
 
 [[runners]]
 name = "gha-media1-general-04"
 host = "media1"
 os = "Linux"
 arch = "X64"
-labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04"]
+labels = ["lab", "general", "high-cpu", "baremetal", "ubuntu-26.04", "plurx-image-build"]
 
 # --- maca / macb: laptops, non-voters -----------------------------------------
 # Apple CI uses the M4 Air (`maca`) as primary and the M3 Max Pro (`macb`)

@@ -36,6 +36,17 @@ workflow would break that branch's consumer.
 documented compatibility, diagnostic or operational roles. A current workflow
 scan alone does not establish that a label is obsolete.
 
+`plurx-image-build` marks the image builders: `media1`'s three bare-metal
+general registrations. `.forgejo/workflows/fleet-image.yml` builds a commit's
+plurxd image there, on the host's own Docker so the BuildKit Cargo cache
+mounts persist between commits, and shares it as `build-<sha>-amd64`. Nodes
+with `PLURX_BUILD_POLICY=remote` (deploy/README.md, "Hosts that never
+compile") request it instead of compiling, which keeps image builds off hosts
+such as `lab3` that also serve the forge. The cache mounts live under
+`media1`'s Docker root, so they count against that host's disk budget; the
+builder's own `fleet-image room` check refuses a build below
+`PLURX_BUILD_MIN_FREE_GIB` (default 40 GiB) free.
+
 ## Runner recovery and memory budgets
 
 The October 11 outage had three causes: host OOMs killed runner VMs;
