@@ -71,6 +71,7 @@ policy, `make docker-up` behaves exactly as it always has.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -117,6 +118,14 @@ class Unreachable(Skip):
 
 class Refuse(Exception):
     """The deploy must stop here rather than build on this host."""
+
+
+class BuildFailed(Refuse):
+    """The off-host build run ended without success."""
+
+
+# What the forge API may raise when it is down, slow or mid-restart.
+FORGE_ERRORS = (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError)
 
 
 def note(message: str) -> None:
@@ -300,7 +309,18 @@ def pull_remote() -> str:
         note(f"{skip}; asking the image builders to rebuild it")
         image_id = None
     if image_id is None:
-        request(sha)
+        try:
+            request(sha)
+        except BuildFailed:
+            # Another node's run for the same commit may have shared it meanwhile.
+            try:
+                image_id = fetch(ref, sha, arch)
+            except Skip:
+                image_id = None
+            if image_id is None:
+                raise
+            note("this run did not succeed, but another shared the commit's image meanwhile")
+            return adopt(image_id, ref)
         try:
             image_id = fetch(ref, sha, arch)
         except Skip as skip:
@@ -322,9 +342,11 @@ def forge() -> dict[str, str]:
         origin = run("git", "remote", "get-url", "origin")
         url = origin.stdout.strip() if origin.returncode == 0 else ""
     parts = urllib.parse.urlsplit(url)
+    # Never echo credentials embedded in a remote URL.
+    shown = parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl() if url else ""
     path = parts.path.strip("/").removesuffix(".git")
     if parts.scheme not in ("http", "https") or not parts.hostname or path.count("/") != 1:
-        raise Refuse(f"cannot tell the forge repository from {url or '(no origin)'!r}; "
+        raise Refuse(f"cannot tell the forge repository from {shown or '(no origin)'!r}; "
                      "set PLURX_FORGE_REPO_URL to its http(s) URL in deploy/.env")
     base = f"{parts.scheme}://{parts.hostname}" + (f":{parts.port}" if parts.port else "")
     token_file = setting("PLURX_FORGE_TOKEN_FILE")
@@ -371,14 +393,16 @@ def ours(run: dict, sha: str) -> bool:
 def request(sha: str) -> None:
     """Have the image builders build and share `sha`, and wait for that run."""
     config = forge()
+    timeout = positive_seconds("PLURX_REMOTE_BUILD_TIMEOUT", REMOTE_TIMEOUT)
+    poll = positive_seconds("PLURX_REMOTE_POLL_SECONDS", POLL_SECONDS)
     try:
-        api(config, "GET", f"git/commits/{sha}")
+        api(config, "GET", f"git/commits/{sha}?stat=false&files=false&verification=false")
     except urllib.error.HTTPError as error:
         if error.code == 404:
             raise Refuse(f"commit {sha[:12]} is not on the forge, so the image builders cannot "
                          "build it; push it (any branch) and run this again") from None
         raise Refuse(f"the forge refused the commit lookup (HTTP {error.code})") from None
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except FORGE_ERRORS as error:
         raise Refuse(f"cannot reach the forge at {config['api']}: {error}") from None
     try:
         before = {run["id"] for run in workflow_runs(config)}
@@ -387,12 +411,10 @@ def request(sha: str) -> None:
     except urllib.error.HTTPError as error:
         raise Refuse(f"the forge refused to start {WORKFLOW} (HTTP {error.code}); the token in "
                      "PLURX_FORGE_TOKEN_FILE must be allowed to dispatch workflows") from None
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except FORGE_ERRORS as error:
         raise Refuse(f"cannot reach the forge at {config['api']}: {error}") from None
-    timeout = int(setting("PLURX_REMOTE_BUILD_TIMEOUT", str(REMOTE_TIMEOUT)))
-    poll = float(setting("PLURX_REMOTE_POLL_SECONDS", str(POLL_SECONDS)))
     note(f"no image for {sha[:12]} yet; asked the image builders for it "
-         f"(waiting up to {timeout // 60} min; this host compiles nothing)")
+         f"(waiting up to {timeout / 60:g} min; this host compiles nothing)")
     deadline = time.monotonic() + timeout
     announced = None
     progress = time.monotonic() + PROGRESS_SECONDS
@@ -401,10 +423,13 @@ def request(sha: str) -> None:
         time.sleep(poll)
         try:
             fresh = [run for run in workflow_runs(config) if run["id"] not in before and ours(run, sha)]
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
+        except FORGE_ERRORS as error:
             note(f"forge did not answer ({error}); still waiting")
             continue
         if not fresh:
+            if time.monotonic() >= progress:
+                progress = time.monotonic() + PROGRESS_SECONDS
+                note("the forge has not listed the requested run yet; still waiting")
             continue
         current = min(fresh, key=lambda run: run["id"])
         if current["id"] != announced:
@@ -414,13 +439,29 @@ def request(sha: str) -> None:
             if current["status"] == "success":
                 note("the image builders shared it")
                 return
-            raise Refuse(f"the off-host build ended {current['status']}: {run_link(config, current)}")
+            raise BuildFailed(f"the off-host build ended {current['status']}: {run_link(config, current)}")
         if time.monotonic() >= progress:
             progress = time.monotonic() + PROGRESS_SECONDS
-            note(f"still building ({current.get('status')}): {run_link(config, current)}")
+            status = current.get("status")
+            if status in ("waiting", "blocked"):
+                note(f"the run is {status}, so no image builder has taken it yet (are the "
+                     f"plurx-image-build runners online?): {run_link(config, current)}")
+            else:
+                note(f"still building ({status}): {run_link(config, current)}")
     where = run_link(config, current) if current else f"{config['web']}/actions?workflow={WORKFLOW}"
-    raise Refuse(f"no finished off-host build after {timeout // 60} min ({where}); "
+    raise Refuse(f"no finished off-host build after {timeout / 60:g} min ({where}); "
                  "run `make docker-up` again once it is done")
+
+
+def positive_seconds(name: str, default: float) -> float:
+    raw = setting(name, str(default))
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise Refuse(f"{name} is {raw!r}; use a positive number of seconds")
+    return value
 
 
 def push(expected: str) -> None:
@@ -470,9 +511,12 @@ def room() -> None:
         raise Refuse(f"cannot find Docker's data directory to check its free space: {info.stderr.strip()}")
     try:
         stats = os.statvfs(root)
-    except FileNotFoundError:
-        # Docker Desktop keeps its data inside a VM; there is no local path to measure.
-        note(f"Docker's data directory {root} is not on this filesystem; not checking free space")
+    except (FileNotFoundError, PermissionError) as error:
+        # Docker Desktop keeps its data inside a VM, and a rootful daemon's data
+        # directory may not be readable by the deploying user: there is nothing
+        # local to measure, and refusing would block every deploy on such a host.
+        note(f"cannot measure Docker's data directory {root} ({error.strerror}); "
+             "not checking free space")
         return
     except OSError as error:
         raise Refuse(f"cannot check free space under {root}: {error.strerror}") from None

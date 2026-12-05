@@ -59,10 +59,13 @@ esac
 class Forge:
     """A stand-in forge: commit lookup, workflow dispatch and the run listing."""
 
-    def __init__(self, *, has_commit: bool = True, outcome: str = "success",
-                 dispatch_status: int = 204):
+    def __init__(self, *, has_commit: bool = True, outcome: str | None = "success",
+                 dispatch_status: int = 204, title_field: str = "display_title"):
+        # outcome None: the dispatched run never shows up in the listing.
+        # title_field: Forgejo names the run-name `title`; Gitea `display_title`.
         self.has_commit = has_commit
         self.outcome = outcome
+        self.title_field = title_field
         self.dispatch_status = dispatch_status
         self.dispatches: list[dict] = []
         self.tokens: set[str] = set()
@@ -82,15 +85,16 @@ class Forge:
 
             def do_GET(self):
                 forge.tokens.add(self.headers.get("Authorization", ""))
-                if self.path == f"/api/v1/repos/noirr/plurx/git/commits/{SHA}":
+                path = self.path.split("?", 1)[0]
+                if path == f"/api/v1/repos/noirr/plurx/git/commits/{SHA}":
                     self.reply(200 if forge.has_commit else 404, {"sha": SHA})
-                elif self.path.startswith("/api/v1/repos/noirr/plurx/actions/runs"):
+                elif path == "/api/v1/repos/noirr/plurx/actions/runs":
                     runs = [{"id": 900, "status": "success", "workflow_id": "fleet-image.yml",
-                             "display_title": f"fleet image {'b' * 40}"}]
-                    if forge.dispatches:
+                             forge.title_field: f"fleet image {'b' * 40}"}]
+                    if forge.dispatches and forge.outcome is not None:
                         runs.insert(0, {"id": 901, "status": forge.outcome,
                                         "workflow_id": "fleet-image.yml",
-                                        "display_title": f"fleet image {SHA}",
+                                        forge.title_field: f"fleet image {SHA}",
                                         "html_url": "http://forge.test/noirr/plurx/actions/runs/77"})
                     self.reply(200, {"workflow_runs": runs})
                 else:
@@ -306,6 +310,53 @@ class RemotePolicyCase(FleetImageCase.__base__):
         self.assertEqual(result.stdout, "")
         self.assertIn("ended failure", result.stderr)
 
+    def test_forgejo_run_titles_are_matched(self):
+        with Forge(title_field="title") as forge:
+            result, _ = self.remote(forge, STUB_PULL_SEQUENCE="1,0", STUB_PULL_ERROR="manifest unknown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("actions/runs/77", result.stderr)
+
+    def test_a_cancelled_run_is_forgiven_when_another_shared_the_image(self):
+        with Forge(outcome="cancelled") as forge:
+            result, _ = self.remote(forge, STUB_PULL_SEQUENCE="1,0", STUB_PULL_ERROR="manifest unknown")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"use {IMAGE_ID}")
+        self.assertIn("another shared", result.stderr)
+        with Forge(outcome="cancelled") as forge:
+            result, _ = self.remote(forge, STUB_PULL_EXIT="1", STUB_PULL_ERROR="manifest unknown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("ended cancelled", result.stderr)
+
+    def test_a_run_that_never_finishes_times_out(self):
+        with Forge(outcome="running") as forge:
+            result, _ = self.remote(forge, PLURX_REMOTE_BUILD_TIMEOUT="0.5",
+                                    STUB_PULL_EXIT="1", STUB_PULL_ERROR="manifest unknown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no finished off-host build", result.stderr)
+        self.assertIn("actions/runs/77", result.stderr)
+        with Forge(outcome=None) as forge:
+            result, _ = self.remote(forge, PLURX_REMOTE_BUILD_TIMEOUT="0.5",
+                                    STUB_PULL_EXIT="1", STUB_PULL_ERROR="manifest unknown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no finished off-host build", result.stderr)
+
+    def test_a_bad_timeout_is_refused_before_anything_is_dispatched(self):
+        with Forge() as forge:
+            for value in ("0", "soon"):
+                with self.subTest(value=value):
+                    result, _ = self.remote(forge, PLURX_REMOTE_BUILD_TIMEOUT=value,
+                                            STUB_PULL_EXIT="1", STUB_PULL_ERROR="manifest unknown")
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("PLURX_REMOTE_BUILD_TIMEOUT", result.stderr)
+        self.assertEqual(forge.dispatches, [])
+
+    def test_credentials_in_the_origin_url_are_never_printed(self):
+        result, _ = self.remote(None, STUB_ORIGIN="ftp://deploy:hunter2@forge.lan/noirr/plurx.git",
+                                STUB_PULL_EXIT="1", STUB_PULL_ERROR="manifest unknown")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PLURX_FORGE_REPO_URL", result.stderr)
+        self.assertNotIn("hunter2", result.stderr)
+
     def test_an_unpushed_commit_is_refused_before_anything_is_dispatched(self):
         with Forge(has_commit=False) as forge:
             result, _ = self.remote(forge, STUB_PULL_EXIT="1", STUB_PULL_ERROR="manifest unknown")
@@ -372,6 +423,17 @@ class RoomCase(FleetImageCase.__base__):
         result, _ = self.run_script("room", PLURX_BUILD_MIN_FREE_GIB="1000000000",
                                     STUB_DOCKER_ROOT="/nonexistent/docker-desktop-vm")
         self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as temporary:
+            locked = Path(temporary) / "locked"
+            (locked / "docker").mkdir(parents=True)
+            locked.chmod(0)
+            try:
+                result, _ = self.run_script("room", PLURX_BUILD_MIN_FREE_GIB="1000000000",
+                                            STUB_DOCKER_ROOT=str(locked / "docker"))
+            finally:
+                locked.chmod(0o700)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not checking free space", result.stderr)
         result, calls = self.run_script("room", PLURX_BUILD_MIN_FREE_GIB="1000000000", STUB_PINNED="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(call.startswith("info") for call in calls))

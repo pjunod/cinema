@@ -47,16 +47,33 @@ jobs:
         env:
           SHA: ${{ inputs.sha }}
         run: test "$(git rev-parse HEAD)" = "$SHA"
-      - uses: https://github.com/docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
-          username: fleet
-          password: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
       - name: Build once and share the commit's image
         env:
+          SHA: ${{ inputs.sha }}
           PLURX_REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
-          # A builder-only local tag: a builder host that also runs a
-          # deployment must never have that deployment's image tag moved.
-          PLURX_IMAGE: plurx/plurxd:fleet-image-builder
+          REGISTRY_TOKEN: ${{ secrets.LOCAL_REGISTRY_TOKEN }}
+          # A builder-only local tag, one per commit: a builder host that also
+          # runs a deployment never has that deployment's tag moved, and two
+          # commits building at once never move each other's.
+          PLURX_IMAGE: plurx/plurxd:fleet-image-builder-${{ inputs.sha }}
           DOCKER_DEFAULT_PLATFORM: linux/amd64
-        run: make fleet-image-build
+        run: |
+          set -euo pipefail
+          # A job-local Docker config: the registry login never lands in the
+          # runner user's ~/.docker on a shared host, and another job's logout
+          # cannot end this one's login mid-build.
+          export DOCKER_CONFIG="$RUNNER_TEMP/fleet-image-docker-$GITHUB_RUN_ID"
+          mkdir -p "$DOCKER_CONFIG"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s\n' "$REGISTRY_TOKEN" | docker login "$PLURX_REGISTRY" -u fleet --password-stdin
+          make fleet-image-build
+      - name: Drop the builder's local tags
+        if: always()
+        env:
+          SHA: ${{ inputs.sha }}
+          PLURX_REGISTRY: ${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid' }}
+        # The registry keeps the shared image; the builder keeps only its
+        # BuildKit cache mounts, so each built commit does not pin an image here.
+        run: |
+          docker image rm "plurx/plurxd:fleet-image-builder-$SHA" \
+            "$PLURX_REGISTRY/noirr/plurxd:build-$SHA-amd64" 2>/dev/null || true

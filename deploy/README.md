@@ -486,6 +486,12 @@ node itself compiles nothing.
   default `PLURX_BUILD_POLICY=local`.
 - **The forge repository** comes from the checkout's `origin`;
   `PLURX_FORGE_REPO_URL` overrides it.
+- **Commits from before this mechanism.** The builders always run the
+  workflow from `main`, but they build with the requested commit's own
+  `Makefile`. A commit older than `make fleet-image-build` therefore fails
+  off-host. A checkout of such a commit also ignores `PLURX_BUILD_POLICY` and
+  builds locally. To roll a remote-policy host back that far, deploy a
+  published image with `make docker-image-up` instead.
 
 ### Free-space floor for local builds
 
