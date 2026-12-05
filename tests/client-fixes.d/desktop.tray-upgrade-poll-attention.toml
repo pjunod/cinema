@@ -1,0 +1,16 @@
+# #2239: a polled upgrade failure takes focus once, not on every poll.
+[[fixes]]
+id = "desktop.macos-upgrade-poll-no-represent"
+commits = ["bb8ba94098bcde8232647fbe434c2ebcb3d1def5"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "the poll keeps following it without re-presenting the window"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "func testPollingAnUnchangedFailureDoesNotRepresentTheWindow()"
+
+[[fixes]]
+id = "desktop.tray-polled-failure-once-per-transaction"
+commits = ["3385ef889f623bad09bc02d213084f321dd05a48"]
+source = "crates/plurx-tray/src/core.rs"
+source_anchor = "// Announce a failure once per transaction and state, not on"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn polled_failure_is_announced_once_per_transaction()"
