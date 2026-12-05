@@ -2017,7 +2017,7 @@ mod source_start_refusal_tests {
                 "{code}: {peer:?}"
             );
             let receiver = match peer {
-                PeerError::SourceRefused { code } => ReceiverStartError::SourceRefused(code),
+                PeerError::SourceRefused { code, .. } => ReceiverStartError::SourceRefused(code),
                 PeerError::DolbyVisionUnsupported => ReceiverStartError::DolbyVisionUnsupported,
                 other => panic!("{code}: {other:?}"),
             };
