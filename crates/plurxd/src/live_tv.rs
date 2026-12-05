@@ -880,14 +880,27 @@ fn audio_layout_channels(layout: &str) -> Option<u8> {
     (parts >= 2 && (1..=32).contains(&channels)).then_some(channels)
 }
 
+/// The layout a source observation publishes for an FFmpeg layout name: the
+/// speaker-bed name without FFmpeg's variant suffix (`5.1(side)` is `5.1`,
+/// `7.1(wide)` is `7.1`), and only a name [`audio_layout_channels`] knows.
+/// Both observations of a session (the tune-time probe and the live FFmpeg
+/// input banner) publish through this rule, so one source never reads as two
+/// layouts depending on which observation a client saw last. The exact
+/// variant stays in the delivery facts, where audio routing needs it.
+fn source_format_audio_layout(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let base = lower.split('(').next().unwrap_or_default().trim();
+    audio_layout_channels(base)?;
+    normalize_audio_layout(base)
+}
+
 fn parse_source_audio(line: &str) -> (Option<u8>, Option<String>) {
     let lower = line.to_ascii_lowercase();
     for token in lower.split(',').map(str::trim) {
         let mut words = token.split_whitespace();
         let word = words.next().unwrap_or_default();
-        let base = word.split('(').next().unwrap_or(word);
-        if let Some(channels) = audio_layout_channels(base) {
-            if let Some(layout) = normalize_audio_layout(base) {
+        if let Some(layout) = source_format_audio_layout(word) {
+            if let Some(channels) = audio_layout_channels(&layout) {
                 return (Some(channels), Some(layout));
             }
         }
@@ -7509,7 +7522,10 @@ async fn run_live_session_inner(
                 }
             }),
             audio_channels: source.audio_channels,
-            audio_layout: source.audio_layout.clone(),
+            audio_layout: source
+                .audio_layout
+                .as_deref()
+                .and_then(source_format_audio_layout),
             observed_at: unix_seconds(),
         };
         session.source_format_expires_at.store(
@@ -7532,7 +7548,11 @@ async fn run_live_session_inner(
         if delivery.audio_track != 0 {
             let selected = LiveTvSourceFormat {
                 audio_channels: delivery.source.audio_channels,
-                audio_layout: delivery.source.audio_layout.clone(),
+                audio_layout: delivery
+                    .source
+                    .audio_layout
+                    .as_deref()
+                    .and_then(source_format_audio_layout),
                 ..observed
             };
             *session
@@ -9491,7 +9511,11 @@ fn session_source_format(
             }
         }),
         audio_channels: delivery.source.audio_channels,
-        audio_layout: delivery.source.audio_layout.clone(),
+        audio_layout: delivery
+            .source
+            .audio_layout
+            .as_deref()
+            .and_then(source_format_audio_layout),
         observed_at: unix_seconds(),
     }
 }

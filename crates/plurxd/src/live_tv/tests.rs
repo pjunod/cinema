@@ -4473,6 +4473,41 @@ Output #0, hls, to 'index.m3u8':
 }
 
 #[test]
+fn live_tv_probe_and_banner_observations_publish_one_layout_name() {
+    // The tune-time probe reports FFmpeg's variant name; the live input banner
+    // is read through the same rule, so a client shows `5.1` from either.
+    let banner = br#"
+Input #0, mpegts, from 'pipe:0':
+  Stream #0:0[0x31]: Video: mpeg2video (Main), yuv420p(tv, top first), 1920x1080 [SAR 1:1 DAR 16:9], 29.97 fps
+  Stream #0:1[0x34]: Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s
+Output #0, hls, to 'index.m3u8':
+"#;
+    let from_banner = parse_live_source_format(banner, 1_788_998_400, LiveInputAudio::Pid(0x34))
+        .expect("input source facts");
+    let mut delivery = test_encode_delivery(1080);
+    for (probed, published) in [
+        (Some("5.1(side)"), Some("5.1")),
+        (Some("7.1(wide)"), Some("7.1")),
+        (Some("5.1.2"), Some("5.1.2")),
+        (Some("stereo"), Some("stereo")),
+        (Some("unknown"), None),
+        (None, None),
+    ] {
+        delivery.source.audio_channels = Some(6);
+        delivery.source.audio_layout = probed.map(str::to_owned);
+        let from_probe = session_source_format(&delivery.source, &delivery);
+        assert_eq!(from_probe.audio_layout.as_deref(), published, "{probed:?}");
+        // The delivery facts keep the exact variant for audio routing.
+        assert_eq!(delivery.source.audio_layout.as_deref(), probed);
+    }
+    delivery.source.audio_layout = Some("5.1(side)".into());
+    assert_eq!(
+        session_source_format(&delivery.source, &delivery).audio_layout,
+        from_banner.audio_layout
+    );
+}
+
+#[test]
 fn live_tv_source_format_rejects_bad_optional_fields_independently() {
     let channel: LiveTvChannel = serde_json::from_value(serde_json::json!({
         "id": "2.1",
