@@ -3197,6 +3197,7 @@ mod tests {
             rendition: Some(Arc::clone(&fresh)),
             retained_output: Some(artifact),
             rendition_key: fresh.key.clone(),
+            client: None,
             file: Arc::new(fresh.recipe.file.clone()),
             playback_id: "cached-attachment".into(),
             user_name: "fixture".into(),

@@ -973,7 +973,7 @@ where
             result = &mut work => return result,
             () = tokio::time::sleep(Duration::from_millis(250)) => {
                 if shutdown.is_cancelled() || !transcode.fragment_worker_idle(admission) { cancel.cancel(); }
-                if let Some(progress) = progress { progress.stage("probing"); }
+                if let Some(progress) = progress { progress.keep_fresh(); }
             }
         }
     }
@@ -1189,7 +1189,7 @@ where
                 }
             }
             if let Some(progress) = progress {
-                progress.stage("probing");
+                progress.keep_fresh();
             }
         }
     }

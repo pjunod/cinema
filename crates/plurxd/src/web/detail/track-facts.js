@@ -289,7 +289,7 @@ function analysisFileControl(f){
     <div class="analysis-brief-head"><div><h2>Content analysis</h2>
       <p><b>${esc(state)}</b> · Build and inspect the structural index and exact skip markers for this file.</p></div>
       <div class="analysis-actions">${unsupported?"":`<button class="ghost sm" onclick='requestAnalysis(${esc(JSON.stringify(fileId))},${rebuild?'true':'false'},this)'>${rebuild?'Rebuild analysis':'Analyze now'}</button>`}
-      <a class="ghost sm" href="#/analysis">View queue</a></div></div></div>`;
+      <a class="ghost sm" href="#/activity/analysis">View queue</a></div></div></div>`;
 }
 async function requestAnalysis(fileId,force,btn,stay=false){
   const label=btn&&btn.textContent;
@@ -297,8 +297,7 @@ async function requestAnalysis(fileId,force,btn,stay=false){
   try{
     const response=await api(`/files/${fileId}/analysis`,{method:"POST",body:{force:!!force,components:["fragment_index","skip_markers"]}});
     toast(response.joined?"Analysis is already queued":"Analysis queued");
-    if(stay&&location.hash==="#/analysis") await renderAnalysis(PAGE_RENDER_GENERATION,true);
-    else location.hash="#/analysis";
+    if(!stay) location.hash="#/activity/analysis";
   }catch(error){ toast(error.message||"Couldn’t queue analysis"); }
   finally{ if(btn&&document.body.contains(btn)){ btn.disabled=false; btn.textContent=label; } }
 }

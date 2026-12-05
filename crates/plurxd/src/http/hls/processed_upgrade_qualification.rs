@@ -398,8 +398,8 @@ fn exact_receipt(
             "playback settings changed while reconstruction was being qualified".into(),
         );
     }
-    use plurx_core::transcode::dv_fel_qualification::{verdict_state, VerdictState};
-    match verdict_state(document, size, mtime, &wait.request.identity) {
+    use plurx_core::transcode::dv_fel_qualification::{verdict_for, VerdictState};
+    match verdict_for(document, &wait.request) {
         VerdictState::Missing => Receipt::Missing,
         VerdictState::Current(verdict) if !verdict.admitted => Receipt::Rejected(verdict.refusal()),
         VerdictState::Current(_) => Receipt::Admitted,

@@ -1025,10 +1025,9 @@ test_anchor = "testLongMenuRowsStayCompactAndKeepFullDetails"
 
 [[fixes]]
 id = "desktop.macos-quiet-upgrade-results"
-commits = []
-supplements = "desktop.macos-error-details-and-menu-completion"
+commits = ["bb8ba94098bcde8232647fbe434c2ebcb3d1def5", "3385ef889f623bad09bc02d213084f321dd05a48"]
 source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
-source_anchor = "if update.state == .failed || update.state == .recoveryRequired { environment?.showUpgrade(update) }"
+source_anchor = "if changed && (update.state == .failed || update.state == .recoveryRequired) {"
 test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
 test_anchor = "testUpgradeResultsOnlyRequestAttentionForFailures"
 
