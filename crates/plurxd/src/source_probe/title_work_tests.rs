@@ -1522,11 +1522,15 @@ async fn live_title_admission_uses_spare_capacity_and_yields_to_waiting_viewers(
         "playing is compatible with bounded work"
     );
     let starting = admissions.queue_for_slot();
+    let second_viewer = admissions
+        .try_admit_software(4, 1, Priority::Live)
+        .expect("a second viewer that fits starts beside the qualification");
     assert!(
         manager.fragment_worker_idle(&qualification),
-        "a live start that has not been refused capacity leaves qualification running"
+        "a live start that got capacity leaves the qualification running"
     );
     drop(starting);
+    drop(second_viewer);
     let waiting = admissions.wait_for_slot();
     assert!(
         !manager.fragment_worker_idle(&qualification),

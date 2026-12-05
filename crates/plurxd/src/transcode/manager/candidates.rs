@@ -270,10 +270,14 @@ impl TranscodeManager {
                 peak = Some(peak.map_or(u64::from(limit), |current| current.min(u64::from(limit))));
             }
             let video_peak = peak.map(|limit| limit.saturating_sub(audio_bps));
-            // Without a committed native split, prefer the level the source
-            // signals: the split copies that stream, so a session with or
-            // without one asks for the same envelope (and one verdict).
+            // Without a committed native split, a Profile 8.1 window prefers the
+            // level the source signals: the split copies that stream, so a
+            // session with or without one asks for the same envelope (and one
+            // FEL verdict). Other destinations keep their envelopes unchanged.
             let source_hevc_level_idc = || {
+                if !profile81 {
+                    return None;
+                }
                 let document = snapshot
                     .probe_json
                     .as_deref()

@@ -78,8 +78,11 @@ pub enum Priority {
     /// committing the successor therefore needs no unsafe permit swap.
     Speculative,
     /// Bounded companion work for the current presentation. It may use spare
-    /// capacity beside live permits, but is accounted as background so a
-    /// foreground start waits for its worker to release it.
+    /// capacity beside live permits and counts in the background totals, but
+    /// it does not preempt a live start that fits beside it: only a start
+    /// that cannot get capacity waits (and marks itself blocked) for its
+    /// worker to release it. A start that fits proceeds, so a second viewer
+    /// starting does not cancel work a first viewer is waiting on.
     Companion,
     /// The pre-transcode producer. Takes what is spare, gives it back the
     /// moment a live start wants it, and does not take it again until every
@@ -91,13 +94,16 @@ pub enum Priority {
 enum PermitOwner {
     Live,
     Background,
+    /// Counted in the background totals too; see [`Priority::Companion`].
+    Companion,
 }
 
 impl From<Priority> for PermitOwner {
     fn from(priority: Priority) -> Self {
         match priority {
             Priority::Live | Priority::Speculative => PermitOwner::Live,
-            Priority::Background | Priority::Companion => PermitOwner::Background,
+            Priority::Background => PermitOwner::Background,
+            Priority::Companion => PermitOwner::Companion,
         }
     }
 }
@@ -146,6 +152,10 @@ struct PermitState {
     software_background_permits: usize,
     software_live_used: usize,
     software_background_used: usize,
+    /// The companion share of `hardware_background`.
+    hardware_companion: usize,
+    /// The companion share of `software_background_permits`.
+    software_companion_permits: usize,
     /// The current disposable read's yield request. Its original permit still
     /// owns the capacity; waiting starts hold only a weak reference here.
     disposable_background: Weak<DisposableBackground>,
@@ -210,6 +220,40 @@ impl PermitState {
 
     fn background_active(&self) -> bool {
         self.hardware_background > 0 || self.software_background_permits > 0
+    }
+
+    /// Background work a live start must wait out even when it fits: every
+    /// background permit but a companion's.
+    fn preempting_background_active(&self) -> bool {
+        self.hardware_background > self.hardware_companion
+            || self.software_background_permits > self.software_companion_permits
+    }
+
+    fn take_hardware(&mut self, priority: Priority) {
+        match priority {
+            Priority::Live | Priority::Speculative => self.hardware_live += 1,
+            Priority::Background => self.hardware_background += 1,
+            Priority::Companion => {
+                self.hardware_background += 1;
+                self.hardware_companion += 1;
+            }
+        }
+    }
+
+    fn take_software(&mut self, priority: Priority, weight: usize) {
+        match priority {
+            Priority::Live | Priority::Speculative => {
+                self.software_live_permits += 1;
+                self.software_live_used += weight;
+            }
+            Priority::Background | Priority::Companion => {
+                self.software_background_permits += 1;
+                self.software_background_used += weight;
+                if priority == Priority::Companion {
+                    self.software_companion_permits += 1;
+                }
+            }
+        }
     }
 
     fn live_reservations(&self, except: Option<u64>) -> impl Iterator<Item = &Reservation> {
@@ -320,9 +364,13 @@ impl Drop for HwSlot {
                 debug_assert!(permits.hardware_live > 0);
                 permits.hardware_live = permits.hardware_live.saturating_sub(1);
             }
-            PermitOwner::Background => {
+            PermitOwner::Background | PermitOwner::Companion => {
                 debug_assert!(permits.hardware_background > 0);
                 permits.hardware_background = permits.hardware_background.saturating_sub(1);
+                if self.owner == PermitOwner::Companion {
+                    debug_assert!(permits.hardware_companion > 0);
+                    permits.hardware_companion = permits.hardware_companion.saturating_sub(1);
+                }
             }
         }
     }
@@ -365,13 +413,18 @@ impl Drop for SwPermit {
                 permits.software_live_permits = permits.software_live_permits.saturating_sub(1);
                 permits.software_live_used = permits.software_live_used.saturating_sub(self.weight);
             }
-            PermitOwner::Background => {
+            PermitOwner::Background | PermitOwner::Companion => {
                 debug_assert!(permits.software_background_permits > 0);
                 debug_assert!(permits.software_background_used >= self.weight);
                 permits.software_background_permits =
                     permits.software_background_permits.saturating_sub(1);
                 permits.software_background_used =
                     permits.software_background_used.saturating_sub(self.weight);
+                if self.owner == PermitOwner::Companion {
+                    debug_assert!(permits.software_companion_permits > 0);
+                    permits.software_companion_permits =
+                        permits.software_companion_permits.saturating_sub(1);
+                }
             }
         }
     }
@@ -403,7 +456,7 @@ impl SwPool {
             return None;
         }
         match priority {
-            Priority::Live if permits.background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background if permits.background_blocked() => {
                 return None;
             }
@@ -424,16 +477,7 @@ impl SwPool {
         if priority != Priority::Companion && used > 0 && used + weight > budget {
             return None;
         }
-        match priority {
-            Priority::Live | Priority::Speculative => {
-                permits.software_live_permits += 1;
-                permits.software_live_used += weight;
-            }
-            Priority::Background | Priority::Companion => {
-                permits.software_background_permits += 1;
-                permits.software_background_used += weight;
-            }
-        }
+        permits.take_software(priority, weight);
         drop(permits);
         Some(SwPermit {
             permits: Arc::clone(&self.permits),
@@ -655,7 +699,7 @@ pub(crate) enum BackgroundYield {
 impl TranscodePermit {
     pub(crate) fn register_disposable_background(&self) -> Option<Arc<DisposableBackground>> {
         let software = self.software.as_ref()?;
-        if software.owner != PermitOwner::Background {
+        if software.owner == PermitOwner::Live {
             return None;
         }
         let mut permits = software
@@ -975,7 +1019,7 @@ impl Admissions {
                 && permits.holds_reservation(*token)
         });
         match priority {
-            Priority::Live if permits.background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background if permits.background_blocked() => return None,
             Priority::Companion if permits.companion_blocked() => return None,
             Priority::Speculative
@@ -1010,22 +1054,10 @@ impl Admissions {
         // either the whole group or none of it, including mixed CPU/GPU roles.
         for estimate in estimates {
             if estimate.hardware_slot {
-                match priority {
-                    Priority::Live | Priority::Speculative => permits.hardware_live += 1,
-                    Priority::Background | Priority::Companion => permits.hardware_background += 1,
-                }
+                permits.take_hardware(priority);
             }
             if estimate.cpu_threads > 0 {
-                match priority {
-                    Priority::Live | Priority::Speculative => {
-                        permits.software_live_permits += 1;
-                        permits.software_live_used += estimate.cpu_threads;
-                    }
-                    Priority::Background | Priority::Companion => {
-                        permits.software_background_permits += 1;
-                        permits.software_background_used += estimate.cpu_threads;
-                    }
-                }
+                permits.take_software(priority, estimate.cpu_threads);
             }
         }
         drop(permits);
@@ -1086,7 +1118,12 @@ impl Admissions {
             return None;
         }
         permits.prune();
-        if permits.background_active() {
+        // A live family fits beside companion work; see `Priority::Companion`.
+        if if priority == Priority::Live {
+            permits.preempting_background_active()
+        } else {
+            permits.background_active()
+        } {
             return None;
         }
         let mut family_id = None;
@@ -1524,7 +1561,7 @@ impl Admissions {
             return None;
         }
         match priority {
-            Priority::Live if permits.background_active() => return None,
+            Priority::Live if permits.preempting_background_active() => return None,
             Priority::Background if permits.background_blocked() => {
                 return None;
             }
@@ -1537,10 +1574,7 @@ impl Admissions {
         if permits.hardware_used() >= max {
             return None;
         }
-        match priority {
-            Priority::Live | Priority::Speculative => permits.hardware_live += 1,
-            Priority::Background | Priority::Companion => permits.hardware_background += 1,
-        }
+        permits.take_hardware(priority);
         drop(permits);
         Some(HwSlot {
             permits: Arc::clone(&self.permits),
@@ -3187,6 +3221,85 @@ mod tests {
         drop(viewer);
         assert_eq!(admissions.in_use(), 0);
         assert_eq!(admissions.software_in_use(), 0);
+    }
+
+    /// A second viewer whose start fits beside a running companion proceeds
+    /// and leaves the companion running; one that does not fit waits for it.
+    /// Real background work still holds every live start off.
+    #[test]
+    fn live_start_that_fits_runs_beside_companion_work() {
+        let admissions = Admissions::new();
+        let resources = TranscodeResourceEstimate {
+            hardware_slot: true,
+            cpu_threads: 2,
+            decoder_threads: None,
+        };
+        let companion = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Companion)
+            .expect("companion on an idle pool");
+        let viewer = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Live)
+            .expect("a live bundle that fits does not wait for the companion");
+        let hardware = admissions
+            .try_acquire(3, Priority::Live)
+            .expect("a live hardware slot that fits does not wait either");
+        assert!(
+            admissions
+                .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+                .is_none(),
+            "the pool is full now"
+        );
+        drop(hardware);
+        let software = admissions
+            .try_admit_software(6, 2, Priority::Live)
+            .expect("a live software permit that fits does not wait");
+        drop(software);
+        let (_, family) = admissions
+            .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+            .expect("a live family that fits does not wait");
+        assert!(
+            admissions.background_is_active(),
+            "the companion still runs and is still reported"
+        );
+        assert_eq!(
+            admissions.admit(3, work(1080, "h264", None, 720)),
+            Admission::WaitingForBackground,
+            "a start that does not fit waits for the companion to yield"
+        );
+        drop(family);
+        drop(viewer);
+        drop(companion);
+        assert_eq!(admissions.in_use(), 0);
+        assert_eq!(admissions.software_in_use(), 0);
+        assert!(!admissions.background_is_active());
+
+        let producer = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Background)
+            .expect("producer on an idle pool");
+        assert!(
+            admissions
+                .try_admit_bundle(3, 6, &resources, Priority::Live)
+                .is_none(),
+            "real background work still yields before any live start"
+        );
+        assert!(admissions.try_acquire(3, Priority::Live).is_none());
+        assert!(
+            admissions
+                .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+                .is_none()
+        );
+        let companion = admissions
+            .try_admit_bundle(3, 6, &resources, Priority::Companion)
+            .expect("companion beside the producer");
+        drop(producer);
+        assert!(
+            admissions
+                .try_admit_bundle(3, 6, &resources, Priority::Live)
+                .is_some(),
+            "once only the companion remains, a fitting start proceeds"
+        );
+        drop(companion);
+        assert!(!admissions.background_is_active());
     }
 
     #[test]
