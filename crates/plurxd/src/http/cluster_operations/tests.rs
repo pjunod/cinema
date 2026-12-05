@@ -970,7 +970,9 @@ async fn aggregate_request_reads_only_node_owned_projections() {
         .split("impl FromRequestParts<AppState> for CacheOnlyAdminUser")
         .nth(1)
         .and_then(|tail| tail.split("\n}\n").next())
-        .expect("cache-only admin extractor source");
+        .expect("cache-only admin extractor source")
+        .split_whitespace()
+        .collect::<String>();
     // The Store may be a fallback and may never be a prerequisite. The
     // cached answer has to be reached, and returned, before the source
     // mentions the Store at all — otherwise a wedged Store would delay the
@@ -979,10 +981,13 @@ async fn aggregate_request_reads_only_node_owned_projections() {
         .find("cache_only_admin_proofs.authenticate(&digest)")
         .expect("cache-only answer");
     let early_return = cache_extractor
-        .find("return Ok(Self);")
+        .find("returnOk(Self);")
         .expect("cache-only early return");
     let store_read = cache_extractor
-        .find("state.store.user_for_token(&digest)")
+        .find(concat!(
+            "state.store.authenticate_token_proof_for(",
+            "&digest,plurx_core::store::TokenAudience::Native)",
+        ))
         .expect("bounded Store fallback");
     assert!(cache_answer < early_return);
     assert!(early_return < store_read);
