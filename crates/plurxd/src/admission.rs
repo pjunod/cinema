@@ -665,6 +665,9 @@ pub(crate) async fn scope_demand_owner<F: std::future::Future>(
 pub(crate) mod demand_purpose {
     pub(crate) const VOD_PRODUCER_GENERATION: &str = "vod_producer_generation";
     pub(crate) const VOD_FIRST_START: &str = "vod_first_start";
+    /// A playing session's controlled companion (the target of a manual
+    /// quality switch, or a deferred split child) admitted on `/control`.
+    pub(crate) const VOD_CONTROLLED_COMPANION: &str = "vod_controlled_companion";
     pub(crate) const VOD_PROCESSED_WINDOW: &str = "vod_processed_window";
     pub(crate) const SOURCE_COPY: &str = "source_copy";
     pub(crate) const SUBTITLE: &str = "subtitle";
@@ -675,9 +678,10 @@ pub(crate) mod demand_purpose {
     pub(crate) const TEST: &str = "test";
 
     /// Every production purpose, in metric index order.
-    pub(crate) const ALL: [&str; 8] = [
+    pub(crate) const ALL: [&str; 9] = [
         VOD_PRODUCER_GENERATION,
         VOD_FIRST_START,
+        VOD_CONTROLLED_COMPANION,
         VOD_PROCESSED_WINDOW,
         SOURCE_COPY,
         SUBTITLE,

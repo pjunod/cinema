@@ -4454,6 +4454,59 @@ async fn copy_and_encoded_vod_refuse_missing_or_nonpositive_duration_without_att
     }
 }
 
+fn test_demand() -> crate::admission::LiveDemand {
+    crate::admission::LiveDemand::current(crate::admission::demand_purpose::TEST)
+}
+
+#[tokio::test]
+async fn a_controlled_companion_wait_is_owned_by_its_sessions_playback() {
+    let base = crate::test_tempdir().expect("companion admission owner");
+    let (_, encoding) = encoded_fixture(base.path()).await;
+    let pool = encoding.admissions.clone();
+    let mut rendition = synthetic_rendition(base.path()).await;
+    Arc::get_mut(&mut rendition)
+        .expect("unshared rendition")
+        .recipe
+        .encoding = Some(encoding);
+    let media = vec![rendition];
+    let background = pool
+        .try_admit_software(64, 1, crate::admission::Priority::Background)
+        .expect("background index owns capacity");
+    let companion = crate::admission::LiveDemand::owned(
+        crate::admission::DemandOwner::playback("viewer-p"),
+        crate::admission::demand_purpose::VOD_CONTROLLED_COMPANION,
+    );
+    let expected = companion.clone();
+    let observer = pool.clone();
+    let inspect = async move {
+        let blocked = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(blocked) = observer.live_capacity_waiting_excluding("viewer-q") {
+                    return blocked;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the companion wait blocks on the background owner");
+        assert_eq!(blocked, expected, "another playback sees the attributed wait");
+        assert!(
+            observer
+                .live_capacity_waiting_excluding("viewer-p")
+                .is_none(),
+            "a viewer's own companion wait never claims its prepared successor"
+        );
+        drop(background);
+    };
+    let (permits, ()) = tokio::join!(
+        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, true, companion),
+        inspect
+    );
+    drop(permits.expect("the companion starts once background yields"));
+    assert!(!pool.live_is_waiting());
+    assert!(pool.live_capacity_waiting_excluding("viewer-q").is_none());
+}
+
 #[tokio::test]
 async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wait() {
     let base = crate::test_tempdir().expect("family admission");
@@ -4470,15 +4523,25 @@ async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wai
         .expect("background index owns capacity");
     // Speculative work must remain an immediate, non-preempting attempt.
     assert!(
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Speculative, true)
-            .await
+        VodServe::reserve_media_group(
+            &media,
+            crate::admission::Priority::Speculative,
+            true,
+            test_demand(),
+        )
+        .await
             .is_err()
     );
     assert!(!pool.live_is_waiting());
     // The control exchange can try once without entering the foreground queue.
     let control_attempt = tokio::time::timeout(
         Duration::from_millis(250),
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, false),
+        VodServe::reserve_media_group(
+            &media,
+            crate::admission::Priority::Live,
+            false,
+            test_demand(),
+        ),
     )
     .await
     .expect("control admission does not wait for the background owner");
@@ -4486,7 +4549,12 @@ async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wai
     assert!(!pool.live_is_waiting());
     let cancelled = tokio::time::timeout(
         Duration::from_millis(50),
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, true),
+        VodServe::reserve_media_group(
+            &media,
+            crate::admission::Priority::Live,
+            true,
+            test_demand(),
+        ),
     )
     .await;
     assert!(
@@ -4520,7 +4588,12 @@ async fn continuous_family_start_preempts_background_and_cleans_up_cancelled_wai
         );
     };
     let (permits, ()) = tokio::join!(
-        VodServe::reserve_media_group(&media, crate::admission::Priority::Live, true),
+        VodServe::reserve_media_group(
+            &media,
+            crate::admission::Priority::Live,
+            true,
+            test_demand(),
+        ),
         yield_background
     );
     let permits = permits.expect("foreground family starts after background yields");

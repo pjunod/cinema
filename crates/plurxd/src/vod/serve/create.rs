@@ -1109,15 +1109,20 @@ impl VodServe {
         media: &[Arc<Rendition>],
         priority: crate::admission::Priority,
         wait_for_capacity: bool,
+        demand: crate::admission::LiveDemand,
     ) -> Result<Vec<crate::vodencode::EncodePermit>, String> {
-        Self::reserve_media_group_with_policy(media, priority, false, wait_for_capacity).await
+        Self::reserve_media_group_with_policy(media, priority, false, wait_for_capacity, demand)
+            .await
     }
 
+    /// `demand` names whom a live wait here serves: a prepared successor
+    /// yields only to another playback's (or an anonymous) blocked demand.
     async fn reserve_media_group_with_policy(
         media: &[Arc<Rendition>],
         priority: crate::admission::Priority,
         split: bool,
         wait_for_capacity: bool,
+        demand: crate::admission::LiveDemand,
     ) -> Result<Vec<crate::vodencode::EncodePermit>, String> {
         let refuse = || {
             crate::transcode::vod_refusal_error(
@@ -1180,12 +1185,8 @@ impl VodServe {
         // as ordinary encoders. Keep the waiter alive across every attempt so
         // background indexing yields and cannot reclaim its released budget.
         // Speculative renewals never preempt an active viewer or wait here.
-        let mut waiting =
-            (wait_for_capacity && priority == crate::admission::Priority::Live).then(|| {
-                first
-                    .admissions
-                    .queue_for_slot(crate::admission::demand_purpose::VOD_FIRST_START)
-            });
+        let mut waiting = (wait_for_capacity && priority == crate::admission::Priority::Live)
+            .then(|| first.admissions.queue_for_slot_as(demand));
         let deadline = Instant::now() + crate::admission::QUEUE_WAIT;
         loop {
             if let Some(permits) = Self::try_reserve_media_group(
@@ -1779,6 +1780,9 @@ impl VodServe {
                         admission_priority,
                         current_split,
                         true,
+                        crate::admission::LiveDemand::current(
+                            crate::admission::demand_purpose::VOD_FIRST_START,
+                        ),
                     ),
                 )
                 .await?
