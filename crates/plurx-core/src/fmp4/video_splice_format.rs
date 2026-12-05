@@ -511,14 +511,16 @@ impl SpliceVideoFormat {
         let Some(bytes) = first_video_sample(fragment, track) else {
             return false;
         };
-        let mut parameter_sets = 0;
+        let mut next_parameter_set = Some(32);
         let readable = visit_length_prefixed_hevc_nals(bytes, 4, |_, kind| {
             if let Some(kind @ 32..=34) = kind {
-                parameter_sets |= 1 << (kind - 32);
+                // An ordinary decoder could already have these dependencies.
+                // At a return they must be present in dependency order.
+                next_parameter_set = (next_parameter_set == Some(kind)).then_some(kind + 1);
             }
         });
         readable.is_ok()
-            && parameter_sets == 0b111
+            && next_parameter_set == Some(35)
             && validate_hevc_sample_description_reference(ordinary, fragment).is_ok()
             && self.admit(ordinary).is_ok_and(|rendition| {
                 rendition
@@ -1528,6 +1530,28 @@ mod hdr10_sei_tests {
         .expect("remove the opening PPS");
         assert!(admits_hdr10_splice_return(format.init(), &incomplete));
         assert!(!format.admits_ordinary_return(&incomplete));
+
+        let mut reversed = complete.clone();
+        rewrite_video_samples(&mut reversed, &ordinary.tracks, track.id, |bytes| {
+            let mut reordered = Vec::new();
+            visit_length_prefixed_hevc_nals(bytes, 4, |nal, kind| match kind {
+                Some(32) => {
+                    reordered.extend(framed(
+                        &sets
+                            .iter()
+                            .rev()
+                            .map(|set| set.to_vec())
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+                Some(33..=34) => {}
+                _ => reordered.extend_from_slice(nal),
+            })?;
+            Ok(reordered)
+        })
+        .expect("reverse the opening parameter sets");
+        assert!(admits_hdr10_splice_return(format.init(), &reversed));
+        assert!(!format.admits_ordinary_return(&reversed));
 
         let mut other_vps = sets[0].to_vec();
         *other_vps.last_mut().expect("VPS byte") ^= 1;
