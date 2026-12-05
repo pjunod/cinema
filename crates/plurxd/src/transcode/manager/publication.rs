@@ -2096,6 +2096,11 @@ impl TranscodeManager {
                 if ordinary.sample_count() as u64 != entry.samples {
                     return Err("native splice ordinary picture count changed".into());
                 }
+                if let Some(format) = format.as_ref().filter(|format| format.is_clear_hdr10()) {
+                    format
+                        .verify_hdr10_ordinary_replacement(&segment)
+                        .map_err(|error| error.to_string())?;
+                }
                 let return_ready = || {
                     split
                         .active_ids()
