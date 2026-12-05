@@ -10385,7 +10385,7 @@ mod funded_origin_response_tests {
             plurx_core::adaptive_resources::runtime::attempt_root::bookkeeping_fixture().await;
         let error = ApiError::TypedRetry {
             status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "activation-retry",
+            code: "encoder_capacity",
             message: "same original error".into(),
             retry_after_seconds: 3,
         };
@@ -10412,7 +10412,7 @@ mod funded_origin_response_tests {
             .to_bytes();
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).expect("same wire shape"),
-            serde_json::json!({"code": "activation-retry", "message": "same original error"})
+            serde_json::json!({"code": "encoder_capacity", "message": "same original error"})
         );
         drop(body);
         let oversized = ApiError::ServiceUnavailable(

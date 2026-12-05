@@ -12,6 +12,7 @@
   "codes": [
     "adaptive_outage_cleanup_pending",
     "adaptive_outage_inventory_unavailable",
+    "adaptive_trial_refused",
     "admin_revocation_propagation_failed",
     "ai_subtitles_admins_only",
     "ai_subtitles_busy",
@@ -46,6 +47,7 @@
     "channel_revision_changed",
     "channel_store_unavailable",
     "channel_unavailable",
+    "cluster_clock_grant_refused",
     "cluster_feature_refusing",
     "cluster_peer_directory_timed_out",
     "cluster_peer_directory_unavailable",
