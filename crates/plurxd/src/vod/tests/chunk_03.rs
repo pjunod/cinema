@@ -3148,7 +3148,7 @@ async fn close_test_driver(rendition: &Rendition, driver: tokio::task::JoinHandl
 #[cfg(unix)]
 #[tokio::test]
 async fn an_encoded_producer_past_the_horizon_is_stopped_not_killed() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let serve = bare_serve(base.path());
     let (_, encoding) = encoded_fixture(base.path()).await;
@@ -3199,7 +3199,7 @@ async fn an_encoded_producer_past_the_horizon_is_stopped_not_killed() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_rolling_live_start_also_releases_a_stopped_encoder() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, encoding, contender) = encoded_driver_fixture(base.path()).await;
     rendition.attach_reader("viewer", 0).await;
@@ -3265,7 +3265,7 @@ async fn a_rolling_live_start_also_releases_a_stopped_encoder() {
 #[cfg(unix)]
 #[tokio::test]
 async fn rendition_shipped_shape() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, _serve_runtime) = bare_serve_with_runtime(base.path()).await;
     let (file, encoding) = encoded_fixture(base.path()).await;
@@ -3363,7 +3363,7 @@ async fn rendition_shipped_shape() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_yielded_encoder_does_not_take_the_permit_back_while_still_ahead() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, encoding, _) = encoded_driver_fixture(base.path()).await;
     rendition.attach_reader("viewer", 0).await;
@@ -3526,7 +3526,7 @@ async fn running_with_a_queued_start(
 #[cfg(unix)]
 #[tokio::test]
 async fn a_running_encoder_with_a_lead_yields_to_a_queued_live_start() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, encoding, _waiter, contender, resume) =
         running_with_a_queued_start(base.path(), 1).await;
@@ -3591,7 +3591,7 @@ async fn a_running_encoder_with_a_lead_yields_to_a_queued_live_start() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_running_encoder_inside_the_yield_margin_keeps_its_permit() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, _encoding, _waiter, contender, _) =
         running_with_a_queued_start(base.path(), 0).await;
@@ -3612,7 +3612,7 @@ async fn a_running_encoder_inside_the_yield_margin_keeps_its_permit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_running_encoder_keeps_its_permit_for_a_start_it_cannot_admit() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, _encoding, _waiter, contender, _) =
         running_with_a_queued_start(base.path(), 1).await;
@@ -3640,7 +3640,7 @@ async fn a_running_encoder_keeps_its_permit_for_a_start_it_cannot_admit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_running_encoder_does_not_yield_early_to_a_readmission() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, _encoding, waiter, contender, _) =
         running_with_a_queued_start(base.path(), 1).await;
@@ -3671,7 +3671,7 @@ async fn cleanup_running(serve: &VodServe, rendition: &Arc<Rendition>) {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_idle_stopped_encoder_is_reclaimed_after_the_session_ttl() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let (serve, rendition, encoding, _) = encoded_driver_fixture(base.path()).await;
     tokio::time::pause();
@@ -3751,7 +3751,7 @@ async fn an_idle_stopped_encoder_is_reclaimed_after_the_session_ttl() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_second_rendition_arriving_takes_the_stopped_producers_permit() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let serve = bare_serve(base.path());
     let (_, encoding_a) = encoded_fixture(base.path()).await;
@@ -4053,7 +4053,7 @@ async fn retire_predecessor(fixture: &HandoffFixture) {
 #[cfg(unix)]
 #[tokio::test]
 async fn cached_auto_bootstrap_handoff_keeps_voluntary_and_unrelated_readers_scoped() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture_with_trial(base.path(), false, true).await;
     fixture
@@ -4431,7 +4431,7 @@ async fn committed_predecessor_drains_exact_readers_without_cold_ahead_fill() {
 #[cfg(unix)]
 #[tokio::test]
 async fn committed_predecessor_fences_an_inflight_encoder_admission() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4487,7 +4487,7 @@ async fn committed_predecessor_fences_an_inflight_encoder_admission() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_prepared_successor_takes_its_own_viewers_running_predecessors_permit() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4550,7 +4550,7 @@ async fn a_prepared_successor_takes_its_own_viewers_running_predecessors_permit(
 #[cfg(unix)]
 #[tokio::test]
 async fn a_handoff_reserves_the_yielded_permit_for_its_successor() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4580,7 +4580,7 @@ async fn a_handoff_reserves_the_yielded_permit_for_its_successor() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_prepared_successor_never_preempts_past_a_waiting_viewer_or_a_shared_rendition() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4624,7 +4624,7 @@ async fn a_prepared_successor_never_preempts_past_a_waiting_viewer_or_a_shared_r
 #[cfg(unix)]
 #[tokio::test]
 async fn a_successor_without_a_live_preparation_preempts_nothing() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     assert!(
@@ -4656,7 +4656,7 @@ async fn a_successor_without_a_live_preparation_preempts_nothing() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_stale_prepared_successor_cannot_take_the_permit_staged_for_a_newer_one() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, "9f8d6c2e-1d64-4a63-8f0f-3b3a3c5e2b03").await;
@@ -4675,7 +4675,7 @@ async fn a_stale_prepared_successor_cannot_take_the_permit_staged_for_a_newer_on
 #[cfg(unix)]
 #[tokio::test]
 async fn a_handoff_that_would_not_admit_the_successor_preempts_nothing() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), true).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4693,7 +4693,7 @@ async fn a_handoff_that_would_not_admit_the_successor_preempts_nothing() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_aborted_preparation_releases_its_parked_predecessor_at_once() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4747,7 +4747,7 @@ async fn an_aborted_preparation_releases_its_parked_predecessor_at_once() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_parked_predecessor_wakes_when_its_handoff_lapses() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4771,7 +4771,7 @@ async fn a_parked_predecessor_wakes_when_its_handoff_lapses() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_admitted_prepared_handoff_survives_retry_expiry_until_abort() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     stage_successor(&fixture, STAGED_SUCCESSOR).await;
@@ -4875,7 +4875,7 @@ async fn predecessor_yields(fixture: &HandoffFixture) -> bool {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_processed_trial_claims_its_own_viewers_encoder_permit() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     viewer_at_film_start(&fixture).await;
@@ -4951,7 +4951,7 @@ async fn a_processed_trial_claims_its_own_viewers_encoder_permit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_trial_claim_needs_runway_and_an_unshared_incumbent() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     viewer_at_film_start(&fixture).await;
@@ -5007,7 +5007,7 @@ async fn a_trial_claim_needs_runway_and_an_unshared_incumbent() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_dropped_or_spent_trial_claim_releases_its_incumbent() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     viewer_at_film_start(&fixture).await;
@@ -5055,7 +5055,7 @@ async fn a_dropped_or_spent_trial_claim_releases_its_incumbent() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_staged_trial_keeps_its_incumbent_parked_until_the_slot_settles() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("base");
     let fixture = prepared_handoff_fixture(base.path(), false).await;
     viewer_at_film_start(&fixture).await;
@@ -5093,7 +5093,7 @@ async fn a_staged_trial_keeps_its_incumbent_parked_until_the_slot_settles() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_closed_or_failed_successor_stops_waiting_for_a_handoff() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     for failed in [false, true] {
         let base = crate::test_tempdir().expect("base");
         let fixture = prepared_handoff_fixture(base.path(), false).await;

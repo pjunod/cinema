@@ -228,7 +228,56 @@ fn encoded_vod_frozen_cpu_floor_preserves_empty_pool_and_lowered_policy() {
 // permits and make a healthy child lose its init or seek preroll under load.
 // Serialize only this real-FFmpeg integration module so the fixture preserves the
 // production resource boundary without weakening any product concurrency.
+//
+// The mutex serializes them inside one test process (`cargo test`). nextest runs
+// every test in a process of its own, where the mutex alone serializes nothing, so
+// the campaign also holds an exclusive lock on a file in the temporary directory,
+// which every test process on the host shares.
 static ENCODED_INTEGRATION_CAMPAIGN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EncodedIntegrationCampaign {
+    _process: tokio::sync::MutexGuard<'static, ()>,
+    // Closing the file releases the lock.
+    _host: std::fs::File,
+}
+
+fn encoded_integration_campaign_lock_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("plurxd-encoded-integration-campaign.lock")
+}
+
+#[tokio::test]
+async fn encoded_integration_campaign_excludes_other_test_processes() {
+    let _campaign = encoded_integration_campaign().await;
+    // A lock taken through another open file, as another test process takes it, must wait.
+    let other = std::fs::OpenOptions::new()
+        .write(true)
+        .open(encoded_integration_campaign_lock_path())
+        .expect("campaign lock file");
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+}
+
+async fn encoded_integration_campaign() -> EncodedIntegrationCampaign {
+    let process = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let host = tokio::task::spawn_blocking(|| {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(encoded_integration_campaign_lock_path())?;
+        file.lock()?;
+        std::io::Result::Ok(file)
+    })
+    .await
+    .expect("campaign lock task")
+    .expect("encoded integration campaign lock");
+    EncodedIntegrationCampaign {
+        _process: process,
+        _host: host,
+    }
+}
 
 async fn ffmpeg_has_filters(names: &[&str]) -> bool {
     let Ok(output) = tokio::process::Command::new(ffmpeg_bin())
@@ -345,7 +394,7 @@ async fn encoded_fixture(base: &Path) -> (MediaFile, Arc<crate::vodencode::Encod
 #[tokio::test]
 async fn ordinary_auto_vod_start_registers_live_wait_over_background() {
     use crate::admission::{Priority, TranscodeResourceEstimate};
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("ordinary Auto admission");
     let (serve, _serve_runtime) = bare_serve_with_runtime(base.path()).await;
     let (file, mut encoding) = encoded_fixture(base.path()).await;
@@ -443,7 +492,7 @@ async fn ordinary_auto_vod_start_registers_live_wait_over_background() {
 #[tokio::test]
 async fn explicit_vod_attachment_priority_isolated_from_cached_auto_recipe() {
     use crate::admission::{Priority, TranscodeResourceEstimate};
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("attachment purpose isolation");
     let (file, source) = encoded_fixture(base.path()).await;
     for cached_trial in [false, true] {
@@ -787,7 +836,7 @@ async fn fetched_bytes(serve: &Arc<VodServe>, session: &str, name: &str) -> Vec<
 
 #[tokio::test]
 async fn encoded_identity_never_shares_a_renderer_across_processes() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("process-isolated identity");
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let dependency = base.path().join("driver");
@@ -820,7 +869,7 @@ async fn fresh_shared_audio_publication_reports_service_for_its_original_generat
     use crate::vodgen::Sink as _;
     use plurx_core::resource_observation::{ServiceUnit, WorkPhase};
 
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("shared soundtrack service");
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let audio = Arc::get_mut(&mut encoding).expect("fresh soundtrack recipe");
@@ -941,7 +990,7 @@ async fn fresh_shared_audio_publication_reports_service_for_its_original_generat
 
 #[tokio::test]
 async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("shared soundtrack");
     let schedule_store = Arc::new(SqliteStore::open_in_memory().expect("schedule store"));
     let (file, mut encoding) = encoded_fixture(base.path()).await;
@@ -1978,7 +2027,7 @@ async fn shared_audio_vod_reserves_cpu_only_and_publishes_one_audio_track() {
 async fn continuous_reservation_verifies_actual_init_and_sample_bounds() {
     use plurx_core::transcode::*;
     testfixtures::require_ffmpeg();
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("reservation media");
     let mut file = media_file_at(base.path().join("verified-source.mkv"), 4_004);
     file.video_codec = Some("h264".into());
@@ -2133,7 +2182,7 @@ async fn continuous_reservation_verifies_actual_init_and_sample_bounds() {
 
 #[tokio::test]
 async fn candidate_vod_cache_requires_exact_complete_present_members() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("candidate cache proof");
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let candidate = [9; 32];
@@ -2423,7 +2472,7 @@ async fn candidate_vod_cache_requires_exact_complete_present_members() {
 
 #[tokio::test]
 async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("source replacement");
     let (mut file, mut encoding) = encoded_fixture(base.path()).await;
     for color in ["red", "blue"] {
@@ -2693,7 +2742,7 @@ async fn encoded_vod_resurrection_cannot_adopt_same_size_mtime_replacement() {
 
 #[tokio::test]
 async fn encoded_vod_restarts_obey_current_capacity_policy() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("capacity policy");
     let (_, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -2729,7 +2778,7 @@ async fn encoded_vod_restarts_obey_current_capacity_policy() {
 
 #[tokio::test]
 async fn absent_producer_scheduler_idle_revokes_rate_before_next_processed_window() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("logical production hold");
     let (_, mut encoding) = encoded_fixture(base.path()).await;
     Arc::get_mut(&mut encoding)
@@ -2774,7 +2823,7 @@ async fn absent_producer_scheduler_idle_revokes_rate_before_next_processed_windo
 
 #[tokio::test]
 async fn prepared_root_reuses_one_credit_without_private_readers_and_refuses_substitution() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("prepared root");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -2921,7 +2970,7 @@ async fn prepared_root_reuses_one_credit_without_private_readers_and_refuses_sub
 
 #[tokio::test]
 async fn processed_root_reuse_needs_no_speed_or_missing_qualification_window() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("correctness-only reuse");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -3088,7 +3137,7 @@ async fn processed_root_reuse_needs_no_speed_or_missing_qualification_window() {
 
 #[tokio::test]
 async fn processed_root_reuse_rejects_expiry_scope_and_ended_exact_owner() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("exact processed reuse");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -3264,7 +3313,7 @@ async fn processed_root_reuse_rejects_expiry_scope_and_ended_exact_owner() {
 
 #[tokio::test]
 async fn encoded_vod_capacity_read_has_one_deadline_and_no_orphaned_wait() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("held admission policy");
     let (_, encoding) = encoded_fixture(base.path()).await;
     tokio::time::pause();
@@ -3302,7 +3351,7 @@ async fn encoded_vod_capacity_read_has_one_deadline_and_no_orphaned_wait() {
 #[cfg(unix)]
 #[tokio::test]
 async fn encoded_vod_held_capacity_keeps_cached_gets_open_and_rechecks_seek_after_reap() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("driver admission ownership");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -3470,7 +3519,7 @@ async fn encoded_vod_held_capacity_keeps_cached_gets_open_and_rechecks_seek_afte
 /// phase that was actually slow.
 #[tokio::test]
 async fn an_expired_deadline_without_an_encoder_permit_is_capacity_not_producer_failed() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("capacity verdict");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -3601,7 +3650,7 @@ async fn an_expired_deadline_without_an_encoder_permit_is_capacity_not_producer_
 async fn an_expired_verdict_waits_for_the_producer_state_instead_of_guessing() {
     use futures_util::FutureExt;
 
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("verdict read");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -3695,7 +3744,7 @@ async fn an_expired_verdict_waits_for_the_producer_state_instead_of_guessing() {
 
 #[tokio::test]
 async fn encoded_vod_burn_sidecar_cannot_reuse_replaced_source_captions() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("burn identity");
     let video = testfixtures::source("h264");
     for caption in ["ALPHA", "BRAVO"] {
@@ -3775,7 +3824,7 @@ async fn encoded_vod_burn_sidecar_cannot_reuse_replaced_source_captions() {
 #[cfg(unix)]
 #[tokio::test]
 async fn burn_extractor_physically_caps_oversized_matroska_attachment() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     const CAP: u64 = 64 * 1024 * 1024;
     let base = crate::test_tempdir().expect("oversized burn attachment");
     let attachment = base.path().join("oversized-font.bin");
@@ -3839,7 +3888,7 @@ async fn burn_extractor_physically_caps_oversized_matroska_attachment() {
 
 #[tokio::test]
 async fn encoded_vod_hdr10_gets_keep_main10_and_pq_across_restarts() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     testfixtures::require_ffmpeg();
     if !ffmpeg_has_filters(&["zscale"]).await {
         eprintln!(
@@ -4075,7 +4124,7 @@ async fn decoded_audio(path: &Path, init: &[u8], first: &[u8], next: &[u8]) -> V
 
 #[tokio::test]
 async fn encoded_vod_aac_is_continuous_across_independently_regenerated_neighbors() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("AAC continuity fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     assert_encoded_neighbor_continuity(base.path(), &file, &encoding).await;
@@ -4088,7 +4137,7 @@ async fn encoded_vod_aac_is_continuous_across_independently_regenerated_neighbor
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn encoded_vod_cold_resume_starts_its_finite_producer_at_the_resume_entry() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("suffix start fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("suffix-renditions")).await;
@@ -4207,7 +4256,7 @@ async fn encoded_vod_cold_resume_starts_its_finite_producer_at_the_resume_entry(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn encoded_vod_back_seek_from_a_retired_suffix_gets_a_successor() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("suffix S fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("suffix-s")).await;
@@ -4248,7 +4297,7 @@ async fn encoded_vod_back_seek_from_a_retired_suffix_gets_a_successor() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_restart_evicts_a_recovered_suffix_s_and_its_key_builds_fresh() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("suffix restart fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     let cache = base.path().join("suffix-restart");
@@ -4330,7 +4379,7 @@ async fn encoded_session_at(
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charge() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("far seek fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("successor")).await;
@@ -4444,7 +4493,7 @@ async fn encoded_vod_far_seek_is_served_by_a_successor_generation_with_one_charg
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn encoded_vod_two_sessions_both_play_after_one_seeks_before_the_suffix() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("shared suffix fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     let (serve, serve_runtime) = bare_serve_with_runtime(&base.path().join("shared-suffix")).await;
@@ -4586,7 +4635,7 @@ async fn assert_encoded_neighbor_continuity(
 
 #[tokio::test]
 async fn encoded_vod_ntsc_gets_decode_after_forward_and_backward_restarts() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("encoded fixture");
     let (file, encoding) = encoded_fixture(base.path()).await;
     assert_encoded_restarts(base.path(), file, encoding).await;
@@ -4649,7 +4698,7 @@ async fn assert_reordered_video_splice(
 
 #[tokio::test]
 async fn encoded_vod_signed_reorder_keeps_restart_init_and_presentation_grid() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("reordered encoded fixture");
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let original = encoding.identity(&file, 96.0);
@@ -4679,7 +4728,7 @@ async fn encoded_vod_signed_reorder_keeps_restart_init_and_presentation_grid() {
 #[tokio::test]
 #[ignore = "explicit two-hour audio preparation benchmark"]
 async fn encoded_vod_two_hour_audio_restart_budget() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("long audio benchmark");
     let (mut file, mut encoding) = encoded_fixture(base.path()).await;
     let surround = base.path().join("surround-seed.mkv");
@@ -5047,7 +5096,7 @@ async fn assert_encoded_restarts(
 #[tokio::test]
 #[ignore = "run serially by the Rust gate; real FFmpeg restart fixture"]
 async fn encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("VFR fixture");
     let (mut file, mut encoding) = encoded_fixture(base.path()).await;
     let path = base.path().join("vfr.mkv");
@@ -5132,7 +5181,7 @@ async fn encoded_vod_vfr_input_is_sampled_on_the_declared_rational_grid() {
 #[tokio::test]
 #[ignore = "run serially by the Rust gate; real FFmpeg restart fixture"]
 async fn encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("bitmap fixture");
     let (mut file, mut encoding) = encoded_fixture(base.path()).await;
     let fixture = include_bytes!("../../../fuzz/corpus/inspect_sup/mkpgs-1920x1080.sup");
@@ -5257,7 +5306,7 @@ async fn encoded_vod_bitmap_burn_restores_cues_that_predate_video_seek_landing()
 
 #[tokio::test]
 async fn encoded_vod_manual_audio_correction_keeps_restart_init_stable() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     for offset in [-250, 250] {
         let base = crate::test_tempdir().expect("audio offset fixture");
         let (mut file, mut encoding) = encoded_fixture(base.path()).await;
@@ -5269,7 +5318,7 @@ async fn encoded_vod_manual_audio_correction_keeps_restart_init_stable() {
 
 #[tokio::test]
 async fn encoded_vod_text_burn_gets_keep_absolute_cue_time_after_seek() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     testfixtures::require_ffmpeg();
     if !ffmpeg_has_filters(&["subtitles"]).await {
         eprintln!(
@@ -5331,7 +5380,7 @@ async fn encoded_vod_text_burn_gets_keep_absolute_cue_time_after_seek() {
 /// duration prerequisite. Refusal must leave no reader or producer attached.
 #[tokio::test]
 async fn copy_and_encoded_vod_refuse_missing_or_nonpositive_duration_without_attachment() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("duration prerequisite");
     let (mut file, encoding) = encoded_fixture(base.path()).await;
     let serve = bare_serve(&base.path().join("renditions"));
@@ -5666,7 +5715,7 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
     use plurx_core::playback::continuous_quality::{
         QualityAttachment, QualityOperation, QualityTransitionRequest,
     };
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("deferred continuous startup");
     let store = Arc::new(SqliteStore::open_in_memory().expect("session store"));
     let (file, mut video) = encoded_fixture(base.path()).await;
@@ -6033,7 +6082,7 @@ async fn controlled_continuous_companion_case(pool_includes_companion: bool) {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_expired_finite_verdict_reads_its_own_producer_not_a_sibling_permit_wait() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("finite verdict");
     let (file, encoding) = encoded_fixture(base.path()).await;
     encoding
@@ -6104,7 +6153,7 @@ async fn an_expired_finite_verdict_reads_its_own_producer_not_a_sibling_permit_w
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_finite_rendition_is_never_read_as_a_legacy_candidate_cache() {
-    let _campaign = ENCODED_INTEGRATION_CAMPAIGN.lock().await;
+    let _campaign = encoded_integration_campaign().await;
     let base = crate::test_tempdir().expect("finite candidate cache");
     let (file, mut encoding) = encoded_fixture(base.path()).await;
     let candidate = [11; 32];
