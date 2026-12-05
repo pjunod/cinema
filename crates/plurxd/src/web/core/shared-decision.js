@@ -27,15 +27,17 @@ const SHARED_DECISION=(()=>{
       // A Plex server's own refusals. None is 401/403: those retire this
       // viewer's authorization, and a Plex refusal leaves it intact.
       sharing_plex_remote_not_allowed:"This Plex server does not allow playback away from its home network.",
-      sharing_plex_viewer_link_required:"Link your own Plex account to play from this Plex server.",
+      // Until shared Plex servers play under viewers' own links (T4c),
+      // linking does not help: say who can play (A-9890ACD9).
+      sharing_plex_viewer_link_required:"Only the Plex account that imported this Plex server can play from it.",
       sharing_plex_viewer_address_unverified:"This server cannot confirm where you are watching from, so it cannot play from this Plex server.",
       sharing_plex_subtitle_unsupported:"Subtitles from this Plex server can only be burned in. Choose burned-in subtitles to play with them.",
       // The account a Plex title plays as (T4b): the viewer's own link, or
-      // the import's. The import's copy reads right for the administrator.
-      sharing_plex_viewer_relink_required:"Plex no longer accepts your linked Plex account. Link it again in Settings to play from this Plex server.",
+      // the import's. The import's copy is chosen for an administrator below.
+      sharing_plex_viewer_relink_required:"Plex no longer accepts your linked Plex account. Link it again under Settings → Account to play from this Plex server.",
       sharing_plex_viewer_not_permitted:"Your Plex account cannot play this title from this Plex server.",
       sharing_plex_viewer_token_rejected:"This Plex server refused your Plex account. Try again later, or ask the server's owner to check your access.",
-      sharing_plex_token_rejected:"Cinema's sign-in to this Plex server is no longer valid. An administrator needs to refresh the Plex import in Settings.",
+      sharing_plex_token_rejected:"This Plex server no longer accepts Cinema's sign-in. An administrator needs to refresh the Plex import.",
       sharing_plex_account_unavailable:"Plex could not confirm your linked Plex account right now. Try again shortly.",
       // The sharing host's own refusal of the title, relayed by this server.
       copy_range_input_limit:"This file's video is too large for the sharing host to stream as it is. Convert it to play.",
@@ -52,8 +54,20 @@ const SHARED_DECISION=(()=>{
       // Start that sent its start clock.
       startup_timeout:"The sharing host is still preparing this stream.",
       media_session_overloaded:"The sharing host is busy starting other streams. Retrying shortly."};
+    // Why the sharing host's own server failed, when it says: a closed,
+    // source-neutral set on the generic codes (A-30C5F960).
+    const reasons={source_unreachable:"The server this file is shared from isn't reachable right now. Try again later.",
+      source_credentials_rejected:"The server this file is shared from no longer accepts Cinema's sign-in. An administrator needs to reconnect it.",
+      source_access_refused:"The server this file is shared from refused access. Its owner may have changed what is shared.",
+      source_protocol:"The server this file is shared from answered in a way Cinema does not understand."};
+    // An administrator is told what to do about a dead import token, anyone
+    // else whom to ask (A-29363311).
+    const admin={sharing_plex_token_rejected:"This Plex server no longer accepts Cinema's sign-in. The administrator who imported it can refresh it under Settings → Account → Your Plex servers; anyone else removes it under Settings → Sharing and imports it again."};
     const code=typeof value?.code==="string"&&Object.hasOwn(messages,value.code)?value.code:null;
+    const reason=(code==="sharing_source_unavailable"||code==="sharing_decision_unavailable")&&typeof value?.reason==="string"&&Object.hasOwn(reasons,value.reason)?value.reason:null;
+    const isAdmin=typeof ME!=="undefined"&&!!ME?.is_admin;
     const message=status===401||status===403?"Shared playback authorization is no longer available.":
+      reason?reasons[reason]:code&&isAdmin&&Object.hasOwn(admin,code)?admin[code]:
       code?messages[code]:mode==="start"||mode==="restart"?"Shared playback could not prepare.":"Shared decision unavailable";
     console.warn("Shared playback request refused",{status,mode,code:code||"unrecognized_refusal"});
     // A "not yet" carries the same `streamFailure` a Local create's refusal
@@ -61,7 +75,7 @@ const SHARED_DECISION=(()=>{
     // (never the peer's prose), so the create ladder retries it like a Local
     // one. Terminal shared refusals keep their existing handling.
     const streamFailure=code==="startup_timeout"||code==="media_session_overloaded"?PlaybackPolicy.parseStreamFailure({status,body:JSON.stringify({code,message})}):null;
-    throw Object.assign(new Error(message),{status,...(code?{code}:{}),...(streamFailure?{streamFailure}:{})});
+    throw Object.assign(new Error(message),{status,...(code?{code}:{}),...(reason?{reason}:{}),...(streamFailure?{streamFailure}:{})});
   }
   function authorized(c){return c.auth===AUTH_GENERATION&&c.token===TOKEN&&c.origin===API;}
   function current(c){return c.auth===AUTH_GENERATION&&c.token===TOKEN&&c.origin===API&&c.generation===PAGE_RENDER_GENERATION&&c.route===location.hash;}

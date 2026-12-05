@@ -129,15 +129,19 @@ async function api(path, {method="GET", body=null, raw=false, signal=null, keepa
     // A body with no sentence in it — an extractor's plain-text rejection, a
     // proxy's HTML error page — still names the status, so "request failed"
     // is never the whole story.
-    let m=`request failed (HTTP ${res.status})`, responseBody="", code=null;
+    let m=`request failed (HTTP ${res.status})`, responseBody="", code=null, reason=null;
     try{
       responseBody=await res.text();
       const b=JSON.parse(responseBody);
       m=b.error||b.message||m;
       code=b.code||null;
+      reason=typeof b.reason==="string"?b.reason:null;
     }catch(e){}
     const error=new Error(m);
     error.status=res.status;
+    // Why a generic refusal happened, when the route says (a closed set the
+    // caller recognises, e.g. a shared source's `source_unreachable`).
+    Object.assign(error,{reason});
     // The stable refusal code, when the route sent one. A caller that has a
     // better sentence for a known cause needs to recognise the cause, and the
     // human-readable message is not a contract it can match on.

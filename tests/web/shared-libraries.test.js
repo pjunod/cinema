@@ -76,7 +76,7 @@ test("an unreachable Source keeps its place on the index without erasing another
   return reply({...other,libraries:[{library_id:other.library_id,name:"Good library"}]});
  });
  await fixture.h.view(1);await settle();
- assert.match(fixture.elements.get("shared-source-0").innerHTML,/Offline’s Cinema isn’t reachable right now/);
+ assert.match(fixture.elements.get("shared-source-0").innerHTML,/Offline isn’t reachable right now/);
  assert.match(fixture.elements.get("shared-source-0").innerHTML,/Try again/);
  const online=fixture.elements.get("shared-source-1").innerHTML;
  assert.match(online,/Good library/);assert.match(online,/Good title/);assert.match(online,/sx-src">Online/);assert.match(online,/view all \(1\)/);
@@ -327,7 +327,7 @@ test("a library page refuses an unassigned library and an unreachable Cinema kee
  await unassigned.h.view(1);assert.match(unassigned.elements.get("shared-catalogue").innerHTML,/not assigned/);
  assert.ok(!unassigned.requests.some(path=>path.includes("/items")));
  const away=harness(shareSource(async()=>{throw new Error("offline");}));away.context.location.hash=libraryHref("");
- await away.h.view(1);assert.match(away.elements.get("shared-catalogue").innerHTML,/Anna’s Cinema isn’t reachable right now/);
+ await away.h.view(1);assert.match(away.elements.get("shared-catalogue").innerHTML,/Anna isn’t reachable right now/);
 });
 test("cards use the local format with resolution badge, watched mark and progress bar",()=>{
  const {h}=harness(),at=n=>({...ref,item_id:String(n)}),{item_id:_unused,...lib}=ref;
@@ -376,7 +376,7 @@ test("Start over forces the beginning and a failed Play shows the not-reachable 
  page.context.SHARED_DECISION={details:async()=>{throw new Error("Anna is away");}};
  await page.h.view(1);assert.equal(typeof button.onclick,"function");
  await button.onclick();
- const note=page.elements.get("shared-play-note").innerHTML;assert.match(note,/class="sx-note bad"/);assert.match(note,/Anna’s Cinema isn’t reachable right now/);assert.match(note,/Try again/);
+ const note=page.elements.get("shared-play-note").innerHTML;assert.match(note,/class="sx-note bad"/);assert.match(note,/Anna isn’t reachable right now/);assert.match(note,/Try again/);
  page.elements.get("shared-play-note").innerHTML="";page.context.location.hash="#/shared";
  await button.onclick();assert.equal(page.elements.get("shared-play-note").innerHTML,"","a changed route publishes no failure note");
 });
@@ -405,4 +405,27 @@ test("the index reads one Source's libraries one at a time, then the history rai
  await fixture.h.view(1);await settle();
  assert.equal(peak,1,"the receiver admits one catalogue read per import at a time");
  assert.deepEqual([...order],["items","items","history"]);
+});
+test("the unreachable box follows the server's neutral reason and names no source product",()=>{
+ const {h,context}=harness();
+ const cases=[[null,/Basement isn’t reachable right now\./,/comes back by itself/,/#\/settings\/sharing/],
+  ["source_unreachable",/isn’t reachable right now\./,/comes back by itself/,/#\/settings\/sharing/],
+  ["source_credentials_rejected",/no longer accepts Cinema’s sign-in\./,/An administrator needs to reconnect it\./,/#\/settings\/account/],
+  ["source_access_refused",/refused access to this library\./,/Its owner may have changed what is shared\./,/#\/settings\/sharing/],
+  ["source_protocol",/does not understand\./,/Try again later\./,/#\/settings\/sharing/],
+  ["plex_token_rejected",/isn’t reachable right now\./,/comes back by itself/,/#\/settings\/sharing/]];
+ for(const [reason,title,body,link]of cases){
+  const viewer=h.unreachable("Basement",false,true,reason),admin=h.unreachable("Basement",true,true,reason);
+  assert.match(viewer,title);assert.match(viewer,body);assert.doesNotMatch(viewer,/settings/);assert.match(admin,link);
+  for(const html of [viewer,admin])assert.doesNotMatch(html,/Plex|’s Cinema/);
+  // Only an unreachable source promises to come back by itself.
+  if(reason&&reason!=="source_unreachable"&&reason.startsWith("source_"))assert.doesNotMatch(viewer,/by itself/);
+ }
+ vm.runInContext("this.playFailure=sharedCataloguePlayFailureHtml",context);
+ const typed=context.playFailure("Basement",Object.assign(new Error("Only the Plex account that imported this Plex server can play from it."),{code:"sharing_plex_viewer_link_required"}));
+ assert.doesNotMatch(typed,/reachable/);assert.match(typed,/Only the Plex account/);
+ const away=context.playFailure("Basement",Object.assign(new Error("x"),{code:"sharing_decision_unavailable",reason:"source_unreachable"}));
+ assert.match(away,/Basement isn’t reachable right now\./);
+ const refused=context.playFailure("Basement",Object.assign(new Error("refused access"),{code:"sharing_decision_unavailable",reason:"source_access_refused"}));
+ assert.doesNotMatch(refused,/reachable/);
 });
