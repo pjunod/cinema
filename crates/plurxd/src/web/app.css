@@ -1122,6 +1122,63 @@
   .setdrawer .setfoot .danger{margin-left:auto}
   button.danger{background:transparent;color:var(--bad);border:1px solid color-mix(in srgb,var(--bad) 45%,var(--line));font-weight:500}
   @media(max-width:640px){ .adminwrap tr.setdrawer{margin-top:-10px;border-top-left-radius:0;border-top-right-radius:0} }
+  /* Access tokens (Settings › Integrations): every credential that can call
+     the API, grouped by kind, with a generate panel and row drawers. */
+  .tok-card .cardhead{margin-bottom:14px}
+  .tok-filter{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+  .tok-chip{background:transparent;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 11px;font-size:12.5px;font-weight:500}
+  .tok-chip span{font-family:var(--font-mono);font-size:11px;opacity:.75;margin-left:2px}
+  .tok-chip.on{color:var(--text);background:var(--panel2);border-color:var(--accent)}
+  .tok-search{width:auto;flex:1 1 200px;min-width:160px;margin-left:auto;max-width:300px;padding:5px 10px;font-size:13px}
+  .tok-table{margin-top:8px}
+  .tok-table td{vertical-align:middle}
+  .tok-group td{padding:22px 0 0;border:0}
+  .tok-group td>div{padding:9px 12px;background:var(--panel2);border-radius:8px;border-left:3px solid var(--accent)}
+  .tok-table tbody tr.tok-group:first-child td{padding-top:6px}
+  .tok-table thead th{border-bottom:0;padding-bottom:2px}
+  .tok-group b{font-size:13px;text-transform:uppercase;letter-spacing:.06em;font-weight:700;color:var(--text)}
+  .tok-group em{font-style:normal;font-family:var(--font-mono);font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 7px;margin-left:8px;vertical-align:1px}
+  .tok-group span{color:var(--muted);font-size:12.5px;margin-left:12px}
+  .tok-group button{margin-left:8px}
+  .tok-row td:first-child{padding-left:15px}
+  .tok-card .err:empty{display:none}
+  .tok-name small{display:block;color:var(--muted);font-size:12px}
+  .tok-name .pill{margin-left:4px;vertical-align:1px}
+  .tok-dim td:not(.rowactions){opacity:.6}
+  .tok-warn{color:var(--warn)}
+  .tok-kv{display:grid;grid-template-columns:max-content minmax(0,1fr) max-content minmax(0,1fr);gap:6px 18px;font-size:13px}
+  .tok-kv>span:nth-child(odd){color:var(--muted)}
+  .tok-kv code,.tok-panel code,.tok-secret code{font-family:var(--font-mono);font-size:12px}
+  .tok-tools{margin-top:14px;gap:6px}
+  .tok-tools .danger{margin-left:auto}
+  .tok-confirm{margin-top:14px;display:grid;gap:6px;font-size:13px;padding:12px 14px;border:1px solid color-mix(in srgb,var(--bad) 45%,var(--line));border-radius:10px}
+  .tok-confirm>span:not(.row){color:var(--muted)}
+  .tok-panel{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:16px 18px;margin:0 0 16px}
+  .tok-panel-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px}
+  .tok-panel input,.tok-panel select{background:var(--panel)}
+  .tok-panel .setfields{margin-top:0}
+  .tok-panel .tok-wide{flex:1 1 340px}.tok-panel .tok-wide input{width:100%}
+  .tok-panel-foot{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:14px;font-size:12px}
+  .tok-types{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+  .tok-type{text-align:left;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:12px 14px;font-weight:400;display:grid;gap:4px;align-content:start}
+  .tok-type span{color:var(--muted);font-size:12.5px;line-height:1.45}
+  .tok-type.on,.tok-type:hover{border-color:var(--accent)}
+  .tok-scopes{border:0;padding:0;margin:14px 0 0}
+  .tok-scopes legend{font-size:11.5px;color:var(--muted);padding:0;margin-bottom:2px}
+  .tok-scopes .chk{display:flex;align-items:flex-start;padding:6px 0}
+  .tok-scopes .chk input{margin-top:2px}
+  .tok-scopes small{display:block;color:var(--muted);font-size:12px}
+  .tok-once{color:var(--warn);font-size:13px;margin:0 0 10px}
+  .tok-copy{display:grid;grid-template-columns:150px minmax(0,1fr) auto;gap:10px;align-items:center;margin:8px 0;font-size:12.5px}
+  .tok-copy>span{color:var(--muted)}
+  .tok-copy input,.tok-copy pre{font-family:var(--font-mono);font-size:12px;margin:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;overflow-x:auto;white-space:pre}
+  .tok-secret .setdetails-body{padding-bottom:4px}
+  .tok-empty{display:grid;gap:4px;justify-items:center;text-align:center;padding:34px 20px;border:1px dashed var(--line);border-radius:10px;color:var(--muted);font-size:13px}
+  .tok-empty b{color:var(--text);font-size:14px}
+  .tok-foot{margin-top:14px}
+  .setdrawer .setfields.tok-edit{margin-top:14px}
+  @media(max-width:640px){.tok-kv{grid-template-columns:max-content minmax(0,1fr)}.tok-copy{grid-template-columns:minmax(0,1fr) auto}.tok-copy>span{grid-column:1/-1}.tok-search{max-width:none;margin-left:0}
+    .adminwrap tr.tok-group{border:0;background:none;padding:0;margin:0 0 10px}.tok-group span{display:block;margin:0}.tok-row td:first-child{padding-left:0}}
   /* Content analysis is an operator workspace, not a link dropped between
      unrelated sections. These primitives are shared by its compact Activity
      and Settings summaries and by the full queue/history page. */

@@ -104,6 +104,8 @@ pub use downloaded_subtitles::{
     valid_downloaded_vtt, MAX_DOWNLOADED_SUBTITLES, MAX_DOWNLOADED_SUBTITLE_BYTES,
 };
 pub use file_grants::{FileGrant, FileGrantStore, NewFileGrant, FILE_GRANTS_SCHEMA};
+pub mod access_tokens;
+pub use access_tokens::AccessTokenStore;
 pub mod delegation;
 #[cfg(feature = "hiqlite-store")]
 mod hiqlite_playback_handoffs;
@@ -483,6 +485,10 @@ pub enum TokenAuthentication {
 pub struct TokenAuthenticationProof {
     pub authentication: TokenAuthentication,
     pub lease: Option<TokenAuthenticationLease>,
+    /// The bearer is a personal access token, not a sign-in. It must never
+    /// stand in as a cached proof of any kind: its end date, revocation and
+    /// password check are read from the Store on every request.
+    pub personal_access_token: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -544,6 +550,20 @@ impl TokenAuthenticationProof {
         Self {
             authentication,
             lease: None,
+            personal_access_token: false,
+        }
+    }
+
+    /// A native miss on `tokens`: a live personal access token's account, or
+    /// unknown. Never cacheable (see [`Self::personal_access_token`]).
+    pub fn personal_access_token(user: Option<User>) -> Self {
+        match user {
+            Some(user) => Self {
+                authentication: TokenAuthentication::Authenticated(user),
+                lease: None,
+                personal_access_token: true,
+            },
+            None => Self::uncached(TokenAuthentication::Unknown),
         }
     }
 
@@ -567,6 +587,7 @@ impl TokenAuthenticationProof {
             expires_at.min(policy.expires_at(last_seen_at))
         });
         Self {
+            personal_access_token: false,
             authentication: TokenAuthentication::Authenticated(user),
             lease: (expires_at > observed_at).then_some(TokenAuthenticationLease {
                 observed_at,
@@ -6979,6 +7000,7 @@ pub trait Store:
     + FileGrantStore
     + PlaybackHandoffStore
     + DelegationStore
+    + AccessTokenStore
     + RemoteStore
     + InvitationStore
     + PlaybackTelemetryStore
@@ -7043,6 +7065,7 @@ impl<T> Store for T where
         + FileGrantStore
         + PlaybackHandoffStore
         + DelegationStore
+        + AccessTokenStore
         + RemoteStore
         + InvitationStore
         + PlaybackTelemetryStore

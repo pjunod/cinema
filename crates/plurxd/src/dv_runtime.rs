@@ -719,6 +719,7 @@ impl RuntimeRecipe {
         permit: &crate::vodencode::EncodePermit,
         cancellation: &tokio_util::sync::CancellationToken,
         required: Option<&plurx_core::transcode::dv_processing::DvProcessingPlan>,
+        reuse_helper: bool,
     ) -> Result<
         (
             Vec<NativeFelWindow>,
@@ -734,8 +735,7 @@ impl RuntimeRecipe {
         }
 
         // A private helper can serve adjacent picture windows within one
-        // proved HDR10 rolling segment. It cannot outlive that candidate.
-        let reuse_helper = self.hdr10_splice_video;
+        // proved rolling segment. It cannot outlive that candidate.
         let end_run = reuse_helper.then(|| EndRun(&self.window_run));
         let result = async {
             let mut selected = required.cloned();

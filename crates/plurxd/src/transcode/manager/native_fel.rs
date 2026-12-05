@@ -623,6 +623,7 @@ impl TranscodeManager {
                         &admission.permit,
                         cancel,
                         selected.as_ref(),
+                        false,
                     )
                     .await?;
                 selected = Some(decision);

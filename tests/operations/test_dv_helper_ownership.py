@@ -62,9 +62,15 @@ class DvHelperOwnershipTests(unittest.TestCase):
         # A context copy: no --from, so the helper sources are this checkout's.
         self.assertIn("COPY tools/dv_processing /build-inputs/dv_processing", helpers)
         build = [line for line in helpers if line.startswith("RUN ")]
-        # The bundle build, then the active-area, base-renderer and scanner
-        # segment-endpoint controls.
-        self.assertEqual(len(build), 4)
+        # The bundle build, then the active-area, libdovi unknown-level,
+        # scanner segment-endpoint and base-renderer controls.
+        self.assertEqual(len(build), 5)
+        self.assertIn("COPY vendor/dolby_vision /build-inputs/vendor/dolby_vision/", helpers)
+        libdovi = next(line for line in build if "test_libdovi_unknown_levels" in line)
+        self.assertIn("/opt/dv-dependencies/lib/libdovi.a", libdovi)
+        self.assertIn("for name in p81 p7-fel; do", libdovi)
+        self.assertIn("SYNTHETIC-cm4plus-$name.hevc", libdovi)
+        self.assertIn("check_unknown_levels.py", libdovi)
         self.assertIn("sh /build-inputs/dv_processing/build-bundle.sh /opt/dv-dependencies /opt/dv-bundle", build[0])
         self.assertIn("bundle-manifest.py /opt/dv-bundle/sources /opt/dv-bundle --verify", build[0])
         runtime = instructions(stage(source, "runtime"))
@@ -282,7 +288,8 @@ class DvHelperOwnershipTests(unittest.TestCase):
         catalog = load_catalog(ROOT / "validation/points.toml")
         for path in ("tools/dv_processing/dv_dm.h", "tools/dv_processing/mux_rgb.c",
                      "tools/dv_processing/hevc-rasl-frame-thread.patch",
-                     "tools/dv_quality/backends/parsed-rpu/resolved-Cargo.lock"):
+                     "tools/dv_processing/dovi_tool.Cargo.lock",
+                     "vendor/dolby_vision/src/rpu/extension_metadata/mod.rs"):
             scope = scope_for_paths(catalog, (path,))
             for lane in ("rust", "release_build", "container"):
                 self.assertTrue(scope[lane], f"{path} must select {lane}")
@@ -305,6 +312,9 @@ class DvHelperOwnershipTests(unittest.TestCase):
         for line in instructions(dependencies):
             if line.startswith("COPY ") and "--from=" not in line:
                 copied.update(part for part in line.split()[1:-1] if part.startswith("tools/"))
+                # A vendored crate is copied whole: every file of it is an input.
+                copied.update(part.rstrip("/") + "/**" for part in line.split()[1:-1]
+                              if part.startswith("vendor/"))
         listed = {f"{directory}/{pattern}" for directory, patterns in media_runtime.DV_DEPENDENCY_INPUTS
                   for pattern in patterns}
         self.assertEqual(copied - {"tools/dv_processing/dependency-inputs.sh"}, listed)
@@ -312,6 +322,35 @@ class DvHelperOwnershipTests(unittest.TestCase):
             printed = subprocess.run(["sh", str(ROOT / "tools/dv_processing/dependency-inputs.sh")],
                                      check=True, capture_output=True).stdout
             self.assertEqual("sha256:" + hashlib.sha256(printed).hexdigest(), recorded[0])
+
+    def test_runtime_dovi_tool_must_be_built_from_this_trees_parser(self):
+        # The media runtime records the parser sources its dovi_tool was built
+        # from; the application image prints the same list from its own tree
+        # and refuses a runtime whose dovi_tool came from another parser.
+        media = MEDIA_DOCKERFILE.read_text(encoding="utf-8")
+        dovi = stage(media, "dovi-tool-build")
+        self.assertIn("tools/dv_processing/dovi-tool-inputs.sh ./", dovi)
+        self.assertIn("sh dovi-tool-inputs.sh /build-inputs /build-inputs/vendor "
+                      "> /opt/dovi-tool/doc/build-inputs.sha256", dovi)
+        self.assertIn("COPY --from=dovi-tool-build /opt/dovi-tool/doc/ /usr/share/doc/dovi_tool/",
+                      stage(media, "runtime-assets"))
+        source = DOCKERFILE.read_text(encoding="utf-8")
+        self.assertIn("sh /build-inputs/dv_processing/dovi-tool-inputs.sh /build-inputs/dv_processing "
+                      "/build-inputs/vendor", stage(source, "dv-processing-helpers"))
+        self.assertIn("cmp /opt/dv-controls/dovi-tool-inputs.sha256 "
+                      "/usr/share/doc/dovi_tool/build-inputs.sha256", stage(source, "runtime"))
+        if shutil.which("sha256sum"):
+            tools = ROOT / "tools/dv_processing"
+            printed = subprocess.run(["sh", str(tools / "dovi-tool-inputs.sh"), str(tools), str(ROOT / "vendor")],
+                                     check=True, capture_output=True, text=True).stdout.splitlines()
+            # A subset of the dependency inputs, so publishing new dependencies
+            # for a parser change is also the signal to publish a new runtime.
+            dependencies = subprocess.run(["sh", str(tools / "dependency-inputs.sh")],
+                                          check=True, capture_output=True, text=True).stdout.splitlines()
+            self.assertTrue(printed)
+            self.assertLessEqual(set(printed), set(dependencies))
+            self.assertTrue(any(line.endswith("  dolby_vision/src/rpu/extension_metadata/mod.rs")
+                                for line in printed))
 
     def test_dependency_recipe_has_not_changed_since_the_pinned_publication(self):
         source = DOCKERFILE.read_text(encoding="utf-8")

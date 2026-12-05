@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::{ensure, Result};
 use bitvec_helpers::{
     bitstream_io_reader::BsIoSliceReader, bitstream_io_writer::BitstreamIoWriter,
 };
@@ -21,17 +21,17 @@ pub mod level9;
 pub mod reserved;
 
 pub use level1::ExtMetadataBlockLevel1;
+pub use level10::ExtMetadataBlockLevel10;
+pub use level11::ExtMetadataBlockLevel11;
 pub use level2::ExtMetadataBlockLevel2;
+pub use level254::ExtMetadataBlockLevel254;
+pub use level255::ExtMetadataBlockLevel255;
 pub use level3::ExtMetadataBlockLevel3;
 pub use level4::ExtMetadataBlockLevel4;
 pub use level5::ExtMetadataBlockLevel5;
 pub use level6::ExtMetadataBlockLevel6;
 pub use level8::ExtMetadataBlockLevel8;
 pub use level9::ExtMetadataBlockLevel9;
-pub use level10::ExtMetadataBlockLevel10;
-pub use level11::ExtMetadataBlockLevel11;
-pub use level254::ExtMetadataBlockLevel254;
-pub use level255::ExtMetadataBlockLevel255;
 pub use reserved::ReservedExtMetadataBlock;
 
 use super::{ColorPrimaries, WithExtMetadataBlocks};
@@ -180,7 +180,35 @@ impl ExtMetadataBlock {
         }
     }
 
+    /// PLURX-PATCH 6: the block's payload exactly as it goes on the wire —
+    /// what it writes, then the `ext_dm_alignment_zero_bit`s up to
+    /// `ext_block_length` bytes. The bytes a lossless rewrite must keep.
+    pub fn payload_bytes(&self) -> Result<Vec<u8>> {
+        let length = self.length_bytes();
+        let mut writer = BitstreamIoWriter::with_capacity(length.max(1) as usize);
+        self.write(&mut writer)?;
+        writer.pad((self.length_bits() - self.required_bits()) as u32)?;
+        writer.byte_align()?;
+        let bytes = writer
+            .as_slice()
+            .ok_or_else(|| anyhow::anyhow!("level {} block is not byte aligned", self.level()))?
+            .to_vec();
+        ensure!(
+            bytes.len() as u64 == length,
+            "level {} block wrote {} bytes for a length of {}",
+            self.level(),
+            bytes.len(),
+            length
+        );
+        Ok(bytes)
+    }
+
     pub fn validate_correct_dm_data<T: WithExtMetadataBlocks>(&self) -> Result<()> {
+        // PLURX-PATCH 6: a block kept verbatim belongs to whichever DM data
+        // it was read from.
+        if matches!(self, ExtMetadataBlock::Reserved(_)) {
+            return Ok(());
+        }
         let level = self.level();
 
         ensure!(

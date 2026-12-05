@@ -342,6 +342,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
     SETTINGS_LOADED.clear(); SETTINGS_LOADS.clear();
     DV_SETTINGS_POLL_AT=0;
     CLUSTER_LOADED=false; forgetJoinToken();
+    if(typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   }
   const tab=settingsTab();
   // A same-section reload (Refresh nodes) redraws through the loading shell;
@@ -350,6 +351,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
   // Leaving a section drops any minted join token: it is bearer material, and
   // the operator who switched away is done with it whether or not they said so.
   if(SETTINGS_SHOWN_TAB!==tab) forgetJoinToken();
+  if(SETTINGS_SHOWN_TAB!==tab&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof sharingRetire==="function")sharingRetire();
   if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; }
   SETTINGS_SHOWN_TAB=tab; LIB_DRAWER=null; USER_DRAWER=null; DEVICE_DRAWER=null;

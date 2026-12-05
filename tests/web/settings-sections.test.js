@@ -48,29 +48,450 @@ const QUEUE = [];
 function test(name, run) { QUEUE.push({ name, run }); }
 const TEST_FILTER = process.env.SETTINGS_TEST_FILTER;
 
-test("Cinema generates a named token with only the selected permissions and clears its secret on Done", async () => {
-  const requests=[], input={focus(){},select(){}}, first={focus(){}};
-  const result={hidden:true,querySelector:()=>input};
-  const button={disabled:false}, status={};
-  const form={isConnected:true,parentElement:{querySelector:()=>result},reset(){},
-    querySelector:selector=>selector==="input"?first:selector.startsWith("button")?button:status};
-  result.parentElement={querySelector:()=>form};
-  const scopes=[];
-  class Data {get(){return "  Curator  ";} getAll(){return [...scopes];}}
-  const {generateApiToken,dismissApiToken}=new Function("api","FormData",
-    shippedSource("generateApiToken")+shippedSource("dismissApiToken")+";return {generateApiToken,dismissApiToken};")(
-    async (path,options)=>{requests.push([path,options]);return {key_secret:"test-secret"};},Data);
-  await generateApiToken(form);
-  assert.match(status.textContent,/permission/);
-  assert.equal(requests.length,0);
-  scopes.push("playback:read");
-  await generateApiToken(form);
-  assert.deepEqual(requests,[["/keys",{method:"POST",body:{name:"Curator",scopes:["playback:read"]}}]]);
-  assert.equal(result.hidden,false);
-  assert.equal(input.value,"test-secret");
-  dismissApiToken({closest:()=>result});
-  assert.equal(input.value,"");
-  assert.equal(form.hidden,false);
+// Settings › Integrations › Access tokens. The card's whole source runs
+// against a two-slot stand-in for its mount and a recording `api`, so every
+// assertion is about what the shipped renderer and handlers do.
+const TOK_NOW = Math.floor(Date.now() / 1000), TOK_DAY = 86400;
+function tokenOverview(overrides = {}) {
+  return {
+    now: TOK_NOW, current: "51ce09aa",
+    personal_access_tokens: [
+      { fingerprint: "9c41e07b", user_id: 1, username: "pjunod", is_admin: true, name: "claude-dev-session", created_at: TOK_NOW - 2 * TOK_DAY, last_used_at: TOK_NOW - 180, expires_at: TOK_NOW + 88 * TOK_DAY, expired: false },
+      { fingerprint: "1f3a88d2", user_id: 1, username: "pjunod", is_admin: true, name: "codex apple-tv QA", created_at: TOK_NOW - 4 * TOK_DAY, last_used_at: TOK_NOW - 30 * 3600, expires_at: TOK_NOW + 30 * 3600, expired: false },
+      { fingerprint: "77b0c5e1", user_id: 2, username: "qa-viewer", is_admin: false, name: "perf-report", created_at: TOK_NOW - 22 * TOK_DAY, last_used_at: TOK_NOW - 8 * TOK_DAY, expires_at: null, expired: false },
+      { fingerprint: "e2d94a10", user_id: 1, username: "pjunod", is_admin: true, name: "cluster backup cron", created_at: TOK_NOW - 60 * TOK_DAY, last_used_at: TOK_NOW - 3 * TOK_DAY, expires_at: TOK_NOW - 2 * TOK_DAY, expired: true },
+    ],
+    api_keys: [
+      { id: 7, name: "Curator", scopes: ["scan:trigger", "status:read"], created_at: TOK_NOW - 6 * TOK_DAY, last_used_at: TOK_NOW - 30, disabled: false, expires_at: null },
+      { id: 8, name: "old monarr", scopes: ["scan:trigger"], created_at: TOK_NOW - 120 * TOK_DAY, last_used_at: null, disabled: true, expires_at: null },
+    ],
+    app_connections: [{ id: "c-3", name: "Curator household requests", redirect: "https://curator.lan/api/v1/auth/cinema/callback", generation: 1, people: 4 }],
+    join_tokens: [{ fingerprint: "b83f2c66", raft_id: 5, role: "voter", created_at: (TOK_NOW - 120) * 1000, expires_at: (TOK_NOW + 480) * 1000 }],
+    sign_ins: [
+      { fingerprint: "51ce09aa", user_id: 1, username: "pjunod", is_admin: true, kind: "sign_in", device: "Safari · MacBook Air", created_at: TOK_NOW - 3 * TOK_DAY, last_seen_at: TOK_NOW, expires_at: null, ends_at: TOK_NOW + 90 * TOK_DAY, expired: false, current: true },
+      { fingerprint: "0aa4d3b9", user_id: 3, username: "sam", is_admin: false, kind: "sign_in", device: "Android TV · Hisense U7", created_at: TOK_NOW - 40 * TOK_DAY, last_seen_at: TOK_NOW - TOK_DAY - 3600, expires_at: null, ends_at: TOK_NOW + 89 * TOK_DAY, expired: false, current: false },
+      { fingerprint: "6d18f0c3", user_id: 3, username: "sam", is_admin: false, kind: "jellyfin", device: "Infuse · iPad", created_at: TOK_NOW - 30 * TOK_DAY, last_seen_at: TOK_NOW - 5 * TOK_DAY, expires_at: null, ends_at: TOK_NOW + 85 * TOK_DAY, expired: false, current: false },
+      { fingerprint: "f94b7a25", user_id: 1, username: "pjunod", is_admin: true, kind: "playback_handoff", device: null, created_at: TOK_NOW - 2400, last_seen_at: TOK_NOW - 720, expires_at: TOK_NOW + 5 * 3600 + 20 * 60, ends_at: TOK_NOW + 5 * 3600 + 20 * 60, expired: false, current: false },
+      { fingerprint: "2b6e91d0", user_id: 4, username: "kim", is_admin: false, kind: "sign_in", device: "iPhone", created_at: TOK_NOW - 150 * TOK_DAY, last_seen_at: TOK_NOW - 100 * TOK_DAY, expires_at: null, ends_at: TOK_NOW - 10 * TOK_DAY, expired: true, current: false },
+    ],
+    sign_in_idle_days: 90,
+    ...overrides,
+  };
+}
+function tokenHarness(overview = tokenOverview()) {
+  const start = SHIPPED_UI.indexOf("\nconst TOK_KINDS=");
+  const end = SHIPPED_UI.indexOf("\nasync function openSubtitleProvider(", start);
+  assert.ok(start !== -1 && end !== -1, "the Access tokens card source is where the panels are");
+  const h = { requests: [], toasts: [], copied: [], signOuts: 0, fields: {}, overview, current: true,
+    respond: (path, method) => {
+      if (path === "/access-tokens") return h.overview;
+      throw new Error(`unexpected ${method} ${path}`);
+    } };
+  const slots = { panel: { innerHTML: "" }, body: { innerHTML: "" }, open: { disabled: true } };
+  const mount = { id: "cinema-api-tokens", dataset: { state: "loading" },
+    querySelector: (selector) => ({ "[data-panel-slot]": slots.panel, "[data-tok-body]": slots.body, "[data-generate-open]": slots.open })[selector] || null };
+  const document = { getElementById: (id) => id === "cinema-api-tokens" ? (h.attached ? mount : null) : h.fields[id] || null };
+  h.attached = true; h.mount = mount; h.slots = slots;
+  const api = async (path, options = {}) => {
+    const method = options.method || "GET";
+    h.requests.push(options.body === undefined || options.body === null ? [method, path] : [method, path, options.body]);
+    return h.respond(path, method, options.body);
+  };
+  h.card = new Function("api", "document", "ME", "PAGE_RENDER_GENERATION", "settingsCurrent", "toast", "logout", "esc", "cardHead", "location", "navigator",
+    `${SHIPPED_UI.slice(start, end)}\nreturn {state:()=>ACCESS_TOKENS,accessTokensCard,accessTokensMount,tokClick,tokInput,tokChange};`)(
+    api, document, { id: 1, username: "pjunod", is_admin: true }, 1, () => h.current,
+    (text) => h.toasts.push(text), () => { h.signOuts += 1; }, esc,
+    (title, sub, tools) => `<div class="cardhead"><h2>${title}</h2><p>${sub}</p>${tools || ""}</div>`,
+    { origin: "https://cinema.example" }, { clipboard: { writeText: async (text) => { h.copied.push(text); } } });
+  h.html = () => slots.panel.innerHTML + slots.body.innerHTML;
+  h.writes = () => h.requests.filter(([method]) => method !== "GET");
+  h.field = (id, value, extra = {}) => { h.fields[id] = { id, value, focus() { this.focused = true; }, ...extra }; return h.fields[id]; };
+  // Press a button the card drew: the needle must be in the painted HTML.
+  h.press = (attr, value, { drawn = true } = {}) => {
+    const needle = value === undefined ? `data-${attr}` : `data-${attr}="${value}"`;
+    if (drawn) assert.ok(h.html().includes(needle), `the card shows no ${needle} button`);
+    const key = attr.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    const button = { dataset: { [key]: value === undefined ? "" : value }, disabled: false };
+    h.lastButton = button;
+    return h.card.tokClick({ target: { closest: () => button } });
+  };
+  h.load = async () => { await h.card.accessTokensMount(); return h; };
+  return h;
+}
+const tokRowHtml = (html, id) => {
+  const at = html.indexOf(`data-row="${id}"`);
+  assert.notEqual(at, -1, `row ${id} is listed`);
+  return html.slice(html.lastIndexOf("<tr", at), html.indexOf("</tr>", at));
+};
+
+test("Access tokens lists every kind from one read, counts each and folds sign-ins in All", async () => {
+  const h = tokenHarness();
+  const shell = h.card.accessTokensCard();
+  assert.match(shell, /<section class="card tok-card" id="cinema-api-tokens" data-state="loading"/);
+  assert.match(shell, /data-generate-open disabled>Generate token/);
+  assert.match(shell, /data-panel-slot/);
+  await h.load();
+  assert.deepEqual(h.requests, [["GET", "/access-tokens"]]);
+  assert.equal(h.mount.dataset.state, "ready");
+  assert.equal(h.slots.open.disabled, false, "Generate opens once the list is in");
+  const html = h.html();
+  for (const [kind, label, n] of [["all", "All", 13], ["access", "Personal access tokens", 4], ["key", "API keys", 2], ["app", "App connections", 1], ["join", "Node join tokens", 1], ["signin", "Sign-ins", 5]])
+    assert.ok(html.includes(`data-filter="${kind}" aria-pressed="${kind === "all"}">${label} <span>${n}</span>`), `${label} chip counts ${n}`);
+  assert.match(html, /class="tok-group tok-fold" data-kind="signin"[\s\S]*5 devices signed in across 3 accounts, including this browser\.[\s\S]*data-filter-go="signin">Show them/);
+  assert.doesNotMatch(html, /data-row="signin:/, "sign-ins stay folded to one line in All");
+  // Each kind's group, in order, with its own rows.
+  const groups = [...html.matchAll(/<tr class="tok-group[^"]*" data-kind="(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(groups, ["access", "key", "app", "join", "signin"]);
+  assert.match(tokRowHtml(html, "access:9c41e07b"), /claude-dev-session[\s\S]*pjunod · admin[\s\S]*3 min ago[\s\S]*class="muted" data-label="Expires">in 88 days[\s\S]*data-open="access:9c41e07b">Manage/);
+  assert.match(tokRowHtml(html, "access:1f3a88d2"), /class="tok-warn" data-label="Expires">tomorrow/);
+  assert.match(tokRowHtml(html, "access:77b0c5e1"), /qa-viewer · user[\s\S]*data-label="Expires">Never/);
+  const expired = tokRowHtml(html, "access:e2d94a10");
+  assert.match(expired, /class="tok-row tok-dim"/);
+  assert.match(expired, /<span class="pill warn">expired<\/span>/);
+  assert.match(expired, /data-label="Expires">Expired /);
+  assert.match(expired, /data-remove="access:e2d94a10">Remove/);
+  assert.match(tokRowHtml(html, "key:7"), /Trigger scans · Read scan status[\s\S]*just now[\s\S]*Never/);
+  const disabled = tokRowHtml(html, "key:8");
+  assert.match(disabled, /tok-dim[\s\S]*<span class="pill">disabled<\/span>[\s\S]*Not used yet[\s\S]*data-open="key:8">Manage/);
+  assert.match(tokRowHtml(html, "app:c-3"), /Curator household requests[\s\S]*4 people connected[\s\S]*Never/);
+  assert.match(tokRowHtml(html, "join:b83f2c66"), /Voter · node 5[\s\S]*Join this cluster as a voter[\s\S]*class="tok-warn" data-label="Expires">in 8 min/);
+  assert.match(html, /Sign-ins that go unused for 90 days are signed out · <a href="#\/settings\/users\/sign-ins">change in Users<\/a>/);
+  for (const label of ["Name", "Access", "Last used", "Expires"]) assert.ok(html.includes(`data-label="${label}"`), "phones stack each row by its labels");
+
+  await h.press("filter-go", "signin");
+  const signIns = h.html();
+  assert.match(signIns, /data-filter="signin" aria-pressed="true"/);
+  assert.doesNotMatch(signIns, /data-row="access:/);
+  assert.match(tokRowHtml(signIns, "signin:1:51ce09aa"), /Safari · MacBook Air[\s\S]*<span class="pill ok">this browser<\/span>[\s\S]*90 days after last use[\s\S]*data-signout>Sign out/);
+  assert.doesNotMatch(tokRowHtml(signIns, "signin:1:51ce09aa"), /data-revoke/, "this browser is signed out, never revoked from under itself");
+  assert.match(tokRowHtml(signIns, "signin:3:6d18f0c3"), /Infuse · iPad[\s\S]*<small>Jellyfin compatibility<\/small>[\s\S]*sam · user[\s\S]*data-revoke="signin:3:6d18f0c3">Revoke/);
+  assert.match(tokRowHtml(signIns, "signin:1:f94b7a25"), /Playback handoff[\s\S]*<small>Open in Player<\/small>[\s\S]*pjunod · one file[\s\S]*in 5 h 20 min/);
+  assert.match(tokRowHtml(signIns, "signin:4:2b6e91d0"), /tok-dim[\s\S]*pill warn">expired[\s\S]*Signed out · unused 90 days/);
+  await h.press("signout");
+  assert.equal(h.signOuts, 1, "Sign out is the ordinary sign-out, not a revoke");
+  assert.deepEqual(h.writes(), []);
+
+  await h.press("filter", "all");
+  h.card.tokInput({ target: { dataset: { tokSearch: "" }, value: "sam" } });
+  const found = h.html();
+  assert.doesNotMatch(found, /tok-fold/, "a search unfolds the sign-ins it matches");
+  assert.match(found, /data-row="signin:3:0aa4d3b9"/);
+  assert.doesNotMatch(found, /data-row="access:9c41e07b"/);
+  h.card.tokInput({ target: { dataset: { tokSearch: "" }, value: "b83f2c66" } });
+  assert.match(h.html(), /data-row="join:b83f2c66"/, "a fingerprint finds its token");
+  h.card.tokInput({ target: { dataset: { tokSearch: "" }, value: "zzz" } });
+  assert.match(h.html(), /Nothing matches “zzz”/);
+});
+
+test("Access tokens shows the empty state, and offers join tokens only on a cluster", async () => {
+  const empty = await tokenHarness(tokenOverview({ personal_access_tokens: [], api_keys: [], app_connections: [], join_tokens: null, sign_ins: [] })).load();
+  assert.match(empty.html(), /<div class="tok-empty"><b>No tokens yet\.<\/b><span>Generate one for a development session, a script or another application\.<\/span><\/div>/);
+  assert.doesNotMatch(empty.html(), /tok-filter|tok-table/);
+  await empty.press("generate-open", undefined, { drawn: false });
+  assert.equal(empty.slots.open.disabled, true, "Generate waits while its panel is open");
+  const pick = empty.slots.panel.innerHTML;
+  assert.match(pick, /What kind of token\?/);
+  for (const kind of ["access", "key", "app"]) assert.ok(pick.includes(`data-pick="${kind}"`));
+  assert.doesNotMatch(pick, /data-pick="join"/, "a server that is not a cluster has nothing to join");
+  assert.match(pick, /href="#\/settings\/sharing"[\s\S]*href="#\/settings\/remotes"/);
+  await empty.press("cancel");
+  assert.equal(empty.slots.panel.innerHTML, "");
+  assert.equal(empty.slots.open.disabled, false);
+
+  const one = await tokenHarness(tokenOverview({ personal_access_tokens: [], api_keys: [], app_connections: [], join_tokens: [], sign_ins: [tokenOverview().sign_ins[0]], sign_in_idle_days: null })).load();
+  assert.match(one.html(), /data-row="signin:1:51ce09aa"/, "one sign-in is listed, not folded");
+  assert.match(one.html(), /data-label="Expires">in 90 days/, "with no idle window, the end it reports");
+  assert.match(one.html(), /Sign-ins stay signed in however long they go unused/);
+  await one.press("generate-open", undefined, { drawn: false });
+  assert.match(one.slots.panel.innerHTML, /data-pick="join"/);
+});
+
+test("Access tokens generates each kind with its own request and shows the secret once", async () => {
+  const h = await tokenHarness().load();
+  const responses = {
+    "POST /me/access-tokens": { token: { fingerprint: "3f9a1c7e", user_id: 1, username: "pjunod", is_admin: true, name: "dev", created_at: TOK_NOW, last_used_at: null, expires_at: null, expired: false }, secret: "plt_secret" },
+    "POST /keys": { id: 9, name: "Home Assistant", scopes: ["playback:read"], created_at: TOK_NOW, last_used_at: null, disabled: false, expires_at: TOK_NOW + 30 * TOK_DAY, key_secret: "plx_secret" },
+    "POST /delegation/clients": { client: { id: "c-9", name: "Curator", redirect: "https://curator.lan/api/v1/auth/cinema/callback", generation: 1 }, clientSecret: "client-secret", issuer: "inst-1" },
+    "POST /cluster/learner-join-tokens": { token: "join-secret-learner", raft_id: 6, expires_at: Date.now() + 300000 },
+    "POST /cluster/join-tokens": { token: "join-secret-voter", raft_id: 7, expires_at: Date.now() + 600000 },
+  };
+  let refuse = null;
+  h.respond = (path, method) => {
+    if (path === "/access-tokens") return h.overview;
+    if (refuse) { const error = Object.assign(new Error("password incorrect"), refuse); refuse = null; throw error; }
+    const answer = responses[`${method} ${path}`];
+    if (!answer) throw new Error(`unexpected ${method} ${path}`);
+    return answer;
+  };
+  const open = async (kind) => { await h.press("generate-open", undefined, { drawn: false }); await h.press("pick", kind); };
+
+  // Personal access token: password checked inline, then the secret with its paste-ready lines.
+  await open("access");
+  const form = h.slots.panel.innerHTML;
+  assert.match(form, /<b>New personal access token<\/b>/);
+  assert.match(form, /<option value="90" selected>After 90 days<\/option>/);
+  assert.match(form, /Acts as <b>pjunod · admin<\/b> \(you\)/);
+  const error = h.field("tk-err", undefined, { textContent: "" });
+  h.field("tk-name", "  dev  "); h.field("tk-exp", "never"); const pw = h.field("tk-pw", "");
+  await h.press("generate");
+  assert.equal(error.textContent, "Enter your password to confirm.");
+  assert.deepEqual(h.writes(), []);
+  const warn = h.field("tk-never", undefined, { hidden: true }), date = h.field("tk-exp-date", "", { hidden: true });
+  h.card.tokChange({ target: h.fields["tk-exp"] });
+  assert.equal(warn.hidden, false, "Never is allowed, with its warning");
+  assert.equal(date.hidden, true);
+  pw.value = "wrong"; refuse = { status: 403, code: "password_incorrect" };
+  await h.press("generate");
+  assert.equal(error.textContent, "That password is not right.");
+  assert.equal(pw.value, "", "the wrong password is cleared");
+  assert.equal(h.signOuts, 0, "a wrong password does not sign anyone out");
+  assert.match(h.slots.panel.innerHTML, /data-panel="access"/, "the form stays open to try again");
+  pw.value = "hunter2";
+  const before = h.requests.length;
+  await h.press("generate");
+  assert.deepEqual(h.requests.slice(before), [["POST", "/me/access-tokens", { name: "dev", expires_at: null, password: "hunter2" }], ["GET", "/access-tokens"]]);
+  const secret = h.slots.panel.innerHTML;
+  assert.match(secret, /✓ Personal access token “dev” created/);
+  assert.match(secret, /Copy it now\. Cinema keeps only a fingerprint and cannot show it again\./);
+  assert.match(secret, /<span>Token<\/span><input readonly value="plt_secret"/);
+  assert.ok(secret.includes('value="export PLURX_ADMIN_TOKEN=plt_secret"'));
+  assert.ok(secret.includes("<pre>curl -H &quot;Authorization: Bearer $PLURX_ADMIN_TOKEN&quot; https://cinema.example/api/v1/me</pre>"));
+  assert.ok(secret.includes("umask 077; printf %s &quot;$PLURX_ADMIN_TOKEN&quot; &gt; ~/.plurx-admin-token\nexport PLURX_ADMIN_TOKEN_FILE=~/.plurx-admin-token"));
+  assert.match(secret, /Acts as pjunod · never expires · fingerprint <code>3f9a1c7e<\/code>/);
+  // Copy reads the row's own field.
+  const copyButton = { dataset: { copy: "" }, disabled: false, closest: () => ({ querySelector: () => ({ tagName: "INPUT", value: "plt_secret" }) }) };
+  await h.card.tokClick({ target: { closest: () => copyButton } });
+  assert.deepEqual(h.copied, ["plt_secret"]);
+  await h.press("cancel");
+  assert.equal(h.slots.panel.innerHTML, "");
+  assert.equal(h.card.state().secret, null, "Done forgets the secret");
+
+  // An end date counts from now.
+  await open("access");
+  h.field("tk-name", "dated"); h.field("tk-exp", "30"); h.field("tk-pw", "hunter2");
+  const sent = h.requests.length;
+  await h.press("generate");
+  const body = h.requests[sent][2];
+  assert.ok(Math.abs(body.expires_at - (Math.floor(Date.now() / 1000) + 30 * TOK_DAY)) < 5, "30 days from now");
+  await h.press("cancel");
+
+  // API key: permissions required; an end date follows the create.
+  await open("key");
+  assert.match(h.slots.panel.innerHTML, /<b>New API key<\/b>[\s\S]*id="tk-scope-0" value="scan:trigger" checked[\s\S]*id="tk-scope-2" value="playback:read">/);
+  h.field("tk-kname", "Home Assistant"); h.field("tk-kexp", "30");
+  for (const [i, scope] of ["scan:trigger", "status:read", "playback:read"].entries()) h.field(`tk-scope-${i}`, scope, { checked: false });
+  const keyStart = h.requests.length;
+  await h.press("generate");
+  assert.equal(error.textContent, "Tick at least one permission.");
+  assert.equal(h.requests.length, keyStart);
+  h.fields["tk-scope-2"].checked = true;
+  await h.press("generate");
+  // The key and its end date are one request: never a key without its end.
+  const made = h.requests.slice(keyStart).filter(([method]) => method !== "GET");
+  assert.equal(made.length, 1);
+  const [keyMethod, keyPath, keyBody] = made[0];
+  assert.equal(keyMethod, "POST"); assert.equal(keyPath, "/keys");
+  assert.deepEqual({ name: keyBody.name, scopes: keyBody.scopes }, { name: "Home Assistant", scopes: ["playback:read"] });
+  assert.ok(Math.abs(keyBody.expires_at - (Math.floor(Date.now() / 1000) + 30 * TOK_DAY)) < 5);
+  const keySecret = h.slots.panel.innerHTML;
+  assert.match(keySecret, /✓ API key “Home Assistant” created/);
+  assert.match(keySecret, /<span>API key<\/span><input readonly value="plx_secret"/);
+  assert.ok(keySecret.includes('value="export PLURX_API_KEY=plx_secret"'));
+  assert.ok(keySecret.includes('value="X-Api-Key: plx_secret"'));
+  assert.match(keySecret, /Can <code>playback:read<\/code> · expires [^·]+ · key ID <code>9<\/code>/);
+  await h.press("cancel");
+
+  // App connection: issuer, client ID and client secret to paste.
+  await open("app");
+  assert.match(h.slots.panel.innerHTML, /<b>New app connection<\/b>[\s\S]*\/api\/v1\/auth\/cinema\/callback/);
+  h.field("tk-aname", "Curator"); h.field("tk-redir", "https://curator.lan/api/v1/auth/cinema/callback");
+  const appStart = h.requests.length;
+  await h.press("generate");
+  assert.deepEqual(h.requests[appStart], ["POST", "/delegation/clients", { name: "Curator", redirect: "https://curator.lan/api/v1/auth/cinema/callback" }]);
+  const appSecret = h.slots.panel.innerHTML;
+  assert.match(appSecret, /<span>Issuer<\/span><input readonly value="inst-1"/);
+  assert.match(appSecret, /<span>Client ID<\/span><input readonly value="c-9"/);
+  assert.match(appSecret, /<span>Client secret<\/span><input readonly value="client-secret"/);
+  await h.press("cancel");
+
+  // Node join tokens: the role picks the route, the Cluster page's guidance follows.
+  for (const [role, ttl, path, token] of [["learner", "300", "/cluster/learner-join-tokens", "join-secret-learner"], ["voter", "600", "/cluster/join-tokens", "join-secret-voter"]]) {
+    await open("join");
+    assert.match(h.slots.panel.innerHTML, /<b>New node join token<\/b>[\s\S]*<option value="600" selected>10 minutes/);
+    h.field("tk-role", role); h.field("tk-ttl", ttl);
+    const joinStart = h.requests.length;
+    await h.press("generate");
+    assert.deepEqual(h.requests[joinStart], ["POST", path, { expires_in_seconds: Number(ttl) }]);
+    const joinSecret = h.slots.panel.innerHTML;
+    assert.ok(joinSecret.includes(`<input readonly value="${token}"`));
+    assert.match(joinSecret, /cluster\.join_token_file/);
+    assert.match(joinSecret, new RegExp(`Joins as a ${role}`));
+    await h.press("cancel");
+  }
+});
+
+test("Access tokens revokes only after confirming, through each kind's own route", async () => {
+  const h = await tokenHarness().load();
+  h.respond = (path, method) => method === "GET" ? h.overview : { ok: true };
+  // Your own token can be changed; another account's can only be revoked.
+  await h.press("open", "access:9c41e07b");
+  let drawer = h.html();
+  assert.match(drawer, /<tr class="tok-row setopen" data-kind="access" data-row="access:9c41e07b">/);
+  assert.match(drawer, /<span>Fingerprint<\/span><span><code>9c41e07b<\/code><\/span>[\s\S]*Created<\/span><span>[^<]+ by pjunod/);
+  for (const tool of ["Rename", "Change expiry", "Replace secret", "Revoke"]) assert.ok(drawer.includes(`>${tool}</button>`), tool);
+  assert.doesNotMatch(drawer, /Edit permissions|>Disable</);
+  await h.press("open", "access:77b0c5e1");
+  drawer = h.html();
+  assert.doesNotMatch(drawer, /data-drawer="access:9c41e07b"/, "one drawer at a time");
+  assert.doesNotMatch(drawer, />Rename<|>Change expiry<|>Replace secret</);
+  await h.press("revoke", "access:77b0c5e1");
+  assert.match(h.html(), /role="alertdialog"><b>Revoke “perf-report”\?<\/b><span>Anything using this personal access token stops working on its next request\. This cannot be undone\.<\/span>/);
+  assert.deepEqual(h.writes(), [], "nothing is revoked before the confirmation");
+  await h.press("keep");
+  assert.doesNotMatch(h.html(), /alertdialog/);
+  assert.match(h.html(), /data-drawer="access:77b0c5e1"/, "Keep it leaves the drawer open");
+
+  const routes = [
+    ["access:77b0c5e1", "/users/2/access-tokens/77b0c5e1"],
+    ["access:9c41e07b", "/me/access-tokens/9c41e07b"],
+    ["key:7", "/keys/7"],
+    ["app:c-3", "/delegation/clients/c-3"],
+    ["join:b83f2c66", "/cluster/join-tokens/b83f2c66"],
+  ];
+  for (const [id, path] of routes) {
+    if (h.card.state().open !== id) await h.press("open", id);
+    await h.press("revoke", id);
+    await h.press("confirm-revoke", id);
+    assert.deepEqual(h.writes().at(-1), ["DELETE", path], id);
+  }
+  assert.match(h.toasts.join("|"), /Node join token revoked/);
+  // A sign-in's Revoke goes straight to the confirmation.
+  await h.press("filter", "signin");
+  await h.press("revoke", "signin:3:0aa4d3b9");
+  assert.match(h.html(), /Revoke “Android TV · Hisense U7”\?[\s\S]*Revoke sign-in/);
+  await h.press("keep");
+  assert.doesNotMatch(h.html(), /data-drawer=/, "Keep it closes a sign-in, which has nothing else to manage");
+  await h.press("revoke", "signin:3:0aa4d3b9");
+  await h.press("confirm-revoke", "signin:3:0aa4d3b9");
+  assert.deepEqual(h.writes().at(-1), ["DELETE", "/users/3/devices/0aa4d3b9"]);
+  // An expired token is removed without ceremony: it already works for nobody.
+  await h.press("filter", "all");
+  await h.press("remove", "access:e2d94a10");
+  assert.deepEqual(h.writes().at(-1), ["DELETE", "/me/access-tokens/e2d94a10"]);
+});
+
+test("Access tokens manages names, ends, permissions and secrets in the drawer", async () => {
+  const h = await tokenHarness().load();
+  h.respond = (path, method) => {
+    if (method === "GET") return h.overview;
+    if (path === "/keys/7/replace") return { id: 7, name: "Curator", scopes: ["scan:trigger"], expires_at: null, key_secret: "plx_new" };
+    if (path === "/me/access-tokens/9c41e07b/replace") return { token: { fingerprint: "aa11bb22", user_id: 1, username: "pjunod", name: "claude-dev-session", expires_at: null }, secret: "plt_new" };
+    if (path === "/delegation/clients/c-3/secret") return { client: { id: "c-3", name: "Curator household requests", redirect: "https://curator.lan/x" }, clientSecret: "client-new", issuer: "inst-1" };
+    return { ok: true };
+  };
+  const error = h.field("tk-ed-err", undefined, { textContent: "" });
+  await h.press("open", "access:9c41e07b");
+  await h.press("edit", "rename");
+  assert.match(h.html(), /id="tk-ed-name" value="claude-dev-session"/);
+  h.field("tk-ed-name", "renamed");
+  await h.press("save", "rename");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/me/access-tokens/9c41e07b", { name: "renamed" }]);
+  await h.press("edit", "expiry");
+  assert.match(h.html(), /<select id="tk-ed-exp">[\s\S]*<option value="date" selected>On a date…/);
+  h.field("tk-ed-exp", "never");
+  // Never lasts longer than a dated end: the password is asked for first.
+  const writesBeforeNever = h.writes().length;
+  await h.press("save", "expiry");
+  assert.equal(h.writes().length, writesBeforeNever, "no request without the password");
+  assert.match(h.html(), /id="tk-ed-pw"/);
+  h.field("tk-ed-pw", "hunter2");
+  await h.press("save", "expiry");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/me/access-tokens/9c41e07b", { expires_at: null, password: "hunter2" }]);
+  await h.press("edit", "replace");
+  assert.match(h.html(), /Replace the secret of “claude-dev-session”\?[\s\S]*id="tk-ed-pw"/);
+  h.field("tk-ed-pw", "hunter2");
+  await h.press("save", "replace");
+  assert.deepEqual(h.writes().at(-1), ["POST", "/me/access-tokens/9c41e07b/replace", { password: "hunter2" }]);
+  assert.match(h.slots.panel.innerHTML, /New secret for “claude-dev-session”[\s\S]*value="plt_new"[\s\S]*fingerprint <code>aa11bb22<\/code>/);
+  assert.equal(h.card.state().open, null, "the old fingerprint's drawer closes");
+  await h.press("cancel");
+
+  await h.press("open", "key:7");
+  assert.match(h.html(), /<span>Key ID<\/span><span><code>7<\/code>[\s\S]*<span>Permissions<\/span><span><code>scan:trigger<\/code> <code>status:read<\/code>/);
+  await h.press("toggle", "key:7");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/keys/7", { disabled: true }]);
+  await h.press("edit", "scopes");
+  assert.match(h.html(), /id="tk-ed-scope-0" value="scan:trigger" checked[\s\S]*id="tk-ed-scope-2" value="playback:read">/);
+  for (const [i, scope] of ["scan:trigger", "status:read", "playback:read"].entries()) h.field(`tk-ed-scope-${i}`, scope, { checked: false });
+  await h.press("save", "scopes");
+  assert.equal(error.textContent, "Tick at least one permission.");
+  h.fields["tk-ed-scope-1"].checked = true;
+  await h.press("save", "scopes");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/keys/7", { scopes: ["status:read"] }]);
+  await h.press("edit", "expiry");
+  h.field("tk-ed-exp", "date"); h.field("tk-ed-exp-date", "1999-01-01");
+  const before = h.writes().length;
+  await h.press("save", "expiry");
+  assert.equal(error.textContent, "Pick an end date after today.");
+  assert.equal(h.writes().length, before);
+  await h.press("edit-cancel");
+  await h.press("edit", "replace");
+  await h.press("save", "replace");
+  assert.deepEqual(h.writes().at(-1), ["POST", "/keys/7/replace"]);
+  assert.match(h.slots.panel.innerHTML, /value="plx_new"/);
+  await h.press("cancel");
+
+  await h.press("open", "app:c-3");
+  assert.match(h.html(), /<span>Client<\/span><span><code>c-3<\/code>[\s\S]*<span>In use<\/span><span>4 people connected[\s\S]*<span>Redirect<\/span>/);
+  assert.doesNotMatch(h.html(), /data-edit="expiry"/);
+  await h.press("edit", "rename");
+  h.field("tk-ed-name", "Curator");
+  await h.press("save", "rename");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/delegation/clients/c-3", { name: "Curator" }]);
+  await h.press("edit", "replace");
+  await h.press("save", "replace");
+  assert.deepEqual(h.writes().at(-1), ["POST", "/delegation/clients/c-3/secret"]);
+  assert.match(h.slots.panel.innerHTML, /<span>Client secret<\/span><input readonly value="client-new"/);
+
+  await h.press("open", "join:b83f2c66");
+  assert.doesNotMatch(h.html(), />Rename<|>Replace secret</, "a join token can only be revoked");
+});
+
+test("Access tokens keeps its mount across a repaint and loads only a fresh shell", async () => {
+  const h = await tokenHarness().load();
+  await h.press("generate-open", undefined, { drawn: false });
+  await h.press("pick", "key");
+  await h.press("open", "key:7");
+  const painted = h.html();
+  // A repaint carries this ready node across (SETTINGS_KEPT_MOUNTS); its own
+  // mount call then leaves it as it is.
+  await h.card.accessTokensMount();
+  assert.deepEqual(h.requests, [["GET", "/access-tokens"]], "a kept card is not reloaded");
+  assert.equal(h.html(), painted, "its open panel and drawer survive");
+  // Only a freshly drawn shell starts over, without anything left open.
+  h.mount.dataset.state = "loading";
+  await h.card.accessTokensMount();
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.slots.panel.innerHTML, "");
+  assert.doesNotMatch(h.html(), /data-drawer=/);
+  // A read that lands after the reader left the section paints nothing.
+  h.mount.dataset.state = "loading"; h.current = false; h.slots.body.innerHTML = "stale";
+  await h.card.accessTokensMount();
+  assert.equal(h.slots.body.innerHTML, "stale");
+  assert.equal(h.mount.dataset.state, "loading");
+  // A failed first read says so, with a retry, and is kept until it is used.
+  h.current = true;
+  const failing = tokenHarness();
+  failing.respond = () => { throw new Error("cluster unavailable"); };
+  await failing.load();
+  assert.equal(failing.mount.dataset.state, "error");
+  assert.match(failing.slots.body.innerHTML, /Access tokens are unavailable: cluster unavailable[\s\S]*data-retry/);
+  failing.respond = (path) => failing.overview;
+  await failing.press("retry");
+  assert.equal(failing.mount.dataset.state, "ready");
+  const render = shippedSource("renderSettings");
+  assert.ok(render.indexOf("restoreSettingsMounts(keep)") < render.indexOf('if(tab==="integrations")accessTokensMount();'), "the card fills itself after the kept node is back");
+  assert.match(shippedSource("integrationsPanel"), /\$\{accessTokensCard\(\)\}\$\{traktCardHtml\(trakt\)\}/);
 });
 
 test("media support warning remains prominent for a working encoder with missing required Metal", () => {
@@ -753,7 +1174,7 @@ function developerPanels(){
       // portable backup and fenced restore and reached `developerPanel`
       // without being composed here, so this whole gate died on its name.
       shippedSource("clusterBackupCard"),
-      shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("apiTokenCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
+      shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("accessTokensCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
 
       shippedSource("preparedQualityCard"), shippedSource("dvrCard"),
       // 2026-10-10: the graduated cards are drawn by their own sections.
@@ -1239,7 +1660,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   const tokenKeep=keep.capture("integrations");
   const replacement=make("cinema-api-tokens"); dom={"cinema-api-tokens":replacement};
   keep.restore(tokenKeep);
-  assert.equal(replacement.replaced,tokenCard,"Integrations preserves the one-time token across repaint");
+  assert.equal(replacement.replaced,tokenCard,"Integrations keeps the Access tokens card, its open panel and any one-time secret, across a repaint");
   assert.equal(tokenCard.child.focused,1);
   assert.deepEqual(keep.capture("system").nodes,[],"unowned sections redraw everything, as before");
   const render=shippedSource("renderSettings");

@@ -43,9 +43,11 @@ fn callback(value: &str) -> Result<reqwest::Url, ApiError> {
 }
 pub async fn register(
     AdminUser(_): AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(s): State<AppState>,
     Json(r): Json<Register>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    super::access_tokens::require_interactive(&presented)?;
     callback(&r.redirect)?;
     if r.name.trim().is_empty() || r.name.len() > 100 {
         return Err(ApiError::BadRequest(
@@ -276,7 +278,14 @@ pub fn router() -> axum::Router<AppState> {
     };
     axum::Router::new()
         .route("/clients", get(clients).post(register))
-        .route("/clients/{id}", delete(disconnect))
+        .route(
+            "/clients/{id}",
+            delete(disconnect).patch(super::access_tokens::rename_app_connection),
+        )
+        .route(
+            "/clients/{id}/secret",
+            post(super::access_tokens::replace_app_connection_secret),
+        )
         .route("/info", get(info))
         .route("/consent", post(consent))
         .route("/exchange", post(exchange))

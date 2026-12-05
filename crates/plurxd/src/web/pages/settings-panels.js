@@ -108,6 +108,7 @@ function renderSettings(){
   restoreSettingsMounts(keep);
   revealSettingsAnchor(tab);
   if(tab==="remotes")cinemaRemoteLoadManagement();
+  if(tab==="integrations")accessTokensMount();
   if(tab==="cluster"&&settingsClusterEnabled()) return refreshClusterLogs();
 }
 function settingsPanel(tab,d){
@@ -990,71 +991,574 @@ function metadataPanel(settings,readiness){
 // calendar seam; both are the opposite direction of the Metadata providers,
 // which is why they no longer share a page with them.
 function integrationsPanel(settings,trakt){
-  return `${setHead("Integrations","Other services plurx talks to.")}${apiTokenCard()}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
+  return `${setHead("Integrations","Other services plurx talks to.")}${accessTokensCard()}${traktCardHtml(trakt)}${monarrCardHtml()}${jellyfinCompatibilityCard(settings,SETTINGS_DATA.developerReadiness)}`;
 }
 
-function apiTokenCard(){
-  return `<section class="card" id="cinema-api-tokens">
-    ${cardHead("Cinema API access tokens","Give another application access to the Cinema API.")}
-    <div style="padding:16px">
-      <form onsubmit="event.preventDefault();generateApiToken(this)">
-        <label for="cinema-token-name">Token name</label>
-        <input id="cinema-token-name" name="tokenName" placeholder="e.g. Curator" required autocomplete="off">
-        <fieldset><legend>Permissions</legend>
-          <div><label class="chk"><input type="checkbox" name="scope" value="scan:trigger"> Trigger library scans</label></div>
-          <div><label class="chk"><input type="checkbox" name="scope" value="status:read"> Read status of scans requested by this token</label></div>
-          <div><label class="chk"><input type="checkbox" name="scope" value="playback:read"> Read playback device capabilities</label></div>
-        </fieldset>
-        <button type="submit" class="sm">Generate token</button>
-        <p role="status"></p>
-      </form>
-      <div class="token-result" hidden>
-        <label>API access token · copy it now. Cinema shows it once.
-          <input readonly autocomplete="off" spellcheck="false" onclick="this.select()">
-        </label>
-        <button class="ghost sm" onclick="dismissApiToken(this)">Done</button>
-      </div>
-    </div></section>`;
+// ---- Access tokens -----------------------------------------------------------
+// Every credential that can call the Cinema API on someone's behalf, in one
+// card: personal access tokens, API keys, app connections, node join tokens and
+// sign-ins. The Integrations section keeps this mount across its repaints
+// (SETTINGS_KEPT_MOUNTS), so the section draws only a stable shell; the card
+// fills itself from GET /access-tokens and repaints its own parts from
+// ACCESS_TOKENS. A secret lives in that state only while its panel is open,
+// and a fresh visit to the section starts over without it.
+const TOK_KINDS={
+  access:{label:"Personal access tokens",one:"Personal access token",blurb:"Act as the account that made them, with everything it may do."},
+  key:{label:"API keys",one:"API key",blurb:"For another application. Limited to the permissions ticked."},
+  app:{label:"App connections",one:"App connection",blurb:"Applications that sign people in with their Cinema account."},
+  join:{label:"Node join tokens",one:"Node join token",blurb:"Admit one new node to this cluster. Single use."},
+  signin:{label:"Sign-ins",one:"Sign-in",blurb:"Issued when someone signs in on a device. Listed so they can be revoked."},
+};
+const TOK_ORDER=["access","key","app","join","signin"];
+const TOK_TYPES=[
+  ["access","Personal access token","Acts as you, with everything your account may do: the whole API for an admin. For development sessions, scripts and the <code>plurxd</code> command line."],
+  ["key","API key","For another application such as Curator. It can do only what you tick and can never act as a person."],
+  ["app","App connection","Lets an application sign people in with their Cinema account. Used by Curator household requests."],
+  ["join","Node join token","Admits one new node to this cluster. Works once and lasts minutes."],
+];
+// [scope, row label, permission, what it allows, ticked on a new key]
+const TOK_SCOPES=[
+  ["scan:trigger","Trigger scans","Trigger library scans","tell Cinema a file has landed",true],
+  ["status:read","Read scan status","Read scan status","the progress of any scan request",true],
+  ["playback:read","Read playback devices","Read playback devices","what every account's devices can play",false],
+];
+// Values are days, "date" or "never".
+const TOK_EXPIRY={
+  access:[["1","After 1 day"],["7","After 7 days"],["30","After 30 days"],["90","After 90 days"],["date","On a date…"],["never","Never"]],
+  key:[["never","Never"],["30","After 30 days"],["90","After 90 days"],["365","After 1 year"],["date","On a date…"]],
+};
+const TOK_VIA={jellyfin:"Jellyfin compatibility",playback_handoff:"Open in Player"};
+function tokFresh(){
+  return {data:null,rows:[],filter:"all",query:"",open:null,confirm:null,edit:null,panel:"",secret:null,seq:0};
 }
-
-async function generateApiToken(form){
-  const button=form.querySelector('button[type="submit"]');
-  if(button.disabled)return;
-  const data=new FormData(form);
-  const name=String(data.get("tokenName")||"").trim(),scopes=data.getAll("scope");
-  const status=form.querySelector('[role="status"]');
-  if(!name||!scopes.length){
-    status.textContent=!name?"Enter a token name.":"Select at least one permission.";
+let ACCESS_TOKENS=tokFresh();
+// A just-made secret is bearer material: drop it on the same exits that drop a
+// minted join token (leaving Settings, switching section, a reset), so it
+// lives only while its panel is on screen.
+function forgetAccessTokenSecret(){
+  ACCESS_TOKENS.secret=null;
+  if(ACCESS_TOKENS.panel==="secret") ACCESS_TOKENS.panel="";
+}
+function accessTokensCard(){
+  const generate=`<button class="primary sm" data-generate-open disabled>Generate token</button>`;
+  return `<section class="card tok-card" id="cinema-api-tokens" data-state="loading" onclick="tokClick(event)" oninput="tokInput(event)" onchange="tokChange(event)">${cardHead("Access tokens","Everything that can call the Cinema API on someone's behalf. Secrets are shown once, when they are made; after that only a fingerprint is kept.",generate)}<div data-panel-slot></div><div data-tok-body><div class="empty">Loading access tokens…</div></div></section>`;
+}
+// Called after every Integrations paint. A kept card (ready, or showing its
+// error) is left exactly as it was; only a freshly drawn shell loads.
+function accessTokensMount(){
+  const mount=tokMount();
+  if(!mount||mount.dataset.state!=="loading") return;
+  const seq=ACCESS_TOKENS.seq;
+  ACCESS_TOKENS=tokFresh(); ACCESS_TOKENS.seq=seq;
+  return tokLoad();
+}
+function tokMount(){ return document.getElementById("cinema-api-tokens"); }
+function tokEl(id){ return /** @type {HTMLInputElement|null} */(document.getElementById(id)); }
+async function tokLoad(){
+  const generation=PAGE_RENDER_GENERATION, seq=++ACCESS_TOKENS.seq;
+  try{
+    const data=await api("/access-tokens");
+    if(seq!==ACCESS_TOKENS.seq||!settingsCurrent(generation,"integrations")) return;
+    const mount=tokMount(); if(!mount) return;
+    ACCESS_TOKENS.data=data; ACCESS_TOKENS.rows=tokRows(data);
+    const kinds=new Set(ACCESS_TOKENS.rows.map(r=>r.kind));
+    if(ACCESS_TOKENS.filter!=="all"&&!kinds.has(ACCESS_TOKENS.filter)) ACCESS_TOKENS.filter="all";
+    if(ACCESS_TOKENS.open&&!tokRow(ACCESS_TOKENS.open)){ ACCESS_TOKENS.open=ACCESS_TOKENS.confirm=ACCESS_TOKENS.edit=null; }
+    mount.dataset.state="ready";
+    tokPaintList(); tokPaintPanel();
+  }catch(error){
+    if(error&&error.status===401) return;
+    if(seq!==ACCESS_TOKENS.seq||!settingsCurrent(generation,"integrations")) return;
+    const mount=tokMount(); if(!mount) return;
+    const message=error&&error.message||"request failed";
+    if(ACCESS_TOKENS.data){ toast(`Access tokens could not be refreshed: ${message}`); return; }
+    mount.dataset.state="error";
+    const body=mount.querySelector("[data-tok-body]");
+    if(body) body.innerHTML=`<div class="empty">Access tokens are unavailable: ${esc(message)}<div style="margin-top:12px"><button class="ghost sm" data-retry>Retry</button></div></div>`;
+  }
+}
+// ---- the rows ----------------------------------------------------------------
+function tokDate(at){ return new Date(at*1000).toLocaleDateString("en-GB",{day:"numeric",month:"short",year:"numeric"}); }
+function tokDay(at,now){
+  const same=new Date(at*1000).getFullYear()===new Date(now*1000).getFullYear();
+  return new Date(at*1000).toLocaleDateString("en-GB",same?{day:"numeric",month:"short"}:{day:"numeric",month:"short",year:"numeric"});
+}
+function tokAgo(at,now){
+  if(at==null) return "Not used yet";
+  const s=Math.max(0,now-at);
+  if(s<90) return "just now";
+  if(s<3600) return `${Math.round(s/60)} min ago`;
+  if(s<86400) return `${Math.round(s/3600)} h ago`;
+  if(s<172800) return "yesterday";
+  if(s<30*86400) return `${Math.floor(s/86400)} days ago`;
+  return tokDate(at);
+}
+function tokMade(at,now){ return now-at<86400?tokAgo(at,now):tokDate(at); }
+function tokUntil(at,now){
+  const s=at-now;
+  if(s<3600) return `in ${Math.max(1,Math.round(s/60))} min`;
+  if(s<86400){ const h=Math.floor(s/3600),m=Math.round(s%3600/60); return m?`in ${h} h ${m} min`:`in ${h} h`; }
+  if(s<172800) return "tomorrow";
+  return `in ${Math.round(s/86400)} days`;
+}
+// When a dated credential ends: "Never", "in 41 days", or "Expired 2 Dec".
+function tokEnd(at,now,expired,warnWithin){
+  if(at==null) return {expires:"Never",expiresAt:""};
+  if(expired||at<=now) return {expires:`Expired ${tokDay(at,now)}`,expiresAt:tokDate(at),state:"expired"};
+  return {expires:tokUntil(at,now),expiresAt:tokDate(at),tone:at-now<warnWithin?"warn":""};
+}
+function tokDays(n){ return `${n} day${n===1?"":"s"}`; }
+function tokSignInEnd(s,now,idle){
+  const fixed=s.expires_at!=null, end=s.ends_at??s.expires_at??null;
+  if(s.expired) return {state:"expired",expiresAt:end!=null?tokDate(end):"",
+    expires:fixed?`Expired ${tokDay(end,now)}`:idle?`Signed out · unused ${tokDays(idle)}`:"Signed out"};
+  if(fixed) return {expires:tokUntil(end,now),expiresAt:tokDate(end)};
+  if(idle) return {expires:`${tokDays(idle)} after last use`,expiresAt:""};
+  if(end!=null) return {expires:tokUntil(end,now),expiresAt:tokDate(end)};
+  return {expires:"Never",expiresAt:""};
+}
+const tokRole=admin=>admin?"admin":"user";
+function tokRows(d){
+  const now=d.now, me=ME&&ME.id, idle=d.sign_in_idle_days??null, rows=[];
+  for(const t of d.personal_access_tokens||[]) rows.push({id:`access:${t.fingerprint}`,kind:"access",raw:t,name:t.name,fp:t.fingerprint,
+    access:`${t.username} · ${tokRole(t.is_admin)}`,created:tokMade(t.created_at,now),by:t.username,used:tokAgo(t.last_used_at,now),
+    own:t.user_id===me,...tokEnd(t.expires_at,now,t.expired,172800)});
+  for(const k of d.api_keys||[]){
+    const end=tokEnd(k.expires_at,now,false,172800);
+    rows.push({id:`key:${k.id}`,kind:"key",raw:k,name:k.name,fp:String(k.id),
+      access:(k.scopes||[]).map(s=>(TOK_SCOPES.find(row=>row[0]===s)||[s,s])[1]).join(" · "),scopes:k.scopes||[],
+      created:tokMade(k.created_at,now),used:tokAgo(k.last_used_at,now),...end,state:end.state||(k.disabled?"disabled":undefined)});
+  }
+  for(const c of d.app_connections||[]) rows.push({id:`app:${c.id}`,kind:"app",raw:c,name:c.name,fp:c.id,
+    access:"Sign-in for household requests",redirect:c.redirect,used:`${c.people} ${c.people===1?"person":"people"} connected`,expires:"Never",expiresAt:""});
+  for(const j of d.join_tokens||[]){
+    const made=Math.floor((j.created_at_ms??j.created_at)/1000), ends=Math.floor((j.expires_at_ms??j.expires_at)/1000);
+    const role=j.role==="learner"?"learner":"voter";
+    rows.push({id:`join:${j.fingerprint}`,kind:"join",raw:j,name:`${role==="learner"?"Learner":"Voter"} · node ${j.raft_id}`,fp:j.fingerprint,
+      access:`Join this cluster as a ${role}`,created:tokMade(made,now),used:"Not used yet",...tokEnd(ends,now,false,900)});
+  }
+  for(const s of d.sign_ins||[]){
+    const handoff=s.kind==="playback_handoff";
+    rows.push({id:`signin:${s.user_id}:${s.fingerprint}`,kind:"signin",raw:s,name:handoff?"Playback handoff":s.device||"Unknown device",fp:s.fingerprint,
+      access:`${s.username} · ${handoff?"one file":tokRole(s.is_admin)}`,via:TOK_VIA[s.kind]||"",created:tokMade(s.created_at,now),
+      used:tokAgo(s.last_seen_at,now),here:!!s.current,...tokSignInEnd(s,now,idle)});
+  }
+  return rows;
+}
+function tokRow(id){ return ACCESS_TOKENS.rows.find(r=>r.id===id)||null; }
+// ---- the list ----------------------------------------------------------------
+function tokStatePill(r){
+  return r.state==="expired"?`<span class="pill warn">expired</span>`:r.state==="disabled"?`<span class="pill">disabled</span>`:r.here?`<span class="pill ok">this browser</span>`:"";
+}
+function tokActions(r){
+  const id=esc(r.id);
+  if(r.kind==="signin") return r.here?`<button class="ghost sm" data-signout>Sign out</button>`:`<button class="danger sm" data-revoke="${id}">Revoke</button>`;
+  if(r.state==="expired") return `<button class="ghost sm" data-remove="${id}">Remove</button>`;
+  return `<button class="ghost sm" data-open="${id}">Manage</button>`;
+}
+// What may be changed: everything for your own token, key or connection;
+// another account's personal token can only be revoked.
+function tokCan(r){
+  const mine=r.kind!=="access"||r.own;
+  return {rename:mine&&["access","key","app"].includes(r.kind),expiry:mine&&["access","key"].includes(r.kind),
+    scopes:r.kind==="key",toggle:r.kind==="key",replace:mine&&["access","key","app"].includes(r.kind)};
+}
+function tokScopeBoxes(prefix,ticked){
+  return `<fieldset class="tok-scopes"><legend>Permissions</legend>${TOK_SCOPES.map(([scope,,label,note],i)=>
+    `<label class="chk"><input type="checkbox" id="${prefix}-${i}" value="${scope}"${ticked(scope)?" checked":""}><span>${label}<small><code>${scope}</code> · ${note}</small></span></label>`).join("")}</fieldset>`;
+}
+function tokSel(id,label,options,value,extra){
+  return `<div><label for="${id}">${label}</label><select id="${id}">${options.map(([v,text])=>`<option value="${v}"${v===value?" selected":""}>${esc(text)}</option>`).join("")}</select>${extra||""}</div>`;
+}
+function tokExpirySel(id,label,kind,value,date){
+  return tokSel(id,label,TOK_EXPIRY[kind],value,`<input type="date" id="${id}-date" aria-label="End date" value="${esc(date||"")}"${value==="date"?"":" hidden"}>`);
+}
+function tokTxt(id,label,value,placeholder,wide){
+  return `<div${wide?' class="tok-wide"':""}><label for="${id}">${label}</label><input id="${id}" value="${esc(value||"")}" placeholder="${esc(placeholder||"")}" autocomplete="off"></div>`;
+}
+function tokIsoDate(at){
+  const d=new Date(at*1000);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+function tokEditor(r,edit){
+  const raw=r.raw, foot=label=>`<div class="err" id="tk-ed-err" role="alert"></div><div class="row tok-tools"><button class="primary sm" data-save="${edit}">${label}</button><button class="ghost sm" data-edit-cancel>Cancel</button></div>`;
+  if(edit==="rename") return `<div class="setfields tok-edit">${tokTxt("tk-ed-name","Name",r.name,"",true)}</div>${foot("Save name")}`;
+  if(edit==="expiry"){
+    const at=raw.expires_at;
+    // Making a token last longer is as good as minting it again, so the
+    // server asks for the password then; shortening needs none.
+    const password=r.kind==="access"&&at!=null?`<div><label for="tk-ed-pw">Your password</label><input id="tk-ed-pw" type="password" autocomplete="current-password"><div class="hint">Needed only to make it last longer.</div></div>`:"";
+    return `<div class="setfields tok-edit">${tokExpirySel("tk-ed-exp","Expires",r.kind,at==null?"never":"date",at==null?"":tokIsoDate(at))}${password}</div>${foot("Save expiry")}`;
+  }
+  if(edit==="scopes") return `${tokScopeBoxes("tk-ed-scope",scope=>(r.scopes||[]).includes(scope))}${foot("Save permissions")}`;
+  const noun=TOK_KINDS[r.kind].one.toLowerCase();
+  const password=r.kind==="access"?`<div class="setfields"><div><label for="tk-ed-pw">Your password</label><input id="tk-ed-pw" type="password" autocomplete="current-password"></div></div>`:"";
+  return `<div class="tok-confirm" role="alertdialog"><b>Replace the secret of “${esc(r.name)}”?</b><span>Cinema issues a new secret and the old one stops working on its next request. Update everything that uses this ${noun}.</span>${password}<div class="err" id="tk-ed-err" role="alert"></div><span class="row"><button class="primary sm" data-save="replace">Replace secret</button><button class="ghost sm" data-edit-cancel>Keep it</button></span></div>`;
+}
+function tokDrawer(r,confirm,edit){
+  const facts=[["Type",TOK_KINDS[r.kind].one+(r.via?` · ${esc(r.via)}`:"")],
+    [r.kind==="key"?"Key ID":r.kind==="app"?"Client":"Fingerprint",`<code>${esc(r.fp)}</code>`],
+    r.created?["Created",`${esc(r.created)}${r.by?` by ${esc(r.by)}`:""}`]:null,
+    [r.kind==="app"?"In use":"Last used",esc(r.used)],
+    r.scopes?["Permissions",r.scopes.map(s=>`<code>${esc(s)}</code>`).join(" ")]:r.redirect?["Redirect",`<code>${esc(r.redirect)}</code>`]:["Acts as",esc(r.access)],
+    ["Expires",esc(r.expiresAt&&r.expires!=="Never"?`${r.expiresAt} (${r.expires})`:r.expires)]].filter(Boolean);
+  const kv=`<div class="tok-kv">${facts.map(([k,v])=>`<span>${k}</span><span>${v}</span>`).join("")}</div>`;
+  const noun=TOK_KINDS[r.kind].one.toLowerCase(), id=esc(r.id), can=tokCan(r);
+  const tools=confirm?`<div class="tok-confirm" role="alertdialog"><b>Revoke “${esc(r.name)}”?</b><span>Anything using this ${noun} stops working on its next request. This cannot be undone.</span><div class="err" id="tk-ed-err" role="alert"></div><span class="row"><button class="danger sm" data-confirm-revoke="${id}">Revoke ${noun}</button><button class="ghost sm" data-keep>Keep it</button></span></div>`
+    :edit?tokEditor(r,edit)
+    :`<div class="row tok-tools">${can.rename?`<button class="ghost sm" data-edit="rename">Rename</button>`:""}${can.expiry?`<button class="ghost sm" data-edit="expiry">Change expiry</button>`:""}${can.scopes?`<button class="ghost sm" data-edit="scopes">Edit permissions</button>`:""}${can.toggle?`<button class="ghost sm" data-toggle="${id}">${r.state==="disabled"?"Enable":"Disable"}</button>`:""}${can.replace?`<button class="ghost sm" data-edit="replace" title="Issues a new secret and ends the old one">Replace secret</button>`:""}<button class="danger sm" data-revoke="${id}">Revoke</button></div>`;
+  return `<tr class="setdrawer" data-kind="${r.kind}" data-drawer="${id}"><td colspan="5">${kv}${tools}</td></tr>`;
+}
+function tokRowHtml(r){
+  const s=ACCESS_TOKENS, open=s.open===r.id;
+  return `<tr class="tok-row${open?" setopen":""}${r.state?" tok-dim":""}" data-kind="${r.kind}" data-row="${esc(r.id)}">
+    <td class="tok-name" data-label="Name"><b>${esc(r.name)}</b> ${tokStatePill(r)}${r.via?`<small>${esc(r.via)}</small>`:""}</td>
+    <td data-label="Access">${esc(r.access)}</td>
+    <td class="muted" data-label="Last used">${esc(r.used)}</td>
+    <td class="${r.tone==="warn"?"tok-warn":"muted"}" data-label="Expires">${esc(r.expires)}</td>
+    <td class="rowactions"><div class="row" style="justify-content:flex-end">${tokActions(r)}</div></td></tr>${open?tokDrawer(r,s.confirm===r.id,s.edit):""}`;
+}
+function tokMatches(r,query){
+  if(!query) return true;
+  return [r.name,r.access,r.via,r.fp,r.used,r.expires].some(v=>String(v||"").toLowerCase().includes(query));
+}
+function tokFilterHtml(){
+  const s=ACCESS_TOKENS, rows=s.rows, count=k=>rows.filter(r=>r.kind===k).length;
+  const chip=(k,label,n)=>`<button class="tok-chip${s.filter===k?" on":""}" data-filter="${k}" aria-pressed="${s.filter===k}">${label} <span>${n}</span></button>`;
+  return `<div class="tok-filter" role="group" aria-label="Show">${chip("all","All",rows.length)}${TOK_ORDER.filter(k=>count(k)).map(k=>chip(k,TOK_KINDS[k].label,count(k))).join("")}<input class="tok-search" type="search" data-tok-search value="${esc(s.query)}" placeholder="Find by name, account or fingerprint" aria-label="Find a token"></div>`;
+}
+function tokTableHtml(){
+  const s=ACCESS_TOKENS, active=s.filter, query=s.query.trim().toLowerCase();
+  const body=TOK_ORDER.map(k=>{
+    const list=s.rows.filter(r=>r.kind===k&&(active==="all"||active===k)&&tokMatches(r,query));
+    if(!list.length) return "";
+    if(k==="signin"&&active==="all"&&!query&&list.length>1){
+      const accounts=new Set(list.map(r=>r.raw.user_id)).size, here=list.some(r=>r.here);
+      return `<tr class="tok-group tok-fold" data-kind="${k}"><td colspan="5"><div><b>${TOK_KINDS[k].label}</b><em>${list.length}</em><span>${list.length} devices signed in across ${accounts} account${accounts===1?"":"s"}${here?", including this browser":""}.</span> <button class="ghost sm" data-filter-go="signin">Show them</button></div></td></tr>`;
+    }
+    return `<tr class="tok-group" data-kind="${k}"><td colspan="5"><div><b>${TOK_KINDS[k].label}</b><em>${list.length}</em><span>${TOK_KINDS[k].blurb}</span></div></td></tr>${list.map(tokRowHtml).join("")}`;
+  }).join("")||`<tr><td colspan="5" class="muted">Nothing matches “${esc(s.query.trim())}”.</td></tr>`;
+  const idle=s.data&&s.data.sign_in_idle_days;
+  const foot=`<p class="hint tok-foot">${idle?`Sign-ins that go unused for ${tokDays(idle)} are signed out`:"Sign-ins stay signed in however long they go unused"} · <a href="#/settings/users/sign-ins">change in Users</a>. Access tokens and API keys follow their own expiry.</p>`;
+  return `<table class="tok-table"><thead><tr><th>Name</th><th>Access</th><th>Last used</th><th>Expires</th><th></th></tr></thead><tbody>${body}</tbody></table>${foot}`;
+}
+function tokBodyHtml(){
+  if(!ACCESS_TOKENS.rows.length) return `<div class="tok-empty"><b>No tokens yet.</b><span>Generate one for a development session, a script or another application.</span></div>`;
+  return `<div data-tok-filter>${tokFilterHtml()}</div><div data-tok-table>${tokTableHtml()}</div>`;
+}
+// ---- generating ----------------------------------------------------------------
+function tokPickHtml(){
+  const types=TOK_TYPES.filter(([k])=>k!=="join"||(ACCESS_TOKENS.data&&ACCESS_TOKENS.data.join_tokens!=null));
+  return `<div class="tok-panel" data-panel="pick"><div class="tok-panel-head"><b>What kind of token?</b><button class="ghost sm" data-cancel>Cancel</button></div>
+  <div class="tok-types">${types.map(([k,t,d])=>`<button class="tok-type" data-pick="${k}"><b>${t}</b><span>${d}</span></button>`).join("")}</div>
+  <p class="hint">Sharing invitations are created in <a href="#/settings/sharing">Sharing</a> and remotes are paired in <a href="#/settings/remotes">Remotes &amp; devices</a>; both are pairings between two devices, not tokens you paste somewhere.</p></div>`;
+}
+function tokFormHead(k){
+  return `<div class="tok-panel-head"><b>New ${TOK_TYPES.find(t=>t[0]===k)[1].replace(/^(Personal|App|Node)/,m=>m.toLowerCase())}</b><span class="row"><button class="ghost sm" data-back>Change type</button><button class="ghost sm" data-cancel>Cancel</button></span></div>`;
+}
+function tokFormFoot(label){
+  return `<div class="err" id="tk-err" role="alert"></div><div class="tok-panel-foot"><button class="primary sm" data-generate>${label}</button><span class="muted">The secret is shown once, on the next screen.</span></div>`;
+}
+function tokFormHtml(k){
+  if(k==="access") return `<div class="tok-panel" data-panel="access">${tokFormHead("access")}
+    <div class="setfields">${tokTxt("tk-name","Name","","What it is for")}
+    ${tokExpirySel("tk-exp","Expires","access","90","")}
+    <div><label for="tk-pw">Your password</label><input id="tk-pw" type="password" autocomplete="current-password"></div></div>
+    <p class="hint"><span class="tok-warn" id="tk-never" hidden>A token that never expires works until someone revokes it here. </span>Acts as <b>${esc(ME&&ME.username)} · ${tokRole(ME&&ME.is_admin)}</b> (you) and follows the account: demote or delete the account, or change its password, and the token ends. To make one for another account, sign in as that account.</p>${tokFormFoot("Generate token")}</div>`;
+  if(k==="key") return `<div class="tok-panel" data-panel="key">${tokFormHead("key")}
+    <div class="setfields">${tokTxt("tk-kname","Name","","e.g. Curator")}${tokExpirySel("tk-kexp","Expires","key","never","")}</div>
+    ${tokScopeBoxes("tk-scope",scope=>TOK_SCOPES.find(row=>row[0]===scope)[4])}${tokFormFoot("Generate API key")}</div>`;
+  if(k==="app") return `<div class="tok-panel" data-panel="app">${tokFormHead("app")}
+    <div class="setfields">${tokTxt("tk-aname","Application name","","e.g. Curator household requests")}${tokTxt("tk-redir","Where it returns people after sign-in","","https://…/api/v1/auth/cinema/callback",true)}</div>
+    <p class="hint">Must be an HTTPS address ending in <code>/api/v1/auth/cinema/callback</code>. Cinema gives you a client ID and a client secret to paste into the application.</p>${tokFormFoot("Create connection")}</div>`;
+  return `<div class="tok-panel" data-panel="join">${tokFormHead("join")}
+    <div class="setfields">${tokSel("tk-role","The new node joins as",[["voter","Voter · counts toward the majority"],["learner","Learner · follows without voting"]],"voter")}${tokSel("tk-ttl","Valid for",[["300","5 minutes"],["600","10 minutes"],["1800","30 minutes"],["3600","1 hour"]],"600")}</div>
+    <p class="hint">The new node reads it from its join token file on first start. It works once; until then it is listed below.</p>${tokFormFoot("Generate join token")}</div>`;
+}
+function tokCopyRow(label,value,multi){
+  return `<div class="tok-copy"><span>${label}</span>${multi?`<pre>${esc(value)}</pre>`:`<input readonly value="${esc(value)}" onclick="this.select()" spellcheck="false">`}<button class="ghost sm" data-copy>Copy</button></div>`;
+}
+function tokSecretHtml(s){
+  const ends=at=>at==null?"never expires":`expires ${tokDate(at)}`;
+  const once=`<p class="tok-once">Copy it now. Cinema keeps only a fingerprint and cannot show it again.</p>`;
+  const head=`<div class="tok-panel-head"><b>✓ ${esc(s.title)}</b></div>`;
+  const ways=rows=>`<details class="setdetails" open><summary>Ways to use it</summary><div class="setdetails-body">${rows}</div></details>`;
+  const foot=text=>`<div class="tok-panel-foot"><button class="primary sm" data-cancel>Done</button><span class="muted">${text}</span></div>`;
+  let body="";
+  if(s.kind==="access") body=`${once}${tokCopyRow("Token",s.secret)}${ways(
+    tokCopyRow("In a shell",`export PLURX_ADMIN_TOKEN=${s.secret}`)+
+    tokCopyRow("Check that it works",`curl -H "Authorization: Bearer $PLURX_ADMIN_TOKEN" ${location.origin}/api/v1/me`,true)+
+    tokCopyRow("For the plurxd command line",`umask 077; printf %s "$PLURX_ADMIN_TOKEN" > ~/.plurx-admin-token\nexport PLURX_ADMIN_TOKEN_FILE=~/.plurx-admin-token`,true))}
+    ${foot(`Acts as ${esc(s.username)} · ${ends(s.expiresAt)} · fingerprint <code>${esc(s.fingerprint)}</code>`)}`;
+  else if(s.kind==="key") body=`${once}${tokCopyRow("API key",s.secret)}${ways(
+    tokCopyRow("In a shell",`export PLURX_API_KEY=${s.secret}`)+
+    tokCopyRow("As a request header",`X-Api-Key: ${s.secret}`))}
+    ${foot(`Can ${(s.scopes||[]).map(scope=>`<code>${esc(scope)}</code>`).join(" · ")} · ${ends(s.expiresAt)} · key ID <code>${esc(s.id)}</code>`)}`;
+  else if(s.kind==="app") body=`<p class="tok-once">Copy the client secret now. Cinema keeps only a digest and cannot show it again.</p>${tokCopyRow("Issuer",s.issuer)}${tokCopyRow("Client ID",s.clientId)}${tokCopyRow("Client secret",s.secret)}
+    ${foot(`Returns people to <code>${esc(s.redirect)}</code>`)}`;
+  else{
+    const mins=Math.max(0,Math.round((s.expiresMs-Date.now())/60000)), role=s.role==="learner"?"a non-voting read worker":"a voting member";
+    body=`<p class="tok-once">Copy it now. Cinema keeps only its digest and cannot show it again.</p>${tokCopyRow("Token",s.secret)}
+    <p class="hint">Until it is redeemed or expires it carries the complete authority to join a node to this cluster: treat it like a password, and do not paste it into a chat, an issue, or a shell transcript. It admits exactly one node as ${role}, Raft id ${esc(String(s.raftId))}.</p>
+    <p class="hint">On the new machine — a fresh data directory with no existing plurx database — save this into an owner-only file, point <code>cluster.join_token_file</code> at it, give that node its own reachable <code>cluster.advertise_host</code>, and start plurxd. It joins on its own and deletes the file once it has finished. Full runbook: docs/OPERATIONS.md.</p>
+    ${foot(`Joins as a ${s.role==="learner"?"learner":"voter"} · node ${esc(String(s.raftId))} · expires in about ${mins} min`)}`;
+  }
+  return `<div class="tok-panel tok-secret" data-panel="secret">${head}${body}</div>`;
+}
+function tokPanelHtml(){
+  const p=ACCESS_TOKENS.panel;
+  if(!p) return "";
+  if(p==="pick") return tokPickHtml();
+  if(p==="secret") return ACCESS_TOKENS.secret?tokSecretHtml(ACCESS_TOKENS.secret):"";
+  return tokFormHtml(p);
+}
+// ---- painting --------------------------------------------------------------------
+function tokPaintPanel(){
+  const mount=tokMount(); if(!mount) return;
+  const slot=mount.querySelector("[data-panel-slot]");
+  if(slot) slot.innerHTML=tokPanelHtml();
+  const open=/** @type {HTMLButtonElement|null} */(mount.querySelector("[data-generate-open]"));
+  if(open) open.disabled=!ACCESS_TOKENS.data||!!ACCESS_TOKENS.panel;
+}
+function tokPaintList(){
+  const mount=tokMount(); if(!mount) return;
+  const body=mount.querySelector("[data-tok-body]");
+  if(body) body.innerHTML=tokBodyHtml();
+}
+function tokPaintTable(){
+  const mount=tokMount(); if(!mount) return;
+  const table=mount.querySelector("[data-tok-table]");
+  if(table) table.innerHTML=tokTableHtml(); else tokPaintList();
+}
+function tokError(id,message){ const el=tokEl(id); if(el) el.textContent=message; }
+// "never" → null; a number of days or a picked date → Unix seconds, which the
+// server takes only between a minute from now and ten years out.
+function tokExpiryFrom(selectId){
+  const select=tokEl(selectId), choice=select?select.value:"never";
+  if(choice==="never") return {at:null};
+  const now=Math.floor(Date.now()/1000);
+  let at;
+  if(choice==="date"){
+    const raw=(tokEl(`${selectId}-date`)||{value:""}).value;
+    if(!raw) return {error:"Pick the date it ends."};
+    at=Math.floor(new Date(`${raw}T23:59:59`).getTime()/1000);
+  }else at=now+Number(choice)*86400;
+  if(!(at>=now+60)) return {error:"Pick an end date after today."};
+  if(at>now+3650*86400) return {error:"Pick an end date within ten years, or Never."};
+  return {at};
+}
+function tokTicked(prefix){
+  return TOK_SCOPES.map((row,i)=>tokEl(`${prefix}-${i}`)).filter(box=>box&&box.checked).map(box=>box.value);
+}
+function tokShowSecret(secret){
+  ACCESS_TOKENS.secret=secret; ACCESS_TOKENS.panel="secret";
+  tokPaintPanel();
+  const slot=tokMount()?.querySelector("[data-panel-slot]");
+  if(slot&&slot.scrollIntoView) slot.scrollIntoView({block:"nearest"});
+}
+async function tokGenerate(button){
+  const kind=ACCESS_TOKENS.panel, generation=PAGE_RENDER_GENERATION, value=id=>String((tokEl(id)||{value:""}).value||"").trim();
+  tokError("tk-err","");
+  let request;
+  if(kind==="access"){
+    const name=value("tk-name"), password=(tokEl("tk-pw")||{value:""}).value, end=tokExpiryFrom("tk-exp");
+    if(!name) return tokError("tk-err","Give it a name.");
+    if(end.error) return tokError("tk-err",end.error);
+    if(!password) return tokError("tk-err","Enter your password to confirm.");
+    request=async()=>{
+      const made=await api("/me/access-tokens",{method:"POST",body:{name,expires_at:end.at,password}});
+      return {kind,title:`Personal access token “${made.token.name}” created`,secret:made.secret,fingerprint:made.token.fingerprint,username:made.token.username,expiresAt:made.token.expires_at};
+    };
+  }else if(kind==="key"){
+    const name=value("tk-kname"), scopes=tokTicked("tk-scope"), end=tokExpiryFrom("tk-kexp");
+    if(!name) return tokError("tk-err","Give it a name.");
+    if(!scopes.length) return tokError("tk-err","Tick at least one permission.");
+    if(end.error) return tokError("tk-err",end.error);
+    request=async()=>{
+      // One request: the server writes the key and its end date together,
+      // so a key never exists without the end it was made with.
+      const made=await api("/keys",{method:"POST",body:end.at!=null?{name,scopes,expires_at:end.at}:{name,scopes}});
+      return {kind,title:`API key “${made.name}” created`,secret:made.key_secret,id:made.id,scopes:made.scopes,expiresAt:made.expires_at??null};
+    };
+  }else if(kind==="app"){
+    const name=value("tk-aname"), redirect=value("tk-redir");
+    if(!name) return tokError("tk-err","Give the application a name.");
+    if(!redirect) return tokError("tk-err","Enter the address it returns people to.");
+    request=async()=>{
+      const made=await api("/delegation/clients",{method:"POST",body:{name,redirect}});
+      return {kind,title:`App connection “${made.client.name}” created`,secret:made.clientSecret,clientId:made.client.id,issuer:made.issuer,redirect:made.client.redirect};
+    };
+  }else if(kind==="join"){
+    const role=value("tk-role")==="learner"?"learner":"voter", expires_in_seconds=Number(value("tk-ttl"))||600;
+    request=async()=>{
+      const made=await api(role==="learner"?"/cluster/learner-join-tokens":"/cluster/join-tokens",{method:"POST",body:{expires_in_seconds}});
+      return {kind,title:"Node join token created",secret:made.token,role,raftId:made.raft_id,expiresMs:made.expires_at};
+    };
+  }else return;
+  button.disabled=true;
+  let secret;
+  try{ secret=await request(); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(!settingsCurrent(generation,"integrations")) return;
+    button.disabled=false;
+    if(error&&error.status===403&&error.code==="password_incorrect"){
+      const pw=tokEl("tk-pw"); if(pw){ pw.value=""; pw.focus(); }
+      return tokError("tk-err","That password is not right.");
+    }
+    return tokError("tk-err",error&&error.message||"It could not be generated.");
+  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  tokShowSecret(secret);
+  return tokLoad();
+}
+// ---- managing ----------------------------------------------------------------------
+function tokDeletePath(r){
+  const raw=r.raw, fp=encodeURIComponent(r.fp);
+  if(r.kind==="access") return r.own?`/me/access-tokens/${fp}`:`/users/${raw.user_id}/access-tokens/${fp}`;
+  if(r.kind==="key") return `/keys/${raw.id}`;
+  if(r.kind==="app") return `/delegation/clients/${encodeURIComponent(raw.id)}`;
+  if(r.kind==="join") return `/cluster/join-tokens/${fp}`;
+  return `/users/${raw.user_id}/devices/${fp}`;
+}
+async function tokRevoke(button,id){
+  const r=tokRow(id); if(!r) return;
+  const generation=PAGE_RENDER_GENERATION, removing=r.state==="expired"&&r.kind!=="signin";
+  button.disabled=true;
+  try{ await api(tokDeletePath(r),{method:"DELETE"}); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(!settingsCurrent(generation,"integrations")) return;
+    button.disabled=false;
+    if(tokEl("tk-ed-err")) return tokError("tk-ed-err",error.message||"It could not be revoked.");
+    return toast(error.message||"It could not be removed.");
+  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  toast(`${TOK_KINDS[r.kind].one} ${removing?"removed":"revoked"}`);
+  ACCESS_TOKENS.rows=ACCESS_TOKENS.rows.filter(row=>row.id!==id);
+  if(ACCESS_TOKENS.open===id) ACCESS_TOKENS.open=ACCESS_TOKENS.confirm=ACCESS_TOKENS.edit=null;
+  if(ACCESS_TOKENS.filter!=="all"&&!ACCESS_TOKENS.rows.some(row=>row.kind===ACCESS_TOKENS.filter)) ACCESS_TOKENS.filter="all";
+  tokPaintList();
+  return tokLoad();
+}
+async function tokSave(button,what){
+  const r=tokRow(ACCESS_TOKENS.open); if(!r) return;
+  const generation=PAGE_RENDER_GENERATION, raw=r.raw;
+  const base=r.kind==="access"?`/me/access-tokens/${encodeURIComponent(r.fp)}`:r.kind==="key"?`/keys/${raw.id}`:`/delegation/clients/${encodeURIComponent(raw.id)}`;
+  tokError("tk-ed-err","");
+  let request;
+  if(what==="rename"){
+    const name=String((tokEl("tk-ed-name")||{value:""}).value||"").trim();
+    if(!name) return tokError("tk-ed-err","Give it a name.");
+    request=()=>api(base,{method:"PATCH",body:{name}});
+  }else if(what==="expiry"){
+    const end=tokExpiryFrom("tk-ed-exp");
+    if(end.error) return tokError("tk-ed-err",end.error);
+    const body={expires_at:end.at};
+    if(r.kind==="access"&&raw.expires_at!=null&&(end.at==null||end.at>raw.expires_at)){
+      const password=(tokEl("tk-ed-pw")||{value:""}).value;
+      if(!password) return tokError("tk-ed-err","Enter your password to make it last longer.");
+      body.password=password;
+    }
+    request=()=>api(base,{method:"PATCH",body});
+  }else if(what==="scopes"){
+    const scopes=tokTicked("tk-ed-scope");
+    if(!scopes.length) return tokError("tk-ed-err","Tick at least one permission.");
+    request=()=>api(base,{method:"PATCH",body:{scopes}});
+  }else if(what==="replace"){
+    if(r.kind==="access"){
+      const password=(tokEl("tk-ed-pw")||{value:""}).value;
+      if(!password) return tokError("tk-ed-err","Enter your password to confirm.");
+      request=async()=>{ const made=await api(`${base}/replace`,{method:"POST",body:{password}});
+        return {kind:"access",title:`New secret for “${made.token.name}”`,secret:made.secret,fingerprint:made.token.fingerprint,username:made.token.username,expiresAt:made.token.expires_at}; };
+    }else if(r.kind==="key") request=async()=>{ const made=await api(`${base}/replace`,{method:"POST"});
+      return {kind:"key",title:`New secret for “${made.name}”`,secret:made.key_secret,id:made.id,scopes:made.scopes,expiresAt:made.expires_at??null}; };
+    else request=async()=>{ const made=await api(`${base}/secret`,{method:"POST"});
+      return {kind:"app",title:`New secret for “${made.client.name}”`,secret:made.clientSecret,clientId:made.client.id,issuer:made.issuer,redirect:made.client.redirect}; };
+  }else return;
+  button.disabled=true;
+  let result;
+  try{ result=await request(); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(!settingsCurrent(generation,"integrations")) return;
+    button.disabled=false;
+    if(error&&error.status===403&&error.code==="password_incorrect"){
+      const pw=tokEl("tk-ed-pw"); if(pw){ pw.value=""; pw.focus(); }
+      return tokError("tk-ed-err","That password is not right.");
+    }
+    return tokError("tk-ed-err",error&&error.message||"It could not be saved.");
+  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  ACCESS_TOKENS.edit=null;
+  if(what==="replace"){
+    ACCESS_TOKENS.open=null;
+    tokPaintTable();
+    tokShowSecret(result);
+  }else{
+    toast("Saved");
+    tokPaintTable();
+  }
+  return tokLoad();
+}
+async function tokToggleKey(button,id){
+  const r=tokRow(id); if(!r) return;
+  const generation=PAGE_RENDER_GENERATION;
+  button.disabled=true;
+  try{ await api(`/keys/${r.raw.id}`,{method:"PATCH",body:{disabled:!r.raw.disabled}}); }
+  catch(error){
+    if(error&&error.status===401) return;
+    if(settingsCurrent(generation,"integrations")){ button.disabled=false; toast(error.message||"It could not be changed."); }
     return;
   }
-  button.disabled=true;
-  status.textContent="Generating token…";
-  try{
-    const created=await api("/keys",{method:"POST",body:{name,scopes}});
-    if(!form.isConnected)return;
-    const result=form.parentElement.querySelector(".token-result");
-    const input=result.querySelector("input");
-    input.value=created.key_secret;
-    status.textContent="";
-    form.reset();
-    form.hidden=true;
-    result.hidden=false;
-    input.focus();
-    input.select();
-  }catch(error){
-    status.textContent=error.message||"Could not generate token.";
-  }finally{
-    button.disabled=false;
-  }
+  if(!settingsCurrent(generation,"integrations")) return;
+  toast(r.raw.disabled?"API key enabled":"API key disabled");
+  return tokLoad();
 }
-
-function dismissApiToken(button){
-  const result=button.closest(".token-result");
-  result.querySelector("input").value="";
-  result.hidden=true;
-  const form=result.parentElement.querySelector("form");
-  form.hidden=false;
-  form.querySelector("input").focus();
+async function tokCopy(button){
+  const box=button.closest(".tok-copy"), field=/** @type {HTMLInputElement|null} */(box&&box.querySelector("input,pre"));
+  if(!field) return;
+  const text=field.tagName==="PRE"?field.textContent:field.value;
+  try{ await navigator.clipboard.writeText(text); toast("Copied"); }
+  catch(e){ toast("This browser won't copy over plain HTTP — select the text to copy it"); }
+}
+// ---- events: one delegated handler per kind on the card ---------------------------
+function tokClick(event){
+  const t=event.target&&event.target.closest?event.target.closest("button"):null;
+  if(!t||t.disabled) return;
+  const d=t.dataset, s=ACCESS_TOKENS;
+  const closeDrawer=()=>{ s.open=s.confirm=s.edit=null; };
+  if(d.filter||d.filterGo){ s.filter=d.filter||d.filterGo; closeDrawer(); return tokPaintList(); }
+  if("generateOpen" in d){ s.panel="pick"; s.secret=null; return tokPaintPanel(); }
+  if(d.pick){ s.panel=d.pick; tokPaintPanel(); const first=tokEl({access:"tk-name",key:"tk-kname",app:"tk-aname",join:"tk-role"}[d.pick]); if(first&&first.focus) first.focus(); return; }
+  if("back" in d){ s.panel="pick"; return tokPaintPanel(); }
+  if("cancel" in d){ s.panel=""; s.secret=null; return tokPaintPanel(); }
+  if("generate" in d) return tokGenerate(t);
+  if("copy" in d) return tokCopy(t);
+  if(d.open){ const same=s.open===d.open; closeDrawer(); if(!same) s.open=d.open; return tokPaintTable(); }
+  if(d.revoke){ s.open=d.revoke; s.confirm=d.revoke; s.edit=null; return tokPaintTable(); }
+  if("keep" in d){ const r=tokRow(s.open); s.confirm=null; if(r&&r.kind==="signin") s.open=null; return tokPaintTable(); }
+  if(d.confirmRevoke) return tokRevoke(t,d.confirmRevoke);
+  if(d.remove) return tokRevoke(t,d.remove);
+  if(d.edit){ s.edit=d.edit; s.confirm=null; return tokPaintTable(); }
+  if("editCancel" in d){ s.edit=null; return tokPaintTable(); }
+  if(d.save) return tokSave(t,d.save);
+  if(d.toggle) return tokToggleKey(t,d.toggle);
+  if("signout" in d) return logout();
+  if("retry" in d){ const mount=tokMount(); if(mount) mount.dataset.state="loading"; return accessTokensMount(); }
+}
+function tokInput(event){
+  const t=event.target;
+  if(!t||!t.dataset||!("tokSearch" in t.dataset)) return;
+  ACCESS_TOKENS.query=t.value; ACCESS_TOKENS.open=ACCESS_TOKENS.confirm=ACCESS_TOKENS.edit=null;
+  tokPaintTable();
+}
+// An expiry select reveals its date field; Never adds the warning on a token.
+function tokChange(event){
+  const t=event.target;
+  if(!t||!t.id||!["tk-exp","tk-kexp","tk-ed-exp"].includes(t.id)) return;
+  const date=tokEl(`${t.id}-date`); if(date) date.hidden=t.value!=="date";
+  const warn=t.id==="tk-exp"?tokEl("tk-never"):null; if(warn) warn.hidden=t.value!=="never";
 }
 
 async function openSubtitleProvider(button){

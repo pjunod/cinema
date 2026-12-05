@@ -41,9 +41,12 @@ pub struct LeaveRequest {
 
 pub async fn issue_join_token(
     _admin: AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(request): Json<IssueJoinTokenRequest>,
 ) -> Result<Json<IssuedJoinToken>, ApiError> {
+    // Admitting a node is minting a credential: a person does it.
+    super::access_tokens::require_interactive(&presented)?;
     let seconds = request.expires_in_seconds.unwrap_or(600).clamp(60, 3_600);
     state
         .cluster
@@ -56,9 +59,12 @@ pub async fn issue_join_token(
 
 pub async fn issue_learner_join_token(
     _admin: AdminUser,
+    super::extract::RawToken(presented): super::extract::RawToken,
     State(state): State<AppState>,
     Json(request): Json<IssueJoinTokenRequest>,
 ) -> Result<Json<IssuedJoinToken>, ApiError> {
+    // Admitting a node is minting a credential: a person does it.
+    super::access_tokens::require_interactive(&presented)?;
     let seconds = request.expires_in_seconds.unwrap_or(600).clamp(60, 3_600);
     state
         .cluster

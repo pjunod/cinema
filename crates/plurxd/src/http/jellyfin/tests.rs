@@ -1344,6 +1344,8 @@ fn android_direct_url(f: &PlaybackFixture, item: &str, tag: &str) -> String {
 }
 #[tokio::test]
 async fn jellyfin_scoped_media_link_serves_one_title_without_login_and_ends_with_stop_or_logout() {
+    let refusals = std::sync::Arc::new(crate::logbuf::LogBuffer::new(256));
+    let _capture = crate::logbuf::capture_for_test(&refusals);
     let f = playback_fixture().await;
     let negotiation = negotiate(&f).await;
     let play = negotiation["PlaySessionId"].as_str().expect("play");
@@ -1417,7 +1419,19 @@ async fn jellyfin_scoped_media_link_serves_one_title_without_login_and_ends_with
             .parse()
             .expect("metadata"),
     );
-    assert_eq!(status_of(&f, metadata).await.0, StatusCode::OK);
+    let (status, body) = status_of(&f, metadata).await;
+    let stages: Vec<String> = refusals
+        .tail("WARN", 64)
+        .into_iter()
+        .filter(|entry| entry.target == "plurxd::transcode")
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "body {:?}; refusals {stages:#?}",
+        String::from_utf8_lossy(&body)
+    );
     // The link names one title: another item path or a guessed tag refuse.
     let other = WireId::random().to_hex();
     assert_eq!(
