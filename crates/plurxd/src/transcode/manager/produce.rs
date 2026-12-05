@@ -825,6 +825,13 @@ impl TranscodeManager {
             .map(|bytes| bytes.min(settings.output_budget_bytes))
             .filter(|bytes| *bytes > 0)
             .ok_or("copy preparation allocation cap unavailable")?;
+        // A copy keeps the source's bitstream, so it is at least the source's
+        // size. One larger than the whole retained-output budget can never be
+        // published; queuing it (its claim clamped to the budget) only left an
+        // unclaimable job behind for every playback of every such title.
+        if !u64::try_from(file.size).is_ok_and(|size| size <= settings.output_budget_bytes) {
+            return Ok(None);
+        }
         let intent = CopyOutputIntent {
             target_node_id: node.to_owned(),
             audio_index: request.audio_index,
