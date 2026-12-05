@@ -19661,6 +19661,41 @@ async fn settled_deliveries(app: &Router, token: &str, want: usize) -> Vec<Value
     page["deliveries"].as_array().cloned().unwrap_or_default()
 }
 
+/// One ranged direct-play request must be a 206. The body of a 206 is left
+/// unread, as a seeking player abandons it; anything else fails with its body
+/// and every local-direct refusal the server logged, so a CI failure names
+/// the refusing step instead of a bare status.
+async fn assert_direct_range_served(
+    app: &Router,
+    uri: &str,
+    from: u64,
+    to: u64,
+    refusals: &crate::logbuf::LogBuffer,
+) {
+    let response = app.clone().oneshot(ranged(uri, from, to)).await.expect("r");
+    let status = response.status();
+    if status == StatusCode::PARTIAL_CONTENT {
+        return;
+    }
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map(|body| String::from_utf8_lossy(&body.to_bytes()).into_owned())
+        .unwrap_or_else(|error| format!("<unreadable body: {error}>"));
+    let stages: Vec<String> = refusals
+        .tail("WARN", 64)
+        .into_iter()
+        .filter(|entry| entry.target == "plurxd::transcode")
+        .map(|entry| entry.message)
+        .collect();
+    assert_eq!(
+        status,
+        StatusCode::PARTIAL_CONTENT,
+        "bytes={from}-{to}: body {body:?}; refusals {stages:#?}"
+    );
+}
+
 fn ranged(uri: &str, from: u64, to: u64) -> Request<Body> {
     Request::builder()
         .uri(uri)
@@ -19832,19 +19867,17 @@ async fn a_direct_play_get_credits_exactly_its_body_to_delivered_bytes() {
 /// the player rather than the request.
 #[tokio::test]
 async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
+    // A refused range names the step that refused it (a warn under
+    // `plurxd::transcode`); keep those lines for the assertion message.
+    let refusals = Arc::new(crate::logbuf::LogBuffer::new(256));
+    let _capture = crate::logbuf::capture_for_test(&refusals);
     let (app, state, _runtime) = test_state_with_runtime().await;
     let admin = setup_admin(&app).await;
     let s = seed_content(&state).await;
 
     let uri = format!("/api/v1/files/{}/direct?token={admin}", s.file);
     for from in 0..12u64 {
-        let status = app
-            .clone()
-            .oneshot(ranged(&uri, from, from + 1))
-            .await
-            .expect("r")
-            .status();
-        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_direct_range_served(&app, &uri, from, from + 1, &refusals).await;
     }
 
     let began = std::time::Instant::now();
@@ -19897,13 +19930,7 @@ async fn a_direct_play_is_one_viewer_however_many_ranges_it_takes() {
 
     // The progress beacon alone keeps a paused player listed — it has
     // buffered the rest of the film and will not fetch another byte.
-    let status = app
-        .clone()
-        .oneshot(ranged(&uri, 0, 1))
-        .await
-        .expect("r")
-        .status();
-    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_direct_range_served(&app, &uri, 0, 1, &refusals).await;
     assert_eq!(settled_deliveries(&app, &admin, 1).await.len(), 1);
     state
         .direct_plays

@@ -1198,6 +1198,9 @@ pub(super) struct Session {
     /// marker beacon and to settle a seek whose transient state was coalesced.
     /// Replays never replace it or emit a second outcome.
     pub(super) control_observed_at: Option<Instant>,
+    /// The peer whose remote START created this session, set once by that
+    /// START (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
+    pub(super) placed_by: std::sync::OnceLock<String>,
     pub(super) last_control_snapshot: Option<crate::playback_control::PlaybackDemandSnapshot>,
     /// Exact terminal acknowledgement retained after a client `demand=end`
     /// tombstones the attachment. Other lifecycle causes never populate it.

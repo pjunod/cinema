@@ -41,17 +41,16 @@ for archive in ffmpeg-source.tar.gz dovi-source.tar.gz libplacebo-source.tar.gz 
     cp "$deps/sources/$archive" "$out/sources/$archive"
 done
 cp "$deps/include/libdovi/rpu_parser.h" "$out/sources/rpu_parser.h"
-cp "$deps/sources/dovi_tool-83e1fdad6dcd5995556235946e7c5c0f9010d5a1/Cargo.lock" "$out/sources/resolved-Cargo.lock"
+cp "$source_dir/dovi_tool.Cargo.lock" "$out/sources/resolved-Cargo.lock"
 cp -R "$deps/ffmpeg/lib" "$out/sources/ffmpeg-static-libraries"
 cp "$source_dir"/*.c "$source_dir"/*.h "$source_dir"/*.sh "$source_dir"/bundle-manifest.py "$out/sources/"
 cp "$source_dir"/*.patch "$out/sources/"
 cp "$source_dir/build-requirements.txt" "$out/sources/build-requirements.txt"
-inputs=${PLURX_DV_BUILD_INPUTS:-"$source_dir/../dv_quality/backends"}
-mkdir -p "$out/sources/build-inputs/parsed-rpu" "$out/sources/build-inputs/libplacebo"
-cp "$inputs/parsed-rpu/fetch_parser.py" "$inputs/parsed-rpu/resolved-Cargo.lock" "$out/sources/build-inputs/parsed-rpu/"
+mkdir -p "$out/sources/build-inputs/dovi" "$out/sources/build-inputs/libplacebo"
+cp "$source_dir/prepare-dovi-source.sh" "$source_dir/dovi_tool.Cargo.lock" "$out/sources/build-inputs/dovi/"
 cp "$source_dir/fetch_renderer_sources.py" "$out/sources/build-inputs/libplacebo/"
 cp -R "$deps/licenses/rust-crates" "$out/licenses/"
-for component in "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa" "dovi_tool-83e1fdad6dcd5995556235946e7c5c0f9010d5a1" "libplacebo-v7.387.0" "Vulkan-Headers-74d8a6cb930c68ef617b202c3ff3c59d919e086b"; do
+for component in "FFmpeg-bf1b838f2ab88b4f8fd83443325c782ea0e0f7fa" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2" "dovi_tool-d1abe0e27ff2c7ab3339614d06db9f8a058af6b2/dolby_vision" "bitvec_helpers" "libplacebo-v7.387.0" "Vulkan-Headers-74d8a6cb930c68ef617b202c3ff3c59d919e086b"; do
     mkdir -p "$out/licenses/$component"
     find "$deps/sources/$component" -maxdepth 1 -type f \
         \( -iname 'license*' -o -iname 'copying*' \) -exec cp {} "$out/licenses/$component/" \;

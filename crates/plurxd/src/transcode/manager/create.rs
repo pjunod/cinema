@@ -8,6 +8,8 @@ struct PreparedEncodingAdmission<'a> {
     #[cfg(target_os = "linux")]
     hdr10_picture_constraints: Option<RollingHdr10PictureConstraints>,
     #[cfg(target_os = "linux")]
+    incumbent_hevc_level_idc: Option<u8>,
+    #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
     #[cfg(target_os = "linux")]
     original_cutoff: Option<(
@@ -549,14 +551,17 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, crate::vodserve::RetainedOutputCapture::New),
+            None,
             plan,
         )
         .await
     }
 
     /// Start a provisional make-before-break worker only from spare capacity.
+    /// `placed_by` is the authenticated peer whose remote START this is;
     /// `plan` is the owner's plan at the ingress's binding (D3b,
     /// `start_plan::owner_plan`).
+    #[allow(clippy::too_many_arguments)] // the start's identity, budget, origin and plan
     pub(crate) async fn create_cluster_session_for_receiver(
         &self,
         request: (&SessionRequest, Option<u8>, Option<&RetainedOutputFacts>),
@@ -564,6 +569,7 @@ impl TranscodeManager {
         user_name: &str,
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let capture = if request.1 == Some(1) {
@@ -583,6 +589,7 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, capture),
+            placed_by,
             plan,
         )
         .await
@@ -611,6 +618,7 @@ impl TranscodeManager {
                 crate::vodserve::RetainedOutputCapture::New,
             ),
             None,
+            None,
         )
         .await
     }
@@ -624,6 +632,7 @@ impl TranscodeManager {
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
         priority: (Priority, crate::vodserve::RetainedOutputCapture),
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let serving_admission = ClusterServingAdmission {
@@ -658,6 +667,24 @@ impl TranscodeManager {
                 plan,
             )
             .await?;
+        // Only the START that created the worker names who placed it; a
+        // replayed START returns the existing session and changes nothing.
+        if let (true, Some(node_id)) = (creation.created, placed_by) {
+            let rolling = self
+                .sessions
+                .lock()
+                .await
+                .get(&creation.info.session_id)
+                .map(|session| session.placed_by.set(node_id.to_owned()))
+                .is_some();
+            // A remote START the VOD presentation serves lives in the VOD
+            // registry, not the rolling map.
+            if !rolling {
+                self.vod
+                    .mark_placed_by(&creation.info.session_id, node_id)
+                    .await;
+            }
+        }
         replacement.publish_fenceable(&creation.info.session_id);
         Ok(ClusterSessionStart {
             info: creation.info,
@@ -3149,6 +3176,13 @@ impl TranscodeManager {
             } else {
                 None
             };
+            // Native Profile 8.1 keeps the decoder envelope already opened by
+            // the viewer. Qualify both new and retained roots against it.
+            let incumbent_hevc_level_idc = if profile81 && source.is_none() {
+                self.committed_native_fel_hevc_level(session_id).await
+            } else {
+                hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc)
+            };
             let caps = original
                 .canonical_caps
                 .as_ref()
@@ -3309,7 +3343,7 @@ impl TranscodeManager {
                             root.encoding.plan.enhancement_rate_envelope().filter(|envelope|envelope.provenance()==plurx_core::transcode::EnhancementRateProvenance::HeldVideoStream)
                                 .map(|envelope|u64::from(envelope.target_kbps())*1000),
                             original,
-                            None,
+                            incumbent_hevc_level_idc,
                         )?;
                         if destination == DvDestination::Profile81 {
                             self.reconstruction_qualified(
@@ -3355,6 +3389,7 @@ impl TranscodeManager {
                             Some(PreparedEncodingAdmission {
                                 permit: &mut credit,
                                 hdr10_picture_constraints,
+                                incumbent_hevc_level_idc,
                                 deadline,
                                 original_cutoff: continuous,
                             }),
@@ -3768,6 +3803,10 @@ impl TranscodeManager {
         let hdr10_picture_constraints = prepared_admission
             .as_ref()
             .and_then(|admission| admission.hdr10_picture_constraints);
+        #[cfg(target_os = "linux")]
+        let incumbent_hevc_level_idc = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.incumbent_hevc_level_idc);
         #[cfg(target_os = "linux")]
         let hdr10_pictures_only = hdr10_picture_constraints.is_some();
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
@@ -4619,7 +4658,7 @@ impl TranscodeManager {
                             &budget_options, retained.0.options().input_has_audio || hdr10_pictures_only,
                             crate::ffmpeg::has_dovi_rpu().await, destination,
                             plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask,
-                            hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc))?;
+                            incumbent_hevc_level_idc)?;
                         processed_options.video_bitrate_kbps = envelope.target_kbps();
                         Some(envelope)
                     } else { None };

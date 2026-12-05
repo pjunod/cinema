@@ -1810,6 +1810,15 @@ impl TranscodeManager {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) async fn committed_native_fel_hevc_level(&self, session_id: &str) -> Option<u8> {
+        let sessions = self.sessions.lock().await;
+        let split = sessions.get(session_id)?.native_split.as_ref()?;
+        split
+            .committed_video_format()
+            .map(|format| format.hevc_level_idc())
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn rolling_supports_hdr10_picture_upgrade(&self, session_id: &str) -> bool {
         self.rolling_hdr10_picture_constraints(session_id)
             .await
@@ -2028,17 +2037,10 @@ impl TranscodeManager {
                 .map(|pair| pair[0]);
             let continuation = last_committed.and_then(|index| index.checked_add(1));
             if let Some(next) = continuation {
-                target = if hdr10 {
-                    // The exact next HDR10 segment can render privately as
-                    // soon as its own ordinary picture is sealed. The return
-                    // boundary remains a separate prepublication proof.
-                    pending.iter().find(|(index, _)| *index == next).copied()
-                } else {
-                    pending
-                        .windows(2)
-                        .find(|pair| pair[0].0 == next && next.checked_add(1) == Some(pair[1].0))
-                        .map(|pair| pair[0])
-                };
+                // A contiguous segment can render privately as soon as its
+                // ordinary pictures are sealed. Its return boundary still
+                // needs a separate proof before publication.
+                target = pending.iter().find(|(index, _)| *index == next).copied();
             }
             let Some((index, entry)) = target else {
                 tokio::select! {
@@ -2117,7 +2119,7 @@ impl TranscodeManager {
                     first_source_frame,
                     entry.samples,
                     encoding.grid,
-                    hdr10.then_some(first_sequence),
+                    Some(first_sequence),
                 )?;
                 let render_cancel = cancellation.child_token();
                 let render = runtime.render_native_fel_windows(
@@ -2130,11 +2132,12 @@ impl TranscodeManager {
                     &root.permit,
                     &render_cancel,
                     Some(plan),
+                    true,
                 );
-                let (windows, _) = if hdr10 && continuation == Some(index) && !return_ready() {
+                let (windows, _) = if continuation == Some(index) && !return_ready() {
                     tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
-                        attempt, index, frontier,
-                        "native HDR10 splice is rendering before its return is staged");
+                        attempt, index, frontier, hdr10,
+                        "native FEL splice is rendering before its return is staged");
                     let return_after_staging = async {
                         loop {
                             let changed = split.changed.notified();
@@ -2170,7 +2173,7 @@ impl TranscodeManager {
                                 || session.control.current_producer_attempt() != attempt
                                 || split.active_ids().is_none()
                             {
-                                break "native splice lost the unpublished HDR10 target";
+                                break "native splice lost the unpublished target";
                             }
                             tokio::select! {
                                 () = cancellation.cancelled() => break "native splice render cancelled",

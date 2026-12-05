@@ -993,6 +993,8 @@ pub struct VodDeliveryInfo {
     pub delivered_bytes: i64,
     pub delivered_bps: Option<i64>,
     pub delivered_idle_ms: i64,
+    /// The peer whose remote START created this session, if any.
+    pub placed_by_node_id: Option<String>,
 }
 
 /// What [`VodServe::try_create`] answers when the VOD presentation can serve

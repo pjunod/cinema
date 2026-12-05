@@ -562,4 +562,97 @@ mod tests {
         assert_eq!(fragment.bytes, before);
         assert_eq!(odd.report().rpus, 0);
     }
+
+    // ---- extension blocks plurx has no reading for (E-BEBBDADCCA) ----
+
+    use plurx_core::testfixtures::{assert_dv_blocks_kept, synthetic_dv_vector, BlockKeeping};
+
+    fn reassembled(init: &Init, fragments: &[Fragment]) -> Vec<u8> {
+        let mut bytes = init.bytes.to_vec();
+        for fragment in fragments {
+            bytes.extend_from_slice(&fragment.bytes);
+        }
+        bytes
+    }
+
+    /// The Profile 7 FEL → 8.1 conversion keeps every block it has no
+    /// reading for — the SYNTHETIC vector's L15, L18, extended L11 and level
+    /// 200 — byte for byte, in every converted sample. Upstream libdovi
+    /// refused such an RPU outright, which failed the converting session.
+    #[test]
+    fn profile_81_conversion_keeps_unread_extension_blocks() {
+        let source = synthetic_dv_vector("p7-fel");
+        let (init, fragments) = read(&source);
+        let mut converter = Converter::for_init(&init).expect("a describable init");
+        let converted: Vec<Fragment> = fragments
+            .iter()
+            .map(|f| {
+                let mut f = f.clone();
+                assert!(converter.convert(&mut f).expect("converts"));
+                f
+            })
+            .collect();
+        assert_eq!(converter.report().source_profile, Some(7));
+        let frames = assert_dv_blocks_kept(
+            "P7 FEL → 8.1 conversion",
+            &source,
+            &reassembled(&init, &converted),
+            Some(0),
+            BlockKeeping::Unread,
+        );
+        assert_eq!(
+            u64::try_from(frames).expect("small"),
+            converter.report().rpus
+        );
+    }
+
+    /// The F+ refit writes its curves into the converted RPU and leaves the
+    /// unread blocks exactly as the plain conversion does.
+    #[test]
+    fn f_plus_refit_keeps_unread_extension_blocks() {
+        let source = synthetic_dv_vector("p7-fel");
+        let (init, fragments) = read(&source);
+        let mut times: Vec<i64> = fragments
+            .iter()
+            .flat_map(|f| sample_rpus(f, &init))
+            .map(|(t, _)| ORIGIN + i64::try_from(t).expect("small"))
+            .collect();
+        times.sort_unstable();
+        let base = format!("1/{}", init.video().expect("video").timescale);
+        let curves = lifted(4.0);
+        let table = ServedCurveTable::new(
+            "e".repeat(64),
+            [(
+                times[0],
+                times[times.len() - 1] + 1,
+                base.as_str(),
+                Some(&curves),
+            )],
+        )
+        .expect("table");
+        let mut refit = Converter::for_init(&init)
+            .expect("fixture")
+            .with_refit(Arc::new(table), clock(&init))
+            .expect("the clock fits the init");
+        let fitted: Vec<Fragment> = fragments
+            .iter()
+            .map(|f| {
+                let mut f = f.clone();
+                refit.convert(&mut f).expect("converts with curves");
+                f
+            })
+            .collect();
+        assert_eq!(
+            refit.report().refitted,
+            u64::try_from(times.len()).expect("small"),
+            "every sample sits in the fitted scene"
+        );
+        assert_dv_blocks_kept(
+            "F+ refit",
+            &source,
+            &reassembled(&init, &fitted),
+            Some(0),
+            BlockKeeping::Unread,
+        );
+    }
 }

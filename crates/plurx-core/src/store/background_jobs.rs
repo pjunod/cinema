@@ -559,7 +559,9 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND NOT EXISTS(
       SELECT 1 FROM files f WHERE f.id=json_extract(body,'$.payload.file_id')
       AND f.size=json_extract(body,'$.payload.source_size') AND f.mtime=json_extract(body,'$.payload.source_mtime')
-      AND f.probe_json IS NOT NULL AND json_type(f.probe_json,'$.plurx_dv_levels_v1') IS NULL
+      AND f.probe_json IS NOT NULL AND "#,
+    crate::scan::dv_levels::needs_read_sql!("f.probe_json"),
+    r#"
       AND f.video_codec='hevc' AND f.dv_profile IN (5,7,8) AND f.dv_rpu_present=1) THEN 'no_demand'
     WHEN json_extract(body,'$.payload.kind')='dv_levels_scan' AND active_job IS NULL
       AND (SELECT COUNT(*) FROM background_jobs WHERE kind='dv_levels_scan'
