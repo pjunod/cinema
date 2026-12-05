@@ -1159,7 +1159,7 @@ async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
 async fn native_fel_exact_successor_wakes_flow_before_render_finishes() {
-    use futures::FutureExt;
+    use futures_util::FutureExt;
 
     let split = NativeSplitInventory::default();
     split.seed_for_http_test(1);
