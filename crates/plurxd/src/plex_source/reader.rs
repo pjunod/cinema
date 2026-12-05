@@ -112,8 +112,9 @@ impl PlexConnections {
             .insert(import, updated_at_ms);
     }
 
-    /// The server accepted `import`'s own token again.
-    fn clear_token_rejected(&self, import: uuid::Uuid) {
+    /// The server accepted `import`'s own token again (a sections read or
+    /// a Start's decision).
+    pub(crate) fn clear_token_rejected(&self, import: uuid::Uuid) {
         let mut rejected = self.rejected.lock().expect("plex rejected tokens");
         if !rejected.is_empty() {
             rejected.remove(&import);

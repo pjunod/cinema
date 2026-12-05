@@ -15,7 +15,6 @@
   - Revision 5 (2026-12-04): T2's inventory took the separate Plex producer
     (§3.3), with a synthetic import row (§3.4) and a per-kind switch (§11).
   - T0 is measured (§14, F1-F15).
-  - T1 (account link) is in review as #2201; T2 is in progress.
   - Owner decision D3 (PF-25) is taken.
   - T5 is in review (native half split to `main`).
 - **Read further only for:**
@@ -488,15 +487,9 @@ Typed reasons mapped to the existing availability states plus a `reason`. On the
 | `plex_transcoder_busy` | transcoder limit / 503 | existing `busy` with retry. |
 | `plex_protocol` | unexpected shape | logged with endpoint, token redacted. |
 
-Copy that names "Cinema" for an unreachable source (`shared-libraries.js` 72,
-249, and the Apple and Android equivalents) uses the source label and kind.
-
-*As built (T5):* the `plex_*` reasons are log reasons; the wire keeps generic
-codes plus a neutral `reason`, and a dead import token is `409
-sharing_plex_token_rejected` (A-30C5F960, A-29363311). `viewer_link_required`
-says only the importer plays, until T4c (A-9890ACD9). Native copy names the web
-app (A-1B232D3E). `plex_library_unshared` is left to T4c: the admin assignment
-editor shows a vanished section. Detail: API doc.
+Unreachable-source copy on web, Apple and Android names the source, not
+"Cinema". *As built (T5):* the wire differs from this table; see
+[API](PLEX-SOURCE-CONNECTOR-API.md), "Neutral reasons".
 
 ## 11. Cluster, switches, budgets, observability
 
@@ -527,14 +520,10 @@ editor shows a vanished section. Detail: API doc.
   Plex `sharing_imports` insert. `plex_accounts` writes are not gated: an
   older member neither reads nor acts on that table. The effort reaches main
   as one unit.
-- **Budgets:** per import, ≤2 concurrent Plex transcodes (a constant;
-  direct proxies wait for direct play). *Amended (T5, A-D66818FD):* the
-  catalogue budget is a concurrency budget (one read in flight per import,
-  four per node, 30 s cache), not 20 rps; revisit in T4c.
-- **Observability:** *Amended (T5):* `plurx_plex_source_{requests_total,
-  sessions,decisions_total,refusals_total}`, closed labels, node-local; logs
-  never carry tokens (tested). See
-  [PLEX-SOURCE-CONNECTOR-OPERATIONS.md](PLEX-SOURCE-CONNECTOR-OPERATIONS.md).
+- **Budgets, observability** (*T5, A-D66818FD*): ≤2 Plex transcodes per
+  import; catalogue reads bounded by concurrency, not 20 rps (revisit in
+  T4c); `plurx_plex_source_*` metrics; no tokens in logs. See
+  [OPERATIONS](PLEX-SOURCE-CONNECTOR-OPERATIONS.md).
 
 ## 12. Build sequence and file ownership
 
@@ -548,13 +537,13 @@ paths it relies on.
 
 | Task | Scope | Owns | Focused regression |
 |---|---|---|---|
-| T0 | Spike against a real PMS + plex.tv: scrubbed fixtures for pins, user, resources, sections/metadata, decision (direct, direct-stream, transcode), master/index with and without `offset`, seek far segment, remote refusal, timeline side effects, `X-Forwarded-For`, idle-transcode expiry, library-identity signal | `crates/plurx-plex/tests/fixtures/`, findings in §14 | fixtures committed; plan updated |
+| T0 | Spike against a real PMS + plex.tv (done: scrubbed fixtures, §14) | `crates/plurx-plex/tests/fixtures/` | fixtures committed; plan updated |
 | T1 | `plurx-plex` plex.tv client; account manager, store (both backends), sealing, account routes, web link card | `crates/plurx-plex/`, `plurx-core/src/secrets.rs` (plex fns), `store/*` plex_accounts, `plurxd/src/plex_account.rs`, `http/plex_account.rs`, `web/pages/plex-settings.js` | `cargo test -p plurx-plex`; `cargo test -p plurx-core --features hiqlite-store --lib plex`; `cargo test -p plurxd --lib plex_account`; `node --test tests/web/plex-settings.test.js` |
 | T2 | Cinema goldens first; `sharing_plex_imports`/`sharing_plex_sessions` adjuncts; `PlexSource` floor; `ImportKind`; Plex import insert; Cinema loops skip Plex; `kind_enabled` + `plex_source_enabled`; catalogue/art/asset/scope dispatch scaffold; `plex_source` recipe kind (local exclusions, typed ingress refusal); record the SHARED-LIBRARIES §7 change | `store/plex_*`, `cluster/membership.rs` (floor), `store/sharing.rs` (summary, insert, restore fence), `sharing.rs`, `shared_receiver_ingress.rs`, session stores | Cinema goldens (SQL text, v1 capsule bytes) and shared-library/receiver suites unchanged; floor refusal; census with a Plex row; switch matrix |
 | T3a | Plex imports, connections, catalogue reader, art variant, admin routes | `plex_source/{mod,catalogue,reader,art}.rs`; `http/sharing.rs`, `shared_artwork.rs` (after T2 lands) | fake PMS (axum on 127.0.0.1:0, T0 fixtures) |
 | T3b | Playback in slices T3b-1/2/2b/3 ([PLAYBACK](PLEX-SOURCE-CONNECTOR-PLAYBACK.md) §1): session store, decision gate, synthesized Start/status/control, HLS normalisation, forwarding, direct proxy, successors, End, sweep, assets | `plex_source/{playback,hls,control}.rs`, Plex media middleware | fake-PMS playback + Start validated by the web validator under node and by Android/Apple decoder unit tests |
 | T4 | Viewer links (D1), timeline/scrobble, resume | `plex_source/progress.rs`, plex_account (viewer token) | fake-PMS timeline/scrobble assertions |
-| T5 | Failure reasons, source-neutral copy on web/Apple/Android, budgets, metrics, docs (REQ-PLEX-3 scope + REQ-PLEX-4, API.md, FEATURES, operator guide) | `http/error.rs`, client copy strings, docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
+| T5 | Failure reasons, source-neutral copy (web; natives on `main`), budgets, metrics, docs (REQ-PLEX-3/4, API, FEATURES, operator guide) | `http/error.rs`, client copy, docs | `node --test tests/web/shared-libraries.test.js`; `make paperwork` |
 | T6 | Live validation (§13), effort → `main` via requested lane and `scripts/land` | receipts | — |
 
 T2 and T3a/T3b touch `sharing.rs`, `shared_artwork.rs` and

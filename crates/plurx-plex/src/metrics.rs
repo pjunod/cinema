@@ -154,10 +154,14 @@ pub enum Outcome {
     Status,
     /// No answer: connection, TLS, or the deadline.
     Transport,
+    /// The caller stopped waiting before an answer came (a seek or quality
+    /// switch dropping a segment, a viewer leaving a browse): not a sign
+    /// the server is unreachable.
+    Cancelled,
 }
 
 impl Outcome {
-    pub const ALL: [Outcome; 7] = [
+    pub const ALL: [Outcome; 8] = [
         Outcome::Ok,
         Outcome::Unauthorized,
         Outcome::Forbidden,
@@ -165,6 +169,7 @@ impl Outcome {
         Outcome::Busy,
         Outcome::Status,
         Outcome::Transport,
+        Outcome::Cancelled,
     ];
 
     pub fn label(self) -> &'static str {
@@ -176,6 +181,7 @@ impl Outcome {
             Outcome::Busy => "busy",
             Outcome::Status => "status",
             Outcome::Transport => "transport",
+            Outcome::Cancelled => "cancelled",
         }
     }
 
@@ -230,8 +236,8 @@ pub fn requests() -> Vec<(&'static str, &'static str, u64)> {
 
 /// Send `req` and count its answer. `first_byte` bounds the wait for the
 /// answer's head. A request that gets no answer (connection, TLS, that
-/// deadline, or a caller that stopped waiting and dropped it) counts as
-/// `transport`.
+/// deadline) counts as `transport`; one whose caller stopped waiting and
+/// dropped it counts as `cancelled`.
 pub(crate) async fn send(
     req: reqwest::RequestBuilder,
     first_byte: Option<Duration>,
@@ -244,27 +250,45 @@ pub(crate) async fn send(
     };
     let sent = client.execute(request);
     let answer = match first_byte {
-        Some(limit) => tokio::time::timeout(limit, sent)
-            .await
-            .map_err(|_| SendError::Deadline)?,
+        Some(limit) => match tokio::time::timeout(limit, sent).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                pending.settle(Outcome::Transport);
+                return Err(SendError::Deadline);
+            }
+        },
         None => sent.await,
     };
-    let res = answer.map_err(|e| SendError::Transport(e.without_url().to_string()))?;
-    pending.answered = true;
-    record(pending.endpoint, Outcome::of_status(res.status().as_u16()));
-    Ok(res)
+    match answer {
+        Ok(res) => {
+            pending.settle(Outcome::of_status(res.status().as_u16()));
+            Ok(res)
+        }
+        Err(e) => {
+            pending.settle(Outcome::Transport);
+            Err(SendError::Transport(e.without_url().to_string()))
+        }
+    }
 }
 
-/// A request not yet answered: counted as `transport` if it never is.
+/// A request not yet answered: counted as `cancelled` if its future is
+/// dropped before [`send`] settles it.
 struct Pending {
     endpoint: Endpoint,
     answered: bool,
 }
 
+impl Pending {
+    fn settle(&mut self, outcome: Outcome) {
+        self.answered = true;
+        record(self.endpoint, outcome);
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         if !self.answered {
-            record(self.endpoint, Outcome::Transport);
+            record(self.endpoint, Outcome::Cancelled);
         }
     }
 }
@@ -343,5 +367,65 @@ mod tests {
         assert_eq!(Outcome::of_status(206), Outcome::Ok);
         assert_eq!(Outcome::of_status(416), Outcome::Status);
         assert_eq!(Outcome::of_status(503), Outcome::Busy);
+    }
+
+    fn count(endpoint: &str, outcome: &str) -> u64 {
+        requests()
+            .into_iter()
+            .find(|(e, o, _)| *e == endpoint && *o == outcome)
+            .map(|r| r.2)
+            .expect("present")
+    }
+
+    /// A server that accepts the connection and never answers.
+    async fn silent() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        (addr, held)
+    }
+
+    #[tokio::test]
+    async fn no_answer_is_transport_and_a_dropped_request_is_cancelled() {
+        let (addr, held) = silent().await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/video/:/transcode/universal/session/m/base/00001.ts");
+
+        // The deadline passes: the server is not answering.
+        let transport = count("pms_segment", "transport");
+        let cancelled = count("pms_segment", "cancelled");
+        let deadline = send(client.get(&url), Some(Duration::from_millis(50))).await;
+        assert!(matches!(deadline, Err(SendError::Deadline)));
+        assert!(count("pms_segment", "transport") > transport);
+
+        // The caller stops waiting (a seek drops the segment): cancelled.
+        let transport = count("pms_segment", "transport");
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(50), send(client.get(&url), None)).await;
+        assert!(dropped.is_err());
+        assert!(count("pms_segment", "cancelled") > cancelled);
+        assert_eq!(count("pms_segment", "transport"), transport);
+
+        // Nothing listening: the connection fails, transport.
+        held.abort();
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        let refused = send(
+            client.get(format!("http://{closed}/library/sections/9/all")),
+            None,
+        )
+        .await;
+        assert!(matches!(refused, Err(SendError::Transport(_))));
+        assert!(count("pms_section_items", "transport") > 0);
     }
 }

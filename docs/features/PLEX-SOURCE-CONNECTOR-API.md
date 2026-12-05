@@ -192,7 +192,7 @@ and on control (`400 invalid_control`).
 | `sharing_plex_viewer_relink_required` | 409 | plex.tv refused the viewer's own linked account; the viewer links it again (the settings card shows `last_error: "token_rejected"`). Never played under the administrator's account instead |
 | `sharing_plex_viewer_not_permitted` | 409 | The viewer's own Plex account cannot play this title from this server: their share does not show it or the server refused it access (403), or plex.tv stopped listing the server during the Start. Final; never played under the administrator's account |
 | `sharing_plex_viewer_token_rejected` | 409 | The server rejected the viewer's own token, freshly fetched from plex.tv, which still lists the server. Final |
-| `sharing_plex_token_rejected` | 409 | The import's own token cannot play: the server rejected it (on the decision's or the Start's catalogue read as well as Plex's decision), or the account that imported the server unlinked (nobody starts under the import's token then, not even as the administrator). The importing administrator refreshes the Plex import; any other administrator removes it and imports it again. The `message` is chosen for the viewer: an administrator is told that, anyone else whom to ask (A-29363311) |
+| `sharing_plex_token_rejected` | 409 | The import's own token cannot play: the server rejected it (on the decision's or the Start's catalogue read as well as Plex's decision), or the account that imported the server unlinked (nobody starts under the import's token then, not even as the administrator). The importing administrator refreshes the Plex import; any other administrator disconnects it under Settings → Sharing, imports it again and assigns its libraries again. The `message` is chosen for the viewer: an administrator is told that, anyone else whom to ask (A-29363311) |
 | `sharing_plex_account_unavailable` | 503 | plex.tv could not be asked which servers the viewer's linked account reaches. A linked viewer of an owned server cannot start while plex.tv is down |
 | `sharing_plex_viewer_address_unverified` | 409 | The viewer's address cannot be confirmed (loopback, an unconfigured proxy, or a private address Plex could not tell apart from its own network) |
 | `sharing_plex_remote_not_allowed` | 422 | Plex refused remote playback: neither the server owner has Plex Pass nor the viewer a Remote Watch Pass. Final; not 403, which would retire the viewer's authorization |
@@ -238,6 +238,15 @@ A 429 or 503 from Plex stays `sharing_metadata_capacity` /
 on these routes is a sentence this server wrote; no Plex text (error bodies,
 `generalDecisionText`) is ever copied into it. Native apps show the
 `message` as sent; the web client keys its own copy on `code` and `reason`.
+
+*As built against plan §10 (T5):* the plan's `plex_*` reasons are log and
+admin-route reasons; the viewer wire keeps the generic codes above, and a dead
+import token is `409 sharing_plex_token_rejected` with a sentence chosen for
+the viewer (A-29363311). `sharing_plex_viewer_link_required` says only the
+importing account plays, until T4c (A-9890ACD9). Linking is web-only, so the
+sentences natives show name the Cinema web app (A-1B232D3E).
+`plex_library_unshared` is left to T4c: the admin assignment editor already
+shows a vanished section as outside the Source's scope.
 
 ## Admin routes (admin bearer)
 

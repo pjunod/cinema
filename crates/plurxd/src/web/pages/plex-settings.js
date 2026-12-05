@@ -12,7 +12,12 @@ function plexAccountCardHtml(state){
     pill=problem?`<span class="pill warn">link again · ${esc(s.username||"?")}</span>`:`<span class="pill ok">linked · ${esc(s.username||"?")}</span>`;
     // True until shared servers play under viewers' own links (T4c): only a
     // server an administrator owns and imported plays under this account.
-    body=`${problem?`<p class="sub warn">${esc(problem)}</p>`:""}<p class="sub">A Plex server an administrator imported from their own account plays under this account when it is also shared with you, so what you watch lands in your own Plex history.</p>
+    // Link again: the status carries the link and the new PIN together. The
+    // code shows under the linked pill with no Cancel (DELETE would unlink
+    // the live account); an unused PIN expires by itself.
+    const relink=pending&&!pending.error?`<p class="sub">Go to <a href="${esc(pending.link_url)}" target="_blank" rel="noopener">plex.tv/link</a>, sign in, and enter this code:</p>
+      <div class="traktcode" id="plexcode">${esc(pending.code)}</div>`:pending&&pending.error?`<p class="sub warn">${esc(pending.error)}</p>`:"";
+    body=`${problem?`<p class="sub warn">${esc(problem)}</p>`:""}${relink}<p class="sub">A Plex server an administrator imported from their own account plays under this account when it is also shared with you, so what you watch lands in your own Plex history.</p>
       <div class="setfoot"><button class="${problem?"":"ghost "}sm" onclick="plexLink(this)">Link again</button> <button class="ghost sm" onclick="plexUnlink(this)">Unlink</button></div>`;
   }else if(pending&&!pending.error){
     pill=`<span class="pill">waiting for plex.tv</span>`;
@@ -67,9 +72,10 @@ function plexServerRowHtml(v){
   const id=esc(v.client_identifier);
   if(imp&&imp.state==="active"&&imp.token_rejected){
     // Plex rejects the import's sign-in: only the importing administrator
-    // can refresh it; anyone else removes it and imports it again.
+    // can refresh it; anyone else disconnects it, imports it again and
+    // assigns its libraries again.
     state=`<span class="pill warn">sign-in rejected</span>`;
-    action=imp.importer===false?`<span class="sub">Imported by another administrator: they can refresh it, or remove it in <a href="#/settings/sharing">Settings → Sharing</a> and import it again.</span>`
+    action=imp.importer===false?`<span class="sub">Imported by another administrator: they can refresh it; anyone else disconnects it under <a href="#/settings/sharing">Settings → Sharing</a>, imports it again and assigns its libraries again.</span>`
       :`<button class="sm" onclick="plexServerRefresh(this,'${esc(imp.id)}')">Refresh</button>`;
   }else if(imp&&imp.state==="active"){
     state=`<span class="pill ok">imported</span>`;

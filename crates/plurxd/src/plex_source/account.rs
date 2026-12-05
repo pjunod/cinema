@@ -127,6 +127,14 @@ impl PlayingAccount {
         }
     }
 
+    /// The server accepted this token (Plex answered a Start's decision):
+    /// the import's own token is no longer marked rejected on this node.
+    pub(crate) fn accepted(&self, state: &AppState) {
+        if self.source != TokenSource::Viewer {
+            state.sharing.plex.clear_token_rejected(self.import_id);
+        }
+    }
+
     /// How a Start answers the server rejecting this token (a PMS 401). A
     /// viewer's is final and asks nothing of the administrator; the
     /// import's asks for a Refresh.
@@ -147,7 +155,7 @@ pub(crate) fn relink_required() -> ApiError {
     refusal(
         StatusCode::CONFLICT,
         "sharing_plex_viewer_relink_required",
-        "Plex no longer accepts your linked account; link it again",
+        "Plex no longer accepts your linked Plex account. Link it again under Settings → Account in the Cinema web app.",
     )
 }
 
@@ -173,8 +181,10 @@ pub(crate) fn viewer_token_rejected() -> ApiError {
 
 /// The import's own token cannot play: the server rejected it, or the
 /// account that imported the server unlinked. The importing administrator
-/// refreshes the import; any other administrator removes it and imports the
-/// server again (a live import cannot be imported over).
+/// refreshes the import; any other administrator disconnects it under
+/// Settings → Sharing, imports it again and assigns its libraries again (a
+/// live import cannot be imported over; the revived import has no viewer
+/// assignments).
 /// The sentence is chosen for the viewer (A-29363311): an administrator is
 /// told what to do, anyone else whom to ask. Native apps show it as sent.
 pub(crate) fn token_rejected(viewer_admin: bool) -> ApiError {
@@ -189,7 +199,7 @@ pub(crate) fn token_rejected(viewer_admin: bool) -> ApiError {
     )
 }
 pub(crate) const TOKEN_REJECTED_VIEWER: &str = "This Plex server no longer accepts Cinema's sign-in. An administrator needs to refresh the Plex import.";
-pub(crate) const TOKEN_REJECTED_ADMIN: &str = "This Plex server no longer accepts Cinema's sign-in. The administrator who imported it can refresh it under Settings → Account → Your Plex servers in the Cinema web app; anyone else removes it under Settings → Sharing and imports it again.";
+pub(crate) const TOKEN_REJECTED_ADMIN: &str = "This Plex server no longer accepts Cinema's sign-in. The administrator who imported it can refresh it under Settings → Account → Your Plex servers in the Cinema web app; anyone else disconnects it under Settings → Sharing, imports it again and assigns its libraries again.";
 
 /// plex.tv could not be asked which servers the viewer's link reaches.
 pub(crate) fn account_unavailable() -> ApiError {

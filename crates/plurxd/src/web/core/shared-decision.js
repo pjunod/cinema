@@ -62,7 +62,7 @@ const SHARED_DECISION=(()=>{
       source_protocol:"The server this file is shared from answered in a way Cinema does not understand."};
     // An administrator is told what to do about a dead import token, anyone
     // else whom to ask (A-29363311).
-    const admin={sharing_plex_token_rejected:"This Plex server no longer accepts Cinema's sign-in. The administrator who imported it can refresh it under Settings → Account → Your Plex servers; anyone else removes it under Settings → Sharing and imports it again."};
+    const admin={sharing_plex_token_rejected:"This Plex server no longer accepts Cinema's sign-in. The administrator who imported it can refresh it under Settings → Account → Your Plex servers; anyone else disconnects it under Settings → Sharing, imports it again and assigns its libraries again."};
     const code=typeof value?.code==="string"&&Object.hasOwn(messages,value.code)?value.code:null;
     const reason=(code==="sharing_source_unavailable"||code==="sharing_decision_unavailable")&&typeof value?.reason==="string"&&Object.hasOwn(reasons,value.reason)?value.reason:null;
     const isAdmin=typeof ME!=="undefined"&&!!ME?.is_admin;

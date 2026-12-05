@@ -83,6 +83,17 @@ test('a link Plex rejects says so in words and offers Link again; the linked cop
   assert.match(healthy,/imported from their own account/);
 });
 
+test('Link again on a linked account shows the PIN under the linked pill with no Cancel that would unlink',()=>{
+  const ctx=context();
+  const html=ctx.plexAccountCardHtml({linked:true,username:'p',last_error:'token_rejected',
+    pending:{code:'WXYZ',link_url:'https://plex.tv/link',expires_at_ms:1}});
+  assert.match(html,/link again · p/);assert.match(html,/id="plexcode">WXYZ</);assert.match(html,/plex\.tv\/link/);
+  assert.doesNotMatch(html,/>Cancel</);assert.doesNotMatch(html,/waiting for plex\.tv/);
+  assert.equal((html.match(/plexUnlink\(this\)/g)||[]).length,1);assert.match(html,/plexUnlink\(this\)">Unlink/);
+  const failed=ctx.plexAccountCardHtml({linked:true,username:'p',pending:{error:'The code expired. Link again.'}});
+  assert.match(failed,/pill ok/);assert.match(failed,/sub warn">The code expired/);assert.doesNotMatch(failed,/plexcode/);
+});
+
 test('an import whose sign-in Plex rejected asks its importer to refresh and anyone else to re-import',()=>{
   const ctx=context({ME:{is_admin:true}});
   const row=(importer)=>({client_identifier:'bbb',name:'Friend',owned:true,online:true,connections:1,
@@ -92,5 +103,5 @@ test('an import whose sign-in Plex rejected asks its importer to refresh and any
   assert.match(mine,/sign-in rejected/);assert.match(mine,/plexServerRefresh\(this,'11111111/);
   ctx.SETTINGS_DATA.plexServers={servers:[row(false)]};
   const theirs=ctx.plexAccountPanel({linked:true,username:'p'});
-  assert.match(theirs,/sign-in rejected/);assert.doesNotMatch(theirs,/plexServerRefresh/);assert.match(theirs,/#\/settings\/sharing/);
+  assert.match(theirs,/sign-in rejected/);assert.doesNotMatch(theirs,/plexServerRefresh/);assert.match(theirs,/#\/settings\/sharing/);assert.match(theirs,/disconnects it under/);assert.match(theirs,/assigns its libraries again/);
 });

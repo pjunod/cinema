@@ -50,8 +50,9 @@ façade for Kodi-family clients (REQ-PLEX-3) never does.
   only in the `X-Plex-Token` header.
 - An administrator's import uses that administrator's server token. Only that
   administrator can *Refresh* the import (new token and connections). Another
-  administrator who needs to take it over removes it in Settings → Sharing and
-  imports it again; the import id stays the same, viewer assignments do not.
+  administrator who needs to take it over disconnects it under Settings →
+  Sharing, imports it again and assigns its libraries again: the import id
+  stays the same, viewer assignments do not.
 - **Who plays as whom.** On a server the importing account owns, a viewer
   whose own linked Plex account the server is shared with plays under that
   account (Plex's share filters and their Plex history apply); any other
@@ -109,7 +110,7 @@ in the logs (`import` field) and in the administrator's server list.
 
 | Metric | How to read it |
 |---|---|
-| `plurx_plex_source_requests_total{endpoint,outcome}` | Every request to plex.tv (`tv_pins`, `tv_user`, `tv_resources`, `tv_signout`) and to a Plex server (`pms_identity`, `pms_sections`, `pms_section_items`, `pms_metadata`, `pms_children`, `pms_art`, `pms_decision`, `pms_master`, `pms_index`, `pms_segment`, `pms_part`, `pms_stop`, `pms_timeline`, `pms_status_sessions`, `pms_transcode_sessions`, `other`), by HTTP outcome: `ok`, `unauthorized` (401: a token rejected), `forbidden` (403), `not_found`, `busy` (429/503: the server pushes back), `status` (any other), `transport` (no answer, including a request its caller stopped waiting for). A rising `pms_*`/`unauthorized` means an import's token died: see `token_rejected` below |
+| `plurx_plex_source_requests_total{endpoint,outcome}` | Every request to plex.tv (`tv_pins`, `tv_user`, `tv_resources`, `tv_signout`) and to a Plex server (`pms_identity`, `pms_sections`, `pms_section_items`, `pms_metadata`, `pms_children`, `pms_art`, `pms_decision`, `pms_master`, `pms_index`, `pms_segment`, `pms_part`, `pms_stop`, `pms_timeline`, `pms_status_sessions`, `pms_transcode_sessions`, `other`), by HTTP outcome: `ok`, `unauthorized` (401: a token rejected), `forbidden` (403), `not_found`, `busy` (429/503: the server pushes back), `status` (any other), `transport` (no answer: connection, TLS or the first-byte deadline), `cancelled` (the caller stopped waiting, e.g. a seek dropped a segment or a viewer left a browse; not a server problem). A rising `pms_*`/`unauthorized` means an import's token died: see `token_rejected` below |
 | `plurx_plex_source_sessions{account}` | Plex sessions this node holds, by whose token plays them: `importer`, `admin` (the import's token for a viewer Plex does not know), `viewer` (the viewer's own). **Node-local**: the transcode budget is cluster-wide, so add every node's value before comparing with 2 per import |
 | `plurx_plex_source_decisions_total{result}` | Plex's answers to Start decisions: `accepted`, `remote_not_allowed` (no Plex Pass / Remote Watch Pass), `refused` (any other refusal), `error` (no answer) |
 | `plurx_plex_source_refusals_total{code}` | Typed refusals the Plex decision and Start answered viewers with, by code (closed list; anything else is `other`) |
@@ -122,7 +123,7 @@ there.
 
 | Code or log reason | What happened | What to do |
 |---|---|---|
-| `sharing_plex_token_rejected` (409); browse answers `sharing_source_unavailable` with `reason: source_credentials_rejected`; log `plex_token_rejected`; the server list shows *sign-in rejected* | Plex rejected the import's token, or the administrator who imported it unlinked | The importing administrator presses *Refresh* under Settings → Account → Your Plex servers (or links again first if they unlinked). Anyone else removes the import in Settings → Sharing and imports it again. The *sign-in rejected* mark is node-local: another node shows it once it sees the rejection itself |
+| `sharing_plex_token_rejected` (409); browse answers `sharing_source_unavailable` with `reason: source_credentials_rejected`; log `plex_token_rejected`; the server list shows *sign-in rejected* | Plex rejected the import's token, or the administrator who imported it unlinked | The importing administrator presses *Refresh* under Settings → Account → Your Plex servers (or links again first if they unlinked). Anyone else disconnects it under Settings → Sharing, imports it again and assigns its libraries again. The *sign-in rejected* mark is node-local: another node shows it once it sees the rejection itself |
 | `reason: source_unreachable`; log `plex_server_unreachable` | No connection answered, or a different server answered | Check the server is up and reachable over HTTPS from the node; *Refresh* picks up changed connections |
 | `reason: source_access_refused`; log `plex_access_refused` | The server refused the read (403) | The server's owner changed what is shared with the importing account |
 | `reason: source_protocol`; log `plex_protocol` | An answer plurx does not understand | Usually a Plex upgrade; collect the log line (it names the endpoint, never the token) |

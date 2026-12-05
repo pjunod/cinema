@@ -75,6 +75,22 @@ async fn a_dead_import_token_is_the_starts_own_refusal_and_marks_the_import() {
 }
 
 #[tokio::test]
+async fn a_start_plex_accepts_clears_the_rejected_mark() {
+    let h = harness().await;
+    let stamp = record_stamp(&h).await;
+    // The decision folds the sections in once; the Start then reads only
+    // the item, so what clears the mark below is Plex accepting the Start.
+    let (status, body, _) = decide(&h, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    h.state().sharing.plex.mark_token_rejected(h.import, stamp);
+    let sections = h.pms.asked("/library/sections").len();
+    let (status, body, code) = h.start(VIEWER, &start_request("accepted")).await;
+    assert_eq!(status, StatusCode::OK, "{code:?} {body}");
+    assert_eq!(h.pms.asked("/library/sections").len(), sections);
+    assert!(!h.state().sharing.plex.token_rejected(h.import, stamp));
+}
+
+#[tokio::test]
 async fn an_unreachable_server_is_answered_with_its_neutral_reason() {
     let h = harness().await;
     let stamp = record_stamp(&h).await;

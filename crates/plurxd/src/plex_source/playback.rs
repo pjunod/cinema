@@ -828,6 +828,7 @@ impl PlexSession {
         {
             Ok(DecisionOutcome::Accepted(decision)) => {
                 super::metrics::decided(super::metrics::Decision::Accepted);
+                self.account.accepted(state);
                 decision
             }
             Ok(refused) => {

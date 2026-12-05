@@ -85,7 +85,7 @@ const ACCOUNTS: [(TokenSource, &str); 3] = [
 /// The Plex source connector's series, for `/metrics`.
 pub(crate) fn prometheus(sessions: &super::playback::PlexSessions) -> String {
     let mut out = String::from(
-        "# HELP plurx_plex_source_requests_total Requests the Plex source connector sent to plex.tv and Plex Media Servers on this node, by endpoint and HTTP outcome (transport: no answer).\n\
+        "# HELP plurx_plex_source_requests_total Requests the Plex source connector sent to plex.tv and Plex Media Servers on this node, by endpoint and HTTP outcome (transport: no answer; cancelled: the caller stopped waiting).\n\
          # TYPE plurx_plex_source_requests_total counter\n",
     );
     for (endpoint, outcome, count) in plurx_plex::metrics::requests() {
@@ -164,6 +164,7 @@ mod tests {
             requests + ACCOUNTS.len() + DECISIONS.len() + REFUSALS.len()
         );
         assert!(!text.contains("some_future_code"));
+        assert!(text.contains("endpoint=\"pms_segment\",outcome=\"cancelled\"}"));
         assert!(text.contains("Node-local"));
         let value = |series: &str| -> u64 {
             samples

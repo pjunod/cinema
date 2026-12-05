@@ -87,7 +87,8 @@ pub(crate) struct PlexServerImport {
     /// `sharing_plex_token_rejected` meanwhile.
     pub token_rejected: bool,
     /// Whether the calling administrator imported it: only they can
-    /// refresh it; anyone else imports it again.
+    /// refresh it; anyone else disconnects it, imports it again and
+    /// assigns its libraries again.
     pub importer: bool,
 }
 

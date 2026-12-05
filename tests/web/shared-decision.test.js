@@ -356,7 +356,7 @@ test("a sharing host's own-server failure keeps its neutral reason; unknown reas
  }
 });
 test("a dead Plex import token tells an administrator what to do and anyone else whom to ask",async()=>{
- for(const [admin,message]of [[false,"An administrator needs to refresh the Plex import."],[true,"can refresh it under Settings → Account → Your Plex servers"]]){
+ for(const [admin,message]of [[false,"An administrator needs to refresh the Plex import."],[true,"can refresh it under Settings → Account → Your Plex servers; anyone else disconnects it under Settings → Sharing, imports it again and assigns its libraries again."]]){
   const h=harness((u,o)=>response(o.method==='GET'?detail():JSON.stringify({code:"sharing_plex_token_rejected",message:"untrusted"}),u,o.method==='GET'?200:409),{warn(){}});
   const c=(await h.details(ref)).files[0].context;
   h.admin(admin);
