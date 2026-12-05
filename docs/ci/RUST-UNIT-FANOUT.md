@@ -449,9 +449,13 @@ The job:
    image named by the committed `validation/fanout/executor-image.json`) as one
    EC2 Fleet across five zones and about 25 instance types, price-capacity
    optimized, one 4-vCPU slot per 700 tests up to `RUST_UNITS_FANOUT_SLOTS`
-   (default 8). It waits for room under the account's spot vCPU quota
-   (`RUST_UNITS_FANOUT_VCPU`, default 32) rather than failing, and replaces
-   reclaimed VMs while batches wait;
+   (default 8). Slots the spot vCPU quota (`RUST_UNITS_FANOUT_VCPU`, default
+   32) has no room for, or that spot has no capacity for, are launched on
+   demand at once. They cost about twice the spot price for the minutes the
+   run takes, which is cheaper than the wait. Only when the on-demand vCPU
+   quota is full as well, a quota the AWS overflow's heavy VMs also use, does
+   the run wait for room. It replaces reclaimed VMs the same way while batches
+   wait;
 3. prints one report frame per finished batch in the format of §5a, built
    from the executors' results after checking each against the evidence
    digest its executor computed from nextest's JUnit report. No checkpoint

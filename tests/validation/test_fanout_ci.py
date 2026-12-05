@@ -107,6 +107,49 @@ class WorkspaceTest(unittest.TestCase):
                 ci.compile_workspace(listing, Path("/workspace/noirr/plurx"))
 
 
+class FillTest(unittest.TestCase):
+    def launcher(self, grants):
+        calls = []
+
+        def launch(market, slots):
+            calls.append((market, slots))
+            granted = min(slots, grants.get(market, 0))
+            return [(f"i-{market}-{n}", 1) for n in range(granted)], [] if granted else [("fleet", "refused")]
+        return launch, calls
+
+    def test_spot_takes_what_its_quota_allows_and_on_demand_the_rest(self):
+        launch, calls = self.launcher({"spot": 8, "on-demand": 8})
+        asked = ci.fill(8, 3, launch)
+        self.assertEqual(calls, [("spot", 3), ("on-demand", 5)])
+        self.assertEqual(sum(len(more) for _, _, more, _ in asked), 8)
+
+    def test_slots_spot_refuses_for_capacity_go_on_demand(self):
+        launch, calls = self.launcher({"spot": 1, "on-demand": 8})
+        ci.fill(6, 6, launch)
+        self.assertEqual(calls, [("spot", 6), ("on-demand", 5)])
+
+    def test_no_on_demand_when_spot_grants_everything(self):
+        launch, calls = self.launcher({"spot": 8})
+        ci.fill(4, 8, launch)
+        self.assertEqual(calls, [("spot", 4)])
+
+    def test_a_full_spot_quota_goes_straight_to_on_demand(self):
+        launch, calls = self.launcher({"on-demand": 2})
+        asked = ci.fill(4, 0, launch)
+        self.assertEqual(calls, [("on-demand", 4)])
+        self.assertEqual(len(asked[0][2]), 2)   # the on-demand quota's room; the run waits for the rest
+
+
+class SpotRoomTest(unittest.TestCase):
+    def test_on_demand_vms_leave_the_spot_quota_alone(self):
+        from types import SimpleNamespace
+        run = ci.Run.__new__(ci.Run)
+        run.args = SimpleNamespace(quota_vcpu=32)
+        run.fanout = SimpleNamespace(instances=lambda filters: [
+            {"type": "m7a.4xlarge", "lifecycle": "spot"}, {"type": "c6a.4xlarge", "lifecycle": "on-demand"}])
+        self.assertEqual(run.free_slots(), 4)   # (32 - 16 spot vCPUs) / 4
+
+
 class HarnessTest(unittest.TestCase):
     def test_the_executor_image_was_baked_from_the_workflow_image(self):
         workflow = (ROOT / ".forgejo" / "workflows" / "rust-units.yml").read_text()

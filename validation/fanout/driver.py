@@ -53,8 +53,12 @@ RUST_MIN_STACK = 8388608
 UBUNTU = "/aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id"
 
 # us-east-1 Linux on-demand list prices, USD per hour (AWS price list, checked 2026-12).
-ON_DEMAND = {"m7a.xlarge": 0.23184, "m7a.2xlarge": 0.46368, "m7a.4xlarge": 0.92736, "m7a.8xlarge": 1.85472,
-             "c7a.4xlarge": 0.82112, "c7a.8xlarge": 1.64224}
+# On-demand list prices per hour, us-east-1 Linux, for the xlarge of each executor family; a size
+# costs its slots times that (AWS prices these families linearly).
+ON_DEMAND_XLARGE = {"m7a": 0.23184, "c7a": 0.20528, "r7a": 0.30428, "m7i": 0.2016, "c7i": 0.1785,
+                    "r7i": 0.2646, "m6a": 0.1728, "c6a": 0.153, "m6i": 0.192}
+ON_DEMAND = {f"{family}.{size}": round(price * slots, 5) for family, price in ON_DEMAND_XLARGE.items()
+             for size, slots in (("xlarge", 1), ("2xlarge", 2), ("4xlarge", 4), ("8xlarge", 8))}
 GP3_GB_MONTH, GP3_IOPS_MONTH, GP3_MBPS_MONTH = 0.08, 0.005, 0.04
 IPV4_HOUR = 0.005
 DYNAMODB_REQUEST = 0.625 / 1e6     # on-demand write request unit (upper bound for reads too)
@@ -385,12 +389,14 @@ class Driver:
                                                    "Filter.2.Name": "tag:Name", "Filter.2.Value.1": "plurx-fanout-exec-*"})
         return sorted(item.findtext("subnetId") for item in root.iter("item") if item.findtext("subnetId"))
 
-    def launch_fleet(self, run, version, slots, types, subnets, allocation):
-        """One instant EC2 Fleet of one-time spot VMs for `slots` executor slots.
+    def launch_fleet(self, run, version, slots, types, subnets, allocation, market="spot"):
+        """One instant EC2 Fleet of one-time VMs for `slots` executor slots.
 
         Every type in every executor subnet is a pool, weighted by the slots it runs; AWS picks the
         pools (`allocation`, by default price-capacity-optimized: deep pools, then price), so no
-        one zone carries the wave. Returns ([(instance id, slots)], errors).
+        one zone carries the wave. With `market` "on-demand" the VMs are on demand, which counts
+        against the on-demand vCPU quota instead of the spot one, and AWS picks the cheapest
+        pools per slot. Returns ([(instance id, slots)], errors).
         """
         overrides = [{"InstanceType": t, "SubnetId": subnet, "WeightedCapacity": slots_for(t)}
                      for subnet in subnets for t in types]
@@ -398,9 +404,10 @@ class Driver:
             "Type": "instant",
             "LaunchTemplateConfigs": [{"LaunchTemplateSpecification": {
                 "LaunchTemplateName": EXEC_TEMPLATE, "Version": version}, "Overrides": overrides}],
-            "TargetCapacitySpecification": {"TotalTargetCapacity": slots, "DefaultTargetCapacityType": "spot",
-                                            "SpotTargetCapacity": slots},
-            "SpotOptions": {"AllocationStrategy": allocation, "InstanceInterruptionBehavior": "terminate"},
+            "TargetCapacitySpecification": {"TotalTargetCapacity": slots, "DefaultTargetCapacityType": market,
+                                            ("SpotTargetCapacity" if market == "spot" else "OnDemandTargetCapacity"): slots},
+            **({"SpotOptions": {"AllocationStrategy": allocation, "InstanceInterruptionBehavior": "terminate"}}
+               if market == "spot" else {"OnDemandOptions": {"AllocationStrategy": "lowest-price"}}),
             "TagSpecification": [{"ResourceType": "instance", "Tag": [
                 {"Key": "plurx-fanout", "Value": "1"}, {"Key": "plurx-fanout-run", "Value": run},
                 {"Key": "Name", "Value": f"plurx-fanout-exec-{run}"}]}]})

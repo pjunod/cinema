@@ -178,6 +178,29 @@ class FleetTest(unittest.TestCase):
         self.assertEqual(launched, [("i-1", 1), ("i-2", 1), ("i-3", 2)])
         self.assertEqual(errors, [("subnet-a/m7a.xlarge", "InsufficientInstanceCapacity: none here")])
 
+    def test_on_demand_fleets_ask_for_on_demand_capacity_at_the_lowest_price(self):
+        import xml.etree.ElementTree as ET
+        sent = {}
+
+        class Client:
+            def ec2(self, action, params):
+                sent.update(params)
+                return ET.fromstring(FLEET_REPLY)
+
+        d = driver.Driver.__new__(driver.Driver)
+        d.client = Client()
+        d.launch_fleet("r", "7", 4, ["m7a.xlarge"], ["subnet-a"], "price-capacity-optimized", "on-demand")
+        self.assertEqual(sent["TargetCapacitySpecification"],
+                         {"TotalTargetCapacity": 4, "DefaultTargetCapacityType": "on-demand",
+                          "OnDemandTargetCapacity": 4})
+        self.assertEqual(sent["OnDemandOptions"], {"AllocationStrategy": "lowest-price"})
+        self.assertNotIn("SpotOptions", sent)
+
+    def test_every_executor_type_has_an_on_demand_price(self):
+        for instance_type in driver.EXEC_TYPES.split(","):
+            self.assertIn(instance_type, driver.ON_DEMAND)
+        self.assertAlmostEqual(driver.ON_DEMAND["m7a.4xlarge"], 0.92736)
+
     def test_default_types_are_four_vcpu_multiples_the_policy_allows(self):
         stack = (ROOT / "validation" / "fanout" / "stack.yaml").read_text()
         for instance_type in driver.EXEC_TYPES.split(","):
