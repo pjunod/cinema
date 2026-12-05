@@ -13,7 +13,7 @@ use plurx_core::{
     },
     sharing_receiver_progress::ReceiverProgressOutcome as O,
     store::sharing_catalogue::ReceiverCatalogueScope,
-    store::{PlexSessionStore, SharingCatalogueStore, SharingStore},
+    store::{PlexAccountStore, PlexSessionStore, SharingCatalogueStore, SharingStore},
 };
 use uuid::Uuid;
 
@@ -245,9 +245,32 @@ async fn scenario(cluster: &source_contract::SourceContractCluster) {
         )
         .await
         .expect("owner"));
+    // The row plays under the user's own link (T4b): activation and
+    // renewal require that link to still be the account it names.
+    store
+        .put_plex_account(&plurx_core::domain::PlexAccountLink {
+            user_id: user.id,
+            account_uuid: "acct".into(),
+            username: "plex-contract".into(),
+            token: key
+                .seal_plex(
+                    PlexSecret::Account {
+                        user_id: user.id,
+                        account_uuid: "acct",
+                    },
+                    "account-token",
+                )
+                .expect("seal account"),
+            linked_at_ms: 1,
+            last_checked_at_ms: 1,
+            last_error: None,
+        })
+        .await
+        .expect("link");
     let row = PlexSessionRow {
         playing_account: format!("user:{}", user.id),
         playing_user_id: Some(user.id),
+        playing_account_uuid: Some("acct".into()),
         connection: "https://10-0-0-2.example.plex.direct:32400".into(),
         rating_key: "42".into(),
         part_key: "/library/parts/7/1/file.mkv".into(),

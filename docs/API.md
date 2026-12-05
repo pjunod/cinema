@@ -4823,7 +4823,14 @@ the linked account), `409 sharing_plex_viewer_address_unverified` (the viewer's
 address cannot be established), `422 sharing_plex_remote_not_allowed` (the
 server refuses playback away from its home network), `422
 sharing_plex_subtitle_unsupported` (a native subtitle track; Plex subtitles are
-burned), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
+burned), the playing-account refusals `409 sharing_plex_viewer_relink_required`
+(plex.tv refused the viewer's own link), `409 sharing_plex_viewer_not_permitted`
+(the viewer's own Plex account cannot play the title), `409
+sharing_plex_viewer_token_rejected` (the server rejected the viewer's freshly
+fetched token), `409 sharing_plex_token_rejected` (the server rejected the
+import's token, or the importing account unlinked; an administrator refreshes
+the import) and `503
+sharing_plex_account_unavailable` (plex.tv unreachable), `422 sharing_start_unsupported`, `409 sharing_start_conflict`, `429
 sharing_start_capacity` and `503 sharing_start_unavailable`. Its `/decision`
 is answered from the Plex catalogue without a transcoder call: always
 `method: "transcode"` with `play_url` equal to `delivery.sessions_url`, SDR

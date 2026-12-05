@@ -5,7 +5,8 @@
 //! A row whose route has no live owner (its lease lapsed, or the route is
 //! gone) and that no actor on this node holds is ended here: its route is
 //! retired, Plex is told through the import's current verified connection
-//! (never the row's stored text), and the row is settled. Ownership is the
+//! (never the row's stored text) with the token of the account the row
+//! played as ([`token_for_row`]), and the row is settled. Ownership is the
 //! route lease, so any node may finish what a lapsed owner left.
 
 use std::collections::HashMap;
@@ -16,12 +17,14 @@ use plurx_core::sharing_plex_sessions::{
     PlexSessionOwner, PlexSessionState, PlexSessionWrite, UnsettledPlexSession,
 };
 use plurx_plex::playback::SessionWire;
-use plurx_plex::PmsError;
+use plurx_plex::{PlexToken, PmsError};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::plex_account::ServerAccess;
 use crate::state::{clock_ms, AppState};
 
+use super::account::{PlayingAccount, TokenSource};
 use super::end::{decide, end_once, EndAttempt, Settlement};
 use super::reader::PlexReader;
 
@@ -172,7 +175,53 @@ async fn end_orphan(
             }
         };
     let client = reader.playback_client(PLAYBACK_TIMEOUT).ok()?;
-    settled(end_once(&client, reader.token(), &wire, None, attempt, now, lease).await)
+    let Some(token) = token_for_row(state, &reader, row).await else {
+        // No token of the row's own account: no stop is sent (another
+        // account's could answer a misleading 404 and settle early). The row
+        // ends `expired` once Plex's own idle expiry has passed.
+        return settled(decide(
+            Err(PmsError::Transport(
+                "no token of the playing account".into(),
+            )),
+            attempt,
+            now,
+            lease,
+        ));
+    };
+    settled(end_once(&client, &token, &wire, None, attempt, now, lease).await)
+}
+
+/// The token that stops a row's transcode: the account it played as
+/// (T4b, amendment 3). `user:` (the importing account) and `admin:` rows
+/// use the import's token. A `viewer:` row uses a token of the same
+/// viewer's own link, and only while that link is still the account the
+/// row names; otherwise `None`.
+pub(crate) async fn token_for_row(
+    state: &AppState,
+    reader: &PlexReader<'_>,
+    row: &UnsettledPlexSession,
+) -> Option<PlexToken> {
+    let user = match PlayingAccount::parse_label(&row.playing_account) {
+        Some((TokenSource::Viewer, user)) if row.playing_user_id == Some(user) => user,
+        // A viewer row that does not read back exactly has no account to
+        // fetch a token for: no stop rather than another account's.
+        Some((TokenSource::Viewer, _)) => return None,
+        _ => return Some(reader.token().clone()),
+    };
+    match state
+        .plex_accounts
+        .server_access(user, &reader.record().client_identifier)
+        .await
+    {
+        Ok((
+            ServerAccess::Listed {
+                account_uuid,
+                token,
+            },
+            _,
+        )) if row.playing_account_uuid.as_deref() == Some(account_uuid.as_str()) => Some(token),
+        _ => None,
+    }
 }
 
 fn settled(attempt: EndAttempt) -> Option<Settlement> {

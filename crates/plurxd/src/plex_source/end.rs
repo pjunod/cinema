@@ -105,7 +105,12 @@ pub(crate) fn decide(
     match stopped {
         Ok(StopOutcome::Stopped) => EndAttempt::Settled(Settlement::Stopped),
         Ok(StopOutcome::Absent) => EndAttempt::Settled(Settlement::Absent),
-        Err(PmsError::Unauthorized) => EndAttempt::Settled(Settlement::TokenRefused),
+        // The playing token can hold no session: refused (401), or refused
+        // this session's stop (403, as `body()` answered both before 403 was
+        // kept apart).
+        Err(PmsError::Unauthorized | PmsError::Forbidden) => {
+            EndAttempt::Settled(Settlement::TokenRefused)
+        }
         Err(_) if now_ms >= lease_expires_ms.saturating_add(EXPIRY_GRACE_MS) => {
             EndAttempt::Settled(Settlement::Expired)
         }
@@ -136,6 +141,10 @@ mod tests {
         );
         assert_eq!(
             decide(Err(PmsError::Unauthorized), 0, 0, EXPIRES),
+            EndAttempt::Settled(Settlement::TokenRefused)
+        );
+        assert_eq!(
+            decide(Err(PmsError::Forbidden), 0, 0, EXPIRES),
             EndAttempt::Settled(Settlement::TokenRefused)
         );
     }

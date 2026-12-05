@@ -405,8 +405,20 @@ pub async fn delete(
         return Err(ApiError::Conflict("cannot delete the last admin".into()));
     }
     proof_revocation.finish(&state).await?;
-    state.sharing.plex_sessions.end_for_user(id);
-    let plex_accounts = state.plex_accounts.clone();
-    tokio::spawn(async move { plex_accounts.forget_deleted_user(id, plex_link).await });
+    // Every playback of the user, and of the imports their link made, ends
+    // and is waited for (at most 10 s) before this server signs out of the
+    // account they had linked (T4b), in the background.
+    let ending = state.clone();
+    tokio::spawn(async move {
+        ending
+            .sharing
+            .plex_sessions
+            .end_for_deleted_user(id, crate::plex_source::playback::PlexSessions::END_WAIT)
+            .await;
+        ending
+            .plex_accounts
+            .forget_deleted_user(id, plex_link)
+            .await;
+    });
     Ok(Json(serde_json::json!({ "ok": true })))
 }

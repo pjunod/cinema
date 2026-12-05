@@ -7,6 +7,7 @@
 //! through Plex's transcoder, `media` serves those sessions' HLS, status and
 //! control, and `sweep` stops and settles what an owner left behind.
 
+pub(crate) mod account;
 pub(crate) mod address;
 pub(crate) mod catalogue;
 pub(crate) mod decision;

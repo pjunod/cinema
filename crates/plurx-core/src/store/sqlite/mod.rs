@@ -84,6 +84,13 @@ const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
+/// The Plex session's playing account uuid (v158); an older source has
+/// none, which the Hiqlite import projects as NULL.
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 158;
+const _: () = assert!(migration_is(
+    PLEX_ACCOUNT_UUID_SCHEMA,
+    super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
+));
 const _: () = assert!(migration_is(
     OFFLINE_STORED_SUBTITLE_SCHEMA,
     super::OFFLINE_STORED_SUBTITLE_COLUMN,
@@ -1435,6 +1442,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
     // v157: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
+    // v158: the Plex account a session plays as, under a user's own link.
+    super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
 /// Highest SQLite schema version this binary can read and migrate.

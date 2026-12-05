@@ -91,16 +91,34 @@ pub async fn link(
 }
 
 /// DELETE /api/v1/plex/account — unlink and sign this server out.
+///
+/// In this order (T4b, amendment 4): the link row goes first (compare and
+/// delete), so every node refuses activation and renewal under it at once;
+/// then playback under the link, and of the imports it made, ends here and
+/// is waited for (at most 10 s), so each stop still holds a token Plex
+/// accepts; then this server signs out with the token read before. When a
+/// concurrent re-link replaced the link first, nothing ends.
 pub async fn unlink(
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<PlexAccountDto>, ApiError> {
-    state
+    let removed = state
         .plex_accounts
         .unlink(user.id)
         .await
         .map_err(api_error)?;
-    // Playback under the link, or of the imports it made, ends now.
-    state.sharing.plex_sessions.end_for_user(user.id);
+    // Nothing removed (no link, or a concurrent re-link won the compare
+    // and delete): the current link's playback goes on.
+    if let Some(link) = removed {
+        state
+            .sharing
+            .plex_sessions
+            .end_for_unlink(
+                user.id,
+                crate::plex_source::playback::PlexSessions::END_WAIT,
+            )
+            .await;
+        state.plex_accounts.sign_out(&link).await;
+    }
     dto(&state, user.id).await
 }

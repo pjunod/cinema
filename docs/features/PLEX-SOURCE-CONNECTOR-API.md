@@ -111,8 +111,11 @@ with the same transcode and a `reasons` entry saying the original is not
 offered from Plex yet; its Start carries no height and plays at the source's
 height (Plex copies H.264 video). A refusal the Start would certainly answer
 is answered here with the same code: `409 sharing_plex_viewer_link_required`,
-`409 sharing_plex_viewer_address_unverified`, and `400
-sharing_invalid_request` for an unknown track. Other failures are the usual
+`409 sharing_plex_viewer_address_unverified`, `400
+sharing_invalid_request` for an unknown track, and the playing-account
+refusals below (`409 sharing_plex_viewer_relink_required`, `409
+sharing_plex_viewer_not_permitted`, `409 sharing_plex_viewer_token_rejected`,
+`503 sharing_plex_account_unavailable`). Other failures are the usual
 decision failures (`503 sharing_decision_unavailable`, `429
 sharing_decision_busy`).
 
@@ -186,6 +189,11 @@ and on control (`400 invalid_control`).
 | Code | Status | Meaning |
 |---|---|---|
 | `sharing_plex_viewer_link_required` | 409 | The server is shared with the importing account; only that account plays it |
+| `sharing_plex_viewer_relink_required` | 409 | plex.tv refused the viewer's own linked account; the viewer links it again (the settings card shows `last_error: "token_rejected"`). Never played under the administrator's account instead |
+| `sharing_plex_viewer_not_permitted` | 409 | The viewer's own Plex account cannot play this title from this server: their share does not show it or the server refused it access (403), or plex.tv stopped listing the server during the Start. Final; never played under the administrator's account |
+| `sharing_plex_viewer_token_rejected` | 409 | The server rejected the viewer's own token, freshly fetched from plex.tv, which still lists the server. Final |
+| `sharing_plex_token_rejected` | 409 | The import's own token cannot play: the server rejected it, or the account that imported the server unlinked (nobody starts under the import's token then, not even as the administrator). An administrator refreshes the Plex import |
+| `sharing_plex_account_unavailable` | 503 | plex.tv could not be asked which servers the viewer's linked account reaches. A linked viewer of an owned server cannot start while plex.tv is down |
 | `sharing_plex_viewer_address_unverified` | 409 | The viewer's address cannot be confirmed (loopback, an unconfigured proxy, or a private address Plex could not tell apart from its own network) |
 | `sharing_plex_remote_not_allowed` | 422 | Plex refused remote playback: neither the server owner has Plex Pass nor the viewer a Remote Watch Pass. Final; not 403, which would retire the viewer's authorization |
 | `sharing_plex_subtitle_unsupported` | 422 | A native subtitle track was asked for; this server can only burn Plex subtitles in |
@@ -193,6 +201,22 @@ and on control (`400 invalid_control`).
 | `sharing_start_conflict` | 409 | The same `request_id` is starting, or was used for another request |
 | `sharing_start_capacity` | 429 | The import already plays its two transcodes, or the Plex server is busy |
 | `sharing_start_unavailable` | 503 | The Plex server, the import or the viewer's authority is unavailable; the file changed |
+
+**Playing account (T4b).** On an owned server, the account that imported it
+plays under the import's token. Any other viewer whose own linked Plex
+account lists the server plays under that account's own server token, so
+Plex's own sharing filters decide what they may play and their own Plex
+history moves; a viewer Plex does not know (no link, or a link that does not
+list the server) plays under the administrator's account. A shared server
+plays only for the account that imported it. The choice is made once per
+Start (and per decision); a quality, audio or subtitle switch keeps it, and
+an exact Start retry replays without asking plex.tv. None of these refusals
+is ever 401 or 403. A session whose account loses access mid-playback ends;
+its later requests answer as an ended session, and the reopened Start
+answers the typed code. Unlinking ends the viewer's sessions under their own
+account (and every session of the imports they made) before this server
+signs out of the account; their sessions under the administrator's account
+play on.
 
 Wire codes on this surface carry the `sharing_plex_` prefix; the unprefixed
 `plex_*` codes below are the admin routes' and log reasons.

@@ -134,6 +134,7 @@ impl PlexConnections {
 fn peer(import: uuid::Uuid, error: PmsError) -> PeerError {
     let reason = match &error {
         PmsError::Unauthorized => "plex_token_rejected",
+        PmsError::Forbidden => "plex_access_refused",
         PmsError::WrongServer | PmsError::Transport(_) => "plex_server_unreachable",
         PmsError::Status(429 | 503) => "plex_busy",
         PmsError::NotFound | PmsError::Status(_) => "plex_status",
@@ -847,6 +848,23 @@ impl<'a> PlexReader<'a> {
             audio: streams(2),
             subtitles: streams(3),
         })
+    }
+
+    /// Whether the account behind `token` sees the item `rating_key` on
+    /// this server (T4b): Plex's own share filters decide what a viewer's
+    /// account may play. A 404 or 403 hides it; a rejected token (401) and
+    /// any other failure are the caller's to answer. Logs never carry the
+    /// token.
+    pub(crate) async fn item_visible(
+        &self,
+        token: &PlexToken,
+        rating_key: &str,
+    ) -> Result<bool, PmsError> {
+        match self.client.item(token, rating_key).await {
+            Ok(Some(page)) => Ok(page.items.iter().any(|m| m.rating_key == rating_key)),
+            Ok(None) | Err(PmsError::NotFound | PmsError::Forbidden) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// The import's Plex record this reader opened.
