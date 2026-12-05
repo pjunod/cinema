@@ -782,51 +782,12 @@ impl CopyPicturePipe {
         }
     }
 
-    /// Bind the rolling child's first fragment to its source pictures, or
-    /// say which part of the binding was missing.
-    async fn observe(
+    async fn read_opening(
         &mut self,
         init: &Init,
         fragment: &fmp4::Fragment,
-        cra: Option<&NativeCraResume>,
-    ) -> Result<RollingCopySourceClock, &'static str> {
-        self.observe_with(
-            init,
-            fragment,
-            fmp4::video_splice::observe_copy_picture_clock,
-            cra,
-        )
-        .await
-    }
-
-    /// The same binding for a writer that only times samples
-    /// ([`fmp4::video_splice::observe_copy_picture_timing`]).
-    async fn observe_timing(
-        &mut self,
-        init: &Init,
-        fragment: &fmp4::Fragment,
-    ) -> Result<fmp4::video_splice::CopiedPictureClock, &'static str> {
-        self.observe_with(
-            init,
-            fragment,
-            fmp4::video_splice::observe_copy_picture_timing,
-            None,
-        )
-        .await
-        .map(|bound| bound.clock)
-    }
-
-    async fn observe_with(
-        &mut self,
-        init: &Init,
-        fragment: &fmp4::Fragment,
-        bind: fn(
-            &fmp4::Fragment,
-            &Init,
-            &[plurx_core::segplan::packet_clock::SourcePictureObservation],
-        ) -> Result<fmp4::video_splice::CopiedPictureClock, fmp4::Fmp4Error>,
-        cra: Option<&NativeCraResume>,
-    ) -> Result<RollingCopySourceClock, &'static str> {
+    ) -> Result<Vec<plurx_core::segplan::packet_clock::SourcePictureObservation>, &'static str>
+    {
         let count = init
             .video()
             .and_then(|video| fragment.track(video.id))
@@ -838,7 +799,7 @@ impl CopyPicturePipe {
         if fragment.len() > plurx_core::transcode::COPY_SEGMENT_MAX_BYTES {
             return Err("resume_clock_fragment_too_large");
         }
-        let observations = tokio::time::timeout(std::time::Duration::from_millis(50), async {
+        tokio::time::timeout(std::time::Duration::from_millis(50), async {
             let mut observations = Vec::with_capacity(count);
             for _ in 0..count {
                 observations.push(
@@ -851,7 +812,17 @@ impl CopyPicturePipe {
             Ok::<_, &'static str>(observations)
         })
         .await
-        .map_err(|_| "resume_clock_records_late")??;
+        .map_err(|_| "resume_clock_records_late")?
+    }
+
+    /// Prove a splice's source-to-copy decode clock from the opening records.
+    fn bind_split_opening(
+        &self,
+        init: &Init,
+        fragment: &fmp4::Fragment,
+        observations: &[plurx_core::segplan::packet_clock::SourcePictureObservation],
+        cra: Option<&NativeCraResume>,
+    ) -> Result<RollingCopySourceClock, &'static str> {
         let clock = if let Some(cra) = cra {
             use sha2::Digest;
             if self.version != cra.source_version
@@ -864,13 +835,13 @@ impl CopyPicturePipe {
             fmp4::video_splice::observe_native_resume_copy_picture_clock(
                 fragment,
                 init,
-                &observations,
+                observations,
             )
         } else {
-            bind(fragment, init, &observations)
+            fmp4::video_splice::observe_copy_picture_clock(fragment, init, observations)
         }
         .map_err(|error| {
-            tracing::info!(target: "plurxd::copyseg", %error, samples = count,
+            tracing::info!(target: "plurxd::copyseg", %error, samples = observations.len(),
                     "native splice copy clock did not match the copied pictures");
             "resume_clock_mismatch"
         })?;
@@ -1219,37 +1190,99 @@ async fn native_fel_reads_verified_split_video_without_muxed_media() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
-async fn native_copy_picture_clock_binds_before_pipe_eof() {
+async fn rolling_opening_shares_split_and_hdr10plus_observations() {
+    use crate::hdr10plus_rolling::{RollingGeneratedHdr10Plus, RollingHdr10PlusState};
+    use plurx_core::store::hdr10plus_generated::Hdr10PlusGeneration;
+    use plurx_core::transcode::hdr10plus_scan::{GeneratedShot, HDR10PLUS_GENERATION_VERSION};
+    use std::sync::Arc;
     use tokio::io::AsyncWriteExt;
-    let mut reader = FragmentReader::new();
-    reader.push(include_bytes!(
-        "../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.mp4"
-    ));
-    let Some(Unit::Init(init)) = reader.next_unit().expect("fixture init") else {
-        panic!("missing fixture init");
-    };
-    let Some(Unit::Fragment(fragment)) = reader.next_unit().expect("fixture fragment") else {
-        panic!("missing fixture fragment");
-    };
-    let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
-    let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
-    write
-        .write_all(include_bytes!(
-            "../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.framehash"
-        ))
-        .await
-        .expect("send first GOP clock");
 
-    // FFmpeg keeps the descriptor open for the ordinary film. Only one
-    // complete record per retained video sample is needed to bind the proof.
-    let witness = clock
-        .observe(&init, &fragment, None)
-        .await
-        .expect("before EOF");
-    assert_eq!(witness.version, "fixture-source");
-    assert_eq!(witness.attempt, 12);
-    assert_eq!(witness.absolute_video_index, 3);
-    drop(write);
+    for (bytes, hashes, time_base, can_splice) in [
+        (
+            include_bytes!("../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.mp4")
+                .as_slice(),
+            include_bytes!(
+                "../../plurx-core/tests/fixtures/dv-runtime/authored-with-aac.framehash"
+            )
+            .as_slice(),
+            (1, 24_000),
+            true,
+        ),
+        (
+            include_bytes!("../../plurx-core/tests/fixtures/dv-runtime/native-cra-resume.mp4")
+                .as_slice(),
+            include_bytes!(
+                "../../plurx-core/tests/fixtures/dv-runtime/native-cra-resume.framehash"
+            )
+            .as_slice(),
+            (1, 1_000),
+            false,
+        ),
+    ] {
+        let mut reader = FragmentReader::new();
+        reader.push(bytes);
+        let Some(Unit::Init(init)) = reader.next_unit().expect("fixture init") else {
+            panic!("missing fixture init");
+        };
+        let Some(Unit::Fragment(mut fragment)) = reader.next_unit().expect("fixture fragment")
+        else {
+            panic!("missing fixture fragment");
+        };
+        let root = crate::test_tempdir().expect("rolling split directory");
+        let split =
+            Arc::new(NativeSplitInventory::with_budget(0, u64::MAX).with_unprocessed_projection());
+        let mut writer = SessionDir::new(root.path().to_owned(), 0, 16, None);
+        writer.split_inventory = Some(Arc::clone(&split));
+        let payload = plurx_core::testfixtures::st2094_40(1);
+        let generation = Arc::new(Hdr10PlusGeneration {
+            file_id: 1,
+            size: 1,
+            mtime: 1,
+            version: HDR10PLUS_GENERATION_VERSION.into(),
+            digest: String::new(),
+            time_base,
+            shots: vec![GeneratedShot {
+                first_pts: 0,
+                end_pts: 100_000,
+                payload: payload.clone(),
+            }],
+            failure: None,
+        });
+        let (report, state) = crate::hdr10plus_rolling::report();
+        writer.hdr10plus = Some(crate::hdr10plus_rolling::RollingHdr10Plus::Generated(
+            RollingGeneratedHdr10Plus::new(generation, report),
+        ));
+        let (read, mut write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
+        writer.picture_clock = Some(CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read));
+        write.write_all(hashes).await.expect("send opening clock");
+
+        // The producer keeps its descriptor open for the rest of the film.
+        writer
+            .observe_first_fragment(&init, &fragment)
+            .await
+            .expect("observe before EOF");
+        assert_eq!(split.source_clock.get().is_some(), can_splice);
+        assert!(writer.split_inventory.is_some());
+        if let Some(witness) = split.source_clock.get() {
+            assert_eq!(witness.version, "fixture-source");
+            assert_eq!(witness.attempt, 12);
+            assert_eq!(witness.absolute_video_index, 3);
+        }
+        writer.rewrite_fragment(&init, &mut fragment).await;
+        writer
+            .hdr10plus
+            .as_mut()
+            .expect("HDR10+ writer")
+            .published();
+        assert_eq!(*state.borrow(), RollingHdr10PlusState::Carrying);
+        let video = init.video().expect("video track");
+        for (_, sample) in fragment.samples_with_bytes(video.id) {
+            let metadata =
+                fmp4::sample_st2094_40(sample.expect("sample"), 4).expect("metadata parses");
+            assert_eq!(metadata.as_deref(), Some(payload.as_ref()));
+        }
+        drop(write);
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1270,14 +1303,14 @@ async fn native_copy_picture_clock_names_why_it_could_not_bind() {
     drop(write);
     let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
     assert_eq!(
-        clock.observe(&init, &fragment, None).await.err(),
+        clock.read_opening(&init, &fragment).await.err(),
         Some("resume_clock_pipe_closed")
     );
     // An open side output that never writes is late, not closed.
     let (read, _write) = tokio::net::UnixStream::pair().expect("fixture picture pipe");
     let mut clock = CopyPicturePipe::spawn("fixture-source".into(), 12, 3, read);
     assert_eq!(
-        clock.observe(&init, &fragment, None).await.err(),
+        clock.read_opening(&init, &fragment).await.err(),
         Some("resume_clock_records_late")
     );
     // The writer's decline is the layout's recorded reason, once, and it does
@@ -3333,20 +3366,41 @@ impl CopyPublicationSink for SessionDir {
         init: &Init,
         fragment: &fmp4::Fragment,
     ) -> Result<(), &'static str> {
+        let needs_hdr10plus_clock = self
+            .hdr10plus
+            .as_ref()
+            .is_some_and(|writer| writer.needs_clock());
         #[cfg(target_os = "linux")]
-        if let Some(split) = self.split_inventory.as_ref().filter(|split| {
+        let split = self.split_inventory.as_ref().filter(|split| {
             split.resume_clock_required
-                || (split.project_unprocessed
-                    && self.picture_clock.is_some()
-                    && self.hdr10plus.is_none())
-        }) {
-            let clock = match self.picture_clock.take() {
-                Some(mut pipe) => {
-                    pipe.observe(init, fragment, split.native_cra_resume.as_ref())
-                        .await
-                }
-                None => Err("resume_clock_pipe_missing"),
-            };
+                || (split.project_unprocessed && self.picture_clock.is_some())
+        });
+        #[cfg(target_os = "linux")]
+        let opening = {
+            if split.is_none() && !needs_hdr10plus_clock {
+                return Ok(());
+            }
+            match self.picture_clock.take() {
+                Some(mut pipe) => pipe
+                    .read_opening(init, fragment)
+                    .await
+                    .map(|records| (pipe, records)),
+                None => Err("copy_picture_clock_pipe_missing"),
+            }
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(split) = split {
+            let clock = opening
+                .as_ref()
+                .map_err(|reason| *reason)
+                .and_then(|(pipe, records)| {
+                    pipe.bind_split_opening(
+                        init,
+                        fragment,
+                        records,
+                        split.native_cra_resume.as_ref(),
+                    )
+                });
             match clock {
                 Ok(clock) => {
                     if let (Some(resume), Some(opening)) =
@@ -3363,12 +3417,7 @@ impl CopyPublicationSink for SessionDir {
                     }
                     let _ = split.source_clock.set(clock);
                 }
-                Err(reason) => {
-                    if !split.resume_clock_required {
-                        // The ordinary split is already usable. Only its later
-                        // picture upgrade depends on this optional witness.
-                        return Ok(());
-                    }
+                Err(reason) if split.resume_clock_required => {
                     if split.refuse_native_cra(reason) {
                         return Err(reason);
                     }
@@ -3378,15 +3427,17 @@ impl CopyPublicationSink for SessionDir {
                     }
                     self.split_inventory = None;
                 }
+                Err(reason) => {
+                    tracing::debug!(
+                        target: "plurxd::copyseg", reason, session = self.diagnostic_session.as_deref(),
+                        "rolling split opened without a picture splice clock"
+                    );
+                }
             }
         }
-        // A generated-HDR10+ copy's clock: the resume clock, when one bound,
-        // proved these same pictures; otherwise the pipe was started for it.
-        if self
-            .hdr10plus
-            .as_ref()
-            .is_some_and(|writer| writer.needs_clock())
-        {
+        if needs_hdr10plus_clock {
+            // Reuse a proved decode clock. A copy that cannot splice can still
+            // time HDR10+ on the same records, without consuming the pipe twice.
             #[cfg(target_os = "linux")]
             let bound = match self
                 .split_inventory
@@ -3394,10 +3445,10 @@ impl CopyPublicationSink for SessionDir {
                 .and_then(|split| split.source_clock.get())
             {
                 Some(resume) => Ok(resume.clock.clone()),
-                None => match self.picture_clock.as_mut() {
-                    Some(pipe) => pipe.observe_timing(init, fragment).await,
-                    None => Err("hdr10plus_clock_pipe_missing"),
-                },
+                None => opening.and_then(|(_, records)| {
+                    fmp4::video_splice::observe_copy_picture_timing(fragment, init, &records)
+                        .map_err(|_| "resume_clock_mismatch")
+                }),
             };
             #[cfg(not(target_os = "linux"))]
             let bound: Result<fmp4::video_splice::CopiedPictureClock, &'static str> = {
