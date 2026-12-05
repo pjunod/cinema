@@ -3178,7 +3178,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Detached blocking jobs hold their custody and credits through
 # completion.
 "crates/plurxd/src/copyrange/split.rs" = 3
-"crates/plurxd/src/copyseg.rs" = 7
+# Includes the test actor owned by the exact FEL return staging regression.
+"crates/plurxd/src/copyseg.rs" = 8
 "crates/plurxd/src/decode_facts/tests.rs" = 1
 "crates/plurxd/src/decoder_health.rs" = 12
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 11
