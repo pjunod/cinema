@@ -1266,6 +1266,10 @@ paths = [
   "crates/plurx-core/src/store/sqlite/{apikeys,users}.rs",
   "crates/plurx-core/src/store/hiqlite.rs",
   "crates/plurxd/src/http/{auth,keys,users}.rs",
+  "crates/plurxd/src/http/access_tokens.rs",
+  "crates/plurx-core/src/store/access_tokens.rs",
+  "crates/plurx-core/src/store/access_tokens.sql",
+  "crates/plurx-core/tests/store_contract/access_tokens.rs",
   "crates/plurxd/src/http/internal_auth_revocation.rs",
   "docs/SECURITY.md",
 ]

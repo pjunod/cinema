@@ -448,11 +448,8 @@ Creating a key with an unknown scope is rejected rather than stored, because a
 typo'd scope produces a key that looks correct in a list and authorizes nothing.
 
 **Where you mint one.** Settings → Integrations → Access tokens →
-**Generate token** → *API key*: name it, tick its permissions, optionally give
-it an end date. The same card renames, re-scopes, disables, re-dates, replaces
-the secret of and revokes keys later. Scripted, it is one request with an
-administrator's bearer — a personal access token made on the same card
-(API.md §4.6), never a sign-in scraped with curl:
+**Generate token** → *API key*; the same card edits and revokes it later.
+Scripted, use an administrator's personal access token (API.md §4.6):
 
 ```bash
 curl -sS -X POST "$PLURX/api/v1/keys" \
