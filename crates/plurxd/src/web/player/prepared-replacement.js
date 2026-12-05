@@ -50,9 +50,6 @@ const PREPARED_HANDOFF_FRAME_AGE_MS=50;
 // Four increasing frames need roughly one eighth of a second at 30 fps;
 // leave a bounded margin for callback jitter without holding two audio clocks.
 const PREPARED_FRAME_PROOF_MS=800;
-// A muted MSE decoder can close a small post-seek clock gap without flushing
-// its buffer again. The incumbent stays at the viewer's chosen rate.
-const PREPARED_MSE_ALIGNMENT_RATE_DELTA=0.2;
 // A switch that never renders is a failed preparation, and the server is owed
 // that answer rather than a 330-second silence.
 const PREPARED_FIRST_FRAME_MS=8000;
@@ -442,7 +439,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     if(preferNativeHls(spare)||!window.Hls||!Hls.isSupported()) preparedNativeAttach(p,state,spare);
     else preparedHlsAttach(p,state,spare);
   }catch(error){
-    failPreparedReplacement(p,state,String(error&&error.message||error),"The browser could not open the enhanced stream.");
+    failPreparedReplacement(p,state,String(error&&error.message||error));
     return null;
   }
   return state;
@@ -523,9 +520,9 @@ function preparedHlsAttach(p,state,spare){
   hls.on(Hls.Events.MANIFEST_PARSED,()=>{
     if(!current()) return;
     notePreparedMetadata(p,state);
-    // Match the viewer's speed before starting the muted successor so the two
-    // clocks advance together during preparation.
-    try{ spare.playbackRate=incumbentElement.playbackRate; }catch(e){}
+    // Muted and hidden, and playing: a paused successor's clock does not track
+    // the incumbent's, and every second of drift is a corrective seek at the
+    // switch.
     try{ const started=spare.play(); if(started&&started.catch) started.catch(()=>{}); }catch(e){}
   });
   if(Hls.Events.BUFFER_APPENDED) hls.on(Hls.Events.BUFFER_APPENDED,()=>{
@@ -536,10 +533,7 @@ function preparedHlsAttach(p,state,spare){
   });
   hls.on(Hls.Events.ERROR,(_,d)=>{
     if(!current()||!d||!d.fatal) return;
-    failPreparedReplacement(p,state,String(d.details||d.type||"hls.js fatal error"),
-      d.type===Hls.ErrorTypes.NETWORK_ERROR
-        ?"The browser could not load the enhanced stream."
-        :"The browser could not play the enhanced media it received.");
+    failPreparedReplacement(p,state,String(d.details||d.type||"hls.js fatal error"));
   });
 }
 // After the first visible frame, the successor needs the same recovery and
@@ -695,7 +689,7 @@ function preparedNativeAttach(p,state,spare){
   };
   const onProgress=()=>{ if(current()) notePreparedBuffer(p,state); };
   const onError=()=>{
-    if(current()) failPreparedReplacement(p,state,"the successor element reported an error","The browser reported a media error while preparing the enhanced video.");
+    if(current()) failPreparedReplacement(p,state,"the successor element reported an error");
   };
   state.nativeListeners=[["loadedmetadata",onMetadata],["progress",onProgress],
     ["timeupdate",onProgress],["error",onError]];
@@ -1039,8 +1033,7 @@ async function alignPreparedReplacement(p,state,v,spare){
   // The incumbent is untouched and still playing. `failPreparedReplacement`
   // settles the staging with the server and hands the directed change its one
   // reopen.
-  failPreparedReplacement(p,state,`could not align: ${lastAlignment}`,
-    "The browser could not seek the enhanced video to the position already playing.");
+  failPreparedReplacement(p,state,`could not align: ${lastAlignment}`);
   return false;
 }
 // A bounded rendezvous, driven by the incumbent rather than the paused spare.
@@ -1172,12 +1165,13 @@ function preparedFrameCadence(previous,current){
   return Number.isInteger(frames)&&frames>0&&Number.isFinite(interval)
     &&interval>0&&interval<=1?interval:null;
 }
-function preparedFrameSkewSeconds(incumbent,target,incumbentRate){
-  if(!incumbent||!target||!Number.isFinite(incumbentRate)||incumbentRate<=0) return null;
+function preparedFramesMeet(incumbent,target,frameSeconds,rate){
+  if(!incumbent||!target||!Number.isFinite(frameSeconds)||frameSeconds<=0
+    ||!Number.isFinite(rate)||rate<=0) return false;
   const values=[incumbent.filmSeconds,target.filmSeconds,incumbent.displayMs,target.displayMs];
-  if(!values.every(Number.isFinite)) return null;
-  const incumbentAtTarget=incumbent.filmSeconds+(target.displayMs-incumbent.displayMs)*incumbentRate/1000;
-  return target.filmSeconds-incumbentAtTarget;
+  if(!values.every(Number.isFinite)) return false;
+  const projected=target.filmSeconds+(incumbent.displayMs-target.displayMs)*rate/1000;
+  return Math.abs(projected-incumbent.filmSeconds)<=frameSeconds+1e-9;
 }
 function exposePreparedReplacementAtFrame(p,state,v,spare){
   const voluntary=!!(p.directedChange&&(p.directedChange.retainIncumbent||p.directedChange.autoMove?.retainIncumbent));
@@ -1199,11 +1193,6 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
   let videoCallbacks=0,badFrames=0,lastFrameAt=null,lastAdvancingFrameAt=null;
-  const incumbentRate=Number(v.playbackRate);
-  const proofDeadline=performance.now()+PREPARED_FRAME_PROOF_MS;
-  let targetRate=incumbentRate,frameSkew=null,firstFrameSkew=null;
-  let incumbentCallbacks=0,comparedPairs=0,rateCorrections=0;
-  let rateRestoredAt=null,discardPendingIncumbent=false,discardPendingTarget=false;
   state.overlapPhase="video";
   const live=()=>PLAYER===p&&preparedState(p)===state
     &&document.getElementById("video")===v&&preparedVideoElement()===spare
@@ -1233,10 +1222,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
         detail:"proof_ready",
         message:`prepared ${state.sessionId} overlap proof ready at_ms=${Math.round(state.overlapProofReadyAtMs)} `+
           `buffer_elapsed_ms=${Math.round(state.overlapProofReadyAtMs-state.bufferReadyAtMs)} `+
-          `video_callbacks=${videoCallbacks} incumbent_callbacks=${incumbentCallbacks} `+
-          `compared_pairs=${comparedPairs} rate_corrections=${rateCorrections} `+
-          `first_frame_skew_ms=${firstFrameSkew==null?"none":Math.round(firstFrameSkew*1000)} `+
-          `frame_skew_ms=${frameSkew==null?"none":Math.round(frameSkew*1000)}`},playbackContext()));
+          `video_callbacks=${videoCallbacks}`},playbackContext()));
       exposePreparedReplacement(p,state,v,spare,playbackFilmPositionMs(v,p));
       return;
     }
@@ -1244,30 +1230,14 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
     const driftMs=Math.round(Math.abs((spare.currentTime||0)-target)*1000);
     const buffered=preparedAlignedBuffered(spare);
-    const now=performance.now();
-    const callbackAgeMs=lastFrameAt==null?null:Math.round(now-lastFrameAt);
-    const incumbentAgeMs=lastIncumbentFrameAt==null?null:Math.round(now-lastIncumbentFrameAt);
-    const frameSkewMs=frameSkew==null?null:Math.round(frameSkew*1000);
+    const callbackAgeMs=lastFrameAt==null?null:Math.round(performance.now()-lastFrameAt);
     const diagnostic=`phase=${phase} video_callbacks=${videoCallbacks} `+
-      `incumbent_callbacks=${incumbentCallbacks} compared_pairs=${comparedPairs} rate_corrections=${rateCorrections} `+
-      `bad_frames=${badFrames} last_frame_age_ms=${callbackAgeMs??"none"} incumbent_age_ms=${incumbentAgeMs??"none"} `+
-      `drift_ms=${driftMs} first_frame_skew_ms=${firstFrameSkew==null?"none":Math.round(firstFrameSkew*1000)} `+
-      `frame_skew_ms=${frameSkewMs??"none"} ready_state=${spare.readyState} buffered=${buffered}`;
-    let explanation="The browser could not verify decoded frames from the enhanced video.";
-    if(reason==="deadline"){
-      if(phase!=="incumbent-frame"){
-        explanation="The browser timed out waiting for advancing frames from the enhanced video.";
-      }else if(frameSkewMs==null){
-        explanation="The browser timed out waiting for current frames from both streams.";
-      }else{
-        explanation=`The browser timed out aligning the two videos. Their last compared frames were ${Math.abs(frameSkewMs)} ms apart.`;
-      }
-    }else if(reason==="viewer-intent"){
-      explanation="Playback changed while the browser was switching to the enhancement.";
-    }else if(reason==="lost-alignment"){
-      explanation="The enhanced video lost its buffered position or playback speed during the switch.";
-    }
-    failPreparedReplacement(p,state,`${reason}: ${diagnostic}`,explanation);
+      `bad_frames=${badFrames} `+
+      `last_frame_age_ms=${callbackAgeMs==null?"none":callbackAgeMs} `+
+      `drift_ms=${driftMs} ready_state=${spare.readyState} buffered=${buffered}`;
+    // A timed-out or misaligned successor has not earned exposure. The
+    // incumbent is still visible and audible, so failure can restore it.
+    failPreparedReplacement(p,state,`${reason}: ${diagnostic}`);
   };
   const requestFrame=()=>{
     if(settled) return;
@@ -1288,15 +1258,11 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       finish(false,"viewer-intent");
       return true;
     }
-    if(Number(v.playbackRate)!==incumbentRate||Number(spare.playbackRate)!==targetRate||!preparedAlignedBuffered(spare)){
+    if(Number(spare.playbackRate)!==Number(v.playbackRate)||!preparedAlignedBuffered(spare)){
       finish(false,"lost-alignment");
       return true;
     }
     const now=performance.now();
-    if(now>=proofDeadline){
-      finish(false,"deadline");
-      return true;
-    }
     if(lastAdvancingFrameAt==null||lastIncumbentFrameAt==null
       ||now-lastAdvancingFrameAt>PREPARED_HANDOFF_FRAME_AGE_MS
       ||now-lastIncumbentFrameAt>PREPARED_HANDOFF_FRAME_AGE_MS) return false;
@@ -1305,50 +1271,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     // deadline, instead of comparing only the incumbent's new frame against
     // the successor's preceding frame. Exposure still requires the same
     // decoded one-frame tolerance and fresh evidence from both observers.
-    frameSkew=preparedFrameSkewSeconds(incumbentFrame,targetFrame,incumbentRate);
-    if(frameSkew==null||!Number.isFinite(frameSeconds)||frameSeconds<=0) return false;
-    if(firstFrameSkew==null) firstFrameSkew=frameSkew;
-    comparedPairs++;
-    if(Math.abs(frameSkew)<=frameSeconds+1e-9){
-      if(targetRate===incumbentRate){
-        finish(true);
-        return true;
-      }
-      // A corrected pair only tells us when to restore the normal rate. The
-      // switch still needs a fresh comparison with both players at that rate.
-      try{
-        spare.playbackRate=incumbentRate;
-        targetRate=incumbentRate;
-        rateRestoredAt=performance.now();
-        discardPendingIncumbent=true;
-        discardPendingTarget=true;
-      }catch(e){
-        finish(false,"lost-alignment");
-        return true;
-      }
-      lastIncumbentFrameAt=null;
-      lastAdvancingFrameAt=null;
-      return false;
-    }
-    // Equal playback rates preserve a post-seek gap. Adjust only the hidden
-    // MSE decoder and only when it can converge within this proof's deadline.
-    // CurrentTime alone never authorizes exposure.
-    const rateDelta=incumbentRate*PREPARED_MSE_ALIGNMENT_RATE_DELTA;
-    if(state.hls&&spare.muted
-       &&Math.abs(frameSkew)-frameSeconds<rateDelta*(proofDeadline-now)/1000){
-      const correctionRate=incumbentRate-Math.sign(frameSkew)*rateDelta;
-      if(correctionRate!==targetRate){
-        try{
-          spare.playbackRate=correctionRate;
-          targetRate=correctionRate;
-          rateCorrections++;
-        }catch(e){
-          finish(false,"lost-alignment");
-          return true;
-        }
-      }
-    }
-    return false;
+    if(!preparedFramesMeet(incumbentFrame,targetFrame,frameSeconds,Number(v.playbackRate))) return false;
+    finish(true);
+    return true;
   };
   const requestIncumbentFrame=()=>{
     if(settled) return;
@@ -1361,13 +1286,6 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
           finish(false,"viewer-intent"); return;
         }
         if(!Number.isFinite(meta?.mediaTime)){ finish(false,"lost-alignment"); return; }
-        incumbentCallbacks++;
-        if(rateRestoredAt!=null){
-          const submitted=meta?.presentationTime;
-          const stale=Number.isFinite(submitted)?submitted<=rateRestoredAt:discardPendingIncumbent;
-          discardPendingIncumbent=false;
-          if(stale){ requestIncumbentFrame(); return; }
-        }
         incumbentFrame={
           filmSeconds:realMediaPositionMs(Number(meta?.mediaTime)*1000,(p.offset||0)*1000,!!p.vod)/1000,
           displayMs:Number.isFinite(meta?.expectedDisplayTime)?meta.expectedDisplayTime:now
@@ -1383,14 +1301,6 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     if(!live()){ finish(false,"stale-owner"); return; }
     lastFrameAt=performance.now();
     videoCallbacks++;
-    // rVFC can deliver a frame after its submission. A same-tick delivery of
-    // a corrected-rate frame cannot prove the first equal-rate pair.
-    if(rateRestoredAt!=null){
-      const submitted=meta?.presentationTime;
-      const stale=Number.isFinite(submitted)?submitted<=rateRestoredAt:discardPendingTarget;
-      discardPendingTarget=false;
-      if(stale){ requestFrame(); return; }
-    }
     const mediaTime=Number(meta&&meta.mediaTime);
     // A seek may leave old-position frames queued after `seeked`. Increasing
     // timestamps alone can then prove the wrong position. Keep the incumbent
@@ -1399,15 +1309,12 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
       filmSeconds:mediaTime+state.mediaOriginMs/1000,
       displayMs:Number.isFinite(meta?.expectedDisplayTime)?meta.expectedDisplayTime:now};
     if(Number.isFinite(mediaTime)&&mediaTime>=0){
-      const interval=preparedFrameCadence(priorFrame,frame);
-      // A dropped picture adds PTS distance without adding a composed frame.
-      // It cannot enlarge the accepted gap, including during rate correction.
-      if(targetRate===incumbentRate&&interval!=null)
-        frameSeconds=frameSeconds==null?interval:Math.min(frameSeconds,interval);
+      frameSeconds=preparedFrameCadence(priorFrame,frame);
       priorFrame=frame;
       targetFrame=frame;
-      if(priorMediaTime!=null&&interval==null) badFrames++;
-      advancingSteps=interval!=null?advancingSteps+1:0;
+      if(priorMediaTime!=null&&mediaTime<=priorMediaTime) badFrames++;
+      advancingSteps=priorMediaTime!=null&&mediaTime>priorMediaTime
+        ?advancingSteps+1:0;
       priorMediaTime=mediaTime;
       lastAdvancingFrameAt=advancingSteps>=PREPARED_MONOTONIC_FRAME_STEPS
         ?performance.now():null;
@@ -1492,8 +1399,7 @@ function exposePreparedReplacementAfterDecodedFrames(p,state,v,spare){
     }
     if(performance.now()-started>=PREPARED_FRAME_PROOF_MS){
       failPreparedReplacement(p,state,`decoded-frame deadline: frames=${count==null?"none":count-initial} `+
-        `drift_ms=${Math.round(Math.abs(at-target)*1000)} ready_state=${spare.readyState}`,
-        "The browser timed out verifying advancing frames at the position already playing.");
+        `drift_ms=${Math.round(Math.abs(at-target)*1000)} ready_state=${spare.readyState}`);
       return;
     }
     state.exposeFrameTimer=setTimeout(observe,40);
@@ -1523,17 +1429,6 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
     playbackRate:retired.playbackRate,
     defaultPlaybackRate:retired.defaultPlaybackRate
   };
-  // Apply the viewer's rate while the incumbent still owns picture and sound.
-  // A browser that cannot apply it must leave that ownership intact.
-  try{
-    spare.defaultPlaybackRate=intent.defaultPlaybackRate;
-    spare.playbackRate=intent.playbackRate;
-  }catch(e){}
-  if(spare.playbackRate!==intent.playbackRate){
-    failPreparedReplacement(p,state,"successor could not apply viewer playback rate",
-      "The enhanced video could not resume at the current playback speed.");
-    return false;
-  }
   detachPreparedOverlapListeners(state);
   state.overlapPhase="exposed";
   state.predecessor={hls:predecessor,element:retired,sessionId:p.sessionId,
@@ -1605,10 +1500,14 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   // watching any more.
   p.preparedCommitting=state;
   markPreparedSettlement(p,state.actionId);
-  // Transfer audio before the DOM swap, with only one audible element.
-  try{ spare.volume=intent.volume; }catch(e){}
-  retired.muted=true;
+  // Apply audio and rate before exposure. In particular, a muted incumbent
+  // must never leak one audible successor frame during the DOM swap.
   spare.muted=intent.muted;
+  try{
+    spare.volume=intent.volume;
+    spare.defaultPlaybackRate=intent.defaultPlaybackRate;
+    spare.playbackRate=intent.playbackRate;
+  }catch(e){}
   spare.style.display="";
   // The prepared video already fills the player in its own compositor layer.
   // Put it above the incumbent without removing the old media layer from
@@ -1619,6 +1518,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   spare.style.zIndex="3";
   spare.removeAttribute("aria-hidden");
   retired.style.pointerEvents="none";
+  retired.muted=true;
   retired.setAttribute("aria-hidden","true");
   // The element the rest of the page addresses is `#video`. Swapping the ids
   // rather than moving nodes keeps every `getElementById("video")` correct

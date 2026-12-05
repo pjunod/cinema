@@ -4332,7 +4332,7 @@ async function main() {
         shippedConst("PREPARED_FIRST_FRAME_MS"),
         shippedConst("PREPARED_MONOTONIC_FRAME_STEPS"),
         shippedConst("PREPARED_HANDOFF_FRAME_AGE_MS"),
-        shippedConst("PREPARED_FRAME_PROOF_MS"), shippedConst("PREPARED_MSE_ALIGNMENT_RATE_DELTA"),
+        shippedConst("PREPARED_FRAME_PROOF_MS"),
         shippedConst("PREPARED_RETIRE_ADVANCING_FRAMES"),
         shippedConst("PREPARED_RETIRE_MAX_MS"),
         shippedConst("PREPARED_RETIRE_IDLE_TIMEOUT_MS"),
@@ -4367,7 +4367,7 @@ async function main() {
         // blank element in front of the viewer.
         shippedSource("alignPreparedReplacement"), shippedSource("holdPreparedNativeSuccessor"), shippedSource("preparedAlignSeek"),
         shippedSource("preparedAlignedBuffered"), shippedSource("preparedFrameCadence"),
-        shippedSource("preparedFrameSkewSeconds"), shippedSource("exposePreparedReplacementAtFrame"),
+        shippedSource("preparedFramesMeet"), shippedSource("exposePreparedReplacementAtFrame"),
         shippedSource("preparedDecodedFrameCount"), shippedSource("exposePreparedReplacementAfterDecodedFrames"),
         shippedSource("exposePreparedReplacement"),
         // D1: the seam's outcome, reported (beacon only).
@@ -7835,19 +7835,19 @@ test("Shared visible commit refusal reopens once and ends both old sessions even
 });
 
 test("prepared frame boundary uses decoded cadence and playback-rate display projection",()=>{
-  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFrameSkewSeconds"),
-    "return {cadence:preparedFrameCadence,skew:preparedFrameSkewSeconds};"].join("\n"));
-  const {cadence,skew}=scope();
+  const scope=new Function([shippedSource("preparedFrameCadence"),shippedSource("preparedFramesMeet"),
+    "return {cadence:preparedFrameCadence,meet:preparedFramesMeet};"].join("\n"));
+  const {cadence,meet}=scope();
   const interval=cadence({mediaTime:8,presentedFrames:10},{mediaTime:8.125,presentedFrames:13});
   assert.ok(Math.abs(interval-1/24)<1e-9,"dropped callbacks retain one-frame cadence");
   const current={filmSeconds:10,displayMs:1000};
-  assert.ok(Math.abs(skew(current,{filmSeconds:9.96,displayMs:1000},1))<=interval);
-  assert.ok(Math.abs(skew(current,{filmSeconds:9.9,displayMs:1000},1))>interval,
+  assert.equal(meet(current,{filmSeconds:9.96,displayMs:1000},interval,1),true);
+  assert.equal(meet(current,{filmSeconds:9.9,displayMs:1000},interval,1),false,
     "a picture inside the former 250ms allowance is still stale");
-  assert.ok(Math.abs(skew(current,{filmSeconds:9.8,displayMs:900},2))<=interval);
-  assert.ok(Math.abs(skew(current,{filmSeconds:9.8,displayMs:900},0.5))>interval);
+  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900},interval,2),true);
+  assert.equal(meet(current,{filmSeconds:9.8,displayMs:900},interval,0.5),false);
   assert.equal(cadence({mediaTime:8,presentedFrames:10},{mediaTime:7,presentedFrames:11}),null);
-  assert.equal(skew(current,null,1),null);
+  assert.equal(meet(current,{filmSeconds:10,displayMs:1000},null,1),false);
 });
 
 
