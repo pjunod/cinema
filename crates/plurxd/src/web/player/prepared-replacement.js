@@ -940,68 +940,72 @@ function commitPreparedReplacement(p,state){
 // Phase one of the switch: put the successor on the incumbent's second while
 // the incumbent is still the one being seen and heard.
 //
-// Chase deliberately aims ahead. Native HLS must retain that decoded position:
-// seeking backward can restart Safari's decoder and spend both seek bounds.
-// Hold the muted successor until the incumbent reaches it instead. If native
-// playback is behind despite covering the incumbent in its buffer, first seek
-// forward to a buffered fixed point: seeking to the moving clock always leaves
-// seek latency behind. MSE keeps its two corrective seeks and buffer checks.
+// Native HLS and MSE HDR10 use a fixed buffered rendezvous. A backward seek
+// can restart the native decoder. Seeking onto the moving clock leaves MSE
+// HDR10 behind by its seek latency, which can exceed the one-frame bound.
+// Hold the muted successor until the incumbent reaches its decoded position.
 async function alignPreparedReplacement(p,state,v,spare){
   const live=()=>PLAYER===p&&preparedState(p)===state
     &&document.getElementById("video")===v&&preparedVideoElement()===spare
     &&playbackOwnsAttachedMedia(p);
   const target=preparedLocalPositionMs(playbackFilmPositionMs(v,p),state.mediaOriginMs)/1000;
-  // Native readiness chooses WHEN to resume, never whether to seek backward.
+  // Readiness chooses when to resume without seeking backward.
   // Incumbent-relative buffer_ready can leave less than a second past the
   // successor itself (the Safari replay had only 496ms). Pause and warm it.
-  if(!state.hls){
+  if(!state.hls||state.selection?.dynamic_range==="hdr10"){
+    const transport=state.hls?"MSE HDR10":"native";
     let deadlineAtMs=Infinity;
-    if((target-spare.currentTime)*1000>preparedClockAlignmentSlackMs(p)){
+    // MSE may expose the old seek's requested position until it settles.
+    // Only a settled position can be ahead of the incumbent for this hold.
+    if((target-spare.currentTime)*1000>preparedClockAlignmentSlackMs(p)
+      ||(state.hls&&spare.seeking)){
       const rate=Number(v.playbackRate),startedAt=performance.now();
       if(!live()) return false;
       if(v.paused||v.seeking||p.wantsPlayback===false||!Number.isFinite(rate)||!(rate>0)){
-        failPreparedReplacement(p,state,"native forward alignment: viewer-intent");return false;
+        failPreparedReplacement(p,state,`${transport} forward alignment: viewer-intent`);return false;
       }
-      // Only the range containing the incumbent can supply this aim. Keep
-      // the existing post-seek runway through the advancing-frame proof,
-      // plus landing/poll tolerance. Those frames consume media time at every
-      // playback rate; a later disjoint range is not buffered evidence here.
+      // Keep the existing post-seek runway through the advancing-frame proof,
+      // plus landing/poll tolerance. MSE can buffer the prepared successor
+      // beginning just ahead of the incumbent. In that case aim inside its
+      // range and let the incumbent reach it without another seek.
       const reserve=(PREPARED_BUFFER_LEAD_MS/2
         +(PREPARED_MONOTONIC_FRAME_STEPS+2)*preparedClockAlignmentSlackMs(p))/1000;
       let wanted=null;
       try{
         for(let i=0;i<spare.buffered.length;i++){
-          if(spare.buffered.start(i)<=target&&spare.buffered.end(i)>=target){
-            const lead=Math.min(PREPARED_CHASE_LEAD_MS/1000,spare.buffered.end(i)-target-reserve);
-            if(lead*1000>preparedClockAlignmentSlackMs(p)) wanted=target+lead;
+          const start=spare.buffered.start(i),end=spare.buffered.end(i);
+          const aim=Math.min(target+PREPARED_CHASE_LEAD_MS/1000,end-reserve);
+          if(start<=aim&&(aim-target)*1000>preparedClockAlignmentSlackMs(p)
+            &&(state.hls||start<=target)){
+            wanted=aim;
             break;
           }
         }
       }catch(e){}
       if(wanted==null){
-        failPreparedReplacement(p,state,"native forward alignment has insufficient contiguous buffer");return false;
+        failPreparedReplacement(p,state,`${transport} forward alignment has insufficient contiguous buffer`);return false;
       }
       deadlineAtMs=startedAt+(wanted-target)*1000/rate+PREPARED_ALIGN_SEEK_MS;
-      try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,"could not pause native successor");return false; }
+      try{ spare.pause(); }catch(e){ failPreparedReplacement(p,state,`could not pause ${transport} successor`);return false; }
       const landed=await preparedAlignSeek(spare,wanted);
       if(!live()) return false;
       if(v.paused||v.seeking||p.wantsPlayback===false||Number(v.playbackRate)!==rate){
-        failPreparedReplacement(p,state,"native forward alignment: viewer-intent");return false;
+        failPreparedReplacement(p,state,`${transport} forward alignment: viewer-intent`);return false;
       }
       clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_forward",
-        message:`prepared ${state.sessionId} native forward alignment seeked=${landed} `+
+        message:`prepared ${state.sessionId} ${transport} forward alignment seeked=${landed} `+
           `elapsed_ms=${Math.round(performance.now()-startedAt)} wanted_ms=${Math.round(wanted*1000)} `+
           `landed_ms=${Math.round(spare.currentTime*1000)} seeking=${spare.seeking} ready_state=${spare.readyState}`},playbackContext()));
-      if(!landed){ failPreparedReplacement(p,state,"native forward alignment seek timed out");return false; }
+      if(!landed){ failPreparedReplacement(p,state,`${transport} forward alignment seek timed out`);return false; }
     }
-    if(!await holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs)||!live()) return false;
+    if(!await holdPreparedSuccessorAtAlignment(p,state,v,spare,transport,deadlineAtMs)||!live()) return false;
     try{
       spare.playbackRate=v.playbackRate;
       const started=spare.play();
       if(started&&started.catch) started.catch(()=>{
-        if(live()&&state.state==="committing") failPreparedReplacement(p,state,"native successor could not resume");
+        if(live()&&state.state==="committing") failPreparedReplacement(p,state,`${transport} successor could not resume`);
       });
-    }catch(e){ failPreparedReplacement(p,state,"native successor could not resume"); return false; }
+    }catch(e){ failPreparedReplacement(p,state,`${transport} successor could not resume`); return false; }
     return exposePreparedReplacementAtFrame(p,state,v,spare);
   }
   let lastAlignment="";
@@ -1043,7 +1047,7 @@ async function alignPreparedReplacement(p,state,v,spare){
 // A bounded rendezvous, driven by the incumbent rather than the paused spare.
 // Reuse the exposure timer/listener ownership so supersede and teardown cancel
 // the wait. No seek, element swap, or audio transfer occurs during the hold.
-function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
+function holdPreparedSuccessorAtAlignment(p,state,v,spare,transport,deadlineAtMs=Infinity){
   return new Promise((resolve)=>{
     const live=()=>PLAYER===p&&preparedState(p)===state
       &&document.getElementById("video")===v&&preparedVideoElement()===spare
@@ -1055,7 +1059,7 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
       settled=true;
       if(state.exposeFrameTimer!=null){ clearTimeout(state.exposeFrameTimer); state.exposeFrameTimer=null; }
       detachPreparedOverlapListeners(state);
-      if(!ok&&live()) failPreparedReplacement(p,state,`native alignment hold: ${reason}`);
+      if(!ok&&live()) failPreparedReplacement(p,state,`${transport} alignment hold: ${reason}`);
       resolve(ok);
     };
     if(!live()||v.paused||v.seeking||p.wantsPlayback===false||!(rate>0)){
@@ -1071,11 +1075,11 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
       Math.min(aheadMs,PREPARED_CHASE_LEAD_MS*2**(PREPARED_CHASE_ATTEMPTS-1))/rate+PREPARED_ALIGN_SEEK_MS,
       deadlineAtMs-startedAt);
     let held=null, warmed=false;
-    state.overlapPhase="native-align-hold";
+    state.overlapPhase="align-hold";
     const through=preparedBufferedThroughMs(state,spare);
     const future=through==null?"none":Math.round(through-state.mediaOriginMs-requested*1000);
     clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_hold",
-      message:`prepared ${state.sessionId} holding native successor at_ms=${Math.round(requested*1000)} `+
+      message:`prepared ${state.sessionId} holding ${transport} successor at_ms=${Math.round(requested*1000)} `+
         `ahead_ms=${Math.round(aheadMs)} future_ms=${future} seeking=${spare.seeking} `+
         `ready_state=${spare.readyState} budget_ms=${Math.round(budgetMs)}`},playbackContext()));
     const check=()=>{
@@ -1111,7 +1115,7 @@ function holdPreparedNativeSuccessor(p,state,v,spare,deadlineAtMs=Infinity){
           }
           if(!buffered){ finish(false,"successor not ready at rendezvous");return; }
           clientLog(Object.assign({level:"info",event:"prepared_replacement",detail:"align_resume",
-            message:`prepared ${state.sessionId} resuming native successor held_at_ms=${Math.round(held*1000)} `+
+            message:`prepared ${state.sessionId} resuming ${transport} successor held_at_ms=${Math.round(held*1000)} `+
               `elapsed_ms=${Math.round(performance.now()-startedAt)} drift_ms=${Math.round((held-target)*1000)}`},playbackContext()));
           finish(true,"");return;
         }
@@ -1197,6 +1201,7 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
   let priorFrame=null,targetFrame=null,frameSeconds=null;
   let incumbentFrame=null,lastIncumbentFrameAt=null;
   let videoCallbacks=0,badFrames=0,lastFrameAt=null,lastAdvancingFrameAt=null;
+  let minFrameErrorMs=Infinity,maxFrameErrorMs=-Infinity;
   state.overlapPhase="video";
   const live=()=>PLAYER===p&&preparedState(p)===state
     &&document.getElementById("video")===v&&preparedVideoElement()===spare
@@ -1235,7 +1240,9 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     const driftMs=Math.round(Math.abs((spare.currentTime||0)-target)*1000);
     const buffered=preparedAlignedBuffered(spare);
     const callbackAgeMs=lastFrameAt==null?null:Math.round(performance.now()-lastFrameAt);
-    const diagnostic=`phase=${phase} video_callbacks=${videoCallbacks} `+
+    const frameError=Number.isFinite(minFrameErrorMs)
+      ?` frame_error_ms=${Math.round(minFrameErrorMs)}..${Math.round(maxFrameErrorMs)}`:"";
+    const diagnostic=`phase=${phase}${frameError} video_callbacks=${videoCallbacks} `+
       `bad_frames=${badFrames} `+
       `last_frame_age_ms=${callbackAgeMs==null?"none":callbackAgeMs} `+
       `drift_ms=${driftMs} ready_state=${spare.readyState} buffered=${buffered}`;
@@ -1270,6 +1277,10 @@ function exposePreparedReplacementAtFrame(p,state,v,spare){
     if(lastAdvancingFrameAt==null||lastIncumbentFrameAt==null
       ||now-lastAdvancingFrameAt>PREPARED_HANDOFF_FRAME_AGE_MS
       ||now-lastIncumbentFrameAt>PREPARED_HANDOFF_FRAME_AGE_MS) return false;
+    const frameErrorMs=(targetFrame.filmSeconds-incumbentFrame.filmSeconds)*1000
+      +(incumbentFrame.displayMs-targetFrame.displayMs)*Number(v.playbackRate);
+    minFrameErrorMs=Math.min(minFrameErrorMs,frameErrorMs);
+    maxFrameErrorMs=Math.max(maxFrameErrorMs,frameErrorMs);
     // The two decoders can deliver callbacks for the same display tick in
     // either order. Recheck when either picture arrives, under the original
     // deadline, instead of comparing only the incumbent's new frame against

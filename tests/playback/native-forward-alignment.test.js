@@ -9,7 +9,7 @@ async function flush(){for(let turn=0;turn<8;turn++)await Promise.resolve();}
 // alignment, seek waiter, hold and paired-frame proof run without replacement.
 // Only the final physical exposure and transport-independent ACK sink are seams.
 function harness({origin=0,rate=1,latency=97,warmAfter=150,landingOffset=0,
-  neverSeek=false,staleSeeked=false,mse=false,growAtWarm=0,buffer=[[1890,1913.876]]}={}){
+  neverSeek=false,staleSeeked=false,mse=false,hdr10=false,growAtWarm=0,buffer=[[1890,1913.876]]}={}){
   let now=0,next=0,attached=true,runway=40,sparePosition=1894.851;
   const timers=new Map(),seeks=[],failed=[],exposed=[],logs=[];
   const timer=(fn,ms)=>{const id=++next;timers.set(id,{fn,at:now+ms});return id;};
@@ -36,7 +36,8 @@ function harness({origin=0,rate=1,latency=97,warmAfter=150,landingOffset=0,
     },delay);
   }});
   const state={actionId:"forward-action",sessionId:"successor",mediaOriginMs:origin,state:"committing",
-    bufferReadyAtMs:0,stageAtMs:0,incumbentElement:incumbent,hls:mse?{}:null};
+    bufferReadyAtMs:0,stageAtMs:0,incumbentElement:incumbent,hls:mse?{}:null,
+    selection:{dynamic_range:hdr10?"hdr10":"sdr"}};
   const player={prepared:state,offset:0,vod:false,hitches:{fps:24},wantsPlayback:true};
   const ctx=vm.createContext({PLAYER:player,document:{getElementById:id=>id==="video"?incumbent:spare},
     performance:{now:()=>now},setTimeout:timer,clearTimeout:id=>timers.delete(id),
@@ -171,6 +172,82 @@ test("warming cannot refresh the absolute forward alignment deadline",async()=>{
   assert.equal(h.failed.length,1);assert.equal(h.exposed.length,0);
   assert.equal(h.now(),2400);assert.match(h.failed[0],/deadline/);
   await h.advance(3000);assert.equal(h.failed.length,1);assert.equal(h.exposed.length,0,"late warming cannot revive an expired alignment");
+});
+
+for(const latency of [49,191])
+  test(`MSE HDR10 uses one buffered forward seek with a ${latency}ms delay`,async()=>{
+    const h=harness({mse:true,hdr10:true,latency});
+    h.start();
+    assert.equal(h.seeks[0].paused,true);
+    assert.ok(h.seeks[0].wanted>h.incumbent.currentTime);
+    await h.until(()=>h.state.overlapPhase==="video"||h.failed.length);
+    assert.equal(h.failed.length,0);
+    assert.equal(h.seeks.length,1);
+    assert.equal(h.incumbent.muted,false);
+    assert.equal(h.spare.muted,true);
+    await h.prove();
+    assert.equal(h.exposed.length,1);
+  });
+
+test("MSE HDR10 holds an already-ahead successor without a backward seek",async()=>{
+  const h=harness({mse:true,hdr10:true,buffer:[[1890,1920]]});
+  h.position(1913);h.start();
+  assert.equal(h.seeks.length,0);
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length);
+  assert.equal(h.failed.length,0);
+  await h.prove();
+  assert.equal(h.exposed.length,1);
+});
+
+test("MSE HDR10 does not hold a pending seek's unverified ahead position",async()=>{
+  const h=harness({mse:true,hdr10:true,latency:191});
+  h.position(1913.7);h.spare.seeking=true;h.start();
+  assert.equal(h.seeks.length,1);
+  assert.ok(h.seeks[0].wanted>h.incumbent.currentTime);
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length);
+  assert.equal(h.failed.length,0);
+  await h.prove();
+  assert.equal(h.exposed.length,1);
+});
+
+test("MSE HDR10 aims inside a successor range that starts ahead of the incumbent",async()=>{
+  const h=harness({mse:true,hdr10:true,buffer:[[1912.5,1920]]});
+  h.start();
+  assert.equal(h.seeks.length,1);
+  assert.ok(h.seeks[0].wanted>=1912.5);
+  assert.ok(h.seeks[0].wanted<=1911.813+3+1e-9);
+  await h.until(()=>h.state.overlapPhase==="video"||h.failed.length);
+  assert.equal(h.failed.length,0);
+  await h.prove();
+  assert.equal(h.exposed.length,1);
+});
+
+test("MSE HDR10 refuses a successor range that starts beyond the forward cap",async()=>{
+  const h=harness({mse:true,hdr10:true,buffer:[[1915,1920]]});
+  h.start();await flush();
+  assert.equal(h.seeks.length,0);
+  assert.equal(h.failed.length,1);
+  assert.match(h.failed[0],/contiguous buffer/);
+  assert.equal(h.exposed.length,0);
+  assert.equal(h.incumbent.muted,false);
+});
+
+test("MSE HDR10 refuses when its held position is evicted but a later range remains",async()=>{
+  const h=harness({mse:true,hdr10:true,buffer:[[1890,1920]]});
+  h.position(1913);h.start();await h.advance(50);
+  h.spare.buffered=ranges([[1913.5,1920]]);
+  await h.advance(20);
+  assert.match(h.failed[0],/lost held buffer/);
+  assert.equal(h.exposed.length,0);
+  assert.equal(h.incumbent.muted,false);
+});
+
+test("MSE HDR10 ignores delayed seek completion after supersession",async()=>{
+  const h=harness({mse:true,hdr10:true,latency:191,staleSeeked:true});
+  h.start();await h.advance(10);h.supersede();await h.advance(2000);
+  assert.equal(h.exposed.length,0);
+  assert.equal(h.incumbent.muted,false);
+  assert.equal(h.timers.size,0);
 });
 
 test("MSE retains its two exact-current corrective seeks and residual-drift refusal",async()=>{
