@@ -4954,6 +4954,20 @@ assert.equal(context.ACT_TIMER, null);
         for call in calls:
             self.assertIn('http.extraheader="AUTHORIZATION: basic $auth"', call)
 
+    def test_release_verification_runs_each_architecture_natively(self):
+        # The reuse job verified arm64 on an X64 runner under QEMU, where
+        # plurxd's bound FFprobe fails with ENOSYS and the container smoke
+        # never became ready, so v0.11.0's recovery could not attach aliases.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        for job in ("image", "reuse"):
+            block = publisher.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
+            self.assertIn("runs-on: ${{ fromJSON(matrix.runs_on) }}", block, job)
+            rows = re.findall(r"- arch: (\w+)\n(?:\s+\w+: .*\n)*?\s+runs_on: '(\[[^']*\])'", block)
+            runners = {arch: json.loads(labels) for arch, labels in rows}
+            self.assertEqual(set(runners), {"amd64", "arm64"}, job)
+            self.assertIn("ARM64", runners["arm64"], job)
+            self.assertNotIn("X64", runners["arm64"], job)
+
     def test_release_registry_and_weekly_readiness_match_ci(self):
         ci = read(".forgejo/workflows/ci.yml")
         publisher = read(".forgejo/workflows/publish-release.yml")
@@ -5300,6 +5314,23 @@ assert.equal(context.ACT_TIMER, null);
                         },
                         set(self_hosted_label_sets(block)),
                         f"{path}:{name} must build each architecture on its own runner",
+                    )
+                    continue
+                if path.endswith("publish-release.yml") and name == "reuse":
+                    # Verifying an existing release starts plurxd per
+                    # architecture, which cannot run under QEMU (v0.11.0).
+                    self.assertEqual(
+                        "    runs-on: ${{ fromJSON(matrix.runs_on) }}",
+                        runs_on.group(0),
+                        f"{path}:{name}",
+                    )
+                    self.assertEqual(
+                        {
+                            ("self-hosted", "Linux", "X64", "lab", "general", "high-cpu"),
+                            ("self-hosted", "Linux", "ARM64", "lab", "release-arm64"),
+                        },
+                        set(self_hosted_label_sets(block)),
+                        f"{path}:{name} must verify each architecture natively",
                     )
                     continue
                 expected = release_general if name in {"resolve", "index"} else release_high_cpu
