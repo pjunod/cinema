@@ -986,7 +986,7 @@ impl TranscodeManager {
     /// `render_admitted`, an admitting verdict still asks for the head to be
     /// rendered (the play target); without, any covering verdict ends it (the
     /// stale-verdict sweep). Off, unconverted, or not a P7 FEL title: nothing.
-    /// Whether a request was made.
+    /// Whether the store accepted a request.
     pub(crate) async fn request_native_fel_measurement(
         &self,
         file_id: i64,
@@ -1046,8 +1046,7 @@ impl TranscodeManager {
                 deadline_ms: now_ms.saturating_add(30 * 60 * 1000),
             })
             .await
-            .map_err(|error| error.to_string())?;
-        Ok(true)
+            .map_err(|error| error.to_string())
     }
 }
 

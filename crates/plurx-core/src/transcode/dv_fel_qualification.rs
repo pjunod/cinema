@@ -364,8 +364,9 @@ impl FelVerdict {
 /// encoded picture, and nothing that only names one machine. Two nodes with
 /// the same GPU model, encoder family and driver release share verdicts; a
 /// render-node path, a PCI slot, a GPU serial, a kernel or LLVM build, or an
-/// FFmpeg rebuild does not split them. Stored in clear beside each verdict so
-/// a verdict says which hardware measured it.
+/// FFmpeg patch rebuild does not split them; an FFmpeg release (its encoder
+/// defaults, rate control and filters) does. Stored in clear beside each
+/// verdict so a verdict says which hardware measured it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EncoderClass {
@@ -375,6 +376,27 @@ pub struct EncoderClass {
     pub gpu: String,
     /// Driver name and release, major.minor (see [`driver_class`]).
     pub driver: String,
+    /// FFmpeg release, major.minor (see [`ffmpeg_class`]).
+    pub ffmpeg: String,
+}
+
+/// `ffmpeg -version`'s first line reduced to `FFmpeg <major.minor>`
+/// (`ffmpeg version 8.0.1-3 Copyright …` is `FFmpeg 8.0`). A line with no
+/// parseable release keeps its whole text, so an unknown build never shares
+/// a class by accident.
+pub fn ffmpeg_class(version_line: &str) -> String {
+    let line = version_line.trim();
+    line.split_whitespace()
+        .skip_while(|word| *word != "version")
+        .nth(1)
+        .and_then(|token| {
+            let token = token.trim_start_matches(['n', 'N']);
+            let mut parts = token.split(|c: char| !c.is_ascii_digit());
+            let major = parts.next().filter(|part| !part.is_empty())?;
+            let minor = parts.next().filter(|part| !part.is_empty())?;
+            Some(format!("FFmpeg {major}.{minor}"))
+        })
+        .unwrap_or_else(|| line.to_owned())
 }
 
 /// A driver description reduced to its name and major.minor release: the
@@ -851,6 +873,7 @@ mod tests {
             family: "Vaapi".into(),
             gpu: "0x1002:0x15bf".into(),
             driver: driver.into(),
+            ffmpeg: "FFmpeg 8.0".into(),
         }
     }
 
@@ -976,14 +999,36 @@ mod tests {
     }
 
     #[test]
+    fn an_ffmpeg_class_is_its_major_minor_release() {
+        assert_eq!(
+            ffmpeg_class("ffmpeg version 8.0.1-3 Copyright (c) 2000-2025 the FFmpeg developers"),
+            "FFmpeg 8.0"
+        );
+        assert_eq!(
+            ffmpeg_class("ffmpeg version n7.1.2 Copyright"),
+            "FFmpeg 7.1"
+        );
+        assert_eq!(
+            ffmpeg_class("ffmpeg version N-118000-gabc"),
+            "ffmpeg version N-118000-gabc"
+        );
+        assert_eq!(ffmpeg_class(" something else "), "something else");
+    }
+
+    #[test]
     fn a_verdict_is_keyed_to_its_reconstruction_recipe_and_encoder_class() {
         let encoder = class("Mesa 26.0");
         let id = identity("renderer-a", "recipe-1", &encoder);
         assert_ne!(id, identity("renderer-b", "recipe-1", &encoder));
         assert_ne!(id, identity("renderer-a", "recipe-2", &encoder));
-        // Another driver release, GPU model or encoder family re-qualifies.
+        // Another driver release, GPU model, encoder family or FFmpeg
+        // release re-qualifies.
         for other in [
             class("Mesa 26.1"),
+            EncoderClass {
+                ffmpeg: "FFmpeg 8.1".into(),
+                ..class("Mesa 26.0")
+            },
             EncoderClass {
                 gpu: "0x1002:0x1900".into(),
                 ..class("Mesa 26.0")

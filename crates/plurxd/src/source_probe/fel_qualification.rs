@@ -2860,6 +2860,7 @@ mod tests {
                         family: "Vaapi".into(),
                         gpu: "0x1002:0x15bf".into(),
                         driver: "Mesa 26.0".into(),
+                        ffmpeg: "FFmpeg 8.0".into(),
                     }),
                 })
                 .expect("receipt JSON"),

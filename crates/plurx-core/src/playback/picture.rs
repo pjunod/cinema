@@ -229,11 +229,18 @@ fn stages_for(
         // one it runs on the first play after the scan, as the frozen play
         // plan decides the recipe. Prepare cannot do it ahead.
         stages.push(match fel_verdict {
-            Some(_) => stage(
+            Some(admitted) => stage(
                 "qualify_fel",
                 "Qualify the FEL",
                 StageState::Done,
-                Some("Measured".to_owned()),
+                Some(
+                    if admitted {
+                        "Measured"
+                    } else {
+                        "Measured: adds less than re-encoding loses"
+                    }
+                    .to_owned(),
+                ),
                 None,
             ),
             None => stage(
@@ -419,6 +426,12 @@ mod tests {
         let measured = picture_outlook(&facts(Some(true)));
         assert_eq!(measured.stages[1].state, StageState::Done);
         assert_eq!(measured.stages[1].detail.as_deref(), Some("Measured"));
+        let refused = picture_outlook(&facts(Some(false)));
+        assert_eq!(refused.stages[1].state, StageState::Done);
+        assert_eq!(
+            refused.stages[1].detail.as_deref(),
+            Some("Measured: adds less than re-encoding loses")
+        );
     }
 
     #[test]

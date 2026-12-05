@@ -904,7 +904,11 @@ async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: 
             return;
         }
     }
-    let titles = match state.store.dv_fel_stale_titles(&identity, 128).await {
+    let titles = match state
+        .store
+        .dv_fel_stale_titles(&identity, scanner, 128)
+        .await
+    {
         Ok(titles) => titles,
         Err(error) => {
             tracing::warn!(%error, "listing FEL titles to re-qualify");

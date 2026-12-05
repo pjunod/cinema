@@ -3322,6 +3322,7 @@ async fn fel_reconstruction_is_served_only_on_an_admitting_verdict_and_otherwise
         family: "vaapi".into(),
         gpu: gpu.into(),
         driver: "Mesa 26.0".into(),
+        ffmpeg: "FFmpeg 8.0".into(),
     };
     let identity = q::identity(
         &scanner,

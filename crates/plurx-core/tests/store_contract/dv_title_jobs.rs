@@ -15,6 +15,7 @@ fn encoder_class() -> plurx_core::transcode::dv_fel_qualification::EncoderClass 
         family: "Vaapi".into(),
         gpu: "0x1002:0x15bf".into(),
         driver: "Mesa 26.0".into(),
+        ffmpeg: "FFmpeg 8.0".into(),
     }
 }
 
@@ -1146,7 +1147,7 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
         // it is what a renderer change re-qualifies.
         assert!(
             store
-                .dv_fel_stale_titles(&identity, 16)
+                .dv_fel_stale_titles(&identity, &scanner, 16)
                 .await
                 .expect("current")
                 .is_empty(),
@@ -1154,13 +1155,26 @@ async fn a_fel_verdict_lives_with_the_title_facts_and_goes_stale_with_its_identi
         );
         assert_eq!(
             store
-                .dv_fel_stale_titles(&"b".repeat(64), 16)
+                .dv_fel_stale_titles(&"b".repeat(64), &scanner, 16)
                 .await
                 .expect("stale"),
             vec![file.id],
             "{backend}"
         );
-        assert!(store.dv_fel_stale_titles(&identity, 0).await.is_err());
+        assert!(store
+            .dv_fel_stale_titles(&identity, &scanner, 0)
+            .await
+            .is_err());
+        // Another scanner's settled title is not one a head measurement here
+        // can reopen.
+        assert!(
+            store
+                .dv_fel_stale_titles(&"b".repeat(64), &"c".repeat(64), 16)
+                .await
+                .expect("other scanner")
+                .is_empty(),
+            "{backend}"
+        );
         // A verdict is never written for a title without an enhancement layer.
         let plain = seed(&store, "title-fel-verdict-mel").await;
         assert!(
@@ -2222,8 +2236,9 @@ async fn fel_head_rebuild_reopens_exact_settled_title_without_remeasurement() {
 
 /// A pre-v4 verdict row (no encoder class) is listed only under its exact
 /// v3 backend identity and only for the title's current source; carrying it
-/// over stores a v4 row that answers the same request and retires the title's
-/// pre-v4 rows, so the next listing is empty.
+/// over stores a v4 row that answers the same request and retires exactly the
+/// row it came from, so the next listing is empty while another node's
+/// pre-v4 row stays for that node to carry over.
 #[tokio::test]
 async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
     use plurx_core::transcode::dv_fel_qualification as q;
@@ -2259,6 +2274,34 @@ async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
             )
             .await
             .expect("pre-v4 row"));
+        // Another node's pre-v4 row, under its own v3 identity.
+        let other_backend = "e".repeat(64);
+        let other_request = q::FelRecipeRequest::new(
+            other_backend.clone(),
+            legacy.request.source_size,
+            legacy.request.source_mtime,
+            legacy.request.envelope,
+            legacy.request.output,
+        );
+        let other = q::FelRecipeVerdict {
+            verdict: q::FelVerdict::unmeasurable(
+                other_request.identity.clone(),
+                file.size,
+                file.mtime,
+                900,
+            ),
+            request: other_request,
+            encoder: None,
+        };
+        assert!(store
+            .put_dv_fel_verdict(
+                file.id,
+                file.size,
+                file.mtime,
+                &serde_json::to_value(&other).expect("other legacy")
+            )
+            .await
+            .expect("other node's pre-v4 row"));
         assert_eq!(
             store
                 .dv_fel_legacy_verdicts(&legacy_backend, 8)
@@ -2296,6 +2339,15 @@ async fn an_exact_pre_v4_fel_verdict_is_carried_over_once() {
                 .await
                 .expect("retired")
                 .is_empty(),
+            "{backend}"
+        );
+        // Only the carried row is retired: the other node can still carry its own.
+        assert_eq!(
+            store
+                .dv_fel_legacy_verdicts(&other_backend, 8)
+                .await
+                .expect("kept"),
+            vec![(file.id, other.clone())],
             "{backend}"
         );
         let stored = store

@@ -3591,9 +3591,14 @@ pub trait BackgroundJobStore: Send + Sync {
         request: super::dv_title_jobs::FelHeadRequest,
     ) -> Result<bool, StoreError>;
     async fn dv_fel_verdict_counts(&self, identity: &str) -> Result<(u64, u64), StoreError>;
-    /// Settled FEL titles whose verdict another FEL identity measured.
-    async fn dv_fel_stale_titles(&self, identity: &str, limit: u32)
-        -> Result<Vec<i64>, StoreError>;
+    /// Settled, complete FEL titles under `scanner` whose verdict another FEL
+    /// identity measured: what a head measurement can re-qualify.
+    async fn dv_fel_stale_titles(
+        &self,
+        identity: &str,
+        scanner: &str,
+        limit: u32,
+    ) -> Result<Vec<i64>, StoreError>;
     /// Pre-v4 verdicts on current sources measured under exactly the v3
     /// `legacy_identity`, with their file ids: what a node whose own v3
     /// identity that is may carry over to its v4 identity. Bounded.
@@ -5099,9 +5104,10 @@ LIMIT 1
     async fn dv_fel_stale_titles(
         &self,
         identity: &str,
+        scanner: &str,
         limit: u32,
     ) -> Result<Vec<i64>, StoreError> {
-        super::dv_title_jobs::stale_fel_titles(self, identity, limit).await
+        super::dv_title_jobs::stale_fel_titles(self, identity, scanner, limit).await
     }
     async fn dv_fel_legacy_verdicts(
         &self,

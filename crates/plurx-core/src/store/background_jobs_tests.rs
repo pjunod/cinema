@@ -2887,6 +2887,7 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
             family: "Vaapi".into(),
             gpu: "0x1002:0x15bf".into(),
             driver: "Mesa 26.0".into(),
+            ffmpeg: "FFmpeg 8.0".into(),
         }),
     };
     let racing = ConsumeBeforeRead {

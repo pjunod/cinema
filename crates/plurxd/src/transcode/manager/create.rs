@@ -29,6 +29,28 @@ struct SourceProcessedInput<'a> {
 }
 
 /// A small driver identity file (`/proc/driver/nvidia/...`), bounded.
+/// This process's FFmpeg release class, read once: the binary does not
+/// change under a running daemon (a deploy restarts it).
+#[cfg(target_os = "linux")]
+async fn fel_ffmpeg_class() -> Result<String, String> {
+    static CLASS: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    CLASS
+        .get_or_try_init(|| async {
+            let text = crate::ffmpeg::probe_ffmpeg(&["-version"])
+                .await
+                .map_err(|error| format!("FFmpeg version unavailable: {error}"))?;
+            let line = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .ok_or("FFmpeg printed no version")?;
+            Ok::<_, String>(plurx_core::transcode::dv_fel_qualification::ffmpeg_class(
+                line,
+            ))
+        })
+        .await
+        .cloned()
+}
+
 #[cfg(target_os = "linux")]
 async fn read_fel_identity_file(path: &std::path::Path) -> Result<String, String> {
     use tokio::io::AsyncReadExt;
@@ -2322,6 +2344,7 @@ impl TranscodeManager {
     ) -> Result<plurx_core::transcode::dv_fel_qualification::EncoderClass, String> {
         use plurx_core::transcode::dv_fel_qualification::{driver_class, EncoderClass};
         Self::require_fel_qualification_backend(encoder)?;
+        let ffmpeg = fel_ffmpeg_class().await?;
         if encoder == Encoder::Nvenc {
             // NVENC uses the driver's default GPU: never guess which model
             // encodes on a machine with more than one.
@@ -2340,6 +2363,7 @@ impl TranscodeManager {
                 family: format!("{encoder:?}"),
                 gpu: format!("{}:{}", device.vendor_id, device.device_id),
                 driver: driver_class(&driver),
+                ffmpeg,
             });
         }
         let driver = self
@@ -2348,16 +2372,23 @@ impl TranscodeManager {
             .as_deref()
             .ok_or("this node's VA driver was not identified by its startup probe")?;
         let path = plurx_core::transcode::vaapi_device();
-        let device = self
+        // A render node the startup probe could not tie to a PCI model (no
+        // sysfs, a symlinked device) is named by its path: stable on this
+        // node, and never shared with another node's GPU by accident.
+        let gpu = self
             .caps
             .graphics_devices
             .iter()
             .find(|device| device.render_node.as_deref() == Some(path.as_str()))
-            .ok_or("the VA render device has no identified PCI model")?;
+            .map_or_else(
+                || format!("render-node:{path}"),
+                |device| format!("{}:{}", device.vendor_id, device.device_id),
+            );
         Ok(EncoderClass {
             family: format!("{encoder:?}"),
-            gpu: format!("{}:{}", device.vendor_id, device.device_id),
+            gpu,
             driver: driver_class(driver),
+            ffmpeg,
         })
     }
 

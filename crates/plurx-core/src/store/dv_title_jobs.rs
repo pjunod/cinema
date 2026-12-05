@@ -738,6 +738,13 @@ AND json_extract(probe_json,'$.plurx_dv_title_v1.schema')=json_extract($1,'$.sch
 /// Store a title's FEL qualification verdict beside its Dolby Vision facts in
 /// its probe document, only while the measured source is still the row's.
 /// A reprobe or source change rewrites the document and drops it.
+///
+/// A title keeps eight recipe rows. When one must go, pre-v4 rows (no encoder
+/// class) go first, then rows derived from another stored measurement, then
+/// the oldest. A row carried over from a pre-v4 one (`derived_from`
+/// `legacy-v3:<key>`) replaces exactly that row; other nodes' pre-v4 rows stay
+/// for their own carry-over. Storing a v4 row drops the v1 verdict and pending
+/// pre-v4 requests.
 pub(super) async fn put_fel_verdict<T: QueueSql>(
     store: &T,
     file_id: i64,
@@ -780,8 +787,12 @@ UPDATE files SET probe_json=json_set(
    SELECT key,value FROM json_each(CASE WHEN json_type(files.probe_json,'$.plurx_dv_fel_variants_v3')='object'
     THEN json_extract(files.probe_json,'$.plurx_dv_fel_variants_v3') ELSE '{}' END)
    WHERE key!=json_extract($1,'$.identity')
-    AND (json_type($1,'$.row.encoder') IS NOT 'object' OR json_type(value,'$.encoder')='object')
-   ORDER BY json_extract(value,'$.verdict.measured_at_ms') DESC,key LIMIT 7)), '{}'),
+    AND key IS NOT (CASE WHEN json_extract($1,'$.row.verdict.derived_from') LIKE 'legacy-v3:%'
+     THEN substr(json_extract($1,'$.row.verdict.derived_from'),11) END)
+   ORDER BY (json_type(value,'$.encoder') IS 'object') DESC,
+    (json_extract(value,'$.verdict.derived_from') IS NULL
+     OR json_extract(value,'$.verdict.derived_from') LIKE 'legacy-v3:%') DESC,
+    json_extract(value,'$.verdict.measured_at_ms') DESC,key LIMIT 7)), '{}'),
   '$.'||json_extract($1,'$.identity'),json(json_extract($1,'$.row'))))
 WHERE id=json_extract($1,'$.file') AND size=json_extract($1,'$.size') AND mtime=json_extract($1,'$.mtime')
  AND dv_profile=7 AND dv_el_present=1 AND json_valid(probe_json)
@@ -981,16 +992,18 @@ ORDER BY f.id LIMIT json_extract($1,'$.limit')"
         .collect())
 }
 
-/// Settled Profile 7 FEL titles whose stored verdict was measured under
-/// another FEL identity (renderer, recipe or encoder), with no title job in
-/// flight: what a renderer change has to re-qualify. Bounded, oldest
-/// generation first.
+/// Settled, complete Profile 7 FEL titles under `scanner` whose stored
+/// verdict was measured under another FEL identity (reconstruction, recipe
+/// or encoder class), with no title job in flight: what a head measurement
+/// on the existing aggregate can re-qualify (the same conditions its enqueue
+/// admits). Bounded, oldest generation first.
 pub(super) async fn stale_fel_titles<T: QueueSql>(
     store: &T,
     identity: &str,
+    scanner: &str,
     limit: u32,
 ) -> Result<Vec<i64>, StoreError> {
-    if !digest(identity) || limit == 0 || limit > 128 {
+    if !digest(identity) || !digest(scanner) || limit == 0 || limit > 128 {
         return Err(StoreError::Task("invalid FEL staleness query".into()));
     }
     #[derive(Deserialize)]
@@ -1002,7 +1015,9 @@ pub(super) async fn stale_fel_titles<T: QueueSql>(
             format!(
                 "SELECT json_object('file_id',f.id) AS result_json
 FROM dv_title_jobs_demand d JOIN files f ON f.id=d.file_id
-WHERE d.terminal=1 AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+WHERE d.terminal=1 AND d.scanner_digest=json_extract($1,'$.scanner')
+ AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.probe_json)
+ AND json_extract(f.probe_json,'$.plurx_dv_title_v1.complete')=1
  AND (json_type(f.probe_json,'$.{key}')='object' OR json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object')
  AND json_extract(f.probe_json,'$.{key}.identity') IS NOT json_extract($1,'$.identity')
  AND NOT EXISTS(SELECT 1 FROM json_each(CASE WHEN json_type(f.probe_json,'$.plurx_dv_fel_variants_v3')='object'
@@ -1015,7 +1030,7 @@ WHERE d.terminal=1 AND f.dv_profile=7 AND f.dv_el_present=1 AND json_valid(f.pro
 ORDER BY d.revision LIMIT json_extract($1,'$.limit')",
                 key = crate::transcode::dv_fel_qualification::PROBE_KEY
             ),
-            encode(&serde_json::json!({"identity": identity, "limit": limit}))?,
+            encode(&serde_json::json!({"identity": identity, "scanner": scanner, "limit": limit}))?,
             false,
             true,
         )
