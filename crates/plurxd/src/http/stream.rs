@@ -379,6 +379,8 @@ pub struct Caps {
     pub dvstatus: Option<String>,
     /// Manual override: `auto` (default) | `original` | `transcode`.
     pub force: Option<String>,
+    /// Planned session transport, using the same values as session creation.
+    pub transport: Option<String>,
     /// Request-local audio choice (`a:{index}`). Absent keeps the shared
     /// playback-default policy; it never writes the server setting.
     pub audio: Option<i64>,
@@ -2905,6 +2907,7 @@ async fn decision_for_file(
                 file.audio_offset_ms,
                 caps.plays_split_av(),
                 hls_copy_scope,
+                q.transport.as_deref(),
             )
         })
         .transpose()
@@ -3799,6 +3802,7 @@ impl StreamQuery {
             dvraw: None,
             dvstatus: None,
             force: self.force.clone(),
+            transport: None,
             audio: None,
             audio_offset_ms: None,
             subtitle: None,

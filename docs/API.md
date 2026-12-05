@@ -1867,9 +1867,12 @@ receiver channel count and sample rate.
 Omit these fields or send empty lists to use the existing audio conversion
 policy. Audio timing offsets and MLP use that policy as well. The fields
 apply to a muxed copy session, for example a create body with `copy: true`
-and `split_audio: false`. Split HLS, direct play, progressive remux, and
-encoded VOD use their existing audio contracts. Dolby Vision conversion
-uses its established audio policy because it can select native split output.
+and `split_audio: false`. Dolby Vision conversion also uses the muxed audio
+contract when native FEL split output is ruled out by the client's HLS sample
+entries or explicit session transport. Send the same `transport` in the
+decision query and the create body, for example `mpv`. When native FEL is
+possible, conversion keeps its established audio policy. Split HLS, direct
+play, progressive remux, and encoded VOD use their existing audio contracts.
 Read the session's `delivered_audio` for the selected track's actual copy or encode decision.
 
 Both wire shapes translate into one `DeviceCaps` and then one `DeviceProfile`,
