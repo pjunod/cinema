@@ -593,6 +593,7 @@ mod dv_processing_wire_tests {
         };
         let levels = plurx_core::scan::dv_levels::DvTitleLevels {
             levels: [1, 2, 8, 254].into(),
+            untyped: Default::default(),
             cm_v40: true,
         };
         let rows = processing_rows(
@@ -669,6 +670,7 @@ mod dv_processing_wire_tests {
         };
         let levels = plurx_core::scan::dv_levels::DvTitleLevels {
             levels: [1, 2, 5, 6, 8, 9, 11, 254].into(),
+            untyped: Default::default(),
             cm_v40: true,
         };
         let rows = DvProcessingRows {

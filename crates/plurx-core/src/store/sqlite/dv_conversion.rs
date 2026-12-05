@@ -1816,6 +1816,9 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
+            // v152 adds the access token extension; the source-tail rewind
+            // removes it while it is empty.
+            "CREATE TABLE IF NOT EXISTS access_tokens_schema",
         ];
 
         assert!(

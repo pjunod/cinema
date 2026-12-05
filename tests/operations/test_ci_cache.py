@@ -1328,10 +1328,60 @@ class CiCacheContractCase(unittest.TestCase):
             # other's target directories mid-build.
             self.assertIn("forgejo-runner-03", outputs["cache_root"])
             self.assertTrue(outputs["cache_root"].startswith(str(tool_cache.resolve())))
+            self.assertTrue(outputs["target_dir"].startswith(outputs["cache_root"]))
             self.assertTrue(Path(outputs["target_dir"]).is_dir())
             written = (fixture / "env").read_text()
             self.assertIn(f"CARGO_HOME={outputs['cache_root']}/cargo-home", written)
             self.assertIn("CARGO_INCREMENTAL=0", written)
+
+    def test_cargo_cache_checks_workspace_target_when_persistent_target_is_too_small(self):
+        block = self._composite_run_block(
+            ".github/actions/cargo-cache/action.yml", "Select and bound"
+        )
+        for workspace_target_gib in (29, 24):
+            with self.subTest(workspace_target_gib=workspace_target_gib):
+                with tempfile.TemporaryDirectory() as directory:
+                    fixture, tool_cache, environment = self._runner_fixture(directory)
+                    workspace = fixture / "workspace"
+                    workspace.mkdir()
+                    (workspace / "scripts").symlink_to(
+                        ROOT / "scripts", target_is_directory=True
+                    )
+                    environment["GITHUB_WORKSPACE"] = str(workspace)
+                    (fixture / "bin" / "df").write_text(
+                        "#!/bin/sh\n"
+                        'case "$2" in\n'
+                        "  */tool-cache/*) total=25165824; available=15728640 ;;\n"
+                        f"  */workspace/target) total=37748736; "
+                        f"available={workspace_target_gib * 1024 * 1024} ;;\n"
+                        "  *) total=37748736; available=30408704 ;;\n"
+                        "esac\n"
+                        "printf '%s\\n' 'Filesystem 1024-blocks Used "
+                        "Available Capacity Mounted'\n"
+                        'printf "fixture %s 0 %s 0%% /fixture\\n" '
+                        '"$total" "$available"\n',
+                        encoding="utf-8",
+                    )
+                    result = subprocess.run(
+                        ["bash", "-c", block],
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                    )
+                    target = workspace / "target"
+                    if workspace_target_gib < 25:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"24G available at {target}, need 25G", result.stderr)
+                        self.assertFalse((fixture / "env").exists())
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(f"29G available at {target} (need 25G)", result.stdout)
+                        written = (fixture / "env").read_text(encoding="utf-8")
+                        outputs = (fixture / "output").read_text(encoding="utf-8")
+                        self.assertIn(f"CARGO_TARGET_DIR={target}\n", written)
+                        self.assertIn(f"CARGO_HOME={tool_cache.resolve()}/", written)
+                        self.assertIn(f"target_dir={target}\n", outputs)
+                        self.assertIn("local=true\n", outputs)
 
     def test_the_buildkit_path_runs_without_a_RUNNER_NAME(self):
         block = self._composite_run_block(

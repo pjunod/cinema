@@ -233,8 +233,8 @@ service path. A site-specific dedicated-account LaunchDaemon is possible, but
 no turnkey one is shipped because its media ACLs and hardware-session policy
 are operator-specific.
 
-The release image contains checksum-pinned `dovi_tool` 2.3.3 and Debian's
-exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
+The release image contains `dovi_tool` 2.3.3 built with plurx's patched RPU
+parser and Debian's exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
 `PATH`, or explicit `PLURX_DOVI_TOOL` and `PLURX_MKVMERGE` paths. Startup probes
 both. If either is missing, too old, or does not return a version, Settings →
 Maintenance names the dependency and disables only on-disk conversion; scanning

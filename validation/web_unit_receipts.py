@@ -39,7 +39,10 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2179 changes only the android and android-release recipes.
 # PR #2195 adds only the cluster features test to web-unit-check.
 # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
-MAKEFILE_SHA256 = '3a89dbd9717d6f895c66c25ed9f69fa28134d6c1bd834f647a7eb0b7a376bb49'
+# PR #2259 adds the Activity controls and Settings Maintenance Node tests to
+# web-unit-check, and the separate activity-browser-check target; PR #2258
+# adds the diagnostics request tests to web-unit-check and unit-diagnostics.
+MAKEFILE_SHA256 = 'a06eab763fd8dbab5638cd871ca41201b4a6e39a489a735c660e6b557f048681'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

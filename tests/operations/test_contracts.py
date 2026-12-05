@@ -1618,19 +1618,31 @@ assert.equal(context.ACT_TIMER, null);
     def test_docker_build_pins_and_verifies_disk_conversion_tools(self):
         media = read("Dockerfile.media-runtime")
         dockerfile = read("Dockerfile")
-        self.assertIn("ARG DOVI_TOOL_VERSION=2.3.3", media)
         self.assertIn("ARG MKVTOOLNIX_VERSION=74.0.0-1", media)
         self.assertIn('"mkvtoolnix=${MKVTOOLNIX_VERSION}"', media)
-        self.assertIn(
-            "dovi_sha=5dae82cb2becd3b9fd726127f936a8d32635e60746d16238fdfded12aa05988c",
-            media,
-        )
-        self.assertIn(
-            "dovi_sha=daf538c275f4e702219ce8eb61db28382193ac9d0126e1ef4185a88303af4485",
-            media,
-        )
-        self.assertIn('sha256sum -c -', media)
-        self.assertIn('dovi_tool --version | grep -F "${DOVI_TOOL_VERSION}"', media)
+        # dovi_tool is built from the pinned source with plurx's patched
+        # parser, never downloaded: an upstream release drops the RPU
+        # extension levels its parser has no type for.
+        self.assertNotIn("releases/download/${DOVI_TOOL_VERSION}", media)
+        self.assertNotIn("DOVI_TOOL_VERSION", media)
+        dovi_stage = media.split(" AS dovi-tool-build\n", 1)[1].split("\nFROM ", 1)[0]
+        for assertion in (
+            "COPY vendor/dolby_vision vendor/dolby_vision/",
+            "COPY vendor/bitvec_helpers vendor/bitvec_helpers/",
+            "prepare-dovi-source.sh /build-inputs/sources /build-inputs/vendor",
+            "cargo build --locked --release",
+            "--bin dovi_tool",
+            # Linked against glibc only: the runtime has no freetype or
+            # fontconfig of its own, and the builder's would hide that.
+            "FREETYPE2_NO_PKG_CONFIG=1",
+            "ldd /opt/dovi-tool/dovi_tool",
+            "bitvec_helpers-LICENSE",
+            "COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/",
+            "sh /build-inputs/controls/test_dovi_tool_unknown_levels.sh",
+        ):
+            with self.subTest(dovi_tool_build=assertion):
+                self.assertIn(assertion, dovi_stage)
+        self.assertIn("dovi_tool --version | grep -qx 'dovi_tool 2\\.3\\.3'", media)
         self.assertIn('mkvmerge --version | grep -F "mkvmerge v74.0.0"', media)
         self.assertIn("PLURX_DOVI_TOOL=/usr/local/bin/dovi_tool", dockerfile)
         self.assertIn("PLURX_MKVMERGE=/usr/bin/mkvmerge", dockerfile)
@@ -1662,9 +1674,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(runtime_image, binary_copy)
         runtime_assets_stage = media.split(runtime_assets_marker, 1)[1].split("\nFROM ", 1)[0]
         for assertion in (
-            "dovi_sha=daf538c275f4e702219ce8eb61db28382193ac9d0126e1ef4185a88303af4485",
-            "sha256sum -c -",
-            'dovi_tool --version | grep -F "${DOVI_TOOL_VERSION}"',
+            "COPY --from=dovi-tool-build /opt/dovi-tool/dovi_tool /usr/local/bin/dovi_tool",
+            "dovi_tool --version | grep -qx 'dovi_tool 2\\.3\\.3'",
             'mkvmerge --version | grep -F "mkvmerge v74.0.0"',
             "/usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -bsfs",
             "/usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -h filter=tonemapx",
@@ -4901,6 +4912,62 @@ assert.equal(context.ACT_TIMER, null);
                 f"{path.relative_to(ROOT)} pipes git show into grep -q",
             )
 
+    def test_local_reusable_workflow_calls_pass_the_secrets_they_use(self):
+        # A job that calls a repository workflow gets no secrets unless it
+        # passes them. release-tag.yml called publish-release.yml without
+        # them, so v0.9.3's registry login ran with an empty token.
+        job_start = re.compile(r"^  [A-Za-z0-9_-]+:\s*$", re.M)
+        local_call = re.compile(r"^    uses:\s*\./(\S+\.ya?ml)\s*$", re.M)
+        checked = 0
+        for directory in (".forgejo", ".github"):
+            for path in sorted((ROOT / directory / "workflows").glob("*.y*ml")):
+                text = path.read_text(encoding="utf-8")
+                jobs = text.split("\njobs:\n", 1)
+                if len(jobs) != 2:
+                    continue
+                body = jobs[1]
+                starts = [m.start() for m in job_start.finditer(body)] + [len(body)]
+                for begin, end in zip(starts, starts[1:]):
+                    block = body[begin:end]
+                    call = local_call.search(block)
+                    if not call:
+                        continue
+                    callee = (ROOT / call.group(1)).read_text(encoding="utf-8")
+                    if "secrets." not in callee:
+                        continue
+                    checked += 1
+                    self.assertRegex(
+                        block, r"(?m)^    secrets:",
+                        f"{path.relative_to(ROOT)} calls {call.group(1)}, which reads "
+                        "secrets, without passing any",
+                    )
+        self.assertGreater(checked, 0)
+
+    def test_release_publication_authenticates_every_remote_tag_read(self):
+        # Every checkout drops its credentials and the repository is private,
+        # so a bare `git ls-remote origin` gets a 401. The v0.11.0 recovery run
+        # built and smoked both images, then failed in the alias job with
+        # "could not read Username" before publishing anything.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        calls = re.findall(r"git(?: -c \S+=\"[^\"]*\")? \\?\s*ls-remote", publisher)
+        self.assertGreater(len(calls), 0)
+        for call in calls:
+            self.assertIn('http.extraheader="AUTHORIZATION: basic $auth"', call)
+
+    def test_release_verification_runs_each_architecture_natively(self):
+        # The reuse job verified arm64 on an X64 runner under QEMU, where
+        # plurxd's bound FFprobe fails with ENOSYS and the container smoke
+        # never became ready, so v0.11.0's recovery could not attach aliases.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        for job in ("image", "reuse"):
+            block = publisher.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
+            self.assertIn("runs-on: ${{ fromJSON(matrix.runs_on) }}", block, job)
+            rows = re.findall(r"- arch: (\w+)\n(?:\s+\w+: .*\n)*?\s+runs_on: '(\[[^']*\])'", block)
+            runners = {arch: json.loads(labels) for arch, labels in rows}
+            self.assertEqual(set(runners), {"amd64", "arm64"}, job)
+            self.assertIn("ARM64", runners["arm64"], job)
+            self.assertNotIn("X64", runners["arm64"], job)
+
     def test_release_registry_and_weekly_readiness_match_ci(self):
         ci = read(".forgejo/workflows/ci.yml")
         publisher = read(".forgejo/workflows/publish-release.yml")
@@ -5247,6 +5314,23 @@ assert.equal(context.ACT_TIMER, null);
                         },
                         set(self_hosted_label_sets(block)),
                         f"{path}:{name} must build each architecture on its own runner",
+                    )
+                    continue
+                if path.endswith("publish-release.yml") and name == "reuse":
+                    # Verifying an existing release starts plurxd per
+                    # architecture, which cannot run under QEMU (v0.11.0).
+                    self.assertEqual(
+                        "    runs-on: ${{ fromJSON(matrix.runs_on) }}",
+                        runs_on.group(0),
+                        f"{path}:{name}",
+                    )
+                    self.assertEqual(
+                        {
+                            ("self-hosted", "Linux", "X64", "lab", "general", "high-cpu"),
+                            ("self-hosted", "Linux", "ARM64", "lab", "release-arm64"),
+                        },
+                        set(self_hosted_label_sets(block)),
+                        f"{path}:{name} must verify each architecture natively",
                     )
                     continue
                 expected = release_general if name in {"resolve", "index"} else release_high_cpu

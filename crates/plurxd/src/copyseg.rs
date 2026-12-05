@@ -431,7 +431,7 @@ pub(crate) fn native_fel_windows(
         .checked_add(frames)
         .ok_or("source frame overflow")?;
     let step = u64::from(grid.denominator);
-    // The rolling HDR10 owner already proved this segment's first picture.
+    // The rolling owner already proved this segment's first picture.
     // Begin with a full private window at that cut so the helper can reuse
     // the same frame cap through the segment. The film-head producer uses
     // its original grid boundaries when preparing indexed reusable media.
@@ -3657,7 +3657,7 @@ async fn blocking_reserved_write<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hdr10_private_windows_fill_from_the_proved_rolling_cut() {
+    fn native_fel_private_windows_fill_from_the_proved_rolling_cut() {
         let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
             .expect("exact movie frame grid");
         let local = super::native_fel_windows(13, 144, grid, Some(3_072))
@@ -3686,6 +3686,24 @@ mod tests {
                 .map(|entry| entry.duration_ticks)
                 .collect::<Vec<_>>(),
             [35 * 1_001, 48 * 1_001, 48 * 1_001, 13 * 1_001],
+        );
+    }
+
+    #[test]
+    fn profile81_resume_windows_fit_one_helper_from_the_ordinary_cut() {
+        let grid = plurx_core::transcode::VodFrameGrid::new(24_000, 1_001)
+            .expect("exact movie frame grid");
+        let first = 1_884 * 48 + 26;
+        let entries = super::native_fel_windows(first, 154, grid, Some(19 * 256))
+            .expect("ordinary Resume segment");
+        assert_eq!(entries[0].start_ticks, first * 1_001);
+        assert_eq!(entries[3].end_ticks(), (first + 154) * 1_001);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.duration_ticks / 1_001)
+                .collect::<Vec<_>>(),
+            [48, 48, 48, 10],
         );
     }
 
@@ -4231,6 +4249,89 @@ mod tests {
         assert!(
             refused.to_string().contains('8'),
             "the segment's RPUs must already declare Profile 8: {refused}"
+        );
+    }
+
+    /// The served session — `init.mp4` then every media segment in playlist
+    /// order — as one fragmented stream.
+    fn served_stream(dir: &Path) -> Vec<u8> {
+        let mut bytes = std::fs::read(dir.join("init.mp4")).expect("init.mp4");
+        let playlist = std::fs::read_to_string(dir.join("index.m3u8")).expect("index.m3u8");
+        let segments: Vec<&str> = playlist
+            .lines()
+            .filter(|line| line.ends_with(".m4s"))
+            .collect();
+        assert!(!segments.is_empty(), "a media segment");
+        for name in segments {
+            bytes.extend(std::fs::read(dir.join(name)).expect("segment"));
+        }
+        bytes
+    }
+
+    /// HLS copy, Dolby Vision preserved: every served sample's RPU carries
+    /// the source's extension blocks — the SYNTHETIC vector's L15, L18,
+    /// extended L11 and level 200 included — identical and in order.
+    #[tokio::test]
+    async fn an_hls_copy_session_keeps_every_extension_block() {
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p81");
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &hevc_source(Some("dolby_vision")),
+            plurx_core::transcode::CopyVideoOptions::new(true, true),
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        let frames = plurx_core::testfixtures::assert_dv_blocks_kept(
+            "HLS copy",
+            &source,
+            &served_stream(dir.path()),
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Every,
+        );
+        assert_eq!(
+            frames,
+            plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+                .expect("source")
+                .len(),
+            "every source frame is served"
+        );
+    }
+
+    /// A converting HLS session (Profile 7 FEL → 8.1) keeps the blocks it
+    /// has no reading for in every served RPU.
+    #[tokio::test]
+    async fn a_converting_hls_session_keeps_unread_extension_blocks() {
+        let source = plurx_core::testfixtures::synthetic_dv_vector("p7-fel");
+        let (media, video) = converting();
+        let dir = tempfile::tempdir().expect("scratch");
+        let outcome = run(
+            &source[..],
+            dir.path().to_path_buf(),
+            "test",
+            brisk(),
+            &media,
+            video,
+            None,
+        )
+        .await;
+        assert!(matches!(outcome, Outcome::Completed(_)), "{outcome:?}");
+        let frames = plurx_core::testfixtures::assert_dv_blocks_kept(
+            "HLS copy, converted to 8.1",
+            &source,
+            &served_stream(dir.path()),
+            Some(0),
+            plurx_core::testfixtures::BlockKeeping::Unread,
+        );
+        assert_eq!(
+            frames,
+            plurx_core::transcode::dv_ext_blocks::fmp4_frame_blocks(&source)
+                .expect("source")
+                .len()
         );
     }
 

@@ -16,6 +16,7 @@ mod avc_qualification;
 mod decode;
 pub mod decoder_inventory;
 mod dolby;
+pub mod dv_ext_blocks;
 pub mod dv_fel_qualification;
 pub mod dv_m7_receipt;
 pub mod dv_m7_scoring;

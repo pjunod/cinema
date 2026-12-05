@@ -596,6 +596,17 @@ pub async fn logout(
     AuthUser(user): AuthUser,
     RawToken(token): RawToken,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    // A personal access token is not a sign-in: signing out with one would
+    // end every device's file grants and leave the token itself working.
+    // Refuse before any side effect and name where it is revoked.
+    if auth::is_personal_access_token(&token) {
+        return Err(ApiError::typed_detail(
+            axum::http::StatusCode::BAD_REQUEST,
+            "personal_access_token",
+            "This is a personal access token, not a sign-in. Revoke it in Settings → Integrations → Access tokens.",
+            serde_json::json!({}),
+        ));
+    }
     let hash = auth::hash_token(&token);
     let proof_revocation = ClusterCacheRevocation::begin_digest(&state, &hash).await?;
     state
@@ -631,6 +642,50 @@ pub(crate) async fn revoke_token_under_exclusion(
         ));
     }
     proof_revocation.finish(state).await?;
+    Ok(())
+}
+
+/// Check a signed-in person's re-entered password before minting a secret
+/// that acts as them (a personal access token). Held to the same throttle and
+/// the same bounded Argon2 workers as sign-in, so a stolen session cannot be
+/// used to guess the account's password any faster than the sign-in form
+/// allows. A wrong password answers `403`, not `401`: the session itself is
+/// valid, and a `401` would sign the browser out.
+pub(crate) async fn confirm_password(
+    state: &AppState,
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+    user: &plurx_core::domain::User,
+    password: &str,
+) -> Result<(), ApiError> {
+    validate_password_size(password)?;
+    let address = client_ip(headers, peer, &state.trusted_proxies);
+    if let Err(retry_after_seconds) = state.login_throttle.check(&user.username, address) {
+        LOGIN_BACKOFF.fetch_add(1, Ordering::Relaxed);
+        return Err(ApiError::TypedRetry {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "login_backoff",
+            message: "too many wrong passwords from this address; retry later".into(),
+            retry_after_seconds,
+        });
+    }
+    let password = password.to_owned();
+    let hash = user.password_hash.clone();
+    let ok = run_password_work(&state.password_capacity, move || {
+        auth::verify_password(&password, &hash)
+    })
+    .await?;
+    if !ok {
+        state.login_throttle.record_failure(&user.username, address);
+        LOGIN_BAD_CREDENTIALS.fetch_add(1, Ordering::Relaxed);
+        return Err(ApiError::typed_detail(
+            StatusCode::FORBIDDEN,
+            "password_incorrect",
+            "That password is not right.",
+            serde_json::json!({}),
+        ));
+    }
+    state.login_throttle.record_success(&user.username, address);
     Ok(())
 }
 
