@@ -675,6 +675,9 @@ fn cli_exit(code: i32, message: impl Into<String>) -> anyhow::Error {
 
 #[cfg(not(plurx_dv_segment_probe))]
 fn main() -> anyhow::Result<()> {
+    // First: nothing may be spawned while the launch lock is still inheritable.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    desktop_control::confine_launch_lock()?;
     if let Some(result) = decode_facts::dispatch_probe_bootstrap() {
         result.context("launching namespace-bound probe")?;
         anyhow::bail!("probe exec unexpectedly returned");

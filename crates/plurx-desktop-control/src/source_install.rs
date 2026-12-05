@@ -688,7 +688,7 @@ pub fn run(candidate_path: &Path) -> Result<ControlResultV1> {
             j.transition(Phase::CleanStop)?;
             store.save(&j)?;
         }
-        let install_lock = launch_lock::acquire(&i, true)?;
+        let install_lock = launch_lock::acquire_for_installation(&i)?;
         positively_stopped()?;
         if let Err(error) = crate::package_locks::check(&i) {
             drop(install_lock);
@@ -921,6 +921,71 @@ mod tests {
         let mut value = serde_json::to_value(c).expect("serialize");
         value["command"] = serde_json::json!("sh");
         assert!(serde_json::from_value::<CandidateV1>(value).is_err());
+    }
+    /// Stands in for a media child the daemon started and did not outlive.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "fixture child that inherits descriptors exactly as a daemon child does; killed and reaped by the test"
+    )]
+    fn lingering_child() -> std::process::Child {
+        std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("fixture child")
+    }
+    #[test]
+    fn a_child_of_the_stopped_daemon_does_not_hold_the_installation_lock() {
+        let scratch = Scratch::new();
+        let i = installation(&scratch.0);
+        launch_lock::initialize(&i).expect("fixture launch lock");
+        let daemon = launch_lock::acquire(&i, false).expect("wrapper shared lock");
+        launch_lock::confine_inherited(daemon.inherited_fd(), &i.paths.state)
+            .expect("daemon confines its lock");
+        let mut child = lingering_child();
+        drop(daemon);
+        let installation = launch_lock::acquire_for_installation(&i);
+        child.kill().expect("stop fixture child");
+        child.wait().expect("reap fixture child");
+        installation.expect("a surviving child holds no part of the daemon's lock");
+    }
+    #[test]
+    fn a_process_that_keeps_the_installation_lock_is_named_in_the_refusal() {
+        let scratch = Scratch::new();
+        let i = installation(&scratch.0);
+        launch_lock::initialize(&i).expect("fixture launch lock");
+        let daemon = launch_lock::acquire(&i, false).expect("wrapper shared lock");
+        // No confinement: the child inherits the lock, as daemon children did.
+        let mut child = lingering_child();
+        drop(daemon);
+        let refused =
+            launch_lock::acquire_exclusive_within(&i, std::time::Duration::from_millis(300));
+        child.kill().expect("stop fixture child");
+        child.wait().expect("reap fixture child");
+        let error = refused.expect_err("an inherited shared lock refuses installation");
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert!(
+            error.message.contains(&format!("(pid {})", child.id())),
+            "refusal names its holder: {}",
+            error.message
+        );
+        launch_lock::acquire_for_installation(&i).expect("released once the holder is gone");
+    }
+    #[test]
+    fn the_daemon_confines_only_its_own_installation_lock() {
+        use std::os::fd::AsRawFd;
+        let scratch = Scratch::new();
+        let i = installation(&scratch.0);
+        launch_lock::initialize(&i).expect("fixture launch lock");
+        let daemon = launch_lock::acquire(&i, false).expect("wrapper shared lock");
+        let fd = daemon.inherited_fd();
+        let close_on_exec = || unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC != 0;
+        assert!(!close_on_exec(), "the wrapper's lock crosses its exec");
+        let other = fs::File::open(scratch.0.join("launch.lock").parent().expect("state"))
+            .expect("another descriptor");
+        assert!(launch_lock::confine_inherited(other.as_raw_fd(), &i.paths.state).is_err());
+        assert!(launch_lock::confine_inherited(0, &i.paths.state).is_err());
+        launch_lock::confine_inherited(fd, &i.paths.state).expect("own lock");
+        assert!(close_on_exec(), "the daemon's lock stops at the daemon");
     }
     #[test]
     fn source_transaction_holds_start_and_package_replacement_cannot_overlap_daemon_lock() {
