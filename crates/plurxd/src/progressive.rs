@@ -205,6 +205,7 @@ impl Streams {
             streams: Arc::clone(self),
             id: id.to_owned(),
             seq: stream.seq,
+            stop: stream.stop.clone(),
         };
         (stream, guard)
     }
@@ -432,6 +433,16 @@ pub struct StreamGuard {
     streams: Arc<Streams>,
     id: String,
     seq: i64,
+    /// The registered stream's admin stop: whoever owns the process behind
+    /// this registration ends it when an admin stops the stream.
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl StreamGuard {
+    /// The admin stop of the stream this guard registered.
+    pub fn stop(&self) -> &tokio_util::sync::CancellationToken {
+        &self.stop
+    }
 }
 
 impl Drop for StreamGuard {

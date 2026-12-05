@@ -21,7 +21,6 @@ async fn remux_owner_ends_the_stream_on_an_admin_stop() {
         serving_rx,
         0,
         Some(registry_guard),
-        stream.stop.clone(),
         None,
         #[cfg(target_os = "linux")]
         None,

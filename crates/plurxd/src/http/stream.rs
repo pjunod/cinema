@@ -4639,7 +4639,6 @@ fn spawn_remux_process_owner(
         serving,
         admitted_generation,
         registry_guard,
-        tokio_util::sync::CancellationToken::new(),
         None,
         #[cfg(target_os = "linux")]
         None,
@@ -4717,7 +4716,6 @@ fn spawn_remux_process_owner_with_source(
     mut serving: tokio::sync::watch::Receiver<crate::serving_fence::ServingState>,
     admitted_generation: u64,
     registry_guard: Option<crate::progressive::StreamGuard>,
-    admin_stop: tokio_util::sync::CancellationToken,
     source_custody: Option<crate::source_input::SourceInput>,
     #[cfg(target_os = "linux")] protection: Option<RemuxProtection>,
 ) -> (
@@ -4729,6 +4727,13 @@ fn spawn_remux_process_owner_with_source(
     let owner_cancel = cancel.clone();
     let fenced = tokio_util::sync::CancellationToken::new();
     let owner_fenced = fenced.clone();
+    // An admin stop of the registered stream ends this process; an
+    // unregistered remux has no admin stop, so its token never fires.
+    let admin_stop = registry_guard
+        .as_ref()
+        .map_or_else(tokio_util::sync::CancellationToken::new, |guard| {
+            guard.stop().clone()
+        });
     #[cfg(target_os = "linux")]
     let process_group = child.id().and_then(|id| i32::try_from(id).ok());
     let task = tokio::spawn(async move {
@@ -5289,18 +5294,12 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     // serving authority during the origin probe is resolved by the same grace
     // as one during playback rather than refusing the start outright.
     let owner_guard = guard.clone();
-    let admin_stop = tracked_stream
-        .as_ref()
-        .map_or_else(tokio_util::sync::CancellationToken::new, |stream| {
-            stream.stop.clone()
-        });
     let (process_guard, fenced, _process_owner) = spawn_remux_process_owner_with_source(
         child,
         child_job,
         serving.clone(),
         admitted_generation,
         owner_guard,
-        admin_stop,
         source_custody,
         #[cfg(target_os = "linux")]
         Some(RemuxProtection {
