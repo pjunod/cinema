@@ -16,10 +16,33 @@ use super::{
     VideoCodec,
 };
 
-/// One fixed clear Main10 Profile 8.1 video initialization. Every new
-/// coded video sequence repeats its producer's original parameter sets.
+enum InBandVideoRange {
+    Profile81,
+    Hdr10 { ordinary: Init },
+}
+
+impl InBandVideoRange {
+    fn configuration<'a>(
+        &self,
+        init: &'a Init,
+    ) -> Result<([&'a [u8]; 3], HvcCLocation), Fmp4Error> {
+        match self {
+            Self::Profile81 => splice_configuration(init),
+            Self::Hdr10 { .. } => {
+                if dolby_vision_record(init)?.is_some() {
+                    return Err(unsupported("HDR10 splice cannot declare Dolby Vision"));
+                }
+                hevc_splice_configuration(init)
+            }
+        }
+    }
+}
+
+/// One fixed Main10 video initialization. Every new coded video sequence
+/// repeats its producer's original parameter sets in band.
 pub struct SpliceVideoFormat {
     init: Init,
+    range: InBandVideoRange,
     hevc_level_idc: u8,
     static_metadata: BTreeMap<u16, Vec<u8>>,
 }
@@ -383,7 +406,35 @@ impl SpliceVideoFormat {
     /// Pin the public sample entry before exposing any segments. The ordinary
     /// rendition supplies its HEVC envelope and existing Dolby signaling.
     pub fn new(ordinary: &Init, timescale: u32) -> Result<Self, Fmp4Error> {
-        let (parameter_sets, location) = splice_configuration(ordinary)?;
+        Self::with_range(ordinary, timescale, InBandVideoRange::Profile81)
+    }
+
+    /// Retain the ordinary clock and one HEV1 init for a clear HDR10 timeline.
+    pub fn new_hdr10(ordinary: &Init) -> Result<Self, Fmp4Error> {
+        let timescale = ordinary
+            .video()
+            .ok_or_else(|| unsupported("HDR10 splice has no ordinary video"))?
+            .timescale;
+        if copy_video_sample_entry_facts(ordinary)?.sample_entry != *b"hvc1" {
+            return Err(unsupported(
+                "HDR10 in-band splice needs an ordinary hvc1 copy",
+            ));
+        }
+        Self::with_range(
+            ordinary,
+            timescale,
+            InBandVideoRange::Hdr10 {
+                ordinary: ordinary.clone(),
+            },
+        )
+    }
+
+    fn with_range(
+        ordinary: &Init,
+        timescale: u32,
+        range: InBandVideoRange,
+    ) -> Result<Self, Fmp4Error> {
+        let (parameter_sets, location) = range.configuration(ordinary)?;
         check_parameter_links(parameter_sets)?;
         if timescale == 0 {
             return malformed("splice output clock is zero");
@@ -411,6 +462,7 @@ impl SpliceVideoFormat {
         set_splice_timescale(&mut init, &location, timescale)?;
         Ok(Self {
             init,
+            range,
             hevc_level_idc,
             static_metadata,
         })
@@ -418,6 +470,17 @@ impl SpliceVideoFormat {
 
     pub fn init(&self) -> &Init {
         &self.init
+    }
+
+    pub fn is_clear_hdr10(&self) -> bool {
+        self.ordinary_hdr10_init().is_some()
+    }
+
+    pub fn ordinary_hdr10_init(&self) -> Option<&Init> {
+        match &self.range {
+            InBandVideoRange::Hdr10 { ordinary } => Some(ordinary),
+            InBandVideoRange::Profile81 => None,
+        }
     }
 
     /// General HEVC level in the initialization the viewer already opened.
@@ -438,7 +501,7 @@ impl SpliceVideoFormat {
 
     /// Establish that both renditions can declare the same sample entry.
     pub fn admit<'a>(&'a self, producer: &'a Init) -> Result<SpliceVideoRendition<'a>, Fmp4Error> {
-        let (parameter_sets, location) = splice_configuration(producer)?;
+        let (parameter_sets, location) = self.range.configuration(producer)?;
         let public = locate_configuring_hvcc(&self.init.bytes)?
             .ok_or_else(|| unsupported("splice output has no HEVC configuration"))?;
         let source_config = &producer.bytes[location.payload.clone()];
@@ -659,6 +722,9 @@ impl<'a> SpliceVideoRendition<'a> {
                     }
                     aud_len = framed.len();
                     return;
+                }
+                62 | 63 if self.format.is_clear_hdr10() => {
+                    failure.get_or_insert("HDR10 splice sample carries Dolby Vision metadata");
                 }
                 // EOB cannot end a continuing rendition.
                 37 => {

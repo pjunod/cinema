@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct RollingHdr10PictureConstraints {
     pub(super) soundtrack_bps: u64,
     pub(super) hevc_level_idc: Option<u8>,
+    in_band: bool,
     producer_attempt: u64,
 }
 
@@ -1819,10 +1820,14 @@ impl TranscodeManager {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn rolling_supports_hdr10_picture_upgrade(&self, session_id: &str) -> bool {
+    pub(crate) async fn rolling_supports_hdr10_picture_upgrade(
+        &self,
+        session_id: &str,
+        require_in_band: bool,
+    ) -> bool {
         self.rolling_hdr10_picture_constraints(session_id)
             .await
-            .is_some()
+            .is_some_and(|constraints| !require_in_band || constraints.in_band)
     }
 
     #[cfg(target_os = "linux")]
@@ -1837,13 +1842,21 @@ impl TranscodeManager {
             .as_ref()
             .filter(|split| split.owns_hdr10_picture_upgrade())?;
         let video = split.active_ids()?.video_facts.as_ref()?;
-        // The RFC 6381 string comes from the published split video init.
-        let hevc_level_idc = video
-            .codec
-            .split('.')
-            .nth(3)
-            .and_then(|tier_level| tier_level.strip_prefix('H'))
-            .and_then(|level| level.parse().ok());
+        let in_band_format = split
+            .committed_video_format()
+            .filter(|format| format.is_clear_hdr10());
+        // Keep the encoder within the actual published decoder envelope.
+        let hevc_level_idc = in_band_format
+            .as_ref()
+            .map(|format| format.hevc_level_idc())
+            .or_else(|| {
+                video
+                    .codec
+                    .split('.')
+                    .nth(3)
+                    .and_then(|tier_level| tier_level.strip_prefix('H'))
+                    .and_then(|level| level.parse().ok())
+            });
         let budget_kbps = session
             .audio_delivery
             .as_ref()
@@ -1851,6 +1864,7 @@ impl TranscodeManager {
         Some(RollingHdr10PictureConstraints {
             soundtrack_bps: u64::from(budget_kbps) * 1000,
             hevc_level_idc,
+            in_band: in_band_format.is_some(),
             producer_attempt: session.control.current_producer_attempt(),
         })
     }
@@ -1953,22 +1967,17 @@ impl TranscodeManager {
         } else {
             0
         };
-        let (format, ordinary_init) = if hdr10 {
+        let format = split.committed_video_format();
+        let ordinary_init = if hdr10 && format.is_none() {
             let ordinary_name =
                 init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch));
-            (
-                None,
-                Some(
-                    split
-                        .open_ordinary_hdr10_init(&session.dir, &ordinary_name)
-                        .await?,
-                ),
+            Some(
+                split
+                    .open_ordinary_hdr10_init(&session.dir, &ordinary_name)
+                    .await?,
             )
         } else {
-            let format = split
-                .committed_video_format()
-                .ok_or("native splice has no committed video format")?;
-            (Some(format), None)
+            None
         };
         let init = format
             .as_ref()
@@ -2231,8 +2240,14 @@ impl TranscodeManager {
                     render.await?
                 };
                 let (prepared_init, packaged) = if let Some(format) = format.as_ref() {
-                    (
-                        None,
+                    let packaged = if format.is_clear_hdr10() {
+                        crate::copyseg::NativeFelSegment::package_hdr10_in_band(
+                            format,
+                            &segment,
+                            windows,
+                            first_sequence,
+                        )?
+                    } else {
                         crate::copyseg::NativeFelSegment::package(
                             &segment,
                             track,
@@ -2240,8 +2255,9 @@ impl TranscodeManager {
                             format,
                             windows,
                             first_sequence,
-                        )?,
-                    )
+                        )?
+                    };
+                    (None, packaged)
                 } else {
                     let (init, packaged) = crate::copyseg::NativeFelSegment::package_hdr10(
                         init,

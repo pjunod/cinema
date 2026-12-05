@@ -2862,6 +2862,7 @@ impl TranscodeManager {
             false,
             false,
             false,
+            false,
             None,
             None,
             #[cfg(target_os = "linux")]
@@ -2913,6 +2914,7 @@ impl TranscodeManager {
         source_telemetry: bool,
         allow_native_split: bool,
         allow_basic_split: bool,
+        linux_hdr10_in_band: bool,
         expected_layout: Option<&crate::transcode::RollingHlsLayout>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
         #[cfg(target_os = "linux")] prepared_native_fel: Option<PreparedNativeFelStart>,
@@ -3932,7 +3934,7 @@ impl TranscodeManager {
                 let split = if options.convert_dolby_vision {
                     split
                 } else {
-                    split.with_unprocessed_projection()
+                    split.with_unprocessed_projection().with_hdr10_in_band(linux_hdr10_in_band)
                 };
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };

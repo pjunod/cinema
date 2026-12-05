@@ -1557,6 +1557,14 @@ impl TranscodeManager {
                 dual_layer_as_copied,
             } => {
                 let hdr10plus_generated = crate::hdr10plus_copy_serving::wants_generated(req);
+                let linux_hdr10_in_band = cfg!(target_os = "linux")
+                    && crate::http::hls::processed_upgrade::linux_picture_splice_admitted(
+                        req.presentation,
+                        req.transport.as_deref(),
+                        req.processed_upgrade_ask()
+                            .as_ref()
+                            .and_then(|ask| ask.canonical_caps.as_ref()),
+                    );
                 let open_copy = |allow_native_fel, #[cfg(target_os = "linux")] prepared| {
                     self.start_copy_with_audio_offset(
                         req.file_id,
@@ -1582,6 +1590,7 @@ impl TranscodeManager {
                         req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
                         allow_native_fel,
                         req.split_audio,
+                        linux_hdr10_in_band,
                         req.rolling_hls_layout.as_ref(),
                         plan,
                         #[cfg(target_os = "linux")]
