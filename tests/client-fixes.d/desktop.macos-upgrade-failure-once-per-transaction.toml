@@ -1,0 +1,16 @@
+[[fixes]]
+id = "desktop.macos-upgrade-failure-once-per-transaction"
+commits = ["bb8ba94098bcde8232647fbe434c2ebcb3d1def5", "3385ef889f623bad09bc02d213084f321dd05a48"]
+source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
+source_anchor = "|| snapshot.update?.transactionId != update.transactionId"
+test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
+test_anchor = "func testPollingAnUnchangedFailureDoesNotRepresentTheWindow()"
+
+[[fixes]]
+id = "desktop.tray-core-upgrade-failure-once-per-transaction"
+commits = []
+supplements = "desktop.macos-upgrade-failure-once-per-transaction"
+source = "crates/plurx-tray/src/core.rs"
+source_anchor = "|| previous.map(|u| &u.transaction_id) != Some(&update.transaction_id);"
+test = "crates/plurx-tray/src/tests.rs"
+test_anchor = "fn polled_failure_is_announced_once_per_transaction()"

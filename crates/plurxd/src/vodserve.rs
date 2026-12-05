@@ -980,6 +980,8 @@ pub struct VodDeliveryInfo {
     pub item_id: i64,
     pub item_title: String,
     pub user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], if known.
+    pub client: Option<&'static str>,
     pub target_height: i64,
     pub started_unix: i64,
     pub idle_seconds: u64,
@@ -993,6 +995,8 @@ pub struct VodDeliveryInfo {
     pub delivered_bytes: i64,
     pub delivered_bps: Option<i64>,
     pub delivered_idle_ms: i64,
+    /// The peer whose remote START created this session, if any.
+    pub placed_by_node_id: Option<String>,
 }
 
 /// What [`VodServe::try_create`] answers when the VOD presentation can serve

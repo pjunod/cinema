@@ -5203,9 +5203,17 @@ struct ClusterDelivery {
     started_unix: i64,
     idle_seconds: u64,
     session_id: Option<String>,
+    /// See [`Delivery::stop_kind`]; `node_id` is where the stop goes.
+    stop_kind: Option<&'static str>,
+    stop_id: Option<String>,
     delivered_bytes: Option<i64>,
     delivered_bps: Option<i64>,
     node_id: String,
+    #[serde(flatten)]
+    viewer: super::internal_activity::DeliveryViewer,
+    /// Viewer's node, worker and path; empty from a peer that predates them.
+    #[serde(flatten)]
+    route: super::internal_activity::ActivityRoute,
 }
 
 impl ClusterDelivery {
@@ -5221,14 +5229,28 @@ impl ClusterDelivery {
             started_unix: delivery.started_unix,
             idle_seconds: delivery.idle_seconds,
             session_id: delivery.session_id,
+            stop_kind: delivery.stop_kind,
+            stop_id: delivery.stop_id,
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id: node_id.to_owned(),
+            viewer: delivery.viewer,
+            route: delivery.route,
         }
     }
 
     fn peer(delivery: ActivityDelivery, node_id: String) -> Self {
+        // A peer's session rows stop by their one-way session id, as local
+        // ones do; a sessionless row carries its own handle (or none, from a
+        // peer that predates it, which then offers no Stop).
+        let (stop_kind, stop_id) = match (&delivery.stop_id, &delivery.session_id) {
+            (Some(stop_id), _) => (Some("direct"), Some(stop_id.clone())),
+            (None, Some(session_id)) => (Some("session"), Some(session_id.clone())),
+            (None, None) => (None, None),
+        };
         Self {
+            stop_kind,
+            stop_id,
             vod_observation: delivery.vod_observation,
             method: delivery.method,
             presentation: delivery.presentation,
@@ -5242,6 +5264,8 @@ impl ClusterDelivery {
             delivered_bytes: delivery.delivered_bytes,
             delivered_bps: delivery.delivered_bps,
             node_id,
+            viewer: delivery.viewer,
+            route: delivery.route,
         }
     }
 }
@@ -5361,6 +5385,24 @@ fn clustered_deliveries(
                     .map(|delivery| ClusterDelivery::peer(delivery, node_id.clone())),
             );
         }
+    }
+    // The worker reports a remote-placed stream; the node that placed it
+    // holds the attempts. Join them here, where both are in hand.
+    let mut placements = super::internal_activity::recent_stream_placements();
+    if let PeerActivityRead::Peers(outcomes) = peers {
+        for (_, outcome) in outcomes.iter() {
+            if let PeerActivityOutcome::Answered(snapshot) = outcome {
+                placements.extend(snapshot.placements.iter().cloned());
+            }
+        }
+    }
+    for delivery in &mut out {
+        super::internal_activity::join_stream_placements(
+            &mut delivery.route,
+            delivery.session_id.as_deref(),
+            &delivery.node_id,
+            &placements,
+        );
     }
     out.sort_by(|left, right| {
         right
@@ -5600,6 +5642,65 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
+/// Library scan state, one row per library, in the shape `scans` has always
+/// had on the detail response.
+async fn scan_rows(state: &AppState) -> Result<Vec<serde_json::Value>, ApiError> {
+    let statuses = state.jobs.all_statuses().await;
+    let names: HashMap<i64, String> = if statuses.is_empty() {
+        HashMap::new()
+    } else {
+        state
+            .store
+            .list_libraries()
+            .await?
+            .into_iter()
+            .map(|l| (l.id, l.name))
+            .collect()
+    };
+    Ok(statuses
+        .into_iter()
+        .map(|(id, st)| {
+            serde_json::json!({
+                "library_id": id,
+                "library": names.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),
+                "status": st,
+            })
+        })
+        .collect())
+}
+
+/// The pre-transcode pass's current title with the node running it, so a
+/// clustered page can put its Stop and Skip beside the right machine.
+async fn producing_row(state: &AppState) -> Option<serde_json::Value> {
+    let now = state.jobs.producing_now().await?;
+    let mut row = serde_json::to_value(now).ok()?;
+    row["node_id"] = serde_json::json!(state.node_id);
+    Some(row)
+}
+
+fn json_rows<T: Serialize>(
+    rows: impl IntoIterator<Item = T>,
+) -> Result<Vec<serde_json::Value>, ApiError> {
+    rows.into_iter()
+        .map(|row| serde_json::to_value(row).map_err(|error| ApiError::Internal(error.to_string())))
+        .collect()
+}
+
+/// This node's work besides streams, for a peer's Activity snapshot. Every
+/// list is the node's own; the asking ingress strips the operator-only ones
+/// for a household reader. A list that cannot be read is sent empty rather
+/// than failing the whole snapshot.
+pub(super) async fn local_node_work(state: &AppState) -> super::internal_activity::NodeWork {
+    let offline = offline_work(state).await.unwrap_or_default();
+    super::internal_activity::NodeWork {
+        processes: json_rows(plurx_core::process::priority::running()).unwrap_or_default(),
+        retained_output: json_rows(state.transcode.retained_output_snapshot()).unwrap_or_default(),
+        producing: producing_row(state).await,
+        offline: json_rows(&offline).unwrap_or_default(),
+        scans: scan_rows(state).await.unwrap_or_default(),
+    }
+}
+
 async fn offline_work(state: &AppState) -> Result<Vec<OfflineWork>, ApiError> {
     let now = now_unix();
     let rows = state
@@ -5671,15 +5772,22 @@ pub async fn activity(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Activity>>, ApiError> {
     if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
-        return Ok(Json(local_activity(&state).await?));
+        let mut activities = local_activity(&state).await?;
+        activities.extend(background_jobs_activity(&state).await);
+        return Ok(Json(activities));
     }
 
     // Local Store work and the bounded peer round overlap. A healthy peer can
     // never add another sequential wave to the page, and the common two-second
     // peer deadline remains the only added clustered wait.
-    let (activities, peers) = tokio::join!(local_activity(&state), peer_activity(&state));
+    let (activities, peers, background) = tokio::join!(
+        local_activity(&state),
+        peer_activity(&state),
+        background_jobs_activity(&state)
+    );
     let mut activities = activities?;
     if matches!(peers, PeerActivityRead::LocalOnly) {
+        activities.extend(background);
         return Ok(Json(activities));
     }
 
@@ -5756,7 +5864,43 @@ pub async fn activity(
             },
         );
     }
+    activities.extend(background);
     Ok(Json(activities))
+}
+
+/// The header pill's count of durable background jobs running anywhere in
+/// the cluster: one grouped count over the shared queue, the same read the
+/// Background jobs page makes. `None` when nothing runs or the queue cannot
+/// be read; the pill is a hint and must not fail the indicator.
+async fn background_jobs_activity(state: &AppState) -> Option<Activity> {
+    let counts = match state.store.job_counts(crate::state::clock_ms()).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::debug!(%error, "background job counts unavailable for the activity pill");
+            return None;
+        }
+    };
+    running_jobs_activity(&counts)
+}
+
+fn running_jobs_activity(
+    counts: &[plurx_core::store::background_jobs::JobCount],
+) -> Option<Activity> {
+    let running = counts
+        .iter()
+        .filter(|count| count.state == "running")
+        .map(|count| count.count.max(0))
+        .sum::<i64>();
+    (running > 0).then(|| Activity {
+        kind: "background_jobs",
+        label: if running == 1 {
+            "1 background job running".to_owned()
+        } else {
+            format!("{running} background jobs running")
+        },
+        detail: None,
+        percent: None,
+    })
 }
 
 /// One capture, in the words an operator needs: which channel, why it is
@@ -5974,11 +6118,24 @@ pub struct Delivery {
     /// One-way correlation for the `sessions` row this stream belongs to.
     /// The raw HLS capability is never exposed through diagnostics.
     pub session_id: Option<String>,
+    /// What `POST /activity/streams/stop` takes for this row: `kind` is
+    /// `session` (an HLS/VOD session, `stop_id` = `session_id`) or `direct`
+    /// (a direct play or progressive remux, `stop_id` its one-way handle).
+    pub stop_kind: Option<&'static str>,
+    pub stop_id: Option<String>,
     /// Bytes handed to this client, where anything counts them. Direct play
     /// counts nothing: `serve_file_range` hands a file to axum and never sees
     /// the bytes leave, and metering it would mean wrapping every 206 body.
     pub delivered_bytes: Option<i64>,
     pub delivered_bps: Option<i64>,
+    /// `client` (device label), `position_ms` and `position_age_ms` for a
+    /// direct play or remux; absent where the server does not know them.
+    #[serde(flatten)]
+    pub viewer: super::internal_activity::DeliveryViewer,
+    /// Viewer's node, worker and how the work got there
+    /// (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
+    #[serde(flatten)]
+    pub route: super::internal_activity::ActivityRoute,
 }
 
 /// Everything currently being delivered, from the three places that know.
@@ -5991,6 +6148,7 @@ pub struct Delivery {
 /// answer onto the other. Here, in an async handler, both can simply be read.
 async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Vec<Delivery>) {
     let sessions = state.transcode.list_deliveries().await;
+    let sharing_sources = state.transcode.source_session_ids();
     let mut out: Vec<Delivery> = sessions
         .iter()
         .map(|(s, method)| Delivery {
@@ -6004,8 +6162,21 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             started_unix: s.started_unix,
             idle_seconds: s.idle_seconds,
             session_id: Some(crate::transcode::session_log_id(&s.id)),
+            stop_kind: Some("session"),
+            stop_id: Some(crate::transcode::session_log_id(&s.id)),
             delivered_bytes: Some(s.delivered_bytes),
             delivered_bps: s.delivered_bps,
+            viewer: Default::default(),
+            route: if sharing_sources.contains(&s.id) {
+                super::internal_activity::vod_route(
+                    &s.id,
+                    &s.placement,
+                    &sharing_sources,
+                    &state.node_id,
+                )
+            } else {
+                super::internal_activity::ActivityRoute::for_session(&s.placement, &state.node_id)
+            },
         })
         .collect();
 
@@ -6027,8 +6198,16 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             // since a byte left it is the same question.
             idle_seconds: (stream.delivered_idle_ms.max(0) / 1_000) as u64,
             session_id: None,
+            stop_kind: Some("direct"),
+            stop_id: Some(stream.stop_id),
             delivered_bytes: Some(stream.delivered_bytes),
             delivered_bps: stream.delivered_bps,
+            viewer: super::internal_activity::DeliveryViewer {
+                client: stream.client.map(str::to_owned),
+                position_ms: stream.position_ms,
+                position_age_ms: stream.position_age_ms,
+            },
+            route: super::internal_activity::ActivityRoute::local(&state.node_id),
         });
     }
     for play in state.direct_plays.list() {
@@ -6043,8 +6222,16 @@ async fn deliveries(state: &AppState) -> (Vec<crate::transcode::SessionInfo>, Ve
             started_unix: play.started_unix,
             idle_seconds: play.idle_seconds,
             session_id: None,
+            stop_kind: Some("direct"),
+            stop_id: Some(play.stop_id),
             delivered_bytes: None,
             delivered_bps: None,
+            viewer: super::internal_activity::DeliveryViewer {
+                client: play.client.map(str::to_owned),
+                position_ms: play.position_ms,
+                position_age_ms: play.position_age_ms,
+            },
+            route: super::internal_activity::ActivityRoute::local(&state.node_id),
         });
     }
     // Newest first, with a total order so a two-second poll does not reshuffle
@@ -6101,6 +6288,15 @@ pub async fn activity_detail(
     // The roster's machine names ride in the same wave rather than following
     // it. This page polls every few seconds; a name read that waits for the
     // peer fan-out to finish would add its latency to every poll for nothing.
+    // Learner worker capacity comes from the Operations peer-status cache,
+    // fresh for only a few seconds. Read it when the request arrives: the
+    // fan-out and admin reads below can outlast that window, and a slow poll
+    // must not drop every learner from the page.
+    let cached_workers = if user.0.is_admin {
+        state.peer_status_cache.worker_observations().await
+    } else {
+        BTreeMap::new()
+    };
     let replicated = state.cluster_advertisement && state.cluster.role().is_clustered();
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
@@ -6147,6 +6343,12 @@ pub async fn activity_detail(
                 },
             )
         };
+    // The roster's leader, for the page's leader badge; a local topology read.
+    let leader_node_id = if replicated {
+        state.cluster.leader_node_id().await
+    } else {
+        None
+    };
     // Topology is configuration, not the number of peers answering this read.
     let clustered = replicated;
     let live_tv = clustered_live_tv(state.live_tv.activities(), &peers);
@@ -6162,28 +6364,8 @@ pub async fn activity_detail(
         serde_json::to_value(deliveries).map_err(|error| ApiError::Internal(error.to_string()))?
     };
     let offline = offline_work(&state).await?;
-    let statuses = state.jobs.all_statuses().await;
-    let names: HashMap<i64, String> = if statuses.is_empty() {
-        HashMap::new()
-    } else {
-        state
-            .store
-            .list_libraries()
-            .await?
-            .into_iter()
-            .map(|l| (l.id, l.name))
-            .collect()
-    };
-    let scans: Vec<serde_json::Value> = statuses
-        .into_iter()
-        .map(|(id, st)| {
-            serde_json::json!({
-                "library_id": id,
-                "library": names.get(&id).cloned().unwrap_or_else(|| format!("#{id}")),
-                "status": st,
-            })
-        })
-        .collect();
+    let scans = scan_rows(&state).await?;
+    let producing = producing_row(&state).await;
     let trakt = state.trakt.status(0).await; // page shows server-wide state
     let linked = state
         .store
@@ -6197,13 +6379,59 @@ pub async fn activity_detail(
                 "last_sync_at": (a.last_sync_at > 0).then_some(a.last_sync_at),
             })
         });
+    // Per-node work for the redesigned page: this node's lists beside every
+    // peer that answered with its own. The top-level lists above stay this
+    // node's only, for the clients that read them today.
+    let mut nodes = serde_json::Map::new();
+    let local_work = super::internal_activity::NodeWork {
+        processes: if user.0.is_admin {
+            json_rows(plurx_core::process::priority::running())?
+        } else {
+            Vec::new()
+        },
+        retained_output: if user.0.is_admin {
+            json_rows(state.transcode.retained_output_snapshot())?
+        } else {
+            Vec::new()
+        },
+        producing: producing.clone(),
+        offline: json_rows(&offline)?,
+        scans: scans.clone(),
+    };
+    nodes.insert(
+        state.node_id.clone(),
+        serde_json::to_value(local_work).map_err(|error| ApiError::Internal(error.to_string()))?,
+    );
+    if let PeerActivityRead::Peers(outcomes) = &peers {
+        for (node_id, outcome) in outcomes.iter() {
+            let PeerActivityOutcome::Answered(snapshot) = outcome else {
+                continue;
+            };
+            let Some(work) = snapshot.node_work.clone() else {
+                continue;
+            };
+            let work = if user.0.is_admin {
+                work
+            } else {
+                work.for_household()
+            };
+            nodes.insert(
+                node_id.clone(),
+                serde_json::to_value(work)
+                    .map_err(|error| ApiError::Internal(error.to_string()))?,
+            );
+        }
+    }
     let mut response = serde_json::json!({
         "clustered": clustered,
+        "local_node_id": state.node_id,
+        "leader_node_id": leader_node_id,
+        "nodes": nodes,
         "sessions": sessions,
         "deliveries": deliveries,
         "offline": offline,
         "scans": scans,
-        "producing": state.jobs.producing_now().await,
+        "producing": producing,
         // Rolling complete output this node retains or is collecting. These
         // registries are process-private, so the list is this node's only;
         // the Activity card says so.
@@ -6283,7 +6511,7 @@ pub async fn activity_detail(
         );
         // Operations observations include learner workers. Keep live Activity
         // observations preferred; worker capacity never grants playback authority.
-        for (node_id, observation) in state.peer_status_cache.worker_observations().await {
+        for (node_id, observation) in cached_workers {
             workers.entry(node_id).or_insert(observation);
         }
         response["worker_observed_nodes"] =
@@ -6291,6 +6519,15 @@ pub async fn activity_detail(
                 .map_err(|error| ApiError::Internal(error.to_string()))?;
         response["workers"] =
             serde_json::to_value(workers).map_err(|error| ApiError::Internal(error.to_string()))?;
+    }
+    // Topology is operator detail: which node runs what, and which leads. A
+    // household reader sees its rows, not the machines behind them.
+    if !user.0.is_admin {
+        if let Some(object) = response.as_object_mut() {
+            for key in ["nodes", "local_node_id", "leader_node_id"] {
+                object.remove(key);
+            }
+        }
     }
     Ok(Json(response))
 }
@@ -6308,10 +6545,15 @@ pub async fn stop_process(
     _admin: AdminUser,
     axum::extract::Path(pid): axum::extract::Path<u32>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    stop_process_here(pid).map(Json)
+}
+
+/// Kill one launcher-registered child of this process; see [`stop_process`].
+pub(super) fn stop_process_here(pid: u32) -> Result<serde_json::Value, ApiError> {
     match plurx_core::process::priority::stop(pid) {
-        Ok(true) => Ok(Json(
+        Ok(true) => Ok(
             serde_json::json!({ "ok": true, "note": "stopped; its owner sees the process exit" }),
-        )),
+        ),
         Ok(false) => Err(ApiError::NotFound("process")),
         Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
             Err(ApiError::Conflict(error.to_string()))
@@ -6332,14 +6574,20 @@ pub async fn stop_producer(
     _admin: AdminUser,
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    stop_producer_here(&state).map(Json)
+}
+
+/// Stop this node's pre-transcode pass: the local half of
+/// [`stop_producer`] and of the forwarded Activity control.
+pub(crate) fn stop_producer_here(state: &AppState) -> Result<serde_json::Value, ApiError> {
     if !state.jobs.stop_producing() {
         return Err(ApiError::NotFound("producer"));
     }
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "ok": true,
         "note": "stopping: a pre-transcode finishes its current title first; \
                  an output preparation on this node is cancelled now"
-    })))
+    }))
 }
 
 /// DELETE /api/v1/activity/retained/:nonce (admin) — stop retaining one
@@ -6351,15 +6599,23 @@ pub async fn stop_retained_output(
     State(state): State<AppState>,
     axum::extract::Path(nonce): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let nonce = uuid::Uuid::parse_str(&nonce)
+    release_retained_here(&state, &nonce).map(Json)
+}
+
+/// Release one retained output on this node; see [`stop_retained_output`].
+pub(super) fn release_retained_here(
+    state: &AppState,
+    nonce: &str,
+) -> Result<serde_json::Value, ApiError> {
+    let nonce = uuid::Uuid::parse_str(nonce)
         .map_err(|_| ApiError::BadRequest("retained output id must be a uuid".into()))?;
     match state.transcode.release_retained_output(nonce) {
-        crate::vodserve::retained::RetainedRelease::Released => Ok(Json(serde_json::json!({
+        crate::vodserve::retained::RetainedRelease::Released => Ok(serde_json::json!({
             "ok": true,
             "note": "released; it is no longer served, and the collector deletes it \
                      once nothing holds it (a published output waits for its producing \
                      session to end)"
-        }))),
+        })),
         crate::vodserve::retained::RetainedRelease::Attached => Err(ApiError::Conflict(
             "a session is reading this output; stop the session first".into(),
         )),
@@ -6446,13 +6702,22 @@ pub async fn stop_session(
         }
         return Err(ApiError::NotFound("Source processed session"));
     }
+    stop_hls_session_here(state, &id).await.map(Json)
+}
+
+/// Stop one HLS or VOD session this node holds, by its capability or its
+/// one-way `session_log_id`, with the admin terminal its player reports.
+pub(super) async fn stop_hls_session_here(
+    state: AppState,
+    id: &str,
+) -> Result<serde_json::Value, ApiError> {
     let mut candidates = state.transcode.active_session_ids().await;
     // VOD sessions live in their own registry; without them here the
     // Terminal::AdminStop arm is unreachable from its only intended caller.
     candidates.extend(state.transcode.vod_live_session_ids().await);
     let session_id = candidates
         .into_iter()
-        .find(|session_id| session_id == &id || crate::transcode::session_log_id(session_id) == id);
+        .find(|session_id| session_id == id || crate::transcode::session_log_id(session_id) == id);
     let Some(session_id) = session_id else {
         return Err(ApiError::NotFound("session"));
     };
@@ -6472,7 +6737,7 @@ pub async fn stop_session(
             ApiError::Internal(format!("unexpected session release status {status}"))
         });
     }
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 /// DELETE /api/v1/activity/offline/:id (admin) — cancel one visible package.
@@ -6481,6 +6746,14 @@ pub async fn stop_offline_package(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    stop_offline_here(&state, &id).await.map(Json)
+}
+
+/// Cancel one offline package this node is preparing or sending.
+pub(super) async fn stop_offline_here(
+    state: &AppState,
+    id: &str,
+) -> Result<serde_json::Value, ApiError> {
     let now = now_unix();
     let package = state
         .store
@@ -6490,17 +6763,17 @@ pub async fn stop_offline_package(
         .map(|row| row.package)
         .find(|package| package.id == id)
         .ok_or(ApiError::NotFound("offline package"))?;
-    state.offline.cancel(&id).await;
+    state.offline.cancel(id).await;
     if !state
         .store
-        .delete_offline_package(&id, package.user_id)
+        .delete_offline_package(id, package.user_id)
         .await?
     {
         return Err(ApiError::NotFound("offline package"));
     }
     state.offline.record_cancellation(&package);
-    state.offline.forget_transfer(&id);
-    Ok(Json(serde_json::json!({ "ok": true })))
+    state.offline.forget_transfer(id);
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 /// Store-free substate available to the unauthenticated Prometheus handler.

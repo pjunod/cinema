@@ -77,9 +77,9 @@ function clusterPanel(d){
     return `<div class="clpage">${head}<div class="clstate calm"><h3>${esc(state.title)}</h3><p>${esc(state.body)}</p></div>${clusterAlerts(cluster,null)}
       <div class="cltwo">${settings}<div class="clstack">${store}${backup}</div></div>${clusterLogCard()}</div>`;
   }
-  return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}${clusterFeaturesAlert(d.clusterFeatures)}
+  return `<div class="clpage">${head}${clusterStrip(cluster,ops)}${clusterAlerts(cluster,ops)}${clusterFeaturesAlert(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     ${clustered?clusterNodesCard(cluster,ops):""}
-    ${clusterFeaturesSection(d.clusterFeatures)}
+    ${clusterFeaturesSection(PlurxClusterPanel.clusterFeaturesNamed(d.clusterFeatures,cluster))}
     <div class="cltwo">${settings}<div class="clstack">${store}</div></div>
     <div class="cltwo">${clustered?clusterMaintenanceCard(cluster,ops):backup}${clustered?`<div class="clstack">${backup}</div>`:""}</div>
     ${clusterLogCard()}</div>`;
@@ -413,8 +413,14 @@ async function settingsTick(generation=PAGE_RENDER_GENERATION,tab=settingsTab())
         try{
           const snapshot=await refreshDvConversions();
           if(!settingsCurrent(generation,tab)) return;
-          const guards=document.getElementById("dv-recovery-guards");
-          if(guards) guards.innerHTML=dvRecoveryGuardsHtml(snapshot);
+          paintMaintenanceDv(snapshot);
+        }catch(error){ if(error&&error.status===401) throw error; }
+      }
+      // A job that is running reports when it ends; read its record until it does.
+      if(maintRunActive(maintRuns())&&Date.now()>=MAINT_UI.pollAt){
+        try{
+          await refreshMaintenanceRuns();
+          if(!settingsCurrent(generation,tab)) return;
         }catch(error){ if(error&&error.status===401) throw error; }
       }
     }

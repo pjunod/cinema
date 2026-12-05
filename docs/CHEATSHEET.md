@@ -142,14 +142,23 @@ Full symptom→cause table: [OPERATIONS.md](OPERATIONS.md#common-problems--cause
 
 ## 4. Pairing another application (Curator)
 
-Two commands. The first is run once by an admin; the second is what the other
+**An admin token for curl and scripts:** Settings → Integrations → Access
+tokens → **Generate token** → *Personal access token*. Name it, pick when it
+ends (90 days unless you choose otherwise), re-enter your password, and copy
+the `plt_…` secret it shows once — the card also gives the `export
+PLURX_ADMIN_TOKEN=…` and `PLURX_ADMIN_TOKEN_FILE` lines for the `plurxd`
+command line. Revoke it on the same card when you are done; a password change
+ends it too. Do not log in with curl to get one.
+
+The key itself is easiest from the same card (*API key*). Scripted, it is two
+commands: the first is run once by an admin, the second is what the other
 application does on every import.
 
 ```bash
 # 1. Mint a scoped key (with an ADMIN token — not the key you are creating).
 #    The secret comes back exactly once; there is no way to read it again.
 curl -s localhost:32400/api/v1/keys \
-  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $PLURX_ADMIN_TOKEN" -H 'Content-Type: application/json' \
   -d '{"name":"monarr","scopes":["scan:trigger","status:read"]}'
 # → {"id":1,"name":"monarr",…,"key_secret":"plx_…"}   ← paste into Curator
 
@@ -178,7 +187,7 @@ Off on every install, always compiled — there is nothing to rebuild. Two steps
 in this order: probe the device, *then* enable it.
 
 ```bash
-TOKEN=…                # ADMIN token
+TOKEN=$PLURX_ADMIN_TOKEN   # an ADMIN personal access token (§4)
 HOST=http://localhost:32400
 
 # 1. Configure. The owner is the node id (GET /api/v1/server) of the machine
@@ -291,7 +300,9 @@ the credential it takes, and what comes back.
 | `/api/v1/scan` | "Index exactly this path" for another application (scoped key, `scan:trigger`) |
 | `POST /api/v1/libraries/{id}/root-identity/reset` | Accept an operator-verified replacement for a library mount |
 | `POST /api/v1/system/search-index/rebuild` | Rebuild the node-local search index (admin) |
-| `/api/v1/keys` | Mint/list/revoke scoped API keys (admin token) |
+| `/api/v1/keys` | Mint/list/edit/revoke scoped API keys (admin token) |
+| `/api/v1/me/access-tokens` | Your personal access tokens: mint (password re-entered), list, rename, re-date, replace, revoke |
+| `/api/v1/access-tokens` | Every credential that can call the API, for Settings → Integrations (admin) |
 | `GET /api/v1/live-tv/channels` | The sanitized tuner lineup; DRM channels are listed and marked unplayable (bearer) |
 | `GET /api/v1/developer/readiness` | What this server can currently see of each Developer enable prerequisite — advisory, gates nothing (**admin**) |
 | `GET /api/v1/live-tv/readiness` | The last readiness verdict, without probing (**admin**) |

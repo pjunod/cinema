@@ -9100,6 +9100,7 @@ async fn attempt_takeover(state: &AppState, route: MediaSessionRoute) -> Result<
         media_sequence: start_number,
         discontinuity_sequence: route.discontinuity_sequence.saturating_add(1),
         owner_epoch: next_epoch,
+        predecessor_node_id: Some(route.owner_node_id.clone()),
     };
     let settlement_state = state.clone();
     tokio::spawn(async move {

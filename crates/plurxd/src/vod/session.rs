@@ -1158,6 +1158,10 @@ pub(super) struct Session {
     pub(super) file: Arc<MediaFile>,
     pub(super) playback_id: String,
     pub(super) user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], for the
+    /// Activity row. Process-local: set once the HTTP create answers, never
+    /// persisted, replicated or carried into a remote start.
+    pub(super) client: Option<&'static str>,
     pub(super) item_title: String,
     pub(super) started_unix: i64,
     /// Echoed on an idempotent create replay (`request_id` recovery).
@@ -1198,6 +1202,9 @@ pub(super) struct Session {
     /// marker beacon and to settle a seek whose transient state was coalesced.
     /// Replays never replace it or emit a second outcome.
     pub(super) control_observed_at: Option<Instant>,
+    /// The peer whose remote START created this session, set once by that
+    /// START (CLUSTER-FEATURE-VISIBILITY.md, "Activity roles").
+    pub(super) placed_by: std::sync::OnceLock<String>,
     pub(super) last_control_snapshot: Option<crate::playback_control::PlaybackDemandSnapshot>,
     /// Exact terminal acknowledgement retained after a client `demand=end`
     /// tombstones the attachment. Other lifecycle causes never populate it.

@@ -304,9 +304,13 @@ function useNativeHls(video){
 // AirPlay of a *stream* needs native HLS (MSE can't be flung to an Apple TV), so
 // AirPlaying a transcode/remux from Safari is sacrificed — direct-play files
 // (played from a plain video.src) still AirPlay.
-function streamIsHevc(){
-  if(!PLAYER || PLAYER.method==='transcode') return false;   // transcode output is always H.264
-  if(PLAYER.copyHls){
+function streamIsHevc(selection=null){
+  if(selection?.codec==='server_selected'){
+    // The encoder contract delivers HDR10 as HEVC Main10 and processed
+    // Dolby Vision as HEVC Profile 8.1. Use the built successor's grade.
+    return selection.dynamic_range==='hdr10'||selection.dynamic_range==='dolby_vision';
+  }
+  if(selection?.codec==='source'||(PLAYER?.method!=='transcode'&&PLAYER?.copyHls)){
     const c=((PLAYER.source&&PLAYER.source.video_codec)||"").toLowerCase();
     return c==='hevc'||c==='h265'||c==='hevc10';
   }
@@ -315,9 +319,9 @@ function streamIsHevc(){
 function hlsJsSupported(){
   return !!(window.Hls && Hls.isSupported());
 }
-function preferNativeHls(video){
+function preferNativeHls(video,selection=null){
   return PlaybackPolicy.hlsTransport({
-    nativeHls:useNativeHls(video), hevcCopy:streamIsHevc(),
+    nativeHls:useNativeHls(video), hevcCopy:streamIsHevc(selection),
     hlsJsSupported:hlsJsSupported()
   })==='native';
 }

@@ -1614,7 +1614,7 @@ fn k06_durable_activation_settlement_keeps_original_phase_and_refuses_next_submi
 /// on the host take a port before the voter binds it. The voter serves on the
 /// config's sockets instead; the HTTP socket only reserves the origin, so the
 /// caller keeps it for as long as the node is published under it.
-fn owned_singleton_config(
+pub(in crate::cluster::membership) fn owned_singleton_config(
     data_dir: &std::path::Path,
 ) -> (crate::config::Config, std::net::TcpListener) {
     let http = std::net::TcpListener::bind("127.0.0.1:0").expect("owned HTTP origin");
@@ -1630,6 +1630,42 @@ fn owned_singleton_config(
     config.cluster.join_url = format!("http://{}", config.server.bind);
     config.cluster.artwork_url = config.cluster.join_url.clone();
     (config, http)
+}
+
+#[test]
+fn owned_singleton_config_keeps_its_ports_bound_for_every_voter_start() {
+    // A fixture that read its ports and dropped the listeners lost a port to
+    // any socket bound in between, and its voter then failed with "bind API
+    // listener ...: Address already in use" (lane run 11918). The owned
+    // config's Raft and API ports stay taken while any clone of the config
+    // lives, every voter start is lent exactly those sockets, and the HTTP
+    // origin stays taken while the caller holds it.
+    let root = tempfile::tempdir().expect("fixture root");
+    let (config, http) = owned_singleton_config(root.path());
+    let clone = config.clone();
+    drop(config);
+    let (raft, api) = (clone.cluster.raft_bind, clone.cluster.api_bind);
+    assert_eq!(
+        http.local_addr().expect("held HTTP origin"),
+        clone.server.bind
+    );
+    for address in [clone.server.bind, raft, api] {
+        assert!(address.ip().is_loopback());
+        assert_eq!(
+            std::net::TcpListener::bind(address)
+                .expect_err("no other socket can take an owned fixture port")
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+    }
+    let lent = clone
+        .cluster
+        .listeners
+        .lend(raft, api)
+        .expect("duplicate owned sockets")
+        .expect("a voter start on the configured ports borrows the owned sockets");
+    assert_eq!(lent.raft.local_addr().expect("lent Raft address"), raft);
+    assert_eq!(lent.api.local_addr().expect("lent API address"), api);
 }
 
 #[test]
@@ -10303,6 +10339,9 @@ mod adaptive_outage_regressions {
         root: Option<tempfile::TempDir>,
         selector: Option<tokio::task::JoinHandle<Result<SelectedStore, StoreError>>>,
         selected: Option<SelectedStore>,
+        /// The HTTP origin the node is published under, held for as long as
+        /// the node is; its Raft and API sockets live in its config.
+        http_origin: Option<std::net::TcpListener>,
     }
 
     impl SingletonFixture {
@@ -10311,6 +10350,7 @@ mod adaptive_outage_regressions {
                 root: Some(tempfile::tempdir().expect("M4 owned singleton root")),
                 selector: None,
                 selected: None,
+                http_origin: None,
             }
         }
 
@@ -10319,7 +10359,8 @@ mod adaptive_outage_regressions {
         }
 
         async fn start(&mut self, seed_source: bool, sharing: bool) {
-            let root = self.root().to_owned();
+            let (config, http_origin) = super::owned_singleton_config(self.root());
+            self.http_origin = Some(http_origin);
             let saw_deferred = Arc::new(AtomicBool::new(false));
             let observer = Arc::new(SingletonObserver {
                 saw_deferred: Arc::clone(&saw_deferred),
@@ -10329,7 +10370,7 @@ mod adaptive_outage_regressions {
                 entered
                     .await
                     .map_err(|_| StoreError::Task("fixture selector never entered".into()))?;
-                selected(&root, seed_source, sharing, observer).await
+                selected(&config, seed_source, sharing, observer).await
             }));
             // Register the original task before permitting native selection.
             enter.send(()).expect("original selector task registered");
@@ -10512,34 +10553,16 @@ mod adaptive_outage_regressions {
         }
     }
 
+    /// Select the singleton for `config`, whose Raft and API sockets it owns
+    /// ([`super::owned_singleton_config`]): the voter serves on them, so no
+    /// other socket can take a port between choosing it and serving it.
     async fn selected(
-        root: &Path,
+        config: &Config,
         seed_source: bool,
         sharing: bool,
         observer: Arc<SingletonObserver>,
     ) -> Result<SelectedStore, StoreError> {
-        let held = (0..3)
-            .map(|_| {
-                std::net::TcpListener::bind("127.0.0.1:0")
-                    .expect("M4 original Store and outage fixture operation")
-            })
-            .collect::<Vec<_>>();
-        let addresses = held
-            .iter()
-            .map(|listener| {
-                listener
-                    .local_addr()
-                    .expect("M4 original Store and outage fixture operation")
-            })
-            .collect::<Vec<_>>();
-        let mut config = Config::default();
-        config.storage.data_dir = root.to_owned();
-        config.server.bind = addresses[0];
-        config.cluster.raft_bind = addresses[1];
-        config.cluster.api_bind = addresses[2];
-        config.cluster.advertise_host = "localhost".into();
-        config.cluster.join_url = format!("http://{}", addresses[0]);
-        config.cluster.artwork_url = config.cluster.join_url.clone();
+        let root = &config.storage.data_dir;
         if seed_source || sharing {
             let sqlite = SqliteStore::open(&root.join("plurx.db"))
                 .expect("M4 original Store and outage fixture operation");
@@ -10557,9 +10580,8 @@ mod adaptive_outage_regressions {
             }
             drop(sqlite);
         }
-        drop(held);
         Box::pin(select_daemon_store_observing(
-            &config,
+            config,
             Some(observer.as_ref()),
         ))
         .await

@@ -257,16 +257,17 @@ enum Caps {
         )
     }
 
-    // AVPlayer's HLS backend asks AVFoundation about the actual container and
-    // codec combination independently of the VideoToolbox registry. A missing
-    // answer leaves the new delivery off; it does not erase the saved choice.
-    static func hlsHevcSampleEntries() -> [String] {
+    // HLS supplies the playlist and fMP4 supplies the HEVC/AAC sample entries.
+    // AVFoundation accepts the playlist MIME type alone. A codecs parameter
+    // there makes the probe refuse combinations it accepts in the media type.
+    static func hlsHevcSampleEntries(
+        isPlayable: (String) -> Bool = AVURLAsset.isPlayableExtendedMIMEType
+    ) -> [String] {
+        guard isPlayable("application/vnd.apple.mpegurl") else { return [] }
         let codecs = ["hvc1.1.6.L93.B0", "hvc1.1.6.L120.B0", "hvc1.1.6.L153.B0",
                       "hvc1.2.4.L120.B0", "hvc1.2.4.L153.B0"]
         let supported = codecs.allSatisfy { codec in
-            AVURLAsset.isPlayableExtendedMIMEType(
-                "application/vnd.apple.mpegurl; codecs=\"\(codec),mp4a.40.2\""
-            )
+            isPlayable("video/mp4; codecs=\"\(codec),mp4a.40.2\"")
         }
         return supported ? ["hvc1"] : []
     }

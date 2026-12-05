@@ -2883,6 +2883,12 @@ async fn a_waiting_viewer_attaches_and_renews_its_demand_on_the_title_scan() {
     let receipt = q::FelRecipeVerdict {
         request: recipe.clone(),
         verdict: q::FelVerdict::unmeasurable(recipe.identity.clone(), 100, 1, 120_001),
+        encoder: Some(q::EncoderClass {
+            family: "Vaapi".into(),
+            gpu: "0x1002:0x15bf".into(),
+            driver: "Mesa 26.0".into(),
+            ffmpeg: "FFmpeg 8.0".into(),
+        }),
     };
     let racing = ConsumeBeforeRead {
         store: &store,

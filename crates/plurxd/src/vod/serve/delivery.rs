@@ -162,6 +162,20 @@ impl VodServe {
         })
     }
 
+    /// Name the device of a live session this node holds, from the HTTP
+    /// create that answered with it. The first label stays. `false` when no
+    /// live VOD session here has that id.
+    pub(crate) async fn note_client(&self, session_id: &str, client: &'static str) -> bool {
+        let mut sessions = self.shared.sessions.lock().await;
+        match sessions.get_mut(session_id) {
+            Some(session) if session.tombstone.is_none() => {
+                session.client.get_or_insert(client);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Every active VOD handle for the operator activity/session inventory.
     /// Tombstones remain addressable long enough to return their typed 410,
     /// but they are no longer deliveries and therefore stay out of this list.
@@ -248,6 +262,7 @@ impl VodServe {
                             item_id: session.file.item_id,
                             item_title: session.item_title.clone(),
                             user_name: session.user_name.clone(),
+                            client: session.client,
                             target_height: session.target_height,
                             started_unix: session.started_unix,
                             idle_seconds: session
@@ -259,6 +274,7 @@ impl VodServe {
                             delivered_bytes: session.delivery.total_bytes(),
                             delivered_bps: session.delivery.recent_bps().map(|bytes| bytes * 8),
                             delivered_idle_ms: session.delivery.idle_for_ms(),
+                            placed_by_node_id: session.placed_by.get().cloned(),
                         },
                         rendition,
                         policy_identity,

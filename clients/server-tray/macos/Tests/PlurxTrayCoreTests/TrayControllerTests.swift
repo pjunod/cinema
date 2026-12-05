@@ -454,6 +454,36 @@ final class TrayControllerTests: XCTestCase {
         XCTAssertEqual(entry(buildMenu(controller.snapshot), .start)?.enabled, false, "no Start over an unrecovered transaction")
     }
 
+    func testPollingAnUnchangedFailureDoesNotRepresentTheWindow() async {
+        control.on(.status, .success(status(.stopped, transaction: txn)))
+        control.on(.updatesStatus(transaction: txn), .success(.update(UpdateResult(state: .recoveryRequired, version: "0.7.1", transactionId: txn, detail: nil))))
+        await controller.refresh()
+        await controller.refresh()
+        await controller.refresh()
+        XCTAssertEqual(environment.upgrades.count, 1, "the window is presented once, not on every poll")
+        XCTAssertEqual(control.commands.filter { $0 == .updatesStatus(transaction: txn) }.count, 3, "the transaction is still followed")
+        await controller.perform(.showUpgradeProgress)
+        XCTAssertEqual(environment.upgrades.count, 2, "the menu still opens it on request")
+    }
+
+    func testPolledFailureIsShownOnEachTransitionAndEachTransaction() async {
+        let other = "00000000-0000-4000-8000-000000000003"
+        control.on(.status, .success(status(.running, transaction: txn)))
+        control.on(.updatesStatus(transaction: txn), .success(.update(UpdateResult(state: .installing, version: "0.7.1", transactionId: txn, detail: nil))))
+        await controller.refresh()
+        XCTAssertEqual(environment.upgrades.count, 0, "in-flight polls do not present")
+        control.on(.updatesStatus(transaction: txn), .success(.update(UpdateResult(state: .failed, version: "0.7.1", transactionId: txn, detail: nil))))
+        await controller.refresh()
+        await controller.refresh()
+        XCTAssertEqual(environment.upgrades.count, 1, "installing → failed presents once")
+        control.on(.status, .success(status(.stopped, transaction: other)))
+        control.on(.updatesStatus(transaction: other), .success(.update(UpdateResult(state: .failed, version: "0.7.2", transactionId: other, detail: nil))))
+        await controller.refresh()
+        await controller.refresh()
+        XCTAssertEqual(environment.upgrades.count, 2, "a different transaction's failure is presented once")
+        XCTAssertEqual(environment.upgrades.last??.transactionId, other)
+    }
+
     func testMutationsDoNotOverlap() async {
         control.on(.status, .success(status(.stopped)))
         control.on(.start, .success(.operation(.start, .starting)))
