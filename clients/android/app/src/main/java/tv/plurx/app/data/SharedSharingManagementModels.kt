@@ -55,20 +55,28 @@ internal data class SharedSharingEndpointFields(val id: String = java.util.UUID.
     }
 }
 /**
- * What the app can say about an import row it cannot manage (a shape or kind
- * it does not know, or one without the endpoints and pairing code its actions
- * need): the name and state, when they are legible and bounded. It carries no
- * action, and it never fails the list or hides the rows the app can manage.
+ * What the app can say about an import row of a kind it does not manage (its
+ * `pairing_code` is null: never paired with a Cinema): its id, which must be a
+ * canonical UUID like every import's, and the name and state when they are
+ * legible and bounded. It carries no action.
  */
 internal data class SharedSharingUnmanagedImport(val id: String, val sourceName: String?, val state: String?) {
     companion object {
-        fun from(wire: kotlinx.serialization.json.JsonElement): SharedSharingUnmanagedImport {
-            val summary = (wire as? kotlinx.serialization.json.JsonObject)?.get("import") as? kotlinx.serialization.json.JsonObject
+        private val BIDI = setOf(0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069)
+        fun from(wire: kotlinx.serialization.json.JsonObject): SharedSharingUnmanagedImport {
+            val summary = wire["import"] as? kotlinx.serialization.json.JsonObject
             fun text(key: String): String? = (summary?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
-            val id = text("id")?.takeIf(PlaybackFileContext::canonicalUuid) ?: ("unmanaged-" + java.util.UUID.randomUUID())
-            val name = text("source_name")?.trim()?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 256 }
+            val id = requireNotNull(text("id")?.takeIf(PlaybackFileContext::canonicalUuid))
+            // Each field on its own: an illegible name or state is left out, never the row.
+            val name = text("source_name")?.trim()?.let(::displayable)
             val state = text("state")?.takeIf { it.matches(Regex("^[a-z_]{1,32}$")) }
             return SharedSharingUnmanagedImport(id, name, state)
+        }
+        /** A name shown as it is: non-empty, at most 256 bytes, and free of
+         *  control and bidirectional formatting characters. */
+        fun displayable(name: String): String? = name.takeIf {
+            it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 256 &&
+                it.codePoints().noneMatch { cp -> Character.getType(cp) == Character.CONTROL.toInt() || cp in BIDI }
         }
     }
 }

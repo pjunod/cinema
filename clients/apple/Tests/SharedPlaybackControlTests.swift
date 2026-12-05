@@ -409,6 +409,11 @@ final class SharedPlaybackControlTests: XCTestCase {
         let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         return try XCTUnwrap(fixture["start_refusals"] as? [String: Any])
     }
+    /// B's typed answer for `code`, in the fixture's sentence for it.
+    private func refusal(_ code: String) throws -> Data {
+        let sentence = try XCTUnwrap((try startRefusals()["sentences"] as? [String: String])?[code], code)
+        return try JSONSerialization.data(withJSONObject: ["code": code, "message": sentence])
+    }
     private func startRequest() -> CreateSessionRequest {
         CreateSessionRequest(playbackId: "shared-player", requestId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", start: 0, copy: true,
                              caps: Caps.snapshot(displayPeak: .auto).document)
@@ -463,7 +468,7 @@ final class SharedPlaybackControlTests: XCTestCase {
     func testSharedStartLadderIsBoundedAndReusesTheSameRequest() async throws {
         let context = try await context()
         let client = try SharedDecisionClient(testConfiguration: configuration)
-        let notYet = try JSONSerialization.data(withJSONObject: ["code": "startup_timeout", "message": "The sharing host is still preparing playback"])
+        let notYet = try refusal("startup_timeout")
         var clock = 0, sleeps: [Int] = [], clocks: [String?] = [], ids: Set<String> = []
         ControlHTTP.answer = { request in
             clocks.append(request.value(forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms"))
@@ -495,7 +500,7 @@ final class SharedPlaybackControlTests: XCTestCase {
 
         // Not a "not yet": one post, and B's answer stands.
         var posts = 0
-        let deadline = try JSONSerialization.data(withJSONObject: ["code": "sharing_start_deadline", "message": "Shared playback is unavailable"])
+        let deadline = try refusal("sharing_start_deadline")
         ControlHTTP.answer = { _ in posts += 1; return (503, deadline) }
         do {
             _ = try await SharedStartRetry.run(now: { 0 }, sleep: { _ in XCTFail("slept") }) { try await client.start(context: context, request: self.startRequest()) }
@@ -508,6 +513,71 @@ final class SharedPlaybackControlTests: XCTestCase {
         ControlHTTP.answer = { _ in posts += 1; return posts == 1 ? (503, notYet) : (200, started) }
         let playback = try await SharedStartRetry.run(now: { 0 }, sleep: { _ in }) { try await client.start(context: context, request: self.startRequest()) }
         XCTAssertEqual(playback.start.response.sessionId, session); XCTAssertEqual(posts, 2)
+    }
+
+    /// Backing out ends the ladder at once: a cancel during a rung's wait
+    /// posts nothing more and surfaces as the cancel, never exhaustion; and a
+    /// clock already spent posts nothing at all.
+    func testSharedStartLadderStopsOnCancelAndPostsNothingOnASpentClock() async throws {
+        let context = try await context()
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        let notYet = try refusal("startup_timeout")
+        var posts = 0
+        ControlHTTP.answer = { _ in posts += 1; return (503, notYet) }
+        do {
+            _ = try await SharedStartRetry.run(now: { 0 }, sleep: { _ in throw CancellationError() }) {
+                try await client.start(context: context, request: self.startRequest())
+            }
+            XCTFail("a cancelled start answered")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+            XCTAssertNotEqual(error as? SharedStartRetryError, .exhausted(reason: "ladder_spent"))
+        }
+        XCTAssertEqual(posts, 1)
+
+        posts = 0
+        var reads = 0
+        do {
+            // The clock is read once to begin, then again with all 60 s gone.
+            _ = try await SharedStartRetry.run(now: { reads += 1; return reads == 1 ? 0 : PlaybackCreateRetry.deadlineMs }, sleep: { _ in XCTFail("slept") }) {
+                try await client.start(context: context, request: self.startRequest())
+            }
+            XCTFail("a spent clock posted")
+        } catch let error as SharedStartRetryError { XCTAssertEqual(error, .exhausted(reason: "deadline")) }
+        XCTAssertEqual(posts, 0)
+    }
+
+    /// The controller's initial Start runs the ladder: it carries the start
+    /// clock, re-posts the same request on B's "not yet", and stops posting
+    /// once the viewer's permit is gone.
+    func testControllerInitialStartRetriesTheSameRequestAndStopsWhenTheViewerBacksOut() async throws {
+        let (_, original, _) = try await started()
+        let notYet = try refusal("startup_timeout"), unsupported = try refusal("sharing_start_unsupported")
+        var clocks: [String?] = [], ids: [String] = []
+        ControlHTTP.answer = { request in
+            clocks.append(request.value(forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms"))
+            let sent = try JSONSerialization.jsonObject(with: self.body(request)) as! [String: Any]
+            ids.append(sent["request_id"] as! String)
+            return (503, clocks.count == 1 ? notYet : unsupported)
+        }
+        let controller = SharedPlayerController(testConfiguration: configuration)
+        let refused = await controller.startRemote(original, permit: { true })
+        XCTAssertEqual(refused, .unavailable)
+        XCTAssertEqual(clocks.count, 2)
+        // The controller reads the real uptime clock: the first post carries
+        // (nearly) all 60 s, the re-post what is left after its 1 s rung.
+        let sent = clocks.compactMap { $0.flatMap(Int.init) }
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertTrue((59_000...60_000).contains(sent.first ?? 0), "\(sent)")
+        XCTAssertTrue((50_000...59_000).contains(sent.last ?? 0), "\(sent)")
+        XCTAssertEqual(ids, [original.request.requestId!, original.request.requestId!])
+
+        clocks = []
+        let backedOut = await controller.startRemote(original, permit: { clocks.isEmpty })
+        XCTAssertEqual(backedOut, .unavailable)
+        XCTAssertEqual(clocks.count, 1, "no re-post once the viewer backed out")
+        XCTAssertNotNil(clocks.first.flatMap { $0 })
+        await controller.beginStop().value
     }
 
     func testOrderedProgressCarriesAcrossAReopenedSession() async throws {

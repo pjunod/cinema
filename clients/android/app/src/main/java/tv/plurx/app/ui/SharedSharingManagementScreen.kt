@@ -165,7 +165,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
             unmanagedImports.forEach { row ->
                 Text(row.sourceName ?: "Imported Source", style = MaterialTheme.typography.titleMedium)
                 row.state?.let { Text(it) }
-                Text("This app can’t manage this imported Source. Your other Sources are unaffected.")
+                Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.")
             }
             if (imports.isEmpty() && unmanagedImports.isEmpty()) Text("No imported Sources.")
             Text("Exports", style = MaterialTheme.typography.titleLarge)

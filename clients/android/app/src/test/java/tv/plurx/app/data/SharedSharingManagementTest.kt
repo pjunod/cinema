@@ -259,31 +259,38 @@ class SharedSharingManagementTest {
         } finally { draft.leave() }
     }
 
-    /** `tests/sharing/protocol-cases.json` `import_rows`: each row is decoded
-     *  on its own, and a row the app cannot manage (no endpoints, a null
-     *  pairing code, an unknown shape) is kept read-only and never fails the
-     *  list or hides the rows the app can manage. */
+    /** `tests/sharing/protocol-cases.json` `import_rows`: a row with a null
+     *  pairing code is of an import kind the app does not manage, kept
+     *  read-only beside the rows it manages; any other row that fails the
+     *  Cinema shape still fails the whole list. */
     @Test fun importListKeepsRowsTheAppCannotManageReadOnly(): Unit = runBlocking {
         val fixture = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText()).jsonObject
         val rows = fixture.getValue("import_rows").jsonObject.getValue("rows").jsonArray.map { it.jsonObject }
         fun expected(row: JsonObject) = row.getValue("expected").jsonPrimitive.content
-        assertTrue(rows.any { it.getValue("row").jsonObject["pairing_code"] is JsonNull })
-        val client = client()
-        body = buildJsonObject { put("imports", JsonArray(rows.map { it.getValue("row") })) }.toString()
-        val list = client.imports()
         val managed = rows.filter { expected(it) == "managed" }; val unmanaged = rows.filter { expected(it) == "unmanaged" }
-        assertTrue(managed.isNotEmpty())
+        val failing = rows.filter { expected(it) == "error" }
+        assertTrue(managed.isNotEmpty() && unmanaged.isNotEmpty() && failing.isNotEmpty())
+        assertTrue(unmanaged.all { it.getValue("row").jsonObject["pairing_code"] is JsonNull })
+        val client = client()
+        body = buildJsonObject { put("imports", JsonArray((managed + unmanaged).map { it.getValue("row") })) }.toString()
+        val list = client.imports()
         assertEquals(managed.map { it.getValue("row").jsonObject.getValue("import").jsonObject.getValue("id").jsonPrimitive.content }, list.managed.map { it.`import`.id })
         assertEquals(unmanaged.size, list.unmanaged.size)
         unmanaged.zip(list.unmanaged).forEach { (row, kept) ->
             val id = row.getValue("id").jsonPrimitive.content
             assertEquals(id, row["source_name"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content, kept.sourceName)
             assertEquals(id, row["state"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content, kept.state)
-            row.getValue("row").jsonObject["import"]?.jsonObject?.get("id")?.jsonPrimitive?.content?.let { assertEquals(id, it, kept.id) }
+            assertEquals(id, row.getValue("row").jsonObject.getValue("import").jsonObject.getValue("id").jsonPrimitive.content, kept.id)
         }
         list.managed.forEach { it.validate() }
+        // A Cinema row that fails its shape, or another kind's row without a
+        // legible id, fails the list as it always has.
+        for (row in failing) {
+            body = buildJsonObject { put("imports", JsonArray(listOf(managed.first().getValue("row"), row.getValue("row")))) }.toString()
+            assertNotNull(row.getValue("id").jsonPrimitive.content, runCatching { client.imports() }.exceptionOrNull())
+        }
         // A list whose rows repeat one import is not a list the app can trust.
-        val repeated = unmanaged.first { "import" in it.getValue("row").jsonObject }.getValue("row")
+        val repeated = unmanaged.first().getValue("row")
         body = buildJsonObject { put("imports", JsonArray(listOf(repeated, repeated))) }.toString()
         assertNotNull(runCatching { client.imports() }.exceptionOrNull())
     }

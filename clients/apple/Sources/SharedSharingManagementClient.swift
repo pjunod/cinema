@@ -70,8 +70,8 @@ struct SharedSharingManagementClient {
         let rows = try decode([SharedSharingViewer].self, await request("users"))
         guard rows.count <= 4096, Set(rows.map(\.id)).count == rows.count, rows.allSatisfy({ $0.id >= 0 }) else { throw APIError.badURL }; return rows
     }
-    /// Each row is decoded on its own: one the app cannot manage is kept
-    /// read-only and never fails the list.
+    /// A row of an import kind the app does not manage (null pairing code)
+    /// is kept read-only; any other row that fails its shape fails the list.
     func imports() async throws -> SharedSharingImports {
         struct Reply: Decodable { let imports: [SharedSharingImportRow] }
         let rows = try decode(Reply.self, await request("sharing/imports")).imports

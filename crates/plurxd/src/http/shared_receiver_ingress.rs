@@ -40,11 +40,8 @@ pub(crate) fn start_router() -> Router<AppState> {
         )
 }
 fn invalid() -> ApiError {
-    ApiError::typed(
-        StatusCode::BAD_REQUEST,
-        "sharing_invalid_request",
-        "Invalid shared start request",
-    )
+    let code = "sharing_invalid_request";
+    ApiError::typed(StatusCode::BAD_REQUEST, code, viewer_sentence(code))
 }
 fn unavailable() -> ApiError {
     let code = "sharing_start_unavailable";
@@ -73,6 +70,9 @@ pub(crate) const VIEWER_SENTENCES: &[(&str, &str)] = &[
     ("copy_target_exceeded", "This file's keyframes are too far apart for the sharing host to stream it as it is. Convert it to play."),
     ("copy_clock_unknown", "The sharing host could not read this file's timing to stream it."),
     ("copy_sync_unverified", "The sharing host could not line up this file's audio and video at that position."),
+    // A request this server cannot verify, such as a locator from before the
+    // share changed: the viewer reopens the item for a fresh one.
+    ("sharing_invalid_request", "This shared playback request is no longer valid. Reopen the item and try again."),
     ("startup_timeout", "The sharing host is still preparing this stream."),
     ("media_session_overloaded", "The sharing host is busy starting other streams. Retrying shortly."),
 ];
@@ -449,9 +449,17 @@ mod tests {
                 "{code} has no sentence of its own"
             );
         }
-        let refused = unavailable();
-        let (code, message) = answer(&refused);
-        assert_eq!(message, viewer_sentence(code));
+        // The answers that are not an actor failure: Start's unavailable and
+        // invalid request, and the decision's invalid request.
+        for (route, refused) in [
+            ("start unavailable", unavailable()),
+            ("start invalid", invalid()),
+            ("decision invalid", super::super::shared_playback::invalid()),
+        ] {
+            let (code, message) = answer(&refused);
+            assert_eq!(message, viewer_sentence(code), "{route}");
+            assert_ne!(message, VIEWER_FALLBACK_SENTENCE, "{route}");
+        }
     }
 
     fn request() -> Value {

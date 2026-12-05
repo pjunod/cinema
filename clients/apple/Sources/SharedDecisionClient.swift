@@ -363,6 +363,9 @@ enum SharedStartRetry {
         while true {
             try Task.checkCancellation()
             let remainingMs = max(0, PlaybackCreateRetry.deadlineMs - (now() - began))
+            // A spent clock posts nothing: B would only answer "not yet" at
+            // once and hold the attempt for a rejoin that never comes.
+            guard remainingMs > 0 else { throw SharedStartRetryError.exhausted(reason: "deadline") }
             do {
                 return try await PlaybackStartupRequestContext.$remainingMs.withValue(remainingMs) { try await attempt() }
             } catch is CancellationError {

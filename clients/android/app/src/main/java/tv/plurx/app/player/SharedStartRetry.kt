@@ -41,6 +41,9 @@ internal class SharedStartLadder(private val now: () -> Long) {
         while (true) {
             currentCoroutineContext().ensureActive()
             val remaining = (CreateRetry.DEADLINE_MS - (now() - began)).coerceAtLeast(0)
+            // A spent clock posts nothing: B would only answer "not yet" at
+            // once and hold the attempt for a rejoin that never comes.
+            if (remaining == 0L) throw SharedStartExhausted("deadline")
             try {
                 return withContext(StartupAllowance(remaining)) { attempt() }
             } catch (cancelled: CancellationException) {

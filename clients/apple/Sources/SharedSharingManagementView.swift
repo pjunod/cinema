@@ -93,7 +93,7 @@ struct SharedSharingManagementView: View {
                         VStack(alignment: .leading) {
                             Text(row.sourceName ?? "Imported Source").font(.headline)
                             if let state = row.state { Text(state).font(.caption) }
-                            Text("This app can’t manage this imported Source. Your other Sources are unaffected.").font(.caption)
+                            Text("This app can’t manage this imported Source. Manage it from the web app. Your other Sources are unaffected.").font(.caption)
                         }
                     }
                     if imports.isEmpty && unmanagedImports.isEmpty { Text("No imported Sources.") }

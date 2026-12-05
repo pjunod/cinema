@@ -58,11 +58,12 @@ fn decision_upstream_failure(error: crate::sharing_client::PeerError) -> ApiErro
         _ => refused(),
     }
 }
-fn invalid() -> ApiError {
+pub(super) fn invalid() -> ApiError {
+    let code = "sharing_invalid_request";
     ApiError::typed(
         StatusCode::BAD_REQUEST,
-        "sharing_invalid_request",
-        "Invalid shared decision request",
+        code,
+        super::shared_receiver_ingress::viewer_sentence(code),
     )
 }
 pub(crate) fn peer_router(state: AppState) -> Router<AppState> {

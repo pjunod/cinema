@@ -325,6 +325,10 @@ class SharedDecisionClientTest {
             "tests/sharing/protocol-cases.json is not on the JVM test classpath"
         }.readText()).jsonObject.getValue("start_refusals").jsonObject
     }
+    /** B's typed answer for [code], in the fixture's sentence for it. */
+    private fun refusal(code: String) = buildJsonObject {
+        put("code", code); put("message", startRefusals.getValue("sentences").jsonObject.getValue(code))
+    }.toString()
     private fun startRequest() = CreateSessionReq(playback_id = "shared-player", request_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", start = 0.0, copy = true, caps = caps())
 
     /** `tests/sharing/protocol-cases.json` `start_refusals`, the rows web and
@@ -363,7 +367,7 @@ class SharedDecisionClientTest {
      *  cannot loop. Anything else ends the sequence at once. */
     @Test fun sharedStartLadderIsBoundedAndReusesTheSameRequest(): Unit = runTest {
         login(); val context = context()
-        val notYet = """{"code":"startup_timeout","message":"The sharing host is still preparing playback"}"""
+        val notYet = refusal("startup_timeout")
         val clocks = mutableListOf<String?>(); val ids = mutableSetOf<String>()
         val client = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor { chain ->
             clocks += chain.request().header("X-Plurx-Startup-Remaining-Ms")
@@ -391,9 +395,60 @@ class SharedDecisionClientTest {
         // Not a "not yet": one post, and B's answer stands.
         var posts = 0
         val refused = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor {
-            posts++; response(it.request(), """{"code":"sharing_start_deadline","message":"Shared playback is unavailable"}""", 503)
+            posts++; response(it.request(), refusal("sharing_start_deadline"), 503)
         }.build())
         val error = runCatching { SharedStartLadder { 0L }.run { refused.start(context, startRequest()) } }.exceptionOrNull()
         assertEquals("sharing_start_deadline", (error as RefusalException).code); assertEquals(1, posts)
+    }
+    /** Backing out ends the ladder at once: a cancel during the first rung's
+     *  wait posts nothing more and surfaces as the cancel, never exhaustion. */
+    @Test fun sharedStartLadderStopsWhenTheViewerBacksOut(): Unit = runTest {
+        login(); val context = context()
+        val posts = java.util.concurrent.atomic.AtomicInteger()
+        val client = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor {
+            posts.incrementAndGet(); response(it.request(), refusal("startup_timeout"), 503)
+        }.build())
+        val ladder = SharedStartLadder { testScheduler.currentTime }
+        val job = async { ladder.run { client.start(context, startRequest()) } }
+        // The post runs on the client's IO thread; virtual time stands still
+        // until it has answered and the ladder is in its first 1 s wait.
+        val began = testScheduler.currentTime
+        while (posts.get() == 0) { testScheduler.runCurrent(); Thread.sleep(1) }
+        repeat(50) { testScheduler.runCurrent(); Thread.sleep(2) }
+        testScheduler.advanceTimeBy(500)
+        assertEquals(began + 500, testScheduler.currentTime)
+        job.cancel()
+        val outcome = runCatching { job.await() }.exceptionOrNull()
+        assertTrue("$outcome", outcome is kotlinx.coroutines.CancellationException)
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, posts.get())
+    }
+
+    /** A direct play that falls back to HLS runs the same ladder twice: the
+     *  second run's first post carries what is left of the one clock, never a
+     *  fresh 60 s, and a spent clock posts nothing. */
+    @Test fun sharedStartLadderKeepsOneClockAcrossDirectAndHls(): Unit = runTest {
+        login(); val context = context()
+        val clocks = mutableListOf<String?>(); val answers = ArrayDeque<String>()
+        val client = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor { chain ->
+            clocks += chain.request().header("X-Plurx-Startup-Remaining-Ms"); response(chain.request(), answers.removeFirst(), 503)
+        }.build())
+        var now = 0L
+        val ladder = SharedStartLadder { now }
+        // Direct: one "not yet", then a refusal the HLS fallback answers.
+        answers += refusal("startup_timeout"); answers += refusal("sharing_start_unsupported")
+        val direct = runCatching { ladder.run { now += 2_000; client.startDirect(context, CreateSessionReq(playback_id = "shared-player", request_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", presentation = "direct", caps = caps())) } }.exceptionOrNull()
+        assertEquals("sharing_start_unsupported", (direct as RefusalException).code)
+        assertEquals(listOf("60000", "58000"), clocks)
+        // HLS, on the same ladder: its first post is the shrunken clock.
+        answers += refusal("sharing_start_capacity")
+        val hls = runCatching { ladder.run { client.start(context, startRequest()) } }.exceptionOrNull()
+        assertEquals("sharing_start_capacity", (hls as RefusalException).code)
+        assertEquals(listOf("60000", "58000", "56000"), clocks)
+        // Once the clock is spent, a further run posts nothing.
+        now = 60_000
+        val spent = runCatching { ladder.run { client.start(context, startRequest()) } }.exceptionOrNull()
+        assertEquals("deadline", (spent as SharedStartExhausted).reason)
+        assertEquals(3, clocks.size)
     }
 }

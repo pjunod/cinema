@@ -42,13 +42,16 @@ internal class SharedSharingManagementClient private constructor(private val aut
         require(it.size <= 4096 && it.map { row -> row.id }.toSet().size == it.size && it.all { row -> row.id >= 0 })
     }
     private fun decodeImport(wire: JsonElement): SharedSharingImport = json.decodeFromJsonElement<SharedSharingImport>(wire).also { it.validate() }
-    /** Each row is decoded on its own: one the app cannot manage is kept
-     *  read-only and never fails the list. */
+    /** A row of an import kind the app does not manage (null pairing code) is
+     *  kept read-only; any other row that fails its shape fails the list. */
     suspend fun imports(): SharedSharingImports {
         val wire = request("sharing/imports").jsonObject.getValue("imports").jsonArray
         require(wire.size <= 32)
         val managed = mutableListOf<SharedSharingImport>(); val unmanaged = mutableListOf<SharedSharingUnmanagedImport>()
-        for (row in wire) runCatching { decodeImport(row) }.fold({ managed += it }, { unmanaged += SharedSharingUnmanagedImport.from(row) })
+        for (row in wire) {
+            if (row is JsonObject && row["pairing_code"] is JsonNull) unmanaged += SharedSharingUnmanagedImport.from(row)
+            else managed += decodeImport(row)
+        }
         val ids = managed.map { it.`import`.id } + unmanaged.map { it.id }
         require(ids.toSet().size == ids.size)
         return SharedSharingImports(managed, unmanaged)
