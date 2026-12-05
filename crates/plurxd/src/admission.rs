@@ -3283,11 +3283,9 @@ mod tests {
             "real background work still yields before any live start"
         );
         assert!(admissions.try_acquire(3, Priority::Live).is_none());
-        assert!(
-            admissions
-                .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
-                .is_none()
-        );
+        assert!(admissions
+            .try_admit_family(3, 6, &[resources], &[None], Priority::Live)
+            .is_none());
         let companion = admissions
             .try_admit_bundle(3, 6, &resources, Priority::Companion)
             .expect("companion beside the producer");

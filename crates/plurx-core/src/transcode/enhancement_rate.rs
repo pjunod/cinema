@@ -485,7 +485,11 @@ mod tests {
         ]});
         assert_eq!(source_hevc_level_idc(&document, 0), Some(153));
         assert_eq!(source_hevc_level_idc(&document, 1), None, "not video");
-        assert_eq!(source_hevc_level_idc(&document, 2), None, "not a table level");
+        assert_eq!(
+            source_hevc_level_idc(&document, 2),
+            None,
+            "not a table level"
+        );
         assert_eq!(source_hevc_level_idc(&document, 3), None, "unsignalled");
         assert_eq!(source_hevc_level_idc(&document, 4), None, "absent stream");
     }
