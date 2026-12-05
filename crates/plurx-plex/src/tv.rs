@@ -42,6 +42,17 @@ pub enum TvError {
     Transport(String),
 }
 
+impl From<crate::metrics::SendError> for TvError {
+    fn from(error: crate::metrics::SendError) -> Self {
+        match error {
+            crate::metrics::SendError::Transport(text) => TvError::Transport(text),
+            crate::metrics::SendError::Deadline => {
+                TvError::Transport("plex.tv did not answer".into())
+            }
+        }
+    }
+}
+
 /// A link code to show the user (`plex.tv/link`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -189,10 +200,9 @@ impl PlexTvClient {
     async fn send<T: serde::de::DeserializeOwned>(
         req: reqwest::RequestBuilder,
     ) -> Result<T, TvError> {
-        let res = req
-            .send()
+        let res = crate::metrics::send(req, None)
             .await
-            .map_err(|e| TvError::Transport(e.without_url().to_string()))?;
+            .map_err(TvError::from)?;
         match res.status().as_u16() {
             401 | 403 => return Err(TvError::Unauthorized),
             404 => return Err(TvError::PinExpired),
@@ -241,15 +251,16 @@ impl PlexTvClient {
 
     /// Sign this installation out of the account (best effort on unlink).
     pub async fn sign_out(&self, token: &PlexToken) -> Result<(), TvError> {
-        let res = self
-            .request(
+        let res = crate::metrics::send(
+            self.request(
                 reqwest::Method::DELETE,
                 "/api/v2/users/signout",
                 Some(token),
-            )
-            .send()
-            .await
-            .map_err(|e| TvError::Transport(e.without_url().to_string()))?;
+            ),
+            None,
+        )
+        .await
+        .map_err(TvError::from)?;
         match res.status().as_u16() {
             s if (200..300).contains(&s) || s == 401 => Ok(()),
             s => Err(TvError::Status(s)),

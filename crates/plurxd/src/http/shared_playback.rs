@@ -53,6 +53,16 @@ fn decision_upstream_failure(error: crate::sharing_client::PeerError) -> ApiErro
             message: "The sharing host is busy. Try again shortly.".into(),
             retry_after_seconds: retry_after_secs,
         },
+        // A Source's own server, read by this one: the same code, with its
+        // neutral reason and sentence.
+        crate::sharing_client::PeerError::SourceFailed { reason, credential } => {
+            shared_library::source_failed(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sharing_decision_unavailable",
+                reason,
+                credential,
+            )
+        }
         _ => refused(),
     }
 }
@@ -361,6 +371,7 @@ async fn viewer_decision(
                     request: &input,
                     headers: &headers,
                     peer,
+                    viewer_admin: user.is_admin,
                 },
             )
             .await
@@ -370,7 +381,8 @@ async fn viewer_decision(
                     tracing::warn!(phase = "plex", %import_id, file_id = reference.file_id.as_str(), code = super::sharing::peer_error_code(&error), ?error, "shared playback decision failed");
                     decision_upstream_failure(error)
                 }
-            })?;
+            })
+            .inspect_err(crate::plex_source::metrics::refused)?;
         let decoded = super::sharing_decision_decode::DecodedDecision::plex_transcode(&facts)
             .map_err(|_| {
                 tracing::warn!(phase = "decode", %import_id, file_id = reference.file_id.as_str(), code = "sharing_decision_shape_mismatch", "shared playback decision failed");

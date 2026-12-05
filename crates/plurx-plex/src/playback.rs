@@ -617,10 +617,9 @@ impl PmsClient {
         limit: u64,
         accept: &[u16],
     ) -> Result<PlexBody, PmsError> {
-        let res = tokio::time::timeout(FIRST_BYTE_TIMEOUT, req.timeout(STREAM_CEILING).send())
+        let res = crate::metrics::send(req.timeout(STREAM_CEILING), Some(FIRST_BYTE_TIMEOUT))
             .await
-            .map_err(|_| PmsError::Transport("the Plex server did not answer".into()))?
-            .map_err(|e| PmsError::Transport(e.without_url().to_string()))?;
+            .map_err(PmsError::from)?;
         let status = res.status().as_u16();
         if !accept.contains(&status) {
             return Err(match status {

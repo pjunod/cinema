@@ -15,6 +15,7 @@ pub(crate) mod end;
 pub(crate) mod hls;
 pub(crate) mod imports;
 pub(crate) mod media;
+pub(crate) mod metrics;
 pub(crate) mod playback;
 pub(crate) mod reader;
 pub(crate) mod sweep;

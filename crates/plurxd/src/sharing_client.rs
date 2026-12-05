@@ -116,6 +116,97 @@ pub(crate) enum PeerError {
     StartNotYet {
         retry_after_secs: u64,
     },
+    /// A Source's own server failed in a way the viewer is told about: one
+    /// of [`SourceFailure`]'s neutral reasons, never a product's own word.
+    /// Raised by Source kinds this server reads directly (a Plex import);
+    /// a Cinema peer's failures keep their own variants.
+    SourceFailed {
+        reason: SourceFailure,
+        credential: SourceCredential,
+    },
+}
+
+/// Why a Source's server could not answer, in the closed, source-neutral
+/// vocabulary that travels as the additive `reason` field on the existing
+/// generic codes (`sharing_source_unavailable`,
+/// `sharing_decision_unavailable`). A product's own reason
+/// (`plex_server_unreachable`, ...) stays in the log line that names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceFailure {
+    /// The server did not answer, or a different server answered.
+    Unreachable,
+    /// The server rejected the credential this read used (HTTP 401).
+    CredentialsRejected,
+    /// The server accepted the credential but refused this read (HTTP 403).
+    AccessRefused,
+    /// The server answered in a shape this server does not understand.
+    Protocol,
+}
+
+impl SourceFailure {
+    /// Every wire value, for docs, fixtures and the closed-set tests.
+    #[cfg(test)]
+    pub(crate) const ALL: [SourceFailure; 4] = [
+        SourceFailure::Unreachable,
+        SourceFailure::CredentialsRejected,
+        SourceFailure::AccessRefused,
+        SourceFailure::Protocol,
+    ];
+
+    /// What a viewer is told for a failure read with `credential`. A
+    /// viewer's own credential rejected is that viewer refused access,
+    /// never the import's credential gone, which asks an administrator.
+    pub(crate) fn answered(self, credential: SourceCredential) -> SourceFailure {
+        match (self, credential) {
+            (SourceFailure::CredentialsRejected, SourceCredential::Viewer) => {
+                SourceFailure::AccessRefused
+            }
+            (failure, _) => failure,
+        }
+    }
+
+    /// The sentence a viewer's answer carries for this reason. Native apps
+    /// show it as sent, so it names no product and promises nothing the
+    /// reason does not.
+    pub(crate) fn sentence(self) -> &'static str {
+        match self {
+            SourceFailure::Unreachable => {
+                "The server this library is shared from isn't reachable right now. Try again later."
+            }
+            SourceFailure::CredentialsRejected => {
+                "The server this library is shared from no longer accepts this server's sign-in. An administrator needs to reconnect it."
+            }
+            SourceFailure::AccessRefused => {
+                "The server this library is shared from refused access. Its owner may have changed what is shared."
+            }
+            SourceFailure::Protocol => {
+                "The server this library is shared from answered in a way this server does not understand."
+            }
+        }
+    }
+
+    /// The `reason` a viewer's answer carries.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            SourceFailure::Unreachable => "source_unreachable",
+            SourceFailure::CredentialsRejected => "source_credentials_rejected",
+            SourceFailure::AccessRefused => "source_access_refused",
+            SourceFailure::Protocol => "source_protocol",
+        }
+    }
+}
+
+/// Whose credential a failed read used: the import's own (every read
+/// today), or a viewer's own (a viewer-token read). A rejected import
+/// credential asks an administrator to act; a rejected viewer credential
+/// never reports the import as dead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceCredential {
+    Import,
+    // Constructed by viewer-token reads (T4c); every mapping already
+    // handles it, so those reads cannot report a dead import.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Viewer,
 }
 
 /// The Start capability a Source advertises in its identity handshake: it
@@ -2132,5 +2223,39 @@ mod source_start_refusal_tests {
         let older: OlderReceiverIdentity =
             serde_json::from_value(new).expect("an older receiver reads the newer identity");
         assert_eq!(older.server_id, server);
+    }
+}
+
+#[cfg(test)]
+mod source_failure_tests {
+    use super::{SourceCredential, SourceFailure};
+
+    #[test]
+    fn source_failure_reasons_are_a_closed_neutral_set() {
+        let reasons: Vec<_> = SourceFailure::ALL.iter().map(|f| f.reason()).collect();
+        assert_eq!(
+            reasons,
+            [
+                "source_unreachable",
+                "source_credentials_rejected",
+                "source_access_refused",
+                "source_protocol"
+            ]
+        );
+        for failure in SourceFailure::ALL {
+            // Native apps show the sentence as sent: no product's name.
+            for word in ["Plex", "Cinema", "plex"] {
+                assert!(!failure.sentence().contains(word), "{failure:?}");
+                assert!(!failure.reason().contains(word), "{failure:?}");
+            }
+            assert_eq!(failure.answered(SourceCredential::Import), failure);
+        }
+        // A viewer's own credential rejected is never the import's gone.
+        for failure in SourceFailure::ALL {
+            assert_ne!(
+                failure.answered(SourceCredential::Viewer),
+                SourceFailure::CredentialsRejected
+            );
+        }
     }
 }

@@ -9,6 +9,7 @@
 //! Tokens are carried as [`PlexToken`], which never prints its value, and are
 //! sent only in the `X-Plex-Token` header.
 
+pub mod metrics;
 pub mod net;
 pub mod playback;
 pub mod pms;

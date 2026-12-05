@@ -127,13 +127,16 @@ fn capacity() -> ApiError {
     )
 }
 
-/// A shared server, and a viewer who has not linked their own Plex account
-/// (D1): answered by the decision and the Start alike.
+/// A shared (not owned) server, and a viewer who is not the account that
+/// imported it (D1): answered by the decision and the Start alike. Until
+/// shared servers play under viewers' own links (T4c), linking does not
+/// help, so the sentence says who can play rather than asking for a link
+/// (A-9890ACD9); T4c changes it here, and native apps show it as sent.
 pub(crate) fn viewer_link_required() -> ApiError {
     refusal(
         StatusCode::CONFLICT,
         "sharing_plex_viewer_link_required",
-        "Link your own Plex account to play from this server",
+        "Only the Plex account that imported this server can play from it",
     )
 }
 
@@ -146,10 +149,22 @@ pub(crate) fn viewer_address_unverified() -> ApiError {
     )
 }
 
-/// A Plex catalogue read failure, as a Start answers it.
-fn reader_failure(error: PeerError) -> ApiError {
+/// A Plex catalogue read failure, as a Start answers it. The import's own
+/// token rejected answers as the Start's own 401 does (the reader already
+/// marked it for the administrator); a viewer's token rejected never says
+/// the import is dead.
+fn reader_failure(error: PeerError, viewer_admin: bool) -> ApiError {
+    use crate::sharing_client::{SourceCredential, SourceFailure};
     match error {
         PeerError::Busy { .. } => capacity(),
+        PeerError::SourceFailed {
+            reason: SourceFailure::CredentialsRejected,
+            credential: SourceCredential::Import,
+        } => super::account::token_rejected(viewer_admin),
+        PeerError::SourceFailed {
+            reason: SourceFailure::CredentialsRejected,
+            credential: SourceCredential::Viewer,
+        } => super::account::viewer_token_rejected(),
         _ => unavailable(),
     }
 }
@@ -272,6 +287,9 @@ pub(crate) struct StartInput {
     pub(crate) playback_id: String,
     pub(crate) headers: HeaderMap,
     pub(crate) peer: Option<SocketAddr>,
+    /// Whether the viewer is an administrator: chooses the sentence of a
+    /// rejected import token (A-29363311).
+    pub(crate) viewer_admin: bool,
 }
 
 fn json_answer(body: String) -> Response {
@@ -295,7 +313,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
         &input.import,
     )
     .await
-    .map_err(reader_failure)?;
+    .map_err(|error| reader_failure(error, input.viewer_admin))?;
     if !reader.viewer_allowed(input.user_id) {
         return Err(viewer_link_required());
     }
@@ -320,6 +338,7 @@ pub(crate) async fn start(state: &AppState, input: StartInput) -> Result<Respons
             request_id: input.request_id,
             playback_id: input.playback_id,
             viewer,
+            viewer_admin: input.viewer_admin,
             reader,
             kind: Kind::Fresh,
         },
@@ -354,6 +373,7 @@ pub(super) struct Launch<'a> {
     pub(super) request_id: String,
     pub(super) playback_id: String,
     pub(super) viewer: ViewerAddress,
+    pub(super) viewer_admin: bool,
     pub(super) reader: PlexReader<'a>,
     pub(super) kind: Kind,
 }
@@ -377,6 +397,7 @@ pub(super) async fn launch(
         request_id,
         playback_id: player_playback,
         viewer,
+        viewer_admin,
         reader,
         kind,
     } = launch;
@@ -389,7 +410,7 @@ pub(super) async fn launch(
             &reference.revision,
         )
         .await
-        .map_err(reader_failure)?;
+        .map_err(|error| reader_failure(error, viewer_admin))?;
     let proposal = propose(&typed, &part)?;
     let plex_session = Uuid::new_v4();
     let intent = PlexSessionIntent {
@@ -494,7 +515,9 @@ pub(super) async fn launch(
     // its predecessor's account (D3), and never asks.
     let account = match &kind {
         Kind::Fresh => {
-            match super::account::confirm(state, &reader, user_id, &part.rating_key).await {
+            match super::account::confirm(state, &reader, user_id, viewer_admin, &part.rating_key)
+                .await
+            {
                 Ok(account) => account,
                 Err(error) => {
                     fail_claim().await;
@@ -589,7 +612,7 @@ pub(super) async fn launch(
     let client = Arc::new(
         reader
             .playback_client(PLAYBACK_TIMEOUT)
-            .map_err(reader_failure)?,
+            .map_err(|error| reader_failure(error, viewer_admin))?,
     );
     let prepared = match &kind {
         Kind::Fresh => None,
@@ -803,8 +826,15 @@ impl PlexSession {
             .decision(&self.token, &self.wire, &proposal.params)
             .await
         {
-            Ok(DecisionOutcome::Accepted(decision)) => decision,
+            Ok(DecisionOutcome::Accepted(decision)) => {
+                super::metrics::decided(super::metrics::Decision::Accepted);
+                decision
+            }
             Ok(refused) => {
+                super::metrics::decided(match &refused {
+                    DecisionOutcome::RemoteNotAllowed => super::metrics::Decision::RemoteNotAllowed,
+                    _ => super::metrics::Decision::Refused,
+                });
                 let error = match &refused {
                     DecisionOutcome::RemoteNotAllowed => {
                         tracing::info!(target: "plurx::sharing", incarnation = %self.incarnation,
@@ -826,6 +856,7 @@ impl PlexSession {
                 return Err(error);
             }
             Err(error) => {
+                super::metrics::decided(super::metrics::Decision::Error);
                 let answer = self.start_failure(state, "decision", &error);
                 self.abandon(state);
                 return Err(answer);
@@ -1715,6 +1746,16 @@ pub(crate) struct PlexSessions {
 const SETTLED_REPLIES: usize = 64;
 
 impl PlexSessions {
+    /// Whose token plays each session this node holds (the sessions gauge).
+    pub(crate) fn by_account(&self) -> Vec<super::account::TokenSource> {
+        self.sessions
+            .lock()
+            .expect("plex sessions")
+            .values()
+            .map(|session| session.account.source)
+            .collect()
+    }
+
     fn insert(&self, session: Arc<PlexSession>) {
         self.sessions
             .lock()
