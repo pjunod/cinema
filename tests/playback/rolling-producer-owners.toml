@@ -7830,6 +7830,8 @@ id = "process-capable-launch-method"
 # not an operating-system process.
 # Durable queue removes state.rs JoinSet.spawn for the fragment worker. This
 # is the same removed task counted by method-spawn, not an OS child.
+# Native shared refusals: +1 status() in sharing_client.rs reads the rendered
+# HTTP response of a hostile Source refusal in a test; it launches no process.
 pattern = "\\.(?:spawn|output|status)\\s*\\("
 # The merged source inventories 968 occurrences.
 # The Linux FEL evidence test runs one command site with /bin/true or
@@ -8017,7 +8019,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/scratch_put.rs" = 2
 "crates/plurxd/src/sharing.rs" = 15
 "crates/plurxd/src/sharing_asset_client.rs" = 3
-"crates/plurxd/src/sharing_client.rs" = 5
+"crates/plurxd/src/sharing_client.rs" = 6
 "crates/plurxd/src/sharing_connection_custody.rs" = 1
 "crates/plurxd/src/sharing_diagnosis.rs" = 1
 "crates/plurxd/src/sharing_direct_client.rs" = 1

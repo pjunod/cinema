@@ -551,11 +551,10 @@ impl<T: Backend> AccessTokenStore for T {
         {
             return Ok(None);
         }
-        if crate::auth::activity_refresh_due(row.last_used_at, now) {
-            // Best effort, like a sign-in's activity stamp: the predicate
-            // keeps it to one write a minute across every node, and an UPDATE
-            // cannot bring back a row revoked after the read.
-            let refreshed = self
+        // A best-effort sign-in stamp. The predicate bounds successful writes
+        // across nodes, and an UPDATE cannot restore a revoked token.
+        if crate::auth::activity_refresh_due(row.last_used_at, now)
+            && self
                 .sharing_txn(vec![(
                     "UPDATE access_tokens_personal SET last_used_at=$2 \
                      WHERE token_hash=$1 AND (last_used_at IS NULL OR last_used_at<$3)"
@@ -567,10 +566,11 @@ impl<T: Backend> AccessTokenStore for T {
                             .into(),
                     ],
                 )])
-                .await;
-            if refreshed.is_err() {
-                tracing::debug!("personal access token activity refresh failed");
-            }
+                .await
+                .is_err()
+        {
+            // Store diagnostics can include bound credential values.
+            tracing::debug!("personal access token last-used timestamp update failed");
         }
         Ok(Some(User {
             id: row.id,

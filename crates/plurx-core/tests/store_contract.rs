@@ -23084,8 +23084,9 @@ fn contract_inventory_matches_every_store_method() {
     // (a play or sweep no longer rescans a title to measure it) and adds
     // `dv_fel_legacy_verdicts`, the exact pre-v4 carry-over listing, exercised
     // on both backends by an_exact_pre_v4_fel_verdict_is_carried_over_once.
-    // 677 -> 681: Activity adds front, pin, overview, and listing. All four
-    // methods are already named in BACKGROUND_JOB_METHODS.
+    // 677 -> 681: the Settings Activity batch adds `front_background_job`,
+    // `pin_background_job`, `job_overview`, and `list_job_rows`. They are
+    // already named in BACKGROUND_JOB_METHODS with both-backend coverage.
     assert_eq!(declared.len(), 681, "review the Store method count");
     assert_eq!(
         covered, declared,
