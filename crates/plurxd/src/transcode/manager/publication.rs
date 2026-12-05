@@ -2135,6 +2135,12 @@ impl TranscodeManager {
                     true,
                 );
                 let (windows, _) = if continuation == Some(index) && !return_ready() {
+                    // The ordinary writer can stop one cut short of a verified return
+                    // when it reaches its soft time watermark. Keep this request
+                    // scoped to the current Profile 8.1 candidate and exact successor.
+                    let stage = (!hdr10)
+                        .then(|| split.request_fel_return(&session.control, attempt, next_index))
+                        .flatten();
                     tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
                         attempt, index, frontier, hdr10,
                         "native FEL splice is rendering before its return is staged");
@@ -2218,6 +2224,7 @@ impl TranscodeManager {
                             reason = &mut target_lost => break Err(reason.into()),
                         }
                     };
+                    drop(stage);
                     if !render_finished {
                         // This incumbent can immediately try its next target.
                         // Let the renderer release its exact worker and source
