@@ -1990,5 +1990,27 @@ mod plex_kind_tests {
         assert_eq!(rows[0]["import"]["kind"], json!("plex"));
         assert_eq!(rows[0]["import"]["endpoints"], json!([]));
         assert!(rows[0]["pairing_code"].is_null());
+        // The native apps keep this row read-only only if it has exactly the
+        // shape of the fixture's `plex-import` row, which their tests decode.
+        let fixture = crate::sharing_protocol_fixture::fixture();
+        let case = fixture["import_rows"]["rows"]
+            .as_array()
+            .expect("import rows")
+            .iter()
+            .find(|case| case["id"] == "plex-import")
+            .expect("plex-import case");
+        let keys = |row: &Value| {
+            let mut keys: Vec<String> = row.as_object().expect("object").keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&rows[0]), keys(&case["row"]));
+        assert_eq!(keys(&rows[0]["import"]), keys(&case["row"]["import"]));
+        for field in ["kind", "endpoints", "state", "source_name"] {
+            assert_eq!(
+                rows[0]["import"][field], case["row"]["import"][field],
+                "{field}"
+            );
+        }
     }
 }
