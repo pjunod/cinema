@@ -4912,6 +4912,48 @@ assert.equal(context.ACT_TIMER, null);
                 f"{path.relative_to(ROOT)} pipes git show into grep -q",
             )
 
+    def test_local_reusable_workflow_calls_pass_the_secrets_they_use(self):
+        # A job that calls a repository workflow gets no secrets unless it
+        # passes them. release-tag.yml called publish-release.yml without
+        # them, so v0.9.3's registry login ran with an empty token.
+        job_start = re.compile(r"^  [A-Za-z0-9_-]+:\s*$", re.M)
+        local_call = re.compile(r"^    uses:\s*\./(\S+\.ya?ml)\s*$", re.M)
+        checked = 0
+        for directory in (".forgejo", ".github"):
+            for path in sorted((ROOT / directory / "workflows").glob("*.y*ml")):
+                text = path.read_text(encoding="utf-8")
+                jobs = text.split("\njobs:\n", 1)
+                if len(jobs) != 2:
+                    continue
+                body = jobs[1]
+                starts = [m.start() for m in job_start.finditer(body)] + [len(body)]
+                for begin, end in zip(starts, starts[1:]):
+                    block = body[begin:end]
+                    call = local_call.search(block)
+                    if not call:
+                        continue
+                    callee = (ROOT / call.group(1)).read_text(encoding="utf-8")
+                    if "secrets." not in callee:
+                        continue
+                    checked += 1
+                    self.assertRegex(
+                        block, r"(?m)^    secrets:",
+                        f"{path.relative_to(ROOT)} calls {call.group(1)}, which reads "
+                        "secrets, without passing any",
+                    )
+        self.assertGreater(checked, 0)
+
+    def test_release_publication_authenticates_every_remote_tag_read(self):
+        # Every checkout drops its credentials and the repository is private,
+        # so a bare `git ls-remote origin` gets a 401. The v0.11.0 recovery run
+        # built and smoked both images, then failed in the alias job with
+        # "could not read Username" before publishing anything.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        calls = re.findall(r"git(?: -c \S+=\"[^\"]*\")? \\?\s*ls-remote", publisher)
+        self.assertGreater(len(calls), 0)
+        for call in calls:
+            self.assertIn('http.extraheader="AUTHORIZATION: basic $auth"', call)
+
     def test_release_registry_and_weekly_readiness_match_ci(self):
         ci = read(".forgejo/workflows/ci.yml")
         publisher = read(".forgejo/workflows/publish-release.yml")
