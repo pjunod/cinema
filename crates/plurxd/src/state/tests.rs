@@ -7803,3 +7803,99 @@ async fn reanalyze_reports_a_held_or_ineligible_probe_repair_as_typed_refusals()
         .expect("a free lease runs the pass");
     assert_eq!(report.attempted, 0);
 }
+
+/// A Dolby Vision title job's Activity row: its plain-language stage, the
+/// elapsed time measured at read, the attempt it belongs to, and nothing a
+/// reader could turn into a percentage. The row leaves with its attempt on
+/// every exit (finish, failure, a panic), and a stale attempt's guard never
+/// removes the row of the attempt that replaced it after a yield or a lost
+/// lease.
+#[test]
+fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
+    use super::dv_title_stage as stage;
+    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
+    let artwork = crate::test_tempdir().expect("artwork");
+    let jobs = manager(store, artwork.path());
+    let token = |fence| plurx_core::store::background_jobs::JobToken {
+        job_id: "dv-title-job".into(),
+        node_id: "node".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence,
+        revision: 1,
+        lease_expires_ms: clock_ms() + 30_000,
+    };
+    let probing = || {
+        jobs.analysis_metrics.current_by_stage[AnalysisRuntimeMetrics::stage_index("probing")]
+            .load(Ordering::Relaxed)
+    };
+    let idle = || {
+        jobs.analysis_metrics
+            .current_by_stage
+            .iter()
+            .all(|value| value.load(Ordering::Relaxed) == 0)
+    };
+
+    let first = jobs.start_title_progress(&token(3), 9);
+    let row = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(row.component, "dolby_vision_title");
+    assert_eq!(row.stage, stage::STARTING);
+    assert_eq!(row.durable_job_id.as_deref(), Some("dv-title-job"));
+    assert_eq!(row.durable_fence, Some(3));
+    assert_eq!(row.file_id, 9);
+    assert_eq!((row.total_bytes, row.bytes_read), (0, 0), "no percentage");
+    assert_eq!((row.throughput_bps, row.eta_ms), (0, None));
+    assert_eq!(probing(), 1, "title work counts as source-probe lane work");
+
+    for next in [
+        stage::SCANNING,
+        stage::RENDER_AND_COMPARE,
+        stage::FINGERPRINTING,
+        stage::PLANNING,
+        stage::COMPARING,
+        stage::PUBLISHING,
+    ] {
+        first.stage(next);
+        assert_eq!(jobs.analysis_progress_snapshot()[0].stage, next);
+        assert_eq!(probing(), 1, "{next} stays in the probing gauge");
+    }
+
+    // Elapsed is measured when the row is read; a heartbeat refreshes the
+    // observation without touching the stage the owner last reported.
+    let before = jobs.analysis_progress_snapshot().remove(0);
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    first.heartbeat();
+    let after = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(after.stage, stage::PUBLISHING);
+    assert!(
+        after.updated_at_ms >= before.updated_at_ms + 30,
+        "{after:?}"
+    );
+    assert!(after.elapsed_ms >= before.elapsed_ms + 30, "{after:?}");
+    assert_eq!(after.started_at_ms, before.started_at_ms);
+
+    // A reclaimed attempt (after a yield or a lost lease) owns the row; the
+    // old attempt's guard leaving does not take it away.
+    let second = jobs.start_title_progress(&token(4), 9);
+    second.stage(stage::SCANNING);
+    drop(first);
+    let row = jobs.analysis_progress_snapshot().remove(0);
+    assert_eq!(
+        (row.durable_fence, row.stage.as_str()),
+        (Some(4), stage::SCANNING)
+    );
+    assert_eq!(probing(), 1);
+    drop(second);
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    assert!(idle());
+
+    // An attempt that unwinds leaves no running row behind either.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let guard = jobs.start_title_progress(&token(5), 9);
+        guard.stage(stage::RENDER_AND_COMPARE);
+        panic!("title attempt failed");
+    }));
+    assert!(unwound.is_err());
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    assert!(idle());
+}

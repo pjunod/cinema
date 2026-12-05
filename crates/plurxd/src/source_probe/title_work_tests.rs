@@ -1713,3 +1713,61 @@ async fn qualification_pressure_does_not_preempt_speech_and_cleans_up_on_cancel(
         .expect("maintenance can resume after pressure and holder clear");
     drop(maintenance);
 }
+
+/// The admitted-probe loop keeps a title attempt's row fresh while a phase
+/// runs, but the stage stays the one the attempt reported: the loop used to
+/// rewrite every row it carried to the media probe's "probing" four times a
+/// second. When the attempt's guard goes, its row goes with it.
+#[tokio::test]
+async fn admitted_title_phase_keeps_its_stage_while_the_probe_loop_refreshes_it() {
+    use crate::state::dv_title_stage as stage;
+    use plurx_core::transcode::{EncoderCaps, Pipeline};
+    use std::time::Duration;
+    let (store, job_id, active) = crate::background_jobs::tests::active().await;
+    let fence = active.fence();
+    let dir = crate::test_tempdir().expect("scratch");
+    let manager = crate::transcode::TranscodeManager::new(
+        Arc::clone(&store),
+        dir.path().into(),
+        EncoderCaps::default(),
+        Pipeline::Cpu,
+    );
+    let admission = Arc::new(manager.admit_fragment().await.expect("admission"));
+    let jobs = Arc::new(crate::state::JobManager::new(store, dir.path().into()));
+    let token = plurx_core::store::background_jobs::JobToken {
+        job_id,
+        node_id: "node".into(),
+        boot_id: uuid::Uuid::new_v4().to_string(),
+        claim_id: uuid::Uuid::new_v4().to_string(),
+        fence: 1,
+        revision: 1,
+        lease_expires_ms: now_ms() + 30_000,
+    };
+    let progress = jobs.start_title_progress(&token, 9);
+    let observed = super::super::run_source_admitted_probe(
+        &manager,
+        &admission,
+        &CancellationToken::new(),
+        &CancellationToken::new(),
+        Some(&progress),
+        &fence,
+        || async { true },
+        async {
+            report_stage(Some(&progress), stage::SCANNING);
+            let reported = jobs.analysis_progress_snapshot().remove(0).updated_at_ms;
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            Ok::<_, ()>((reported, jobs.analysis_progress_snapshot().remove(0)))
+        },
+    )
+    .await;
+    let (reported, row) = observed.expect("phase ran");
+    assert_eq!(row.stage, stage::SCANNING, "{row:?}");
+    assert!(
+        row.updated_at_ms >= reported + 250,
+        "the loop refreshed the row: {row:?}"
+    );
+    assert!(row.elapsed_ms >= 900, "{row:?}");
+    drop(progress);
+    assert!(jobs.analysis_progress_snapshot().is_empty());
+    active.finish().await;
+}

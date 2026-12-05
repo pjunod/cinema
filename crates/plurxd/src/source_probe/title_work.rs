@@ -13,7 +13,7 @@ use super::{dv_title::TitleScanError, now_ms, snapshot};
 use crate::{
     background_jobs::ActiveBackgroundJob,
     dv_tools::ToolSet,
-    state::{box_background_work, AppState},
+    state::{box_background_work, dv_title_stage, AppState},
 };
 use plurx_core::{
     error::StoreError,
@@ -1019,6 +1019,14 @@ async fn execute(
     let admission = Arc::new(admission);
     let fence = active.fence();
     let cancel = fence.loss_token().child_token();
+    // Stage and elapsed for Activity, keyed by this attempt's job id and
+    // fence. Dropping it on any return (published, failed, yielded, fenced
+    // out, or unwound) removes the row, so no finished attempt reads as
+    // running.
+    let progress = job
+        .token
+        .as_ref()
+        .map(|token| state.jobs.start_title_progress(token, file.id));
     let reused = reused.or_else(|| {
         job.checkpoint
             .as_ref()
@@ -1057,7 +1065,7 @@ async fn execute(
             &admission,
             &cancel,
             &shutdown,
-            None,
+            progress.as_ref(),
             &fence,
             || async {
                 source_version.is_some()
@@ -1067,12 +1075,18 @@ async fn execute(
                         .ok()
                         == source_version
             },
-            super::dv_title::scan(
-                &file,
-                &demand.probe_json,
-                &tools,
-                state.transcode.runtime_cache_dir(),
-            ),
+            // Reported when the scan first runs: a reused aggregate or a
+            // viewer's qualification-only turn never reaches it.
+            async {
+                report_stage(progress.as_ref(), dv_title_stage::SCANNING);
+                super::dv_title::scan(
+                    &file,
+                    &demand.probe_json,
+                    &tools,
+                    state.transcode.runtime_cache_dir(),
+                )
+                .await
+            },
         ),
         #[cfg(target_os = "linux")]
         box_background_work(|| {
@@ -1086,6 +1100,7 @@ async fn execute(
                 &shutdown,
                 &fence,
                 &source_version,
+                progress.as_ref(),
             )
         }),
         #[cfg(not(target_os = "linux"))]
@@ -1185,6 +1200,7 @@ async fn execute(
                         fence: &fence,
                         cancel: &cancel,
                         shutdown: &shutdown,
+                        progress: progress.as_ref(),
                     };
                     let identity = super::m7_title::identity(&tools);
                     let outcome = complete_title(
@@ -1193,7 +1209,10 @@ async fn execute(
                         &identity,
                         super::m7_title::evaluate(&context, &stats),
                         || cancel.is_cancelled() || shutdown.is_cancelled(),
-                        |output, m7| fence.publish_dv_title(output, m7),
+                        |output, m7| {
+                            report_stage(progress.as_ref(), dv_title_stage::PUBLISHING);
+                            fence.publish_dv_title(output, m7)
+                        },
                         || {
                             now_ms().saturating_add(crate::background_jobs::retry_delay_ms(
                                 &job.id,
@@ -1241,14 +1260,16 @@ async fn qualify_owned(
     shutdown: &CancellationToken,
     fence: &crate::background_jobs::JobFence,
     source_version: &Option<String>,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) {
     let qualification = cancel.child_token();
+    report_stage(progress, dv_title_stage::RENDER_AND_COMPARE);
     match super::run_source_admitted_probe(
         &state.transcode,
         admission,
         &qualification,
         shutdown,
-        None,
+        progress,
         fence,
         || async {
             source_version.is_some()
@@ -1328,6 +1349,13 @@ async fn qualify_owned(
             tracing::warn!(target: "plurxd::dv", file_id = file.id, %error,
                             "FEL qualification did not complete; the title keeps the plain conversion");
         }
+    }
+}
+
+/// Report a phase boundary of the running title attempt, when it has a row.
+pub(super) fn report_stage(progress: Option<&crate::state::AnalysisProgressGuard>, stage: &str) {
+    if let Some(progress) = progress {
+        progress.stage(stage);
     }
 }
 
