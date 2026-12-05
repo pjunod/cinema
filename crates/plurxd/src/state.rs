@@ -2336,6 +2336,8 @@ pub(crate) mod dv_title_stage {
     pub(crate) const SCANNING: &str = "Scanning Dolby Vision metadata";
     /// FEL qualification: each sample window rendered and compared.
     pub(crate) const RENDER_AND_COMPARE: &str = "GPU render and compare";
+    /// The native FEL playback head, built ahead of a viewer.
+    pub(crate) const PREPARING_PLAYBACK: &str = "Preparing enhanced playback";
     /// M7: the held source's content hash.
     pub(crate) const FINGERPRINTING: &str = "Fingerprinting the source";
     /// M7: the census scan and fitted plan for a new title.
@@ -2344,10 +2346,11 @@ pub(crate) mod dv_title_stage {
     pub(crate) const COMPARING: &str = "Comparing conversion candidates";
     /// The aggregate and its outcome written under the job's fence.
     pub(crate) const PUBLISHING: &str = "Publishing results";
-    pub(crate) const ALL: [&str; 7] = [
+    pub(crate) const ALL: [&str; 8] = [
         STARTING,
         SCANNING,
         RENDER_AND_COMPARE,
+        PREPARING_PLAYBACK,
         FINGERPRINTING,
         PLANNING,
         COMPARING,
@@ -2509,12 +2512,17 @@ impl AnalysisRuntimeMetrics {
             .bytes_read
             .checked_div(wall_seconds)
             .unwrap_or(progress.bytes_read);
+        self.wall_seconds
+            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
+        // A stage-only row (a Dolby Vision title job) measures no bytes or
+        // media time; a zero sample would read as work that read nothing.
+        if progress.total_bytes == 0 && progress.bytes_read == 0 {
+            return;
+        }
         self.bytes
             .record(progress.bytes_read, &ANALYSIS_BYTES_BOUNDS);
         self.media_seconds
             .record(media_seconds, &ANALYSIS_SECONDS_BOUNDS);
-        self.wall_seconds
-            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
         self.throughput
             .record(throughput, &ANALYSIS_THROUGHPUT_BOUNDS);
     }

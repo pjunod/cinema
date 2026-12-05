@@ -1263,7 +1263,6 @@ async fn qualify_owned(
     progress: Option<&crate::state::AnalysisProgressGuard>,
 ) {
     let qualification = cancel.child_token();
-    report_stage(progress, dv_title_stage::RENDER_AND_COMPARE);
     match super::run_source_admitted_probe(
         &state.transcode,
         admission,
@@ -1293,6 +1292,7 @@ async fn qualify_owned(
                         .first()
                         .map(String::as_str)
                         .unwrap_or(""),
+                    progress,
                 )
                 .await
             } else {
@@ -1312,10 +1312,16 @@ async fn qualify_owned(
                     admission,
                     &qualification,
                     recipe,
+                    progress,
                 )
                 .await;
                 if verdict.is_ok() {
                     if let Some(version) = source_version.as_deref() {
+                        // Only a head target renders; every other title
+                        // returns at once.
+                        if state.transcode.native_fel_head_target_file() == Some(file.id) {
+                            report_stage(progress, dv_title_stage::PREPARING_PLAYBACK);
+                        }
                         let prepared = box_background_work(|| {
                             state.transcode.prepare_native_fel_head(
                                 file,

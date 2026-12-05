@@ -7850,6 +7850,7 @@ fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
     for next in [
         stage::SCANNING,
         stage::RENDER_AND_COMPARE,
+        stage::PREPARING_PLAYBACK,
         stage::FINGERPRINTING,
         stage::PLANNING,
         stage::COMPARING,
@@ -7888,6 +7889,13 @@ fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
     drop(second);
     assert!(jobs.analysis_progress_snapshot().is_empty());
     assert!(idle());
+    // The replaced attempt was discarded, the second finished: one wall-time
+    // sample and no zero byte samples.
+    let metrics = &jobs.analysis_metrics;
+    assert_eq!(metrics.wall_seconds.count.load(Ordering::Relaxed), 1);
+    for histogram in [&metrics.bytes, &metrics.media_seconds, &metrics.throughput] {
+        assert_eq!(histogram.count.load(Ordering::Relaxed), 0);
+    }
 
     // An attempt that unwinds leaves no running row behind either.
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
