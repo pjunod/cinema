@@ -871,9 +871,9 @@ function reportPreparedSeam(p,state,outcome,frames,reopened){
     reopened:reopened===true});
   if(!report) return;
   state.seamReported=true;
-  clientLog(Object.assign({level:"info",event:"prepared_seam",detail:outcome,
+  clientLog(Object.assign(playbackContext(),{level:"info",event:"prepared_seam",detail:outcome,
     message:`prepared switch to ${state.sessionId}: ${outcome}`,
-    session_id:state.sessionId,prepared_seam:report},playbackContext()));
+    session:state.sessionId,prepared_seam:report}));
 }
 // What "no reopen" is measured against: the player, its attempt and its
 // session at the outcome. An ordinary reopen either opens a new attempt or a

@@ -199,7 +199,7 @@ function seamHarness(){
     PLAYER:p,performance:{now:()=>0},
     window:{PlurxPlaybackControl:control},
     setTimeout(fn,ms){timers.push({fn,ms});return timers.length;},clearTimeout(){},
-    clientLog:row=>logs.push(row),playbackContext:()=>({})});
+    clientLog:row=>logs.push(row),playbackContext:()=>({session:p.sessionId})});
   vm.runInContext(fs.readFileSync(path.join(webPlayer,"prepared-switch-measurement.js"),"utf8"),ctx);
   return {ctx,p,timers,logs,
     report(outcome,state={sessionId:"successor"}){ctx.reportPreparedSeamAfterWindow(p,state,outcome);return state;},
@@ -207,6 +207,16 @@ function seamHarness(){
     seams(){return logs.filter(row=>row.event==="prepared_seam").map(row=>row.prepared_seam);}};
 }
 const control=require("../../crates/plurxd/src/web/playback-control.js");
+test("prepared seam telemetry sends only the prepared session alias",()=>{
+  const h=seamHarness();
+  h.p.sessionId="incumbent";
+  h.report("refused");h.elapse();
+  const record=h.logs.find(row=>row.event==="prepared_seam");
+  assert.ok(record);
+  assert.equal(record.session,"successor");
+  assert.equal(Object.hasOwn(record,"session_id"),false);
+});
+
 test("a committed switch with no reopen in its window reports reopened false",()=>{
   const h=seamHarness();
   h.report("committed");
