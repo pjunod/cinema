@@ -4485,20 +4485,19 @@ Output #0, hls, to 'index.m3u8':
     let from_banner = parse_live_source_format(banner, 1_788_998_400, LiveInputAudio::Pid(0x34))
         .expect("input source facts");
     let mut delivery = test_encode_delivery(1080);
-    for (probed, published) in [
-        (Some("5.1(side)"), Some("5.1")),
-        (Some("7.1(wide)"), Some("7.1")),
-        (Some("5.1.2"), Some("5.1.2")),
-        (Some("stereo"), Some("stereo")),
-        (Some("unknown"), None),
-        (None, None),
+    for (channels, probed, published) in [
+        (6, Some("5.1(side)"), Some("5.1")),
+        (8, Some("7.1(wide)"), Some("7.1")),
+        (8, Some("5.1.2"), Some("5.1.2")),
+        (2, Some("stereo"), Some("stereo")),
+        (6, Some("unknown"), None),
+        (6, None, None),
     ] {
-        delivery.source.audio_channels = Some(6);
+        delivery.source.audio_channels = Some(channels);
         delivery.source.audio_layout = probed.map(str::to_owned);
         let from_probe = session_source_format(&delivery.source, &delivery);
         assert_eq!(from_probe.audio_layout.as_deref(), published, "{probed:?}");
-        // The delivery facts keep the exact variant for audio routing.
-        assert_eq!(delivery.source.audio_layout.as_deref(), probed);
+        assert_eq!(from_probe.audio_channels, Some(channels), "{probed:?}");
     }
     delivery.source.audio_layout = Some("5.1(side)".into());
     assert_eq!(

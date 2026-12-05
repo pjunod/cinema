@@ -494,7 +494,7 @@
   .lt-badges{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;vertical-align:middle;margin-left:7px}
   /* A badge is one unbreakable label: never shrunk below its text or wrapped
      inside (Safari shrinks flex items in the nowrap guide row until "AC3 5.1"
-     breaks at its spaces); a row too narrow clips whole badges instead. */
+     breaks at its spaces); a row too narrow clips at its edge instead. */
   .lt-fbadge{flex:none;white-space:nowrap;display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:999px;
     padding:1px 5px;color:var(--muted);font-size:9px;font-weight:700;line-height:1.35;letter-spacing:.04em}
 
