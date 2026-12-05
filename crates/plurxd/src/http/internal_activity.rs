@@ -71,6 +71,96 @@ pub struct ActivitySnapshot {
     /// The worker reports the stream; the page joins these onto its row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<StreamPlacement>,
+    /// This node's own work beside its streams: child processes, retained
+    /// output, the pre-transcode pass, offline packages and library scans.
+    /// Absent from a peer that predates it; the page then shows those lists
+    /// for the nodes that did answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_work: Option<NodeWork>,
+}
+
+/// Rows per [`NodeWork`] list. The lists are operator views of one machine,
+/// and the whole family shares [`NODE_WORK_RESPONSE_RESERVE_BYTES`].
+pub(crate) const MAX_NODE_WORK_ROWS: usize = 64;
+const NODE_WORK_RESPONSE_RESERVE_BYTES: usize = 64 * 1024;
+
+/// One node's work besides streams, in exactly the row shapes the detail
+/// response has always used for the local node (`processes`,
+/// `retained_output`, `producing`, `offline`, `scans`), so the page renders a
+/// peer's rows with the same code as its own.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NodeWork {
+    #[serde(default)]
+    pub processes: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub retained_output: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub producing: Option<serde_json::Value>,
+    #[serde(default)]
+    pub offline: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub scans: Vec<serde_json::Value>,
+}
+
+impl NodeWork {
+    pub(crate) fn bounded(&self) -> bool {
+        let rows = [
+            &self.processes,
+            &self.retained_output,
+            &self.offline,
+            &self.scans,
+        ];
+        rows.iter().all(|list| {
+            list.len() <= MAX_NODE_WORK_ROWS && list.iter().all(serde_json::Value::is_object)
+        }) && self
+            .producing
+            .as_ref()
+            .is_none_or(serde_json::Value::is_object)
+            && serde_json::to_vec(self)
+                .is_ok_and(|wire| wire.len() <= NODE_WORK_RESPONSE_RESERVE_BYTES)
+    }
+
+    /// Cap every list, then drop trailing rows, the longest list first, until
+    /// the family fits its share of the wire.
+    pub(crate) fn fit(mut self) -> Self {
+        for list in [
+            &mut self.processes,
+            &mut self.retained_output,
+            &mut self.offline,
+            &mut self.scans,
+        ] {
+            list.truncate(MAX_NODE_WORK_ROWS);
+        }
+        while !serde_json::to_vec(&self)
+            .is_ok_and(|wire| wire.len() <= NODE_WORK_RESPONSE_RESERVE_BYTES)
+        {
+            let longest = [
+                &mut self.processes,
+                &mut self.retained_output,
+                &mut self.offline,
+                &mut self.scans,
+            ]
+            .into_iter()
+            .max_by_key(|list| list.len());
+            match longest {
+                Some(list) if !list.is_empty() => {
+                    list.pop();
+                }
+                _ => {
+                    self.producing = None;
+                    break;
+                }
+            }
+        }
+        self
+    }
+
+    /// The operator-only lists emptied, for a household member's read.
+    pub(crate) fn for_household(mut self) -> Self {
+        self.processes.clear();
+        self.retained_output.clear();
+        self
+    }
 }
 
 /// One stream this node coordinated: who runs it and every node asked first.
@@ -452,15 +542,54 @@ pub struct ActivityDelivery {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Activity's stop handle for a delivery with no session (direct play,
+    /// progressive remux): `direct-<sha256>` or `remux-<sha256>`, one-way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_id: Option<String>,
     pub started_unix: i64,
     pub idle_seconds: u64,
     pub delivered_bytes: Option<i64>,
     pub delivered_bps: Option<i64>,
+    /// Which device and where in the title; absent from a peer that
+    /// predates it.
+    #[serde(flatten)]
+    pub viewer: DeliveryViewer,
     /// The cluster path this stream took (CLUSTER-FEATURE-VISIBILITY.md,
     /// "Activity roles"). Absent from a peer that predates it; the page then
     /// falls back to the single serving node it always showed.
     #[serde(flatten)]
     pub route: ActivityRoute,
+}
+
+/// What a sessionless delivery (direct play, progressive remux) knows about
+/// its viewer beyond the account: the device, and the position its player
+/// last reported. Every field is optional on the wire.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeliveryViewer {
+    /// A short device label from [`crate::delivery::client_label`]'s closed
+    /// vocabulary ("Apple TV", "Web", ...). A peer's value outside that
+    /// vocabulary is dropped rather than shown.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_client_label"
+    )]
+    pub client: Option<String>,
+    /// The last progress-beat position, ms into the title, when that beat is
+    /// at most [`crate::delivery::POSITION_FRESHNESS`] old.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<i64>,
+    /// How old that beat was when this row was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_age_ms: Option<i64>,
+}
+
+fn known_client_label<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value.and_then(|label| crate::delivery::known_client_label(&label).map(str::to_owned)))
 }
 
 /// How one delivery crossed the cluster: the node the viewer talks to, the
@@ -1169,7 +1298,7 @@ pub async fn stop_source_processed(
     signed_activity_response(&state, &auth, SOURCE_STOP_PATH, status, Vec::new())
 }
 
-fn signed_activity_response(
+pub(super) fn signed_activity_response(
     state: &AppState,
     auth: &plurx_core::cluster::membership_types::InternalPeerAuth,
     path: &str,
@@ -1250,8 +1379,11 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                             .is_none_or(|reason| reason.len() <= 64)
                 })
         })
+        && snapshot.node_work.as_ref().is_none_or(NodeWork::bounded)
         && snapshot.live_tv.iter().all(|live| {
-            live.owner_node_id == snapshot.node_id
+            (live.stop_id.is_empty()
+                || crate::delivery::valid_stop_id(crate::live_tv::LIVE_STOP_PREFIX, &live.stop_id))
+                && live.owner_node_id == snapshot.node_id
                 && live.channel_number.len() <= 32
                 && live.channel_name.len() <= 256
                 && live.user.len() <= MAX_USER_BYTES
@@ -1280,6 +1412,10 @@ fn snapshot_is_bounded(snapshot: &ActivitySnapshot, expected_node_id: &str) -> b
                     id.strip_prefix("s-").is_some_and(|digest| {
                         digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
                     })
+                })
+                && delivery.stop_id.as_ref().is_none_or(|id| {
+                    crate::delivery::valid_stop_id(crate::delivery::DIRECT_STOP_PREFIX, id)
+                        || crate::delivery::valid_stop_id(crate::progressive::REMUX_STOP_PREFIX, id)
                 })
                 && delivery
                     .vod_observation
@@ -1395,15 +1531,19 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     item_id: session.item_id,
                     title: bounded_text(session.item_title, MAX_TITLE_BYTES),
                     session_id: Some(crate::transcode::session_log_id(&session.id)),
+                    stop_id: None,
                     started_unix: session.started_unix,
                     idle_seconds: session.idle_seconds,
                     delivered_bytes: Some(session.delivered_bytes),
                     delivered_bps: session.delivered_bps,
+                    viewer: DeliveryViewer {
+                        client: candidate.client.map(str::to_owned),
+                        ..DeliveryViewer::default()
+                    },
                     route,
                 });
             }
             ActivityCandidate::Vod(session) => {
-                let session = *session;
                 let route = vod_route(
                     &session.id,
                     &crate::transcode::SessionPlacement {
@@ -1413,21 +1553,7 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                     &sharing_sources,
                     &state.node_id,
                 );
-                deliveries.push(ActivityDelivery {
-                    vod_observation: session.observation.clone(),
-                    method: session.method.as_str().to_owned(),
-                    presentation: Some("vod".to_owned()),
-                    user: bounded_text(session.user_name, MAX_USER_BYTES),
-                    file_id: session.file_id,
-                    item_id: session.item_id,
-                    title: bounded_text(session.item_title, MAX_TITLE_BYTES),
-                    session_id: Some(crate::transcode::session_log_id(&session.id)),
-                    started_unix: session.started_unix,
-                    idle_seconds: session.idle_seconds,
-                    delivered_bytes: Some(session.delivered_bytes),
-                    delivered_bps: session.delivered_bps,
-                    route,
-                });
+                deliveries.push(vod_delivery(*session, route));
             }
             ActivityCandidate::Remux(stream) => {
                 deliveries.push(ActivityDelivery {
@@ -1442,10 +1568,16 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         MAX_TITLE_BYTES,
                     ),
                     session_id: None,
+                    stop_id: Some(stream.stop_id),
                     started_unix: stream.started_unix,
                     idle_seconds: (stream.delivered_idle_ms.max(0) / 1_000) as u64,
                     delivered_bytes: Some(stream.delivered_bytes),
                     delivered_bps: stream.delivered_bps,
+                    viewer: DeliveryViewer {
+                        client: stream.client.map(str::to_owned),
+                        position_ms: stream.position_ms,
+                        position_age_ms: stream.position_age_ms,
+                    },
                     route: ActivityRoute::local(&state.node_id),
                 });
             }
@@ -1462,10 +1594,16 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
                         MAX_TITLE_BYTES,
                     ),
                     session_id: None,
+                    stop_id: Some(play.stop_id),
                     started_unix: play.started_unix,
                     idle_seconds: play.idle_seconds,
                     delivered_bytes: None,
                     delivered_bps: None,
+                    viewer: DeliveryViewer {
+                        client: play.client.map(str::to_owned),
+                        position_ms: play.position_ms,
+                        position_age_ms: play.position_age_ms,
+                    },
                     route: ActivityRoute::local(&state.node_id),
                 });
             }
@@ -1502,10 +1640,39 @@ async fn local_snapshot(state: &AppState) -> ActivitySnapshot {
     attach_workers(&mut snapshot, local_workers(state).await);
     attach_live_tv(&mut snapshot, state.live_tv.activities());
     attach_dvr_snapshot(&mut snapshot, state.live_tv.capture_observation_snapshot());
+    // Bounded by its own reserve and charged before the variable lists.
+    snapshot.node_work = Some(super::system::local_node_work(state).await.fit());
     fill_snapshot(&mut snapshot, deliveries, analysis);
     // Attempts decorate rows; they take only what the rows left.
     attach_placements(&mut snapshot, recent_stream_placements());
     snapshot
+}
+
+/// One HLS/VOD session's Activity row.
+fn vod_delivery(
+    session: crate::vodserve::VodDeliveryInfo,
+    route: ActivityRoute,
+) -> ActivityDelivery {
+    ActivityDelivery {
+        vod_observation: session.observation.clone(),
+        method: session.method.as_str().to_owned(),
+        presentation: Some("vod".to_owned()),
+        user: bounded_text(session.user_name, MAX_USER_BYTES),
+        file_id: session.file_id,
+        item_id: session.item_id,
+        title: bounded_text(session.item_title, MAX_TITLE_BYTES),
+        session_id: Some(crate::transcode::session_log_id(&session.id)),
+        stop_id: None,
+        started_unix: session.started_unix,
+        idle_seconds: session.idle_seconds,
+        delivered_bytes: Some(session.delivered_bytes),
+        delivered_bps: session.delivered_bps,
+        viewer: DeliveryViewer {
+            client: session.client.map(str::to_owned),
+            ..DeliveryViewer::default()
+        },
+        route,
+    }
 }
 
 #[derive(Debug)]
@@ -1592,6 +1759,7 @@ fn empty_snapshot(node_id: String) -> ActivitySnapshot {
         live_tv: Vec::new(),
         dvr: None,
         placements: Vec::new(),
+        node_work: None,
     }
 }
 
@@ -1821,6 +1989,72 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// The redesign's per-node work and stop handles cross the peer wire:
+    /// a local snapshot carries them, a peer decodes them, an old peer's
+    /// snapshot without them still decodes, and an oversized or malformed
+    /// family makes the snapshot invalid rather than truncating silently.
+    #[tokio::test]
+    async fn node_work_and_stop_handles_cross_the_peer_wire_bounded() {
+        let (_, state) = crate::http::tests::test_app_with_state();
+        let player = crate::delivery::Key::new(7, 42, Some("pb-1"));
+        state
+            .direct_plays
+            .record(player.clone(), "paul", None, 42, 5);
+        let (_stream, _guard) = state
+            .streams
+            .register("remux-1", 7, ("paul", None), 43, 6, 1.0);
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60").kill_on_drop(true);
+        let (_child, _job) = crate::process_control::spawn_job_owned(
+            &mut command,
+            crate::process_control::ChildWork::background("activity snapshot wire test"),
+        )
+        .expect("spawn");
+
+        let local = local_snapshot(&state).await;
+        let work = local.node_work.clone().expect("this build sends node work");
+        assert!(work
+            .processes
+            .iter()
+            .any(|row| row["purpose"] == "activity snapshot wire test"));
+        let wire = serde_json::to_vec(&local).expect("encode");
+        assert!(wire.len() <= MAX_RESPONSE_BYTES);
+        let PeerActivityOutcome::Answered(decoded) = decode_snapshot(&wire, &state.node_id) else {
+            panic!("a local snapshot is a valid peer snapshot");
+        };
+        assert_eq!(decoded.node_work, local.node_work);
+        let stop_ids = decoded
+            .deliveries
+            .iter()
+            .filter_map(|row| row.stop_id.clone())
+            .collect::<Vec<_>>();
+        assert!(stop_ids.contains(&player.stop_id()), "{stop_ids:?}");
+        assert!(stop_ids.iter().any(|id| id.starts_with("remux-")));
+
+        let old: ActivitySnapshot =
+            serde_json::from_value(serde_json::json!({"node_id": "old", "deliveries": []}))
+                .expect("an old peer still decodes");
+        assert!(old.node_work.is_none());
+
+        let mut forged = decoded.as_ref().clone();
+        forged.deliveries[0].stop_id = Some("direct-not-a-digest".to_owned());
+        assert!(!snapshot_is_bounded(&forged, &state.node_id));
+
+        let mut flooded = decoded.as_ref().clone();
+        flooded.node_work = Some(NodeWork {
+            scans: vec![serde_json::json!({"library": "x"}); MAX_NODE_WORK_ROWS + 1],
+            ..NodeWork::default()
+        });
+        assert!(!snapshot_is_bounded(&flooded, &state.node_id));
+        let fitted = NodeWork {
+            scans: vec![serde_json::json!({"library": "x".repeat(4_096)}); MAX_NODE_WORK_ROWS],
+            ..NodeWork::default()
+        }
+        .fit();
+        assert!(fitted.bounded(), "fit brings any family under its reserve");
+        assert!(!fitted.scans.is_empty());
+    }
+
     #[tokio::test]
     async fn worker_observations_are_bounded_and_old_peers_remain_unknown() {
         let (_, state) = crate::http::tests::test_app_with_state();
@@ -2039,6 +2273,7 @@ mod tests {
             live_tv: Vec::new(),
             dvr: None,
             placements: Vec::new(),
+            node_work: None,
         };
         assert!(snapshot_is_bounded(&snapshot, "node-b"));
         assert!(!snapshot_is_bounded(&snapshot, "node-c"));
@@ -2057,6 +2292,7 @@ mod tests {
             live_tv: vec![],
             dvr: None,
             placements: Vec::new(),
+            node_work: None,
         };
         assert!(
             snapshot_is_bounded(&snapshot, "node"),
@@ -2112,6 +2348,7 @@ mod tests {
                 storage_free_bytes: Some(1_000_000_000),
             }),
             placements: Vec::new(),
+            node_work: None,
         };
         let body = serde_json::to_vec(&snapshot).expect("snapshot JSON");
 
@@ -2230,6 +2467,7 @@ mod tests {
     #[test]
     fn producer_obeys_the_exact_json_byte_budget_after_escaping() {
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
             presentation: Some("live-recovery".to_owned()),
@@ -2242,6 +2480,7 @@ mod tests {
             idle_seconds: u64::MAX,
             delivered_bytes: Some(i64::MAX),
             delivered_bps: Some(i64::MAX),
+            viewer: DeliveryViewer::default(),
             route: ActivityRoute::default(),
         };
         let snapshot = bounded_snapshot(
@@ -2259,6 +2498,7 @@ mod tests {
     fn live_tv_activity_reservation_handles_escaped_rows_and_checks_owner_identity() {
         let node_id = "\0".repeat(MAX_NODE_ID_BYTES);
         let row = crate::live_tv::LiveTvActivity {
+            stop_id: String::new(),
             channel_number: "\0".repeat(32),
             channel_name: "\0".repeat(256),
             user: "\0".repeat(MAX_USER_BYTES),
@@ -2277,6 +2517,7 @@ mod tests {
             }),
         };
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "direct".into(),
             presentation: None,
@@ -2289,6 +2530,7 @@ mod tests {
             idle_seconds: 0,
             delivered_bytes: None,
             delivered_bps: None,
+            viewer: DeliveryViewer::default(),
             route: ActivityRoute::default(),
         };
         let mut snapshot = empty_snapshot(node_id.clone());
@@ -2331,6 +2573,7 @@ mod tests {
     #[test]
     fn saturated_deliveries_preserve_analysis_progress_within_the_wire_budget() {
         let delivery = ActivityDelivery {
+            stop_id: None,
             vod_observation: None,
             method: "x".repeat(32),
             presentation: Some("live-recovery".to_owned()),
@@ -2343,6 +2586,7 @@ mod tests {
             idle_seconds: u64::MAX,
             delivered_bytes: Some(i64::MAX),
             delivered_bps: Some(i64::MAX),
+            viewer: DeliveryViewer::default(),
             route: ActivityRoute::default(),
         };
         let progress =
@@ -2417,6 +2661,7 @@ mod tests {
             &mut snapshot,
             vec![
                 crate::live_tv::LiveTvActivity {
+                    stop_id: String::new(),
                     channel_number: "\0".repeat(32),
                     channel_name: "\0".repeat(256),
                     user: "\0".repeat(MAX_USER_BYTES),
@@ -2476,6 +2721,7 @@ mod tests {
             &mut snapshot,
             vec![
                 ActivityDelivery {
+                    stop_id: None,
                     vod_observation: None,
                     method: "x".repeat(32),
                     presentation: Some("live-recovery".into()),
@@ -2488,6 +2734,7 @@ mod tests {
                     idle_seconds: u64::MAX,
                     delivered_bytes: Some(i64::MAX),
                     delivered_bps: Some(i64::MAX),
+                    viewer: DeliveryViewer::default(),
                     route: ActivityRoute::default(),
                 };
                 MAX_DELIVERIES
@@ -2521,12 +2768,17 @@ mod tests {
             .map(|index| crate::transcode::DeliveryCandidate {
                 id: format!("transcode-{index:04}"),
                 started_unix: index as i64,
+                client: None,
             })
             .collect();
         let remuxes = (0..MAX_DELIVERIES)
             .map(|index| crate::progressive::StreamListing {
+                stop_id: String::new(),
                 id: format!("remux-{index:04}"),
                 user_name: "viewer".to_owned(),
+                client: None,
+                position_ms: None,
+                position_age_ms: None,
                 file_id: index as i64,
                 item_id: index as i64,
                 started_unix: MAX_DELIVERIES as i64 + index as i64,
@@ -2537,12 +2789,16 @@ mod tests {
             .collect();
         let direct = (0..MAX_DELIVERIES)
             .map(|index| crate::delivery::Live {
+                stop_id: String::new(),
                 registry_id: format!("direct-{index:04}"),
                 user_name: "viewer".to_owned(),
                 file_id: index as i64,
                 item_id: index as i64,
                 started_unix: (MAX_DELIVERIES * 2) as i64 + index as i64,
                 idle_seconds: 0,
+                client: None,
+                position_ms: None,
+                position_age_ms: None,
             })
             .collect();
 
@@ -2552,6 +2808,37 @@ mod tests {
         assert!(selected
             .iter()
             .all(|candidate| matches!(candidate, ActivityCandidate::Direct(_))));
+    }
+
+    #[test]
+    fn an_hls_vod_delivery_row_names_its_client() {
+        let session = crate::vodserve::VodDeliveryInfo {
+            dolby_vision_refit: None,
+            dv_refit_digest: None,
+            dv_refit_identity_reason: None,
+            observation: None,
+            delivered_bytes: 0,
+            delivered_bps: None,
+            delivered_idle_ms: 0,
+            placed_by_node_id: None,
+            id: "vod-session".to_owned(),
+            method: crate::delivery::Method::Transcode,
+            file_id: 7,
+            item_id: 9,
+            item_title: "VOD title".to_owned(),
+            user_name: "Dana".to_owned(),
+            client: crate::delivery::client_label_for("AppleCoreMedia/1.0 (Apple TV; tvOS 18.0)"),
+            target_height: 1080,
+            started_unix: 20,
+            idle_seconds: 3,
+        };
+        let row = vod_delivery(session, ActivityRoute::local("node-a"));
+        assert_eq!(row.viewer.client.as_deref(), Some("Apple TV"));
+        // A peer's snapshot carries it to the node that renders the page.
+        let wire = serde_json::to_value(&row).expect("activity wire");
+        assert_eq!(wire["client"], "Apple TV");
+        let peer: ActivityDelivery = serde_json::from_value(wire).expect("peer row");
+        assert_eq!(peer.viewer.client.as_deref(), Some("Apple TV"));
     }
 
     #[test]
@@ -2573,6 +2860,7 @@ mod tests {
             item_id: 9,
             item_title: "VOD title".to_owned(),
             user_name: "viewer".to_owned(),
+            client: None,
             target_height: 1080,
             started_unix: 20,
             idle_seconds: 3,
@@ -2581,6 +2869,7 @@ mod tests {
             vec![crate::transcode::DeliveryCandidate {
                 id: "historical-live".to_owned(),
                 started_unix: 10,
+                client: None,
             }],
             vec![session],
             Vec::new(),
@@ -2599,12 +2888,16 @@ mod tests {
         let candidates = (0..MAX_DELIVERIES)
             .map(|index| {
                 ActivityCandidate::Direct(crate::delivery::Live {
+                    stop_id: String::new(),
                     registry_id: format!("direct-{index:04}"),
                     user_name: "viewer".to_owned(),
                     file_id: index as i64,
                     item_id: index as i64,
                     started_unix: index as i64,
                     idle_seconds: 0,
+                    client: None,
+                    position_ms: None,
+                    position_age_ms: None,
                 })
             })
             .collect::<Vec<_>>();
@@ -2637,6 +2930,7 @@ mod tests {
             live_tv: Vec::new(),
             dvr: None,
             placements: Vec::new(),
+            node_work: None,
         })
         .expect("snapshot JSON");
         assert_eq!(

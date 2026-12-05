@@ -510,6 +510,17 @@ impl std::fmt::Debug for IssuedJoinToken {
     }
 }
 
+/// One issued, unused join token as the settings list shows it. Times are
+/// Unix milliseconds, as everywhere in cluster membership.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutstandingJoinToken {
+    pub fingerprint: String,
+    pub raft_id: i64,
+    pub role: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeRole {

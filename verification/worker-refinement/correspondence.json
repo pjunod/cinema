@@ -209,7 +209,7 @@
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -490,7 +490,7 @@
         "anchor": "                let scan = self",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -509,7 +509,7 @@
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       "held_across_await": [],
       "completed_by": "worker task",
@@ -528,7 +528,7 @@
         "anchor": "    async fn process_library_requests(",
         "scope": "item",
         "item": "impl JobManager > fn process_library_requests",
-        "item_sha256": "5ff96380e58e21bc93184e5a521f6b1de1d1562bbf97503391121872aae065dd"
+        "item_sha256": "021ec1c774d62d55290c12dbbea6ee5773b7b48e62f1128e88b84b096d9bb3d4"
       },
       "held_across_await": [],
       "completed_by": "worker task",

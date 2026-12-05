@@ -120,9 +120,9 @@ BUILD_SPECS = {
     # AI subtitles extends the Node inventory. The Raft stream ledger
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # The HDR10+ row and pending-enhancement chip add Node tests.
-    # The merged inventory includes explicit cluster Rust recipes, slow-apply
-    # diagnostics, Google TV, and the cluster features and Activity web tests.
-    'Makefile': '9b0dbf62ff8f0a3d527dde462202f37e81a287c6d3f56127d776f227d72af410',
+    # The merged Makefile selects the cluster Rust backend explicitly and
+    # preserves the new Settings and Activity checks. Native recipes are unchanged.
+    'Makefile': 'f0e5f379a2c320bf0b16cc8f2943832650f6491a90314b0a5cfee49548d2c1d7',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

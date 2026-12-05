@@ -1973,8 +1973,8 @@ mod tests {
                 .collect();
         assert_eq!(
             commands.len(),
-            4,
-            "bind, FEL requalification, title publish and analysis publish"
+            3,
+            "bind, title publish and analysis publish"
         );
         for sql in commands {
             assert!(writes_files(sql), "{sql}");

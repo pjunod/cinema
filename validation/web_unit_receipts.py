@@ -35,9 +35,9 @@ WRAPPED_JOB_SHA256 = 'b2de0a8b789cc74ba31cb8a4a88fe680dbb22827238267bc04128aa872
 # and original-execution checks still bind receipt reuse.
 CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac600cae'
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
-# The merged Makefile includes the cluster Rust recipes, slow-apply diagnostics,
-# Google TV, and the cluster features and Activity cluster-path Node tests.
-MAKEFILE_SHA256 = '9b0dbf62ff8f0a3d527dde462202f37e81a287c6d3f56127d776f227d72af410'
+# The merged inventory includes the standalone cluster recipes, cluster
+# Activity, and the Settings Maintenance and Activity controls Node suites.
+MAKEFILE_SHA256 = 'f0e5f379a2c320bf0b16cc8f2943832650f6491a90314b0a5cfee49548d2c1d7'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

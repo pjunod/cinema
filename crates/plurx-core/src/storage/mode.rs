@@ -74,24 +74,8 @@ pub fn begin_native_adoption(root: &Path) -> Result<String, StoreError> {
     }
     if database.is_file() {
         let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let schema: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if schema >= crate::store::SQLITE_SCHEMA_VERSION {
-            return Err(invalid(
-                "native mode schema has lost its manifest and adoption intent",
-            ));
-        }
-        let bound: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='storage_identity')",
-            [], |row| row.get(0),
-        )?;
-        if bound
-            && connection.query_row("SELECT EXISTS(SELECT 1 FROM storage_identity)", [], |row| {
-                row.get::<_, bool>(0)
-            })?
-        {
-            return Err(invalid(
-                "native storage manifest is missing for an already bound database",
-            ));
+        if let Some(reason) = native_authority_without_records(&connection)? {
+            return Err(invalid(reason));
         }
     }
     let generation = uuid::Uuid::new_v4().to_string();
@@ -119,19 +103,37 @@ pub fn has_native_selection_evidence(root: &Path) -> Result<bool, StoreError> {
         return Ok(false);
     }
     let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let identity: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='storage_identity')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !identity {
-        return Ok(false);
+    Ok(native_authority_without_records(&connection)?.is_some())
+}
+
+/// Recognize native schema evidence even before its first authority row.
+fn native_authority_without_records(conn: &Connection) -> Result<Option<&'static str>, StoreError> {
+    let schema: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let identity_kind: Option<String> = conn
+        .query_row(
+            "SELECT type FROM sqlite_schema WHERE name='storage_identity' COLLATE NOCASE",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if schema >= crate::store::SQLITE_SCHEMA_VERSION
+        || (schema == crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
+            && identity_kind.is_some())
+    {
+        return Ok(Some(
+            "native mode schema has lost its manifest and adoption intent",
+        ));
     }
-    connection
-        .query_row("SELECT EXISTS(SELECT 1 FROM storage_identity)", [], |row| {
-            row.get(0)
-        })
-        .map_err(Into::into)
+    if identity_kind.as_deref() == Some("table")
+        && conn.query_row("SELECT EXISTS(SELECT 1 FROM storage_identity)", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    {
+        return Ok(Some(
+            "native storage manifest is missing for an already bound database",
+        ));
+    }
+    Ok(None)
 }
 
 pub fn finish_native_adoption(
@@ -461,9 +463,48 @@ mod tests {
 
     #[test]
     fn unbound_native_mode_schema_requires_its_original_adoption_intent() {
-        let root = fixture();
-        assert!(begin_native_adoption(root.path()).is_err());
-        assert!(!root.path().join(ADOPTION_FILENAME).exists());
+        for version in [
+            crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION,
+            crate::store::SQLITE_SCHEMA_VERSION,
+        ] {
+            let root = fixture();
+            let connection = Connection::open(root.path().join("plurx.db")).expect("mode fixture");
+            connection
+                .pragma_update(None, "user_version", version)
+                .expect("native schema version");
+            drop(connection);
+            assert!(has_native_selection_evidence(root.path()).expect("cluster must be fenced"));
+            assert!(begin_native_adoption(root.path()).is_err());
+            assert!(!root.path().join(ADOPTION_FILENAME).exists());
+        }
+
+        for schema in [
+            "CREATE TABLE Storage_Identity (singleton INTEGER PRIMARY KEY);",
+            "CREATE VIEW storage_identity AS SELECT 1;",
+        ] {
+            let root = fixture();
+            let connection = Connection::open(root.path().join("plurx.db")).expect("mode fixture");
+            connection
+                .execute_batch("DROP TABLE storage_identity; PRAGMA user_version=152;")
+                .expect("simulate published v152");
+            connection
+                .execute_batch(schema)
+                .expect("reserve identity name");
+            drop(connection);
+            assert!(has_native_selection_evidence(root.path()).expect("cluster must be fenced"));
+            assert!(begin_native_adoption(root.path()).is_err());
+            assert!(!root.path().join(ADOPTION_FILENAME).exists());
+        }
+
+        let published = fixture();
+        let connection = Connection::open(published.path().join("plurx.db")).expect("mode fixture");
+        connection
+            .execute_batch("DROP TABLE storage_identity; PRAGMA user_version=152;")
+            .expect("simulate published v152");
+        drop(connection);
+        assert!(!has_native_selection_evidence(published.path()).expect("published v152"));
+        assert!(begin_native_adoption(published.path()).is_ok());
+
         let root = tempfile::tempdir().expect("storage mode fixture");
         let generation = begin_native_adoption(root.path()).expect("storage mode fixture");
         let database =

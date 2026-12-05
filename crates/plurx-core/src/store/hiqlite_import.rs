@@ -795,6 +795,35 @@ const TABLES: &[TablePlan] = &[
         sealed_columns: &[],
         parent_first: false,
     },
+    // Personal access tokens and API-key end dates (v152). A personal access
+    // token lives only in its own table, never in `tokens`; its key-expiry
+    // sibling follows `api_keys`, which it references.
+    TablePlan {
+        name: "access_tokens_personal",
+        columns: &[
+            "token_hash",
+            "user_id",
+            "name",
+            "password_digest",
+            "created_at",
+            "last_used_at",
+            "expires_at",
+        ],
+        order_by: "token_hash",
+        minimum_schema: 152,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
+    TablePlan {
+        name: "access_tokens_key_expiry",
+        columns: &["key_id", "expires_at"],
+        order_by: "key_id",
+        minimum_schema: 152,
+        import_filter: None,
+        sealed_columns: &[],
+        parent_first: false,
+    },
     TablePlan {
         name: "libraries",
         columns: &[

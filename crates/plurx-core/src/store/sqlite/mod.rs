@@ -154,7 +154,8 @@ const _: () = assert!(
     "QUALITY_LEDGER_SQLITE_SCHEMA does not name its migration"
 );
 
-const NATIVE_AUTHORITY_VERSION: i64 = 152;
+pub(crate) const PRE_PROMOTION_NATIVE_AUTHORITY_VERSION: i64 = 152;
+const NATIVE_AUTHORITY_VERSION: i64 = 153;
 const NATIVE_AUTHORITY_SCHEMA: &str = "CREATE TABLE storage_identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), instance_id TEXT NOT NULL, node_id TEXT NOT NULL, generation TEXT NOT NULL) STRICT;";
 const _: () = assert!(migration_is(
     NATIVE_AUTHORITY_VERSION,
@@ -1422,7 +1423,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
     // v151: a viewer's Prepare request on the title's demand row.
     super::dv_title_jobs::MIGRATION_V4,
-    // v152: database identity and generation bound by the native storage manifest.
+    // v152: personal access tokens and API-key end dates.
+    super::access_tokens::SCHEMA,
+    // v153: database identity and generation bound by the native storage manifest.
     NATIVE_AUTHORITY_SCHEMA,
 ];
 
@@ -2055,9 +2058,19 @@ impl SqliteStore {
                     "incompatible source lease AI authority predecessor".into(),
                 ));
             }
-            if version != NATIVE_AUTHORITY_VERSION || !Self::native_authority_schema_exists(&tx)? {
+            let native_already_installed =
+                version == NATIVE_AUTHORITY_VERSION && Self::native_authority_schema_exists(&tx)?;
+            if native_already_installed && !super::access_tokens::sqlite_schema_present(&tx)? {
+                // The pre-promotion native v152 installed the identity table
+                // instead of the published access-token extension.
+                tx.execute_batch(super::access_tokens::SCHEMA)?;
+            }
+            if !native_already_installed {
                 tx.execute_batch(sql)
                     .map_err(|e| StoreError::Migration(format!("migrating to v{version}: {e}")))?;
+            }
+            if version == NATIVE_AUTHORITY_VERSION {
+                super::access_tokens::verify_sqlite(&tx)?;
             }
             if version == super::subtitle_translation_schema::SQLITE_FINISH_SCHEMA {
                 tx.execute(
@@ -2130,7 +2143,7 @@ impl SqliteStore {
             // Native development builds installed the identity table at v145.
             // Replay the published v145 only while its predecessor viewer is
             // still installed. A restart after replay sees the published viewer
-            // at the same marker. In either case v152 keeps the original binding.
+            // at the same marker. In either case v153 keeps the original binding.
             use super::background_job_turns as turns;
             if turns::accepts_catalog(&turns::catalog(conn)?, turns::LIVE_TITLES)? {
                 144
@@ -2200,6 +2213,7 @@ impl SqliteStore {
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::access_tokens::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

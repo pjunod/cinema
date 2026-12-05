@@ -2179,10 +2179,11 @@ impl MediaStore for SqliteStore {
                   WHERE video_codec = 'hevc' AND dv_profile IN (5,7,8)
                     AND dv_rpu_present = 1
                     AND probe_json IS NOT NULL
-                    AND json_type(probe_json, '$.plurx_dv_levels_v1') IS NULL
+                    AND {needs_read}
                     AND id > ?1
                   ORDER BY id
-                  LIMIT ?2"
+                  LIMIT ?2",
+                needs_read = crate::scan::dv_levels::needs_read_sql!("probe_json"),
             ))?;
             let files = stmt
                 .query_map(params![after_id, limit.max(0)], file_from_row)?

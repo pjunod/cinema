@@ -883,9 +883,10 @@ async fn v6_rebuild_preserves_everything() {
     // v149 freezes the byte identity of offline stored subtitles.
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
-    // v152 records native storage identity and generation.
+    // v152 adds personal access tokens and API-key end dates.
+    // v153 records native storage identity and generation.
     assert_eq!(
-        version, 152,
+        version, 153,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );
@@ -2363,6 +2364,85 @@ fn development_native_v145_keeps_its_binding_through_the_published_migrations() 
             binding
         );
     }
+}
+
+#[test]
+fn sqlite_v152_lineages_preserve_native_binding_and_access_tokens() {
+    for has_native_identity in [false, true] {
+        let db = SqliteStore::open_migrated_through(if has_native_identity { 151 } else { 152 })
+            .expect("v152 predecessor");
+        if has_native_identity {
+            db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+                .expect("install pre-promotion storage identity");
+            db.execute_batch(
+                "INSERT INTO storage_identity VALUES (1, 'instance-a', 'node-a', 'generation-a');
+                 PRAGMA user_version=152;",
+            )
+            .expect("bind pre-promotion storage");
+        } else {
+            db.execute_batch(
+                "INSERT INTO users (id, username, password_hash) VALUES (1, 'owner', 'hash');
+                 INSERT INTO access_tokens_personal
+                   (token_hash, user_id, name, password_digest, created_at)
+                   VALUES (printf('%064x', 1), 1, 'automation', printf('%064x', 2), 100);",
+            )
+            .expect("store a published v152 token");
+        }
+
+        for _ in 0..2 {
+            SqliteStore::migrate(&db).expect("upgrade or reopen v152 lineage");
+            assert_eq!(
+                db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                    .expect("schema version"),
+                SQLITE_SCHEMA_VERSION
+            );
+            super::super::access_tokens::verify_sqlite(&db).expect("complete access token schema");
+            if has_native_identity {
+                let binding: (String, String, String) = db
+                    .query_row(
+                        "SELECT instance_id, node_id, generation FROM storage_identity",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .expect("native storage binding");
+                assert_eq!(
+                    binding,
+                    ("instance-a".into(), "node-a".into(), "generation-a".into())
+                );
+            } else {
+                let name: String = db
+                    .query_row("SELECT name FROM access_tokens_personal", [], |row| {
+                        row.get(0)
+                    })
+                    .expect("published token survives");
+                assert_eq!(name, "automation");
+                assert!(SqliteStore::native_authority_schema_exists(&db).expect("identity schema"));
+            }
+        }
+    }
+}
+
+#[test]
+fn sqlite_v152_partial_access_tokens_fail_without_advancing_the_schema() {
+    let db = SqliteStore::open_migrated_through(151).expect("v152 predecessor");
+    db.execute_batch(NATIVE_AUTHORITY_SCHEMA)
+        .expect("install pre-promotion storage identity");
+    db.execute_batch(
+        "CREATE TABLE access_tokens_schema (singleton INTEGER PRIMARY KEY);
+         PRAGMA user_version=152;",
+    )
+    .expect("seed partial access-token schema");
+    let prior = catalogue(&db).expect("prior schema");
+    assert!(matches!(
+        SqliteStore::migrate(&db),
+        Err(StoreError::Migration(message)) if message.contains("access token schema is partial")
+    ));
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .expect("unchanged schema version"),
+        152
+    );
+    assert_eq!(catalogue(&db).expect("unchanged schema"), prior);
 }
 
 #[test]

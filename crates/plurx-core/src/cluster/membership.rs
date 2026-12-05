@@ -70,9 +70,9 @@ pub use super::membership_types::{
     ClusterNodeRecord, ClusterOperationCleanupOutcome, ClusterOperationLease,
     ClusterProtocolStatus, ClusterRecoveryStatus, ClusterRole, FinalizeJoinRequest,
     IngressCustodyMembers, InternalPeerAuth, IssuedJoinToken, LocalServingRole, MembershipError,
-    MembershipMetricsSample, MembershipStatus, NodeRole, PassiveMembershipMetricsView,
-    PeerAuthAdmissionRefusal, ProtocolChange, RedeemJoinRequest, SharingJoinCapabilities,
-    SharingMemberFloor, ShutdownHandoff, SourceAdmissionMembers,
+    MembershipMetricsSample, MembershipStatus, NodeRole, OutstandingJoinToken,
+    PassiveMembershipMetricsView, PeerAuthAdmissionRefusal, ProtocolChange, RedeemJoinRequest,
+    SharingJoinCapabilities, SharingMemberFloor, ShutdownHandoff, SourceAdmissionMembers,
 };
 use super::membership_types::{short_hostname, MAX_COMMITTED_ROSTER_MEMBERS};
 
@@ -5967,6 +5967,65 @@ impl MembershipManager {
         ttl: Duration,
     ) -> Result<IssuedJoinToken, MembershipError> {
         self.issue_token_for_role(ttl, ClusterRole::Learner).await
+    }
+
+    /// Issued join tokens that are neither used nor past their end, newest
+    /// first, for the settings list. Never the token or its full digest: the
+    /// fingerprint is the digest's first eight hex characters.
+    pub async fn outstanding_join_tokens(
+        &self,
+    ) -> Result<Vec<OutstandingJoinToken>, MembershipError> {
+        let inner = self.replicated_inner()?;
+        let now = unix_ms()?;
+        Ok(inner
+            .client
+            // authority: an outstanding token is listed only while committed state says it can still admit a node.
+            .query_consistent_map::<OutstandingJoinTokenRow, _>(
+                "outstanding_join_tokens",
+                "SELECT substr(token_hash, 1, 8) AS fingerprint, raft_id, created_at, \
+                        expires_at, role \
+                 FROM cluster_join_tokens \
+                 WHERE state = 'issued' AND expires_at > $1 \
+                 ORDER BY created_at DESC LIMIT 100",
+                params!(now),
+            )
+            .await?
+            .into_iter()
+            .map(|row| OutstandingJoinToken {
+                fingerprint: row.fingerprint,
+                raft_id: row.raft_id,
+                role: ClusterRole::from_stored(row.role.as_deref())
+                    .map(|role| role.as_str().to_owned())
+                    // A role this build cannot read is not shown as a guess.
+                    .unwrap_or_else(|_| "unknown".to_owned()),
+                created_at: row.created_at,
+                expires_at: row.expires_at,
+            })
+            .collect())
+    }
+
+    /// Withdraw one issued, unused join token by fingerprint. A token that a
+    /// node is already redeeming, or that has been used, is not touched: a
+    /// node already joining is removed from the cluster, not by its token.
+    /// `Ok(false)` when no single issued token carries the fingerprint.
+    pub async fn revoke_join_token(&self, fingerprint: &str) -> Result<bool, MembershipError> {
+        if fingerprint.len() != 8 || !fingerprint.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let inner = self.replicated_inner()?;
+        let fingerprint = fingerprint.to_ascii_lowercase();
+        let deleted = inner
+            .client
+            .execute(
+                "revoke_join_token",
+                "DELETE FROM cluster_join_tokens \
+                 WHERE substr(token_hash, 1, 8) = $1 AND state = 'issued' \
+                   AND (SELECT count(*) FROM cluster_join_tokens \
+                        WHERE substr(token_hash, 1, 8) = $1) = 1",
+                params!(fingerprint),
+            )
+            .await?;
+        Ok(deleted == 1)
     }
 
     /// Mint a join token bound to `role`.
@@ -14082,6 +14141,26 @@ impl From<&mut Row<'_>> for MaxRaftIdRow {
     fn from(row: &mut Row<'_>) -> Self {
         Self {
             max_raft_id: row.get("max_raft_id"),
+        }
+    }
+}
+
+struct OutstandingJoinTokenRow {
+    fingerprint: String,
+    raft_id: i64,
+    created_at: i64,
+    expires_at: i64,
+    role: Option<String>,
+}
+
+impl From<&mut Row<'_>> for OutstandingJoinTokenRow {
+    fn from(row: &mut Row<'_>) -> Self {
+        Self {
+            fingerprint: row.get("fingerprint"),
+            raft_id: row.get("raft_id"),
+            created_at: row.get("created_at"),
+            expires_at: row.get("expires_at"),
+            role: row.get("role"),
         }
     }
 }

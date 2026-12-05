@@ -511,6 +511,15 @@ COPY --from=build /plurxd /usr/local/bin/plurxd
         with self.assertRaisesRegex(ValueError, "daemon's sources"):
             render(subtitle_fixture.replace("subtitle_models/self-test.wav", "subtitle_transcription.rs"))
 
+        dv_vectors = source.replace(
+            "COPY tools/helpers /inputs",
+            "COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /inputs",
+        )
+        render(dv_vectors)
+        for wider in ("crates/plurx-core/tests/fixtures/", "crates/plurx-core/tests/fixtures/dv-synthetic/../../src/"):
+            with self.subTest(wider=wider), self.assertRaisesRegex(ValueError, "daemon's sources"):
+                render(dv_vectors.replace("crates/plurx-core/tests/fixtures/dv-synthetic/", wider))
+
         published = render(source, "forge.lan:3000/noirr/plurx-media-runtime@sha256:" + "b" * 64)
         self.assertNotIn("helper", published.lower())
 

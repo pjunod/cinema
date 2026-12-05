@@ -117,8 +117,8 @@ mod operations {
         ActivityPeer, CacheAdminExclusionAdmission, CacheAdminRevocationCleanupOutcome,
         CacheAdminRevocationLease, ClockLeadershipIdentity, ClockPeerRoster,
         ClusterOperationCleanupOutcome, ClusterOperationLease, FinalizeJoinRequest,
-        InternalPeerAuth, IssuedJoinToken, MembershipError, MembershipStatus, ProtocolChange,
-        RedeemJoinRequest, ShutdownHandoff,
+        InternalPeerAuth, IssuedJoinToken, MembershipError, MembershipStatus, OutstandingJoinToken,
+        ProtocolChange, RedeemJoinRequest, ShutdownHandoff,
     };
 
     /// A control capability over the same mechanisms as the parent facade.
@@ -158,6 +158,23 @@ mod operations {
         ) -> Result<IssuedJoinToken, MembershipError> {
             by_backend!(&self.cluster.backend,
                 raft(raft) => raft.membership.issue_learner_token(ttl).await,
+                unavailable)
+        }
+        /// Issued, unused join tokens for the Settings access-token list.
+        pub(crate) async fn outstanding_join_tokens(
+            &self,
+        ) -> Result<Vec<OutstandingJoinToken>, MembershipError> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.outstanding_join_tokens().await,
+                unavailable)
+        }
+        /// Withdraw one issued, unused join token by fingerprint.
+        pub(crate) async fn revoke_join_token(
+            &self,
+            fingerprint: &str,
+        ) -> Result<bool, MembershipError> {
+            by_backend!(&self.cluster.backend,
+                raft(raft) => raft.membership.revoke_join_token(fingerprint).await,
                 unavailable)
         }
         pub(crate) async fn enable_learner_protocol(
@@ -1332,6 +1349,18 @@ impl Cluster {
         by_backend!(&self.backend,
             raft(raft) => raft.access.administrative().topology().await,
             unavailable)
+    }
+    /// The node the roster currently names as Raft leader, for display.
+    /// `None` when unclustered, when the roster cannot be read, or during an
+    /// election. Never an authority: nothing may be decided from it.
+    pub(crate) async fn leader_node_id(&self) -> Option<String> {
+        self.membership_status()
+            .await
+            .ok()?
+            .nodes
+            .into_iter()
+            .find(|node| node.is_leader)
+            .map(|node| node.node_id)
     }
     pub(crate) async fn replication_status(
         &self,

@@ -216,6 +216,8 @@ fn partial_coverage_preserves_legacy_settings_facts_and_reports_the_enabled_poli
 
 fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
     Delivery {
+        stop_kind: None,
+        stop_id: None,
         vod_observation: None,
         method,
         presentation: Some("live-recovery"),
@@ -228,6 +230,7 @@ fn test_delivery(method: &'static str, started_unix: i64) -> Delivery {
         session_id: Some(format!("session-{started_unix}")),
         delivered_bytes: Some(4_096),
         delivered_bps: Some(8_000),
+        viewer: Default::default(),
         route: Default::default(),
     }
 }
@@ -281,7 +284,7 @@ fn shipped_marker_prewarm_placeholder_is_correlatable_without_a_session_id() {
     );
 
     let streams = crate::progressive::Streams::new();
-    let (_stream, guard) = streams.register("progressive", 11, "paul", 7, 70, 1.0);
+    let (_stream, guard) = streams.register("progressive", 11, ("paul", None), 7, 70, 1.0);
     assert!(
         streams.contains_delivery(11, 7),
         "a concurrent progressive remux blocks sessionless VOD attribution"
@@ -306,6 +309,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         workers: None,
                         node_id: "node-b".to_owned(),
                         deliveries: vec![ActivityDelivery {
+                            stop_id: None,
                             vod_observation: None,
                             method: "direct".to_owned(),
                             presentation: None,
@@ -318,12 +322,14 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                             idle_seconds: 1,
                             delivered_bytes: None,
                             delivered_bps: None,
+                            viewer: Default::default(),
                             route: Default::default(),
                         }],
                         source_processed: Vec::new(),
                         receiver_processed: Vec::new(),
                         analysis: Vec::new(),
                         live_tv: vec![crate::live_tv::LiveTvActivity {
+                            stop_id: String::new(),
                             channel_number: "7.1".into(),
                             channel_name: "Remote TV".into(),
                             user: "viewer".into(),
@@ -343,6 +349,7 @@ fn clustered_activity_attributes_answered_rows_and_names_missing_nodes() {
                         }],
                         dvr: None,
                         placements: Vec::new(),
+                        node_work: None,
                     },
                 )),
             ),
@@ -2211,4 +2218,29 @@ fn cluster_directory_metrics_render_each_outcome() {
     ] {
         assert!(rendered.contains(line), "missing {line:?} in\n{rendered}");
     }
+}
+
+#[test]
+fn the_header_pill_counts_running_background_jobs_only() {
+    let count =
+        |kind: &str, state: &str, count: i64| plurx_core::store::background_jobs::JobCount {
+            kind: kind.to_owned(),
+            state: state.to_owned(),
+            count,
+            expired_leases: 0,
+            oldest_age_ms: 0,
+            overdue_manual: 0,
+        };
+    assert!(running_jobs_activity(&[count("probe", "queued", 9)]).is_none());
+    let pill = running_jobs_activity(&[
+        count("probe", "running", 2),
+        count("subtitle", "running", 1),
+        count("probe", "queued", 9),
+        count("probe", "cancelling", 4),
+    ])
+    .expect("running jobs show");
+    assert_eq!(pill.kind, "background_jobs");
+    assert_eq!(pill.label, "3 background jobs running");
+    let one = running_jobs_activity(&[count("probe", "running", 1)]).expect("one");
+    assert_eq!(one.label, "1 background job running");
 }
