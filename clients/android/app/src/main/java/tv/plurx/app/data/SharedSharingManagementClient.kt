@@ -42,9 +42,16 @@ internal class SharedSharingManagementClient private constructor(private val aut
         require(it.size <= 4096 && it.map { row -> row.id }.toSet().size == it.size && it.all { row -> row.id >= 0 })
     }
     private fun decodeImport(wire: JsonElement): SharedSharingImport = json.decodeFromJsonElement<SharedSharingImport>(wire).also { it.validate() }
-    suspend fun imports(): List<SharedSharingImport> {
-        val rows = request("sharing/imports").jsonObject.getValue("imports").jsonArray.map(::decodeImport)
-        require(rows.size <= 32 && rows.map { it.`import`.id }.toSet().size == rows.size); return rows
+    /** Each row is decoded on its own: one the app cannot manage is kept
+     *  read-only and never fails the list. */
+    suspend fun imports(): SharedSharingImports {
+        val wire = request("sharing/imports").jsonObject.getValue("imports").jsonArray
+        require(wire.size <= 32)
+        val managed = mutableListOf<SharedSharingImport>(); val unmanaged = mutableListOf<SharedSharingUnmanagedImport>()
+        for (row in wire) runCatching { decodeImport(row) }.fold({ managed += it }, { unmanaged += SharedSharingUnmanagedImport.from(row) })
+        val ids = managed.map { it.`import`.id } + unmanaged.map { it.id }
+        require(ids.toSet().size == ids.size)
+        return SharedSharingImports(managed, unmanaged)
     }
     data class ExportPage(val rows: List<SharedSharingExport>, val next: String?)
     suspend fun exports(after: String? = null): ExportPage {

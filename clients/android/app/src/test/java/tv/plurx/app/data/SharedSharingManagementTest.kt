@@ -258,4 +258,33 @@ class SharedSharingManagementTest {
             draft.clear(draft.snapshot()!!.revision); assertEquals("", draft.snapshot()?.invitation)
         } finally { draft.leave() }
     }
+
+    /** `tests/sharing/protocol-cases.json` `import_rows`: each row is decoded
+     *  on its own, and a row the app cannot manage (no endpoints, a null
+     *  pairing code, an unknown shape) is kept read-only and never fails the
+     *  list or hides the rows the app can manage. */
+    @Test fun importListKeepsRowsTheAppCannotManageReadOnly(): Unit = runBlocking {
+        val fixture = Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")).readText()).jsonObject
+        val rows = fixture.getValue("import_rows").jsonObject.getValue("rows").jsonArray.map { it.jsonObject }
+        fun expected(row: JsonObject) = row.getValue("expected").jsonPrimitive.content
+        assertTrue(rows.any { it.getValue("row").jsonObject["pairing_code"] is JsonNull })
+        val client = client()
+        body = buildJsonObject { put("imports", JsonArray(rows.map { it.getValue("row") })) }.toString()
+        val list = client.imports()
+        val managed = rows.filter { expected(it) == "managed" }; val unmanaged = rows.filter { expected(it) == "unmanaged" }
+        assertTrue(managed.isNotEmpty())
+        assertEquals(managed.map { it.getValue("row").jsonObject.getValue("import").jsonObject.getValue("id").jsonPrimitive.content }, list.managed.map { it.`import`.id })
+        assertEquals(unmanaged.size, list.unmanaged.size)
+        unmanaged.zip(list.unmanaged).forEach { (row, kept) ->
+            val id = row.getValue("id").jsonPrimitive.content
+            assertEquals(id, row["source_name"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content, kept.sourceName)
+            assertEquals(id, row["state"]?.takeIf { it !is JsonNull }?.jsonPrimitive?.content, kept.state)
+            row.getValue("row").jsonObject["import"]?.jsonObject?.get("id")?.jsonPrimitive?.content?.let { assertEquals(id, it, kept.id) }
+        }
+        list.managed.forEach { it.validate() }
+        // A list whose rows repeat one import is not a list the app can trust.
+        val repeated = unmanaged.first { "import" in it.getValue("row").jsonObject }.getValue("row")
+        body = buildJsonObject { put("imports", JsonArray(listOf(repeated, repeated))) }.toString()
+        assertNotNull(runCatching { client.imports() }.exceptionOrNull())
+    }
 }

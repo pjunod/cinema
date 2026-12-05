@@ -54,6 +54,26 @@ internal data class SharedSharingEndpointFields(val id: String = java.util.UUID.
         require(row.endpoints.size in 1..4 && SharedSharingValidation.code(pairing_code))
     }
 }
+/**
+ * What the app can say about an import row it cannot manage (a shape or kind
+ * it does not know, or one without the endpoints and pairing code its actions
+ * need): the name and state, when they are legible and bounded. It carries no
+ * action, and it never fails the list or hides the rows the app can manage.
+ */
+internal data class SharedSharingUnmanagedImport(val id: String, val sourceName: String?, val state: String?) {
+    companion object {
+        fun from(wire: kotlinx.serialization.json.JsonElement): SharedSharingUnmanagedImport {
+            val summary = (wire as? kotlinx.serialization.json.JsonObject)?.get("import") as? kotlinx.serialization.json.JsonObject
+            fun text(key: String): String? = (summary?.get(key) as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+            val id = text("id")?.takeIf(PlaybackFileContext::canonicalUuid) ?: ("unmanaged-" + java.util.UUID.randomUUID())
+            val name = text("source_name")?.trim()?.takeIf { it.isNotEmpty() && it.toByteArray(Charsets.UTF_8).size <= 256 }
+            val state = text("state")?.takeIf { it.matches(Regex("^[a-z_]{1,32}$")) }
+            return SharedSharingUnmanagedImport(id, name, state)
+        }
+    }
+}
+/** The whole import list: the rows the app manages, and the ones it shows read-only. */
+internal data class SharedSharingImports(val managed: List<SharedSharingImport>, val unmanaged: List<SharedSharingUnmanagedImport>)
 @Serializable internal data class SharedSharingInvitation(val id: String, val invitation: String, val expires_at_ms: Long)
 @Serializable internal data class SharedSharingLocalLibrary(val id: Long, val name: String, val kind: String)
 @Serializable internal data class SharedSharingViewer(val id: Long, val username: String, val is_admin: Boolean)

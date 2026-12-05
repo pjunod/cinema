@@ -70,11 +70,21 @@ struct SharedSharingManagementClient {
         let rows = try decode([SharedSharingViewer].self, await request("users"))
         guard rows.count <= 4096, Set(rows.map(\.id)).count == rows.count, rows.allSatisfy({ $0.id >= 0 }) else { throw APIError.badURL }; return rows
     }
-    func imports() async throws -> [SharedSharingImport] {
-        struct Reply: Decodable { let imports: [SharedSharingImport] }
+    /// Each row is decoded on its own: one the app cannot manage is kept
+    /// read-only and never fails the list.
+    func imports() async throws -> SharedSharingImports {
+        struct Reply: Decodable { let imports: [SharedSharingImportRow] }
         let rows = try decode(Reply.self, await request("sharing/imports")).imports
-        guard rows.count <= 32, Set(rows.map(\.id)).count == rows.count else { throw APIError.badURL }
-        try rows.forEach { try $0.validate() }; return rows
+        var list = SharedSharingImports(managed: [], unmanaged: [])
+        for row in rows {
+            switch row {
+            case .managed(let value): list.managed.append(value)
+            case .unmanaged(let value): list.unmanaged.append(value)
+            }
+        }
+        let ids = list.managed.map(\.id) + list.unmanaged.map(\.id)
+        guard rows.count <= 32, Set(ids).count == ids.count else { throw APIError.badURL }
+        return list
     }
     func exports(after: String? = nil) async throws -> (rows: [SharedSharingExport], next: String?) {
         struct Reply: Decodable { let exports: [SharedSharingExport]; let next: String? }

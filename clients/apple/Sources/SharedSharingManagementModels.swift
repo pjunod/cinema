@@ -104,6 +104,45 @@ struct SharedSharingImport: Decodable, Identifiable {
               (1...4).contains(row.endpoints.count), SharedSharingValidation.code(pairingCode) else { throw APIError.badURL }
     }
 }
+/// One row of the import list, decoded on its own. A row this app cannot
+/// manage (a shape or kind it does not know, or one without the endpoints
+/// and pairing code its actions need) is kept as `.unmanaged` and shown
+/// read-only; it never fails the list or hides the rows the app can manage.
+enum SharedSharingImportRow: Decodable {
+    case managed(SharedSharingImport)
+    case unmanaged(SharedSharingUnmanagedImport)
+    init(from decoder: Decoder) throws {
+        if let row = try? SharedSharingImport(from: decoder), (try? row.validate()) != nil {
+            self = .managed(row)
+        } else {
+            self = .unmanaged(SharedSharingUnmanagedImport(from: decoder))
+        }
+    }
+}
+/// What the app can say about a row it cannot manage: the name and state,
+/// when they are legible and bounded. It carries no action.
+struct SharedSharingUnmanagedImport: Identifiable, Equatable {
+    let id: String
+    let sourceName: String?
+    let state: String?
+    init(id: String, sourceName: String?, state: String?) { self.id = id; self.sourceName = sourceName; self.state = state }
+    init(from decoder: Decoder) {
+        struct Summary: Decodable { let id: String?; let sourceName: String?; let state: String? }
+        struct Wire: Decodable { let `import`: Summary? }
+        let summary = (try? Wire(from: decoder))?.import
+        let id = summary?.id.flatMap { PlaybackFileContext.canonicalUUID($0) ? $0 : nil }
+        self.id = id ?? "unmanaged-" + UUID().uuidString.lowercased()
+        let name = summary?.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        sourceName = name.flatMap { !$0.isEmpty && $0.utf8.count <= 256 ? $0 : nil }
+        state = summary?.state.flatMap { PlaybackFileContext.matches($0, "^[a-z_]{1,32}$") ? $0 : nil }
+    }
+}
+/// The whole import list: the rows the app manages, and the ones it shows
+/// read-only.
+struct SharedSharingImports {
+    var managed: [SharedSharingImport]
+    var unmanaged: [SharedSharingUnmanagedImport]
+}
 struct SharedSharingInvitation: Decodable {
     let id: String
     let invitation: String

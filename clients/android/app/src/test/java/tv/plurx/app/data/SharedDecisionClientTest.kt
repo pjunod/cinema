@@ -4,6 +4,10 @@ import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import tv.plurx.app.player.SharedStartExhausted
+import tv.plurx.app.player.SharedStartLadder
+import tv.plurx.app.player.SharedStartRetry
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
@@ -316,4 +320,80 @@ class SharedDecisionClientTest {
         assertEquals(4, burned.request.subtitle_burn); assertNull(burned.request.preserve_dolby_vision)
     }
 
+    private val startRefusals: JsonObject by lazy {
+        Json.parseToJsonElement(checkNotNull(javaClass.classLoader?.getResource("protocol-cases.json")) {
+            "tests/sharing/protocol-cases.json is not on the JVM test classpath"
+        }.readText()).jsonObject.getValue("start_refusals").jsonObject
+    }
+    private fun startRequest() = CreateSessionReq(playback_id = "shared-player", request_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc", start = 0.0, copy = true, caps = caps())
+
+    /** `tests/sharing/protocol-cases.json` `start_refusals`, the rows web and
+     *  Swift read too: B's typed answer on a shared decision or Start keeps its
+     *  status, code and sentence; 401/403 and bare answers keep only the
+     *  status; and only the web's shared retry class is a "not yet". */
+    @Test fun fixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRetries(): Unit = runBlocking {
+        login(); val context = context()
+        assertEquals(startRefusals.getValue("retry_codes").jsonArray.map { it.jsonPrimitive.content }.toSet(), SharedStartRetry.codes)
+        val rows = startRefusals.getValue("rows").jsonArray.map { it.jsonObject }.filter { it.getValue("layer").jsonPrimitive.content == "client" }
+        assertTrue(rows.size >= 10)
+        for (row in rows) {
+            val id = row.getValue("id").jsonPrimitive.content; val status = row.getValue("status").jsonPrimitive.int
+            val body = when (val value = row.getValue("body")) { is JsonNull -> ""; is JsonPrimitive -> value.content; else -> value.toString() }
+            var posts = 0
+            val client = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor { posts++; response(it.request(), body, status) }.build())
+            val error = runCatching {
+                if (row.getValue("route").jsonPrimitive.content == "decision") client.decisionForTest(context, caps()) else client.start(context, startRequest())
+            }.exceptionOrNull()
+            assertNotNull(id, error)
+            val code = row.getValue("code").takeIf { it !is JsonNull }?.jsonPrimitive?.content
+            if (code != null) {
+                val refusal = error as? RefusalException ?: return@runBlocking fail("$id: $error")
+                assertEquals(id, status, refusal.status); assertEquals(id, code, refusal.code)
+                assertEquals(id, row.getValue("body").jsonObject.getValue("message").jsonPrimitive.content, refusal.message)
+            } else {
+                assertFalse(id, error is RefusalException); assertEquals(id, "Server returned $status", error!!.message)
+            }
+            assertEquals(id, row.getValue("retry").jsonPrimitive.boolean, SharedStartRetry.isNotYet(error!!))
+            assertEquals("$id: the client itself never re-posts", 1, posts)
+        }
+    }
+
+    /** A Start B keeps answering "not yet" is re-posted on the fixed rungs
+     *  only, with the same request and a shrinking clock, and then stops: it
+     *  cannot loop. Anything else ends the sequence at once. */
+    @Test fun sharedStartLadderIsBoundedAndReusesTheSameRequest(): Unit = runTest {
+        login(); val context = context()
+        val notYet = """{"code":"startup_timeout","message":"The sharing host is still preparing playback"}"""
+        val clocks = mutableListOf<String?>(); val ids = mutableSetOf<String>()
+        val client = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor { chain ->
+            clocks += chain.request().header("X-Plurx-Startup-Remaining-Ms")
+            val buffer = Buffer(); chain.request().body!!.writeTo(buffer)
+            ids += Json.parseToJsonElement(buffer.readUtf8()).jsonObject.getValue("request_id").jsonPrimitive.content
+            response(chain.request(), notYet, 503)
+        }.build())
+        val began = testScheduler.currentTime
+        val exhausted = runCatching { SharedStartLadder { testScheduler.currentTime }.run { client.start(context, startRequest()) } }.exceptionOrNull()
+        assertEquals("ladder_spent", (exhausted as SharedStartExhausted).reason)
+        assertEquals("The sharing host took too long to prepare playback.", exhausted.message)
+        assertEquals(7_000L, testScheduler.currentTime - began)
+        assertEquals(listOf("60000", "59000", "57000", "53000"), clocks)
+        assertEquals(setOf("cccccccc-cccc-4ccc-8ccc-cccccccccccc"), ids)
+
+        // A server that holds every answer: the absolute deadline ends it.
+        var now = 0L; clocks.clear()
+        val slow = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor { chain ->
+            clocks += chain.request().header("X-Plurx-Startup-Remaining-Ms"); now += 40_000; response(chain.request(), notYet, 503)
+        }.build())
+        val late = runCatching { SharedStartLadder { now }.run { slow.start(context, startRequest()) } }.exceptionOrNull()
+        assertEquals("deadline", (late as SharedStartExhausted).reason)
+        assertEquals(listOf("60000", "20000"), clocks)
+
+        // Not a "not yet": one post, and B's answer stands.
+        var posts = 0
+        val refused = SharedDecisionClient.forTest(OkHttpClient.Builder().addInterceptor {
+            posts++; response(it.request(), """{"code":"sharing_start_deadline","message":"Shared playback is unavailable"}""", 503)
+        }.build())
+        val error = runCatching { SharedStartLadder { 0L }.run { refused.start(context, startRequest()) } }.exceptionOrNull()
+        assertEquals("sharing_start_deadline", (error as RefusalException).code); assertEquals(1, posts)
+    }
 }

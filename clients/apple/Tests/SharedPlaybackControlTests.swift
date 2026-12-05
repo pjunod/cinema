@@ -404,6 +404,112 @@ final class SharedPlaybackControlTests: XCTestCase {
         XCTAssertEqual(deleted, "/api/v1/hls/\(session)")
     }
 
+    private func startRefusals() throws -> [String: Any] {
+        let url = try XCTUnwrap(Bundle(for: SharedPlaybackControlTests.self).url(forResource: "protocol-cases", withExtension: "json"))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        return try XCTUnwrap(fixture["start_refusals"] as? [String: Any])
+    }
+    private func startRequest() -> CreateSessionRequest {
+        CreateSessionRequest(playbackId: "shared-player", requestId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd", start: 0, copy: true,
+                             caps: Caps.snapshot(displayPeak: .auto).document)
+    }
+
+    /// `tests/sharing/protocol-cases.json` `start_refusals`, the rows web and
+    /// Kotlin read too: B's typed answer on a shared decision or Start keeps
+    /// its status, code and sentence; 401/403 and bare answers keep only the
+    /// status; and only the web's shared retry class is a "not yet".
+    func testFixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRetries() async throws {
+        let group = try startRefusals()
+        XCTAssertEqual(SharedStartRetry.codes, Set(try XCTUnwrap(group["retry_codes"] as? [String])))
+        let rows = try XCTUnwrap(group["rows"] as? [[String: Any]]).filter { $0["layer"] as? String == "client" }
+        XCTAssertGreaterThanOrEqual(rows.count, 10)
+        let context = try await context(), caps = Caps.snapshot(displayPeak: .auto).document
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        for row in rows {
+            let id = row["id"] as! String, status = row["status"] as! Int
+            let body: Data
+            switch row["body"] {
+            case let text as String: body = Data(text.utf8)
+            case let object as [String: Any]: body = try JSONSerialization.data(withJSONObject: object)
+            default: body = Data()
+            }
+            var posts = 0
+            ControlHTTP.answer = { _ in posts += 1; return (status, body) }
+            do {
+                if row["route"] as? String == "decision" { _ = try await client.decisionForTest(context: context, caps: caps) }
+                else { _ = try await client.start(context: context, request: startRequest()) }
+                XCTFail("\(id) accepted")
+            } catch {
+                let api = try XCTUnwrap(error as? APIError, id)
+                XCTAssertEqual(api.httpStatus, status, id)
+                if let code = row["code"] as? String {
+                    let message = try XCTUnwrap((row["body"] as? [String: Any])?["message"] as? String)
+                    guard case .refused(let s, let c, let m, _) = api else { XCTFail("\(id): \(api)"); continue }
+                    XCTAssertEqual(s, status, id); XCTAssertEqual(c, code, id); XCTAssertEqual(m, message, id)
+                    XCTAssertEqual(api.errorDescription, message, id)
+                } else {
+                    guard case .http(let s) = api else { XCTFail("\(id): \(api)"); continue }
+                    XCTAssertEqual(s, status, id)
+                }
+                XCTAssertEqual(SharedStartRetry.isNotYet(error), row["retry"] as? Bool, id)
+            }
+            XCTAssertEqual(posts, 1, "\(id): the client itself never re-posts")
+        }
+    }
+
+    /// A Start B keeps answering "not yet" is re-posted on the fixed rungs
+    /// only, with the same request and a shrinking clock, and then stops: it
+    /// cannot loop. Anything else ends the sequence at once.
+    func testSharedStartLadderIsBoundedAndReusesTheSameRequest() async throws {
+        let context = try await context()
+        let client = try SharedDecisionClient(testConfiguration: configuration)
+        let notYet = try JSONSerialization.data(withJSONObject: ["code": "startup_timeout", "message": "The sharing host is still preparing playback"])
+        var clock = 0, sleeps: [Int] = [], clocks: [String?] = [], ids: Set<String> = []
+        ControlHTTP.answer = { request in
+            clocks.append(request.value(forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms"))
+            let sent = try JSONSerialization.jsonObject(with: self.body(request)) as! [String: Any]
+            ids.insert(sent["request_id"] as! String)
+            return (503, notYet)
+        }
+        do {
+            _ = try await SharedStartRetry.run(now: { clock }, sleep: { sleeps.append($0); clock += $0 }) {
+                try await client.start(context: context, request: self.startRequest())
+            }
+            XCTFail("a permanent not-yet started")
+        } catch let error as SharedStartRetryError {
+            XCTAssertEqual(error, .exhausted(reason: "ladder_spent"))
+            XCTAssertEqual(error.localizedDescription, "The sharing host took too long to prepare playback.")
+        }
+        XCTAssertEqual(sleeps, PlaybackCreateRetry.backoffMs)
+        XCTAssertEqual(clocks, ["60000", "59000", "57000", "53000"], "one post per rung, each with the clock left")
+        XCTAssertEqual(ids, ["dddddddd-dddd-4ddd-8ddd-dddddddddddd"], "every rung re-posts the same request")
+
+        // A server that holds every answer: the absolute deadline ends it.
+        clock = 0; clocks = []
+        ControlHTTP.answer = { request in clocks.append(request.value(forHTTPHeaderField: "X-Plurx-Startup-Remaining-Ms")); clock += 40_000; return (503, notYet) }
+        do {
+            _ = try await SharedStartRetry.run(now: { clock }, sleep: { clock += $0 }) { try await client.start(context: context, request: self.startRequest()) }
+            XCTFail("started past the deadline")
+        } catch let error as SharedStartRetryError { XCTAssertEqual(error, .exhausted(reason: "deadline")) }
+        XCTAssertEqual(clocks, ["60000", "19000"])
+
+        // Not a "not yet": one post, and B's answer stands.
+        var posts = 0
+        let deadline = try JSONSerialization.data(withJSONObject: ["code": "sharing_start_deadline", "message": "Shared playback is unavailable"])
+        ControlHTTP.answer = { _ in posts += 1; return (503, deadline) }
+        do {
+            _ = try await SharedStartRetry.run(now: { 0 }, sleep: { _ in XCTFail("slept") }) { try await client.start(context: context, request: self.startRequest()) }
+            XCTFail("refusal started")
+        } catch { XCTAssertEqual((error as? APIError)?.refusalCode, "sharing_start_deadline") }
+        XCTAssertEqual(posts, 1)
+
+        // A not-yet, then B's answer: the second post starts the session.
+        posts = 0; let started = try reply()
+        ControlHTTP.answer = { _ in posts += 1; return posts == 1 ? (503, notYet) : (200, started) }
+        let playback = try await SharedStartRetry.run(now: { 0 }, sleep: { _ in }) { try await client.start(context: context, request: self.startRequest()) }
+        XCTAssertEqual(playback.start.response.sessionId, session); XCTAssertEqual(posts, 2)
+    }
+
     func testOrderedProgressCarriesAcrossAReopenedSession() async throws {
         let (playback, _, client) = try await started()
         let context = playback.context

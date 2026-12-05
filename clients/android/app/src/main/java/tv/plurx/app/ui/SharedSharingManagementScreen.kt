@@ -28,6 +28,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     val draft = remember(draftRevision) { secrets.snapshot() }
     var libraries by remember { mutableStateOf<List<SharedSharingLocalLibrary>>(emptyList()) }
     var imports by remember { mutableStateOf<List<SharedSharingImport>>(emptyList()) }
+    var unmanagedImports by remember { mutableStateOf<List<SharedSharingUnmanagedImport>>(emptyList()) }
     var exports by remember { mutableStateOf<List<SharedSharingExport>>(emptyList()) }
     var manifest by remember { mutableStateOf<SharedSharingEndpointManifest?>(null) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -75,12 +76,12 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
     suspend fun load() = run { client ->
         val local = client.libraries(); val imported = client.imports(); val page = client.exports(); val endpoints = client.endpoints()
         client.requireCurrent(); if (secrets.snapshot() != null) {
-            libraries = local; imports = imported; exports = page.rows; nextExport = page.next; cursors.clear(); manifest = endpoints; message = "Current management snapshot loaded."
+            libraries = local; imports = imported.managed; unmanagedImports = imported.unmanaged; exports = page.rows; nextExport = page.next; cursors.clear(); manifest = endpoints; message = "Current management snapshot loaded."
         }
     }
     DisposableEffect(secrets) { onDispose { networkWaiting = false; networkLinks = emptyList(); networkSecrets.leave(); secrets.leave() } }
     LaunchedEffect(draftRevision) {
-        if (secrets.snapshot() == null) { networkWaiting = false; networkLinks = emptyList(); imports = emptyList(); exports = emptyList(); invitationId = null; editingExport = null; editingImport = null; editingEndpoints = null; confirmation = null }
+        if (secrets.snapshot() == null) { networkWaiting = false; networkLinks = emptyList(); imports = emptyList(); unmanagedImports = emptyList(); exports = emptyList(); invitationId = null; editingExport = null; editingImport = null; editingEndpoints = null; confirmation = null }
     }
     LaunchedEffect(Unit) { load() }
     BackHandler { secrets.leave(); onBack() }
@@ -158,7 +159,15 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
                 TextButton(enabled = !busy && row.`import`.state == "active", onClick = { editingImport = row }) { Text("Manage B viewer assignments") }
                 TextButton(enabled = !busy, onClick = { confirmation = "Disconnect ${row.`import`.source_name}" to { client -> client.disconnect(row.`import`.id); client.requireCurrent() } }) { Text("Disconnect Source") }
             }
-            if (imports.isEmpty()) Text("No imported Sources.")
+            // Read-only: the app shows that the import exists, so it is neither
+            // mistaken for lost nor imported twice, but offers no action it
+            // could not check first.
+            unmanagedImports.forEach { row ->
+                Text(row.sourceName ?: "Imported Source", style = MaterialTheme.typography.titleMedium)
+                row.state?.let { Text(it) }
+                Text("This app can’t manage this imported Source. Your other Sources are unaffected.")
+            }
+            if (imports.isEmpty() && unmanagedImports.isEmpty()) Text("No imported Sources.")
             Text("Exports", style = MaterialTheme.typography.titleLarge)
             exports.forEach { row ->
                 TextButton(onClick = { editingExport = row }) { Text("${row.recipient_name} · ${row.grant.state}") }
@@ -241,7 +250,7 @@ internal fun SharedSharingManagementScreen(onBack: () -> Unit) {
         val requested = authority.snapshot() ?: return; if (busy) return; busy = true; readCurrent = false
         try {
             val client = SharedSharingManagementClient.create()
-            val row = client.imports().firstOrNull { it.`import`.id == source.id }?.`import`
+            val row = client.imports().managed.firstOrNull { it.`import`.id == source.id }?.`import`
             require(row != null && row.source_server_id == source.source_server_id && row.catalogue_epoch == source.catalogue_epoch && row.state == "active")
             val assignments = client.assignments(row); val sourceScope = client.sourceLibraries(row); val viewers = client.viewers()
             val result = SharedSharingAssignmentMatrix(row, assignments, sourceScope, viewers)
@@ -330,7 +339,7 @@ private sealed interface SharedSharingEndpointTarget {
                     revision = manifest?.revision ?: 0; fields = manifest?.endpoints?.map(::SharedSharingEndpointFields) ?: listOf(SharedSharingEndpointFields())
                 }
                 is SharedSharingEndpointTarget.Source -> {
-                    val row = client.imports().firstOrNull { it.`import`.id == target.row.id }?.`import`
+                    val row = client.imports().managed.firstOrNull { it.`import`.id == target.row.id }?.`import`
                     require(row != null && row.source_server_id == target.row.source_server_id && row.catalogue_epoch == target.row.catalogue_epoch && row.state in listOf("claiming", "pending", "active"))
                     client.requireCurrent(); if (!authority.accepts(request.revision)) return
                     source = row; fields = row.endpoints.map(::SharedSharingEndpointFields)
