@@ -1,0 +1,48 @@
+
+[[fixes]]
+id = "apple.shared-start-typed-refusals"
+commits = ["bdfe61693eb352de6da3962eebb5738928f780a3"]
+source = "clients/apple/Sources/SharedDecisionClient.swift"
+source_anchor = "static func error(status: Int, body: Data) -> APIError"
+test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
+test_anchor = "func testFixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRetries()"
+
+[[fixes]]
+id = "apple.shared-start-not-yet-ladder"
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/apple/Sources/SharedPlayerController.swift"
+source_anchor = "media = try await SharedStartRetry.run {"
+test = "clients/apple/Tests/SharedPlaybackControlTests.swift"
+test_anchor = "func testSharedStartLadderIsBoundedAndReusesTheSameRequest()"
+
+[[fixes]]
+id = "apple.sharing-import-unmanaged-rows"
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/apple/Sources/SharedSharingManagementClient.swift"
+source_anchor = "struct Reply: Decodable { let imports: [SharedSharingImportRow] }"
+test = "clients/apple/Tests/SharedSharingManagementTests.swift"
+test_anchor = "func testImportListKeepsRowsTheAppCannotManageReadOnly()"
+
+[[fixes]]
+id = "android.shared-start-typed-refusals"
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedDecisionClient.kt"
+source_anchor = "internal fun typedRefusal(status: Int, body: okhttp3.ResponseBody?): Exception"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedDecisionClientTest.kt"
+test_anchor = "fun fixtureStartRefusalsKeepBsTypedAnswerAndOnlyTheSharedClassRetries()"
+
+[[fixes]]
+id = "android.shared-start-not-yet-ladder"
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/android/app/src/main/java/tv/plurx/app/player/SharedPlaybackOwner.kt"
+source_anchor = "val ladder = if (previous == null) SharedStartLadder(clock) else null"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedDecisionClientTest.kt"
+test_anchor = "fun sharedStartLadderIsBoundedAndReusesTheSameRequest()"
+
+[[fixes]]
+id = "android.sharing-import-unmanaged-rows"
+supplements = "apple.shared-start-typed-refusals"
+source = "clients/android/app/src/main/java/tv/plurx/app/data/SharedSharingManagementClient.kt"
+source_anchor = "unmanaged += SharedSharingUnmanagedImport.from(row)"
+test = "clients/android/app/src/test/java/tv/plurx/app/data/SharedSharingManagementTest.kt"
+test_anchor = "fun importListKeepsRowsTheAppCannotManageReadOnly()"
