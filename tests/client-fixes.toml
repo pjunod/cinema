@@ -1032,14 +1032,6 @@ source_anchor = "if changed && (update.state == .failed || update.state == .reco
 test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
 test_anchor = "testUpgradeResultsOnlyRequestAttentionForFailures"
 
-[[fixes]]
-id = "desktop.macos-polled-upgrade-transition"
-commits = ["bb8ba94098bcde8232647fbe434c2ebcb3d1def5", "3385ef889f623bad09bc02d213084f321dd05a48"]
-source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
-source_anchor = "let changed = snapshot.update?.state != update.state"
-test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
-test_anchor = "testPolledFailureIsShownOnEachTransitionAndEachTransaction"
-
 # PR #1220 remediation keeps the upgrade confirmation consistent with recovery.
 [[fixes]]
 id = "desktop.native-upgrade-recovery-clarity"
