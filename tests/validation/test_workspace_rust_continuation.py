@@ -101,7 +101,7 @@ test deliberately_skipped ... ignored
 
     def test_changed_native_environment_or_global_compiler_flags_cannot_reuse_passes(self):
         from pathlib import Path
-        current = mirror_guard.read_file('.github/workflows/ci.yml')
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
         proof.check_workflow_environment(current,proof.CURRENT_JOB)
         for changed in (current.replace('CARGO_TERM_COLOR: always','CARGO_TERM_COLOR: always\n  RUSTFLAGS: -Copt-level=3'),
                         current.replace('RUST_TEST_THREADS: "2"','RUST_TEST_THREADS: "4"'),
@@ -202,7 +202,7 @@ test deliberately_skipped ... ignored
 
     def test_reviewed_historical_jobs_do_not_relax_current_admission(self):
         from pathlib import Path
-        current = mirror_guard.read_file('.github/workflows/ci.yml')
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml')
         self.assertEqual(proof.HISTORICAL_JOBS, (proof.ORIGINAL_JOB, proof.PRE_NONVOTER_JOB, proof.NONVOTER_JOB, proof.CGROUP_PARSE_JOB, proof.TIMEOUT_180_JOB, proof.IMAGE_6A989B4D_JOB, proof.STACK_8M_JOB, proof.CURRENT_JOB))
         self.assertEqual(len(set(proof.HISTORICAL_JOBS)), 8)
         for identity in proof.HISTORICAL_JOBS:
@@ -219,7 +219,7 @@ test deliberately_skipped ... ignored
         previous = proof.retention.git_bytes(
             '7ee9ddfec4a2c882e3f843425bf5769662135f1e', '.github/workflows/ci.yml',
         )
-        current = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
+        current = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         self.assertEqual(proof.selected_preflight_projection(current),
                          proof.selected_preflight_projection(previous))
         guard = b'/(?:var/lib/docker|docker)/volumes/'
@@ -230,7 +230,7 @@ test deliberately_skipped ... ignored
             )
 
     def test_daemon_recovery_projection_keeps_fixture_inputs_and_rejects_recipe_drift(self):
-        raw = mirror_guard.read_file('.github/workflows/ci.yml', binary=True)
+        raw = mirror_guard.read_file('.forgejo/workflows/ci.yml', binary=True)
         projected = proof.selected_preflight_projection(raw)
         baseline = proof.retention.git_bytes(
             proof.DAEMON_RECOVERY_COVERAGE_WORKFLOW_BASE, '.github/workflows/ci.yml',

@@ -19,7 +19,7 @@ def device(name: str, udid: str) -> dict[str, str]:
 
 
 def startup_run_block() -> str:
-    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    workflow = (ROOT / ".forgejo/workflows/ci.yml").read_text()
     lines = workflow.splitlines()
     marker = "      - name: Create isolated iPhone, iPad, and Apple TV simulators"
     start = lines.index(marker) + 1

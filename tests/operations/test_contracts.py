@@ -30,6 +30,10 @@ FLEET_REGISTRY_EXPR = "${{ vars.FLEET_REGISTRY || 'fleet-registry.unset.invalid'
 # held to that boundary below; these are held to their own contract instead
 # (test_github_only_workflows_never_reach_the_fleet), which is what makes the
 # exemption safe rather than a hole.
+def all_workflow_paths(pattern="*.y*ml"):
+    return sorted(path for prefix in mirror_guard.PREFIXES for path in (ROOT / prefix).glob(pattern))
+
+
 GITHUB_ONLY_WORKFLOWS = frozenset({
     ".github/workflows/github-release.yml",
     ".github/workflows/desktop-qualification.yml",
@@ -146,7 +150,7 @@ def store_shard_count() -> int:
     return int(
         re.search(
             r'(?m)^      SHARD_COUNT: "(\d+)"$',
-            read(".github/workflows/store-shards.yml"),
+            read(".forgejo/workflows/store-shards.yml"),
         ).group(1)
     )
 
@@ -245,7 +249,7 @@ class OperationsContractCase(unittest.TestCase):
 
     def test_external_actions_are_immutable_and_checkout_drops_credentials(self):
         action_paths = sorted((ROOT / ".github/actions").glob("*/action.yml"))
-        workflow_paths = sorted((ROOT / ".github/workflows").glob("*.yml"))
+        workflow_paths = all_workflow_paths("*.yml")
         checkout_count = 0
         credential_drop_count = 0
         for path in (*action_paths, *workflow_paths):
@@ -355,7 +359,7 @@ class OperationsContractCase(unittest.TestCase):
 
     def test_private_origin_fetches_use_only_step_scoped_credentials(self):
         checked = 0
-        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for path in all_workflow_paths("*.yml"):
             workflow = path.read_text(encoding="utf-8")
             fetches = list(re.finditer(r"fetch --no-tags --force origin", workflow))
             checked += len(fetches)
@@ -637,7 +641,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("window.__plurxGlobalActivityCaptureTick === true && !ACT_POLLING", script)
 
     def test_store_verdict_handles_unused_forgejo_workflow_without_weakening_required_lane(self):
-        verdict = workflow_job_blocks(".github/workflows/ci.yml")["cluster_store"]
+        verdict = workflow_job_blocks(".forgejo/workflows/ci.yml")["cluster_store"]
         step = workflow_step_blocks(verdict)["Select the required Store graph"]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         states = ("success", "skipped", "failure", "cancelled", "", "unknown")
@@ -1441,7 +1445,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$FULL_SHA")"', push)
         self.assertIn('--build-arg SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH"', push)
 
-        smoke = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        smoke = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         self.assertIn(
             'echo "source_date_epoch=$(git log -1 --format=%ct HEAD)" >> "$GITHUB_OUTPUT"',
             smoke,
@@ -1449,7 +1453,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn(
             "SOURCE_DATE_EPOCH=${{ steps.binary-build.outputs.source_date_epoch }}", smoke
         )
-        release = read(".github/workflows/publish-release.yml")
+        release = read(".forgejo/workflows/publish-release.yml")
         self.assertIn(
             'echo "source_date_epoch=$(git show -s --format=%ct "$commit_sha")"', release
         )
@@ -1595,7 +1599,7 @@ assert.equal(context.ACT_TIMER, null);
         # the job that already exists to say "upstream moved", so the report
         # rides it -- and rides it without a verdict, because updating the
         # userland the daemon ships is a decision, not a build failure.
-        workflow = read(".github/workflows/rust-audit.yml")
+        workflow = read(".forgejo/workflows/rust-audit.yml")
         step = workflow.split("- name: Report base-image pin drift")
         self.assertEqual(len(step), 2, "the drift report step is missing")
         body = step[1].split("- name:")[0]
@@ -1614,24 +1618,36 @@ assert.equal(context.ACT_TIMER, null);
     def test_docker_build_pins_and_verifies_disk_conversion_tools(self):
         media = read("Dockerfile.media-runtime")
         dockerfile = read("Dockerfile")
-        self.assertIn("ARG DOVI_TOOL_VERSION=2.3.3", media)
         self.assertIn("ARG MKVTOOLNIX_VERSION=74.0.0-1", media)
         self.assertIn('"mkvtoolnix=${MKVTOOLNIX_VERSION}"', media)
-        self.assertIn(
-            "dovi_sha=5dae82cb2becd3b9fd726127f936a8d32635e60746d16238fdfded12aa05988c",
-            media,
-        )
-        self.assertIn(
-            "dovi_sha=daf538c275f4e702219ce8eb61db28382193ac9d0126e1ef4185a88303af4485",
-            media,
-        )
-        self.assertIn('sha256sum -c -', media)
-        self.assertIn('dovi_tool --version | grep -F "${DOVI_TOOL_VERSION}"', media)
+        # dovi_tool is built from the pinned source with plurx's patched
+        # parser, never downloaded: an upstream release drops the RPU
+        # extension levels its parser has no type for.
+        self.assertNotIn("releases/download/${DOVI_TOOL_VERSION}", media)
+        self.assertNotIn("DOVI_TOOL_VERSION", media)
+        dovi_stage = media.split(" AS dovi-tool-build\n", 1)[1].split("\nFROM ", 1)[0]
+        for assertion in (
+            "COPY vendor/dolby_vision vendor/dolby_vision/",
+            "COPY vendor/bitvec_helpers vendor/bitvec_helpers/",
+            "prepare-dovi-source.sh /build-inputs/sources /build-inputs/vendor",
+            "cargo build --locked --release",
+            "--bin dovi_tool",
+            # Linked against glibc only: the runtime has no freetype or
+            # fontconfig of its own, and the builder's would hide that.
+            "FREETYPE2_NO_PKG_CONFIG=1",
+            "ldd /opt/dovi-tool/dovi_tool",
+            "bitvec_helpers-LICENSE",
+            "COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/",
+            "sh /build-inputs/controls/test_dovi_tool_unknown_levels.sh",
+        ):
+            with self.subTest(dovi_tool_build=assertion):
+                self.assertIn(assertion, dovi_stage)
+        self.assertIn("dovi_tool --version | grep -qx 'dovi_tool 2\\.3\\.3'", media)
         self.assertIn('mkvmerge --version | grep -F "mkvmerge v74.0.0"', media)
         self.assertIn("PLURX_DOVI_TOOL=/usr/local/bin/dovi_tool", dockerfile)
         self.assertIn("PLURX_MKVMERGE=/usr/bin/mkvmerge", dockerfile)
 
-        workflow = read(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
         self.assertNotIn("docker/setup-qemu-action@v3", workflow)
         self.assertIn("name: package and smoke (${{ matrix.arch }})", workflow)
         self.assertIn("- arch: arm64", workflow)
@@ -1658,9 +1674,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(runtime_image, binary_copy)
         runtime_assets_stage = media.split(runtime_assets_marker, 1)[1].split("\nFROM ", 1)[0]
         for assertion in (
-            "dovi_sha=daf538c275f4e702219ce8eb61db28382193ac9d0126e1ef4185a88303af4485",
-            "sha256sum -c -",
-            'dovi_tool --version | grep -F "${DOVI_TOOL_VERSION}"',
+            "COPY --from=dovi-tool-build /opt/dovi-tool/dovi_tool /usr/local/bin/dovi_tool",
+            "dovi_tool --version | grep -qx 'dovi_tool 2\\.3\\.3'",
             'mkvmerge --version | grep -F "mkvmerge v74.0.0"',
             "/usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -bsfs",
             "/usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -h filter=tonemapx",
@@ -1670,8 +1685,8 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_docker_build_keeps_cluster_validation_features_out_of_plurxd(self):
         dockerfile = read("Dockerfile")
-        ci = read(".github/workflows/ci.yml")
-        release = read(".github/workflows/publish-release.yml")
+        ci = read(".forgejo/workflows/ci.yml")
+        release = read(".forgejo/workflows/publish-release.yml")
         self.assertNotIn(
             "cargo build --release -p plurxd -p plurx-cluster-check",
             dockerfile,
@@ -1704,7 +1719,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("target: release-binaries", release)
         self.assertIn("trusted-packaging/scripts/release-package-candidate", release)
 
-        ci_package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        ci_package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         ci_package_steps = workflow_step_blocks(ci_package)
         compile_step = ci_package_steps[
             "Compile and export the exact candidate binaries"
@@ -1927,7 +1942,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn(f"-e @{temporary}/vars.yml", output)
 
     def test_ci_provisions_concrete_apple_devices_before_testing(self):
-        workflow = read(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
         makefile = read("Makefile")
         self.assertIn("/Applications/Xcode.app/Contents/Developer", workflow)
         self.assertNotIn("/Applications/Xcode_27.app/Contents/Developer", workflow)
@@ -1993,9 +2008,9 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertNotIn("windows_compile", REQUIRED_JOBS)
         for path in (
-            ".github/workflows/ci.yml",
-            ".github/workflows/main-fast-lane.yml",
-            ".github/workflows/effort-ci.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/main-fast-lane.yml",
+            ".forgejo/workflows/effort-ci.yml",
         ):
             with self.subTest(workflow=path):
                 workflow = read(path)
@@ -2010,7 +2025,7 @@ assert.equal(context.ACT_TIMER, null);
                     self.assertTrue(set(workflow_job_needs(block)) <= jobs.keys(), name)
 
     def test_effort_compile_pool_checks_real_bounds_before_compilation(self):
-        job = workflow_job_blocks(".github/workflows/effort-ci.yml")["rust_compile"]
+        job = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["rust_compile"]
         header = job.split("    steps:", 1)[0]
         self.assertEqual(self_hosted_label_sets(header), [("ci-nonvoter-compile-amd64",)])
         self.assertIn("options: --memory 20g --memory-swap 20g --cpus 4 --cpuset-cpus 0-3 --pids-limit 4096", header)
@@ -2035,8 +2050,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("cargo test", job)
 
     def test_pr_ci_selects_expensive_surfaces_and_has_one_aggregate_gate(self):
-        workflow = read(".github/workflows/ci.yml")
-        fast_lane = read(".github/workflows/main-fast-lane.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        fast_lane = read(".forgejo/workflows/main-fast-lane.yml")
 
         self.assertIn("python3 -m validation.ci_scope", workflow)
         self.assertIn("name: fast policy and contract preflight", workflow)
@@ -2052,7 +2067,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("effort/*|integration/*-into-main)", workflow)
         self.assertIn("scope_event=effort_qualification", workflow)
         self.assertIn("qualification: ${{ steps.scope.outputs.qualification }}", workflow)
-        metadata_jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        metadata_jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         for name in ("scope", "pr_gate"):
             self.assertRegex(metadata_jobs[name], r"(?m)^    timeout-minutes: 10$")
         fast_rust = workflow.split("  rust_compile:", 1)[1].split(
@@ -2066,7 +2081,7 @@ assert.equal(context.ACT_TIMER, null);
         compiler_pool = "runs-on: [ci-nonvoter-compile-amd64]"
         for compiler_job in (
             metadata_jobs["rust_compile"],
-            workflow_job_blocks(".github/workflows/effort-ci.yml")["rust_compile"],
+            workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["rust_compile"],
         ):
             compiler_header = compiler_job.split("    steps:", 1)[0]
             self.assertIn(compiler_pool, compiler_header)
@@ -2081,7 +2096,7 @@ assert.equal(context.ACT_TIMER, null);
             )
         # The effort and main-fast Rust compiles size Cargo from their
         # verified container instead (docs/ci/RUST-GATE-IMAGE.md).
-        for path in (".github/workflows/effort-ci.yml", ".github/workflows/main-fast-lane.yml"):
+        for path in (".forgejo/workflows/effort-ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             sized = workflow_job_blocks(path)["rust_compile"]
             self.assertNotIn("CARGO_BUILD_JOBS:", sized)
             self.assertIn('run: python3 scripts/ci-cargo-jobs >> "$GITHUB_ENV"', sized)
@@ -2104,7 +2119,7 @@ assert.equal(context.ACT_TIMER, null);
         # main fast lane retains its pinned FFmpeg 6 compiler environment.
         self.assertIn(
             'major: "6"',
-            workflow_job_blocks(".github/workflows/main-fast-lane.yml")["rust_compile"],
+            workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")["rust_compile"],
         )
         # Membership alone would stay green with the step moved below the gate
         # it provisions, which is exactly the failure this contract records.
@@ -2212,7 +2227,7 @@ assert.equal(context.ACT_TIMER, null);
             "PATH: /opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             apple,
         )
-        effort_apple = workflow_job_blocks(".github/workflows/effort-ci.yml")[
+        effort_apple = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")[
             "apple_compile"
         ]
         self.assertIn(
@@ -2221,7 +2236,7 @@ assert.equal(context.ACT_TIMER, null);
         )
 
         # The post-merge publisher is independent of the test pipeline.
-        self.assertNotIn("coverage", workflow_job_blocks(".github/workflows/ci.yml"))
+        self.assertNotIn("coverage", workflow_job_blocks(".forgejo/workflows/ci.yml"))
 
         readme = read("README.md")
         for badge in (
@@ -2249,7 +2264,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("img.shields.io/endpoint", readme)
         self.assertNotIn("raw.githubusercontent.com/pjunod/plurx/badges", readme)
 
-        badge = workflow_job_blocks(".github/workflows/ci.yml")["badge"]
+        badge = workflow_job_blocks(".forgejo/workflows/ci.yml")["badge"]
         self.assertIn(
             "if: !cancelled() && github.ref == 'refs/heads/main'",
             badge,
@@ -2262,7 +2277,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("success|skipped", badge)
         self.assertIn("message=failing; fill='#e05d44'; color=red", badge)
 
-        fast_gate = workflow_job_blocks(".github/workflows/main-fast-lane.yml")[
+        fast_gate = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")[
             "promotion_gate"
         ]
         step = "Require the reviewed head to remain current"
@@ -2321,11 +2336,11 @@ assert.equal(context.ACT_TIMER, null);
             fast_gate.index("Publish the qualified PR gate badge"),
         )
 
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         self.assertNotIn("needs: check", package)
         self.assertIn("needs: [scope, preflight]", package)
 
-        preflight = workflow_job_blocks(".github/workflows/ci.yml")["preflight"]
+        preflight = workflow_job_blocks(".forgejo/workflows/ci.yml")["preflight"]
         operations_run = workflow_step_blocks(preflight)["Check CI, deploy, and shipping contracts"]
         self.assertEqual(workflow_step_literal(operations_run, "run"), [
             'if [ "$RETAIN_OPERATIONS_UNITS" = true ]; then',
@@ -2336,10 +2351,10 @@ assert.equal(context.ACT_TIMER, null);
         ])
         self.assertIn("RETAIN_OPERATIONS_UNITS: ${{ needs.scope.outputs.retain_operations_units }}", operations_run)
         self.assertIn("PYTHON_SELECTION_SHA256: ${{ steps.python-continuation.outputs.selection_sha256 }}", operations_run)
-        effort_preflight = workflow_job_blocks(".github/workflows/effort-ci.yml")[
+        effort_preflight = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")[
             "preflight"
         ]
-        main_preflight = workflow_job_blocks(".github/workflows/main-fast-lane.yml")[
+        main_preflight = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")[
             "preflight"
         ]
         for workflow, contract_preflight, unit_command in (
@@ -2376,12 +2391,12 @@ assert.equal(context.ACT_TIMER, null);
                 self.assertIn("node tests/playback/player-input-contract.test.js", contract_preflight)
                 self.assertIn("node tests/web/player-dom.test.js", contract_preflight)
 
-        lint = read(".github/workflows/lint.yml")
+        lint = read(".forgejo/workflows/lint.yml")
         self.assertNotIn("\n  pull_request:\n", lint)
         self.assertNotIn("\n  merge_group:\n", lint)
         self.assertIn("workflow_dispatch:", lint)
         self.assertIn("run: make fmt-check lint", lint)
-        lint_job = workflow_job_blocks(".github/workflows/lint.yml")["lint"]
+        lint_job = workflow_job_blocks(".forgejo/workflows/lint.yml")["lint"]
         lint_steps = workflow_step_blocks(lint_job)
         self.assertIn("continue-on-error: true", lint_steps["Run rustfmt and Clippy"])
         self.assertIn(
@@ -2429,7 +2444,7 @@ assert.equal(context.ACT_TIMER, null);
         from validation.ci_scope import resolve_scope
 
         scope = workflow_step_blocks(
-            workflow_job_blocks(".github/workflows/effort-ci.yml")["scope"]
+            workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["scope"]
         )["Select affected compile surfaces"]
         self.assertIn("--event workflow_dispatch", scope)
         self.assertNotIn("--base", scope)
@@ -2439,14 +2454,14 @@ assert.equal(context.ACT_TIMER, null);
         self.assertFalse(selected["docs_only"])
 
     def test_coverage_refreshes_on_main_without_full_ci(self):
-        workflow = read(".github/workflows/coverage.yml")
+        workflow = read(".forgejo/workflows/coverage.yml")
         self.assertIn("  push:\n    branches: [main]", workflow)
         self.assertIn("  workflow_dispatch:", workflow)
         self.assertNotIn("schedule:", workflow)
         self.assertNotIn("pull_request:", workflow)
         self.assertIn("group: coverage-main", workflow)
         self.assertIn("cancel-in-progress: false", workflow)
-        jobs = workflow_job_blocks(".github/workflows/coverage.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/coverage.yml")
         self.assertEqual(set(jobs), {"coverage"})
         self.assertEqual(workflow_job_needs(jobs["coverage"]), ())
         self.assertIn("if: github.ref == 'refs/heads/main'", jobs["coverage"])
@@ -2458,7 +2473,7 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_coverage_uses_general_runner_with_pinned_ffmpeg_container(self):
         # Keep the existing historical regression anchor.
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         measure = jobs["rust_coverage"]
         self.assertIn("runs-on: [ci-nonvoter-heavy-amd64]\n", measure)
         self.assertNotIn("    container:", measure)
@@ -2487,8 +2502,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("needs.rust_coverage_report.result", jobs["pr_gate"])
         self.assertIn("rust_coverage_report", workflow_job_needs(jobs["pr_gate"]))
         for workflow in ("main-fast-lane.yml", "rust-units.yml"):
-            self.assertNotIn("scripts/unit-coverage", read(".github/workflows/" + workflow))
-            self.assertNotIn("instrument-coverage", read(".github/workflows/" + workflow))
+            self.assertNotIn("scripts/unit-coverage", read(".forgejo/workflows/" + workflow))
+            self.assertNotIn("instrument-coverage", read(".forgejo/workflows/" + workflow))
         wrapper = read("scripts/unit-coverage")
         for package in ("libssl-dev", "libgtk-4-dev", "libdbus-1-dev", "ffmpeg"):
             self.assertIn(package, wrapper)
@@ -2503,7 +2518,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("objects-default", campaign)
 
     def test_manual_qualification_dispatch_inputs_have_explicit_string_types(self):
-        dispatch = read(".github/workflows/ci.yml").split(
+        dispatch = read(".forgejo/workflows/ci.yml").split(
             "  workflow_dispatch:\n", 1
         )[1].split("\nenv:", 1)[0]
         self.assertTrue(dispatch.startswith("    inputs:\n"))
@@ -2542,10 +2557,10 @@ assert.equal(context.ACT_TIMER, null);
                     "default": '""',
                 })
     def test_effort_compile_only_policy_preserves_required_checks_and_claims_no_units(self):
-        workflow = read(".github/workflows/effort-ci.yml")
+        workflow = read(".forgejo/workflows/effort-ci.yml")
         inputs = workflow.split("    inputs:\n", 1)[1].split("\nenv:\n", 1)[0]
         self.assertRegex(inputs, r"compile_only:[\s\S]*type: boolean[\s\S]*default: false")
-        jobs = workflow_job_blocks(".github/workflows/effort-ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")
         steps = workflow_step_blocks(jobs["preflight"])
         for name in (
             "Restore attributable Python successes",
@@ -2573,7 +2588,7 @@ assert.equal(context.ACT_TIMER, null);
         for job in ("rust_compile", "web_static", "apple_compile", "android_compile", "effort_gate"):
             with self.subTest(required_job=job):
                 self.assertNotIn("compile_only", jobs[job])
-        for path in (".github/workflows/ci.yml", ".github/workflows/main-fast-lane.yml"):
+        for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             self.assertNotIn("compile_only", read(path), "main qualification has no task-unit bypass")
 
     def test_native_macos_tray_is_independent_of_retained_mobile_evidence(self):
@@ -2598,9 +2613,9 @@ assert.equal(context.ACT_TIMER, null);
             return eval(expression, {"__builtins__": {}}, {})
 
         for path, job_name in (
-            (".github/workflows/effort-ci.yml", "apple_compile"),
-            (".github/workflows/main-fast-lane.yml", "apple_compile"),
-            (".github/workflows/ci.yml", "apple"),
+            (".forgejo/workflows/effort-ci.yml", "apple_compile"),
+            (".forgejo/workflows/main-fast-lane.yml", "apple_compile"),
+            (".forgejo/workflows/ci.yml", "apple"),
         ):
             with self.subTest(path=path):
                 jobs = workflow_job_blocks(path)
@@ -2726,8 +2741,8 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_native_macos_tray_unit_output_does_not_pollute_mobile_receipts(self):
         case_line = "Test Case '-[PlurxTrayCoreTests.ProtocolTests testFixture]' passed (0.001 seconds)."
-        for path, name in ((".github/workflows/main-fast-lane.yml", "apple_compile"),
-                           (".github/workflows/ci.yml", "apple")):
+        for path, name in ((".forgejo/workflows/main-fast-lane.yml", "apple_compile"),
+                           (".forgejo/workflows/ci.yml", "apple")):
             step = workflow_step_blocks(workflow_job_blocks(path)[name])[
                 "Build and test native macOS server tray"]
             raw_commands = "\n".join(workflow_step_literal(step, "run"))
@@ -2777,7 +2792,7 @@ assert.equal(context.ACT_TIMER, null);
                             self.assertNotIn("checks passed", completed.stdout)
 
     def test_effort_native_macos_tray_compiles_without_running_units(self):
-        effort = workflow_job_blocks(".github/workflows/effort-ci.yml")["apple_compile"]
+        effort = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["apple_compile"]
         steps = workflow_step_blocks(effort)
         desktop = steps["Compile native macOS server tray"]
         self.assertEqual(workflow_step_scalar(desktop, "run"), "make desktop-macos-build")
@@ -2801,8 +2816,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("swift test --package-path clients/server-tray/macos", test)
         self.assertNotIn("--arch", test, "tests execute only on the actual runner architecture")
         self.assertIn("desktop-macos-check: desktop-macos-build desktop-macos-test", makefile)
-        for path, name in ((".github/workflows/main-fast-lane.yml", "apple_compile"),
-                           (".github/workflows/ci.yml", "apple")):
+        for path, name in ((".forgejo/workflows/main-fast-lane.yml", "apple_compile"),
+                           (".forgejo/workflows/ci.yml", "apple")):
             steps = workflow_step_blocks(workflow_job_blocks(path)[name])
             desktop = steps["Build and test native macOS server tray"]
             commands = workflow_step_literal(desktop, "run")
@@ -2824,14 +2839,14 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn("if-no-files-found: error", artifact)
 
     def test_main_qualification_is_full_and_effort_prs_are_compile_only(self):
-        workflow = read(".github/workflows/ci.yml")
-        fast_lane = read(".github/workflows/main-fast-lane.yml")
-        effort = read(".github/workflows/effort-ci.yml")
-        effort_jobs = workflow_job_blocks(".github/workflows/effort-ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        fast_lane = read(".forgejo/workflows/main-fast-lane.yml")
+        effort = read(".forgejo/workflows/effort-ci.yml")
+        effort_jobs = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")
         effort_rust_steps = workflow_step_blocks(effort_jobs["rust_compile"])
         # Whole-job budget includes checkout/toolchain/cache setup plus the
         # unchanged all-target compile and vendored denied-warning Clippy.
-        full_jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        full_jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         self.assertRegex(effort_jobs["rust_compile"], r"(?m)^    timeout-minutes: 60$")
         for lane, rust_job, minutes in (
             ("full compiler", full_jobs["rust_compile"], 60),
@@ -2850,7 +2865,7 @@ assert.equal(context.ACT_TIMER, null);
             full_compile_steps["Compile every Rust target without executing tests"], "run"
         ), "make effort-rust-check")
         self.assertRegex(full_jobs["check"], r"(?m)^    timeout-minutes: 180$")
-        fast_jobs = workflow_job_blocks(".github/workflows/main-fast-lane.yml")
+        fast_jobs = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")
         # Main must also finish the cold full-unit fallback when prior receipts
         # cannot authenticate; effort retains its separate finite budget.
         self.assertIn("timeout-minutes: 30", fast_jobs["preflight"])
@@ -2869,7 +2884,7 @@ assert.equal(context.ACT_TIMER, null);
             effort_rust_steps["Enforce persistent Cargo bounds"],
         )
         fast_rust_steps = workflow_step_blocks(fast_jobs["rust_compile"])
-        lint = read(".github/workflows/lint.yml")
+        lint = read(".forgejo/workflows/lint.yml")
         makefile = read("Makefile")
         precommit = read("scripts/pre-commit")
         catalog = tomllib.loads(read("validation/points.toml"))
@@ -3116,7 +3131,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("spike-lock-check", makefile.split("\nunit:", 1)[1].split("\n\n", 1)[0])
         self.assertIn("run: make ci-rust-gate", workflow)
         self.assertIn("make fmt-check lint", lint)
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         self.assertIn("make cluster-store-check", jobs["cluster_store_legacy"])
         self.assertNotIn(
             "make cluster-harness-check", jobs["cluster_store_legacy"]
@@ -3453,9 +3468,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('TMPDIR="$scratch" make cluster-daemon-check', workflow)
 
     def test_split_cluster_lanes_execute_and_propagate_the_exact_inventory(self):
-        workflow = read(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
         makefile = read("Makefile")
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         store = workflow_step_blocks(jobs["cluster_store_legacy"])
         topology = workflow_step_blocks(jobs["cluster_topology"])
 
@@ -3580,7 +3595,7 @@ assert.equal(context.ACT_TIMER, null);
         )
 
     def test_cluster_daemon_fixture_container_mounts_actual_host_identity(self):
-        job = workflow_job_blocks(".github/workflows/ci.yml")["cluster_daemon"]
+        job = workflow_job_blocks(".forgejo/workflows/ci.yml")["cluster_daemon"]
         options = job.split("      options: >-\n", 1)[1].split("      credentials:", 1)[0]
         self.assertIn(
             "--mount type=bind,src=/etc/machine-id,dst=/run/plurx-host-machine-id,readonly",
@@ -3616,7 +3631,7 @@ assert.equal(context.ACT_TIMER, null);
             self.assertIn(f"--mount type=bind,src={source},dst={target},readonly", run_in)
 
     def test_full_unit_suite_has_dedicated_bounded_resident_capacity(self):
-        job = workflow_job_blocks(".github/workflows/ci.yml")["check"]
+        job = workflow_job_blocks(".forgejo/workflows/ci.yml")["check"]
         header = job.split("    steps:\n", 1)[0]
         self.assertEqual(
             self_hosted_label_sets(header),
@@ -3692,7 +3707,7 @@ assert.equal(context.ACT_TIMER, null);
                 check_carriers(first, second)
 
     def test_web_layout_budget_covers_cold_build_and_all_browser_stages(self):
-        job = workflow_job_blocks(".github/workflows/ci.yml")["web_layout"]
+        job = workflow_job_blocks(".forgejo/workflows/ci.yml")["web_layout"]
         self.assertRegex(job, r"(?m)^    timeout-minutes: 45$")
         steps = workflow_step_blocks(job)
         required = (
@@ -3716,7 +3731,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertRegex(capture, r"(?m)^                attempts = 2$")
 
     def test_full_runtime_job_allowances_preserve_the_existing_suites(self):
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
         self.assertIn("timeout-minutes: ${{ matrix.timeout_minutes }}", package)
         self.assertRegex(package, r"(?m)^ +\- arch: amd64\n +concurrency_group: [^\n]+\n +timeout_minutes: 90$")
@@ -3748,7 +3763,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("--features cluster-read-cost-validation,hiqlite-contract-tests", makefile)
 
     def test_official_rust_matrix_preserves_the_legacy_job_identity(self):
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
         matrices = [json.loads(value) for value in re.findall(r"rust_matrix=([^']+)", scope)]
         self.assertEqual(matrices, [{"partition": ["core", "store", "daemon"]}, {"include": [{}]}])
@@ -3779,8 +3794,8 @@ assert.equal(context.ACT_TIMER, null);
                          "matrix.partition")
 
     def test_full_store_verdict_requires_exact_shard_union_and_lineage(self):
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
-        shard_jobs = workflow_job_blocks(".github/workflows/store-shards.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        shard_jobs = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
         scope = workflow_step_blocks(jobs["scope"])["Resolve the fail-safe execution rollout mode"]
         self.assertIn("mode=official-image", scope)
         self.assertIn("mode=promotion", scope)
@@ -3792,7 +3807,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("execution_mode == 'promotion'", jobs["cluster_store_shards"])
         self.assertIn("shard-timeout-minutes: ${{ fromJSON(needs.scope.outputs.store_shard_timeout) }}",
                       jobs["cluster_store_shards"])
-        call = read(".github/workflows/store-shards.yml").split("  workflow_call:\n", 1)[1]
+        call = read(".forgejo/workflows/store-shards.yml").split("  workflow_call:\n", 1)[1]
         call = call.split("  workflow_dispatch:", 1)[0]
         self.assertNotRegex(call, r"(?m)^    secrets:")
         self.assertIn("shard-timeout-minutes:\n        type: number", call)
@@ -3850,10 +3865,10 @@ assert.equal(context.ACT_TIMER, null);
                     self.assertEqual(result.returncode == 0, accepted)
 
     def test_store_shards_are_dynamic_disjoint_and_roll_out_behind_one_verdict(self):
-        workflow = read(".github/workflows/ci.yml")
-        shards = read(".github/workflows/store-shards.yml")
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
-        shard_jobs = workflow_job_blocks(".github/workflows/store-shards.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        shards = read(".forgejo/workflows/store-shards.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
+        shard_jobs = workflow_job_blocks(".forgejo/workflows/store-shards.yml")
         legacy = jobs["cluster_store_legacy"]
         required = jobs["cluster_store_shards"]
         shadow = jobs["cluster_store_shadow"]
@@ -3863,13 +3878,13 @@ assert.equal(context.ACT_TIMER, null);
 
         self.assertIn("execution_mode != 'accelerated'", legacy)
         self.assertIn("execution_mode == 'accelerated'", required)
-        self.assertIn("uses: ./.github/workflows/store-shards.yml", required)
+        self.assertIn("uses: ./.forgejo/workflows/store-shards.yml", required)
         self.assertIn("execution_mode == 'official-image'", required)
         self.assertIn("execution_mode != 'official-image'", legacy)
         self.assertIn("execution-mode: ${{ needs.scope.outputs.execution_mode }}", required)
         self.assertIn("CI_REGISTRY_PULL_TOKEN: ${{ secrets.CI_REGISTRY_PULL_TOKEN }}", required)
         self.assertIn("execution_mode == 'shadow'", shadow)
-        self.assertIn("uses: ./.github/workflows/store-shards.yml", shadow)
+        self.assertIn("uses: ./.forgejo/workflows/store-shards.yml", shadow)
         self.assertIn("execution-mode: shadow", shadow)
         self.assertIn(
             "continue-on-error: ${{ inputs.execution-mode == 'shadow' }}",
@@ -4019,8 +4034,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("FROM scratch AS store-contract-binary", dockerfile)
 
     def test_store_sharding_keeps_a_weekly_complete_unsharded_backstop(self):
-        workflow = read(".github/workflows/cluster-store-backstop.yml")
-        job = workflow_job_blocks(".github/workflows/cluster-store-backstop.yml")[
+        workflow = read(".forgejo/workflows/cluster-store-backstop.yml")
+        job = workflow_job_blocks(".forgejo/workflows/cluster-store-backstop.yml")[
             "cluster-store-backstop"
         ]
 
@@ -4046,7 +4061,7 @@ assert.equal(context.ACT_TIMER, null);
         )
 
     def test_amd_publisher_bounds_and_binds_all_four_actual_builds(self):
-        publisher = workflow_job_blocks(".github/workflows/publish-release.yml")["image"]
+        publisher = workflow_job_blocks(".forgejo/workflows/publish-release.yml")["image"]
         header, steps = publisher.split("    steps:\n", 1)
         self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
@@ -4065,13 +4080,13 @@ assert.equal(context.ACT_TIMER, null);
             self.assertLess(publisher.index(guard), publisher.index(build))
             self.assertEqual(re.findall(r"(?m)^          builder: ([^\n]+)$", build),
                              ["${{ steps.release-builder.outputs.name }}"])
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         package_guard = workflow_step_blocks(package)["Bound the AMD package builder before compilation"]
         self.assertEqual(re.split(r"(?m)^      - ", guard.split("        run: |\n", 1)[1], maxsplit=1)[0],
                          package_guard.split("        run: |\n", 1)[1])
 
     def test_amd_media_runtime_bounds_and_binds_both_actual_builds(self):
-        publisher = workflow_job_blocks(".github/workflows/media-runtime.yml")["platform"]
+        publisher = workflow_job_blocks(".forgejo/workflows/media-runtime.yml")["platform"]
         header, steps = publisher.split("    steps:\n", 1)
         self.assertIn('runs_on: \'["ci-nonvoter-heavy-amd64"]\'', header)
         self.assertIn('runs_on: \'["self-hosted", "Linux", "ARM64", "lab", "release-arm64"]\'', header)
@@ -4092,13 +4107,13 @@ assert.equal(context.ACT_TIMER, null);
             self.assertLess(publisher.index(guard), publisher.index(build))
             self.assertEqual(re.findall(r"(?m)^          builder: ([^\n]+)$", build),
                              ["${{ steps.media-builder.outputs.name }}"])
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         package_guard = workflow_step_blocks(package)["Bound the AMD package builder before compilation"]
         self.assertEqual(re.split(r"(?m)^      - ", guard.split("        run: |\n", 1)[1], maxsplit=1)[0],
                          package_guard.split("        run: |\n", 1)[1])
 
     def test_manual_main_publisher_binds_its_actual_docker_build(self):
-        publisher = workflow_job_blocks(".github/workflows/ci.yml")["publish_main"]
+        publisher = workflow_job_blocks(".forgejo/workflows/ci.yml")["publish_main"]
         self.assertIn("    runs-on: [ci-nonvoter-heavy-amd64]", publisher)
         self.assertTrue(publisher.split("    steps:\n", 1)[1].startswith(
             "      - name: Verify effective nonvoter resource bounds\n"))
@@ -4113,13 +4128,13 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(publisher.index("- id: main-builder"), publisher.index(guard))
         self.assertLess(publisher.index(guard), publisher.index("run: scripts/registry-push"))
         self.assertIn("    docker build ", read("scripts/registry-push"))
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         package_guard = workflow_step_blocks(package)["Bound the AMD package builder before compilation"]
         self.assertEqual(re.split(r"(?m)^      - ", guard.split("        run: |\n", 1)[1], maxsplit=1)[0],
                          package_guard.split("        run: |\n", 1)[1])
 
     def test_amd_package_bounds_its_active_builder_before_building(self):
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         guard = workflow_step_blocks(package)["Bound the AMD package builder before compilation"]
         self.assertLess(package.index("uses: ./.github/actions/buildx-cache"), package.index(guard))
         self.assertLess(package.index(guard), package.index("uses: https://github.com/docker/build-push-action@"))
@@ -4151,8 +4166,8 @@ assert.equal(context.ACT_TIMER, null);
                              ["${{ steps.buildx-cache.outputs.builder-name }}"])
 
     def test_required_arm_package_is_native_and_serialized_with_apple(self):
-        workflow = read(".github/workflows/ci.yml")
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         package = jobs["package_smoke"]
         apple = jobs["apple"]
         pr_gate = jobs["pr_gate"]
@@ -4212,9 +4227,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("queue:", apple)
 
     def test_ci_caches_are_keyed_to_what_they_cache(self):
-        workflow = read(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
         action = read(".github/actions/playwright/action.yml")
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
 
         # The Playwright pip pin and the browser-bundle cache key must move
         # together, or a version bump silently reuses the wrong browsers.
@@ -4379,7 +4394,7 @@ assert.equal(context.ACT_TIMER, null);
 
         # Store semantics and topology have independent caches, routing,
         # failure logs, and exact-tree receipts.
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         store = jobs["cluster_store_legacy"]
         topology = jobs["cluster_topology"]
         wal = workflow.split("  cluster_wal:", 1)[1].split(
@@ -4428,8 +4443,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("if-no-files-found: error", topology)
 
     def test_transport_recovery_campaign_is_a_persistent_affected_linux_gate(self):
-        workflow = read(".github/workflows/ci.yml")
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         contracts = jobs["cluster_transport_recovery_contracts"]
         voter = jobs["cluster_transport_recovery_voter"]
         learner = jobs["cluster_transport_recovery_learner"]
@@ -4659,7 +4674,7 @@ assert.equal(context.ACT_TIMER, null);
         # The receipt runtime used to be downloaded into every preflight job
         # because host Pythons differed. The job now runs in the CI image, and
         # the image carries that same checksummed CPython as `python3`.
-        preflight = workflow_job_blocks('.github/workflows/main-fast-lane.yml')['preflight']
+        preflight = workflow_job_blocks('.forgejo/workflows/main-fast-lane.yml')['preflight']
         self.assertIn('/noirr/plurx-ci@sha256:', preflight.split('    steps:\n', 1)[0])
         for gone in ('python-build-standalone', 'plurx-python312', 'PLURX_PYTHON_DIRECTORY',
                      'job-local Python receipt runtime', 'GITHUB_PATH'):
@@ -4684,8 +4699,8 @@ assert.equal(context.ACT_TIMER, null);
                         preflight.index('Audit corrective-history evidence'))
 
     def test_workflow_cancellation_preserves_qualification_and_python_receipts(self):
-        workflow = read(".github/workflows/ci.yml")
-        effort_workflow = read(".github/workflows/effort-ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        effort_workflow = read(".forgejo/workflows/effort-ci.yml")
 
         for contract in (
             "github.event.pull_request.base.ref == 'main'",
@@ -4703,10 +4718,10 @@ assert.equal(context.ACT_TIMER, null);
         # A push supersedes the PR's in-flight fast-lane run: its gate would
         # refuse the moved head, and receipts adopt only finished runs'
         # journals (docs/ci/CI-THROUGHPUT.md).
-        main_workflow = read(".github/workflows/main-fast-lane.yml")
+        main_workflow = read(".forgejo/workflows/main-fast-lane.yml")
         self.assertIn("cancel-in-progress: true", main_workflow)
         self.assertNotIn("cancel-in-progress: false", main_workflow)
-        main_preflight = workflow_job_blocks(".github/workflows/main-fast-lane.yml")["preflight"]
+        main_preflight = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")["preflight"]
         self.assertIn("validation.main_unit_receipts prepare", main_preflight)
         self.assertIn("validation.main_unit_receipts run --suite-dir tests/validation --suite-dir tests/operations", main_preflight)
         self.assertIn("if: always() && steps.receipts.outcome == 'success'", main_preflight)
@@ -4742,7 +4757,7 @@ assert.equal(context.ACT_TIMER, null);
                     cancels(event, ref=ref, head=head, base=base), expected
                 )
 
-        pr_gate = workflow_job_blocks(".github/workflows/ci.yml")["pr_gate"]
+        pr_gate = workflow_job_blocks(".forgejo/workflows/ci.yml")["pr_gate"]
         resolve_refs = workflow_step_blocks(pr_gate)[
             "Resolve the current qualification refs"
         ]
@@ -4753,7 +4768,7 @@ assert.equal(context.ACT_TIMER, null);
 
         # Hosted smoke keeps scoped GHA state; an eligible self-hosted smoke
         # uses the one named host builder and enforces its postcondition.
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         self.assertIn("uses: ./.github/actions/buildx-cache", package)
         self.assertIn("type=gha,scope=package-compile-{0}", package)
         self.assertIn("type=gha,mode=max,scope=package-compile-{0}", package)
@@ -4785,7 +4800,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("time::timeout(\n            RAFT_SHUTDOWN_TIMEOUT", signal_handler)
 
     def test_ci_artifacts_are_bounded_and_pr_builds_do_not_retain_binaries(self):
-        workflow = read(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
 
         # Every artifact has an explicit bound. Only the tiny qualification
         # receipt outlives the one-day diagnostic binaries.
@@ -4801,7 +4816,7 @@ assert.equal(context.ACT_TIMER, null);
         # GitHub's v4 artifact clients reject every non-GitHub server. Forgejo
         # publishes patched v4 clients with that host check removed; all local
         # workflows must use those clients for both upload and download.
-        for workflow_path in (ROOT / ".github" / "workflows").glob("*.yml"):
+        for workflow_path in all_workflow_paths("*.yml"):
             workflow_text = workflow_path.read_text(encoding="utf-8")
             self.assertNotIn(
                 "https://data.forgejo.org/actions/upload-artifact@v4",
@@ -4816,7 +4831,7 @@ assert.equal(context.ACT_TIMER, null);
 
         # Ordinary PRs retain only the small identity/digest receipt. Pushes
         # and final qualifications retain exact binaries for one day.
-        build = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        build = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         before_smoke = "Build the runtime from only the verified binaries"
         self.assertLess(
             build.index("Bind the binary set to this candidate tree"),
@@ -4874,7 +4889,8 @@ assert.equal(context.ACT_TIMER, null);
         # image tag into Docker Hub references. Every use must carry the
         # fallback, and the fallback must not be a real registry.
         seen = 0
-        for path in sorted((ROOT / ".github").rglob("*.yml")):
+        for path in sorted(path for directory in (".forgejo", ".github")
+                           for path in (ROOT / directory).rglob("*.yml")):
             text = path.read_text(encoding="utf-8")
             bare = re.findall(r"vars\.FLEET_REGISTRY(?!\s*\|\|)", text)
             self.assertEqual(bare, [], f"{path.relative_to(ROOT)} uses FLEET_REGISTRY without a fallback")
@@ -4888,21 +4904,78 @@ assert.equal(context.ACT_TIMER, null);
         # the v0.7.0 publication reported a present changelog heading as
         # missing. Read the blob into a file, then grep the file.
         early_exit = re.compile(r"git show[^|\n]*\|\s*grep\s+-[A-Za-z]*q")
-        for path in sorted((ROOT / ".github").rglob("*.yml")):
+        for path in sorted(path for directory in (".forgejo", ".github")
+                           for path in (ROOT / directory).rglob("*.yml")):
             text = path.read_text(encoding="utf-8")
             self.assertEqual(
                 early_exit.findall(text), [],
                 f"{path.relative_to(ROOT)} pipes git show into grep -q",
             )
 
+    def test_local_reusable_workflow_calls_pass_the_secrets_they_use(self):
+        # A job that calls a repository workflow gets no secrets unless it
+        # passes them. release-tag.yml called publish-release.yml without
+        # them, so v0.9.3's registry login ran with an empty token.
+        job_start = re.compile(r"^  [A-Za-z0-9_-]+:\s*$", re.M)
+        local_call = re.compile(r"^    uses:\s*\./(\S+\.ya?ml)\s*$", re.M)
+        checked = 0
+        for directory in (".forgejo", ".github"):
+            for path in sorted((ROOT / directory / "workflows").glob("*.y*ml")):
+                text = path.read_text(encoding="utf-8")
+                jobs = text.split("\njobs:\n", 1)
+                if len(jobs) != 2:
+                    continue
+                body = jobs[1]
+                starts = [m.start() for m in job_start.finditer(body)] + [len(body)]
+                for begin, end in zip(starts, starts[1:]):
+                    block = body[begin:end]
+                    call = local_call.search(block)
+                    if not call:
+                        continue
+                    callee = (ROOT / call.group(1)).read_text(encoding="utf-8")
+                    if "secrets." not in callee:
+                        continue
+                    checked += 1
+                    self.assertRegex(
+                        block, r"(?m)^    secrets:",
+                        f"{path.relative_to(ROOT)} calls {call.group(1)}, which reads "
+                        "secrets, without passing any",
+                    )
+        self.assertGreater(checked, 0)
+
+    def test_release_publication_authenticates_every_remote_tag_read(self):
+        # Every checkout drops its credentials and the repository is private,
+        # so a bare `git ls-remote origin` gets a 401. The v0.11.0 recovery run
+        # built and smoked both images, then failed in the alias job with
+        # "could not read Username" before publishing anything.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        calls = re.findall(r"git(?: -c \S+=\"[^\"]*\")? \\?\s*ls-remote", publisher)
+        self.assertGreater(len(calls), 0)
+        for call in calls:
+            self.assertIn('http.extraheader="AUTHORIZATION: basic $auth"', call)
+
+    def test_release_verification_runs_each_architecture_natively(self):
+        # The reuse job verified arm64 on an X64 runner under QEMU, where
+        # plurxd's bound FFprobe fails with ENOSYS and the container smoke
+        # never became ready, so v0.11.0's recovery could not attach aliases.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        for job in ("image", "reuse"):
+            block = publisher.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
+            self.assertIn("runs-on: ${{ fromJSON(matrix.runs_on) }}", block, job)
+            rows = re.findall(r"- arch: (\w+)\n(?:\s+\w+: .*\n)*?\s+runs_on: '(\[[^']*\])'", block)
+            runners = {arch: json.loads(labels) for arch, labels in rows}
+            self.assertEqual(set(runners), {"amd64", "arm64"}, job)
+            self.assertIn("ARM64", runners["arm64"], job)
+            self.assertNotIn("X64", runners["arm64"], job)
+
     def test_release_registry_and_weekly_readiness_match_ci(self):
-        ci = read(".github/workflows/ci.yml")
-        publisher = read(".github/workflows/publish-release.yml")
+        ci = read(".forgejo/workflows/ci.yml")
+        publisher = read(".forgejo/workflows/publish-release.yml")
         unraid = read("deploy/unraid-plurx.xml")
-        readiness = read(".github/workflows/release-readiness.yml")
+        readiness = read(".forgejo/workflows/release-readiness.yml")
 
         self.assertNotIn("publish-release.yml", ci)
-        self.assertIn("uses: ./.github/workflows/publish-release.yml", read(".github/workflows/release-tag.yml"))
+        self.assertIn("uses: ./.forgejo/workflows/publish-release.yml", read(".forgejo/workflows/release-tag.yml"))
         self.assertIn("REGISTRY_IMAGE: " + FLEET_REGISTRY_EXPR + "/noirr/plurxd", publisher)
         self.assertEqual(publisher.count("secrets.LOCAL_REGISTRY_TOKEN"), 4)
         self.assertEqual(
@@ -4926,7 +4999,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("fetch-depth: 0", readiness)
 
     def test_effort_web_lints_source_without_provisioning_behavior_browser(self):
-        web = workflow_job_blocks(".github/workflows/effort-ci.yml")["web_static"]
+        web = workflow_job_blocks(".forgejo/workflows/effort-ci.yml")["web_static"]
         self.assertIn("run: make effort-web-static-check", web)
         self.assertNotIn("playwright", web.lower())
         self.assertNotIn("run: make web-check", web)
@@ -4935,7 +5008,7 @@ assert.equal(context.ACT_TIMER, null);
         for workflow in ("ci", "effort-ci", "main-fast-lane"):
             with self.subTest(workflow=workflow):
                 preflight = workflow_job_blocks(
-                    f".github/workflows/{workflow}.yml"
+                    f".forgejo/workflows/{workflow}.yml"
                 )["preflight"]
                 budget = {"ci": 30, "effort-ci": 30, "main-fast-lane": 30}[workflow]
                 self.assertIn(f"timeout-minutes: {budget}", preflight)
@@ -4950,8 +5023,8 @@ assert.equal(context.ACT_TIMER, null);
                     self.assertIn(command, preflight)
 
     def test_only_manual_main_dispatch_publishes_after_validation(self):
-        workflow = read(".github/workflows/ci.yml")
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         publish = jobs["publish_main"]
         script = read("scripts/registry-push")
 
@@ -5009,13 +5082,13 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_every_actions_job_has_an_explicit_timeout(self):
         for path in (
-            ".github/workflows/cluster-store-backstop.yml",
-            ".github/workflows/ci.yml",
-            ".github/workflows/effort-ci.yml",
-            ".github/workflows/lint.yml",
-            ".github/workflows/publish-release.yml",
-            ".github/workflows/release-readiness.yml",
-            ".github/workflows/rust-audit.yml",
+            ".forgejo/workflows/cluster-store-backstop.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/lint.yml",
+            ".forgejo/workflows/publish-release.yml",
+            ".forgejo/workflows/release-readiness.yml",
+            ".forgejo/workflows/rust-audit.yml",
         ):
             with self.subTest(path=path):
                 jobs = workflow_job_blocks(path)
@@ -5028,13 +5101,11 @@ assert.equal(context.ACT_TIMER, null);
                 self.assertEqual([], missing, f"jobs without timeouts in {path}")
 
     def test_forgejo_workflows_do_not_declare_ignored_github_permissions(self):
-        workflow_dir = ROOT / ".github/workflows"
-        paths = sorted((*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")))
-        for path in paths:
+        self.test_public_media_copy_scopes_github_permissions_to_its_manual_trusted_job()
+        for path in all_workflow_paths():
             if path.relative_to(ROOT).as_posix() in GITHUB_ONLY_WORKFLOWS:
                 continue  # GitHub honours permissions; the GitHub-only contract scopes them
             if path.relative_to(ROOT).as_posix() == ".github/workflows/media-runtime-public.yml":
-                self.test_public_media_copy_scopes_github_permissions_to_its_manual_trusted_job()
                 continue
             with self.subTest(path=path.relative_to(ROOT)):
                 workflow = path.read_text(encoding="utf-8")
@@ -5064,8 +5135,8 @@ assert.equal(context.ACT_TIMER, null);
             self.assertNotIn(compiler, job)
 
     def test_rust_audit_can_report_informational_advisories(self):
-        workflow = read(".github/workflows/rust-audit.yml")
-        jobs = workflow_job_blocks(".github/workflows/rust-audit.yml")
+        workflow = read(".forgejo/workflows/rust-audit.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/rust-audit.yml")
 
         for name in ("workspace", "fuzz"):
             with self.subTest(name=name):
@@ -5109,16 +5180,16 @@ assert.equal(context.ACT_TIMER, null);
         )
 
         for path in (
-            ".github/workflows/ci.yml",
-            ".github/workflows/cluster-store-backstop.yml",
-            ".github/workflows/coverage.yml",
-            ".github/workflows/effort-ci.yml",
-            ".github/workflows/fix-evidence.yml",
-            ".github/workflows/lint.yml",
-            ".github/workflows/release-readiness.yml",
-            ".github/workflows/rust-audit.yml",
-            ".github/workflows/store-shards.yml",
-            ".github/workflows/validation-nightly.yml",
+            ".forgejo/workflows/ci.yml",
+            ".forgejo/workflows/cluster-store-backstop.yml",
+            ".forgejo/workflows/coverage.yml",
+            ".forgejo/workflows/effort-ci.yml",
+            ".forgejo/workflows/fix-evidence.yml",
+            ".forgejo/workflows/lint.yml",
+            ".forgejo/workflows/release-readiness.yml",
+            ".forgejo/workflows/rust-audit.yml",
+            ".forgejo/workflows/store-shards.yml",
+            ".forgejo/workflows/validation-nightly.yml",
         ):
             for name, block in workflow_job_blocks(path).items():
                 runs_on = re.search(r"(?m)^    runs-on: .+$", block)
@@ -5127,41 +5198,41 @@ assert.equal(context.ACT_TIMER, null);
                     continue
                 expected = general
                 if path in {
-                    ".github/workflows/ci.yml",
-                    ".github/workflows/effort-ci.yml",
+                    ".forgejo/workflows/ci.yml",
+                    ".forgejo/workflows/effort-ci.yml",
                 } and name == "preflight":
                     expected = high_cpu
                 elif (
-                    path == ".github/workflows/ci.yml" and name == "apple"
+                    path == ".forgejo/workflows/ci.yml" and name == "apple"
                 ) or (
-                    path == ".github/workflows/effort-ci.yml"
+                    path == ".forgejo/workflows/effort-ci.yml"
                     and name == "apple_compile"
                 ):
                     expected = apple
-                elif path == ".github/workflows/ci.yml" and name == "check":
+                elif path == ".forgejo/workflows/ci.yml" and name == "check":
                     self.assertIsNotNone(runner_fleet_module.RUST_PARTITION_RUNS_ON.fullmatch(runs_on.group(0)))
                     continue
-                elif path == ".github/workflows/ci.yml" and name == "cluster_daemon":
+                elif path == ".forgejo/workflows/ci.yml" and name == "cluster_daemon":
                     # The pinned image retains shipped FFmpeg 8; placement is
                     # the bounded nonvoter compile pool.
                     expected = "    runs-on: [ci-nonvoter-compile-amd64]"
-                elif path == ".github/workflows/ci.yml" and name in {
+                elif path == ".forgejo/workflows/ci.yml" and name in {
                     "web_layout", "vod_web"
                 }:
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
-                elif path == ".github/workflows/ci.yml" and name == "rust_coverage":
+                elif path == ".forgejo/workflows/ci.yml" and name == "rust_coverage":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
-                elif path == ".github/workflows/ci.yml" and name == "package_smoke":
+                elif path == ".forgejo/workflows/ci.yml" and name == "package_smoke":
                     expected = "    runs-on: ${{ fromJSON(matrix.runs_on) }}"
-                elif path == ".github/workflows/ci.yml" and name == "publish_main":
+                elif path == ".forgejo/workflows/ci.yml" and name == "publish_main":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif (
-                    path == ".github/workflows/ci.yml"
+                    path == ".forgejo/workflows/ci.yml"
                     and name == "cluster_store_legacy"
                 ):
                     expected = ci_store
                 elif (
-                    path == ".github/workflows/store-shards.yml"
+                    path == ".forgejo/workflows/store-shards.yml"
                     and name in {"shard", "lineage"}
                 ):
                     # Every shard selects the one label set, inline, exactly as
@@ -5170,11 +5241,11 @@ assert.equal(context.ACT_TIMER, null);
                     # a label the fleet does not carry.
                     expected = ci_store
                 elif (
-                    path == ".github/workflows/cluster-store-backstop.yml"
+                    path == ".forgejo/workflows/cluster-store-backstop.yml"
                     and name == "cluster-store-backstop"
                 ):
                     expected = ci_store
-                elif path == ".github/workflows/ci.yml" and name in {
+                elif path == ".forgejo/workflows/ci.yml" and name in {
                     "cluster_topology",
                     "cluster_transport_recovery_contracts",
                     "cluster_transport_recovery_voter",
@@ -5182,35 +5253,35 @@ assert.equal(context.ACT_TIMER, null);
                     "cluster_transport_recovery",
                 }:
                     expected = ci_store
-                elif path == ".github/workflows/ci.yml" and name == "cluster_wal":
+                elif path == ".forgejo/workflows/ci.yml" and name == "cluster_wal":
                     expected = "    runs-on: [ci-nonvoter-heavy-amd64]"
                 elif (
                     path in {
-                        ".github/workflows/ci.yml",
-                        ".github/workflows/effort-ci.yml",
+                        ".forgejo/workflows/ci.yml",
+                        ".forgejo/workflows/effort-ci.yml",
                     }
                     and name == "rust_compile"
                 ):
                     expected = "    runs-on: [ci-nonvoter-compile-amd64]"
-                elif path == ".github/workflows/ci.yml" and name in {
+                elif path == ".forgejo/workflows/ci.yml" and name in {
                     "android_jvm",
                     "android_apks",
                 }:
                     expected = android
-                elif path == ".github/workflows/ci.yml" and name == "android_device":
+                elif path == ".forgejo/workflows/ci.yml" and name == "android_device":
                     expected = android_tv
                 elif (
-                    path == ".github/workflows/effort-ci.yml"
+                    path == ".forgejo/workflows/effort-ci.yml"
                     and name == "android_compile"
                 ):
                     expected = android
                 elif (
-                    path == ".github/workflows/validation-nightly.yml"
+                    path == ".forgejo/workflows/validation-nightly.yml"
                     and name in {"deep-validation", "mutation"}
                 ):
                     expected = "    runs-on: [incus, ci-nonvoter-heavy-amd64]"
                 elif (
-                    path == ".github/workflows/validation-nightly.yml"
+                    path == ".forgejo/workflows/validation-nightly.yml"
                     and name == "ffmpeg8-pacing"
                 ):
                     expected = general
@@ -5221,10 +5292,10 @@ assert.equal(context.ACT_TIMER, null);
                     expected = ffmpeg6
                 self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
 
-        for path in (ROOT / ".github/workflows").glob("*.yml"):
+        for path in all_workflow_paths("*.yml"):
             self.assertNotIn("CI_RUNNER_MODE", path.read_text(encoding="utf-8"))
 
-        for path in (".github/workflows/publish-release.yml", ".github/workflows/media-runtime.yml"):
+        for path in (".forgejo/workflows/publish-release.yml", ".forgejo/workflows/media-runtime.yml"):
             for name, block in workflow_job_blocks(path).items():
                 runs_on = re.search(r"(?m)^    runs-on: .+$", block)
                 self.assertIsNotNone(runs_on, f"{path}:{name} has no runner")
@@ -5245,11 +5316,28 @@ assert.equal(context.ACT_TIMER, null);
                         f"{path}:{name} must build each architecture on its own runner",
                     )
                     continue
+                if path.endswith("publish-release.yml") and name == "reuse":
+                    # Verifying an existing release starts plurxd per
+                    # architecture, which cannot run under QEMU (v0.11.0).
+                    self.assertEqual(
+                        "    runs-on: ${{ fromJSON(matrix.runs_on) }}",
+                        runs_on.group(0),
+                        f"{path}:{name}",
+                    )
+                    self.assertEqual(
+                        {
+                            ("self-hosted", "Linux", "X64", "lab", "general", "high-cpu"),
+                            ("self-hosted", "Linux", "ARM64", "lab", "release-arm64"),
+                        },
+                        set(self_hosted_label_sets(block)),
+                        f"{path}:{name} must verify each architecture natively",
+                    )
+                    continue
                 expected = release_general if name in {"resolve", "index"} else release_high_cpu
                 self.assertEqual(expected, runs_on.group(0), f"{path}:{name}")
 
         for name, block in workflow_job_blocks(
-            ".github/workflows/rust-audit.yml"
+            ".forgejo/workflows/rust-audit.yml"
         ).items():
             self.assertIn(
                 "uses: https://github.com/dtolnay/rust-toolchain@"
@@ -5261,7 +5349,7 @@ assert.equal(context.ACT_TIMER, null);
     def test_linux_rust_compilers_use_the_pinned_image_on_the_shared_pool(self):
         for workflow in ("ci", "effort-ci", "main-fast-lane"):
             with self.subTest(workflow=workflow):
-                job = workflow_job_blocks(f".github/workflows/{workflow}.yml")["rust_compile"]
+                job = workflow_job_blocks(f".forgejo/workflows/{workflow}.yml")["rust_compile"]
                 self.assertEqual(self_hosted_label_sets(job), [("ci-nonvoter-compile-amd64",)])
                 self.assertNotIn("Install Rust gate prerequisites", workflow_step_blocks(job))
         image = read("Dockerfile.rust-gate")
@@ -5325,9 +5413,9 @@ assert.equal(context.ACT_TIMER, null);
         workflow_paths = sorted(
             path.relative_to(ROOT).as_posix()
             for pattern in ("*.yml", "*.yaml")
-            for path in (ROOT / ".github/workflows").glob(pattern)
+            for path in all_workflow_paths(pattern)
         )
-        self.assertIn(".github/workflows/store-shards.yml", workflow_paths)
+        self.assertIn(".forgejo/workflows/store-shards.yml", workflow_paths)
 
         selections = 0
         seen_ephemeral = set()
@@ -5486,11 +5574,10 @@ assert.equal(context.ACT_TIMER, null);
         )
 
     def test_root_job_containers_restore_persistent_workspace_ownership(self):
-        workflow_root = ROOT / ".github/workflows"
         # A CI Fleet job's VM is fresh, but its Cargo cache disk is not.
         ephemeral = {(profile["workflow"], profile["job"]): f"    runs-on: [{profile['label']}]"
                      for profile in runner_fleet().get("ephemeral_jobs", [])}
-        for path in sorted(workflow_root.glob("*.y*ml")):
+        for path in all_workflow_paths():
             relative = path.relative_to(ROOT).as_posix()
             for name, block in workflow_job_blocks(relative).items():
                 if "\n    container:" not in block:
@@ -5517,10 +5604,10 @@ assert.equal(context.ACT_TIMER, null);
         # job, so the digest is written in the workflows only.
         general = ("self-hosted", "Linux", "X64", "lab", "general")
         bounded_preflights = {
-            (f".github/workflows/{workflow}.yml", "preflight")
+            (f".forgejo/workflows/{workflow}.yml", "preflight")
             for workflow in ("ci", "effort-ci", "main-fast-lane")
         }
-        shard = workflow_job_blocks(".github/workflows/rust-units.yml")["shard"]
+        shard = workflow_job_blocks(".forgejo/workflows/rust-units.yml")["shard"]
         expected = re.search(
             r"(?m)^    container:\n      image: (.+)\n      options: (.+)\n"
             r"      credentials:\n        username: noirr\n"
@@ -5544,24 +5631,24 @@ assert.equal(context.ACT_TIMER, null);
             # Their subject is the runner host's Docker daemon (manifest
             # push, registry copy, buildx inspect); a job container is given
             # no daemon socket.
-            (".github/workflows/media-runtime.yml", "index"),
+            (".forgejo/workflows/media-runtime.yml", "index"),
             (".github/workflows/media-runtime-public.yml", "copy"),
-            (".github/workflows/publish-release.yml", "resolve"),
+            (".forgejo/workflows/publish-release.yml", "resolve"),
             # Runs the image `ci-image.yml` has just published, before any
             # lane pins it, with the same options, credential and shell.
-            (".github/workflows/ci-image.yml", "probe"),
+            (".forgejo/workflows/ci-image.yml", "probe"),
             # `cargo audit`: the image carries no cargo-audit.
-            (".github/workflows/rust-audit.yml", "workspace"),
-            (".github/workflows/rust-audit.yml", "fuzz"),
-            (".github/workflows/rust-audit.yml", "scheduled"),
+            (".forgejo/workflows/rust-audit.yml", "workspace"),
+            (".forgejo/workflows/rust-audit.yml", "fuzz"),
+            (".forgejo/workflows/rust-audit.yml", "scheduled"),
             # Asserts the distribution FFmpeg 8 of ubuntu:26.04, in that
             # container; the image carries the Jellyfin build instead.
-            (".github/workflows/validation-nightly.yml", "ffmpeg8-pacing"),
+            (".forgejo/workflows/validation-nightly.yml", "ffmpeg8-pacing"),
         }
 
         def label_sets(where: str, block: str) -> list[tuple[str, ...]]:
             """Every label set the job can select; an unreadable selector fails."""
-            if re.search(r"(?m)^    uses: \./\.github/workflows/[a-z0-9-]+\.yml$", block):
+            if re.search(r"(?m)^    uses: \./\.(?:forgejo|github)/workflows/[a-z0-9-]+\.yml$", block):
                 return []  # a call; the called workflow's own jobs are read
             values = re.findall(r"(?m)^    runs-on: (.+)$", block)
             self.assertEqual(1, len(values), f"{where}: no single-line runs-on")
@@ -5583,7 +5670,7 @@ assert.equal(context.ACT_TIMER, null);
         seen = set()
         inside = set()
         digests = set()
-        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
+        for path in all_workflow_paths():
             relative = path.relative_to(ROOT).as_posix()
             digests.update(re.findall(r"/noirr/plurx-ci@sha256:[0-9a-f]{64}", read(relative)))
             for name, block in workflow_job_blocks(relative).items():
@@ -5626,9 +5713,9 @@ assert.equal(context.ACT_TIMER, null);
         self.assertEqual(outside, seen, "a row names a job that is no longer on the general lane")
         self.assertEqual(1, len(digests), "the workflows pin more than one plurx-ci digest")
         for job in ("paperwork", "scope", "preflight", "web_compile", "promotion_gate"):
-            self.assertIn((".github/workflows/main-fast-lane.yml", job), inside)
+            self.assertIn((".forgejo/workflows/main-fast-lane.yml", job), inside)
         for job in ("select", "shard", "verdict", "gate"):
-            self.assertIn((".github/workflows/rust-units.yml", job), inside)
+            self.assertIn((".forgejo/workflows/rust-units.yml", job), inside)
 
         # The image has one definition and one publication path: the `ci`
         # stage, built and pushed by ci-image.yml, which then runs both
@@ -5665,7 +5752,7 @@ assert.equal(context.ACT_TIMER, null);
         # Each preflight refuses an image that lacks the 3.12 interpreter or a
         # toolchain command before it runs a suite, so a stale digest fails
         # instead of skipping its way to green.
-        for relative in (".github/workflows/ci.yml", ".github/workflows/effort-ci.yml", ".github/workflows/main-fast-lane.yml"):
+        for relative in (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml", ".forgejo/workflows/main-fast-lane.yml"):
             job = workflow_job_blocks(relative)["preflight"]
             self.assertIn("      - name: Check the ci image toolchain\n        run: bash scripts/ci-toolchain-check\n", job, relative)
             self.assertIn("          fetch-depth: 0\n      - name: Check the ci image toolchain\n", job, relative)
@@ -5676,9 +5763,9 @@ assert.equal(context.ACT_TIMER, null);
             dockerfile,
             r"(?m)^FROM docker:[0-9.]+-cli@sha256:[0-9a-f]{64} AS ci-docker-cli$",
         )
-        workflow = read(".github/workflows/ci-image.yml")
+        workflow = read(".forgejo/workflows/ci-image.yml")
         self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:\n\n")
-        image_jobs = workflow_job_blocks(".github/workflows/ci-image.yml")
+        image_jobs = workflow_job_blocks(".forgejo/workflows/ci-image.yml")
         publish = image_jobs["publish"]
         self.assertIn("--target ci", publish)
         self.assertIn('--build-arg "PLURX_CI_SOURCE_SHA=$GITHUB_SHA"', publish)
@@ -5744,9 +5831,9 @@ assert.equal(context.ACT_TIMER, null);
         # What the retained digest lacks is supplied the way ci.yml's own
         # image jobs supply it, before the first compile.
         for relative, name, desktop in (
-            (".github/workflows/lint.yml", "lint", True),
-            (".github/workflows/fix-evidence.yml", "revert-proof", True),
-            (".github/workflows/validation-nightly.yml", "parser-fuzz", False),
+            (".forgejo/workflows/lint.yml", "lint", True),
+            (".forgejo/workflows/fix-evidence.yml", "revert-proof", True),
+            (".forgejo/workflows/validation-nightly.yml", "parser-fuzz", False),
         ):
             block = workflow_job_blocks(relative)[name]
             dependency = "      - uses: ./.github/actions/rust-native-deps\n"
@@ -5761,7 +5848,7 @@ assert.equal(context.ACT_TIMER, null);
         script = ROOT / "scripts/ci-runner-mode"
 
         self.assertFalse(script.exists())
-        for path in (ROOT / ".github/workflows").glob("*.yml"):
+        for path in all_workflow_paths("*.yml"):
             workflow = path.read_text(encoding="utf-8")
             self.assertNotIn("CI_RUNNER_MODE", workflow)
             if path.relative_to(ROOT).as_posix() in GITHUB_ONLY_WORKFLOWS:
@@ -5769,7 +5856,7 @@ assert.equal(context.ACT_TIMER, null);
             self.assertNotRegex(workflow, r"(?m)^ +runs-on: (?:ubuntu|macos)-")
 
     def test_utility_compile_runs_tokenless_with_verified_durable_scratch(self):
-        job = raw_job_blocks(".github/workflows/compile.yml")["compile"]
+        job = raw_job_blocks(".forgejo/workflows/compile.yml")["compile"]
         step = workflow_step_blocks(job)["Run the command"]
         commands = workflow_step_literal(step, "run")
 
@@ -5786,25 +5873,19 @@ assert.equal(context.ACT_TIMER, null);
         )
 
     def test_every_forgejo_job_is_skipped_on_the_public_github_mirror(self):
-        # The mirror is a verbatim push of every ref, so each file here also
-        # exists on github.com, where a workflow file can be edited by anyone
-        # whose pull request a maintainer approves. A guard inside a file is
-        # therefore only defence in depth: the boundary is that no self-hosted
-        # runner is registered to the mirror, which no test here can see. What
-        # this does hold is that a newly added or renamed Forgejo workflow does
-        # not arrive on GitHub already willing to start a job. Every job of
-        # every workflow that is not GitHub-only carries the exact negative
-        # gate in its own job-level `if`, and none can start from
-        # pull_request_target.
+        github = ROOT / mirror_guard.LEGACY_PREFIX
+        self.assertEqual({path.name for path in github.glob("*.y*ml")}, mirror_guard.GITHUB_RUN)
+        # Each Forgejo job also carries its original server guard, including on
+        # historical branches whose workflow directory has yet to move.
         gate = "github.server_url != 'https://github.com'"
         checked = 0
         repository_gated = {
-            ".github/workflows/compile.yml",
-            ".github/workflows/uncapped-lane.yml",
-            ".github/workflows/validation-marker-units.yml",
+            ".forgejo/workflows/compile.yml",
+            ".forgejo/workflows/uncapped-lane.yml",
+            ".forgejo/workflows/validation-marker-units.yml",
         }
         for path in sorted(
-            p for pattern in ("*.yml", "*.yaml") for p in (ROOT / ".github/workflows").glob(pattern)
+            p for pattern in ("*.yml", "*.yaml") for p in all_workflow_paths(pattern)
         ):
             relative = path.relative_to(ROOT).as_posix()
             if relative in GITHUB_ONLY_WORKFLOWS or relative == ".github/workflows/media-runtime-public.yml":
@@ -5837,8 +5918,22 @@ assert.equal(context.ACT_TIMER, null);
                     checked += 1
         self.assertGreater(checked, 80)
 
+    def test_local_reusable_workflows_resolve_on_the_callers_forge(self):
+        calls = {prefix: 0 for prefix in mirror_guard.PREFIXES}
+        for path in all_workflow_paths():
+            relative = path.relative_to(ROOT).as_posix()
+            prefix = path.parent.relative_to(ROOT).as_posix() + "/"
+            for job, block in raw_job_blocks(relative).items():
+                for target in re.findall(r"(?m)^    uses: [\"']?\./([^\s\"']+)", block):
+                    self.assertTrue(target.startswith(prefix), f"{relative}:{job} calls {target}")
+                    self.assertEqual((ROOT / target).parent, path.parent)
+                    self.assertTrue((ROOT / target).is_file(), target)
+                    calls[prefix] += 1
+        for prefix, count in calls.items():
+            self.assertGreater(count, 0, f"no reusable workflow calls found under {prefix}")
+
     def test_github_only_workflows_never_reach_the_fleet(self):
-        # Forgejo runs every file in .github/workflows, and the GitHub mirror
+        # Older Forgejo refs read .github/workflows, and the GitHub mirror
         # is public. A GitHub-only workflow is safe on both sides only while
         # (1) every job's whole condition is the github.com gate, which Forgejo
         # evaluates on the server and skips without a runner, (2) nothing in
@@ -5998,13 +6093,13 @@ assert.equal(context.ACT_TIMER, null);
         workflow_paths = sorted(
             path.relative_to(ROOT).as_posix()
             for pattern in ("*.yml", "*.yaml")
-            for path in (ROOT / ".github/workflows").glob(pattern)
+            for path in all_workflow_paths(pattern)
         )
         # Discover workflows rather than maintaining an allowlist: a newly
         # added workflow must not be able to reintroduce a direct ffmpeg install
         # merely because this test predates it. Keep one formerly unlisted file
         # explicit as regression evidence for that failure mode.
-        self.assertIn(".github/workflows/fix-evidence.yml", workflow_paths)
+        self.assertIn(".forgejo/workflows/fix-evidence.yml", workflow_paths)
 
         majors = set()
         for path in workflow_paths:
@@ -6045,8 +6140,8 @@ assert.equal(context.ACT_TIMER, null);
 
     def test_desktop_libraries_are_build_dependencies_not_server_runtime(self):
         self.assertIn("libgtk-4-dev libdbus-1-dev", read("Dockerfile.rust-gate"))
-        for path in (".github/workflows/ci.yml", ".github/workflows/effort-ci.yml",
-                     ".github/workflows/main-fast-lane.yml"):
+        for path in (".forgejo/workflows/ci.yml", ".forgejo/workflows/effort-ci.yml",
+                     ".forgejo/workflows/main-fast-lane.yml"):
             with self.subTest(workflow=path):
                 job = workflow_job_blocks(path)["rust_compile"]
                 steps = workflow_step_blocks(job)
@@ -6062,7 +6157,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertNotIn("libgtk-4-dev", dockerfile.split("FROM runtime-assets AS ci", 1)[0])
         self.assertNotIn("libgtk-4-dev", dockerfile.split("FROM runtime-assets AS runtime", 1)[1])
         self.assertIn("cargo build --locked --release -p plurxd", dockerfile)
-        unit = workflow_job_blocks(".github/workflows/ci.yml")["check"]
+        unit = workflow_job_blocks(".forgejo/workflows/ci.yml")["check"]
         self.assertIn('desktop: "true"', unit)
         self.assertLess(unit.index("uses: ./.github/actions/rust-native-deps"),
                         unit.index("run: make ci-rust-gate"))
@@ -6075,7 +6170,7 @@ assert.equal(context.ACT_TIMER, null);
             "FROM runtime-assets AS runtime", 1
         )[0]
         self.assertIn("libssl-dev", ci_stage)
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         checked = set()
         for name, block in jobs.items():
             if "/noirr/plurx-ci@sha256:" not in block:
@@ -6113,7 +6208,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn("PLURX_FFMPEG=/usr/lib/jellyfin-ffmpeg/ffmpeg", dockerfile)
         self.assertIn("/usr/local/bin/ffmpeg", dockerfile)
 
-        jobs = workflow_job_blocks(".github/workflows/ci.yml")
+        jobs = workflow_job_blocks(".forgejo/workflows/ci.yml")
         image = None
         self.assertNotIn("coverage", jobs)
         for name in ("check", "cluster_daemon", "web_layout", "vod_web"):
@@ -6151,7 +6246,7 @@ assert.equal(context.ACT_TIMER, null);
                 )
                 self.assertNotIn("secrets.LOCAL_REGISTRY_TOKEN", block.split("    steps:", 1)[0])
 
-        fast = workflow_job_blocks(".github/workflows/main-fast-lane.yml")[
+        fast = workflow_job_blocks(".forgejo/workflows/main-fast-lane.yml")[
             "rust_compile"
         ]
         self.assertIn("/noirr/plurx-rust-gate@sha256:", fast)
@@ -6209,7 +6304,7 @@ assert.equal(context.ACT_TIMER, null);
         self.assertIn('curl -fsS --max-time 2 "$base/readyz"', smoke)
         self.assertIn("wait_ready 'on startup'", smoke)
         self.assertIn("wait_ready 'after stop/start'", smoke)
-        package = workflow_job_blocks(".github/workflows/ci.yml")["package_smoke"]
+        package = workflow_job_blocks(".forgejo/workflows/ci.yml")["package_smoke"]
         matrix = package.split("          - arch:", 2)
         self.assertIn("ready_timeout_seconds: 60", matrix[1])
         self.assertIn("ready_timeout_seconds: 120", matrix[2])
@@ -6257,7 +6352,7 @@ assert.equal(context.ACT_TIMER, null);
         target = makefile.split("container-smoke: docker", 1)[1].split("\n\n", 1)[0]
         self.assertIn("@scripts/container-smoke plurx/plurxd:latest", target)
         self.assertIn("@scripts/container-restore-smoke plurx/plurxd:latest", target)
-        workflow = read(".github/workflows/ci.yml")
+        workflow = read(".forgejo/workflows/ci.yml")
         package = workflow.split("  package_smoke:", 1)[1].split("\n  publish:", 1)[0]
         self.assertLess(
             package.index('scripts/container-smoke "$IMAGE"'),

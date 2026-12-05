@@ -109,6 +109,20 @@ mod operations {
         ) -> Result<IssuedJoinToken, MembershipError> {
             self.cluster.membership.issue_learner_token(ttl).await
         }
+        /// Issued, unused join tokens for the Settings access-token list.
+        pub(crate) async fn outstanding_join_tokens(
+            &self,
+        ) -> Result<Vec<plurx_core::cluster::membership::OutstandingJoinToken>, MembershipError>
+        {
+            self.cluster.membership.outstanding_join_tokens().await
+        }
+        /// Withdraw one issued, unused join token by fingerprint.
+        pub(crate) async fn revoke_join_token(
+            &self,
+            fingerprint: &str,
+        ) -> Result<bool, MembershipError> {
+            self.cluster.membership.revoke_join_token(fingerprint).await
+        }
         pub(crate) async fn enable_learner_protocol(
             &self,
         ) -> Result<ProtocolChange, MembershipError> {
@@ -952,6 +966,18 @@ impl Cluster {
         &self,
     ) -> Result<plurx_core::cluster::membership::MembershipStatus, MembershipError> {
         self.access.administrative().topology().await
+    }
+    /// The node the roster currently names as Raft leader, for display.
+    /// `None` when unclustered, when the roster cannot be read, or during an
+    /// election. Never an authority: nothing may be decided from it.
+    pub(crate) async fn leader_node_id(&self) -> Option<String> {
+        self.membership_status()
+            .await
+            .ok()?
+            .nodes
+            .into_iter()
+            .find(|node| node.is_leader)
+            .map(|node| node.node_id)
     }
     pub(crate) async fn replication_status(
         &self,
@@ -2003,6 +2029,7 @@ pub(crate) mod calls {
     #[derive(Debug)]
     pub(crate) struct PeerResponse {
         pub(crate) dv_processing_header: Option<String>,
+        pub(crate) hdr10plus_header: Option<String>,
         pub(crate) processing_skip_header: Option<String>,
         pub(crate) enhancement_status_header: Option<String>,
         pub(crate) status: reqwest::StatusCode,
@@ -2880,6 +2907,12 @@ pub(crate) mod calls {
             .filter(|value| value.as_bytes().len() <= 4096)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let hdr10plus_header = response
+            .headers()
+            .get(crate::media_sessions::REMOTE_START_HDR10PLUS_HEADER)
+            .filter(|value| value.as_bytes().len() <= 64)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         let processing_skip_header = response
             .headers()
             .get("x-plurx-processing-skip")
@@ -2914,6 +2947,7 @@ pub(crate) mod calls {
         }
         Ok(PeerResponse {
             dv_processing_header,
+            hdr10plus_header,
             processing_skip_header,
             enhancement_status_header,
             status,

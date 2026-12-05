@@ -2,7 +2,7 @@
 
 > **Workflow correction, 2026-09-10, amended 2026-09-13:** Main-bound pull
 > requests use only
-> [main-fast-lane.yml](../.github/workflows/main-fast-lane.yml): open as draft,
+> [main-fast-lane.yml](../.forgejo/workflows/main-fast-lane.yml): open as draft,
 > obtain exactly one adversarial review, address it, then mark ready. Marking
 > ready starts the lane; returning the PR to draft cancels it; draft PRs
 > allocate no jobs. The `fast-lane` label is gone — it was an opt-in on top of
@@ -27,7 +27,7 @@
 > main-bound fast Rust job compiles every target and runs workspace and
 > vendored Hiqlite Clippy on the pinned FFmpeg 6 runner surface. The full
 > Rust unit and SQLite suites run in manually dispatched
-> [ci.yml](../.github/workflows/ci.yml), outside the blocking PR lane.
+> [ci.yml](../.forgejo/workflows/ci.yml), outside the blocking PR lane.
 > Run the smallest focused regression locally before pushing and record its
 > command in the PR, with each `Regression-Test:` anchor on its own line.
 > Preflight validates those anchors in the merge candidate; it does not
@@ -54,10 +54,10 @@
 
 > **Coverage amendment, 2026-11-30:** An authenticated full promotion can
 > enroll Rust coverage with the `measure_coverage` input in
-> [ci.yml](../.github/workflows/ci.yml). The coverage job supplies that run's
+> [ci.yml](../.forgejo/workflows/ci.yml). The coverage job supplies that run's
 > workspace unit and VOD restart results. Only the contributing Store,
 > lineage and daemon test invocations also collect profiles. After landing,
-> [coverage.yml](../.github/workflows/coverage.yml)
+> [coverage.yml](../.forgejo/workflows/coverage.yml)
 > publishes a matching complete artifact to the existing Forgejo badge branch.
 > See [the repair ledger](ci/UNIT-COVERAGE-REPAIR.md) for the test scope.
 >
@@ -65,7 +65,7 @@
 > `measure_coverage=true` and `coverage_main_sha` to its exact commit.
 > This uses the complete instrumented Rust report as the release evidence
 > for that run's workspace tests. The ordinary partition runs stay off.
-> After it succeeds, dispatch [coverage.yml](../.github/workflows/coverage.yml)
+> After it succeeds, dispatch [coverage.yml](../.forgejo/workflows/coverage.yml)
 > on `main` with that run's Forgejo API ID as `main_run_id`. This publishes
 > the landed commit's coverage with a `main` label and its short commit ID.
 > Eligible PR coverage takes precedence for the same commit.
@@ -137,7 +137,7 @@ gh pr create --base effort/<project>    # task branches target the effort
 git commit                              # lint/syntax hook; no tests or effort compile
 ```
 
-The [`effort-ci.yml`](../.github/workflows/effort-ci.yml) gate runs only:
+The [`effort-ci.yml`](../.forgejo/workflows/effort-ci.yml) gate runs only:
 
 | Surface | Blocking evidence | Deliberately deferred |
 |---|---|---|
@@ -324,7 +324,7 @@ When the project is complete:
    work.
 3. **Open `effort/<project>` into `main`, then dispatch qualification manually.**
    Full CI is manual or release-tag-only; opening the PR does not allocate its
-   runtime sweep. Dispatch [ci.yml](../.github/workflows/ci.yml) on the frozen
+   runtime sweep. Dispatch [ci.yml](../.forgejo/workflows/ci.yml) on the frozen
    promotion head branch with `promotion_pr`, `promotion_head_sha` and
    `promotion_base_sha` naming that open same-repository PR and both exact tips.
    Authenticated API metadata must agree with the dispatched checkout, and

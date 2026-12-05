@@ -23,10 +23,10 @@ from unittest import mock
 from test_contracts import workflow_job_blocks, workflow_step_blocks, workflow_step_scalar
 
 ROOT = Path(__file__).resolve().parents[2]
-LANE = ROOT / ".github" / "workflows" / "main-fast-lane.yml"
-CI = ROOT / ".github" / "workflows" / "ci.yml"
-EFFORT = ROOT / ".github" / "workflows" / "effort-ci.yml"
-PAPERWORK_PR = ROOT / ".github" / "workflows" / "paperwork.yml"
+LANE = ROOT / ".forgejo" / "workflows" / "main-fast-lane.yml"
+CI = ROOT / ".forgejo" / "workflows" / "ci.yml"
+EFFORT = ROOT / ".forgejo" / "workflows" / "effort-ci.yml"
+PAPERWORK_PR = ROOT / ".forgejo" / "workflows" / "paperwork.yml"
 # Fixture documents, spelled so the repository-wide docs/ reference sweep
 # (test_docs_index) does not read them as links to real documents.
 FIXTURE_DOCS = "docs" + "/ci"
@@ -160,7 +160,7 @@ class PullRequestEventTests(unittest.TestCase):
                 self.assertEqual(pr_event.body(), "explicit")
 
     def test_no_workflow_passes_the_description_through_the_environment(self):
-        for path in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+        for path in sorted((ROOT / ".forgejo" / "workflows").glob("*.yml")):
             with self.subTest(workflow=path.name):
                 self.assertNotIn("github.event.pull_request.body", path.read_text(encoding="utf-8"))
 

@@ -70,23 +70,23 @@ pub(crate) const OFFLINE_AUDIO_RECIPE_COLUMN: &str =
     "ALTER TABLE offline_packages ADD COLUMN audio_recipe TEXT;";
 pub(crate) const OFFLINE_AUDIO_RECIPE_SCHEMA: i64 = 92;
 pub(crate) const OFFLINE_STORED_SUBTITLE_SCHEMA: i64 = 149;
-/// The Plex session player key (v156); an older source has none, which the
+/// The Plex session player key (v157); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 156;
+pub(crate) const PLEX_PLAYER_KEY_SCHEMA: i64 = 157;
 const _: () = assert!(migration_is(
     PLEX_PLAYER_KEY_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
 ));
-/// The Plex session predecessor (v157); an older source has none, which the
+/// The Plex session predecessor (v158); an older source has none, which the
 /// Hiqlite import projects as NULL.
-pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 157;
+pub(crate) const PLEX_PREDECESSOR_SCHEMA: i64 = 158;
 const _: () = assert!(migration_is(
     PLEX_PREDECESSOR_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
 ));
-/// The Plex session's playing account uuid (v158); an older source has
+/// The Plex session's playing account uuid (v159); an older source has
 /// none, which the Hiqlite import projects as NULL.
-pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 158;
+pub(crate) const PLEX_ACCOUNT_UUID_SCHEMA: i64 = 159;
 const _: () = assert!(migration_is(
     PLEX_ACCOUNT_UUID_SCHEMA,
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
@@ -1430,19 +1430,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "-- The checked legacy settings bridge is installed by apply_migration_step.",
     // v151: a viewer's Prepare request on the title's demand row.
     super::dv_title_jobs::MIGRATION_V4,
-    // v152: linked Plex accounts (Plex source connector).
+    // v152: personal access tokens and API-key end dates.
+    super::access_tokens::SCHEMA,
+    // v153: linked Plex accounts (Plex source connector).
     super::plex_accounts::PLEX_ACCOUNTS_SCHEMA,
-    // v153: Plex imports beside their sharing_imports rows.
+    // v154: Plex imports beside their sharing_imports rows.
     super::plex_accounts::SHARING_PLEX_IMPORTS_SCHEMA,
-    // v154: Plex playback sessions.
+    // v155: Plex playback sessions.
     super::plex_accounts::SHARING_PLEX_SESSIONS_SCHEMA,
-    // v155: each Plex server's durable catalogue epoch.
+    // v156: each Plex server's durable catalogue epoch.
     super::plex_accounts::PLEX_SERVER_EPOCHS_SCHEMA,
-    // v156: the viewer's player on each Plex session row.
+    // v157: the viewer's player on each Plex session row.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PLAYER_KEY,
-    // v157: the predecessor a make-before-break Plex successor names.
+    // v158: the predecessor a make-before-break Plex successor names.
     super::plex_accounts::SHARING_PLEX_SESSIONS_PREDECESSOR,
-    // v158: the Plex account a session plays as, under a user's own link.
+    // v159: the Plex account a session plays as, under a user's own link.
     super::plex_accounts::SHARING_PLEX_SESSIONS_ACCOUNT_UUID,
 ];
 
@@ -2123,6 +2125,7 @@ impl SqliteStore {
         super::subtitle_text_translation_schema::verify_sqlite(conn)?;
         super::shared_caption_schema::verify_sqlite(conn)?;
         super::playback_handoffs::verify_sqlite(conn)?;
+        super::access_tokens::verify_sqlite(conn)?;
         super::delegation::verify_sqlite(conn)?;
         super::scan_request_v2::verify_sqlite(conn)?;
         super::dv_refit_jobs::verify_sqlite(conn)?;

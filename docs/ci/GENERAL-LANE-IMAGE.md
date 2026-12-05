@@ -1,7 +1,7 @@
 # The general lane's image
 
 **Status:** built · Added 2026-11-14 · Owner: `Dockerfile` (stage `ci`),
-`.github/workflows/ci-image.yml`, `scripts/ci-image-probe`,
+`.forgejo/workflows/ci-image.yml`, `scripts/ci-image-probe`,
 `tests/ci-image-skips.toml`, every workflow job on
 `[self-hosted, Linux, X64, lab, general]`, `tests/operations/test_contracts.py`
 
@@ -100,7 +100,7 @@ does not even import on its Python.
 ## Publishing a new digest
 
 The `ci` stage is the image's only definition and
-`.github/workflows/ci-image.yml` its only publication path. Dispatch it on the
+`.forgejo/workflows/ci-image.yml` its only publication path. Dispatch it on the
 branch that changed the stage:
 
 1. **`publish the ci image`** (a high-CPU general runner, on the host) logs in

@@ -13,8 +13,9 @@
 //! [`crate::transcode::TranscodeManager::prepare_processed_upgrade`]. A
 //! verified first window is staged as an M6 prepared successor
 //! ([`super::preparation::stage_prepared_successor_as`]) and the control
-//! exchange offers it like any other. Every refusal leaves the ordinary
-//! session exactly as it was: nothing here touches it.
+//! exchange offers it like any other. Compatible rolling split sessions can
+//! splice their picture at the verified transition and keep the audio.
+//! Every refusal leaves the ordinary session playing.
 //!
 //! Cancellation: a release of the session ([`cancel_for_session`]), a newer
 //! session for the playback ([`cancel_for_playback`], from
@@ -39,6 +40,23 @@ const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 /// Bounds the registry against a node that starts many sessions no client
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_picture_splice_admitted(
+    presentation: crate::transcode::Presentation,
+    transport: Option<&str>,
+    caps: Option<&plurx_core::playback::DeviceCaps>,
+) -> bool {
+    presentation == crate::transcode::Presentation::Vod
+        && transport == Some("mpv")
+        && caps.is_some_and(|caps| {
+            caps.plays_split_av()
+                && caps
+                    .hls_hevc_sample_entries
+                    .as_ref()
+                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+        })
+}
 
 /// The signed START body for a worker that advertises owner-side upgrades.
 /// The extra context is dispatch-only and never becomes a durable route recipe.
@@ -943,7 +961,7 @@ async fn run_upgrade(
         intent,
         run,
         pending,
-        |request, recovery| async move {
+        |request, recovery, hdr10_pictures_only| async move {
             state
                 .transcode
                 .prepare_processed_upgrade(
@@ -951,6 +969,7 @@ async fn run_upgrade(
                     &request,
                     &recovery,
                     intent.hdr10_intent,
+                    hdr10_pictures_only,
                 )
                 .await
         },
@@ -1125,7 +1144,7 @@ pub(in crate::http) async fn run_upgrade_with<F, Fut>(
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
-    run_trial: F,
+    mut run_trial: F,
 ) -> &'static str
 where
     F: FnMut(crate::transcode::SessionRequest, crate::transcode::SessionRecoveryIdentity) -> Fut,
@@ -1136,7 +1155,7 @@ where
         intent,
         run,
         None,
-        run_trial,
+        |request, recovery, _| run_trial(request, recovery),
         |incarnation, needed| async move {
             state
                 .transcode
@@ -1154,7 +1173,7 @@ pub(in crate::http) async fn run_upgrade_with_incumbent<F, Fut, C, CFut>(
     state: &AppState,
     intent: &UpgradeIntent,
     run: &UpgradeRun,
-    run_trial: F,
+    mut run_trial: F,
     claim_incumbent: C,
 ) -> &'static str
 where
@@ -1163,7 +1182,15 @@ where
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
 {
-    run_upgrade_with_claim(state, intent, run, None, run_trial, claim_incumbent).await
+    run_upgrade_with_claim(
+        state,
+        intent,
+        run,
+        None,
+        |request, recovery, _| run_trial(request, recovery),
+        claim_incumbent,
+    )
+    .await
 }
 
 async fn run_upgrade_with_claim<F, Fut, C, CFut>(
@@ -1175,7 +1202,11 @@ async fn run_upgrade_with_claim<F, Fut, C, CFut>(
     claim_incumbent: C,
 ) -> &'static str
 where
-    F: FnMut(crate::transcode::SessionRequest, crate::transcode::SessionRecoveryIdentity) -> Fut,
+    F: FnMut(
+        crate::transcode::SessionRequest,
+        crate::transcode::SessionRecoveryIdentity,
+        bool,
+    ) -> Fut,
     Fut: std::future::Future<Output = TrialOutcome>,
     C: FnOnce(String, crate::admission::TranscodeResourceEstimate) -> CFut,
     CFut: std::future::Future<Output = Option<crate::vodserve::IncumbentPermitClaim>>,
@@ -1276,6 +1307,47 @@ where
         .transcode
         .native_split_owns_fel(&intent.session_id)
         .await;
+    #[cfg(target_os = "linux")]
+    let linux_player = platform == Some(crate::playback_control::ClientPlatform::Linux);
+    #[cfg(target_os = "linux")]
+    let linux_vod = linux_player
+        && linux_picture_splice_admitted(
+            intent.request.presentation,
+            intent.request.transport.as_deref(),
+            intent
+                .request
+                .processed_upgrade_ask()
+                .as_ref()
+                .and_then(|ask| ask.canonical_caps.as_ref()),
+        );
+    #[cfg(target_os = "linux")]
+    let hdr10_pictures_only = (android_vod || linux_vod)
+        && state
+            .transcode
+            .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
+            .await;
+    #[cfg(not(target_os = "linux"))]
+    let hdr10_pictures_only = false;
+    #[cfg(target_os = "linux")]
+    if linux_player && !native_split && !hdr10_pictures_only {
+        // The native Linux client plays with one mpv. Keep the already
+        // presented stream unless its compatible split video can be spliced.
+        run.skipped("the Linux player has no compatible rolling HDR10 picture split");
+        return "not_applicable";
+    }
+    #[cfg(target_os = "linux")]
+    if hdr10_pictures_only
+        && !state
+            .transcode
+            .rolling_split_has_picture_anchor(&intent.session_id)
+            .await
+    {
+        // The advertised split still has valid media. Replacing it with a
+        // full muxed successor would restart the running soundtrack.
+        run.skipped("the current HDR10 split has no verified source picture anchor");
+        return "not_applicable";
+    }
+    let native_split = native_split || hdr10_pictures_only;
     let ids = super::preparation::StagedSuccessorIds::mint();
     let recovery = crate::transcode::SessionRecoveryIdentity {
         principal: route.principal.clone(),
@@ -1321,7 +1393,7 @@ where
     let trial = tokio::select! {
         () = superseded.cancelled() => return "cancelled",
         trial = crate::vodencode::PROCESSED_TRIAL_ADMISSION
-            .scope(Arc::clone(&admission), run_trial(trial_request, recovery.clone())) => trial,
+            .scope(Arc::clone(&admission), run_trial(trial_request, recovery.clone(), hdr10_pictures_only)) => trial,
     };
     // Refused for capacity this viewer's own incumbent holds: claim that
     // permit through the predecessor-yield handoff, and only once it is in
@@ -1351,7 +1423,7 @@ where
                         );
                         let mut retry = intent.request.clone();
                         retry.start_seconds = verified_ms as f64 / 1_000.0;
-                        let trial = run_trial(retry, recovery.clone());
+                        let trial = run_trial(retry, recovery.clone(), hdr10_pictures_only);
                         #[cfg(any(target_os = "linux", test))]
                         let trial = crate::vodencode::PROCESSED_TRIAL_ADMISSION.scope(
                             Arc::new(crate::vodencode::ProcessedTrialAdmission::with_claim(
@@ -1810,6 +1882,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     request.kind = crate::transcode::SessionKind::Transcode { height };
     request.hdr10 = true;
     request.dv_processing_destination = Some(DvDestination::Profile81);
+    request.hdr10plus_known_peak = false;
     request.dv_refit_digest = None;
     request.audio_index = query.audio_index;
     request.audio_offset_ms = query.audio_offset_ms;
@@ -1821,6 +1894,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     request.control_sequence = None;
     request.quality_catalog = None;
     request.candidate_context = None;
+    request.transport = super::preparation::prepared_transport(&request, source);
     let catalog = crate::media_sessions::CandidateCatalogContext {
         caps: query.caps.clone(),
         candidate: requested.clone(),

@@ -48,29 +48,450 @@ const QUEUE = [];
 function test(name, run) { QUEUE.push({ name, run }); }
 const TEST_FILTER = process.env.SETTINGS_TEST_FILTER;
 
-test("Cinema generates a named token with only the selected permissions and clears its secret on Done", async () => {
-  const requests=[], input={focus(){},select(){}}, first={focus(){}};
-  const result={hidden:true,querySelector:()=>input};
-  const button={disabled:false}, status={};
-  const form={isConnected:true,parentElement:{querySelector:()=>result},reset(){},
-    querySelector:selector=>selector==="input"?first:selector.startsWith("button")?button:status};
-  result.parentElement={querySelector:()=>form};
-  const scopes=[];
-  class Data {get(){return "  Curator  ";} getAll(){return [...scopes];}}
-  const {generateApiToken,dismissApiToken}=new Function("api","FormData",
-    shippedSource("generateApiToken")+shippedSource("dismissApiToken")+";return {generateApiToken,dismissApiToken};")(
-    async (path,options)=>{requests.push([path,options]);return {key_secret:"test-secret"};},Data);
-  await generateApiToken(form);
-  assert.match(status.textContent,/permission/);
-  assert.equal(requests.length,0);
-  scopes.push("playback:read");
-  await generateApiToken(form);
-  assert.deepEqual(requests,[["/keys",{method:"POST",body:{name:"Curator",scopes:["playback:read"]}}]]);
-  assert.equal(result.hidden,false);
-  assert.equal(input.value,"test-secret");
-  dismissApiToken({closest:()=>result});
-  assert.equal(input.value,"");
-  assert.equal(form.hidden,false);
+// Settings › Integrations › Access tokens. The card's whole source runs
+// against a two-slot stand-in for its mount and a recording `api`, so every
+// assertion is about what the shipped renderer and handlers do.
+const TOK_NOW = Math.floor(Date.now() / 1000), TOK_DAY = 86400;
+function tokenOverview(overrides = {}) {
+  return {
+    now: TOK_NOW, current: "51ce09aa",
+    personal_access_tokens: [
+      { fingerprint: "9c41e07b", user_id: 1, username: "pjunod", is_admin: true, name: "claude-dev-session", created_at: TOK_NOW - 2 * TOK_DAY, last_used_at: TOK_NOW - 180, expires_at: TOK_NOW + 88 * TOK_DAY, expired: false },
+      { fingerprint: "1f3a88d2", user_id: 1, username: "pjunod", is_admin: true, name: "codex apple-tv QA", created_at: TOK_NOW - 4 * TOK_DAY, last_used_at: TOK_NOW - 30 * 3600, expires_at: TOK_NOW + 30 * 3600, expired: false },
+      { fingerprint: "77b0c5e1", user_id: 2, username: "qa-viewer", is_admin: false, name: "perf-report", created_at: TOK_NOW - 22 * TOK_DAY, last_used_at: TOK_NOW - 8 * TOK_DAY, expires_at: null, expired: false },
+      { fingerprint: "e2d94a10", user_id: 1, username: "pjunod", is_admin: true, name: "cluster backup cron", created_at: TOK_NOW - 60 * TOK_DAY, last_used_at: TOK_NOW - 3 * TOK_DAY, expires_at: TOK_NOW - 2 * TOK_DAY, expired: true },
+    ],
+    api_keys: [
+      { id: 7, name: "Curator", scopes: ["scan:trigger", "status:read"], created_at: TOK_NOW - 6 * TOK_DAY, last_used_at: TOK_NOW - 30, disabled: false, expires_at: null },
+      { id: 8, name: "old monarr", scopes: ["scan:trigger"], created_at: TOK_NOW - 120 * TOK_DAY, last_used_at: null, disabled: true, expires_at: null },
+    ],
+    app_connections: [{ id: "c-3", name: "Curator household requests", redirect: "https://curator.lan/api/v1/auth/cinema/callback", generation: 1, people: 4 }],
+    join_tokens: [{ fingerprint: "b83f2c66", raft_id: 5, role: "voter", created_at: (TOK_NOW - 120) * 1000, expires_at: (TOK_NOW + 480) * 1000 }],
+    sign_ins: [
+      { fingerprint: "51ce09aa", user_id: 1, username: "pjunod", is_admin: true, kind: "sign_in", device: "Safari · MacBook Air", created_at: TOK_NOW - 3 * TOK_DAY, last_seen_at: TOK_NOW, expires_at: null, ends_at: TOK_NOW + 90 * TOK_DAY, expired: false, current: true },
+      { fingerprint: "0aa4d3b9", user_id: 3, username: "sam", is_admin: false, kind: "sign_in", device: "Android TV · Hisense U7", created_at: TOK_NOW - 40 * TOK_DAY, last_seen_at: TOK_NOW - TOK_DAY - 3600, expires_at: null, ends_at: TOK_NOW + 89 * TOK_DAY, expired: false, current: false },
+      { fingerprint: "6d18f0c3", user_id: 3, username: "sam", is_admin: false, kind: "jellyfin", device: "Infuse · iPad", created_at: TOK_NOW - 30 * TOK_DAY, last_seen_at: TOK_NOW - 5 * TOK_DAY, expires_at: null, ends_at: TOK_NOW + 85 * TOK_DAY, expired: false, current: false },
+      { fingerprint: "f94b7a25", user_id: 1, username: "pjunod", is_admin: true, kind: "playback_handoff", device: null, created_at: TOK_NOW - 2400, last_seen_at: TOK_NOW - 720, expires_at: TOK_NOW + 5 * 3600 + 20 * 60, ends_at: TOK_NOW + 5 * 3600 + 20 * 60, expired: false, current: false },
+      { fingerprint: "2b6e91d0", user_id: 4, username: "kim", is_admin: false, kind: "sign_in", device: "iPhone", created_at: TOK_NOW - 150 * TOK_DAY, last_seen_at: TOK_NOW - 100 * TOK_DAY, expires_at: null, ends_at: TOK_NOW - 10 * TOK_DAY, expired: true, current: false },
+    ],
+    sign_in_idle_days: 90,
+    ...overrides,
+  };
+}
+function tokenHarness(overview = tokenOverview()) {
+  const start = SHIPPED_UI.indexOf("\nconst TOK_KINDS=");
+  const end = SHIPPED_UI.indexOf("\nasync function openSubtitleProvider(", start);
+  assert.ok(start !== -1 && end !== -1, "the Access tokens card source is where the panels are");
+  const h = { requests: [], toasts: [], copied: [], signOuts: 0, fields: {}, overview, current: true,
+    respond: (path, method) => {
+      if (path === "/access-tokens") return h.overview;
+      throw new Error(`unexpected ${method} ${path}`);
+    } };
+  const slots = { panel: { innerHTML: "" }, body: { innerHTML: "" }, open: { disabled: true } };
+  const mount = { id: "cinema-api-tokens", dataset: { state: "loading" },
+    querySelector: (selector) => ({ "[data-panel-slot]": slots.panel, "[data-tok-body]": slots.body, "[data-generate-open]": slots.open })[selector] || null };
+  const document = { getElementById: (id) => id === "cinema-api-tokens" ? (h.attached ? mount : null) : h.fields[id] || null };
+  h.attached = true; h.mount = mount; h.slots = slots;
+  const api = async (path, options = {}) => {
+    const method = options.method || "GET";
+    h.requests.push(options.body === undefined || options.body === null ? [method, path] : [method, path, options.body]);
+    return h.respond(path, method, options.body);
+  };
+  h.card = new Function("api", "document", "ME", "PAGE_RENDER_GENERATION", "settingsCurrent", "toast", "logout", "esc", "cardHead", "location", "navigator",
+    `${SHIPPED_UI.slice(start, end)}\nreturn {state:()=>ACCESS_TOKENS,accessTokensCard,accessTokensMount,tokClick,tokInput,tokChange};`)(
+    api, document, { id: 1, username: "pjunod", is_admin: true }, 1, () => h.current,
+    (text) => h.toasts.push(text), () => { h.signOuts += 1; }, esc,
+    (title, sub, tools) => `<div class="cardhead"><h2>${title}</h2><p>${sub}</p>${tools || ""}</div>`,
+    { origin: "https://cinema.example" }, { clipboard: { writeText: async (text) => { h.copied.push(text); } } });
+  h.html = () => slots.panel.innerHTML + slots.body.innerHTML;
+  h.writes = () => h.requests.filter(([method]) => method !== "GET");
+  h.field = (id, value, extra = {}) => { h.fields[id] = { id, value, focus() { this.focused = true; }, ...extra }; return h.fields[id]; };
+  // Press a button the card drew: the needle must be in the painted HTML.
+  h.press = (attr, value, { drawn = true } = {}) => {
+    const needle = value === undefined ? `data-${attr}` : `data-${attr}="${value}"`;
+    if (drawn) assert.ok(h.html().includes(needle), `the card shows no ${needle} button`);
+    const key = attr.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    const button = { dataset: { [key]: value === undefined ? "" : value }, disabled: false };
+    h.lastButton = button;
+    return h.card.tokClick({ target: { closest: () => button } });
+  };
+  h.load = async () => { await h.card.accessTokensMount(); return h; };
+  return h;
+}
+const tokRowHtml = (html, id) => {
+  const at = html.indexOf(`data-row="${id}"`);
+  assert.notEqual(at, -1, `row ${id} is listed`);
+  return html.slice(html.lastIndexOf("<tr", at), html.indexOf("</tr>", at));
+};
+
+test("Access tokens lists every kind from one read, counts each and folds sign-ins in All", async () => {
+  const h = tokenHarness();
+  const shell = h.card.accessTokensCard();
+  assert.match(shell, /<section class="card tok-card" id="cinema-api-tokens" data-state="loading"/);
+  assert.match(shell, /data-generate-open disabled>Generate token/);
+  assert.match(shell, /data-panel-slot/);
+  await h.load();
+  assert.deepEqual(h.requests, [["GET", "/access-tokens"]]);
+  assert.equal(h.mount.dataset.state, "ready");
+  assert.equal(h.slots.open.disabled, false, "Generate opens once the list is in");
+  const html = h.html();
+  for (const [kind, label, n] of [["all", "All", 13], ["access", "Personal access tokens", 4], ["key", "API keys", 2], ["app", "App connections", 1], ["join", "Node join tokens", 1], ["signin", "Sign-ins", 5]])
+    assert.ok(html.includes(`data-filter="${kind}" aria-pressed="${kind === "all"}">${label} <span>${n}</span>`), `${label} chip counts ${n}`);
+  assert.match(html, /class="tok-group tok-fold" data-kind="signin"[\s\S]*5 devices signed in across 3 accounts, including this browser\.[\s\S]*data-filter-go="signin">Show them/);
+  assert.doesNotMatch(html, /data-row="signin:/, "sign-ins stay folded to one line in All");
+  // Each kind's group, in order, with its own rows.
+  const groups = [...html.matchAll(/<tr class="tok-group[^"]*" data-kind="(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(groups, ["access", "key", "app", "join", "signin"]);
+  assert.match(tokRowHtml(html, "access:9c41e07b"), /claude-dev-session[\s\S]*pjunod · admin[\s\S]*3 min ago[\s\S]*class="muted" data-label="Expires">in 88 days[\s\S]*data-open="access:9c41e07b">Manage/);
+  assert.match(tokRowHtml(html, "access:1f3a88d2"), /class="tok-warn" data-label="Expires">tomorrow/);
+  assert.match(tokRowHtml(html, "access:77b0c5e1"), /qa-viewer · user[\s\S]*data-label="Expires">Never/);
+  const expired = tokRowHtml(html, "access:e2d94a10");
+  assert.match(expired, /class="tok-row tok-dim"/);
+  assert.match(expired, /<span class="pill warn">expired<\/span>/);
+  assert.match(expired, /data-label="Expires">Expired /);
+  assert.match(expired, /data-remove="access:e2d94a10">Remove/);
+  assert.match(tokRowHtml(html, "key:7"), /Trigger scans · Read scan status[\s\S]*just now[\s\S]*Never/);
+  const disabled = tokRowHtml(html, "key:8");
+  assert.match(disabled, /tok-dim[\s\S]*<span class="pill">disabled<\/span>[\s\S]*Not used yet[\s\S]*data-open="key:8">Manage/);
+  assert.match(tokRowHtml(html, "app:c-3"), /Curator household requests[\s\S]*4 people connected[\s\S]*Never/);
+  assert.match(tokRowHtml(html, "join:b83f2c66"), /Voter · node 5[\s\S]*Join this cluster as a voter[\s\S]*class="tok-warn" data-label="Expires">in 8 min/);
+  assert.match(html, /Sign-ins that go unused for 90 days are signed out · <a href="#\/settings\/users\/sign-ins">change in Users<\/a>/);
+  for (const label of ["Name", "Access", "Last used", "Expires"]) assert.ok(html.includes(`data-label="${label}"`), "phones stack each row by its labels");
+
+  await h.press("filter-go", "signin");
+  const signIns = h.html();
+  assert.match(signIns, /data-filter="signin" aria-pressed="true"/);
+  assert.doesNotMatch(signIns, /data-row="access:/);
+  assert.match(tokRowHtml(signIns, "signin:1:51ce09aa"), /Safari · MacBook Air[\s\S]*<span class="pill ok">this browser<\/span>[\s\S]*90 days after last use[\s\S]*data-signout>Sign out/);
+  assert.doesNotMatch(tokRowHtml(signIns, "signin:1:51ce09aa"), /data-revoke/, "this browser is signed out, never revoked from under itself");
+  assert.match(tokRowHtml(signIns, "signin:3:6d18f0c3"), /Infuse · iPad[\s\S]*<small>Jellyfin compatibility<\/small>[\s\S]*sam · user[\s\S]*data-revoke="signin:3:6d18f0c3">Revoke/);
+  assert.match(tokRowHtml(signIns, "signin:1:f94b7a25"), /Playback handoff[\s\S]*<small>Open in Player<\/small>[\s\S]*pjunod · one file[\s\S]*in 5 h 20 min/);
+  assert.match(tokRowHtml(signIns, "signin:4:2b6e91d0"), /tok-dim[\s\S]*pill warn">expired[\s\S]*Signed out · unused 90 days/);
+  await h.press("signout");
+  assert.equal(h.signOuts, 1, "Sign out is the ordinary sign-out, not a revoke");
+  assert.deepEqual(h.writes(), []);
+
+  await h.press("filter", "all");
+  h.card.tokInput({ target: { dataset: { tokSearch: "" }, value: "sam" } });
+  const found = h.html();
+  assert.doesNotMatch(found, /tok-fold/, "a search unfolds the sign-ins it matches");
+  assert.match(found, /data-row="signin:3:0aa4d3b9"/);
+  assert.doesNotMatch(found, /data-row="access:9c41e07b"/);
+  h.card.tokInput({ target: { dataset: { tokSearch: "" }, value: "b83f2c66" } });
+  assert.match(h.html(), /data-row="join:b83f2c66"/, "a fingerprint finds its token");
+  h.card.tokInput({ target: { dataset: { tokSearch: "" }, value: "zzz" } });
+  assert.match(h.html(), /Nothing matches “zzz”/);
+});
+
+test("Access tokens shows the empty state, and offers join tokens only on a cluster", async () => {
+  const empty = await tokenHarness(tokenOverview({ personal_access_tokens: [], api_keys: [], app_connections: [], join_tokens: null, sign_ins: [] })).load();
+  assert.match(empty.html(), /<div class="tok-empty"><b>No tokens yet\.<\/b><span>Generate one for a development session, a script or another application\.<\/span><\/div>/);
+  assert.doesNotMatch(empty.html(), /tok-filter|tok-table/);
+  await empty.press("generate-open", undefined, { drawn: false });
+  assert.equal(empty.slots.open.disabled, true, "Generate waits while its panel is open");
+  const pick = empty.slots.panel.innerHTML;
+  assert.match(pick, /What kind of token\?/);
+  for (const kind of ["access", "key", "app"]) assert.ok(pick.includes(`data-pick="${kind}"`));
+  assert.doesNotMatch(pick, /data-pick="join"/, "a server that is not a cluster has nothing to join");
+  assert.match(pick, /href="#\/settings\/sharing"[\s\S]*href="#\/settings\/remotes"/);
+  await empty.press("cancel");
+  assert.equal(empty.slots.panel.innerHTML, "");
+  assert.equal(empty.slots.open.disabled, false);
+
+  const one = await tokenHarness(tokenOverview({ personal_access_tokens: [], api_keys: [], app_connections: [], join_tokens: [], sign_ins: [tokenOverview().sign_ins[0]], sign_in_idle_days: null })).load();
+  assert.match(one.html(), /data-row="signin:1:51ce09aa"/, "one sign-in is listed, not folded");
+  assert.match(one.html(), /data-label="Expires">in 90 days/, "with no idle window, the end it reports");
+  assert.match(one.html(), /Sign-ins stay signed in however long they go unused/);
+  await one.press("generate-open", undefined, { drawn: false });
+  assert.match(one.slots.panel.innerHTML, /data-pick="join"/);
+});
+
+test("Access tokens generates each kind with its own request and shows the secret once", async () => {
+  const h = await tokenHarness().load();
+  const responses = {
+    "POST /me/access-tokens": { token: { fingerprint: "3f9a1c7e", user_id: 1, username: "pjunod", is_admin: true, name: "dev", created_at: TOK_NOW, last_used_at: null, expires_at: null, expired: false }, secret: "plt_secret" },
+    "POST /keys": { id: 9, name: "Home Assistant", scopes: ["playback:read"], created_at: TOK_NOW, last_used_at: null, disabled: false, expires_at: TOK_NOW + 30 * TOK_DAY, key_secret: "plx_secret" },
+    "POST /delegation/clients": { client: { id: "c-9", name: "Curator", redirect: "https://curator.lan/api/v1/auth/cinema/callback", generation: 1 }, clientSecret: "client-secret", issuer: "inst-1" },
+    "POST /cluster/learner-join-tokens": { token: "join-secret-learner", raft_id: 6, expires_at: Date.now() + 300000 },
+    "POST /cluster/join-tokens": { token: "join-secret-voter", raft_id: 7, expires_at: Date.now() + 600000 },
+  };
+  let refuse = null;
+  h.respond = (path, method) => {
+    if (path === "/access-tokens") return h.overview;
+    if (refuse) { const error = Object.assign(new Error("password incorrect"), refuse); refuse = null; throw error; }
+    const answer = responses[`${method} ${path}`];
+    if (!answer) throw new Error(`unexpected ${method} ${path}`);
+    return answer;
+  };
+  const open = async (kind) => { await h.press("generate-open", undefined, { drawn: false }); await h.press("pick", kind); };
+
+  // Personal access token: password checked inline, then the secret with its paste-ready lines.
+  await open("access");
+  const form = h.slots.panel.innerHTML;
+  assert.match(form, /<b>New personal access token<\/b>/);
+  assert.match(form, /<option value="90" selected>After 90 days<\/option>/);
+  assert.match(form, /Acts as <b>pjunod · admin<\/b> \(you\)/);
+  const error = h.field("tk-err", undefined, { textContent: "" });
+  h.field("tk-name", "  dev  "); h.field("tk-exp", "never"); const pw = h.field("tk-pw", "");
+  await h.press("generate");
+  assert.equal(error.textContent, "Enter your password to confirm.");
+  assert.deepEqual(h.writes(), []);
+  const warn = h.field("tk-never", undefined, { hidden: true }), date = h.field("tk-exp-date", "", { hidden: true });
+  h.card.tokChange({ target: h.fields["tk-exp"] });
+  assert.equal(warn.hidden, false, "Never is allowed, with its warning");
+  assert.equal(date.hidden, true);
+  pw.value = "wrong"; refuse = { status: 403, code: "password_incorrect" };
+  await h.press("generate");
+  assert.equal(error.textContent, "That password is not right.");
+  assert.equal(pw.value, "", "the wrong password is cleared");
+  assert.equal(h.signOuts, 0, "a wrong password does not sign anyone out");
+  assert.match(h.slots.panel.innerHTML, /data-panel="access"/, "the form stays open to try again");
+  pw.value = "hunter2";
+  const before = h.requests.length;
+  await h.press("generate");
+  assert.deepEqual(h.requests.slice(before), [["POST", "/me/access-tokens", { name: "dev", expires_at: null, password: "hunter2" }], ["GET", "/access-tokens"]]);
+  const secret = h.slots.panel.innerHTML;
+  assert.match(secret, /✓ Personal access token “dev” created/);
+  assert.match(secret, /Copy it now\. Cinema keeps only a fingerprint and cannot show it again\./);
+  assert.match(secret, /<span>Token<\/span><input readonly value="plt_secret"/);
+  assert.ok(secret.includes('value="export PLURX_ADMIN_TOKEN=plt_secret"'));
+  assert.ok(secret.includes("<pre>curl -H &quot;Authorization: Bearer $PLURX_ADMIN_TOKEN&quot; https://cinema.example/api/v1/me</pre>"));
+  assert.ok(secret.includes("umask 077; printf %s &quot;$PLURX_ADMIN_TOKEN&quot; &gt; ~/.plurx-admin-token\nexport PLURX_ADMIN_TOKEN_FILE=~/.plurx-admin-token"));
+  assert.match(secret, /Acts as pjunod · never expires · fingerprint <code>3f9a1c7e<\/code>/);
+  // Copy reads the row's own field.
+  const copyButton = { dataset: { copy: "" }, disabled: false, closest: () => ({ querySelector: () => ({ tagName: "INPUT", value: "plt_secret" }) }) };
+  await h.card.tokClick({ target: { closest: () => copyButton } });
+  assert.deepEqual(h.copied, ["plt_secret"]);
+  await h.press("cancel");
+  assert.equal(h.slots.panel.innerHTML, "");
+  assert.equal(h.card.state().secret, null, "Done forgets the secret");
+
+  // An end date counts from now.
+  await open("access");
+  h.field("tk-name", "dated"); h.field("tk-exp", "30"); h.field("tk-pw", "hunter2");
+  const sent = h.requests.length;
+  await h.press("generate");
+  const body = h.requests[sent][2];
+  assert.ok(Math.abs(body.expires_at - (Math.floor(Date.now() / 1000) + 30 * TOK_DAY)) < 5, "30 days from now");
+  await h.press("cancel");
+
+  // API key: permissions required; an end date follows the create.
+  await open("key");
+  assert.match(h.slots.panel.innerHTML, /<b>New API key<\/b>[\s\S]*id="tk-scope-0" value="scan:trigger" checked[\s\S]*id="tk-scope-2" value="playback:read">/);
+  h.field("tk-kname", "Home Assistant"); h.field("tk-kexp", "30");
+  for (const [i, scope] of ["scan:trigger", "status:read", "playback:read"].entries()) h.field(`tk-scope-${i}`, scope, { checked: false });
+  const keyStart = h.requests.length;
+  await h.press("generate");
+  assert.equal(error.textContent, "Tick at least one permission.");
+  assert.equal(h.requests.length, keyStart);
+  h.fields["tk-scope-2"].checked = true;
+  await h.press("generate");
+  // The key and its end date are one request: never a key without its end.
+  const made = h.requests.slice(keyStart).filter(([method]) => method !== "GET");
+  assert.equal(made.length, 1);
+  const [keyMethod, keyPath, keyBody] = made[0];
+  assert.equal(keyMethod, "POST"); assert.equal(keyPath, "/keys");
+  assert.deepEqual({ name: keyBody.name, scopes: keyBody.scopes }, { name: "Home Assistant", scopes: ["playback:read"] });
+  assert.ok(Math.abs(keyBody.expires_at - (Math.floor(Date.now() / 1000) + 30 * TOK_DAY)) < 5);
+  const keySecret = h.slots.panel.innerHTML;
+  assert.match(keySecret, /✓ API key “Home Assistant” created/);
+  assert.match(keySecret, /<span>API key<\/span><input readonly value="plx_secret"/);
+  assert.ok(keySecret.includes('value="export PLURX_API_KEY=plx_secret"'));
+  assert.ok(keySecret.includes('value="X-Api-Key: plx_secret"'));
+  assert.match(keySecret, /Can <code>playback:read<\/code> · expires [^·]+ · key ID <code>9<\/code>/);
+  await h.press("cancel");
+
+  // App connection: issuer, client ID and client secret to paste.
+  await open("app");
+  assert.match(h.slots.panel.innerHTML, /<b>New app connection<\/b>[\s\S]*\/api\/v1\/auth\/cinema\/callback/);
+  h.field("tk-aname", "Curator"); h.field("tk-redir", "https://curator.lan/api/v1/auth/cinema/callback");
+  const appStart = h.requests.length;
+  await h.press("generate");
+  assert.deepEqual(h.requests[appStart], ["POST", "/delegation/clients", { name: "Curator", redirect: "https://curator.lan/api/v1/auth/cinema/callback" }]);
+  const appSecret = h.slots.panel.innerHTML;
+  assert.match(appSecret, /<span>Issuer<\/span><input readonly value="inst-1"/);
+  assert.match(appSecret, /<span>Client ID<\/span><input readonly value="c-9"/);
+  assert.match(appSecret, /<span>Client secret<\/span><input readonly value="client-secret"/);
+  await h.press("cancel");
+
+  // Node join tokens: the role picks the route, the Cluster page's guidance follows.
+  for (const [role, ttl, path, token] of [["learner", "300", "/cluster/learner-join-tokens", "join-secret-learner"], ["voter", "600", "/cluster/join-tokens", "join-secret-voter"]]) {
+    await open("join");
+    assert.match(h.slots.panel.innerHTML, /<b>New node join token<\/b>[\s\S]*<option value="600" selected>10 minutes/);
+    h.field("tk-role", role); h.field("tk-ttl", ttl);
+    const joinStart = h.requests.length;
+    await h.press("generate");
+    assert.deepEqual(h.requests[joinStart], ["POST", path, { expires_in_seconds: Number(ttl) }]);
+    const joinSecret = h.slots.panel.innerHTML;
+    assert.ok(joinSecret.includes(`<input readonly value="${token}"`));
+    assert.match(joinSecret, /cluster\.join_token_file/);
+    assert.match(joinSecret, new RegExp(`Joins as a ${role}`));
+    await h.press("cancel");
+  }
+});
+
+test("Access tokens revokes only after confirming, through each kind's own route", async () => {
+  const h = await tokenHarness().load();
+  h.respond = (path, method) => method === "GET" ? h.overview : { ok: true };
+  // Your own token can be changed; another account's can only be revoked.
+  await h.press("open", "access:9c41e07b");
+  let drawer = h.html();
+  assert.match(drawer, /<tr class="tok-row setopen" data-kind="access" data-row="access:9c41e07b">/);
+  assert.match(drawer, /<span>Fingerprint<\/span><span><code>9c41e07b<\/code><\/span>[\s\S]*Created<\/span><span>[^<]+ by pjunod/);
+  for (const tool of ["Rename", "Change expiry", "Replace secret", "Revoke"]) assert.ok(drawer.includes(`>${tool}</button>`), tool);
+  assert.doesNotMatch(drawer, /Edit permissions|>Disable</);
+  await h.press("open", "access:77b0c5e1");
+  drawer = h.html();
+  assert.doesNotMatch(drawer, /data-drawer="access:9c41e07b"/, "one drawer at a time");
+  assert.doesNotMatch(drawer, />Rename<|>Change expiry<|>Replace secret</);
+  await h.press("revoke", "access:77b0c5e1");
+  assert.match(h.html(), /role="alertdialog"><b>Revoke “perf-report”\?<\/b><span>Anything using this personal access token stops working on its next request\. This cannot be undone\.<\/span>/);
+  assert.deepEqual(h.writes(), [], "nothing is revoked before the confirmation");
+  await h.press("keep");
+  assert.doesNotMatch(h.html(), /alertdialog/);
+  assert.match(h.html(), /data-drawer="access:77b0c5e1"/, "Keep it leaves the drawer open");
+
+  const routes = [
+    ["access:77b0c5e1", "/users/2/access-tokens/77b0c5e1"],
+    ["access:9c41e07b", "/me/access-tokens/9c41e07b"],
+    ["key:7", "/keys/7"],
+    ["app:c-3", "/delegation/clients/c-3"],
+    ["join:b83f2c66", "/cluster/join-tokens/b83f2c66"],
+  ];
+  for (const [id, path] of routes) {
+    if (h.card.state().open !== id) await h.press("open", id);
+    await h.press("revoke", id);
+    await h.press("confirm-revoke", id);
+    assert.deepEqual(h.writes().at(-1), ["DELETE", path], id);
+  }
+  assert.match(h.toasts.join("|"), /Node join token revoked/);
+  // A sign-in's Revoke goes straight to the confirmation.
+  await h.press("filter", "signin");
+  await h.press("revoke", "signin:3:0aa4d3b9");
+  assert.match(h.html(), /Revoke “Android TV · Hisense U7”\?[\s\S]*Revoke sign-in/);
+  await h.press("keep");
+  assert.doesNotMatch(h.html(), /data-drawer=/, "Keep it closes a sign-in, which has nothing else to manage");
+  await h.press("revoke", "signin:3:0aa4d3b9");
+  await h.press("confirm-revoke", "signin:3:0aa4d3b9");
+  assert.deepEqual(h.writes().at(-1), ["DELETE", "/users/3/devices/0aa4d3b9"]);
+  // An expired token is removed without ceremony: it already works for nobody.
+  await h.press("filter", "all");
+  await h.press("remove", "access:e2d94a10");
+  assert.deepEqual(h.writes().at(-1), ["DELETE", "/me/access-tokens/e2d94a10"]);
+});
+
+test("Access tokens manages names, ends, permissions and secrets in the drawer", async () => {
+  const h = await tokenHarness().load();
+  h.respond = (path, method) => {
+    if (method === "GET") return h.overview;
+    if (path === "/keys/7/replace") return { id: 7, name: "Curator", scopes: ["scan:trigger"], expires_at: null, key_secret: "plx_new" };
+    if (path === "/me/access-tokens/9c41e07b/replace") return { token: { fingerprint: "aa11bb22", user_id: 1, username: "pjunod", name: "claude-dev-session", expires_at: null }, secret: "plt_new" };
+    if (path === "/delegation/clients/c-3/secret") return { client: { id: "c-3", name: "Curator household requests", redirect: "https://curator.lan/x" }, clientSecret: "client-new", issuer: "inst-1" };
+    return { ok: true };
+  };
+  const error = h.field("tk-ed-err", undefined, { textContent: "" });
+  await h.press("open", "access:9c41e07b");
+  await h.press("edit", "rename");
+  assert.match(h.html(), /id="tk-ed-name" value="claude-dev-session"/);
+  h.field("tk-ed-name", "renamed");
+  await h.press("save", "rename");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/me/access-tokens/9c41e07b", { name: "renamed" }]);
+  await h.press("edit", "expiry");
+  assert.match(h.html(), /<select id="tk-ed-exp">[\s\S]*<option value="date" selected>On a date…/);
+  h.field("tk-ed-exp", "never");
+  // Never lasts longer than a dated end: the password is asked for first.
+  const writesBeforeNever = h.writes().length;
+  await h.press("save", "expiry");
+  assert.equal(h.writes().length, writesBeforeNever, "no request without the password");
+  assert.match(h.html(), /id="tk-ed-pw"/);
+  h.field("tk-ed-pw", "hunter2");
+  await h.press("save", "expiry");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/me/access-tokens/9c41e07b", { expires_at: null, password: "hunter2" }]);
+  await h.press("edit", "replace");
+  assert.match(h.html(), /Replace the secret of “claude-dev-session”\?[\s\S]*id="tk-ed-pw"/);
+  h.field("tk-ed-pw", "hunter2");
+  await h.press("save", "replace");
+  assert.deepEqual(h.writes().at(-1), ["POST", "/me/access-tokens/9c41e07b/replace", { password: "hunter2" }]);
+  assert.match(h.slots.panel.innerHTML, /New secret for “claude-dev-session”[\s\S]*value="plt_new"[\s\S]*fingerprint <code>aa11bb22<\/code>/);
+  assert.equal(h.card.state().open, null, "the old fingerprint's drawer closes");
+  await h.press("cancel");
+
+  await h.press("open", "key:7");
+  assert.match(h.html(), /<span>Key ID<\/span><span><code>7<\/code>[\s\S]*<span>Permissions<\/span><span><code>scan:trigger<\/code> <code>status:read<\/code>/);
+  await h.press("toggle", "key:7");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/keys/7", { disabled: true }]);
+  await h.press("edit", "scopes");
+  assert.match(h.html(), /id="tk-ed-scope-0" value="scan:trigger" checked[\s\S]*id="tk-ed-scope-2" value="playback:read">/);
+  for (const [i, scope] of ["scan:trigger", "status:read", "playback:read"].entries()) h.field(`tk-ed-scope-${i}`, scope, { checked: false });
+  await h.press("save", "scopes");
+  assert.equal(error.textContent, "Tick at least one permission.");
+  h.fields["tk-ed-scope-1"].checked = true;
+  await h.press("save", "scopes");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/keys/7", { scopes: ["status:read"] }]);
+  await h.press("edit", "expiry");
+  h.field("tk-ed-exp", "date"); h.field("tk-ed-exp-date", "1999-01-01");
+  const before = h.writes().length;
+  await h.press("save", "expiry");
+  assert.equal(error.textContent, "Pick an end date after today.");
+  assert.equal(h.writes().length, before);
+  await h.press("edit-cancel");
+  await h.press("edit", "replace");
+  await h.press("save", "replace");
+  assert.deepEqual(h.writes().at(-1), ["POST", "/keys/7/replace"]);
+  assert.match(h.slots.panel.innerHTML, /value="plx_new"/);
+  await h.press("cancel");
+
+  await h.press("open", "app:c-3");
+  assert.match(h.html(), /<span>Client<\/span><span><code>c-3<\/code>[\s\S]*<span>In use<\/span><span>4 people connected[\s\S]*<span>Redirect<\/span>/);
+  assert.doesNotMatch(h.html(), /data-edit="expiry"/);
+  await h.press("edit", "rename");
+  h.field("tk-ed-name", "Curator");
+  await h.press("save", "rename");
+  assert.deepEqual(h.writes().at(-1), ["PATCH", "/delegation/clients/c-3", { name: "Curator" }]);
+  await h.press("edit", "replace");
+  await h.press("save", "replace");
+  assert.deepEqual(h.writes().at(-1), ["POST", "/delegation/clients/c-3/secret"]);
+  assert.match(h.slots.panel.innerHTML, /<span>Client secret<\/span><input readonly value="client-new"/);
+
+  await h.press("open", "join:b83f2c66");
+  assert.doesNotMatch(h.html(), />Rename<|>Replace secret</, "a join token can only be revoked");
+});
+
+test("Access tokens keeps its mount across a repaint and loads only a fresh shell", async () => {
+  const h = await tokenHarness().load();
+  await h.press("generate-open", undefined, { drawn: false });
+  await h.press("pick", "key");
+  await h.press("open", "key:7");
+  const painted = h.html();
+  // A repaint carries this ready node across (SETTINGS_KEPT_MOUNTS); its own
+  // mount call then leaves it as it is.
+  await h.card.accessTokensMount();
+  assert.deepEqual(h.requests, [["GET", "/access-tokens"]], "a kept card is not reloaded");
+  assert.equal(h.html(), painted, "its open panel and drawer survive");
+  // Only a freshly drawn shell starts over, without anything left open.
+  h.mount.dataset.state = "loading";
+  await h.card.accessTokensMount();
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.slots.panel.innerHTML, "");
+  assert.doesNotMatch(h.html(), /data-drawer=/);
+  // A read that lands after the reader left the section paints nothing.
+  h.mount.dataset.state = "loading"; h.current = false; h.slots.body.innerHTML = "stale";
+  await h.card.accessTokensMount();
+  assert.equal(h.slots.body.innerHTML, "stale");
+  assert.equal(h.mount.dataset.state, "loading");
+  // A failed first read says so, with a retry, and is kept until it is used.
+  h.current = true;
+  const failing = tokenHarness();
+  failing.respond = () => { throw new Error("cluster unavailable"); };
+  await failing.load();
+  assert.equal(failing.mount.dataset.state, "error");
+  assert.match(failing.slots.body.innerHTML, /Access tokens are unavailable: cluster unavailable[\s\S]*data-retry/);
+  failing.respond = (path) => failing.overview;
+  await failing.press("retry");
+  assert.equal(failing.mount.dataset.state, "ready");
+  const render = shippedSource("renderSettings");
+  assert.ok(render.indexOf("restoreSettingsMounts(keep)") < render.indexOf('if(tab==="integrations")accessTokensMount();'), "the card fills itself after the kept node is back");
+  assert.match(shippedSource("integrationsPanel"), /\$\{accessTokensCard\(\)\}\$\{traktCardHtml\(trakt\)\}/);
 });
 
 test("media support warning remains prominent for a working encoder with missing required Metal", () => {
@@ -299,7 +720,7 @@ test("old Developer anchors land on the section that now holds the card", () => 
     "cinema-sharing-settings": "sharing", "jellyfin-compatibility-settings": "integrations",
     "enable-dolby-vision-processing": "playback", "enable-display-target-hdr10": "playback",
     "enable-output-preparation": "playback", "enable-vod-reorder": "playback",
-    "settings-https": "system", "settings-source-launch": "system",
+    "settings-https": "system",
   };
   for (const [anchor, tab] of Object.entries(expected)) {
     const hash = `#/settings/developer/${anchor}`;
@@ -310,6 +731,8 @@ test("old Developer anchors land on the section that now holds the card", () => 
   const r = routing(memoryStorage(), "#/settings/developer");
   assert.equal(r.settingsRouteTab("#/settings/developer"), "developer", "the bare Developer route is still Developer");
   assert.equal(r.settingsRouteTab("#/settings/developer/nothing-moved-here"), "developer", "an unmapped anchor stays on Developer");
+  assert.equal(r.settingsRouteTab("#/settings/developer/settings-source-launch"), "developer",
+    "Source launch verification left the System page (2026-12-04), so its old anchor no longer points there");
   assert.equal(r.settingsRouteTab("#/settings/remotes"), "remotes");
   assert.deepEqual(r.SET_GROUPS.find(([group]) => group === "Outside")[1].map(([id]) => id), ["integrations", "sharing", "remotes"]);
   assert.deepEqual(r.SET_GROUPS.find(([group]) => group === "Developer")[1], [["developer", "Developer"]]);
@@ -340,10 +763,9 @@ test("moved cards render in their new panels with the same ids and saves, and no
   const panel = shippedSource("settingsPanel");
   // The sharing switch is the first card of Settings → Sharing itself.
   assert.match(panel, /if\(tab==="sharing"\)\s*return sharingManagementPanel\(d\);/);
-  assert.match(panel, /systemPanel\(d\.sys,httpsSettingsMount\(d\.https\),sourceLaunchMount\(d\.sourceLaunch\)\)/);
-  for (const [tab, key] of [["system", "https"], ["system", "sourceLaunch"]])
-    assert.match(shippedConst("SETTINGS_MANIFEST"), new RegExp(`${tab}:\\{[^}]*secondary:\\[[^\\]]*"${key}"`));
-  assert.doesNotMatch(shippedConst("SETTINGS_MANIFEST"), /developer:\{[^}]*(https|sourceLaunch)/);
+  assert.match(panel, /systemPanel\(d\.sys,httpsSettingsMount\(d\.https\)\)/);
+  assert.match(shippedConst("SETTINGS_MANIFEST"), /system:\{[^}]*secondary:\[[^\]]*"https"/);
+  assert.doesNotMatch(shippedConst("SETTINGS_MANIFEST"), /developer:\{[^}]*https|sourceLaunch/);
   // The graduation text is gone from every shipped surface, not just Developer.
   assert.doesNotMatch(SHIPPED_UI, /Leaves Developer when|devGraduation/);
   const web = path.join(__dirname, "..", "..", "crates", "plurxd", "src", "web");
@@ -367,9 +789,9 @@ test("every section is a route, grouped in the rail's order", () => {
     subtitles: "aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles)",
     livetv: "liveTvPanel(d.settings,d.developerReadiness)",
     analysis: "analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness)",
-    maintenance: "maintenancePanel(d.settings,d.dvConversions,d.developerReadiness)",
+    maintenance: "maintenancePanel(d.settings,d.dvConversions,d.developerReadiness,d.maintenance)",
     users: "usersPanel(d.users,d.settings)",
-    system: "systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch))",
+    system: "systemPanel(d.sys,httpsSettingsMount(d.https))",
     cluster: "clusterPanel(d)",
     sharing: "sharingManagementPanel(d)",
     remotes: "remotesPanel(d.settings,d.developerReadiness)",
@@ -702,16 +1124,16 @@ function shippedDeclares(name) {
 }
 
 test("Durable retry preserves its UUID after a transport failure and sends an object body", async () => {
-  const writes=[],queue={retries:new Map(),epoch:0};
-  const retry=new Function("DURABLE_ACTIVITY","crypto","api","toast","refreshDurableActivity",
-    `${shippedSource("retryDurableJob")}\nreturn retryDurableJob;`)(queue,{randomUUID:()=>"retry-uuid"},
+  const writes=[],ids=new Map();
+  const retry=new Function("ACTIVITY_RETRY_IDS","crypto","api","activityAct",
+    `${shippedSource("activityRetryId")}\n${shippedSource("activityJobRetry")}\nreturn activityJobRetry;`)(ids,{randomUUID:()=>"retry-uuid"},
     async(path,options)=>{writes.push({path,...options});if(writes.length===1)throw new Error("response lost");return {outcome:"existing"};},
-    ()=>{},async()=>{});
-  const button={disabled:false};
-  await retry("job",button);assert.equal(button.disabled,false);
-  await retry("job",button);
+    async(_id,_label,request)=>{try{return await request();}catch(error){return null;}});
+  await retry("job");
+  await retry("job");
   assert.deepEqual(writes.map(write=>write.body),[{request_id:"retry-uuid"},{request_id:"retry-uuid"}]);
-  assert.equal(queue.retries.size,0);
+  assert.equal(writes[0].path,"/cluster/jobs/job/retry");
+  assert.equal(ids.size,0);
 });
 
 function developerPanels(){
@@ -734,11 +1156,9 @@ function developerPanels(){
       shippedSource("outputPreparationCard"),
 
 
-      shippedSource("sourceLaunchCard"),
       shippedSource("subtitleTranscriptionCard"),
       shippedSource("subtitleTranslationCard"),
       shippedSource("pgsOverlayCard"),
-      shippedSource("subtitleStoredSourcesCard"),
       shippedSource("subtitleBackfillCard"),
       shippedSource("chapterThumbnailsCard"),
       shippedSource("liveTvGuideCard"), shippedSource("liveTvDeinterlaceCard"),
@@ -750,11 +1170,12 @@ function developerPanels(){
       shippedSource("clusterSettingRows"), shippedSource("clusterBackupChecks"), shippedSource("clusterSettingChecks"),
       shippedSource("clusterChecksChip"), shippedSource("clusterChecksMore"), shippedSource("clusterChecksHtml"),
       shippedSource("clusterSettingRow"),
+      shippedSource("clusterPlacementEvidenceNow"), shippedSource("clusterPlacementChecks"), shippedSource("clusterFeatureClock"),
       // The fourth time (see above): `clusterBackupCard` shipped with the
       // portable backup and fenced restore and reached `developerPanel`
       // without being composed here, so this whole gate died on its name.
       shippedSource("clusterBackupCard"),
-      shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("apiTokenCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
+      shippedSource("cinemaRemoteCard"), shippedSource("cinemaRemoteInvitationsCard"), "const cinemaRemoteLocalCards=()=>'LOCALCARDS';", shippedSource("remotesPanel"), shippedSource("accessTokensCard"), shippedSource("integrationsPanel"), shippedSource("systemPanel"),
 
       shippedSource("preparedQualityCard"), shippedSource("dvrCard"),
       // 2026-10-10: the graduated cards are drawn by their own sections.
@@ -767,18 +1188,17 @@ function developerPanels(){
       shippedSource("playbackProtocolCard"), shippedSource("liveHlsRecoveryCard"),
       shippedSource("rateControlCard"),
       shippedSource("playbackPanel"), shippedSource("metadataPanel"),
-      shippedSource("searchSettingsCard"), shippedSource("windowsServerCard"),
-      shippedSource("maintenancePanel"), shippedSource("presetOpts"),
+      shippedSource("searchSettingsCard"), shippedSource("presetOpts"),
       "const SERVER={cluster_enabled:true}, RETRY_EVERY=[], ART_EVERY=[], CLEAN_EVERY=[];",
       shippedSource("settingsClusterEnabled"),
-      "const hdrDisplayPeakCard=()=>'',openInCard=()=>'',langOpts=()=>'',autoNextOn=()=>true,decodeLimitsSummary=()=>'',keyBackfillHtml=()=>'',togSelect=()=>'',precachePanel=()=>'',subtitleStorePanel=()=>'',dvDiskPanel=()=>'',telemetryPanel=()=>'',analysisSummaryCard=()=>'';",
+      "const hdrDisplayPeakCard=()=>'',openInCard=()=>'',langOpts=()=>'',autoNextOn=()=>true,decodeLimitsSummary=()=>'',keyBackfillHtml=()=>'',togSelect=()=>'',analysisSummaryCard=()=>'';",
       // `directedChangeRows` reads the live player and returns ""
       // when there is none, which is exactly the state a settings page is in.
       shippedSource("directedChangeRows"),
       "const SETTINGS_DATA=null,ME={is_admin:true},PLAYER=null;",
       shippedSource("developerPanel"),
       shippedSource("liveTvPanel"),
-      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,sourceLaunchCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,maintenancePanel,analysisSettingsPanel,clusterSettingsSection};",
+      "return {server:SERVER,developerPanel,remotesPanel,integrationsPanel,systemPanel,jellyfinCompatibilityCard,cinemaRemoteCard,cinemaRemoteInvitationsCard,preparedQualityCard,clusterBackupCard,liveTvPanel,dvrCard,playbackPanel,metadataPanel,analysisSettingsPanel,clusterSettingsSection};",
     ].join("\n");
   const panels = new Function(
     "setHead", "setCard", "cardHead", "togRow", "setCardFoot", "esc", "window", "Hls",
@@ -940,15 +1360,6 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.match(graduatedPlayback, /FOOT:savePreparedQuality/);
   assert.doesNotMatch(graduatedPlayback, /AI captions|Set up speech captions/);
   assert.doesNotMatch(graduatedPlayback, /Leaves Developer when|pill warn">experimental/);
-  // Absent from the settings document is on: the store's switch defaults on.
-  // It sits in Maintenance beside the store it controls.
-  const maintenance = panels.maintenancePanel(settings, null, readiness);
-  assert.match(maintenance, /TOG:subsrc\|[^|]*\|[^|]*\|checked=true/);
-  assert.match(maintenance, /FOOT:saveSubtitleStoredSources/);
-  assert.match(
-    panels.maintenancePanel({ ...settings, subtitle_stored_sources: false }, null, readiness),
-    /TOG:subsrc\|[^|]*\|[^|]*\|checked=false/,
-  );
   // Neither the unseen schema report nor an unmet queue reading may remove
   // the switch or force a saved cluster/backfill choice off.
   const unmet = {items:[
@@ -977,7 +1388,7 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.doesNotMatch(html, /Durable cluster work|Shared storage budgets|storageDomains/);
   assert.match(shippedSource("librariesPanel"), /\$\{storageDomainsCard\(\)\}/, "Libraries owns the storage-domain editor");
   assert.match(shippedSource("analysisSettingsPanel"), /togRow\("an-enabled"/, "Analysis keeps the analysis-worker switch");
-  assert.match(shippedSource("savePrecache"), /cache_produce_mins/, "Maintenance keeps the pre-transcoding cadence");
+  assert.match(shippedSource("maintenanceBody"), /"cache_produce_mins"/, "Maintenance keeps the pre-transcoding cadence");
   for (const id of ["pcpv1", "dvlr", "dvrenabled", "lcenabled", "lcsubjectenabled", "ca-enabled", "dvwin", "durable-analysis", "durable-pretranscode"])
     assert.ok(!html.includes(`TOG:${id}|`), `Developer no longer owns ${id}`);
   assert.doesNotMatch(html, /Playback surface contract|Web HLS startup recovery|HEVC sample-entry admission|Source probe compatibility|Search and classification|id="ui-enable"/);
@@ -989,8 +1400,6 @@ test("Developer holds three switches; everything else keeps its saves in its own
   assert.match(playback, /FOOT:saveLiveHlsRecovery/);
   assert.match(playback, /Advanced server delivery/);
   assert.match(panels.metadataPanel(settings, readiness), /onclick="showSearchSettings\(\)"/);
-  assert.match(panels.maintenancePanel({...settings,dolby_vision_convert:true}, null, readiness), /TOG:dvwin\|[^|]*\|[^|]*\|checked=true/);
-  assert.match(panels.maintenancePanel(settings, null, readiness), /FOOT:saveWindowsCompatibility/);
   assert.match(playback, /This saved switch is authoritative; readiness is advisory and never overrides your choice/);
   // The switch has to be wired to something. A control that renders and does
   // nothing is worse than no control: it reports a capability to the operator
@@ -1118,13 +1527,13 @@ test("server guidance sends disabled Live TV features to their current settings"
 });
 
 test("late readiness success and failure update evidence without repainting moved settings", () => {
-  const updates=[], chips=[];
-  const patch = new Function("applyDeveloperReadiness", "esc", "patchClusterReadiness", `
+  const updates=[], chips=[], checks=[];
+  const patch = new Function("applyDeveloperReadiness", "esc", "patchClusterReadiness", "patchMaintenanceChecks", `
     ${shippedConst("SETTINGS_MANIFEST")}
     ${shippedSource("patchSettingsSecondary")}
     ${shippedSource("patchSettingsSecondaryError")}
     return {ok:patchSettingsSecondary,fail:patchSettingsSecondaryError};
-  `)(value=>updates.push(value),esc,value=>chips.push(value));
+  `)(value=>updates.push(value),esc,value=>chips.push(value),value=>checks.push(value));
   // No document or renderSettings stub: touching the surrounding panel would
   // throw instead of silently losing an edit when the diagnostics arrive.
   for(const tab of ["metadata","playback","livetv","analysis","maintenance","developer","cluster"]){
@@ -1138,6 +1547,8 @@ test("late readiness success and failure update evidence without repainting move
   // Cluster's chips are redrawn in place from the same documents, and only
   // Cluster's.
   assert.deepEqual(chips,[updates[12],updates[13]]);
+  // Maintenance's check tables, likewise, and only Maintenance's.
+  assert.deepEqual(checks,[updates[8],updates[9]]);
 });
 
 test("Cluster's settings cards fill their own mount when /settings lands, and say so when it cannot", () => {
@@ -1250,7 +1661,7 @@ test("a section repaint carries kept settings cards across as live nodes", () =>
   const tokenKeep=keep.capture("integrations");
   const replacement=make("cinema-api-tokens"); dom={"cinema-api-tokens":replacement};
   keep.restore(tokenKeep);
-  assert.equal(replacement.replaced,tokenCard,"Integrations preserves the one-time token across repaint");
+  assert.equal(replacement.replaced,tokenCard,"Integrations keeps the Access tokens card, its open panel and any one-time secret, across a repaint");
   assert.equal(tokenCard.child.focused,1);
   assert.deepEqual(keep.capture("system").nodes,[],"unowned sections redraw everything, as before");
   const render=shippedSource("renderSettings");
@@ -1615,63 +2026,6 @@ test("Automatic recovery is directly enabled and coverage remains advisory", () 
 
 // Fix C PR 3: the subtitle-source store's footprint and its producer's work,
 // on the card where background work says what it costs and where it stops.
-test("Maintenance shows the stored subtitle tracks: size, what is riding now, and where to turn it off", () => {
-  const render = new Function(
-    "esc",
-    `const setCard=(html,o)=>"CARD["+o.id+"]"+html;
-     const cardHead=(t,d,s)=>"HEAD:"+t+"|"+s+"|";
-     const fmtBytes=(n)=>n?n+" B":"";
-     const fmtDur=(ms)=>ms?Math.round(ms/60000)+"m":"";
-     ${shippedSource("subtitleStorePanel")}
-     return subtitleStorePanel;`,
-  )(esc);
-  const html = render({
-    subtitle_stored_sources: true,
-    vod_index_mins: 15,
-    subtitle_store: {
-      footprint: { bytes: 18866, directories: 3, measured_at_ms: 1 },
-      footprint_age_ms: 5 * 60000,
-      cap_bytes: 34359738368,
-      riding: [
-        { file_id: 5208, item_id: 77, title: "Bad <Boys>", tracks: 2, bytes_written: 4096, started_at_ms: 1, running_ms: 3 * 60000 },
-        { file_id: 5209, item_id: 0, title: "", tracks: 1, bytes_written: 0, started_at_ms: 1, running_ms: 0 },
-      ],
-      tracks_attempted: 5, kept: 3, empty: 1, malformed: 1, transient: 0,
-      bytes_written: 9000, manifests_published: 2, files_not_riding: 1, discarded_switch_off: 2,
-      gate: { open: true, reason: null },
-    },
-  });
-  assert.match(html, /CARD\[subsrcstore\]/);
-  assert.match(html, /HEAD:Stored subtitle tracks\|<span class="pill ok">18866 B · 3 files<\/span>/, "an open gate: the size in a good pill");
-  assert.match(html, /On this node the store holds <b>18866 B · 3 files<\/b> \(measured 5m ago\)/, "the size, on this node, and when it was measured");
-  assert.match(html, /<b><a href="#\/item\/77">Bad &lt;Boys&gt;<\/a><\/b>: keeping 2 PGS tracks, 4096 B written so far · running 3m/,
-    "a running ride by its escaped, linked title and how long it has run");
-  assert.match(html, /<b>File 5209<\/b>: keeping 1 PGS track, 0 B written so far · running just now/, "an untitled ride falls back to its file");
-  assert.match(html, /5 tracks attempted — 3 kept, 1 with no cues, 1 malformed, 0 to retry/);
-  assert.match(html, /1 file indexed without it after a riding pass failed/);
-  assert.match(html, /2 riding passes finished after it was turned off and kept nothing/);
-  assert.match(html, /href="#\/settings\/maintenance\/subsrccard"/, "the link lands on the switch");
-  assert.match(html, /a pass already running finishes its index but publishes none of the tracks it kept/, "what off does, exactly");
-  assert.doesNotMatch(html, /setwarn/);
-
-  // Switch on with a readiness concern: the card explains it without
-  // treating the observation as a feature gate.
-  const blocked = render({
-    subtitle_stored_sources: true,
-    subtitle_store: { riding: [], gate: { open: false, reason: "the startup self-test failed: ffprobe <7.1> and ffmpeg 8.0 differ" } },
-  });
-  assert.match(blocked, /HEAD:Stored subtitle tracks\|<span class="pill warn">readiness concern<\/span>/);
-  assert.match(blocked, /class="setwarn">⚠ <b>Review stored-track readiness:<\/b> the startup self-test failed: ffprobe &lt;7\.1&gt; and ffmpeg 8\.0 differ\./);
-
-  const idle = render({ subtitle_stored_sources: false, vod_index_mins: 15, subtitle_store: { riding: [], gate: { open: false, reason: "subtitles.stored_sources is off" } } });
-  assert.match(idle, /HEAD:Stored subtitle tracks\|<span class="pill">off<\/span>/);
-  assert.doesNotMatch(idle, /setwarn/, "off is a choice, not a fault");
-  assert.match(idle, /No index pass on this node is keeping PGS tracks right now/);
-  assert.match(idle, /not measured yet: the next background analysis pass's sweep measures it/);
-  const paused = render({ subtitle_stored_sources: true, vod_index_mins: 0, subtitle_store: { riding: [] } });
-  assert.match(paused, /not measured: background analysis is paused/, "true even when the sweep never runs");
-});
-
 test("a section route may name the element it lands on", () => {
   const r = new Function(
     "location", "history", "document",
@@ -1697,27 +2051,13 @@ test("a section route may name the element it lands on", () => {
   api.revealSettingsAnchor("maintenance");
   assert.equal(scrolled, 1, "once: a repaint does not scroll the reader back");
   assert.match(shippedSource("renderSettings"), /settingsPanel\(tab,d\)\}<\/div><\/div>`;\s*restoreSettingsMounts\(keep\);\s*revealSettingsAnchor\(tab\);/);
-  assert.match(shippedSource("subtitleStoredSourcesCard"), /\{id:"subsrccard"\}/, "the anchor is the switch's own card");
-  assert.match(shippedSource("maintenancePanel"), /subtitleStoredSourcesCard\(settings,readiness\)/, "and Maintenance draws it");
+  assert.match(shippedSource("maintenanceBody"), /maintRow\(\{id:"subsrccard",name:"Keep PGS subtitle tracks"/, "the anchor is the switch's own row");
 });
 
-test("Maintenance owns the timers, and each of its cards saves its own fields", () => {
-  const panel = shippedSource("maintenancePanel");
-  for (const card of ["precachePanel", "subtitleStorePanel", "dvDiskPanel", "telemetryPanel"]) assert.match(panel, new RegExp(`${card}\\(`));
-  for (const id of ["job-probe", "job-art", "job-clean", "job-boot"]) assert.match(panel, new RegExp(`"${id}"`));
+test("Libraries no longer carries the Maintenance settings", () => {
   const libraries = shippedSource("librariesPanel");
   for (const gone of ["maintenancePanel", "dvDiskPanel", "precachePanel", "telemetry"])
     assert.doesNotMatch(libraries, new RegExp(gone), `Libraries no longer carries ${gone}`);
-  const fields = (fn) => {
-    const body = shippedSource(fn);
-    return [...body.matchAll(/^\s*([a-z_]+):(?:Number\()?document\.getElementById/gm)].map((m) => m[1]).sort();
-  };
-  assert.deepEqual(fields("saveMaintenance"), ["artwork_retry_mins", "probe_retry_mins", "scan_on_startup", "transcode_cleanup_mins"]);
-  assert.deepEqual(fields("savePrecache"), ["cache_max_gb", "cache_produce_mins"]);
-  assert.deepEqual(fields("saveTelemetry"), ["telemetry_retain_days"]);
-  assert.deepEqual(fields("saveDvDiskSettings"), ["dv_disk_convert_parallel", "dv_disk_keep_original"]);
-  for (const fn of ["saveMaintenance", "savePrecache", "saveTelemetry", "saveDvDiskSettings"])
-    assert.doesNotMatch(shippedSource(fn), /\brender\(\)/, `${fn} no longer repaints the whole app to show a save`);
 });
 
 test("Metadata holds the providers; Integrations holds the services", () => {
@@ -2042,7 +2382,6 @@ test("a standalone server keeps every local switch; cluster switches live only i
   const html=panels.developerPanel(settings,{items:[]});
   assert.doesNotMatch(html,/Cluster work|Portable cluster backup|Cluster clock guard|Cluster media placement|Local catalogue reads|Share stored subtitle tracks|href="#\/settings\/cluster"/);
   assert.doesNotMatch(html,/cinema-sharing-enabled/,"the sharing switch lives on Settings → Sharing, not Developer");
-  assert.match(panels.maintenancePanel(settings,null,{items:[]}),/TOG:subsrc\|[^|]*\|[^|]*\|checked=true/,"stored tracks are a local choice");
   assert.match(panels.analysisSettingsPanel(settings,null,{items:[]}),/TOG:subbackfill\|[^|]*\|[^|]*\|checked=true/,"so is backfill");
   assert.match(panels.liveTvPanel(settings,{items:[]}),/TOG:lt-enable\|/,"and the Live TV switch");
   assert.doesNotMatch(panels.liveTvPanel(settings,{items:[]}),/keep a ready voter majority/);
@@ -2330,50 +2669,82 @@ test("Mac processing exposes every independent implemented graph while preservin
   assert.doesNotMatch(html,/Dolby Vision, HLG, burns and interlaced sources retain their existing routes/);
 });
 
-test("source launch verification is node-local, read-only, and conservative when unavailable",()=>{
-  const render=new Function("esc","setCard","cardHead",`${shippedSource("sourceLaunchCard")}\nreturn sourceLaunchCard;`)(
-    esc,body=>body,(title,sub,tools)=>`CARD:${title}|${sub}|${tools}`,
-  );
-  const html=render({node_name:"lab4",
-    launches:{mediated:6,verified:12,no_source:4,metadata_only:2,brokered:6,unverified:1,unknown:3,latest_unknown:{purpose:"session transcode",observed_at_ms:1000}}},"");
-  assert.match(html,/CARD:Source launch verification\|This node: lab4/);
-  assert.match(html,/Verified attempts since process start[\s\S]*?12/);
-  assert.match(html,/Verified no-source attempts[\s\S]*?4/);
-  assert.match(html,/Verified metadata-only attempts[\s\S]*?2/);
-  assert.match(html,/Verified brokered attempts[\s\S]*?6/);
-  assert.match(html,/Unknown attempts since process start[\s\S]*?3/);
-  assert.match(html,/Explicitly unverified attempts[\s\S]*?1 · subset of unknown/);
-  assert.doesNotMatch(html,/Broker-declared attempts|witness|Reader recovery support/i);
-  assert.match(html,/Latest unknown launch: session transcode/);
-    assert.match(html,/<details class="setdetails">/,"launch evidence is collapsed under System");
-    assert.doesNotMatch(html,/<details[^>]* open|Leaves Developer when|LEAVES:|Poisoned witness/);
-  assert.doesNotMatch(html,/TOG:|onclick="[^\"]*(?:save|enable)/i);
-  assert.match(html,/onclick="reloadSourceLaunch\(this\)"/);
-  assert.match(html,/Source-access roots configured<\/b><br>Unknown \(advisory/,"a payload without the fact is unobservable, not healthy");
-  const rootless=render({node_name:"lab4",roots_configured:false,roots_unconfigured_reason:"reader roots <cannot> be empty",launches:{}},"");
-  assert.match(rootless,/Source-access roots configured<\/b><br>No · reader roots &lt;cannot&gt; be empty\. Every launch on this node runs unverified[^<]*nothing is blocked\./);
-  assert.match(rootless,/Verified attempts since process start[\s\S]*?Unknown/,"missing counter fields remain unobservable, not healthy zeroes");
-  assert.doesNotMatch(render({node_name:"lab4",roots_configured:true,roots_unconfigured_reason:null,launches:{}},""),/runs unverified until/);
-  assert.match(render(null,"offline"),/offline[\s\S]*Retry/);
+test("Source launch verification is gone from the System page while its endpoint stays",()=>{
+  // Owner decision 2026-12-04: removed from Settings → System, not moved to
+  // Developer. The read-only endpoint and its Prometheus metric remain.
+  assert.doesNotMatch(SHIPPED_UI, /Source launch verification|sourceLaunch|source-launch|reloadSourceLaunch|SETTINGS_SOURCE_LAUNCH_EPOCH/);
+  const routes = fs.readFileSync(path.join(__dirname, "..", "..", "crates", "plurxd", "src", "http", "mod.rs"), "utf8");
+  assert.match(routes, /\.route\("\/developer\/source-launch", get\(developer::source_launch\)\)/);
 });
 
 test("HTTPS card keeps exact node revision, env ownership, public facts and a token-free IPv6 link",()=>{
-  const url=new Function("location",`${shippedSource("httpsConnectionUrl")} return httpsConnectionUrl;`)({href:"http://user:secret@[::1]:32400/path?token=SECRET#/settings/developer"});
+  const url=new Function("location",`${shippedSource("httpsConnectionUrl")}\nreturn httpsConnectionUrl;`)({href:"http://user:secret@[::1]:32400/path?token=SECRET#/settings/developer"});
   assert.equal(url({active:{enabled:true,port:32443}}),"https://[::1]:32443/");
   assert.equal(url({active:{enabled:false,port:32443}}),null);
   assert.equal(url({active:{enabled:true,port:32443}},"https://media.example:8443/settings?token=SECRET"),"https://media.example:8443/");
   assert.equal(url({active:{enabled:true,port:32443}},"https://media.example/settings"),"https://media.example/");
-  const render=new Function("esc","setCard","cardHead","httpsConnectionUrl",`${shippedSource("httpsSettingsCard")} return httpsSettingsCard;`)(esc,value=>value,title=>title,url);
+  const render=new Function("esc","httpsConnectionUrl",`${shippedSource("resourceRow")}\n${shippedSource("resourceKv")}\n${shippedSource("httpsSettingsCard")}\nreturn httpsSettingsCard;`)(esc,url);
   const value={node_id:'node"local',revision:"9007199254740993",saved:{enabled:false,port:32443,cert_file:"",key_file:"",sans:["localhost"]},desired:{enabled:true,port:32443,cert_file:"",key_file:"",sans:["localhost"]},active:{enabled:false,port:32443,cert_file:"",key_file:"",sans:["localhost"]},restart_required:true,overrides:["port"],durability_confirmed:false};
   const html=render(value);
   assert.match(html,/node&quot;local/);assert.match(html,/9007199254740993/);
   assert.match(html,/id="https-port"[^>]* disabled/);assert.match(html,/id="https-enabled"[^>]* checked/);
+  assert.match(html,/Turns on at next restart/);
   assert.match(html,/require this node to restart/);assert.match(html,/server or inside its container/);
+  assert.match(html,/Set by this node’s environment and locked here: port/);
   assert.match(html,/directory sync/);assert.doesNotMatch(html,/Leaves Developer when|physical-device qualification/);
-  assert.doesNotMatch(html,/PRIVATE KEY|token=|Download active/);
+  assert.doesNotMatch(html,/PRIVATE KEY|token=|Download the public/);
+  assert.match(html,/<div class="system-runline system-https-save" hidden>/,"Save appears only once the form changes");
   value.active.enabled=true;value.certificate={mode:"generated",expires_at_seconds:1900000000,sha256:"abc",sans:["localhost"]};
-  assert.match(render(value),/Download active public certificate chain/);
+  assert.match(render(value),/onclick="downloadHttpsCertificate\(this\)">Download the public certificate chain/);
   assert.match(render(value),/unverified HTTPS address/);
+  assert.match(render(value),/On · restart to apply saved changes/);
+  assert.match(render(value),/<div class="system-heading"><h2><label class="system-https-head" for="https-enabled">HTTPS<\/label><\/h2>/,"the switch's label is the name, not the whole header");
+  assert.doesNotMatch(render(value),/<label[^>]*>\s*<h2/,"a label never wraps a heading");
+});
+
+test("HTTPS while off is the name and its switch, and still shows its environment lock and error mount",()=>{
+  const render=new Function("esc","httpsConnectionUrl",`${shippedSource("resourceRow")}\n${shippedSource("resourceKv")}\n${shippedSource("httpsSettingsCard")}\nreturn httpsSettingsCard;`)(esc,()=>null);
+  const config=enabled=>({enabled,port:8443,cert_file:"",key_file:"",sans:["cinema.lan"]});
+  const off={node_id:"n",revision:"3",saved:config(false),desired:config(false),active:config(false),certificate:null,restart_required:false,overrides:[]};
+  const html=render(off);
+  assert.match(html,/class="card system-card system-https system-compact"/);
+  assert.match(html,/<label class="system-flatrow system-https-head"><span>HTTPS<\/span><input id="https-enabled" type="checkbox" aria-label="Use HTTPS for connections to this node">/);
+  assert.match(html,/<div class="system-https-config" hidden>/,"configuration stays hidden while off");
+  assert.match(html,/<div class="err" id="https-error" role="alert"><\/div>/);
+  assert.doesNotMatch(html,/>Off<|Saved and running|data-https=|Inactive/);
+  const locked=render({...off,overrides:["enabled","sans"]});
+  assert.match(locked,/id="https-enabled"[^>]* disabled/);
+  assert.ok(locked.indexOf("locked here: enabled, sans")<locked.indexOf('class="system-https-config"'),"the lock notice is visible while off");
+  const turningOff=render({...off,active:{...config(true)},saved:config(false),certificate:{mode:"generated",expires_at_seconds:1900000000,sha256:"abc",sans:["cinema.lan"]},restart_required:true});
+  assert.match(turningOff,/Turns off at next restart/);
+  assert.doesNotMatch(turningOff,/system-compact/);
+  const own=render({...off,desired:{...config(true),cert_file:"/etc/c.pem",key_file:"/etc/k.pem"}});
+  assert.match(own,/<option value="own" selected>/);
+  assert.match(own,/<div class="system-preference" data-https-generated hidden>/,"only the relevant certificate fields show");
+  assert.match(own,/<div data-https-own>/);
+  assert.match(render(null,"offline"),/HTTPS settings are unavailable: offline[^]*onclick="reloadHttpsSettings\(this\)"/);
+});
+
+test("HTTPS shows Save only while the form differs, and a self-signed choice sends no certificate paths",()=>{
+  const card={querySelector:selector=>parts[selector]};
+  const parts={".system-https-config":{hidden:true},"[data-https-own]":{hidden:true},"[data-https-generated]":{hidden:false},".system-https-save":{hidden:true}};
+  const nodes={"system-https":card,"https-enabled":{checked:false},"https-port":{value:"8443"},"https-cert-mode":{value:"generated"},"https-cert":{value:""},"https-key":{value:""},"https-sans":{value:"cinema.lan"}};
+  const snapshot={desired:{enabled:false,port:8443,cert_file:"",key_file:"",sans:["cinema.lan"]},overrides:[]};
+  const h=new Function("document","SETTINGS_DATA",`${shippedSource("httpsFormDesired")}\n${shippedSource("httpsFormChanged")}\nreturn {changed:httpsFormChanged,desired:httpsFormDesired};`)(
+    {getElementById:id=>nodes[id]},{https:snapshot});
+  h.changed();assert.equal(parts[".system-https-save"].hidden,true);
+  nodes["https-enabled"].checked=true;h.changed();
+  assert.equal(parts[".system-https-config"].hidden,false);assert.equal(parts[".system-https-save"].hidden,false);
+  nodes["https-enabled"].checked=false;h.changed();
+  assert.equal(parts[".system-https-save"].hidden,true,"back to the loaded values hides Save");
+  const on={desired:{enabled:true,port:8443,cert_file:"/etc/c.pem",key_file:"/etc/k.pem",sans:["cinema.lan"]},overrides:[]};
+  Object.assign(nodes,{"https-enabled":{checked:true},"https-cert-mode":{value:"own"},"https-cert":{value:"/etc/c.pem"},"https-key":{value:"/etc/k.pem"}});
+  assert.equal(JSON.stringify(h.desired(on)),JSON.stringify(on.desired));
+  nodes["https-enabled"].checked=false;
+  assert.equal(h.desired(on).enabled,false,"switching HTTPS off is a saveable change");
+  nodes["https-cert-mode"].value="generated";
+  assert.deepEqual([h.desired(on).cert_file,h.desired(on).key_file],["",""]);
+  assert.equal(h.desired({...on,overrides:["cert_file","key_file"]}).cert_file,"/etc/c.pem","environment-owned paths are sent unchanged");
 });
 
 test("HTTPS reads cannot overwrite a newer successful PUT or paint errors after a newer PUT",async()=>{
@@ -2388,6 +2759,7 @@ test("HTTPS reads cannot overwrite a newer successful PUT or paint errors after 
     const SETTINGS_DATA={https:arguments[5]},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
     const SETTINGS_ENDPOINTS={https:()=>arguments[6]()};
     ${shippedSource("loadSettingsKey")}
+    ${shippedSource("httpsFormDesired")}
     ${shippedSource("saveHttpsSettings")}
     return {read:()=>loadSettingsKey("https",1),save:saveHttpsSettings,data:SETTINGS_DATA};
   `)({getElementById:id=>nodes[id]},async(path,options)=>{assert.equal(path,"/system/https");request=options.body;return saved;},()=>true,value=>{mount.innerHTML=value.revision;},()=>{},before,()=>new Promise((done,reject)=>{resolveRead=done;rejectRead=reject;}));
@@ -2419,7 +2791,8 @@ test("HTTPS obsolete PUT completions cannot replace a newer reload or save",asyn
       ${shippedSource("loadSettingsKey")}
       ${shippedSource("loadHttpsCard")}
       ${shippedSource("reloadHttpsSettings")}
-      ${shippedSource("saveHttpsSettings")}
+      ${shippedSource("httpsFormDesired")}
+    ${shippedSource("saveHttpsSettings")}
       return {save:saveHttpsSettings,reload:reloadHttpsSettings,data:SETTINGS_DATA,epoch:()=>SETTINGS_HTTPS_EPOCH};
     `)({getElementById:id=>nodes[id]},(path,options)=>{
       assert.equal(path,"/system/https");assert.equal(options.method,"PUT");
@@ -2463,31 +2836,6 @@ test("HTTPS isolated loader ignores late navigation and reports its own failure"
   await fail(2);assert.deepEqual(paints,[[null,"local read failed"]]);
 });
 
-test("System source launch verification retries only its own secondary read",async()=>{
-  let calls=0;const paints=[],local={node_name:"lab2",launches:{}};
-  const harness=new Function("settingsCurrent","applySourceLaunch","endpoint",`
-    const PAGE_RENDER_GENERATION=1,SETTINGS_HTTPS_EPOCH=0;
-    let SETTINGS_SOURCE_LAUNCH_EPOCH=0,DV_SETTINGS_POLL_AT=0,CLUSTER_LOADED=false;
-    const DV_PROGRESS_POLL_MS=10,SETTINGS_DATA={},SETTINGS_LOADED=new Set(),SETTINGS_LOADS=new Map();
-    const SETTINGS_ENDPOINTS={sourceLaunch:endpoint};
-    ${shippedSource("loadSettingsKey")}
-    ${shippedSource("loadSourceLaunchCard")}
-    ${shippedSource("reloadSourceLaunch")}
-    return {first:()=>loadSourceLaunchCard(1),retry:reloadSourceLaunch,data:SETTINGS_DATA};
-  `)(()=>true,(...args)=>paints.push(args),async()=>{if(++calls===1)throw Error("local recovery read unavailable");return local;});
-  await harness.first();
-  assert.deepEqual(paints,[[null,"local recovery read unavailable"]]);
-  assert.equal(calls,1);
-  await harness.retry({disabled:false});
-  assert.deepEqual(paints,[[null,"local recovery read unavailable"],[null,"Loading this node’s launch verification…"],[local]]);
-  assert.equal(calls,2);
-  assert.equal(harness.data.sourceLaunch,local);
-  assert.deepEqual(Object.keys(harness.data),["sourceLaunch"],"local retry changes no other settings section data");
-  assert.match(shippedConst("SETTINGS_ENDPOINTS"),/sourceLaunch:\(\)=>api\("\/developer\/source-launch"\)/);
-  assert.match(shippedConst("SETTINGS_MANIFEST"),/system:\{required:\["sys"\],secondary:\[[^\]]*"sourceLaunch"/);
-  assert.match(shippedSource("loadSettingsTab"),/tab==="system"&&key==="sourceLaunch"\)return loadSourceLaunchCard\(generation\)/);
-});
-
 test("System keeps its read error and Retry while loading only its independent HTTPS card",async()=>{
   const body={innerHTML:""};let localLoads=0,current=true,painted=0;
   const load=new Function("location","settingsManifest","loadSettingsKey","settingsCurrent","document","esc","httpsSettingsMount","loadHttpsCard","setPageFailure","setPagePhase","SETTINGS_DATA",`${shippedSource("loadSettingsTab")} return loadSettingsTab;`)(
@@ -2504,6 +2852,7 @@ test("HTTPS save conflicts require explicit reload and certificate download stay
   const save=new Function("document","api","settingsCurrent",`
     let SETTINGS_HTTPS_EPOCH=0;const PAGE_RENDER_GENERATION=1;
     const SETTINGS_DATA={https:{node_id:"addressed-node",revision:"1",desired:{port:32443},overrides:[]}};
+    ${shippedSource("httpsFormDesired")}
     ${shippedSource("saveHttpsSettings")} return saveHttpsSettings;`)(
       {getElementById:id=>nodes[id]},async()=>{calls++;throw Object.assign(Error("changed elsewhere"),{status:409});},()=>true);
   const button={disabled:false};await save(button);

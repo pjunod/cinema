@@ -883,11 +883,13 @@ async fn v6_rebuild_preserves_everything() {
     // v149 freezes the byte identity of offline stored subtitles.
     // v150 repairs the legacy settings fold for previously upgraded installations.
     // v151 keeps a viewer's Prepare request on the title demand row.
-    // v152 links a Plex account per user (Plex source connector); v153 and
-    // v154 record Plex imports and Plex playback sessions; v155 keeps each
-    // Plex server's catalogue epoch.
+    // v152 adds personal access tokens and API-key end dates. v153 links a
+    // Plex account per user (Plex source connector); v154 and v155 record
+    // Plex imports and Plex playback sessions; v156 keeps each Plex server's
+    // catalogue epoch; v157-v159 add the Plex session's player key,
+    // predecessor and playing account.
     assert_eq!(
-        version, 155,
+        version, 159,
         "a new migration must be a deliberate bump, not a surprise — \
              the list is append-only and every entry is one somebody shipped"
     );

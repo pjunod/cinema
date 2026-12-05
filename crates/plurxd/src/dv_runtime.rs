@@ -177,19 +177,11 @@ impl VerifiedWindow {
 
 #[cfg(target_os = "linux")]
 impl NativeFelWindow {
-    fn package_splice_window(
+    fn video_for_splice(
         &self,
-        format: &plurx_core::fmp4::video_splice::SpliceVideoFormat,
-        copy_static: &plurx_core::fmp4::video_splice::CopyStaticMetadata,
-        times: &[plurx_core::fmp4::video_splice::CopyPictureTime],
-        copy_timescale: u32,
-        decode_start: u64,
         sequence: u32,
-    ) -> Result<plurx_core::fmp4::Fragment, String> {
-        use plurx_core::fmp4::{
-            track_projection::CopyTrackProjection, video_splice::SpliceBoundary, FragmentReader,
-            Unit,
-        };
+    ) -> Result<(plurx_core::fmp4::Init, plurx_core::fmp4::Fragment), String> {
+        use plurx_core::fmp4::{track_projection::CopyTrackProjection, FragmentReader, Unit};
         let media_error = |error: plurx_core::fmp4::Fmp4Error| error.to_string();
         let mut reader = FragmentReader::new();
         reader.reject_reinitialization();
@@ -207,16 +199,30 @@ impl NativeFelWindow {
         {
             return Err("FEL splice window contains unexpected objects".into());
         }
-        let (video_init, video) = if init.tracks.len() == 1 {
-            (init, fragment)
+        if init.tracks.len() == 1 {
+            Ok((init, fragment))
         } else {
             let split = CopyTrackProjection::new(init).map_err(media_error)?;
             let video = split
                 .segment(&fragment.bytes, sequence)
                 .map_err(media_error)?
                 .video;
-            (split.video_init().clone(), video)
-        };
+            Ok((split.video_init().clone(), video))
+        }
+    }
+
+    fn package_splice_window(
+        &self,
+        format: &plurx_core::fmp4::video_splice::SpliceVideoFormat,
+        copy_static: &plurx_core::fmp4::video_splice::CopyStaticMetadata,
+        times: &[plurx_core::fmp4::video_splice::CopyPictureTime],
+        copy_timescale: u32,
+        decode_start: u64,
+        sequence: u32,
+    ) -> Result<plurx_core::fmp4::Fragment, String> {
+        use plurx_core::fmp4::video_splice::SpliceBoundary;
+        let media_error = |error: plurx_core::fmp4::Fmp4Error| error.to_string();
+        let (video_init, video) = self.video_for_splice(sequence)?;
         format
             .admit(&video_init)
             .map_err(media_error)?
@@ -231,6 +237,34 @@ impl NativeFelWindow {
             )
             .map_err(media_error)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn matched_fel_picture_times(
+    windows: &[NativeFelWindow],
+    ordinary: &plurx_core::fmp4::Fragment,
+    ordinary_video: &plurx_core::fmp4::Track,
+    sample_count: usize,
+) -> Result<Vec<plurx_core::fmp4::video_splice::CopyPictureTime>, String> {
+    let mut digests = Vec::new();
+    let mut previous: Option<&plurx_core::transcode::dv_processing::DvFrameKey> = None;
+    for (key, witness) in windows.iter().flat_map(|window| &window.pictures) {
+        if let Some(old) = previous {
+            if old.absolute_video_index != key.absolute_video_index
+                || old.continuity_epoch != key.continuity_epoch
+                || old.display_ordinal.checked_add(1) != Some(key.display_ordinal)
+            {
+                return Err("FEL splice windows do not cover consecutive source pictures".into());
+            }
+        }
+        previous = Some(key);
+        digests.push(*witness);
+    }
+    if digests.len() != sample_count {
+        return Err("FEL windows do not cover the whole ordinary video segment".into());
+    }
+    plurx_core::fmp4::video_splice::match_splice_pictures(ordinary, ordinary_video, &digests)
+        .map_err(|error| error.to_string())
 }
 
 /// Author a replacement for one entire unpublished rolling segment. The
@@ -253,26 +287,12 @@ pub(crate) fn package_fel_segment(
         .track(output.id)
         .ok_or("FEL splice has no corresponding ordinary video extent")?;
     let mut decode_start = copy_extent.base_decode_time;
-    let mut digests = Vec::new();
-    let mut previous: Option<&plurx_core::transcode::dv_processing::DvFrameKey> = None;
-    for (key, witness) in windows.iter().flat_map(|window| &window.pictures) {
-        if let Some(old) = previous {
-            if old.absolute_video_index != key.absolute_video_index
-                || old.continuity_epoch != key.continuity_epoch
-                || old.display_ordinal.checked_add(1) != Some(key.display_ordinal)
-            {
-                return Err("FEL splice windows do not cover consecutive source pictures".into());
-            }
-        }
-        previous = Some(key);
-        digests.push(*witness);
-    }
-    if digests.len() != copy_extent.sample_count() {
-        return Err("FEL windows do not cover the whole ordinary video segment".into());
-    }
-    let times =
-        plurx_core::fmp4::video_splice::match_splice_pictures(ordinary, ordinary_video, &digests)
-            .map_err(|error| error.to_string())?;
+    let times = matched_fel_picture_times(
+        windows,
+        ordinary,
+        ordinary_video,
+        copy_extent.sample_count(),
+    )?;
     let copy_static =
         plurx_core::fmp4::video_splice::CopyStaticMetadata::of(ordinary, ordinary_video)
             .map_err(|error| error.to_string())?;
@@ -311,6 +331,66 @@ pub(crate) fn package_fel_segment(
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn package_hdr10_fel_segment(
+    windows: &[NativeFelWindow],
+    ordinary_init: &plurx_core::fmp4::Init,
+    ordinary: &plurx_core::fmp4::Fragment,
+    sequence: u32,
+) -> Result<(plurx_core::fmp4::Init, Vec<u8>), String> {
+    use plurx_core::fmp4::video_splice::Hdr10SpliceFormat;
+
+    let ordinary_video = ordinary_init
+        .video()
+        .ok_or("HDR10 copy has no video track")?;
+    let extent = ordinary
+        .track(ordinary_video.id)
+        .ok_or("HDR10 splice has no ordinary video extent")?;
+    let times =
+        matched_fel_picture_times(windows, ordinary, ordinary_video, extent.sample_count())?;
+    let mut decode_start = extent.base_decode_time;
+    let mut consumed = 0;
+    let mut bytes = Vec::new();
+    let mut format = None;
+    for (ordinal, window) in windows.iter().enumerate() {
+        let sequence = u32::try_from(ordinal)
+            .ok()
+            .and_then(|ordinal| sequence.checked_add(ordinal))
+            .ok_or("HDR10 splice fragment sequence overflows")?;
+        let (producer, video) = window.video_for_splice(sequence)?;
+        if format.is_none() {
+            format = Some(
+                Hdr10SpliceFormat::new(ordinary_init, &producer)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        let format = format
+            .as_ref()
+            .expect("first HDR10 fragment establishes the format");
+        let end = consumed + window.pictures.len();
+        let fragment = format
+            .fragment_at_copy_times(
+                &producer,
+                &video,
+                &times[consumed..end],
+                ordinary_video.timescale,
+                decode_start,
+                sequence,
+            )
+            .map_err(|error| error.to_string())?;
+        decode_start = decode_start
+            .checked_add(fragment.tracks[0].duration())
+            .ok_or("HDR10 splice decode clock overflows")?;
+        bytes.extend_from_slice(&fragment.bytes);
+        consumed = end;
+    }
+    if extent.base_decode_time.checked_add(extent.duration()) != Some(decode_start) {
+        return Err("HDR10 splice moved the ordinary decode end".into());
+    }
+    let format = format.ok_or("HDR10 splice has no verified media")?;
+    Ok((format.init().clone(), bytes))
+}
+
+#[cfg(target_os = "linux")]
 impl PrivateWindow {
     /// The encoder maps original source pictures to the generation-local
     /// AAC preroll lattice. Original keys and the global grid remain in
@@ -328,6 +408,7 @@ impl PrivateWindow {
         raster: (u32, u32),
         destination: plurx_core::transcode::dv_processing::DvDestination,
         envelope: Option<plurx_core::transcode::EnhancementRateEnvelope>,
+        hdr10_splice_video: bool,
         runtime_cache: &Path,
         audio_channels: Option<u32>,
     ) -> Result<VerifiedWindow, String> {
@@ -350,43 +431,50 @@ impl PrivateWindow {
         let origin =
             plurx_core::transcode::vod_reconstructed_video_origin(grid, first_global_frame)
                 .map_err(str::to_owned)?;
-        if let Some(envelope) = envelope {
-            let signalled_hrd = plurx_core::transcode::validate_encoded_enhancement_envelope(
-                &self.encoded,
-                envelope,
-            )
-            .map_err(str::to_owned)?;
-            tracing::debug!(target: "plurxd::dv", signalled_hrd, envelope = %envelope.identity(), "observed completed enhancement coded envelope");
+        let verify_enhancement = |encoded: &[u8]| -> Result<(), String> {
+            if let Some(envelope) = envelope {
+                let signalled_hrd =
+                    plurx_core::transcode::validate_encoded_enhancement_envelope(encoded, envelope)
+                        .map_err(str::to_owned)?;
+                tracing::debug!(target: "plurxd::dv", signalled_hrd, envelope = %envelope.identity(), "observed completed enhancement coded envelope");
+            }
+            Ok(())
+        };
+        if !hdr10_splice_video {
+            verify_enhancement(&self.encoded)?;
         }
         let bytes = match destination {
             DvDestination::Sdr => {
                 plurx_core::transcode::dv_processing::dv_author_sdr_window(&self.encoded)
                     .map_err(|error| error.to_string())?
             }
-            DvDestination::Hdr10 => match self.display_target {
-                Some(target) => {
-                    let metadata = target
-                        .output_metadata()
-                        .map_err(|error| error.to_string())?;
+            DvDestination::Hdr10 => {
+                // A master-grade window re-declares the source's own static
+                // metadata; a source that states none stays undeclared.
+                let metadata = match self.display_target {
+                    Some(target) => Some(target.output_metadata()),
+                    None => self
+                        .master_metadata
+                        .map(|metadata| metadata.output_metadata()),
+                }
+                .transpose()
+                .map_err(|error| error.to_string())?;
+                if hdr10_splice_video {
+                    plurx_core::transcode::dv_processing::dv_author_hdr10_splice_window(
+                        &self.encoded,
+                        metadata,
+                    )
+                    .map_err(|error| error.to_string())?
+                } else if let Some(metadata) = metadata {
                     plurx_core::transcode::dv_processing::dv_author_hdr10_window(
                         &self.encoded,
                         metadata,
                     )
                     .map_err(|error| error.to_string())?
+                } else {
+                    self.encoded
                 }
-                // A master-grade window re-declares the source's own static
-                // metadata; a source that states none stays undeclared.
-                None => match self.master_metadata {
-                    Some(metadata) => plurx_core::transcode::dv_processing::dv_author_hdr10_window(
-                        &self.encoded,
-                        metadata
-                            .output_metadata()
-                            .map_err(|error| error.to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?,
-                    None => self.encoded,
-                },
-            },
+            }
             DvDestination::Profile81 => dv_author_profile81_window_with_envelope(
                 &self.encoded,
                 raster,
@@ -398,6 +486,9 @@ impl PrivateWindow {
             )
             .map_err(|e| e.to_string())?,
         };
+        if hdr10_splice_video {
+            verify_enhancement(&bytes)?;
+        }
         let encoded_payloads = dv_validate_encoded_window(
             &bytes,
             raster,
@@ -573,6 +664,7 @@ pub(crate) struct RuntimeRecipe {
     /// display-target policy from the same probe snapshot. Observation only.
     pub(crate) dv_row_facts: Option<plurx_core::playback::dv_provenance::DvRowFacts>,
     pub(crate) destination: plurx_core::transcode::dv_processing::DvDestination,
+    pub(crate) hdr10_splice_video: bool,
     pub(crate) mode: plurx_core::transcode::dv_processing::DvProcessingMode,
     /// Where the renderer was admitted to decode; it sized the graph's CPU debit.
     pub(crate) decode: crate::dv_segment::RendererDecode,
@@ -627,6 +719,7 @@ impl RuntimeRecipe {
         permit: &crate::vodencode::EncodePermit,
         cancellation: &tokio_util::sync::CancellationToken,
         required: Option<&plurx_core::transcode::dv_processing::DvProcessingPlan>,
+        reuse_helper: bool,
     ) -> Result<
         (
             Vec<NativeFelWindow>,
@@ -634,60 +727,95 @@ impl RuntimeRecipe {
         ),
         String,
     > {
-        let mut selected = required.cloned();
-        let mut windows = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if cancellation.is_cancelled() || !self.source.unchanged().await {
-                return Err("native splice lost its source or owner".into());
+        struct EndRun<'a>(&'a crate::dv_segment::WindowRunSlot);
+        impl Drop for EndRun<'_> {
+            fn drop(&mut self) {
+                self.0.end();
             }
-            let worker = permit
-                .clone()
-                .try_claim_worker()
-                .ok_or("FEL worker is occupied")?;
-            let input = crate::source_input::SourceInput::open_current_held(
-                &self.source.handle,
-                "native-fel",
-            )
-            .await?
-            .ok_or("native splice has no original source custody")?;
-            let outcome = self
-                .execute_with_source_input(
-                    file,
-                    plan,
-                    options,
-                    grid,
-                    entry,
-                    executable,
-                    crate::dv_segment::SegmentAdmission::Retained(worker),
-                    Arc::new(crate::prodrun::ProducerSlot::new()),
-                    cancellation.child_token(),
-                    None,
-                    input,
-                    None,
-                    None,
-                    None,
-                    &[],
-                )
-                .await?;
-            let WindowOutcome::Completed((window, decision)) = outcome else {
-                return Err("native splice render cancelled".into());
-            };
-            if let Some(frozen) = &selected {
-                if decision.semantic_digest() != frozen.semantic_digest() {
-                    return Err("native splice changed the qualified rendering recipe".into());
+        }
+
+        // A private helper can serve adjacent picture windows within one
+        // proved rolling segment. It cannot outlive that candidate.
+        let end_run = reuse_helper.then(|| EndRun(&self.window_run));
+        let result = async {
+            let mut selected = required.cloned();
+            let mut windows = Vec::with_capacity(entries.len());
+            for (position, entry) in entries.iter().enumerate() {
+                if cancellation.is_cancelled() || !self.source.unchanged().await {
+                    return Err("native splice lost its source or owner".into());
                 }
-            } else {
-                selected = Some(decision);
+                use crate::dv_segment::SegmentAdmission;
+                let admission = match permit.clone().try_claim_worker() {
+                    Some(worker) => SegmentAdmission::Retained(worker),
+                    None if reuse_helper => {
+                        match self.window_run.claim_for(entry.index, permit).await {
+                            Some(claim) => SegmentAdmission::RunShared(claim),
+                            None => SegmentAdmission::Retained(
+                                permit
+                                    .clone()
+                                    .try_claim_worker()
+                                    .ok_or("FEL worker is occupied")?,
+                            ),
+                        }
+                    }
+                    None => return Err("FEL worker is occupied".into()),
+                };
+                let input = crate::source_input::SourceInput::open_current_held(
+                    &self.source.handle,
+                    "native-fel",
+                )
+                .await?
+                .ok_or("native splice has no original source custody")?;
+                let following = if reuse_helper {
+                    &entries[position + 1..]
+                } else {
+                    &[]
+                };
+                let outcome = self
+                    .execute_with_source_input(
+                        file,
+                        plan,
+                        options,
+                        grid,
+                        entry,
+                        executable,
+                        admission,
+                        Arc::new(crate::prodrun::ProducerSlot::new()),
+                        cancellation.child_token(),
+                        None,
+                        input,
+                        None,
+                        None,
+                        None,
+                        following,
+                    )
+                    .await?;
+                let WindowOutcome::Completed((window, decision)) = outcome else {
+                    return Err("native splice render cancelled".into());
+                };
+                if let Some(frozen) = &selected {
+                    if decision.semantic_digest() != frozen.semantic_digest() {
+                        return Err("native splice changed the qualified rendering recipe".into());
+                    }
+                } else {
+                    selected = Some(decision);
+                }
+                windows.push(window.into_native_fel_window()?);
             }
-            windows.push(window.into_native_fel_window()?);
+            if windows.is_empty() {
+                return Err("native splice produced no windows".into());
+            }
+            Ok((
+                windows,
+                selected.ok_or("native splice has no verified processing plan")?,
+            ))
         }
-        if windows.is_empty() {
-            return Err("native splice produced no windows".into());
+        .await;
+        drop(end_run);
+        if reuse_helper {
+            self.window_run.settle_pending().await;
         }
-        Ok((
-            windows,
-            selected.ok_or("native splice has no verified processing plan")?,
-        ))
+        result
     }
 
     /// The cache key and the window encoder must use the same destination and driver policy.
@@ -1345,6 +1473,7 @@ impl RuntimeRecipe {
                         raster,
                         self.destination,
                         plan.enhancement_rate_envelope(),
+                        self.hdr10_splice_video,
                         &self.runtime_cache,
                         plan.options()
                             .input_has_audio

@@ -945,7 +945,7 @@ def shard_count(remaining):
     return max(1, min(MAX_SHARDS, math.ceil(remaining / TESTS_PER_SHARD)))
 
 
-def make_plan(selection_doc, pending, listing, config, run):
+def make_plan(selection_doc, pending, listing, config, run, fanout=False):
     suites = nextest_suites(listing)
     crates, partitioned, serial_all = {}, [], []
     for crate, entry in sorted(pending["crates"].items()):
@@ -973,8 +973,13 @@ def make_plan(selection_doc, pending, listing, config, run):
         partitioned += remaining
         serial_all += remaining_serial
     count = shard_count(len(partitioned))
+    # A plan that would need two or more shards runs as one shard job that fans its tests out to
+    # spot VMs (validation/fanout/ci.py); a smaller one stays on this path unchanged.
+    executor = "fanout" if fanout and count > 1 else "shards"
+    if executor == "fanout":
+        count = 1
     return {"schema": SCHEMA, "run": run, "head": selection_doc["head"], "base": selection_doc["base"],
-            "shards": count, "crates": crates,
+            "shards": count, "executor": executor, "crates": crates,
             "filters": filter_expressions(partitioned, suites) if partitioned else [],
             "serial_filters": filter_expressions(serial_all, {}) if serial_all else []}
 
@@ -1435,11 +1440,13 @@ def command_plan(args):
     selection_doc, pending = read_json(args.selection), read_json(args.pending)
     config = Config.load(Path(CONFIG).read_text(encoding="utf-8"))
     listing = read_json(args.listing, limit=256 * 1024 * 1024)
-    plan = make_plan(selection_doc, pending, listing, config, int(os.environ.get("GITHUB_RUN_ID", "0")))
+    plan = make_plan(selection_doc, pending, listing, config, int(os.environ.get("GITHUB_RUN_ID", "0")),
+                     fanout=getattr(args, "fanout", False))
     write_json(args.output, plan)
     total = sum(len(c["remaining"]) + len(c["serial"]) for c in plan["crates"].values())
     adopted = sum(len(c["adopted"]) for c in plan["crates"].values())
-    summarize([f"Rust units plan: {total} tests to run in {plan['shards']} shard(s); "
+    where = "on spot VMs (AWS fan-out)" if plan["executor"] == "fanout" else f"in {plan['shards']} shard(s)"
+    summarize([f"Rust units plan: {total} tests to run {where}; "
                f"{adopted} already passed under the same keys."] +
               [f"- `{name}`: {len(c['remaining']) + len(c['serial'])} to run of {c['listing']['count']}"
                for name, c in sorted(plan["crates"].items())])
@@ -1615,6 +1622,8 @@ def main(argv=None):
     p.add_argument("--pending", default=str(STATE / "pending.json"))
     p.add_argument("--listing", required=True)
     p.add_argument("--output", default=str(STATE / "plan.json"))
+    p.add_argument("--fanout", action="store_true",
+                   help="run a plan of two or more shards as one job on AWS spot VMs (validation/fanout/ci.py)")
     p.set_defaults(func=command_plan)
     p = sub.add_parser("shard", help="run one partition of the plan from the archive")
     p.add_argument("--plan", default=str(STATE / "plan.json"))

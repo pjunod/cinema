@@ -56,6 +56,36 @@ fn write_test_executable(path: impl AsRef<std::path::Path>, contents: impl AsRef
 
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn opted_in_collection_deadline_joins_the_original_collector() {
+    let file = tempfile::tempfile().expect("held source");
+    let source = DecodeFactSource::isolated(Arc::new(file));
+    assert!(!source.joins_collection());
+    let source = source.with_joined_collection(true);
+
+    let (release, blocked) = tokio::sync::oneshot::channel();
+    let collector = tokio::spawn(async move {
+        blocked.await.expect("release the original collector");
+    });
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    let observation = await_source_collection(
+        collector,
+        Duration::from_millis(1),
+        None,
+        &cancelled,
+        None,
+        source.joins_collection(),
+    );
+    tokio::pin!(observation);
+    tokio::select! {
+        biased;
+        result = &mut observation => panic!("collector still owns its work: {result:?}"),
+        _ = cancelled.cancelled() => {}
+    }
+    release.send(()).expect("collector is still active");
+    assert_eq!(observation.await, Err(DecodeFactError::Deadline));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn invalid_parser_initialization_removes_the_immutable_snapshot() {

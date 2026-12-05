@@ -816,6 +816,9 @@ pub struct Swept {
     pub bytes_freed: i64,
     /// What the cache occupies now, by the rows.
     pub bytes_after: i64,
+    /// Another sweep of this cache was already running, so this one did
+    /// nothing and its counts are not a measurement.
+    pub coalesced: bool,
 }
 
 /// The cache's disk budget in bytes, or `None` when the cache is switched off.
@@ -884,7 +887,10 @@ pub async fn sweep_with_readers(
 ) -> Swept {
     let Ok(_sweep) = readers.sweep.try_lock() else {
         tracing::debug!(node_id, "cache: coalesced an overlapping local sweep");
-        return Swept::default();
+        return Swept {
+            coalesced: true,
+            ..Swept::default()
+        };
     };
     let mut out = Swept::default();
 

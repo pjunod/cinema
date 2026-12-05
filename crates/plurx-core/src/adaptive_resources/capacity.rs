@@ -72,6 +72,16 @@ impl ResourceCapacity {
         .collect()
     }
 
+    /// Whether a reservation adding `expansion` passes this capacity's
+    /// evidence rule: the ledger's own check with nothing yet held, so an
+    /// Unknown ceiling refuses only where the reservation adds to it.
+    /// Occupancy is not judged here.
+    #[must_use]
+    pub fn admits_by_evidence(self, expansion: ResourceVector, serialized_cold: bool) -> bool {
+        self.check(ResourceVector::default(), expansion, serialized_cold)
+            .is_ok()
+    }
+
     /// [`Self::unknown_measured`] as one log field, `memory=Inaccessible, …`,
     /// or `none`.
     pub fn describe_unknown(&self) -> String {

@@ -107,6 +107,8 @@ async fn storage_domain_pending_is_superseded_by_legacy_sqlite_replace() {
     );
 }
 
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/applied_view.rs"]
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
@@ -779,14 +781,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "analysis_source_admission",
     // Both-backend title publication/cancellation/reprobe and priority
     // contracts in store_contract/dv_title_jobs.rs exercise these five.
-    // The source-fenced FEL verdict/requalification contract exercises these
-    // three methods on every backend in store_contract/dv_title_jobs.rs.
+    // The source-fenced FEL verdict, staleness and pre-v4 carry-over
+    // contracts exercise these on every backend in store_contract/dv_title_jobs.rs.
     "put_dv_fel_verdict",
-    "request_dv_fel_requalification",
     "request_dv_fel_variant",
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    "dv_fel_legacy_verdicts",
     // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
     // the administrator's re-evaluation.
     "reopen_stale_dv_m7_titles",
@@ -929,6 +931,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "enqueue_job",
     "enqueue_job_fenced",
     "retry_background_job",
+    // The Activity page: background_retry_pins_to_one_node_in_its_enqueue
+    // (both backends) and store::background_jobs_activity_tests (SQLite).
+    "front_background_job",
+    "pin_background_job",
+    "job_overview",
+    "list_job_rows",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -20730,6 +20738,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
     assert_eq!(
         imported_tables,
         [
+            "access_tokens_key_expiry",
+            "access_tokens_personal",
             "analysis_attempts",
             "analysis_lifecycle_counters",
             "analysis_requests",
@@ -22962,7 +22972,7 @@ fn contract_inventory_matches_every_store_method() {
     // `annotation_contract_runs_through_dyn_store`.
     // +5: source-revision title demand/readiness, binding, fenced publication
     // and same-node probe priority, explicitly listed in BACKGROUND_JOB_METHODS.
-    // +3: source-fenced FEL verdict write, requalification and verdict counts.
+    // +3: source-fenced FEL verdict write, requalification (since removed) and verdict counts.
     // 27 foreground/background source custody, service, and checkpoint methods,
     // plus library turn readiness and recent job completions.
     // The recovery sweep checks current authority and settlement in the writer.
@@ -23087,21 +23097,105 @@ fn contract_inventory_matches_every_store_method() {
     // generation and publishes under its claim. Both methods are exercised
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
     // 676 -> 677: Fix Match replaces the provider identity and clears stale
-    // metadata under the scan fence. The SQLite regression covers a stale ID.
-    // 677 -> 683: the new `PlexAccountStore` supertrait (Plex source
+    // metadata under the scan fence. The backend contract covers a stale ID.
+    // 677 -> 677: FEL verdict identity v4 removes `request_dv_fel_requalification`
+    // (a play or sweep no longer rescans a title to measure it) and adds
+    // `dv_fel_legacy_verdicts`, the exact pre-v4 carry-over listing, exercised
+    // on both backends by an_exact_pre_v4_fel_verdict_is_carried_over_once.
+    // 677 -> 681: the Activity overview (efc24f93a) adds `front_background_job`,
+    // `pin_background_job`, `job_overview` and `list_job_rows` to
+    // `BackgroundJobStore`, named in its method list above.
+    // 681 -> 687: the new `PlexAccountStore` supertrait (Plex source
     // connector): get, list, put, delete, compare-and-set delete and the
     // compare-and-set check stamp. Named in PLEX_ACCOUNT_METHODS and covered
     // on both backends by plex_account_contract_runs_through_dyn_store.
-    // 683 -> 684: `MediaSessionStore`'s `activate_plex_media_session`, the
+    // 687 -> 688: `MediaSessionStore`'s `activate_plex_media_session`, the
     // Plex twin of the receiver activation (Plex playback design §3). Named
     // in MEDIA_SESSION_METHODS and covered by
     // plex_session_contract_runs_through_dyn_store. The Plex session writers
     // live on `PlexSessionStore`, outside this inventory, like Cinema's.
-    assert_eq!(declared.len(), 684, "review the Store method count");
+    assert_eq!(declared.len(), 688, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
     );
+}
+
+#[tokio::test]
+async fn fix_match_saves_selected_movie_on_every_backend() {
+    use plurx_core::metadata::tmdb::Match;
+    use plurx_core::store::TmdbMatchChange;
+
+    for_each_backend(|store, backend| async move {
+        let (_, file_id) = seed_file(&store, "fix-match").await;
+        let file = store
+            .get_file(file_id)
+            .await
+            .expect("read indexed file")
+            .expect("indexed file exists");
+        let movie = store
+            .get_item(file.item_id)
+            .await
+            .expect("read indexed movie")
+            .expect("indexed movie exists");
+        let library_id = movie.library_id;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("contract clock after epoch")
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let lease = acquired(
+            store
+                .acquire_lease(
+                    &format!("scan:library:{library_id}"),
+                    "node-a",
+                    now,
+                    now + 90_000,
+                )
+                .await
+                .expect("claim library scan lease"),
+            backend,
+        );
+        let successor = publication_successor(&lease);
+        let change = TmdbMatchChange {
+            item_id: file.item_id,
+            library_id,
+            kind: ItemKind::Movie,
+            expected_tmdb_id: None,
+            selection: Match {
+                tmdb_id: 196769,
+                title: "The Hardy Boys Unmasked".into(),
+                year: Some(2006),
+                ..Default::default()
+            },
+        };
+        assert!(
+            store
+                .replace_tmdb_match_fenced(&change, &lease, &successor)
+                .await
+                .unwrap_or_else(|error| panic!("{backend}: save movie match: {error}")),
+            "{backend}: an unmatched movie accepts the selected match"
+        );
+
+        let item = store
+            .get_item(file.item_id)
+            .await
+            .expect("read corrected movie")
+            .expect("original item exists");
+        assert_eq!(item.tmdb_id, Some(196769), "{backend}");
+        assert_eq!(item.title, "The Hardy Boys Unmasked", "{backend}");
+        assert_eq!(item.year, Some(2006), "{backend}");
+
+        let next = publication_successor(&successor);
+        assert!(
+            !store
+                .replace_tmdb_match_fenced(&change, &successor, &next)
+                .await
+                .expect("check confirmation against the updated item"),
+            "{backend}: a stale confirmation cannot replace the match"
+        );
+    })
+    .await;
 }
 
 #[tokio::test]

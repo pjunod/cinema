@@ -187,11 +187,15 @@ jobs:
           ls -l target/rust-units/archive.tar.zst
       - name: Plan the shards
         id: plan
+        # RUST_UNITS_FANOUT=aws (a repository variable, so switching it re-keys nothing) runs a plan
+        # of two or more shards as one shard job on AWS spot VMs (validation/fanout/ci.py).
+        env:
+          FANOUT: ${{ vars.RUST_UNITS_FANOUT == 'aws' && '--fanout' || '' }}
         run: |
           cargo-nextest nextest list --archive-file target/rust-units/archive.tar.zst \
             --workspace-remap . --profile ci --run-ignored all --message-format json \
             > target/rust-units/listing.json
-          python3 -m validation.rust_units plan --listing target/rust-units/listing.json
+          python3 -m validation.rust_units plan --listing target/rust-units/listing.json $FANOUT
       - name: Hand the archive to the shards
         if: steps.plan.outputs.shards != '[]'
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
@@ -200,6 +204,7 @@ jobs:
           path: |
             target/rust-units/archive.tar.zst
             target/rust-units/plan.json
+            target/rust-units/listing.json
           if-no-files-found: error
           overwrite: true
           retention-days: 1
@@ -293,12 +298,23 @@ jobs:
         # planning collector admits; the Dockerfile `ci` stage now sets this
         # too, and it leaves the step at that image's re-pin, which ci.yml's
         # reviewed source-gate continuation (run 8816) holds back for now.
+        # A fan-out plan's one shard sends its tests to AWS spot VMs and prints their evidence
+        # here (validation/fanout/ci.py); the key reaches only this step.
         env:
           PLURX_BOUND_FFPROBE: /usr/local/lib/plurx/ffprobe
-        run: >-
-          python3 -m validation.rust_units shard
-          --archive target/rust-units/archive.tar.zst
-          --index ${{ matrix.shard }} --threads 2
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_FANOUT_CI_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_FANOUT_CI_SECRET }}
+          RUST_UNITS_FANOUT_VCPU: ${{ vars.RUST_UNITS_FANOUT_VCPU }}
+          RUST_UNITS_FANOUT_SLOTS: ${{ vars.RUST_UNITS_FANOUT_SLOTS }}
+        run: |
+          if [ "$(python3 -c 'import json; print(json.load(open("target/rust-units/plan.json")).get("executor", "shards"))')" = fanout ]; then
+            python3 -m validation.fanout.ci --archive target/rust-units/archive.tar.zst \
+              --listing target/rust-units/listing.json
+          else
+            unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+            python3 -m validation.rust_units shard --archive target/rust-units/archive.tar.zst \
+              --index ${{ matrix.shard }} --threads 2
+          fi
       - name: Hand the shard receipt to the verdict
         uses: https://data.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4
         with:
@@ -577,6 +593,13 @@ jobs:
           mapfile -t filters < <(cd "$RUST_UNITS_TOOLS" && python3 -m validation.rust_units \
             baseline-filter --failures "$RUST_UNITS_TOOLS/failures.json")
           output="$RUST_UNITS_TOOLS/merge-base-nextest.log"
+          # The container's /tmp is an overlay, which custody refuses as a
+          # durable filesystem; run on the checkout's disk as the shards do
+          # (validation.rust_units.use_checkout_test_tmp), or every custody
+          # test reads as failing at the merge-base.
+          mkdir -p target/rust-units
+          TMPDIR="$(mktemp -d "$PWD/target/rust-units/shard-tmp-XXXXXX")"
+          export TMPDIR
           args=()
           for expression in "${filters[@]}"; do args+=(-E "$expression"); done
           set +e
@@ -584,6 +607,7 @@ jobs:
             --config-file "$RUST_UNITS_TOOLS/nextest.toml" --profile ci --no-fail-fast \
             --color never --run-ignored all --test-threads 2 "${args[@]}" 2>&1 | tee "$output"
           echo "merge-base nextest exited ${PIPESTATUS[0]}"
+          rm -rf -- "$TMPDIR"
           set -e
           cd "$RUST_UNITS_TOOLS"
           python3 -m validation.rust_units classify \

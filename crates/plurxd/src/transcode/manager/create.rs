@@ -1,8 +1,14 @@
+#[cfg(target_os = "linux")]
+use super::manager_publication::RollingHdr10PictureConstraints;
 use crate::transcode::VodCopyLayout;
 use crate::vodserve::StagedProcessedPredecessor;
 
 struct PreparedEncodingAdmission<'a> {
     permit: &'a mut Option<crate::vodencode::EncodePermit>,
+    #[cfg(target_os = "linux")]
+    hdr10_picture_constraints: Option<RollingHdr10PictureConstraints>,
+    #[cfg(target_os = "linux")]
+    incumbent_hevc_level_idc: Option<u8>,
     #[cfg(target_os = "linux")]
     deadline: tokio::time::Instant,
     #[cfg(target_os = "linux")]
@@ -20,6 +26,46 @@ struct SourceProcessedInput<'a> {
     producer: Arc<crate::prodrun::ProducerSlot>,
     cancel: tokio_util::sync::CancellationToken,
     authority: Arc<crate::transcode::source_actor::SourceProducerAuthority>,
+}
+
+/// A small driver identity file (`/proc/driver/nvidia/...`), bounded.
+/// This process's FFmpeg release class, read once: the binary does not
+/// change under a running daemon (a deploy restarts it).
+#[cfg(target_os = "linux")]
+async fn fel_ffmpeg_class() -> Result<String, String> {
+    static CLASS: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    CLASS
+        .get_or_try_init(|| async {
+            let text = crate::ffmpeg::probe_ffmpeg(&["-version"])
+                .await
+                .map_err(|error| format!("FFmpeg version unavailable: {error}"))?;
+            let line = text
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .ok_or("FFmpeg printed no version")?;
+            Ok::<_, String>(plurx_core::transcode::dv_fel_qualification::ffmpeg_class(
+                line,
+            ))
+        })
+        .await
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
+async fn read_fel_identity_file(path: &std::path::Path) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("NVIDIA qualification identity unavailable: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(16385)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 16384 {
+        return Err("NVIDIA qualification identity exceeds its bound".into());
+    }
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(target_os = "linux")]
@@ -487,14 +533,17 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, crate::vodserve::RetainedOutputCapture::New),
+            None,
             plan,
         )
         .await
     }
 
     /// Start a provisional make-before-break worker only from spare capacity.
+    /// `placed_by` is the authenticated peer whose remote START this is;
     /// `plan` is the owner's plan at the ingress's binding (D3b,
     /// `start_plan::owner_plan`).
+    #[allow(clippy::too_many_arguments)] // the start's identity, budget, origin and plan
     pub(crate) async fn create_cluster_session_for_receiver(
         &self,
         request: (&SessionRequest, Option<u8>, Option<&RetainedOutputFacts>),
@@ -502,6 +551,7 @@ impl TranscodeManager {
         user_name: &str,
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let capture = if request.1 == Some(1) {
@@ -521,6 +571,7 @@ impl TranscodeManager {
             deadline,
             admitted_serving_generation,
             (Priority::Live, capture),
+            placed_by,
             plan,
         )
         .await
@@ -549,6 +600,7 @@ impl TranscodeManager {
                 crate::vodserve::RetainedOutputCapture::New,
             ),
             None,
+            None,
         )
         .await
     }
@@ -562,6 +614,7 @@ impl TranscodeManager {
         deadline: tokio::time::Instant,
         admitted_serving_generation: u64,
         priority: (Priority, crate::vodserve::RetainedOutputCapture),
+        placed_by: Option<&str>,
         plan: Option<&crate::http::hls::start_plan::StartPlan>,
     ) -> Result<ClusterSessionStart, String> {
         let serving_admission = ClusterServingAdmission {
@@ -596,6 +649,24 @@ impl TranscodeManager {
                 plan,
             )
             .await?;
+        // Only the START that created the worker names who placed it; a
+        // replayed START returns the existing session and changes nothing.
+        if let (true, Some(node_id)) = (creation.created, placed_by) {
+            let rolling = self
+                .sessions
+                .lock()
+                .await
+                .get(&creation.info.session_id)
+                .map(|session| session.placed_by.set(node_id.to_owned()))
+                .is_some();
+            // A remote START the VOD presentation serves lives in the VOD
+            // registry, not the rolling map.
+            if !rolling {
+                self.vod
+                    .mark_placed_by(&creation.info.session_id, node_id)
+                    .await;
+            }
+        }
         replacement.publish_fenceable(&creation.info.session_id);
         Ok(ClusterSessionStart {
             info: creation.info,
@@ -1525,39 +1596,61 @@ impl TranscodeManager {
                 convert_dolby_vision,
                 dual_layer_as_copied,
             } => {
-                self.start_copy_with_audio_offset(
-                    req.file_id,
-                    req.start_seconds,
-                    audio_index,
-                    req.audio_offset_ms,
-                    CopySessionOptions {
-                        convert_dolby_vision,
-                        transcode_audio: aac,
-                        preserve_dolby_vision,
-                        dual_layer_as_copied,
-                        hdr10plus_generated: crate::hdr10plus_copy_serving::wants_generated(req),
-                    },
-                    user_name,
-                    supersession_user,
-                    recovery,
-                    replacement_deadline,
-                    takeover,
-                    &req.playback_id,
-                    req.automatic,
-                    req.audio_delivery.as_ref(),
-                    req.retain_output,
-                    req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
+                let hdr10plus_generated = crate::hdr10plus_copy_serving::wants_generated(req);
+                let open_copy = |allow_native_fel, #[cfg(target_os = "linux")] prepared| {
+                    self.start_copy_with_audio_offset(
+                        req.file_id,
+                        req.start_seconds,
+                        audio_index,
+                        req.audio_offset_ms,
+                        CopySessionOptions {
+                            convert_dolby_vision,
+                            transcode_audio: aac,
+                            preserve_dolby_vision,
+                            dual_layer_as_copied,
+                            hdr10plus_generated,
+                        },
+                        user_name,
+                        supersession_user,
+                        recovery,
+                        replacement_deadline,
+                        takeover.clone(),
+                        &req.playback_id,
+                        req.automatic,
+                        req.audio_delivery.as_ref(),
+                        req.retain_output,
+                        req.source_telemetry == Some(crate::transcode::SourceTelemetry::FilmV1),
+                        allow_native_fel,
+                        req.split_audio,
+                        req.rolling_hls_layout.as_ref(),
+                        plan,
+                        #[cfg(target_os = "linux")]
+                        prepared,
+                    )
+                };
+                let started = open_copy(
                     cfg!(target_os = "linux")
                         && req.native_fel_split_requested()
                         && (initial_native_fel
                             || (req.start_seconds == 0.0 && replacement_deadline.is_none())),
-                    req.split_audio,
-                    req.rolling_hls_layout.as_ref(),
-                    plan,
                     #[cfg(target_os = "linux")]
                     prepared_native_fel,
                 )
-                .await
+                .await;
+                #[cfg(target_os = "linux")]
+                let started = match started {
+                    Err(error)
+                        if vod_refusal(&error).is_some_and(|(code, _)| {
+                            code == super::manager_start::NATIVE_CRA_RESUME_RETRY_MUXED
+                        }) =>
+                    {
+                        tracing::info!(target: "plurxd::transcode", file_id = req.file_id,
+                            %error, "settled unissued CRA Resume; starting a fresh ordinary mux");
+                        open_copy(false, None).await
+                    }
+                    other => other,
+                };
+                started
             }
         }?;
         let session = self.sessions.lock().await.get(&started.session_id).cloned();
@@ -2019,6 +2112,20 @@ impl TranscodeManager {
             .await
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn bind_completed_hdr10_picture_recipe(
+        plan: plurx_core::transcode::ResolvedTranscode,
+        options: &mut TranscodeOptions,
+    ) -> Result<plurx_core::transcode::ResolvedTranscode, &'static str> {
+        let pictures = plan
+            .into_hdr10_splice_video()
+            .ok_or("completed HDR10 processing has no picture-only recipe")?;
+        let picture_options = pictures.options();
+        options.audio.clone_from(&picture_options.audio);
+        options.audio_index = picture_options.audio_index;
+        Ok(pictures)
+    }
+
     /// Freeze the same completed-window encoder for live and prepared media.
     #[cfg(target_os = "linux")]
     pub(super) async fn resolve_completed_dv_window_plan(
@@ -2116,7 +2223,7 @@ impl TranscodeManager {
             .ok_or("the processing helper is unavailable on this node")?;
         use plurx_core::transcode::dv_fel_qualification as q;
         let backend_identity = self
-            .fel_identity_for_encoder(&tools.backend_digest(), encoder)
+            .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), encoder)
             .await?;
         let request = q::FelRecipeRequest::new(
             backend_identity,
@@ -2147,12 +2254,7 @@ impl TranscodeManager {
         }
         match Self::fel_gate(
             true,
-            q::verdict_state(
-                planning.probe_json.as_deref(),
-                planning.file.size,
-                planning.file.mtime,
-                &request.identity,
-            ),
+            q::verdict_for(planning.probe_json.as_deref(), &request),
         ) {
             FelGate::Serve => Ok(()),
             FelGate::Decline(reason) => Err(reason),
@@ -2193,7 +2295,7 @@ impl TranscodeManager {
             let Ok(Some(tools)) = crate::vodencode::dv_runtime::ToolSet::capture().await else {
                 return false;
             };
-            self.fel_identity(&tools.backend_digest())
+            self.fel_identity(&tools.fel_reconstruction_identity())
                 .await
                 .is_ok_and(|identity| identity == wait.request.backend_identity)
         }
@@ -2216,14 +2318,11 @@ impl TranscodeManager {
 
     /// The route's answer for one title from its stored verdict for
     /// `identity`: served, declined with the verdict's reason, or (no
-    /// verdict) measured: the title's qualification is requested and the play
-    /// keeps the plain conversion meanwhile.
+    /// verdict) being measured: the play keeps the plain conversion meanwhile.
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) async fn fel_route_decision(
-        &self,
+    pub(crate) fn fel_route_decision(
         file: &plurx_core::domain::MediaFile,
         probe_json: Option<&str>,
-        scanner: &str,
         identity: &str,
     ) -> Result<(), String> {
         use plurx_core::transcode::dv_fel_qualification as q;
@@ -2231,16 +2330,72 @@ impl TranscodeManager {
         match Self::fel_gate(true, state) {
             FelGate::Serve => Ok(()),
             FelGate::Decline(reason) => Err(reason),
-            FelGate::Measure => {
-                self.request_fel_qualification(file.id, scanner).await;
-                Err(Self::fel_being_measured().into())
-            }
+            FelGate::Measure => Err(Self::fel_being_measured().into()),
         }
     }
 
+    /// The class of this node's FEL qualification encoder: encoder family,
+    /// the PCI model of the GPU that encodes and the driver's release. Nodes
+    /// with the same class share verdicts; a verdict never crosses classes.
     #[cfg(target_os = "linux")]
-    async fn fel_encoder_identity_for(&self, encoder: Encoder) -> Result<String, String> {
-        use tokio::io::AsyncReadExt;
+    pub(crate) async fn fel_encoder_class(
+        &self,
+        encoder: Encoder,
+    ) -> Result<plurx_core::transcode::dv_fel_qualification::EncoderClass, String> {
+        use plurx_core::transcode::dv_fel_qualification::{driver_class, EncoderClass};
+        Self::require_fel_qualification_backend(encoder)?;
+        let ffmpeg = fel_ffmpeg_class().await?;
+        if encoder == Encoder::Nvenc {
+            // NVENC uses the driver's default GPU: never guess which model
+            // encodes on a machine with more than one.
+            let devices: Vec<_> = self
+                .caps
+                .graphics_devices
+                .iter()
+                .filter(|device| device.vendor_id == "0x10de")
+                .collect();
+            let [device] = devices.as_slice() else {
+                return Err("NVIDIA FEL qualification requires one identified NVIDIA GPU; the default encoder device is ambiguous on a multi-GPU node".into());
+            };
+            let driver =
+                read_fel_identity_file(std::path::Path::new("/proc/driver/nvidia/version")).await?;
+            return Ok(EncoderClass {
+                family: format!("{encoder:?}"),
+                gpu: format!("{}:{}", device.vendor_id, device.device_id),
+                driver: driver_class(&driver),
+                ffmpeg,
+            });
+        }
+        let driver = self
+            .caps
+            .vaapi_driver
+            .as_deref()
+            .ok_or("this node's VA driver was not identified by its startup probe")?;
+        let path = plurx_core::transcode::vaapi_device();
+        // A render node the startup probe could not tie to a PCI model (no
+        // sysfs, a symlinked device) is named by its path: stable on this
+        // node, and never shared with another node's GPU by accident.
+        let gpu = self
+            .caps
+            .graphics_devices
+            .iter()
+            .find(|device| device.render_node.as_deref() == Some(path.as_str()))
+            .map_or_else(
+                || format!("render-node:{path}"),
+                |device| format!("{}:{}", device.vendor_id, device.device_id),
+            );
+        Ok(EncoderClass {
+            family: format!("{encoder:?}"),
+            gpu,
+            driver: driver_class(driver),
+            ffmpeg,
+        })
+    }
+
+    /// The v3 encoder identity (FFmpeg build, full driver text, render device
+    /// and slot). Only [`Self::fel_legacy_v3_identity`] uses it.
+    #[cfg(target_os = "linux")]
+    async fn fel_legacy_v3_encoder_identity(&self, encoder: Encoder) -> Result<String, String> {
         let ffmpeg = crate::ffmpeg::EncodedExecutable::capture().await?;
         if encoder == Encoder::Nvenc {
             // NVENC currently uses the driver's default GPU. Do not let a
@@ -2254,20 +2409,7 @@ impl TranscodeManager {
             if devices.len() != 1 {
                 return Err("NVIDIA FEL qualification requires one identified NVIDIA GPU; the default encoder device is ambiguous on a multi-GPU node".into());
             }
-            async fn read_identity(path: &std::path::Path) -> Result<String, String> {
-                let file = tokio::fs::File::open(path)
-                    .await
-                    .map_err(|e| format!("NVIDIA qualification identity unavailable: {e}"))?;
-                let mut bytes = Vec::new();
-                file.take(16385)
-                    .read_to_end(&mut bytes)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if bytes.len() > 16384 {
-                    return Err("NVIDIA qualification identity exceeds its bound".into());
-                }
-                String::from_utf8(bytes).map_err(|e| e.to_string())
-            }
+            let read_identity = read_fel_identity_file;
             let device = devices[0];
             let renderer_device = plurx_core::transcode::vaapi_device();
             let renderer_binding = self
@@ -2289,7 +2431,7 @@ impl TranscodeManager {
             {
                 return Err("NVIDIA qualification requires the physical GPU UUID".into());
             }
-            return Ok(plurx_core::transcode::dv_fel_qualification::encoder_identity(
+            return Ok(plurx_core::transcode::dv_fel_qualification::legacy_v3_encoder_identity(
                 &ffmpeg.digest, &format!("Nvenc:{driver}:renderer-vaapi-driver={:?}:renderer-device={renderer_device}:{renderer_binding:?}", self.caps.vaapi_driver),
                 &format!("{} {}:{} {information} CUDA_VISIBLE_DEVICES={:?} NVIDIA_VISIBLE_DEVICES={:?}", device.id, device.vendor_id, device.device_id,
                     std::env::var_os("CUDA_VISIBLE_DEVICES"), std::env::var_os("NVIDIA_VISIBLE_DEVICES"))));
@@ -2315,7 +2457,7 @@ impl TranscodeManager {
                 },
             );
         Ok(
-            plurx_core::transcode::dv_fel_qualification::encoder_identity(
+            plurx_core::transcode::dv_fel_qualification::legacy_v3_encoder_identity(
                 &ffmpeg.digest,
                 driver,
                 &device,
@@ -2323,22 +2465,51 @@ impl TranscodeManager {
         )
     }
 
-    /// The full key of this node's actual completed encoder. The AMD recipe
-    /// retains its existing identity; Intel and NVIDIA cannot consume it.
+    /// The full key of this node's actual completed encoder for
+    /// `reconstruction` (`ToolSet::fel_reconstruction_identity`). The AMD
+    /// recipe keeps its plain recipe name; Intel and NVIDIA name theirs.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn fel_identity(&self, scanner: &str) -> Result<String, String> {
-        self.fel_identity_for_encoder(scanner, self.fel_qualification_encoder().await?)
+    pub(crate) async fn fel_identity(&self, reconstruction: &str) -> Result<String, String> {
+        self.fel_identity_for_encoder(reconstruction, self.fel_qualification_encoder().await?)
             .await
+    }
+
+    /// This node's v3 FEL identity under the whole-bundle `backend_digest`:
+    /// the key its own pre-v4 verdicts were stored under, if this exact
+    /// configuration measured them.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn fel_legacy_v3_identity(
+        &self,
+        backend_digest: &str,
+    ) -> Result<String, String> {
+        let encoder = self.fel_qualification_encoder().await?;
+        Self::require_fel_qualification_backend(encoder)?;
+        Ok(
+            plurx_core::transcode::dv_fel_qualification::legacy_v3_identity(
+                backend_digest,
+                &self.fel_recipe(encoder),
+                &self.fel_legacy_v3_encoder_identity(encoder).await?,
+            ),
+        )
     }
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn fel_identity_for_encoder(
         &self,
-        scanner: &str,
+        reconstruction: &str,
         encoder: Encoder,
     ) -> Result<String, String> {
         Self::require_fel_qualification_backend(encoder)?;
-        let recipe = if encoder == Encoder::Vaapi
+        Ok(plurx_core::transcode::dv_fel_qualification::identity(
+            reconstruction,
+            &self.fel_recipe(encoder),
+            &self.fel_encoder_class(encoder).await?,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fel_recipe(&self, encoder: Encoder) -> String {
+        if encoder == Encoder::Vaapi
             && self.caps.vaapi_hdr_policy
                 == Some(plurx_core::transcode::VaapiHdrPolicy::MesaRadeonsiVbaq)
         {
@@ -2351,12 +2522,7 @@ impl TranscodeManager {
                     .then_some(self.caps.vaapi_hdr_policy)
                     .flatten()
             )
-        };
-        Ok(plurx_core::transcode::dv_fel_qualification::identity(
-            scanner,
-            &recipe,
-            &self.fel_encoder_identity_for(encoder).await?,
-        ))
+        }
     }
 
     /// The route's decision from this node's capability and the title's
@@ -2389,43 +2555,23 @@ impl TranscodeManager {
         "waiting for this title and reconstruction recipe's quality measurement (queued or running)"
     }
 
-    /// Rebind the title's scan demand so the title job runs again and
-    /// measures it. At most once per title per six hours on this node: a node
-    /// that cannot measure (no capable GPU) may pick the job up, and a play
-    /// must not turn that into repeated full-title rescans.
+    /// Whether this node may ask for `file_id`'s FEL measurement now: at most
+    /// once per title per six hours, so a sweep that finds a title still
+    /// unmeasured (queued behind other work, or its measurement deferred)
+    /// does not re-request it on every pass.
     #[cfg(target_os = "linux")]
-    pub(crate) async fn request_fel_qualification(&self, file_id: i64, scanner: &str) {
-        {
-            let mut requests = self
-                .fel_requalification_requests
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = std::time::Instant::now();
-            requests.retain(|_, at| now.duration_since(*at) < FEL_REQUALIFICATION_INTERVAL);
-            if requests.contains_key(&file_id) {
-                return;
-            }
-            requests.insert(file_id, now);
+    pub(crate) fn fel_requalification_due(&self, file_id: i64) -> bool {
+        let mut requests = self
+            .fel_requalification_requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        requests.retain(|_, at| now.duration_since(*at) < FEL_REQUALIFICATION_INTERVAL);
+        if requests.contains_key(&file_id) {
+            return false;
         }
-        match self
-            .store
-            .request_dv_fel_requalification(
-                file_id,
-                scanner,
-                crate::dv_tools::TITLE_SCANNER_GENERATION,
-            )
-            .await
-        {
-            Ok(true) => {
-                tracing::info!(target: "plurxd::dv", file_id, "FEL qualification requested")
-            }
-            Ok(false) => {
-                tracing::debug!(target: "plurxd::dv", file_id, "FEL qualification has no title demand")
-            }
-            Err(error) => {
-                tracing::warn!(target: "plurxd::dv", file_id, %error, "FEL qualification request failed")
-            }
-        }
+        requests.insert(file_id, now);
+        true
     }
 
     /// The node's reconstruction slot, preemptibly, and the GPU and CPU a
@@ -2790,9 +2936,23 @@ impl TranscodeManager {
         request: &SessionRequest,
         recovery: &SessionRecoveryIdentity,
         hdr10_intent: bool,
+        hdr10_pictures_only: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
-        self.prepare_processed_upgrade_before(session_id, request, recovery, hdr10_intent, None)
-            .await
+        let Some(ask) = request.processed_upgrade_ask() else {
+            return Ok(None);
+        };
+        self.prepare_processed_upgrade_with_source(
+            session_id,
+            request,
+            recovery,
+            hdr10_intent,
+            &ask,
+            None,
+            None,
+            None,
+            hdr10_pictures_only,
+        )
+        .await
     }
 
     /// `peer_cutoff` is an original peer preparation's continuous deadline and
@@ -2821,6 +2981,7 @@ impl TranscodeManager {
             None,
             None,
             peer_cutoff,
+            false,
         )
         .await
     }
@@ -2861,6 +3022,7 @@ impl TranscodeManager {
                 }),
                 Some(deadline),
                 None,
+                false,
             )
             .await?
             .ok_or("Source processed upgrade no longer applies")?;
@@ -2884,6 +3046,7 @@ impl TranscodeManager {
             &plurx_core::cluster::clock::ContinuousDeadline,
             &std::sync::atomic::AtomicBool,
         )>,
+        hdr10_pictures_only: bool,
     ) -> Result<Option<ProcessedUpgradeTrial>, String> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -2896,6 +3059,7 @@ impl TranscodeManager {
                 source,
                 source_deadline,
                 peer_cutoff,
+                hdr10_pictures_only,
             );
             Ok(None)
         }
@@ -2946,6 +3110,27 @@ impl TranscodeManager {
                 return Ok(None);
             };
             let profile81 = destination == DvDestination::Profile81;
+            if hdr10_pictures_only && destination != DvDestination::Hdr10 {
+                return Err(
+                    "the rolling HDR10 picture upgrade requires an HDR10 destination".into(),
+                );
+            }
+            let hdr10_picture_constraints = if hdr10_pictures_only {
+                Some(
+                    self.rolling_hdr10_picture_constraints(session_id)
+                        .await
+                        .ok_or("the HDR10 picture trial lost its rolling picture or soundtrack")?,
+                )
+            } else {
+                None
+            };
+            // Native Profile 8.1 keeps the decoder envelope already opened by
+            // the viewer. Qualify both new and retained roots against it.
+            let incumbent_hevc_level_idc = if profile81 && source.is_none() {
+                self.committed_native_fel_hevc_level(session_id).await
+            } else {
+                hdr10_picture_constraints.and_then(|constraints| constraints.hevc_level_idc)
+            };
             let caps = original
                 .canonical_caps
                 .as_ref()
@@ -3057,10 +3242,14 @@ impl TranscodeManager {
                 }
             });
             let source_evidence = source.as_ref().map(|input| (input.evidence, input.proof));
-            let reuse_scope = original
-                .catalog_query
-                .as_ref()
-                .and_then(|query| self.processed_hint_key(&planning, query));
+            let reuse_scope = if hdr10_pictures_only {
+                None
+            } else {
+                original
+                    .catalog_query
+                    .as_ref()
+                    .and_then(|query| self.processed_hint_key(&planning, query))
+            };
             let reused = if let Some(scope) = reuse_scope.filter(|_| !peer_preparation) {
                 let captured = if source.is_some() {
                     self.vod
@@ -3102,6 +3291,7 @@ impl TranscodeManager {
                             root.encoding.plan.enhancement_rate_envelope().filter(|envelope|envelope.provenance()==plurx_core::transcode::EnhancementRateProvenance::HeldVideoStream)
                                 .map(|envelope|u64::from(envelope.target_kbps())*1000),
                             original,
+                            incumbent_hevc_level_idc,
                         )?;
                         if destination == DvDestination::Profile81 {
                             self.reconstruction_qualified(
@@ -3146,6 +3336,8 @@ impl TranscodeManager {
                             Some(super::planning_hwaccel_preference(&planning)),
                             Some(PreparedEncodingAdmission {
                                 permit: &mut credit,
+                                hdr10_picture_constraints,
+                                incumbent_hevc_level_idc,
                                 deadline,
                                 original_cutoff: continuous,
                             }),
@@ -3250,15 +3442,31 @@ impl TranscodeManager {
             }
             let facts = Self::quality_facts_from_snapshot(&planning)
                 .ok_or("processed client facts unavailable")?;
-            let candidate = super::manager_candidates::prepared_processed_candidate(
-                digest,
-                &encoding.plan,
-                &encoding.options,
-                caps,
-                &facts,
-                destination,
-                projected.audio_delivery.as_ref(),
-            )?;
+            let candidate = if let Some(constraints) = hdr10_picture_constraints {
+                if self.rolling_hdr10_picture_constraints(session_id).await != Some(constraints) {
+                    return Err(
+                        "the rolling picture or soundtrack changed during HDR10 picture verification".into(),
+                    );
+                }
+                super::manager_candidates::prepared_hdr10_picture_candidate(
+                    digest,
+                    &encoding.plan,
+                    &encoding.options,
+                    caps,
+                    &facts,
+                    constraints.soundtrack_bps,
+                )?
+            } else {
+                super::manager_candidates::prepared_processed_candidate(
+                    digest,
+                    &encoding.plan,
+                    &encoding.options,
+                    caps,
+                    &facts,
+                    destination,
+                    projected.audio_delivery.as_ref(),
+                )?
+            };
             trial.audio_delivery = encoding.options.audio.clone();
             let mut context = Self::candidate_context(&candidate);
             context.display_target = display_target;
@@ -3539,6 +3747,16 @@ impl TranscodeManager {
         let hwaccel =
             hwaccel.or_else(|| plan.map(|plan| super::planning_hwaccel_preference(&plan.snapshot)));
         let processed_trial = prepared_admission.is_some();
+        #[cfg(target_os = "linux")]
+        let hdr10_picture_constraints = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.hdr10_picture_constraints);
+        #[cfg(target_os = "linux")]
+        let incumbent_hevc_level_idc = prepared_admission
+            .as_ref()
+            .and_then(|admission| admission.incumbent_hevc_level_idc);
+        #[cfg(target_os = "linux")]
+        let hdr10_pictures_only = hdr10_picture_constraints.is_some();
         if source_evidence.is_some() && processed_trial && processed_work.is_none()
             || processed_work.is_some() && (!processed_trial || source_evidence.is_none())
         {
@@ -4379,10 +4597,16 @@ impl TranscodeManager {
                         plurx_core::transcode::dv_processing::DvDestination::Hdr10) {
                         let processing_ask = processed_work.map(|work| &work.ask).or(request_ask.as_ref())
                             .ok_or("processed rate requires current admitted client facts")?;
+                        let mut budget_options = processed_options.clone();
+                        if let Some(constraints) = hdr10_picture_constraints {
+                            budget_options.audio_bitrate_kbps = u32::try_from(constraints.soundtrack_bps.div_ceil(1000))
+                                .map_err(|_| "the rolling soundtrack bitrate exceeds the encoder budget")?;
+                        }
                         let envelope = Self::processed_enhancement_envelope_with_ask(&planning, req,
-                            &processed_options, retained.0.options().input_has_audio,
+                            &budget_options, retained.0.options().input_has_audio || hdr10_pictures_only,
                             crate::ffmpeg::has_dovi_rpu().await, destination,
-                            plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask)?;
+                            plurx_core::transcode::enhancement_stream_rate(&document,retained.0.decode().input_video_stream()), processing_ask,
+                            incumbent_hevc_level_idc)?;
                         processed_options.video_bitrate_kbps = envelope.target_kbps();
                         Some(envelope)
                     } else { None };
@@ -4394,6 +4618,14 @@ impl TranscodeManager {
                         grid,
                         &planning,
                     ).await?;
+                    // The ordinary plan above attests the source and encoder
+                    // before the completed HDR10 output exists. Only this
+                    // completed recipe can relinquish audio to the rolling owner.
+                    let processed_plan = if hdr10_pictures_only {
+                        Self::bind_completed_hdr10_picture_recipe(processed_plan, &mut processed_options)?
+                    } else {
+                        processed_plan
+                    };
                     if destination == plurx_core::transcode::dv_processing::DvDestination::Profile81 {
                         self.reconstruction_qualified(&planning,
                             enhancement_envelope.ok_or("FEL recipe lost its frozen envelope")?,
@@ -4451,7 +4683,7 @@ impl TranscodeManager {
                         display_target_note: processed_work.and_then(|work| work.ask.display_target_note.clone()).or_else(|| request_ask.as_ref().and_then(|ask| ask.display_target_note.clone())),
                         dv_row_facts: processed_work.map_or_else(|| request_ask.as_ref().and_then(|ask| ask.dv_row_facts.clone()), |work| work.ask.dv_row_facts.clone()),
                         source_mastering, source_mastering_minimum, source_master_metadata,
-                        destination, mode, decode: renderer_decode, reconstruction_slot, encoder: processed_encoder,
+                        destination, hdr10_splice_video: hdr10_pictures_only, mode, decode: renderer_decode, reconstruction_slot, encoder: processed_encoder,
                         vaapi_hdr_policy: (processed_encoder == Encoder::Vaapi).then_some(self.caps.vaapi_hdr_policy).flatten(),
                         runtime_cache: self.runtime_cache.clone(),
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")
@@ -4569,11 +4801,7 @@ impl TranscodeManager {
         .then(Arc::default);
         // Generated HDR10+ only where nothing is carried, and only from a
         // completed scan of this exact file.
-        let display_peak_known = crate::hdr10plus_copy_serving::display_peak_known(
-            req.candidate_context
-                .as_ref()
-                .and_then(|context| context.canonical_caps.as_ref()),
-        );
+        let display_peak_known = crate::hdr10plus_copy_serving::request_display_peak_known(req);
         let hdr10plus_generated = if hdr10plus.is_none()
             && crate::vodencode::generates_hdr10plus(
                 file,

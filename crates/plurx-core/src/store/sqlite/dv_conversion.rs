@@ -1816,18 +1816,21 @@ mod tests {
             // v151 adds the Prepare column and its index to the title demand
             // table. The guarded title rewind removes the entire v4 extension.
             "ADD COLUMN prepare_until_ms",
-            // v152–v154: the Plex accounts and the Plex import/session
+            // v152 adds the access token extension; the source-tail rewind
+            // removes it while it is empty.
+            "CREATE TABLE IF NOT EXISTS access_tokens_schema",
+            // v153–v155: the Plex accounts and the Plex import/session
             // adjuncts. The shared rewind drops them while they are empty.
             "CREATE TABLE plex_accounts",
             "CREATE TABLE sharing_plex_imports",
             "CREATE TABLE sharing_plex_sessions",
-            // v155: Plex server epochs, also dropped while empty.
+            // v156: Plex server epochs, also dropped while empty.
             "CREATE TABLE plex_server_epochs",
-            // v156: the Plex session player key, dropped with its table.
+            // v157: the Plex session player key, dropped with its table.
             "ADD COLUMN player_key",
-            // v157: the Plex session predecessor, dropped with its table.
+            // v158: the Plex session predecessor, dropped with its table.
             "ADD COLUMN predecessor",
-            // v158: the Plex session's playing account, dropped with its table.
+            // v159: the Plex session's playing account, dropped with its table.
             "ADD COLUMN playing_account_uuid",
         ];
 

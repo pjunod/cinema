@@ -224,35 +224,38 @@ async function showCensusStill(btn,name){
 // source the server cannot read fast enough never says so: it surfaces as a
 // client stall, which reads as a network or encoder problem and sends people
 // to tune the two halves that were working.
-function storageHtml(st){
-  // Nothing measures storage at start: the measurement reads media from
-  // every library location, so it runs only when an admin asks for it.
-  if(!st || !st.ran) return `<span class="muted">Not measured since this server started.</span> <button class="ghost sm" onclick="remeasureStorage(this)">Measure now</button>`;
-  // One line per mount, in columns. The earlier version put "feeds up to 2462
-  // Mb/s at realtime" under every row, which restated the number immediately
-  // above it in different words and doubled the height of the block for no
-  // information. The read rate IS the ceiling a source bitrate is compared
-  // against; saying so once below the list is enough.
-  const rows=(st.mounts||[]).map(m=>{
-    const roots=esc((m.roots||[]).join(", "));
-    if(m.read_bps==null){
-      return `<span class="stgpath">${roots}</span><span class="stgrate" style="color:var(--bad)">${esc(m.note||"not measured")}</span>`;
-    }
-    // MB/s alongside Mb/s because the two get confused constantly and every
-    // other tool an operator reaches for (dd, iostat) reports bytes.
-    const rate=`${(m.read_bps/1e6).toFixed(0)} Mb/s <span class="muted">(${(m.read_bps/8e6).toFixed(0)} MB/s)</span>`;
-    const seek=m.seek_ms!=null?` <span class="muted">· seek ${m.seek_ms.toFixed(1)} ms</span>`:"";
-    // No library file here was big enough, so the probe wrote, read and
-    // removed a temporary one. Said so, because the number is from that file.
-    const temp=m.temporary_file?` <span class="muted">· temporary test file</span>`:"";
-    const warn=(m.cache_suspect||m.note)?`<span class="stgpath"></span><span class="muted" style="color:var(--warn,#fbbf24)">${esc(m.note||"")}</span>`:"";
-    return `<span class="stgpath">${roots}</span><span class="stgrate">${rate}${seek}${temp}</span>${warn}`;
-  }).join("");
-  const hint=rows?`<div class="muted" style="font-size:12px;margin-top:4px">A remux or direct play needs its own bitrate sustained from here.</div>`:"";
-  const when=st.measured_at?`<span class="muted" style="font-size:12px">measured ${fmtAgo(st.measured_at)}</span>`:"";
-  return `${rows?`<div class="stgtable storage-table">${rows}</div>`:`<span class="muted">no libraries to measure</span>`}${hint}
-    <div class="row" style="margin-top:8px;gap:10px;align-items:center">
-      <button class="ghost sm" onclick="remeasureStorage(this)">Re-measure</button>${when}</div>`;
+// Storage is one flat line whenever the whole answer fits on it: not
+// measured, no locations, or one location with a plain read rate. It expands,
+// as a table in the Playback performance style, only when there are several
+// locations or a measurement has something to add (a note, a seek time, a
+// temporary test file, a suspected cache read).
+function systemStorageCard(sys){
+  const st=sys.storage||{}, mounts=st.mounts||[];
+  const mbit=mount=>(mount.read_bps/1e6).toFixed(0), mbyte=mount=>(mount.read_bps/8e6).toFixed(0);
+  const when=st.measured_at?`measured ${esc(fmtAgo(st.measured_at))}`:"";
+  // Nothing measures storage at start: the measurement reads media from every
+  // library location, so it runs only when an admin asks for it.
+  const action=label=>`<button class="system-linkbtn" onclick="remeasureStorage(this)">${label}</button>`;
+  const flat=(text,label)=>`<section class="card system-card system-compact" id="system-storage-card"><div class="system-flatrow"><span>Storage</span><span class="system-small muted">${text}</span>${action(label)}</div></section>`;
+  if(!st.ran)return flat("Not measured since this server started","Measure");
+  if(!mounts.length)return flat("No library locations to measure","Measure");
+  const plain=mount=>mount.read_bps!=null&&!mount.note&&!mount.cache_suspect&&mount.seek_ms==null&&!mount.temporary_file;
+  // The read rate IS the ceiling a source bitrate is compared against.
+  if(mounts.length===1&&plain(mounts[0]))return flat(`${esc((mounts[0].roots||[]).join(", "))} <span class="system-value">${mbit(mounts[0])} Mb/s</span>${when?` · ${when}`:""}`,"Measure again");
+  const missing=mounts.filter(mount=>mount.read_bps==null).length, suspect=mounts.some(mount=>mount.cache_suspect||(mount.read_bps!=null&&mount.note));
+  const measured=mounts.filter(mount=>mount.read_bps!=null);
+  const slowest=measured.length?Math.min(...measured.map(mount=>mount.read_bps)):null;
+  const summary=missing?`${missing} of ${mounts.length} not measured`:suspect?"A measurement needs attention":mounts.length===1?`${(slowest/1e6).toFixed(0)} Mb/s`:`${mounts.length} locations · slowest ${(slowest/1e6).toFixed(0)} Mb/s`;
+  const seek=mounts.some(mount=>mount.seek_ms!=null);
+  // No library file was big enough, so the probe wrote, read and removed a
+  // temporary one. Said so, because the number is from that file.
+  const note=mount=>mount.read_bps==null?`<div class="system-small system-bad">${esc(mount.note||"Not measured")}</div>`
+    :mount.note||mount.cache_suspect?`<div class="system-small system-warn">${esc(mount.note||"May reflect cached data")}</div>`
+    :mount.temporary_file?'<div class="system-small muted">Measured with a temporary test file</div>':"";
+  // MB/s beside Mb/s because the two get confused constantly and every other
+  // tool an operator reaches for (dd, iostat) reports bytes.
+  const rows=mounts.map(mount=>`<tr><td>${esc((mount.roots||[]).join(", "))}${note(mount)}</td><td>${mount.read_bps==null?"—":mbit(mount)}</td><td>${mount.read_bps==null?"—":mbyte(mount)}</td>${seek?`<td>${mount.seek_ms==null?"—":mount.seek_ms.toFixed(1)}</td>`:""}</tr>`).join("");
+  return `<section class="card system-card system-compact system-performance" id="system-storage-card"><details id="system-storage"><summary><span>Storage</span><span class="system-small ${missing||suspect?"system-warn":"muted"}">${esc(summary)}</span></summary><div class="system-storage-body"><div class="system-comparison-scroll"><table aria-label="Read rate per library location"><thead><tr><th>Library location</th><th>Read (Mb/s)</th><th>(MB/s)</th>${seek?"<th>Seek (ms)</th>":""}</tr></thead><tbody>${rows}</tbody></table></div><div class="system-runline"><span class="system-small muted">A remux or direct play needs its own bitrate sustained from its location${when?` · ${when}`:""}</span><button onclick="remeasureStorage(this)">Measure again</button></div></div></details></section>`;
 }
 // Synchronous by design: the button asked for a measurement, and it may take
 // as long as a sleeping array takes to answer. Re-rendering immediately with
@@ -264,6 +267,9 @@ async function remeasureStorage(btn){
     if(node_id&&SETTINGS_DATA?.sys?.node_id===node_id){
       SETTINGS_DATA.sys.storage=st;
       replaceSystemCard("system-storage-card",systemStorageCard(SETTINGS_DATA.sys));
+      // A measurement asked for from the one-line card opens the table it produced.
+      const table=document.getElementById("system-storage");
+      if(table&&btn.closest&&!btn.closest("details"))table.setAttribute("open","");
     }
   }catch(e){ toast(e.message); btn.disabled=false; btn.textContent=was; }
 }
@@ -378,46 +384,295 @@ function transcoderCard(sys){
     <p class="system-pref-status muted" id="node-hwaccel-status" aria-live="polite">${!available?"The saved backend is unavailable. Choose and save an available option. ":""}${pending?"Saved choice is waiting for this node to restart.":"Changes take effect after restarting Cinema."}</p>
     ${systemGraphicsHtml(sys)}${rows}</section>`;
 }
-function systemCopyCleanupHtml(holds){
+// Resources: what this node may promise to playback and jobs, the two limits
+// an admin sets for it, and what it is holding. One card with three sources:
+// /system (capacity and ownership), /settings (the limits) and
+// /cluster/features (the cluster's verdict on this node). Each source repaints
+// only its own part, so a poll or the cluster's answer never redraws the
+// limits an admin may be editing, and saving the limits never redraws the
+// verdict.
+//
+// Admission: the six ceilings this node's ledger admits against
+// (resource_ownership.accounting.capacity) and where each came from
+// (resource_limits). An Unknown dimension refuses every admission that asks
+// for more than zero of it (capacity.rs `check`), so the warning lists only
+// the paths whose demand includes that dimension: direct play and
+// shared-library direct play reserve memory and handles only.
+const ADMISSION_PATHS=["direct play","shared-library direct play","software VOD","adaptive streams","work from other nodes","native packaging"];
+const ADMISSION_PRODUCER_PATHS=ADMISSION_PATHS.slice(2);
+const ADMISSION_BLOCKS={cpu:ADMISSION_PRODUCER_PATHS,memory:ADMISSION_PATHS,handles:ADMISSION_PATHS,processes:ADMISSION_PRODUCER_PATHS,kernel_tasks:ADMISSION_PRODUCER_PATHS,scratch:["work needing scratch space"]};
+const ADMISSION_LABELS={cpu:"CPU",memory:"memory",handles:"file handles",processes:"processes",kernel_tasks:"kernel tasks",scratch:"scratch storage"};
+const ADMISSION_UNKNOWN_WHY={unsupported:"not measured on this platform",inaccessible:"could not be read",insufficient_evidence:"not yet measured",first_sample:"first sample pending",stale:"sample is stale",unbounded:"no bound could be read",incomplete_tree:"cgroup view changed while sampling",invalid_counter:"counter was invalid",identity_changed:"process identity changed",unbound_identity:"process identity not bound",counter_regressed:"counter went backwards"};
+// What a measured dimension is spent on: every path reserves memory and
+// handles, producers also reserve CPU, processes and kernel tasks.
+const ADMISSION_USED_BY={cpu:"Transcodes, adaptive streams, packaging and work from other nodes",memory:"Every playback path, including direct play",handles:"Every playback path, including direct play",processes:"Transcodes, adaptive streams, packaging and work from other nodes",kernel_tasks:"Transcodes, adaptive streams, packaging and work from other nodes",scratch:"Work that needs scratch space"};
+// One read of the cluster features endpoint per page render generation; the
+// result is kept so a repaint in the same generation draws it again.
+let ADMISSION_CLUSTER={generation:null,view:null};
+function admissionKnown(metric){
+  const value=metric&&metric.state==="known"?Number(metric.value):NaN;
+  return Number.isFinite(value)&&value>=0?value:null;
+}
+function admissionCount(value){return Math.round(value).toLocaleString("en-US");}
+function admissionBytes(value){
+  const gib=value/1073741824;
+  if(gib>=1)return `${gib>=100?Math.round(gib):gib.toFixed(1)} GiB`;
+  if(value>=1048576)return `${Math.round(value/1048576).toLocaleString("en-US")} MiB`;
+  if(value>=1024)return `${Math.round(value/1024).toLocaleString("en-US")} KiB`;
+  return `${value} B`;
+}
+function admissionCores(value){
+  const cores=value/1e9, shown=Number.isInteger(cores)?String(cores):cores.toFixed(1);
+  return `${shown} core${shown==="1"?"":"s"}`;
+}
+function admissionDimensions(capacity,limits){
+  const threads=admissionKnown(limits&&limits.available_threads);
+  return [
+    ["cpu","CPU",capacity.cpu_ns_per_second,admissionCores,`effective CPU ceiling${threads===null?"":`, ${admissionCount(threads)} threads`}`],
+    ["memory","Memory",capacity.memory_bytes,admissionBytes,"lowest cgroup memory limit, or MemTotal when none is set"],
+    ["handles","File handles",capacity.handles,admissionCount,"NOFILE limit minus files already open"],
+    ["processes","Processes",capacity.processes,admissionCount,"bounded by free kernel tasks"],
+    ["kernel_tasks","Kernel tasks",capacity.kernel_tasks,admissionCount,"free kernel tasks under pids.max and threads-max"],
+    ["scratch","Scratch storage",capacity.scratch_bytes,admissionBytes,"free space on the scratch volume"],
+  ].map(([key,name,metric,format,source])=>{
+    const value=admissionKnown(metric);
+    // Zero headroom is measured, but nothing more fits on that dimension.
+    if(value===0)return {key,name,known:true,exhausted:true,ceiling:"None free",source};
+    if(value!==null)return {key,name,known:true,ceiling:format(value),source};
+    const reason=metric&&typeof metric.value==="string"?metric.value:"insufficient_evidence";
+    return {key,name,known:false,ceiling:"Unknown",source:`${ADMISSION_UNKNOWN_WHY[reason]||"could not be read"} (${reason.replaceAll("_"," ")})`};
+  });
+}
+function admissionList(names){
+  return names.length<2?names.join(""):`${names.slice(0,-1).join(", ")} and ${names[names.length-1]}`;
+}
+function admissionSentence(names){
+  const text=admissionList(names);
+  return text.charAt(0).toUpperCase()+text.slice(1);
+}
+function admissionBlocked(keys){
+  const blocked=new Set(keys.flatMap(key=>ADMISSION_BLOCKS[key]||ADMISSION_PATHS));
+  return [...ADMISSION_PATHS,"work needing scratch space"].filter(path=>blocked.has(path));
+}
+// This node's view from GET /cluster/features: its admission verdict and its
+// refusals. The per-node summary (`nodes[].admission.refusals_window`,
+// `first_refusal_unix`) wins; a server without it still reports each
+// feature's windowed `admission_refused` count and refusal times.
+function admissionClusterView(report,nodeId){
+  if(!report||typeof report!=="object")return null;
+  const node=(Array.isArray(report.nodes)?report.nodes:[]).find(entry=>entry&&entry.node_id===nodeId);
+  const admission=node&&node.admission||{};
+  const unknown=Array.isArray(admission.unknown_dimensions)?admission.unknown_dimensions.filter(key=>Object.hasOwn(ADMISSION_LABELS,key)):[];
+  let count=Number(admission.refusals_window), since=Number(admission.first_refusal_unix);
+  if(!Number.isSafeInteger(count)){
+    const end=Number(report.generated_unix), window=Number(report.window_seconds);
+    const start=Number.isFinite(end)&&Number.isFinite(window)?end-window:-Infinity;
+    count=0;since=NaN;
+    for(const feature of Array.isArray(report.features)?report.features:[])
+      for(const cell of Array.isArray(feature&&feature.nodes)?feature.nodes:[]){
+        if(!cell||cell.node_id!==nodeId)continue;
+        const refused=Number(cell.outcomes_window&&cell.outcomes_window.admission_refused);
+        if(!Number.isSafeInteger(refused)||refused<=0)continue;
+        count+=refused;
+        const times=(Array.isArray(cell.recent_refusals)?cell.recent_refusals:[]).filter(entry=>entry&&entry.reason==="admission_refused"&&Number.isFinite(entry.unix)&&entry.unix>=start).map(entry=>entry.unix);
+        if(!times.length&&Number.isFinite(Number(cell.last_refusal_unix)))times.push(Number(cell.last_refusal_unix));
+        for(const time of times)since=Number.isFinite(since)?Math.min(since,time):time;
+      }
+  }
+  const refusals=Number.isSafeInteger(count)&&count>0&&Number.isFinite(since)&&since>0?{count,since}:null;
+  return {can_admit:admission.can_admit===false?false:admission.can_admit===true?true:null,unknown,refusals};
+}
+function admissionRefusalsHtml(summary,now=Date.now()){
+  if(!summary)return "";
+  const at=new Date(summary.since*1000);
+  const time=at.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+  const day=at.toDateString()===new Date(now).toDateString()?"":`${at.toLocaleDateString([],{month:"short",day:"numeric"})} `;
+  return `Seen since ${esc(day+time)} · ${esc(admissionCount(summary.count))} refusal${summary.count===1?"":"s"}. <a href="#/settings/cluster/cluster-features">Show recent refusals</a>`;
+}
+function admissionAge(ms){
+  const seconds=Math.round(ms/1000);
+  return seconds<120?`${seconds} s`:seconds<7200?`${Math.round(seconds/60)} min`:`${Math.round(seconds/3600)} h`;
+}
+// The endpoint may be absent (an older node) or not answer; the card then
+// stands on the local sample alone rather than guessing a cluster view.
+async function loadAdmissionCluster(generation,sys){
+  try{
+    const report=await api("/cluster/features");
+    if(ADMISSION_CLUSTER.generation!==generation||!settingsCurrent(generation,"system"))return;
+    ADMISSION_CLUSTER.view=admissionClusterView(report,sys.node_id);
+    const parts=systemResourcesStatus(sys);
+    replaceSystemCard("system-resources-verdict",parts.head);
+    replaceSystemCard("system-resources-facts",parts.facts);
+  }catch(_){/* No cluster view; the local capacity table is the evidence. */}
+}
+// A disclosure row in the Resources card, in the System page's capability style.
+function resourceRow(attr,label,state,tone,detail){
+  return `<details class="system-capability" ${attr}><summary><span>${esc(label)}</span><span class="system-state ${tone}">${state}</span></summary><div class="system-detail">${detail}</div></details>`;
+}
+function resourceKv(pairs){
+  return `<div class="system-kv">${pairs.filter(Boolean).map(([key,value])=>`<span>${esc(key)}</span><span>${value}</span>`).join("")}</div>`;
+}
+// A count the server may not have reported. Unknown is never drawn as zero.
+function resourceCount(value){
+  return Number.isSafeInteger(value)&&value>=0?value:null;
+}
+function resourceUnknown(reason){
+  return `<span class="system-warn">Unknown</span>${reason?` · ${esc(String(reason).replaceAll("_"," "))}`:""}`;
+}
+/** @param {any} value @param {(value:any)=>string} [format] */
+function resourceMetric(value,format=String){
+  return value&&value.state==="known"?esc(format(value.value)):resourceUnknown(value&&value.value||"insufficient_evidence");
+}
+// Exact bytes, with the readable size as the shorter visible text.
+function resourceBytes(value){
+  const bytes=resourceCount(value);
+  return bytes===null?resourceUnknown():`<span title="${esc(bytes.toLocaleString("en-US"))} bytes">${esc(admissionBytes(bytes))}</span>`;
+}
+function resourceKnownBytes(metric){
+  return metric&&metric.state==="known"?resourceBytes(Number(metric.value)):resourceMetric(metric);
+}
+function resourcePlural(value,word,plural=`${word}s`){
+  const count=resourceCount(value);
+  return count===null?`${resourceUnknown()} ${plural}`:`${count.toLocaleString("en-US")} ${count===1?word:plural}`;
+}
+// Copy cleanup holds: the exact reserved units, without rounding away a small
+// nonzero charge. The readable size is a secondary hint, never the value.
+function resourceCopyCleanupRow(holds){
   if(holds===undefined)return ""; // Older servers do not report this inventory.
-  if(!Array.isArray(holds))return "<p>Copy cleanup details are unavailable; no empty inventory is implied.</p>";
-  if(!holds.length)return "<p>No copy cleanup holds were observed.</p>";
-  const count=value=>Number.isSafeInteger(value)&&value>=0?String(value):"Unknown";
-  // Exact reserved units, without rounding away small nonzero charges.
-  const rows=holds.map(hold=>{
+  if(!Array.isArray(holds))return resourceRow('data-resource="cleanup"',"Copy cleanup",'<span class="system-warn">Unknown</span>',"",
+    "<p>Copy cleanup details are unavailable; no empty inventory is implied.</p>");
+  if(!holds.length)return ""; // Stated as "None held" under Reservations.
+  const unit=(value,suffix,hint)=>{
+    const count=resourceCount(value);
+    return count===null?'<span class="system-warn">Unknown</span>':`${esc(count.toLocaleString("en-US"))}${suffix}${hint&&count>0?`<span class="muted"> · ${esc(hint(count))}</span>`:""}`;
+  };
+  const detail=holds.map(hold=>{
     const charge=hold.held_resources||{};
-    return `<li><p>Copy preparation <code>${esc(hold.preparation_id||"Unknown")}</code>${hold.graph_id?` · graph <code>${esc(hold.graph_id)}</code>`:" · graph identity unavailable"}: held for reconciliation — ${esc(hold.reason||"Cleanup outcome is unknown")}.</p><dl><dt>Reserved CPU (ns per second)</dt><dd>${count(charge.cpu_ns_per_second)}</dd><dt>Reserved memory (bytes)</dt><dd>${count(charge.peak_memory_bytes)}</dd><dt>Reserved handles</dt><dd>${count(charge.handles)}</dd><dt>Reserved processes</dt><dd>${count(charge.processes)}</dd><dt>Reserved hardware slots</dt><dd>${count(charge.hardware_slots)}</dd><dt>Reserved tuner slots</dt><dd>${count(charge.tuner_slots)}</dd><dt>Reserved storage (bytes)</dt><dd>${count(charge.scratch_bytes)}</dd></dl></li>`;
-  }).join("");
-  return `<div class="system-copy-cleanup"><h3>Copy cleanup</h3><p>These allocations remain reserved until their owners and custody can be reconciled. A restart alone does not release this charge.</p><ul>${rows}</ul></div>`;
+    return resourceKv([["Preparation",`<code>${esc(hold.preparation_id||"Unknown")}</code>${hold.graph_id?` · graph <code>${esc(hold.graph_id)}</code>`:" · graph identity unavailable"}`],["Reason",esc(hold.reason||"Cleanup outcome is unknown")]])
+      +'<p class="system-sublabel">Still reserved</p>'
+      +resourceKv([["CPU",unit(charge.cpu_ns_per_second," ns per second",admissionCores)],["Memory",unit(charge.peak_memory_bytes," bytes",admissionBytes)],["Handles",unit(charge.handles,"")],["Processes",unit(charge.processes,"")],["Hardware slots",unit(charge.hardware_slots,"")],["Tuner slots",unit(charge.tuner_slots,"")],["Scratch storage",unit(charge.scratch_bytes," bytes",admissionBytes)]]);
+  }).join('<hr class="system-rule">');
+  return resourceRow('data-resource="cleanup"',"Copy cleanup",`${holds.length} held for reconciliation`,"system-warn",
+    `${detail}<p>These allocations stay reserved until their owners and custody can be reconciled. A restart alone does not release this charge.</p>`);
 }
-// Snapshot of the actual node owner. Unknown observations and missing owners
-// stay visible; this card neither starts work nor changes saved settings.
-function systemResourceOwnershipCard(sys){
+// Snapshot of the actual node owner, as one row. Unknown observations and
+// missing owners stay visible; nothing here starts work or changes settings.
+function resourceReservationsRow(owner){
+  const ledger=owner.accounting, custody=owner.unreconciled_custody, plan=owner.planning, history=owner.history, latest=history&&history.latest, cleanup=owner.copy_cleanup;
+  const held=ledger?resourceCount(ledger.held):null, uncertain=ledger?resourceCount(ledger.unknown_held):null;
+  const summary=!ledger?'<span class="system-warn">Accounting is unknown</span>'
+    :`${held===null?'<span class="system-warn">Unknown</span> held':held?`${held.toLocaleString("en-US")} held`:"None held"}${uncertain===null?' · <span class="system-warn">uncertain Unknown</span>':uncertain?` · <span class="system-warn">${uncertain.toLocaleString("en-US")} uncertain</span>`:""}`;
+  const state=`${summary}${custody===true?' · <span class="system-warn">custody unresolved</span>':""}`;
+  const latestText=latest?(()=>{
+    const cpu=Number(latest.summary&&latest.summary.max_cpu_ns_per_unit);
+    return `${esc(latest.phase)} · ${Number.isFinite(cpu)?`${esc((cpu/1e9).toFixed(2))} CPU-seconds per segment`:resourceUnknown()} · ${resourceBytes(latest.summary&&latest.summary.max_observed_resident_bytes)} resident · sampled ${admissionKnown(latest.age_ms)===null?resourceUnknown(latest.age_ms&&latest.age_ms.value):`${esc(admissionAge(admissionKnown(latest.age_ms)))} ago`}`;
+  })():null;
+  const accounting=ledger?[
+    ["Held",held===null?resourceUnknown():esc(held.toLocaleString("en-US"))],
+    ["Uncertain",uncertain===null?resourceUnknown():esc(uncertain.toLocaleString("en-US"))],
+    ["Reserved memory",resourceBytes(ledger.used&&ledger.used.peak_memory_bytes)],
+    ["Peak memory seen",resourceKnownBytes(ledger.managed_memory_peak_bytes)],
+    ["Peak kernel tasks seen",resourceMetric(ledger.managed_kernel_task_peak,value=>Number(value).toLocaleString("en-US"))],
+    Number.isSafeInteger(ledger.planning_metadata_held)?["Planning metadata",`${esc(ledger.planning_metadata_held)} held roles · ${resourceKnownBytes(ledger.planning_metadata_reserved_bytes)} reserved, included above; reports and cleanup records stay charged until their last owner is gone`]:null,
+  ]:[];
+  const detail=(ledger?"":`<p>Accounting is unknown (${esc(String(owner.state||"unknown").replaceAll("_"," "))}).</p>`)+resourceKv([
+    ...accounting,
+    plan?["Planning work",`${resourcePlural(plan.metadata_owners,"metadata owner")} · ${resourcePlural(plan.native_roles_held,"native role")} held · ${resourcePlural(plan.original_tasks_pending,"original task")} pending · ${resourcePlural(plan.cleanup_requested,"cleanup request")}${plan.uncertain_native_owners===0?"":` · <span class="system-warn">${resourcePlural(plan.uncertain_native_owners,"uncertain native owner")}</span>`}`]
+      :plan===null?["Planning work","Unavailable; no empty inventory is implied"]:null,
+    Array.isArray(cleanup)&&!cleanup.length?["Copy cleanup","None held"]:null,
+    ["Startup custody",custody===true?'<span class="system-warn">Unreconciled</span> · held, and blocks competing startup work':custody===false?"Nothing unreconciled":"Unknown"],
+    ["Service history",history?`${resourcePlural(history.classes,"class","classes")} · ${resourceCount(history.recent_classes)===null?resourceUnknown():esc(history.recent_classes)} recent · ${history.storage?esc(history.storage):resourceUnknown()}`:"Unknown"],
+    latest?["Latest sample",latestText]:history?["Latest sample","None recorded"]:null,
+  ]);
+  return resourceRow('data-resource="reservations"',"Reservations",state,held?"":"muted",
+    `${detail}<p>Counts this node’s Linux producers and counted direct reads only; other playback paths are outside this accounting. Reservations are allocations, not measured memory. A producer with an unknown peak runs alone and has no proven hard bound.</p>`);
+}
+// The verdict in the header, and the facts under the limits. The header never
+// says Admitting while this node cannot admit: an unknown or exhausted
+// dimension, a native overage fence, or the cluster's own cannot-admit verdict
+// (which counts even when this sample reads every dimension: the two are
+// different samples, and coordinators act on the cluster's). An old sample is
+// not a green verdict.
+function systemResourcesStatus(sys){
   const owner=sys&&sys.resource_ownership;
-  if(!owner)return ""; // Compatible with an older server response.
-  const metric=value=>value&&value.state==="known"?esc(value.value):`Unknown (${esc(value&&value.value||"insufficient_evidence")})`;
-  const ledger=owner.accounting;
-  const detail=ledger?`<dl><dt>Reservations held</dt><dd>${esc(ledger.held)}</dd><dt>Uncertain reservations held</dt><dd>${esc(ledger.unknown_held)}</dd><dt>Known reserved memory (bytes)</dt><dd>${esc(ledger.used.peak_memory_bytes)}</dd><dt>Managed memory peak (bytes)</dt><dd>${metric(ledger.managed_memory_peak_bytes)}</dd><dt>Managed kernel-task peak</dt><dd>${metric(ledger.managed_kernel_task_peak)}</dd><dt>Kernel-task headroom at admission sample</dt><dd>${metric(ledger.capacity.kernel_tasks)}</dd><dt>Admission sample age (ms)</dt><dd>${metric(ledger.capacity_observation_age_ms)}</dd></dl>`:`<p>Accounting is unknown (${esc(owner.state)}).</p>`;
-  const planning=ledger&&Number.isSafeInteger(ledger.planning_metadata_held)?`<p>Planning metadata: ${esc(ledger.planning_metadata_held)} held roles, ${metric(ledger.planning_metadata_reserved_bytes)} reserved bytes (included above). Reports and cleanup records stay charged until their last owner is gone.</p>`:"";
-  const planningOwners=owner.planning;
-  const planningDetail=planningOwners?`<p>Planning work: ${esc(planningOwners.metadata_owners)} retained metadata owners; ${esc(planningOwners.native_roles_held)} native roles held; ${esc(planningOwners.original_tasks_pending)} original tasks pending; ${esc(planningOwners.cleanup_requested)} cleanup requests; ${esc(planningOwners.uncertain_native_owners)} uncertain native owners.</p>`:owner.planning===null?"<p>Planning owner details are unavailable; no empty inventory is implied.</p>":"";
-  const overage=ledger&&ledger.native_overage_fenced===true?'<p>New native work is paused because an owned operation exceeded its reserved resources. Its custody and extra charge remain held; check storage and the resource accounting before retrying.</p>':"";
-  const history=owner.history;
-  const latest=history&&history.latest;
-  const observations=history?`<p>Service history: ${esc(history.classes)} classes, ${esc(history.recent_classes)} recent (${esc(history.storage)}).</p>${latest?`<p>Latest ${esc(latest.phase)} observation: ${esc(latest.summary.max_cpu_ns_per_unit)} CPU ns per segment; observed root RSS ${esc(latest.summary.max_observed_resident_bytes)} bytes; sample age ${metric(latest.age_ms)} ms.</p>`:"<p>No service sample has been recorded.</p>"}`:"<p>Service history is unknown.</p>";
-  const unresolved=owner.unreconciled_custody===true?"Unreconciled custody remains held and prevents competing startup work.":owner.unreconciled_custody===false?"No unreconciled startup custody.":"Startup custody status is unknown.";
-  return `<section class="card system-card" id="system-resource-ownership-card"><h2>Resource ownership</h2><p class="muted">This node’s selected Linux producers and counted direct reads. Other playback paths are outside this accounting scope.</p>${detail}${planning}${planningDetail}${systemCopyCleanupHtml(owner.copy_cleanup)}${overage}${observations}<p>${esc(unresolved)}</p><p class="muted">Reserved allocations are not measured RSS. Unknown producer peaks serialize producers; an unknown peak has no proven hard bound.</p></section>`;
-}
-function systemCapacityCard(settings){
-  const report=settings?.transcode_capacity_settings;
-  if(!report)return "";
-  const rows=[["hardware_sessions","Hardware encoder sessions"],["software_pool_threads","Software service budget"]].map(([key,label])=>{
-    const limit=report[key]||{}, mode=["explicit","legacy_ambiguous"].includes(limit.state)?limit.state:"automatic";
-    const value=limit.stored_value==null?"":String(limit.stored_value);
-    const note=limit.state==="legacy_ambiguous"?"Legacy value: confirm this limit or switch to Automatic.":limit.state==="absent"?"Automatic; no node-local default has been saved as a cluster limit.":limit.state==="automatic"?"Automatic; any saved number is retained only for older readers.":"Saved explicit limit; learning cannot override it.";
-    return `<div class="system-preference" data-capacity-row="${key}" data-initial-mode="${mode}" data-initial-value="${esc(value)}"><label>${esc(label)}<select data-capacity-mode aria-label="${esc(label)} mode" onchange="capacityChoiceChanged()">${mode==="legacy_ambiguous"?'<option value="legacy_ambiguous" selected>Legacy value · confirm choice</option>':""}<option value="automatic"${mode==="automatic"?" selected":""}>Automatic</option><option value="explicit"${mode==="explicit"?" selected":""}>Explicit limit</option></select></label><label>Limit<input data-capacity-value type="number" min="0" step="1" value="${esc(value)}" aria-label="${esc(label)} limit" oninput="capacityChoiceChanged()"></label><p class="muted">${esc(note)} ${key==="hardware_sessions"?"Zero disables hardware sessions.":"Zero serializes one saturating idle-pool job; it does not ban software playback. Thread width is not measured CPU demand."}</p></div>`;
+  const head=(text,tone)=>`<div class="system-heading" id="system-resources-verdict"><h2>Resources</h2>${text?`<span class="system-small ${tone}">${text}</span>`:""}</div>`;
+  const facts=(body,foot="")=>`<div id="system-resources-facts">${body}${foot?`<p class="system-small muted system-resource-foot">${foot}</p>`:""}</div>`;
+  if(!owner)return {head:head("",""),facts:facts("")}; // Compatible with an older server response.
+  if(sys.platform==="macos")return {head:head("Not measured on macOS","muted"),facts:facts("","The resource ledger is Linux-only by design; this Mac plays and transcodes without it.")};
+  const ledger=owner.accounting, capacity=ledger&&ledger.capacity;
+  const fenced=ledger&&ledger.native_overage_fenced===true;
+  const fence=fenced?'<div class="system-attention system-resource-notice" role="status"><strong>New native work is paused.</strong><p>An owned operation exceeded its reserved resources. Its custody and extra charge remain held; check storage and the reservations below before retrying.</p></div>':"";
+  const ownership=resourceReservationsRow(owner)+resourceCopyCleanupRow(owner.copy_cleanup);
+  if(!capacity)return {head:head(fenced?"Cannot admit · paused after an overage":"Capacity unavailable",fenced?"system-bad":"system-warn"),
+    facts:facts(`${fence}<div class="system-resource-rows">${ownership}</div>`,`Capacity is unavailable (${esc(String(owner.state||"unknown").replaceAll("_"," "))}); no ceiling is implied.`)};
+  const current=typeof PAGE_RENDER_GENERATION!=="undefined"&&ADMISSION_CLUSTER.generation===PAGE_RENDER_GENERATION;
+  if(!current&&typeof PAGE_RENDER_GENERATION!=="undefined"&&typeof api==="function"){
+    const generation=PAGE_RENDER_GENERATION;
+    ADMISSION_CLUSTER={generation,view:null};
+    // The panel's HTML is in the document by the time this microtask runs.
+    queueMicrotask(()=>loadAdmissionCluster(generation,sys));
+  }
+  const cluster=current?ADMISSION_CLUSTER.view:null;
+  const dims=admissionDimensions(capacity,sys.resource_limits), unknown=dims.filter(dim=>!dim.known), exhausted=dims.filter(dim=>dim.exhausted);
+  const clusterSays=Boolean(cluster&&cluster.can_admit===false);
+  const clusterUnknown=clusterSays?cluster.unknown.filter(key=>!unknown.some(dim=>dim.key===key)):[];
+  const unknownKeys=[...unknown.map(dim=>dim.key),...clusterUnknown];
+  const names=unknownKeys.map(key=>ADMISSION_LABELS[key]);
+  const refusal=unknownKeys.length?`${names.join(", ")} unknown`:fenced?"paused after an overage":exhausted.length?`${exhausted.map(dim=>ADMISSION_LABELS[dim.key]).join(", ")} exhausted`:clusterSays?"reported by the cluster":"";
+  // An unknown sample age is not a fresh sample either.
+  const age=admissionKnown(ledger.capacity_observation_age_ms), old=age===null||age>1000;
+  const verdict=refusal?head(`Cannot admit · ${esc(refusal)}`,"system-bad"):old?head("Admitting at last sample","muted"):head("✓ Admitting new work","system-good");
+  const refusals=cluster&&cluster.refusals?`<p id="system-admission-refusals">${admissionRefusalsHtml(cluster.refusals)}</p>`:"";
+  const notice=(title,body)=>`<div class="system-attention system-resource-notice" role="status"><strong>${esc(title)}</strong>${body}${refusals}</div>`;
+  const fromCluster=clusterUnknown.length?`<p class="muted">The cluster’s last read of this node found ${esc(admissionList(clusterUnknown.map(key=>ADMISSION_LABELS[key])))} unknown; the sample below may be newer.</p>`:"";
+  const warning=unknownKeys.length?notice(`${admissionSentence(names)} ${unknownKeys.length===1?"is":"are"} unknown, so this node refuses:`,`<p>${esc(admissionBlocked(unknownKeys).join(" · "))}</p>${fromCluster}`)+fence
+    :fenced?fence.replace("</div>",`${refusals}</div>`)
+    :exhausted.length?notice(`${admissionSentence(exhausted.map(dim=>ADMISSION_LABELS[dim.key]))} ${exhausted.length===1?"has":"have"} nothing free, so this node refuses:`,`<p>${esc(admissionBlocked(exhausted.map(dim=>dim.key)).join(" · "))}</p>`)
+    :clusterSays?notice("The cluster reports that this node cannot admit.","<p>Every dimension below is measured; the cluster read a different sample.</p>"):"";
+  const rows=dims.map(dim=>{
+    const bad=!dim.known||dim.exhausted;
+    return resourceRow(`data-admission-dimension="${dim.key}"`,dim.name,esc(dim.ceiling),bad?"system-bad":"",
+      resourceKv([[dim.known?"Measured from":"Why",esc(dim.source)],[bad?"Refused meanwhile":"Used by",esc(bad?admissionBlocked([dim.key]).join(" · "):ADMISSION_USED_BY[dim.key])]]));
   }).join("");
-  return `<section class="card system-card" id="system-capacity-card" data-revision="${esc(settings.transcode_capacity_revision??"")}"><h2>Resource limits</h2>${rows}<p class="muted">Physical safety limits always apply. These choices do not qualify a processing backend or move an existing viewer.</p><button onclick="saveResourceCapacity(this)">Save resource choices</button><p id="system-capacity-status" role="status" aria-live="polite">${settings.transcode_capacity_revision==null?"Provenance schema unavailable; saved legacy limits remain enforced. Reload after the store is upgraded.":"Only changed choices are sent."}</p></section>`;
+  const sampled=age===null?"Sample age unknown; the node reads these again before each admission.":age<1000?`Sampled ${esc(admissionAge(age))} ago.`:`Sampled ${esc(admissionAge(age))} ago${old?"; the node reads these again before each admission, so an idle node shows its last sample":""}.`;
+  return {head:verdict,facts:facts(`${warning}<div class="system-resource-rows">${rows}${ownership}</div>`,sampled)};
+}
+// The two limits, in their own mount inside the card. Only changed choices
+// are sent; the absent/automatic/explicit/legacy states stay distinct.
+function resourceLimitsHtml(settings){
+  const report=settings&&settings.transcode_capacity_settings;
+  if(!report)return "";
+  const fields=[["hardware_sessions","Hardware encoder sessions","0 turns hardware encoding off."],["software_pool_threads","Software transcoding budget","0 runs one saturating software job at a time; it does not turn software playback off. Thread width is not measured CPU demand."]];
+  const states=fields.map(([key,label])=>[key,label,report[key]||{}]);
+  const rows=states.map(([key,label,limit],index)=>{
+    const mode=["explicit","legacy_ambiguous"].includes(limit.state)?limit.state:"automatic";
+    const value=limit.stored_value==null?"":String(limit.stored_value);
+    return `<label data-capacity-row="${key}" data-initial-mode="${mode}" data-initial-value="${esc(value)}">${esc(label)}<span class="system-limit"><select data-capacity-mode aria-label="${esc(label)} mode" onchange="capacityChoiceChanged(this)">${mode==="legacy_ambiguous"?'<option value="legacy_ambiguous" selected>Saved value · confirm</option>':""}<option value="automatic"${mode==="automatic"?" selected":""}>Automatic</option><option value="explicit"${mode==="explicit"?" selected":""}>Set a limit</option></select><input data-capacity-value type="number" min="0" step="1" value="${esc(value)}" aria-label="${esc(label)} limit" title="${esc(fields[index][2])}" oninput="capacityChoiceChanged(this)"${mode==="automatic"?" hidden":""}></span></label>`;
+  }).join("");
+  const has=state=>states.filter(([,,limit])=>limit.state===state).map(([,label])=>label);
+  const legacy=has("legacy_ambiguous"), explicit=has("explicit"), absent=has("absent"), automatic=has("automatic");
+  const zero=legacy.length||explicit.length?" A limit of 0 turns hardware encoding off; for software it runs one saturating job at a time and does not turn software playback off.":"";
+  const status=settings.transcode_capacity_revision==null?"Provenance schema unavailable; saved legacy limits remain enforced. Reload after the store is upgraded."
+    :[legacy.length?`<span class="system-warn">${esc(admissionList(legacy))} ${legacy.length===1?"has":"have"} an older saved value that needs a choice:</span> keep it as a limit or switch to Automatic.`:"",
+      explicit.length?"A set limit is never overridden by Automatic.":"",
+      automatic.length||absent.length?"Automatic sizes these from this node’s hardware.":"",
+      absent.length?`${esc(admissionList(absent))}: no node-local default has been saved as a cluster limit.`:"",
+      "Physical safety limits always apply."].filter(Boolean).join(" ")+zero;
+  return `<div class="system-preference system-limits" id="system-capacity-form" data-revision="${esc(settings.transcode_capacity_revision??"")}">${rows}<button onclick="saveResourceCapacity(this)">Save</button></div><p class="system-pref-status muted" id="system-capacity-status" role="status" aria-live="polite">${status}</p>`;
+}
+// The whole card. Hidden only while it has nothing to say (an older server
+// with no ownership report, before the limits arrive).
+function systemResourcesCard(sys,settings){
+  const parts=systemResourcesStatus(sys), limits=resourceLimitsHtml(settings);
+  const empty=!(sys&&sys.resource_ownership)&&!limits;
+  return `<section class="card system-card" id="system-resources"${empty?" hidden":""}>${parts.head}<div id="system-capacity-settings">${limits}</div>${parts.facts}</section>`;
+}
+function paintResourceLimits(settings){
+  const mount=document.getElementById("system-capacity-settings");
+  if(!mount)return;
+  mount.innerHTML=resourceLimitsHtml(settings);
+  const card=document.getElementById("system-resources");
+  if(card&&mount.innerHTML)card.hidden=false;
 }
 function resourceCapacityChanges(rows){
   const changes={};
@@ -433,23 +688,30 @@ function resourceCapacityChanges(rows){
   }
   return changes;
 }
-function capacityChoiceChanged(){
+// The number box shows only while a limit is set (or an older saved value
+// still needs its choice).
+function capacityChoiceChanged(field){
+  const row=field&&field.closest&&field.closest("[data-capacity-row]");
+  if(row){
+    const mode=row.querySelector("[data-capacity-mode]").value;
+    row.querySelector("[data-capacity-value]").hidden=mode==="automatic";
+  }
   const status=document.getElementById("system-capacity-status");
   if(status)status.textContent="Unsaved resource choice. Automatic never saves this node’s resolved core count.";
 }
 async function saveResourceCapacity(button){
-  const card=document.getElementById("system-capacity-card"), generation=PAGE_RENDER_GENERATION;
-  if(!card)return;
+  const form=document.getElementById("system-capacity-form"), generation=PAGE_RENDER_GENERATION;
+  if(!form)return;
   button.disabled=true;
   try{
-    const changes=resourceCapacityChanges(card.querySelectorAll("[data-capacity-row]"));
+    const changes=resourceCapacityChanges(form.querySelectorAll("[data-capacity-row]"));
     if(!Object.keys(changes).length){toast("No resource choices changed");return;}
-    const revision=Number(card.dataset.revision);
-    if(card.dataset.revision===""||!Number.isSafeInteger(revision))throw new Error("Reload after the provenance schema is available; legacy limits remain enforced.");
+    const revision=Number(form.dataset.revision);
+    if(form.dataset.revision===""||!Number.isSafeInteger(revision))throw new Error("Reload after the provenance schema is available; legacy limits remain enforced.");
     const result=await api("/settings/transcode-capacity",{method:"PUT",body:{expected_revision:revision,...changes}});
     if(!settingsCurrent(generation,"system"))return;
     cacheSettings(result);
-    replaceSystemCard("system-capacity-card",systemCapacityCard(result));
+    paintResourceLimits(result);
     toast("Resource choices saved");
   }catch(error){if(settingsCurrent(generation,"system"))toast(error.message||"Could not save resource choices; reload before retrying.");}
   finally{button.disabled=false;}
@@ -559,26 +821,20 @@ async function saveNodeHwaccel(button){
   }catch(error){toast(error.message||"Could not save encoding preference");}
   finally{button.disabled=false;}
 }
-function systemStorageCard(sys){
-  const storage=sys.storage||{}, mounts=storage.mounts||[];
-  const missing=mounts.filter(mount=>mount.read_bps==null).length, suspect=mounts.some(mount=>mount.cache_suspect);
-  const summary=!storage.ran?"Not measured":missing?`${missing} location${missing===1?"":"s"} not measured`:suspect?"Read measurement needs attention":"Details";
-  return `<section class="card system-card system-compact" id="system-storage-card"><details id="system-storage"><summary><span>Storage</span><span class="system-small ${missing||suspect?'system-warn':'muted'}">${esc(summary)}</span></summary><div class="system-detail">${storageHtml(storage)}</div></details></section>`;
-}
 function systemLogsCard(){
   return `<section class="card system-card system-compact"><details id="system-logs" ontoggle="systemLogsToggled(this)"><summary><span>Logs</span><span class="system-small muted">Diagnostics</span></summary><div class="system-detail"><div class="row"><select id="loglvl" aria-label="Log severity" style="max-width:120px" onchange="refreshLogs()"><option value="info" selected>Info+</option><option value="warn">Warnings+</option><option value="error">Errors</option><option value="debug">Debug+</option></select><label class="row" style="margin:0;font-size:13px;color:var(--muted)"><input type="checkbox" id="logauto" checked style="width:auto"> auto-refresh</label><button class="ghost sm" onclick="refreshLogs()">Refresh</button></div><div class="logbox" id="logbox">Expand to load logs.</div></div></details></section>`;
 }
 function systemLogsToggled(details){
   if(details.open)refreshLogs();
 }
-function systemPanel(sys,httpsCard="",sourceLaunchHtml=""){
+function systemPanel(sys,httpsCard=""){
   const platform=sys.platform==="macos"?"macOS":sys.platform==="linux"?"Linux":sys.platform||"";
-  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}<div id="system-capacity-settings">${systemCapacityCard(typeof SETTINGS_DATA==="undefined"?null:SETTINGS_DATA.settings)}</div>${systemResourceOwnershipCard(sys)}${systemAdditionalSupportCard(sys)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${sourceLaunchHtml}${systemLogsCard()}</div>`;
+  return `<div class="system-settings"><div class="system-title"><h1>System</h1><span class="muted system-small">${esc(platform)}</span></div>${ffmpegSupportWarning(sys)}${systemAttentionHtml(sys)}${systemVersionsCard(sys)}${transcoderCard(sys)}${systemAdditionalSupportCard(sys)}${systemResourcesCard(sys,typeof SETTINGS_DATA==="undefined"?null:SETTINGS_DATA.settings)}${systemPerformanceCard(sys)}${systemStorageCard(sys)}${httpsCard}${systemLogsCard()}</div>`;
 }
 // Node-local HTTPS and playback restart recovery, moved from Developer on 2026-11-18.
 // Addressed-node HTTPS controls are independent of replicated /settings.
 function httpsSettingsMount(value,error){
-  return `<div id="settings-https">${httpsSettingsCard(value,error)}</div>`;
+  return `<div id="settings-https" class="system-settings">${httpsSettingsCard(value,error)}</div>`;
 }
 function httpsConnectionUrl(value,href=location.href){
   const url=new URL(href);
@@ -587,30 +843,75 @@ function httpsConnectionUrl(value,href=location.href){
   url.username="";url.password="";url.pathname="/";url.search="";url.hash="";
   return url.href;
 }
+// While HTTPS is off and not saved to turn on, the card is one line: the name
+// and its switch. Its configuration appears once it is switched on, and Save
+// appears only when the form differs from what this node reported.
 function httpsSettingsCard(value,error){
-  if(!value) return setCard(`${cardHead("HTTPS","Connections to this node; HTTP app links forward to HTTPS while active.","")}
-    <p>${error?`HTTPS settings are unavailable: ${esc(error)}`:"Loading this node’s HTTPS settings…"}</p>
-    <button class="ghost sm" onclick="reloadHttpsSettings(this)">Reload this node</button>`);
+  const head=(text,tone)=>`<div class="system-heading"><h2>HTTPS</h2>${text?`<span class="system-small ${tone}">${text}</span>`:""}</div>`;
+  if(!value) return `<section class="card system-card system-https" id="system-https">${head(error?"Unavailable":"Loading this node’s HTTPS settings…",error?"system-warn":"muted")}
+    ${error?`<div class="system-runline"><span class="system-small muted" role="alert">HTTPS settings are unavailable: ${esc(error)}</span><button class="ghost" onclick="reloadHttpsSettings(this)">Reload this node</button></div>`:""}</section>`;
   const desired=value.desired,active=value.active,cert=value.certificate;
   const fields=new Set(value.overrides||[]),locked=name=>fields.has(name)?" disabled":"";
+  const own=Boolean(desired.cert_file||desired.key_file);
+  const [stateText,stateTone]=active.enabled&&!desired.enabled?["Turns off at next restart","system-warn"]
+    :active.enabled&&value.restart_required?["On · restart to apply saved changes","system-warn"]
+    :active.enabled?[`✓ On · port ${esc(active.port)}`,"system-good"]
+    :desired.enabled?["Turns on at next restart","system-warn"]:["",""];
+  const shown=desired.enabled||active.enabled;
+  const toggle=`<input id="https-enabled" type="checkbox" aria-label="Use HTTPS for connections to this node"${desired.enabled?" checked":""}${locked("enabled")}>`;
+  const title=shown?`<div class="system-heading"><h2><label class="system-https-head" for="https-enabled">HTTPS</label></h2><span class="system-https-state"><span class="system-small ${stateTone}">${stateText}</span>${toggle}</span></div>`
+    :`<label class="system-flatrow system-https-head"><span>HTTPS</span>${toggle}</label>`;
+  const date=seconds=>new Date(seconds*1000).toLocaleDateString("en-US",{year:"numeric",month:"short",day:"numeric",timeZone:"UTC"});
+  const describe=config=>`${config.enabled?"On":"Off"} · port ${esc(config.port)} · ${config.cert_file?`<code>${esc(config.cert_file)}</code> · <code>${esc(config.key_file)}</code>`:`self-signed for ${esc((config.sans||[]).join(", "))}`}`;
+  const lockedNote=fields.size?`<p class="system-pref-status muted">Set by this node’s environment and locked here: ${esc([...fields].join(", "))}. Their saved underlying values are preserved.</p>`:"";
+  const config=`<div class="system-https-config"${desired.enabled?"":" hidden"}>
+    <div class="system-preference"><label class="system-field-narrow">Port<input id="https-port" type="number" min="1" max="65535" value="${esc(desired.port)}"${locked("port")}></label><label>Certificate<select id="https-cert-mode"${locked("cert_file")||locked("key_file")}><option value="generated"${own?"":" selected"}>Self-signed, generated by Cinema</option><option value="own"${own?" selected":""}>My own certificate files</option></select></label></div>
+    <div class="system-preference" data-https-generated${own?" hidden":""}><label>Names and addresses clients connect to, one per line · add them all before first switching on<textarea id="https-sans" rows="3"${locked("sans")}>${esc(desired.sans.join("\n"))}</textarea></label></div>
+    <div data-https-own${own?"":" hidden"}><div class="system-preference"><label>Certificate chain (PEM path)<input id="https-cert" value="${esc(desired.cert_file)}"${locked("cert_file")}></label><label>Private key (PEM path)<input id="https-key" value="${esc(desired.key_file)}"${locked("key_file")}></label></div><p class="system-pref-status muted">Paths are files on the server or inside its container, never this browser’s computer.</p></div></div>`;
+  const save=`<div class="system-runline system-https-save" hidden><span class="system-small system-warn">Unsaved · applies at this node’s next restart; saving never restarts Cinema.</span><span class="system-https-actions"><button class="ghost" onclick="reloadHttpsSettings(this)">Reload this node</button><button onclick="saveHttpsSettings(this)">Save</button></span></div>`;
+  const rows=(cert?resourceRow('data-https="certificate"',"Certificate",`${cert.mode==="self_signed"||cert.mode==="generated"?"Self-signed":"Supplied files"} · expires ${esc(date(cert.expires_at_seconds))}`,"",
+      resourceKv([["Mode",esc(cert.mode)],["Names",esc(cert.sans.join(", "))],["SHA-256",`<code>${esc(cert.sha256)}</code>`],["Expires",esc(new Date(cert.expires_at_seconds*1000).toISOString())]])
+      +"<p>A generated identity keeps its key and certificate across restarts and when HTTPS is switched off and on. Changing its names, or replacing an expired one, means replacing its files while Cinema is stopped.</p>"
+      +'<p><button class="ghost sm" onclick="downloadHttpsCertificate(this)">Download the public certificate chain</button></p>'):"")
+    +(shown?resourceRow('data-https="applied"',"Saved and running",value.restart_required?"Restart needed":"In sync",value.restart_required?"system-warn":"muted",
+      resourceKv([["Saved before environment",describe(value.saved)],["Next start",describe(desired)],["Running now",describe(active)],["Node",`<code>${esc(value.node_id)}</code> · revision <code>${esc(value.revision)}</code>`]])
+      +`<p>${value.restart_required?"Saved changes require this node to restart.":"The saved configuration matches this process."} Saving never restarts the server. In Docker, re-create the container to change published ports (<code>make docker-up</code> from source or <code>make docker-image-up</code> prebuilt); restarting an existing container cannot change its ports.</p>`
+      +(cert?"":"<p>No HTTPS identity is active in this process.</p>")
+      +'<p><button class="ghost sm" onclick="reloadHttpsSettings(this)">Reload this node</button></p>'):"");
   const link=httpsConnectionUrl(value);
-  return setCard(`${cardHead("HTTPS","Connections to this node; HTTP app links forward to HTTPS while active.",`<span class="pill">${active.enabled?"Active":"Inactive"}</span>`)}
-    <p>Addressed node: <code>${esc(value.node_id)}</code> · revision <code>${esc(value.revision)}</code></p>
-    <p>${value.restart_required?"Saved changes require this node to restart.":"The desired configuration matches this process."} Save never restarts the server. For Docker, apply with <code>make docker-up</code> (source) or <code>make docker-image-up</code> (prebuilt) to update published ports; restarting an existing container cannot change its ports.</p>
-    <details><summary>Saved, desired and active configuration</summary><table><thead><tr><th>State</th><th>Enabled / port</th><th>Identity files or generated names</th></tr></thead><tbody>${[["Saved before environment",value.saved],["Desired next boot",desired],["Active process",active]].map(([label,config])=>`<tr><td>${label}</td><td>${config.enabled?"On":"Off"} / ${esc(config.port)}</td><td>${config.cert_file?`${esc(config.cert_file)}<br>${esc(config.key_file)}`:`Self-signed: ${esc(config.sans.join(", "))}`}</td></tr>`).join("")}</tbody></table></details>
-    <label class="chk"><input id="https-enabled" type="checkbox"${desired.enabled?" checked":""}${locked("enabled")}> Enable HTTPS after restart</label>
-    <div class="setrow"><label for="https-port">HTTPS port</label><input id="https-port" type="number" min="1" max="65535" value="${esc(desired.port)}"${locked("port")}></div>
-    <p>Leave both paths empty for a persistent self-signed identity. Supplied paths refer to files on the server or inside its container, never this browser’s computer.</p>
-    <div class="setrow"><label for="https-cert">Certificate chain PEM path</label><input id="https-cert" value="${esc(desired.cert_file)}"${locked("cert_file")}></div>
-    <div class="setrow"><label for="https-key">Private key PEM path</label><input id="https-key" value="${esc(desired.key_file)}"${locked("key_file")}></div>
-    <div class="setrow"><label for="https-sans">Self-signed DNS names and IP addresses (one per line)</label><textarea id="https-sans" rows="4"${locked("sans")}>${esc(desired.sans.join("\n"))}</textarea></div>
-    <p>Generated identities retain their key and certificate across restarts and disable/enable. Changing their names or replacing an expired identity requires explicit file replacement while stopped. Add every hostname or address clients will use before first enable.</p>
-    ${fields.size?`<p>Environment-controlled fields: ${esc([...fields].join(", "))}. Their saved underlying values are preserved.</p>`:""}
-    ${cert?`<p>Active identity: ${esc(cert.mode)} · expires ${esc(new Date(cert.expires_at_seconds*1000).toISOString())}<br>SHA-256 <code>${esc(cert.sha256)}</code><br>Names: ${esc(cert.sans.join(", "))}</p><button class="ghost sm" onclick="downloadHttpsCertificate(this)">Download active public certificate chain</button>`:"<p>No HTTPS identity is active in this process.</p>"}
-    ${link?`<p><a href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open unverified HTTPS address</a> · This uses the browser’s current hostname and active port. Verify this node’s identity and trust first; the new origin needs its own sign-in.</p>`:""}
-    ${value.durability_confirmed===false?'<p class="err" role="alert">The settings were published, but directory sync could not confirm crash durability. This revision is current; reload before another save and check local storage.</p>':""}
-
-    <div class="err" id="https-error" role="alert"></div><button onclick="saveHttpsSettings(this)">Save HTTPS settings</button> <button class="ghost" onclick="reloadHttpsSettings(this)">Reload this node</button>`);
+  const open=link?`<p class="system-small muted system-resource-foot"><a href="${esc(link)}" target="_blank" rel="noopener noreferrer">Open unverified HTTPS address</a> · uses this browser’s hostname and the active port. Verify this node’s identity and trust first; the new address needs its own sign-in.</p>`:"";
+  const durability=value.durability_confirmed===false?'<div class="system-attention system-resource-notice" role="alert"><strong>Saved, but directory sync could not confirm crash durability.</strong><p>This revision is current; reload before saving again and check this node’s local storage.</p></div>':"";
+  return `<section class="card system-card system-https${shown?"":" system-compact"}" id="system-https" oninput="httpsFormChanged()" onchange="httpsFormChanged()">${title}${shown?"":lockedNote}${config}${shown?lockedNote:""}<div class="err" id="https-error" role="alert"></div>${save}${rows?`<div class="system-resource-rows">${rows}</div>`:""}${open}${durability}</section>`;
+}
+// The configuration the form describes, from the loaded snapshot. Fields set
+// by this node's environment are sent unchanged, preserving their masked
+// saved values. Self-signed means no certificate paths.
+function httpsFormDesired(snapshot){
+  const desired={...snapshot.desired},fields=new Set(snapshot.overrides||[]);
+  const field=id=>document.getElementById(id);
+  const read=(name,id,parse)=>{
+    const node=field(id);
+    if(node&&!fields.has(name)) desired[name]=parse(node);
+  };
+  const generated=/** @type {HTMLSelectElement|null} */(field("https-cert-mode"))?.value==="generated";
+  read("enabled","https-enabled",node=>node.checked);
+  read("port","https-port",node=>Number(node.value));
+  read("cert_file","https-cert",node=>generated?"":node.value.trim());read("key_file","https-key",node=>generated?"":node.value.trim());
+  read("sans","https-sans",node=>node.value.split(/\r?\n/).map(name=>name.trim()).filter(Boolean));
+  return desired;
+}
+// Shows the configuration while switched on, the fields for the chosen
+// certificate, and Save only while the form differs from the loaded values.
+function httpsFormChanged(){
+  const card=document.getElementById("system-https"),snapshot=SETTINGS_DATA.https;
+  if(!card||!snapshot) return;
+  const on=/** @type {HTMLInputElement|null} */(document.getElementById("https-enabled"))?.checked===true;
+  const own=/** @type {HTMLSelectElement|null} */(document.getElementById("https-cert-mode"))?.value==="own";
+  const set=(selector,hidden)=>{const node=card.querySelector(selector);if(node)node.hidden=hidden;};
+  set(".system-https-config",!on);set("[data-https-own]",!own);set("[data-https-generated]",own);
+  const desired=httpsFormDesired(snapshot),keys=["enabled","port","cert_file","key_file","sans"];
+  const dirty=keys.some(key=>JSON.stringify(desired[key])!==JSON.stringify(snapshot.desired[key]));
+  set(".system-https-save",!dirty);
 }
 function applyHttpsSettings(value,error){
   const mount=document.getElementById("settings-https");
@@ -634,15 +935,7 @@ async function reloadHttpsSettings(btn){
 async function saveHttpsSettings(btn){
   const generation=PAGE_RENDER_GENERATION,mount=document.getElementById("settings-https"),snapshot=SETTINGS_DATA.https;
   if(!snapshot||!settingsCurrent(generation,"system")||!mount) return;
-  const err=document.getElementById("https-error"),desired={...snapshot.desired};
-  // Env-owned fields are sent unchanged, preserving their masked saved values.
-  const fields=new Set(snapshot.overrides||[]),read=(name,id,parse)=>{
-    if(!fields.has(name)) desired[name]=parse(document.getElementById(id));
-  };
-  read("enabled","https-enabled",node=>node.checked);
-  read("port","https-port",node=>Number(node.value));
-  read("cert_file","https-cert",node=>node.value.trim());read("key_file","https-key",node=>node.value.trim());
-  read("sans","https-sans",node=>node.value.split(/\r?\n/).map(name=>name.trim()).filter(Boolean));
+  const err=document.getElementById("https-error"),desired=httpsFormDesired(snapshot);
   const epoch=++SETTINGS_HTTPS_EPOCH;
   if(err)err.textContent="";if(btn)btn.disabled=true;
   try{
@@ -670,38 +963,4 @@ async function downloadHttpsCertificate(btn){
       const err=document.getElementById("https-error");if(err)err.textContent=error.message||"Certificate download failed";
     }
   }finally{if(btn&&btn.isConnected)btn.disabled=false;}
-}
-
-function sourceLaunchCard(value,error=""){
-  const node=value&&value.node_name?String(value.node_name):"Node status unavailable";
-  const unavailable=error||(value&&value.error)||(!value?"Waiting for this node's launch status.":"");
-  const count=(number)=>number!==null&&number!==undefined&&number!==""&&Number.isFinite(Number(number))?String(Number(number)):"Unknown";
-  const yn=(answer)=>answer===true?"Yes":answer===false?"No":"Unknown";
-  const launches=value&&value.launches||{};
-  const latest=launches.latest_unknown;
-  return setCard(`${cardHead("Source launch verification",`This node: ${esc(node)}`,'<span class="pill">read-only</span>')}
-    <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
-    ${unavailable?`<p class="hint" role="status">${esc(unavailable)}</p>`:""}
-    ${value?`<div class="setfields">
-      <div><b>Source-access roots configured</b><br>${yn(value.roots_configured)}${value.roots_configured===false?` · ${esc(value.roots_unconfigured_reason||"reason unavailable")}. Every launch on this node runs unverified until it restarts with its roots; nothing is blocked.`:""} (advisory; never gates playback)</div>
-    </div>
-    <div class="setfields">
-      <div><b>Verified attempts since process start</b><br>${count(launches.verified)}</div>
-      <div><b>Verified no-source attempts</b><br>${count(launches.no_source)}</div>
-      <div><b>Verified metadata-only attempts</b><br>${count(launches.metadata_only)}</div>
-      <div><b>Verified brokered attempts</b><br>${count(launches.brokered)}</div>
-      <div><b>Unknown attempts since process start</b><br>${count(launches.unknown)}</div>
-      <div><b>Explicitly unverified attempts</b><br>${count(launches.unverified)} · subset of unknown.</div>
-    </div>
-    ${latest?`<p>Latest unknown launch: ${esc(latest.purpose)} · ${Number.isFinite(Number(latest.observed_at_ms))?esc(new Date(Number(latest.observed_at_ms)).toLocaleString()):"time unavailable"}</p>`:""}`:""}
-    <p class="hint">Verified counts mean the final program, arguments, working directory and inherited descriptors passed the launch access check. Unknown includes undeclared and failed declarations; explicitly unverified is a subset of unknown. This read-only status never gates playback.</p>
-    </div></details>
-    <button type="button" class="ghost sm" onclick="reloadSourceLaunch(this)">${unavailable?"Retry":"Refresh this node"}</button>`);
-}
-function sourceLaunchMount(value,error=""){
-  return `<div id="settings-source-launch">${sourceLaunchCard(value,error)}</div>`;
-}
-function applySourceLaunch(value,error=""){
-  const mount=document.getElementById("settings-source-launch");
-  if(mount)mount.innerHTML=sourceLaunchCard(value,error);
 }

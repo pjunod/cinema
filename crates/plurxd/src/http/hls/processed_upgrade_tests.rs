@@ -3,6 +3,48 @@
 
 use super::*;
 
+#[test]
+fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {
+    use crate::transcode::Presentation;
+    use plurx_core::playback::DeviceCaps;
+
+    let mut caps = DeviceCaps {
+        transports: vec!["hls-split-av-v1".to_owned()],
+        hls_hevc_sample_entries: Some(vec!["hvc1".to_owned()]),
+        ..DeviceCaps::default()
+    };
+    assert!(linux_picture_splice_admitted(
+        Presentation::Vod,
+        Some("mpv"),
+        Some(&caps)
+    ));
+    assert!(!linux_picture_splice_admitted(
+        Presentation::Live,
+        Some("mpv"),
+        Some(&caps)
+    ));
+    for (transport, claims) in [(Some("native"), Some(&caps)), (Some("mpv"), None)] {
+        assert!(!linux_picture_splice_admitted(
+            Presentation::Vod,
+            transport,
+            claims
+        ));
+    }
+    caps.hls_hevc_sample_entries = Some(vec!["hev1".to_owned()]);
+    assert!(!linux_picture_splice_admitted(
+        Presentation::Vod,
+        Some("mpv"),
+        Some(&caps)
+    ));
+    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned()]);
+    caps.transports.clear();
+    assert!(!linux_picture_splice_admitted(
+        Presentation::Vod,
+        Some("mpv"),
+        Some(&caps)
+    ));
+}
+
 pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::SessionRequest {
     crate::transcode::SessionRequest {
         split_audio: false,
@@ -13,6 +55,7 @@ pub(in crate::http) fn ordinary_request(playback_id: &str) -> crate::transcode::
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         retain_output: None,
         dv_refit_digest: None,
         vod_only: false,

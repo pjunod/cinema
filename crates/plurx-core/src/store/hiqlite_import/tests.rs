@@ -490,6 +490,10 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // Playback handoff codes and tokens are durable account state.
     assert!(names.contains(&"playback_handoffs"));
     assert!(names.contains(&"playback_handoffs_tokens"));
+    // Personal access tokens and API-key end dates are durable account state.
+    assert!(names.contains(&"access_tokens_personal"));
+    assert!(names.contains(&"access_tokens_key_expiry"));
+    assert!(!names.contains(&"access_tokens_schema"));
     // SQLite v122 preserves source reservations, suspended work and its
     // service credits; v133 replaces the two v1 owner tables with leases.
     assert!(!names.contains(&"foreground_source_owners"));
@@ -555,10 +559,11 @@ fn replicated_tables_exclude_node_local_and_derived_state() {
     // v140), leaving the count unchanged. Progressive subtitle operations,
     // cues, progress and receipts originated in v112 and v119. Finished
     // stored tracks, server finish demand and revision exclusions arrived in v147.
-    // 129 with linked Plex accounts (SQLite v152; sealed `token`); 131 with
-    // Plex imports (v153; sealed `token_envelope`) and sessions (v154).
-    // 132 with Plex server epochs (v155).
-    assert_eq!(names.len(), 132, "review every imported durable table");
+    // 130 with personal access tokens and API-key end dates (SQLite v152).
+    // 131 with linked Plex accounts (SQLite v153; sealed `token`); 133 with
+    // Plex imports (v154; sealed `token_envelope`) and sessions (v155).
+    // 134 with Plex server epochs (v156).
+    assert_eq!(names.len(), 134, "review every imported durable table");
     assert!(names.contains(&"subtitle_translation_stored_tracks"));
     assert!(!names.contains(&"subtitle_translation_source_bindings"));
     assert!(!names.contains(&"subtitle_translation_read_leases"));

@@ -1,4 +1,6 @@
 pub(super) const NATIVE_FEL_START_UNAVAILABLE: &str = "native_fel_start_unavailable";
+#[cfg(target_os = "linux")]
+pub(super) const NATIVE_CRA_RESUME_RETRY_MUXED: &str = "native_cra_resume_retry_muxed";
 
 fn copy_start_local_failure(preferred_native: bool, error: String) -> String {
     if preferred_native {
@@ -236,6 +238,11 @@ fn selected_copy_request(
     )
     .map_err(|error| format!("selected copy command: {error}"))?;
     let Metric::Known(cpu_ns_per_second) = capacity.cpu_ns_per_second else {
+        crate::cluster_features::record_admission_refusal(
+            crate::cluster_features::AdmissionPath::CopyVod,
+            crate::cluster_features::AdmissionDimension::Cpu,
+            true,
+        );
         return Err("selected copy CPU capacity is unknown".into());
     };
     if cpu_ns_per_second == 0 {
@@ -2459,6 +2466,7 @@ impl TranscodeManager {
             )),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id,
             item_id: file.item_id,
             item_title,
@@ -2518,6 +2526,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -3447,10 +3456,71 @@ impl TranscodeManager {
             }
         }
         drop(retained_provenance);
+        #[cfg(target_os = "linux")]
+        let resumed_split = native_split
+            && options.convert_dolby_vision
+            && start_seconds > 0.0
+            && !matches!(expected_layout, Some(RollingHlsLayout::FragmentedMuxedV1));
+        #[cfg(target_os = "linux")]
+        let witness_hdr10_resume = native_split
+            && basic_split_requested
+            && !options.preserve_dolby_vision
+            && file.dolby_vision.profile == Some(7)
+            && file.dolby_vision.el_present == Some(true)
+            && hdr10plus_video_index.is_none();
+        #[cfg(target_os = "linux")]
+        let native_cra_resume = if resumed_split
+            && allow_native_split
+            && expected_layout.is_none()
+            && takeover.is_none()
+        {
+            let mut proof = None;
+            if let Some(video_index) = resume_video_index {
+                if let Ok(args) = transcode::copy_pipe_args_with_picture_clock(
+                    &file,
+                    start_seconds,
+                    audio_index,
+                    options.transcode_audio,
+                    pacing,
+                    video_options,
+                    audio_delivery,
+                    "pipe:7",
+                    std::num::NonZeroUsize::new(crate::copyseg::COPY_PICTURE_LIMIT)
+                        .expect("nonzero picture cap"),
+                ) {
+                    let maximum = Duration::from_secs(6);
+                    let stage = crate::media_pool::create_stage_deadline(maximum);
+                    let deadline = replacement_deadline.map_or(stage, |deadline| {
+                        stage.min(crate::media_pool::advisory_share(deadline, maximum))
+                    });
+                    let requested_us = (start_seconds * 1_000_000.0).round() as u64;
+                    match self
+                        .probe_native_cra_resume(&file, video_index, requested_us, &args, deadline)
+                        .await
+                    {
+                        Ok(resume) => proof = Some(resume),
+                        Err(error) => {
+                            tracing::debug!(target: "plurxd::transcode", file_id, %error, "native CRA Resume preflight did not qualify")
+                        }
+                    }
+                }
+            }
+            proof
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let proved_cra_origin = native_cra_resume
+            .as_ref()
+            .map(|proof| proof.media_origin_us as f64 / 1_000_000.0);
+        #[cfg(not(target_os = "linux"))]
+        let proved_cra_origin: Option<f64> = None;
         // Freeze the achieved media origin before actor admission. The actor,
         // retry recipe, and response contract must describe one immutable
         // presentation even if the start future is later cancelled.
-        let media_origin_seconds = if selected_core_copy {
+        let media_origin_seconds = if let Some(origin) = proved_cra_origin {
+            origin
+        } else if selected_core_copy {
             // The only selected seek is exactly zero. The keyframe probe's
             // source-backed implementation returns zero without native entry.
             0.0
@@ -3674,11 +3744,6 @@ impl TranscodeManager {
         };
         #[cfg(target_os = "linux")]
         let mut picture_clock = None;
-        #[cfg(target_os = "linux")]
-        let resumed_split = native_split
-            && options.convert_dolby_vision
-            && start_seconds > 0.0
-            && !matches!(expected_layout, Some(RollingHlsLayout::FragmentedMuxedV1));
         let initial_args = if selected_core_copy {
             None
         } else if segmenting {
@@ -3733,7 +3798,7 @@ impl TranscodeManager {
                 .ok_or("legacy copy upload is absent")?
                 .bind_retained(Arc::clone(collection));
         }
-        let retry = if selected_core_copy {
+        let retry = if selected_core_copy || proved_cra_origin.is_some() {
             None
         } else {
             build_prepublication_copy_retry(
@@ -3872,11 +3937,14 @@ impl TranscodeManager {
                 #[cfg(target_os = "linux")]
                 let split = if warm_head.is_some() { split.compare_prepared_head() } else { split };
                 #[cfg(target_os = "linux")]
-                let split = if resumed_split { split.require_resume_clock() } else { split };
+                let split = if resumed_split {
+                    split.require_resume_clock().with_native_cra_resume(native_cra_resume)
+                } else { split };
                 Arc::new(split)
             }),
             publication_worker_started: AtomicBool::new(false),
             flow_worker_started: AtomicBool::new(false),
+            client: std::sync::OnceLock::new(),
             file_id,
             item_id: file.item_id,
             item_title,
@@ -3927,6 +3995,7 @@ impl TranscodeManager {
             suspended: AtomicBool::new(false),
             suspended_at: Mutex::new(None),
             suspend_count: AtomicU64::new(0),
+            placed_by: std::sync::OnceLock::new(),
             takeover,
             first_slide_logged: AtomicBool::new(false),
         });
@@ -4053,7 +4122,7 @@ impl TranscodeManager {
                         .ok_or("legacy copy arguments are absent")?;
                     #[cfg(target_os = "linux")]
                     let clock_output = resume_video_index
-                        .filter(|_| resumed_split)
+                        .filter(|_| resumed_split || witness_hdr10_resume)
                         .or(hdr10plus_video_index)
                         .and_then(|video_index| {
                             source_input
@@ -4280,7 +4349,7 @@ impl TranscodeManager {
         {
             Ok(layout) => layout,
             Err(reason) => {
-                let _ = self
+                let retired = self
                     .retire_session_until_with_cause(
                         &session_id,
                         &session,
@@ -4289,6 +4358,24 @@ impl TranscodeManager {
                     )
                     .await;
                 start_settlement.disarm();
+                #[cfg(target_os = "linux")]
+                if proved_cra_origin.is_some() {
+                    let retired = retired?;
+                    if retired.removed
+                        && retired.participation == RollingRetirementParticipation::Won
+                        && retired.cause.as_ref() == "rolling_layout_refused"
+                        && session
+                            .native_split
+                            .as_ref()
+                            .is_some_and(|inventory| inventory.native_cra_refused())
+                        && replacement_deadline
+                            .is_none_or(|deadline| tokio::time::Instant::now() < deadline)
+                    {
+                        return Err(vod_refusal_error(NATIVE_CRA_RESUME_RETRY_MUXED, reason));
+                    }
+                    return Err(reason);
+                }
+                let _ = retired;
                 return Err(copy_start_local_failure(preferred_native, reason));
             }
         };

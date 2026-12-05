@@ -641,20 +641,34 @@ pub(super) async fn prepare_adaptive_origin(
         ),
     };
     let claim = adaptive_retry::claim_original(state, context, claim, deadline).await?;
-    let result = tokio::time::timeout_at(
-        deadline,
-        prepare_claimed_adaptive_origin(
-            state,
-            claim.clone(),
-            funded,
-            quote.serving_generation,
+    let (result, outcome_recorded) =
+        adaptive_retry::tracking_remote_outcome(tokio::time::timeout_at(
             deadline,
-            purpose,
-        ),
-    )
-    .await;
+            prepare_claimed_adaptive_origin(
+                state,
+                claim.clone(),
+                funded,
+                quote.serving_generation,
+                deadline,
+                purpose,
+            ),
+        ))
+        .await;
+    let remote_owner = owner_node_id != state.node_id;
     match result {
-        Ok(Ok(prepared)) => Ok(prepared),
+        Ok(Ok(prepared)) => {
+            // A create counts its placement where it selects the worker; a
+            // deferred FEL upgrade selects it here.
+            if remote_owner && purpose == crate::media_sessions::AdaptivePreparePurpose::DeferredFel
+            {
+                crate::media_pool::record_remote_placement(
+                    crate::media_pool::RemotePlacementOutcome::Placed,
+                    owner_node_id,
+                    "",
+                );
+            }
+            Ok(prepared)
+        }
         failed => {
             let (error, may_retry) = match failed {
                 Ok(Err(AdaptivePrepareFailure::Retry(error))) => (error, true),
@@ -667,6 +681,18 @@ pub(super) async fn prepare_adaptive_origin(
                 ),
                 Ok(Ok(_)) => unreachable!("success handled above"),
             };
+            // Every remote failure counts once: the worker's typed refusals
+            // were classified where they arrived; anything else (an
+            // unreachable worker, an invalid answer, the deadline) is here.
+            if remote_owner && !outcome_recorded {
+                adaptive_retry::record_worker_failure(
+                    owner_node_id,
+                    match error.code() {
+                        Some(code) => code,
+                        None => "Prepare did not complete on the worker",
+                    },
+                );
+            }
             // No legacy fallback or new Claim until the SAME original row is
             // known fenced. Winner/unknown/deadline holds are returned intact.
             let cleanup_deadline = if owner_node_id == state.node_id {
@@ -818,10 +844,18 @@ async fn prepare_claimed_adaptive_origin(
                     continue;
                 }
                 if receipt.status != reqwest::StatusCode::OK {
-                    return Err(adaptive_retry::prepare_http_refusal(receipt.status));
+                    return Err(adaptive_retry::register_http_refusal(
+                        &owner_node_id,
+                        receipt.status,
+                        &receipt.body,
+                    ));
                 }
                 let receipt: crate::media_sessions::AdaptiveAttemptRegisteredV2 =
                     serde_json::from_slice(&receipt.body).map_err(|_| {
+                        adaptive_retry::record_worker_failure(
+                            &owner_node_id,
+                            "worker's registration receipt is invalid",
+                        );
                         AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
                             "adaptive original registration receipt is invalid".into(),
                         ))
@@ -832,6 +866,10 @@ async fn prepare_claimed_adaptive_origin(
                     || receipt.worker_instance_id != claim.worker_instance_id
                     || receipt.serving_generation != claim.serving_generation
                 {
+                    adaptive_retry::record_worker_failure(
+                        &owner_node_id,
+                        "worker's registration differs from the original attempt",
+                    );
                     return Err(AdaptivePrepareFailure::Hold(ApiError::ServiceUnavailable(
                         "adaptive registration differs from the original worker".into(),
                     )));
@@ -839,8 +877,10 @@ async fn prepare_claimed_adaptive_origin(
                 // O2 follows the actual ACK. W0 preceded that ACK, so fixing
                 // W0+floor(B_prepare-O2) can only shorten the original window.
                 // Strict original continuous health/epoch remains mandatory.
-                let allowance_ms = crate::media_pool::create_remote_grant(deadline)
-                    .map_err(adaptive_retry::original_grant_refusal)?;
+                let allowance_ms =
+                    crate::media_pool::create_remote_grant(deadline).map_err(|refusal| {
+                        adaptive_retry::original_grant_refusal(&owner_node_id, refusal)
+                    })?;
                 remote_grant = Some(
                     crate::media_sessions::AdaptiveAttemptPrepareControlV2::Grant {
                         version: crate::media_sessions::ADAPTIVE_CAUSAL_PREPARE_VERSION,
@@ -2038,6 +2078,7 @@ impl CreateSession {
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -4145,6 +4186,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
     } else {
         None
     };
+    let reported_known_peak = crate::hdr10plus_copy_serving::display_peak_known(body.caps.as_ref());
     let mut request = body.into_request(file_id, height);
     request.audio_claim = audio_claim
         .clone()
@@ -4185,6 +4227,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
     // retry of the same body recover the same session no matter which binary
     // answers it. Only after it is taken does the server's reconciliation
     // apply to the request that will actually be built.
+    // The public claim follows the reported peak, independent of rescans and
+    // the worker recipe's eventual grade. A changed peak needs a fresh ID.
+    request.hdr10plus_known_peak = reported_known_peak;
     let fingerprint = match muxed_audio_intent.as_ref() {
         Some(authority) => request.durable_intent_fingerprint_with_muxed_audio(
             principal,
@@ -4206,6 +4251,21 @@ async fn resolve_plan_for_principal_with_local_evidence(
             Some(plurx_core::transcode::dv_processing::DvDestination::Profile81);
         request.hdr10 = true;
     }
+    request.hdr10plus_known_peak = reported_known_peak
+        && source.is_some_and(crate::hdr10plus_copy_serving::eligible)
+        && request
+            .candidate_context
+            .as_ref()
+            .and_then(|context| context.canonical_caps.as_ref())
+            .is_none()
+        && match request.kind {
+            crate::transcode::SessionKind::Copy { .. } => {
+                crate::hdr10plus_copy_serving::wants_generated_for(&request.kind, None)
+            }
+            crate::transcode::SessionKind::Transcode { .. } => {
+                request.hdr10 && request.dv_processing_destination.is_none()
+            }
+        };
     // Described after plan review, so the grade and route are the ones this
     // start will actually run.
     if accepted_processed.is_some()
@@ -4897,13 +4957,28 @@ async fn create_with_purpose(
     let client_build = client_build_label(req.caps.as_ref(), &headers);
     let requested_id = req.request_id.clone();
     let note = crate::playstart::CreateNote::shared();
+    // The device names the row on the Activity page, as direct play's does.
+    // Labelled inside the owned task, so a create that outlives the viewer's
+    // allowance is still named when it lands.
+    let client = crate::delivery::client_label(&headers);
+    let transcode = Arc::clone(&state.transcode);
+    let labelled = async move {
+        let result =
+            create_with_purpose_inner(user, state, id, headers, remote, req, purpose).await;
+        if let (Ok(reply), Some(client)) = (&result, client) {
+            transcode
+                .note_session_client(&reply.response.session_id, client)
+                .await;
+        }
+        result
+    };
     let mut create = crate::media_pool::OwnedCreate::spawn(
         &budget,
         crate::playstart::scope_create_note(
             Arc::clone(&note),
             budget.scope(plurx_core::store::scope_http_store_operations(
                 counts.clone(),
-                create_with_purpose_inner(user, state, id, headers, remote, req, purpose),
+                labelled,
             )),
         ),
     );
@@ -6432,6 +6507,9 @@ async fn create_with_purpose_attempt(
             None
         };
     let mut pending_candidates = std::collections::VecDeque::from(owner_candidates);
+    // Activity shows who was asked and why each one passed (cluster feature
+    // visibility, "Activity roles").
+    let placement_log = crate::http::internal_activity::PlacementLog::default();
     while let Some(candidate) = pending_candidates.pop_front() {
         if tokio::time::Instant::now() >= placement_deadline {
             last_error = Some(create_still_starting(
@@ -6469,6 +6547,27 @@ async fn create_with_purpose_attempt(
             && (exact_fel || adaptive_software_offers.contains(&candidate))
             && adaptive_quote.is_none()
         {
+            // A peer whose own admission cannot admit is passed over here;
+            // that is a refusal of remote placement, not a silent skip.
+            if candidate != state.node_id {
+                if let Some(admission) = state
+                    .media_pool
+                    .peer_admission(&candidate)
+                    .await
+                    .filter(|admission| !admission.can_admit)
+                {
+                    crate::media_pool::REMOTE_PLACEMENT_NOTES.sync_scope(
+                        placement_log.notes(),
+                        || {
+                            crate::media_pool::record_remote_placement(
+                                crate::media_pool::RemotePlacementOutcome::AdmissionRefused,
+                                &candidate,
+                                &crate::cluster_features::admission_detail(&admission),
+                            );
+                        },
+                    );
+                }
+            }
             last_error = Some(ApiError::ServiceUnavailable(format!(
                 "media worker {candidate} has no current adaptive admission quote"
             )));
@@ -6480,48 +6579,55 @@ async fn create_with_purpose_attempt(
             // Claim or Register, so no remote P/M is charged and the next
             // candidate -- local included -- places exactly as it would
             // without that peer.
-            if let Some(error) = adaptive_retry::remote_candidate_refusal(
-                &state.node_id,
-                &candidate,
-                placement_deadline,
-            ) {
+            if let Some(error) =
+                crate::media_pool::REMOTE_PLACEMENT_NOTES.sync_scope(placement_log.notes(), || {
+                    adaptive_retry::remote_candidate_refusal(
+                        &state.node_id,
+                        &candidate,
+                        placement_deadline,
+                    )
+                })
+            {
                 last_error = Some(error);
                 continue;
             }
             // The root claim has entered the versioned attempt protocol.
             // A failed or uncertain result never falls through to legacy.
             request_guard.disarm();
-            let selection = crate::admission::CONSIDER_LOCAL_PLAYBACK_TRIAL
-                .scope(
-                    consider_local_trial.clone(),
-                    prepare_adaptive_origin(
-                        &state,
-                        &mut adaptive_context,
-                        &candidate,
-                        quote,
-                        source.as_ref().expect("adaptive source was checked"),
-                        planning_snapshot
-                            .as_ref()
-                            .expect("adaptive snapshot was checked"),
-                        &remote_request,
-                        &request_claim_id,
-                        &incarnation_id,
-                        &fingerprint,
-                        &recovery_epoch,
-                        activation_predecessor.as_ref(),
-                        expected_predecessor_incarnation_id.as_deref(),
-                        recorded_ask_revision,
-                        original_claim_deadline_ms,
-                        placement_deadline,
-                        crate::media_sessions::AdaptivePreparePurpose::Create,
-                    ),
-                )
+            let prepare = crate::admission::CONSIDER_LOCAL_PLAYBACK_TRIAL.scope(
+                consider_local_trial.clone(),
+                prepare_adaptive_origin(
+                    &state,
+                    &mut adaptive_context,
+                    &candidate,
+                    quote,
+                    source.as_ref().expect("adaptive source was checked"),
+                    planning_snapshot
+                        .as_ref()
+                        .expect("adaptive snapshot was checked"),
+                    &remote_request,
+                    &request_claim_id,
+                    &incarnation_id,
+                    &fingerprint,
+                    &recovery_epoch,
+                    activation_predecessor.as_ref(),
+                    expected_predecessor_incarnation_id.as_deref(),
+                    recorded_ask_revision,
+                    original_claim_deadline_ms,
+                    placement_deadline,
+                    crate::media_sessions::AdaptivePreparePurpose::Create,
+                ),
+            );
+            let selection = crate::media_pool::REMOTE_PLACEMENT_NOTES
+                .scope(placement_log.notes(), prepare)
                 .await;
             let mut selection = match selection {
                 Ok(selection) => {
                     if candidate != state.node_id {
                         crate::media_pool::record_remote_placement(
                             crate::media_pool::RemotePlacementOutcome::Placed,
+                            &candidate,
+                            "",
                         );
                     }
                     selection
@@ -6947,6 +7053,7 @@ async fn create_with_purpose_attempt(
         return Err(last_error
             .unwrap_or_else(|| create_owner_transition("no eligible media worker was available")));
     };
+    placement_log.placed(&info.session_id, &owner_node_id, &state.node_id);
     #[cfg(target_os = "linux")]
     let adaptive_selected = adaptive_selection.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -10145,6 +10252,7 @@ mod funded_origin_response_tests {
                 block_budget_secs: None,
                 transport: None,
                 accepted_processed_ask: None,
+                hdr10plus_known_peak: false,
             },
         }
     }

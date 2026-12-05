@@ -2531,6 +2531,7 @@ impl HiqliteAuthStore {
             .install_enhancement_admin_priority_schema(None)
             .await?;
         store.install_playback_handoffs_schema(None).await?;
+        store.install_access_tokens_schema(None).await?;
         store.install_delegation_schema(None).await?;
         store.install_dispatch_turns(None).await?;
         store.install_scan_request_v2_schema(None).await?;
@@ -2772,6 +2773,7 @@ impl HiqliteAuthStore {
                     self.install_enhancement_admin_priority_schema(admission)
                         .await?;
                     self.install_playback_handoffs_schema(admission).await?;
+                    self.install_access_tokens_schema(admission).await?;
                     self.install_delegation_schema(admission).await?;
                     self.install_dispatch_turns(admission).await?;
                     self.install_scan_request_v2_schema(admission).await?;
@@ -5374,6 +5376,63 @@ impl HiqliteAuthStore {
         result?;
         Err(StoreError::Migration(
             "playback handoff schema install did not settle".into(),
+        ))
+    }
+
+    async fn access_tokens_schema_version(&self) -> Result<Option<i64>, StoreError> {
+        let rows = self
+            .client()
+            // authority: committed access-token shape fences extension migration and admission.
+            .query_consistent_map::<RemoteShapeRow, _>(
+                "access_tokens_schema_version",
+                super::access_tokens::SHAPE_SQL,
+                params!(),
+            )
+            .await?;
+        let shape = rows
+            .into_iter()
+            .map(|r| (r.name, r.sql))
+            .collect::<Vec<_>>();
+        let version = super::access_tokens::version(&shape)?;
+        if version == Some(1) {
+            let rows = self
+                .client()
+                // authority: admission must observe the committed marker paired with the shape.
+                .query_consistent_map::<CountRow, _>(
+                    "access_tokens_schema_version",
+                    super::access_tokens::MARKER_SQL,
+                    params!(),
+                )
+                .await?;
+            if !matches!(rows.as_slice(), [row] if row.count == 1) {
+                return Err(StoreError::Migration(
+                    "access token schema marker missing".into(),
+                ));
+            }
+        }
+        Ok(version)
+    }
+
+    async fn install_access_tokens_schema(
+        &self,
+        admission: SchemaMigrationAdmission<'_>,
+    ) -> Result<(), StoreError> {
+        admit_schema_migration(admission)?;
+        if self.access_tokens_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        let statements = super::access_tokens::statements()
+            .into_iter()
+            .map(|sql| (sql, params!()))
+            .collect::<Vec<_>>();
+        admit_schema_migration(admission)?;
+        let result = self.schema_migration_transaction(statements).await;
+        if self.access_tokens_schema_version().await? == Some(1) {
+            return Ok(());
+        }
+        result?;
+        Err(StoreError::Migration(
+            "access token schema install did not settle".into(),
         ))
     }
 
@@ -9152,9 +9211,16 @@ impl UserStore for HiqliteAuthStore {
             )
             .await?;
         let Some(row) = rows.pop() else {
-            return Ok(crate::store::TokenAuthenticationProof::uncached(
-                TokenAuthentication::Unknown,
-            ));
+            // Not a sign-in. A native bearer may still be a personal access
+            // token, which lives in its own table and follows its own end
+            // date rather than the idle policy. Never a cached proof lease.
+            let personal = if audience == super::TokenAudience::Native {
+                super::AccessTokenStore::personal_access_token_authenticate(self, token_hash)
+                    .await?
+            } else {
+                None
+            };
+            return Ok(crate::store::TokenAuthenticationProof::personal_access_token(personal));
         };
         let now = self.now()?;
         if let Some(policy) = row

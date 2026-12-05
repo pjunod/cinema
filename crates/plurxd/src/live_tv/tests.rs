@@ -3796,13 +3796,15 @@ exec /bin/cat >/dev/null"#;
 
 #[test]
 fn only_a_stated_difference_in_size_or_channels_contradicts_a_plan() {
-    let planned = LiveSourceFacts {
+    let mut plan = test_encode_delivery(480);
+    plan.source = LiveSourceFacts {
         width: Some(720),
         height: Some(480),
         audio_channels: Some(2),
         field_order: Some("tt".into()),
         ..LiveSourceFacts::default()
     };
+    plan.audio_action = LiveTrackAction::Copy;
     let input = |width, height, channels, scan: Option<&str>| LiveTvSourceFormat {
         video_width: width,
         video_height: height,
@@ -3811,22 +3813,60 @@ fn only_a_stated_difference_in_size_or_channels_contradicts_a_plan() {
         audio_layout: None,
         observed_at: 0,
     };
-    assert!(!input_contradicts_plan(
-        &planned,
-        &input(Some(720), Some(480), Some(2), Some("interlaced"))
-    ));
-    assert!(!input_contradicts_plan(
-        &planned,
-        &input(None, None, None, Some("progressive"))
-    ));
-    assert!(input_contradicts_plan(
-        &planned,
-        &input(Some(1920), Some(1080), Some(2), None)
-    ));
-    assert!(input_contradicts_plan(
-        &planned,
-        &input(Some(720), Some(480), Some(6), None)
-    ));
+    assert_eq!(
+        input_contradiction(
+            &plan,
+            &input(Some(720), Some(480), Some(2), Some("interlaced"))
+        ),
+        None
+    );
+    assert_eq!(
+        input_contradiction(&plan, &input(None, None, None, Some("progressive"))),
+        None
+    );
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(1920), Some(1080), Some(2), None)),
+        Some(InputContradiction {
+            field: "video_width",
+            planned: 720,
+            observed: 1920
+        })
+    );
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(6), None)),
+        Some(InputContradiction {
+            field: "audio_channels",
+            planned: 2,
+            observed: 6
+        })
+    );
+    // An encoded track's count only sizes the output's ceiling. Stale facts
+    // that capped a stereo output below a 5.1 input would downmix it, so
+    // that direction still refuses the start.
+    plan.audio_action = LiveTrackAction::Encode;
+    plan.output.audio_channels = 2;
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(6), None)),
+        Some(InputContradiction {
+            field: "audio_channels",
+            planned: 2,
+            observed: 6
+        })
+    );
+    // Fewer channels than planned never matter on encode: the encode
+    // negotiates the real layout below the ceiling.
+    plan.source.audio_channels = Some(6);
+    plan.output.audio_channels = 6;
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(2), None)),
+        None
+    );
+    // Nor does a count above a ceiling the source did not set: here 5.1 is
+    // already the most the encode delivers.
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(12), None)),
+        None
+    );
 }
 
 #[cfg(unix)]
@@ -4077,6 +4117,7 @@ async fn live_tv_real_video_only_source_cannot_publish_the_aac_profile() {
         Arc::new(AtomicI64::new(0)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(StdMutex::new(None)),
+        LiveInputAudio::Ordinal(0),
     ));
     let mut stdin = child.stdin.take().expect("stdin");
     stdin
@@ -4138,6 +4179,7 @@ async fn a_fast_source_change_exit_is_classified_after_the_owned_stderr_reader_s
             Arc::clone(&captured.source_format_expires_at),
             Arc::clone(&captured.source_format_changed),
             Arc::new(StdMutex::new(None)),
+            LiveInputAudio::Ordinal(0),
         )
         .await;
     });
@@ -4252,6 +4294,7 @@ async fn live_caption_stderr_fact_enriches_stream_failure_without_claiming_decod
                         Arc::new(AtomicI64::new(0)),
                         changed,
                         Arc::new(StdMutex::new(None)),
+                        LiveInputAudio::Ordinal(0),
                     )
                 );
             })
@@ -4318,6 +4361,7 @@ async fn live_caption_stderr_ignores_unrelated_errors_and_preserves_the_first_fa
                     Arc::new(AtomicI64::new(0)),
                     Arc::new(AtomicBool::new(false)),
                     Arc::new(StdMutex::new(None)),
+                    LiveInputAudio::Ordinal(0),
                 )
             );
         })
@@ -4348,6 +4392,7 @@ async fn live_tv_decoder_diagnostic_capture_is_bounded_and_specific() {
             Arc::new(AtomicI64::new(0)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(StdMutex::new(None)),
+            LiveInputAudio::Ordinal(0),
         ));
         writer
             .write_all(&vec![b'x'; 32 * 1024])
@@ -4379,6 +4424,7 @@ async fn initial_stream_discovery_does_not_report_a_format_change() {
         Arc::new(AtomicI64::new(0)),
         Arc::clone(&changed),
         Arc::new(StdMutex::new(None)),
+        LiveInputAudio::Ordinal(0),
     ));
     writer
             .write_all(
@@ -4402,7 +4448,8 @@ Stream mapping:
 Output #0, hls, to 'index.m3u8':
   Stream #0:0: Video: h264, 3840x2160p
 "#;
-    let observed = parse_live_source_format(interlaced, 1_788_998_400).expect("input source facts");
+    let observed = parse_live_source_format(interlaced, 1_788_998_400, LiveInputAudio::Pid(0x34))
+        .expect("input source facts");
     assert_eq!(observed.video_width, Some(1920));
     assert_eq!(observed.video_height, Some(1080));
     assert_eq!(observed.scan.as_deref(), Some("interlaced"));
@@ -4416,13 +4463,47 @@ Input #0, mpegts, from 'pipe:0':
 Output #0, hls, to 'index.m3u8':
   Stream #0:0: Video: h264, 1280x720
 "#;
-    let observed = parse_live_source_format(ultra_hd, 1_788_998_401)
+    let observed = parse_live_source_format(ultra_hd, 1_788_998_401, LiveInputAudio::Ordinal(0))
         .expect("hardware-path input source facts");
     assert_eq!(observed.video_width, Some(3840));
     assert_eq!(observed.video_height, Some(2160));
     assert_eq!(observed.scan.as_deref(), Some("progressive"));
     assert_eq!(observed.audio_channels, Some(6));
     assert_eq!(observed.audio_layout.as_deref(), Some("5.1"));
+}
+
+#[test]
+fn live_tv_probe_and_banner_observations_publish_one_layout_name() {
+    // The tune-time probe reports FFmpeg's variant name; the live input banner
+    // is read through the same rule, so a client shows `5.1` from either.
+    let banner = br#"
+Input #0, mpegts, from 'pipe:0':
+  Stream #0:0[0x31]: Video: mpeg2video (Main), yuv420p(tv, top first), 1920x1080 [SAR 1:1 DAR 16:9], 29.97 fps
+  Stream #0:1[0x34]: Audio: ac3, 48000 Hz, 5.1(side), fltp, 384 kb/s
+Output #0, hls, to 'index.m3u8':
+"#;
+    let from_banner = parse_live_source_format(banner, 1_788_998_400, LiveInputAudio::Pid(0x34))
+        .expect("input source facts");
+    let mut delivery = test_encode_delivery(1080);
+    for (channels, probed, published) in [
+        (6, Some("5.1(side)"), Some("5.1")),
+        (8, Some("7.1(wide)"), Some("7.1")),
+        (8, Some("5.1.2"), Some("5.1.2")),
+        (2, Some("stereo"), Some("stereo")),
+        (6, Some("unknown"), None),
+        (6, None, None),
+    ] {
+        delivery.source.audio_channels = Some(channels);
+        delivery.source.audio_layout = probed.map(str::to_owned);
+        let from_probe = session_source_format(&delivery.source, &delivery);
+        assert_eq!(from_probe.audio_layout.as_deref(), published, "{probed:?}");
+        assert_eq!(from_probe.audio_channels, Some(channels), "{probed:?}");
+    }
+    delivery.source.audio_layout = Some("5.1(side)".into());
+    assert_eq!(
+        session_source_format(&delivery.source, &delivery).audio_layout,
+        from_banner.audio_layout
+    );
 }
 
 #[test]
@@ -5108,6 +5189,101 @@ fn live_caption_forwarding_leaves_video_copy_routes_unchanged() {
             .windows(2)
             .any(|pair| pair[0] == "-c:v" && pair[1] == "copy"));
         assert!(!args.iter().any(|arg| *arg == "-a53cc"));
+    }
+}
+
+#[tokio::test]
+async fn live_hevc_copy_preserves_leading_picture_timestamps() {
+    let root = crate::test_tempdir().expect("live HEVC fixture");
+    let input = root.path().join("tuner.ts");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ..SystemInfo::default()
+    };
+    let source = tokio::process::Command::new(&system.ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=60000/1001",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "5.1",
+            "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+            "pools=1:frame-threads=1:keyint=60:min-keyint=60:scenecut=0:open-gop=0:radl=2:bframes=4",
+            "-c:a", "ac3", "-f", "mpegts",
+        ])
+        .arg(&input)
+        .output()
+        .await
+        .expect("create synthetic broadcast");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+
+    let mut delivery = test_encode_delivery(96);
+    delivery.source.video_codec = Some("hevc".into());
+    delivery.source.width = Some(160);
+    delivery.source.height = Some(96);
+    delivery.output.width = 160;
+    delivery.output.video_codec = "hevc".into();
+    delivery.output.container = "fmp4".into();
+    delivery.video_action = LiveTrackAction::Copy;
+    delivery.packaging = LivePackaging::Fmp4;
+    let mut plan = LiveTvTranscodePlan::new(&system, delivery, None, None).expect("copy plan");
+    for split_av in [false, true] {
+        plan.split_av = split_av;
+        let output = crate::test_tempdir().expect("live HLS output");
+        let tuner = std::fs::File::open(&input).expect("reopen tuner input");
+        let encoded = live_ffmpeg_command(&system, &plan, output.path())
+            .expect("live HEVC copy command")
+            .stdin(std::process::Stdio::from(tuner))
+            .output()
+            .await
+            .expect("run live HEVC copy");
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+
+        let playlist = output.path().join("index.m3u8");
+        let mut manifest = tokio::fs::read_to_string(&playlist)
+            .await
+            .expect("published live playlist");
+        manifest.push_str("#EXT-X-ENDLIST\n");
+        tokio::fs::write(&playlist, manifest)
+            .await
+            .expect("seal fixture for offline ffprobe");
+        let probe = tokio::process::Command::new(plurx_core::testfixtures::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&playlist)
+            .output()
+            .await
+            .expect("read packaged video timestamps");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let mut pts = std::str::from_utf8(&probe.stdout)
+            .expect("text packet timestamps")
+            .lines()
+            .map(|line| line.parse::<i64>().expect("integer PTS"))
+            .collect::<Vec<_>>();
+        assert!(pts.len() >= 300, "split={split_av}: {} samples", pts.len());
+        pts.sort_unstable();
+        assert!(
+            pts.windows(2)
+                .all(|pair| matches!(pair[1] - pair[0], 1501 | 1502)),
+            "split={split_av}: expected continuous 60000/1001 Hz video at a 90 kHz timescale"
+        );
     }
 }
 

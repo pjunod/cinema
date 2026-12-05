@@ -40,20 +40,54 @@ pub(crate) fn start_router() -> Router<AppState> {
         )
 }
 fn invalid() -> ApiError {
-    ApiError::typed(
-        StatusCode::BAD_REQUEST,
-        "sharing_invalid_request",
-        "Invalid shared start request",
-    )
+    let code = "sharing_invalid_request";
+    ApiError::typed(StatusCode::BAD_REQUEST, code, viewer_sentence(code))
 }
 fn unavailable() -> ApiError {
-    ApiError::typed(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "sharing_start_unavailable",
-        "Shared playback authority is unavailable",
-    )
+    let code = "sharing_start_unavailable";
+    ApiError::typed(StatusCode::SERVICE_UNAVAILABLE, code, viewer_sentence(code))
 }
-fn actor_error(error: ReceiverStartError) -> ApiError {
+/// The sentence a viewer reads for each shared decision and Start code. The
+/// native players show the `message` they are answered verbatim, and the web
+/// shows its own closed table (`web/core/shared-decision.js` `refusal`); this
+/// is that table's wording, and `tests/sharing/protocol-cases.json`
+/// `start_refusals.sentences` holds both to it. Every sentence is this
+/// server's literal: a Source's refusal reaches here as a closed code only.
+pub(crate) const VIEWER_SENTENCES: &[(&str, &str)] = &[
+    ("sharing_start_unresolved", "The sharing host could not confirm playback preparation."),
+    ("sharing_start_unavailable", "The sharing host is unavailable for playback."),
+    ("sharing_start_deadline", "The sharing host took too long to prepare playback."),
+    ("sharing_start_capacity", "The sharing host is busy. Try again shortly."),
+    ("sharing_start_conflict", "This shared playback request changed. Reopen the item and try again."),
+    ("sharing_start_unsupported", "This shared playback change is not available yet."),
+    ("sharing_start_dolby_vision_unsupported", "The sharing host cannot prepare this Dolby Vision title yet."),
+    ("sharing_decision_unavailable", "The sharing host could not determine how to play this file."),
+    ("sharing_decision_busy", "The sharing host is busy. Try again shortly."),
+    ("copy_range_input_limit", "This file's video is too large for the sharing host to stream as it is. Convert it to play."),
+    ("copy_observation_skew", "The sharing host could not keep this file's audio and video in step to stream it as it is. Convert it to play."),
+    ("hevc_configuration_unsupported", "This file's HEVC video settings are ones the sharing host cannot stream as they are. Convert it to play."),
+    ("source_declaration_unsupported", "This file's video header describes it differently from its pictures, so the sharing host cannot stream it as it is. Convert it to play."),
+    ("copy_target_exceeded", "This file's keyframes are too far apart for the sharing host to stream it as it is. Convert it to play."),
+    ("copy_clock_unknown", "The sharing host could not read this file's timing to stream it."),
+    ("copy_sync_unverified", "The sharing host could not line up this file's audio and video at that position."),
+    // A request this server cannot verify, such as a locator from before the
+    // share changed: the viewer reopens the item for a fresh one.
+    ("sharing_invalid_request", "This shared playback request is no longer valid. Reopen the item and try again."),
+    ("startup_timeout", "The sharing host is still preparing this stream."),
+    ("media_session_overloaded", "The sharing host is busy starting other streams. Retrying shortly."),
+];
+/// What a viewer reads for a code the table does not name: the web's own
+/// fallback for a Start it cannot explain.
+pub(crate) const VIEWER_FALLBACK_SENTENCE: &str = "Shared playback could not prepare.";
+pub(crate) fn viewer_sentence(code: &str) -> &'static str {
+    VIEWER_SENTENCES
+        .iter()
+        .find(|(known, _)| *known == code)
+        .map_or(VIEWER_FALLBACK_SENTENCE, |(_, sentence)| sentence)
+}
+/// The viewer's answer for a failed Start: its code, and this server's own
+/// sentence for that code, never a Source's text.
+pub(crate) fn actor_error(error: ReceiverStartError) -> ApiError {
     let (status, code) = match error {
         ReceiverStartError::Unsupported => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -84,10 +118,10 @@ fn actor_error(error: ReceiverStartError) -> ApiError {
         // The same code and `Retry-After` a local create answers, so the
         // client's create ladder retries it with the same `request_id`.
         ReceiverStartError::NotYet(retry) => {
-            return retry.response("The sharing host is still preparing playback");
+            return retry.response(viewer_sentence(retry.code.as_str()));
         }
     };
-    ApiError::typed(status, code, "Shared playback is unavailable")
+    ApiError::typed(status, code, viewer_sentence(code))
 }
 struct RetainedRequest {
     value: Value,
@@ -377,6 +411,95 @@ mod tests {
             ),
             "{answer:?}"
         );
+    }
+
+    fn answer(error: &ApiError) -> (&'static str, &str) {
+        match error {
+            ApiError::Typed { code, message, .. } | ApiError::TypedRetry { code, message, .. } => {
+                (code, message)
+            }
+            other => panic!("untyped viewer answer {other:?}"),
+        }
+    }
+
+    /// `tests/sharing/protocol-cases.json` `start_refusals`, which the web's
+    /// table and both native players are held to as well: every code's
+    /// sentence, the fallback, and every coded row's `message` are this
+    /// server's, and every Start failure answers its own code's sentence.
+    #[test]
+    fn viewer_sentences_match_the_fixture_for_every_start_and_decision_code() {
+        let fixture = crate::sharing_protocol_fixture::fixture();
+        let group = &fixture["start_refusals"];
+        let sentences = group["sentences"].as_object().expect("fixture sentences");
+        assert_eq!(sentences.len(), VIEWER_SENTENCES.len());
+        for (code, sentence) in VIEWER_SENTENCES {
+            assert_eq!(sentences[*code].as_str(), Some(*sentence), "{code}");
+        }
+        assert_eq!(group["fallback"].as_str(), Some(VIEWER_FALLBACK_SENTENCE));
+        let rows = crate::sharing_protocol_fixture::rows(&group["rows"], "start_refusals");
+        let mut coded = 0;
+        for row in rows {
+            let (Some(code), Some(message)) =
+                (row["code"].as_str(), row["body"]["message"].as_str())
+            else {
+                continue;
+            };
+            if matches!(row["status"].as_u64(), Some(401 | 403)) {
+                continue;
+            }
+            coded += 1;
+            assert_eq!(message, viewer_sentence(code), "{}", row["id"]);
+        }
+        assert!(coded >= 10, "{coded} coded rows");
+
+        let mut failures = vec![
+            ReceiverStartError::Unavailable,
+            ReceiverStartError::Capacity,
+            ReceiverStartError::Conflict,
+            ReceiverStartError::Unresolved,
+            ReceiverStartError::Unknown,
+            ReceiverStartError::PeerUnavailable,
+            ReceiverStartError::Ending,
+            ReceiverStartError::Deadline,
+            ReceiverStartError::Unsupported,
+            ReceiverStartError::DolbyVisionUnsupported,
+        ];
+        for retry in [
+            crate::sharing_client::StartRetryCode::StartupTimeout,
+            crate::sharing_client::StartRetryCode::Overloaded,
+        ] {
+            failures.push(ReceiverStartError::NotYet(
+                crate::sharing_client::StartRetry {
+                    code: retry,
+                    retry_after_secs: 1,
+                },
+            ));
+        }
+        failures.extend(
+            super::super::shared_source_playback::SOURCE_START_REFUSAL_CODES
+                .iter()
+                .map(|code| ReceiverStartError::SourceRefused(code)),
+        );
+        for failure in failures {
+            let error = actor_error(failure);
+            let (code, message) = answer(&error);
+            assert_eq!(message, viewer_sentence(code), "{code}");
+            assert_ne!(
+                message, VIEWER_FALLBACK_SENTENCE,
+                "{code} has no sentence of its own"
+            );
+        }
+        // The answers that are not an actor failure: Start's unavailable and
+        // invalid request, and the decision's invalid request.
+        for (route, refused) in [
+            ("start unavailable", unavailable()),
+            ("start invalid", invalid()),
+            ("decision invalid", super::super::shared_playback::invalid()),
+        ] {
+            let (code, message) = answer(&refused);
+            assert_eq!(message, viewer_sentence(code), "{route}");
+            assert_ne!(message, VIEWER_FALLBACK_SENTENCE, "{route}");
+        }
     }
 
     fn request() -> Value {

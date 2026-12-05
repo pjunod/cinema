@@ -32,7 +32,7 @@ import zlib
 from validation import mirror_guard
 from validation.apple_simulator_runtime import runtime_identifier
 from validation.main_preflight_adoption import (
-    UNADOPTABLE, api_context, bind_event, commit_available, git, input_digest,
+    UNADOPTABLE, read_workflow, api_context, bind_event, commit_available, git, input_digest,
     matches_input, reason, terminal_status,
 )
 from validation.native_tv_transcript import case_events, summary_matches_timeouts
@@ -122,7 +122,11 @@ BUILD_SPECS = {
     # The HDR10+ row and pending-enhancement chip add Node tests.
     # PR #2145 adds slow-apply diagnostics to cluster-wal-check.
     # PR #2179 runs the Google TV feature gate in android and android-release.
-    'Makefile': '70075f01eb63e9cae2927db260d470a3b5df20981fcf239a0ed2036e78d4605a',
+    # PR #2195 adds only the cluster features test to web-unit-check.
+    # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
+    # PR #2259 adds two Node tests to web-unit-check and the separate
+    # activity-browser-check target; no native recipe changes.
+    'Makefile': '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,
@@ -160,8 +164,8 @@ def native_block(workflow):
 
 
 def producer(commit, current):
-    old = native_block(mirror_guard.strip(git('show', commit + ':' + WORKFLOW)))
-    now = native_block(mirror_guard.strip(git('show', current + ':' + WORKFLOW)))
+    old = native_block(mirror_guard.strip(read_workflow(commit, WORKFLOW, git)))
+    now = native_block(mirror_guard.strip(read_workflow(current, WORKFLOW, git)))
     require(hashlib.sha256(old.encode()).hexdigest() in (LEGACY_JOB_SHA256, CASE_LEGACY_JOB_SHA256,
                                                          RETENTION90_JOB_SHA256) or old == now,
             'Unknown native workflow producer')

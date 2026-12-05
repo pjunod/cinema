@@ -1291,24 +1291,24 @@ pub(crate) fn rewind_empty_source_extensions_to_v121(connection: &rusqlite::Conn
 
 const ANALYSIS_SCOPE_SHAPE_SQL: &str = "SELECT name,sql FROM sqlite_master WHERE name IN ('analysis_required_resources','analysis_source_scope_schema') AND sql IS NOT NULL ORDER BY name";
 
-/// Rewind the Plex source connector tables (v152 accounts, v153 imports, v154
-/// sessions, v155 server epochs, v156 the session player key, v157 the
-/// session predecessor and v158 its playing account, which go with their
+/// Rewind the Plex source connector tables (v153 accounts, v154 imports, v155
+/// sessions, v156 server epochs, v157 the session player key, v158 the
+/// session predecessor and v159 its playing account, which go with their
 /// table). They are newest and
 /// independent of every older extension, so the fixture drops them only when
 /// they are empty.
-fn rewind_empty_plex_to_v151(conn: &rusqlite::Connection) {
+fn rewind_empty_plex_to_v152(conn: &rusqlite::Connection) {
     let version = conn
         .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
         .expect("Plex ordinal");
-    if !(152..=158).contains(&version) {
+    if !(153..=159).contains(&version) {
         return;
     }
     let tables = [
-        (155, "plex_server_epochs"),
-        (154, "sharing_plex_sessions"),
-        (153, "sharing_plex_imports"),
-        (152, "plex_accounts"),
+        (156, "plex_server_epochs"),
+        (155, "sharing_plex_sessions"),
+        (154, "sharing_plex_imports"),
+        (153, "plex_accounts"),
     ];
     within_fixture_savepoint(conn, || {
         for (introduced, table) in tables {
@@ -1322,8 +1322,43 @@ fn rewind_empty_plex_to_v151(conn: &rusqlite::Connection) {
             conn.execute_batch(&format!("DROP TABLE {table};"))
                 .expect("drop Plex table");
         }
-        conn.pragma_update(None, "user_version", 151)
+        conn.pragma_update(None, "user_version", 152)
             .expect("Plex rewind ordinal");
+    });
+}
+
+/// Remove the v152 access-token extension. Personal access tokens and key
+/// end dates cannot be rewound, so the fixture must hold none; the exact
+/// marker must be present, as for every other extension.
+fn rewind_empty_access_tokens_to_v151(conn: &rusqlite::Connection) {
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+        .expect("access token ordinal");
+    if version != 152 {
+        return;
+    }
+    for table in ["access_tokens_personal", "access_tokens_key_expiry"] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("access token fixture data");
+        assert_eq!(rows, 0, "historical fixture must not discard {table} rows");
+    }
+    let marker: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM access_tokens_schema WHERE singleton=1 AND version=1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("access token marker");
+    assert_eq!(marker, 1, "exact access token marker required");
+    within_fixture_savepoint(conn, || {
+        conn.execute_batch(
+            "DROP TABLE access_tokens_key_expiry; \
+             DROP TABLE access_tokens_personal; \
+             DROP TABLE access_tokens_schema; \
+             PRAGMA user_version=151;",
+        )
+        .expect("remove access token extension");
     });
 }
 
@@ -1561,10 +1596,11 @@ fn rewind_ai_authority_to_v144(conn: &rusqlite::Connection) {
 /// Restore the published v136 views and managed marker without discarding
 /// queued work or reservations.
 fn rewind_file_root_scope_to_v136(conn: &rusqlite::Connection) {
-    // Rewind appended extensions in reverse order: the Plex tables (v152-v155)
-    // are the newest, then the title Prepare request (v151), the AI authority
-    // overlay and older ones.
-    rewind_empty_plex_to_v151(conn);
+    // Rewind appended extensions in reverse order: the Plex tables (v153-v159)
+    // are the newest, then access tokens (v152), the title Prepare request
+    // (v151), the AI authority overlay and older ones.
+    rewind_empty_plex_to_v152(conn);
+    rewind_empty_access_tokens_to_v151(conn);
     rewind_title_v4_to_v150(conn);
     within_fixture_savepoint(conn, || {
         // The lease rewind also removes the v148 AI overlay. Keep the

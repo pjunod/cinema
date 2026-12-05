@@ -795,7 +795,7 @@ different effort's handoff.
    and index-publication lifecycle separately. Do not create a review loop
    for every checkpoint.
 4. Mark ready once to start
-   [main-fast-lane.yml](../../.github/workflows/main-fast-lane.yml). It already
+   [main-fast-lane.yml](../../.forgejo/workflows/main-fast-lane.yml). It already
    owns affected compilation/static checks, Windows compilation when selected,
    workspace Clippy and `make unit` on the pinned FFmpeg 6 surface. Draft
    allocates no jobs; returning to draft cancels the obsolete run. There is
@@ -809,8 +809,8 @@ different effort's handoff.
    `MergeMessageField`, since its default merge body drops them.
 7. Build/deploy through the existing explicit artifact path and record the
    resulting source SHA and image digest. Merge itself does not build or
-   deploy. [ci.yml](../../.github/workflows/ci.yml) runs on manual dispatch or
-   release tags; [effort-ci.yml](../../.github/workflows/effort-ci.yml) is
+   deploy. [ci.yml](../../.forgejo/workflows/ci.yml) runs on manual dispatch or
+   release tags; [effort-ci.yml](../../.forgejo/workflows/effort-ci.yml) is
    manual. Do not restore automatic full sweeps, runtime schedules or add a
    new qualification bureaucracy for this repair. Existing required checks
    and deployment authorization still apply.

@@ -19,6 +19,7 @@ mod browse;
 pub(crate) use browse::index_refusal_summary;
 pub(crate) mod chapter_thumbs;
 mod cluster;
+pub(crate) mod cluster_features;
 pub(crate) mod cluster_operations;
 pub mod comingsoon;
 pub use comingsoon::ComingSoonCache;
@@ -33,6 +34,8 @@ pub(crate) mod file_grants;
 pub(crate) mod playback_handoffs;
 pub(crate) use extract::CacheOnlyAdminProofCache;
 pub(crate) mod activity_starts;
+// Activity controls (activity redesign)
+pub(crate) mod activity_controls;
 mod fix_match;
 pub(crate) mod hls;
 mod hls_request_metrics;
@@ -52,10 +55,12 @@ pub(crate) use jellyfin::{
     standard_port_app as jellyfin_standard_port_app, StandardPort as JellyfinStandardPort,
     StandardPortStatus as JellyfinStandardPortStatus,
 };
+mod access_tokens;
 mod keys;
 mod libraries;
 pub(crate) mod library_channels;
 pub(crate) mod live_tv;
+pub(crate) mod maintenance;
 mod network;
 mod offline;
 pub(crate) mod peer_transport;
@@ -406,7 +411,15 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/users/{id}/devices"
         | "/api/v1/users/{id}/devices/{prefix}"
         | "/api/v1/keys"
-        | "/api/v1/keys/{id}" => 0,
+        | "/api/v1/keys/{id}"
+        | "/api/v1/keys/{id}/replace"
+        // Personal access tokens and the one administrator read of every
+        // credential kind (Settings → Integrations → Access tokens).
+        | "/api/v1/access-tokens"
+        | "/api/v1/me/access-tokens"
+        | "/api/v1/me/access-tokens/{fingerprint}"
+        | "/api/v1/me/access-tokens/{fingerprint}/replace"
+        | "/api/v1/users/{id}/access-tokens/{fingerprint}" => 0,
 
         // Home projections.
         "/api/v1/home/previews"
@@ -689,6 +702,14 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/activity/retained/{nonce}"
         | "/api/v1/activity/processes/{pid}"
         | "/api/v1/activity/starts"
+        // Activity controls (activity redesign)
+        | "/api/v1/activity/streams/stop"
+        | "/api/v1/activity/processes/stop"
+        | "/api/v1/activity/retained/release"
+        | "/api/v1/activity/offline/stop"
+        | "/api/v1/activity/producer/skip"
+        | "/api/v1/activity/producer/stop"
+        | "/api/v1/cluster/nodes/{node_id}/intake"
         | "/api/v1/trakt/status"
         | "/api/v1/trakt/link"
         | "/api/v1/trakt/sync"
@@ -731,18 +752,25 @@ fn http_route_group(path: &str) -> usize {
         // Cluster administration and authenticated internal transport.
         "/api/v1/cluster/nodes"
         | "/api/v1/cluster/status"
+        | "/api/v1/cluster/features"
         | "/api/v1/cluster/work/storage-domains"
         | "/api/v1/cluster/jobs"
         | "/api/v1/cluster/jobs/{id}"
         | "/api/v1/cluster/jobs/{id}/prioritize"
         | "/api/v1/cluster/jobs/{id}/cancel"
         | "/api/v1/cluster/jobs/{id}/retry"
+        | "/api/v1/cluster/jobs/overview"
+        | "/api/v1/cluster/jobs/{id}/front"
+        | "/api/v1/cluster/jobs/{id}/run-on"
+        | "/api/v1/cluster/jobs/pause"
+        | "/api/v1/cluster/jobs/retry-cause"
         | "/api/v1/cluster/backups"
         | "/api/v1/cluster/ingress"
         | "/api/v1/cluster/media"
         | "/api/v1/cluster/media/offers"
         | "/api/v1/cluster/artwork/{filename}"
         | "/api/v1/cluster/join-tokens"
+        | "/api/v1/cluster/join-tokens/{fingerprint}"
         | "/api/v1/cluster/learner-join-tokens"
         | "/api/v1/cluster/support-bundle"
         | "/api/v1/cluster/nodes/{node_id}/restart-preparation"
@@ -764,9 +792,13 @@ fn http_route_group(path: &str) -> usize {
         crate::diagnostics::PEER_PATH
         | internal_activity::PATH
         | internal_activity::SOURCE_STOP_PATH
+        // Activity controls (activity redesign)
+        | activity_controls::CONTROL_PATH
+        | activity_controls::INTAKE_PATH
         | activity_starts::PEER_PATH
         | internal_clock::PATH
         | cluster_operations::INTERNAL_PATH
+        | cluster_features::INTERNAL_PATH
         | internal_auth_revocation::PATH
         | crate::subtitle_ranges::PATH
         | crate::media_pool::SNAPSHOT_PATH
@@ -1742,6 +1774,7 @@ pub fn router(state: AppState) -> Router {
         .route("/me", get(auth::me))
         .route("/features", get(system::features))
         .route("/settings", get(system::get_settings))
+        .route("/maintenance", get(maintenance::status))
         .route("/system/https", get(https_admin::get))
         .route("/system/https/certificate", get(https_admin::certificate))
         .route("/subtitle-provider", get(subtitle_downloads::settings))
@@ -1800,7 +1833,9 @@ pub fn router(state: AppState) -> Router {
         .route("/system/playback-events", get(system::playback_events))
         .route("/cluster/nodes", get(cluster::nodes))
         .route("/cluster/status", get(cluster_operations::aggregate))
+        .route("/cluster/features", get(cluster_features::features))
         .route("/cluster/jobs", get(background_jobs::list))
+        .route("/cluster/jobs/overview", get(background_jobs::overview))
         .route(
             "/cluster/work/storage-domains",
             get(background_jobs::storage_domains),
@@ -1818,7 +1853,30 @@ pub fn router(state: AppState) -> Router {
         // API keys (admin) — the machine credential. Managing keys is a
         // user action; USING one is not, and those routes take ScopedKey.
         .route("/keys", get(keys::list).post(keys::create))
-        .route("/keys/{id}", delete(keys::delete))
+        .route(
+            "/keys/{id}",
+            delete(keys::delete).patch(access_tokens::update_key),
+        )
+        .route("/keys/{id}/replace", post(access_tokens::replace_key))
+        // Personal access tokens: a sign-in kind with a name and an end
+        // date, made by its own account (Settings → Integrations).
+        .route("/access-tokens", get(access_tokens::overview))
+        .route(
+            "/me/access-tokens",
+            get(access_tokens::list_mine).post(access_tokens::create),
+        )
+        .route(
+            "/me/access-tokens/{fingerprint}",
+            delete(access_tokens::revoke_mine).patch(access_tokens::update),
+        )
+        .route(
+            "/me/access-tokens/{fingerprint}/replace",
+            post(access_tokens::replace),
+        )
+        .route(
+            "/users/{id}/access-tokens/{fingerprint}",
+            delete(access_tokens::revoke_for_user),
+        )
         // Targeted scan — key-scoped, for other applications. Not under
         // /libraries/{id} on purpose: the caller knows a path, not a plurx
         // library id, and plurx resolving it is one less thing for two
@@ -2107,6 +2165,7 @@ pub fn router(state: AppState) -> Router {
             get(crate::subtitle_models::api::job),
         )
         .route("/settings", put(system::update_settings))
+        .route("/maintenance/jobs/{job}/run", post(maintenance::run_now))
         .route(
             "/settings/transcode-capacity",
             put(system::update_resource_capacity),
@@ -2132,7 +2191,14 @@ pub fn router(state: AppState) -> Router {
         .route("/trakt/sync", post(trakt::sync_now))
         // Membership control is admin-only. Join tokens remain the narrow
         // credential for role-specific peer admission.
-        .route("/cluster/join-tokens", post(cluster::issue_join_token))
+        .route(
+            "/cluster/join-tokens",
+            get(access_tokens::list_join_tokens).post(cluster::issue_join_token),
+        )
+        .route(
+            "/cluster/join-tokens/{fingerprint}",
+            delete(access_tokens::revoke_join_token),
+        )
         .route(
             "/cluster/learner-join-tokens",
             post(cluster::issue_learner_join_token),
@@ -2153,6 +2219,36 @@ pub fn router(state: AppState) -> Router {
             "/cluster/nodes/{node_id}/maintenance",
             post(cluster::enter_maintenance).delete(cluster::exit_maintenance),
         )
+        // Activity controls (activity redesign). Long deadline: a stop or an
+        // intake change may be forwarded to the node that runs the work.
+        .route(
+            "/activity/streams/stop",
+            post(activity_controls::stop_stream),
+        )
+        .route(
+            "/activity/processes/stop",
+            post(activity_controls::stop_process),
+        )
+        .route(
+            "/activity/retained/release",
+            post(activity_controls::release_retained),
+        )
+        .route(
+            "/activity/offline/stop",
+            post(activity_controls::stop_offline),
+        )
+        .route(
+            "/activity/producer/skip",
+            post(activity_controls::skip_producer),
+        )
+        .route(
+            "/activity/producer/stop",
+            post(activity_controls::stop_producer),
+        )
+        .route(
+            "/cluster/nodes/{node_id}/intake",
+            post(activity_controls::set_intake),
+        )
         .route("/cluster/election", post(cluster::force_election))
         .route(
             "/cluster/work/storage-domains",
@@ -2164,6 +2260,13 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/cluster/jobs/{id}/cancel", post(background_jobs::cancel))
         .route("/cluster/jobs/{id}/retry", post(background_jobs::retry))
+        .route("/cluster/jobs/{id}/front", post(background_jobs::front))
+        .route("/cluster/jobs/{id}/run-on", post(background_jobs::run_on))
+        .route("/cluster/jobs/pause", post(background_jobs::pause))
+        .route(
+            "/cluster/jobs/retry-cause",
+            post(background_jobs::retry_cause),
+        )
         .route("/cluster/backups", post(crate::backup::create))
         .route("/cluster/leave", post(cluster::leave))
         .route(
@@ -2569,6 +2672,15 @@ pub fn router(state: AppState) -> Router {
             internal_activity::SOURCE_STOP_PATH,
             post(internal_activity::stop_source_processed).layer(DefaultBodyLimit::max(256)),
         )
+        // Activity controls (activity redesign)
+        .route(
+            activity_controls::CONTROL_PATH,
+            post(activity_controls::control).layer(DefaultBodyLimit::max(1_024)),
+        )
+        .route(
+            activity_controls::INTAKE_PATH,
+            post(activity_controls::intake).layer(DefaultBodyLimit::max(1_024)),
+        )
         .route(
             activity_starts::PEER_PATH,
             post(activity_starts::peer).layer(DefaultBodyLimit::max(1_024)),
@@ -2577,6 +2689,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             cluster_operations::INTERNAL_PATH,
             get(cluster_operations::local),
+        )
+        .route(
+            cluster_features::INTERNAL_PATH,
+            get(cluster_features::local),
         )
         .route(
             internal_auth_revocation::PATH,
@@ -2842,10 +2958,12 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
             "/api/v1/cluster/nodes"
                 | crate::discovery::PATH
                 | "/api/v1/cluster/status"
+                | "/api/v1/cluster/features"
                 | "/api/v1/cluster/support-bundle"
                 | "/api/v1/cluster/media"
                 | "/api/v1/cluster/ingress"
                 | cluster_operations::INTERNAL_PATH
+                | cluster_features::INTERNAL_PATH
                 | internal_clock::PATH
                 | internal_activity::PATH
         )
@@ -2859,6 +2977,30 @@ fn maintenance_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
+        return true;
+    }
+    // Activity controls (activity redesign). Stopping work a node already
+    // runs is draining it, and a node in maintenance must be able to hear the
+    // intake change that brings it back.
+    if method == Method::POST
+        && matches!(
+            path,
+            activity_controls::CONTROL_PATH
+                | activity_controls::INTAKE_PATH
+                | "/api/v1/activity/streams/stop"
+                | "/api/v1/activity/processes/stop"
+                | "/api/v1/activity/retained/release"
+                | "/api/v1/activity/offline/stop"
+                | "/api/v1/activity/producer/skip"
+                | "/api/v1/activity/producer/stop"
+        )
+    {
+        return true;
+    }
+    if method == Method::POST
+        && path.starts_with("/api/v1/cluster/nodes/")
+        && path.ends_with("/intake")
+    {
         return true;
     }
     if method == Method::POST && path == "/api/v1/cluster/election" {
@@ -2979,8 +3121,10 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
             "/api/v1/cluster/nodes"
                 | crate::discovery::PATH
                 | "/api/v1/cluster/status"
+                | "/api/v1/cluster/features"
                 | "/api/v1/cluster/support-bundle"
                 | cluster_operations::INTERNAL_PATH
+                | cluster_features::INTERNAL_PATH
                 | internal_clock::PATH
                 | internal_activity::PATH
         )
@@ -2996,6 +3140,16 @@ fn learner_route_eligible(method: &Method, path: &str) -> bool {
         return true;
     }
     if method == Method::POST && path == internal_activity::SOURCE_STOP_PATH {
+        return true;
+    }
+    // Activity controls (activity redesign): a learner runs streams and
+    // processes Activity lists, so a member must be able to stop them there.
+    if method == Method::POST
+        && matches!(
+            path,
+            activity_controls::CONTROL_PATH | activity_controls::INTAKE_PATH
+        )
+    {
         return true;
     }
     // The content-addressed fragment-index read. `fragment_index_cluster`
@@ -3398,6 +3552,7 @@ async fn desktop_http_admission_gate(
     // diagnostics and authenticated clock sampling usable while fenced.
     let control_plane = path.starts_with("/api/v1/cluster/")
         || path == cluster_operations::INTERNAL_PATH
+        || path == cluster_features::INTERNAL_PATH
         || path == internal_clock::PATH
         || matches!(
             path,

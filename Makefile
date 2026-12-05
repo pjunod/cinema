@@ -1560,6 +1560,12 @@ library-rows-browser-check: ## Test grouped library rows with the provisioned Pl
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/library-rows.browser.cjs
 
+.PHONY: activity-browser-check
+activity-browser-check: ## Test that Activity keeps opened rows, filters and scroll through refreshes, in a real browser
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/activity.browser.cjs
+
 .PHONY: subtitle-generation-browser-check
 subtitle-generation-browser-check: ## Run subtitle setup and attached playback regressions in provisioned Chromium
 	@set -eu; \
@@ -1664,6 +1670,9 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node tests/web/theme-family.test.js
 	@node tests/web/meridian.test.js
 	@node tests/web/activity-node-names.test.js
+	@node tests/web/activity-controls.test.js
+	# Activity → Watching: viewer's node → via → worker, and who asked whom.
+	@node --test tests/web/activity-cluster-path.test.js
 	# Activity → Starts: one row per create, the nodes that did not answer, Index now.
 	@node tests/web/activity-starts.test.js
 	# Every child process is listed with its priority class and a stop (P-02 §3.2).
@@ -1672,6 +1681,7 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	@node --test tests/web/analysis-reconciliation.test.js
 	@node --test tests/web/analysis-coverage.test.js
 	@node tests/web/settings-sections.test.js
+	@node --test tests/web/settings-maintenance.test.js
 	@node --test tests/web/plex-settings.test.js
 	@node --test tests/web/subtitle-generation.test.js tests/web/subtitle-translation.test.js tests/web/ai-subtitles.test.js
 	@node --test tests/web/subtitle-text-translation.test.js tests/web/shared-subtitle-captions.test.js
@@ -1698,6 +1708,8 @@ web-unit-check: ## Run every Node web and playback test (no browser)
 	# the target a web change reaches for, and the Cluster panel is a web
 	# surface like any other here. Two seconds.
 	@node tests/web/cluster-membership.test.js
+	# Cluster features: the banner, the per-node table and the placement evidence.
+	@node --test tests/web/cluster-features.test.js
 	@node --test tests/web/error-reporter.test.js
 	@node --test tests/playback/current-main-effort-quality.test.js
 	@node --test tests/playback/frame-diagnostics.test.js

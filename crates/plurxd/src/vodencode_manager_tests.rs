@@ -306,7 +306,7 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
         assert_eq!(
             receipt.request.backend_identity,
             manager
-                .fel_identity_for_encoder(&tools.backend_digest(), actual_encoder)
+                .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), actual_encoder)
                 .await
                 .expect("actual hardware identity"),
             "another vendor/device/driver cannot supply the receipt"
@@ -1361,7 +1361,7 @@ async fn admit_native_processed_window_control(
         root,
         ..
     } = manager
-        .prepare_processed_upgrade("native-sdr-control", &request, &recovery, false)
+        .prepare_processed_upgrade("native-sdr-control", &request, &recovery, false, false)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("no processed candidate for this actual source and destination")?;
@@ -1601,6 +1601,7 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -1621,6 +1622,7 @@ async fn encoded_vod_manager_create_resolves_real_recipe_and_served_codecs() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -1951,6 +1953,7 @@ async fn encoded_vod_manager_admits_a_reported_eac3_atmos_profile_the_node_omits
             quality_catalog: None,
             candidate_context: None,
             accepted_processed_ask: None,
+            hdr10plus_known_peak: false,
             vod_only: false,
             passive_vod: false,
             finite_bitrate_limit_bps: None,
@@ -2096,6 +2099,7 @@ async fn encoded_vod_manager_refuses_replaced_source_with_stale_probe() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2197,6 +2201,7 @@ async fn an_empty_stored_track_starts_an_encoded_session_without_the_overlay() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2248,6 +2253,7 @@ async fn an_empty_stored_track_starts_an_encoded_session_without_the_overlay() {
                 quality_catalog: None,
                 candidate_context: None,
                 accepted_processed_ask: None,
+                hdr10plus_known_peak: false,
                 vod_only: false,
                 passive_vod: false,
                 finite_bitrate_limit_bps: None,
@@ -2291,6 +2297,7 @@ async fn an_empty_stored_track_starts_an_encoded_session_without_the_overlay() {
                 quality_catalog: None,
                 candidate_context: None,
                 accepted_processed_ask: None,
+                hdr10plus_known_peak: false,
                 vod_only: false,
                 passive_vod: false,
                 finite_bitrate_limit_bps: None,
@@ -2403,6 +2410,7 @@ async fn a_source_encoder_selection_refuses_is_refused_before_any_burn_extractio
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2500,6 +2508,7 @@ async fn the_profile5_pixel_proof_takes_the_class_of_the_caller_waiting_on_it() 
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2676,6 +2685,7 @@ async fn encoding_shipped_shape() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2765,6 +2775,7 @@ async fn an_encode_the_software_budget_can_never_admit_is_refused_at_create() {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -2934,6 +2945,7 @@ async fn continuous_worker_roles_resolve_video_only_and_one_cpu_soundtrack() {
         })),
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         request_id: Some(uuid::Uuid::new_v4().to_string()),
         previous_session_id: None,
         reopen_reason: None,
@@ -4051,6 +4063,7 @@ async fn split_copy_admission_prepares_every_soundtrack_only_for_an_eligible_cop
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,
@@ -4416,6 +4429,7 @@ async fn prepared_encoded_successor() -> PreparedEncodedSuccessor {
         quality_catalog: None,
         candidate_context: None,
         accepted_processed_ask: None,
+        hdr10plus_known_peak: false,
         vod_only: false,
         passive_vod: false,
         finite_bitrate_limit_bps: None,

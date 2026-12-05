@@ -1,5 +1,13 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RollingHdr10PictureConstraints {
+    pub(super) soundtrack_bps: u64,
+    pub(super) hevc_level_idc: Option<u8>,
+    producer_attempt: u64,
+}
+
 impl TranscodeManager {
     /// Admit one publication against serving authority. A refusal here is
     /// the fence's alone, so it carries the generation this node last held
@@ -1802,6 +1810,70 @@ impl TranscodeManager {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) async fn committed_native_fel_hevc_level(&self, session_id: &str) -> Option<u8> {
+        let sessions = self.sessions.lock().await;
+        let split = sessions.get(session_id)?.native_split.as_ref()?;
+        split
+            .committed_video_format()
+            .map(|format| format.hevc_level_idc())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn rolling_supports_hdr10_picture_upgrade(&self, session_id: &str) -> bool {
+        self.rolling_hdr10_picture_constraints(session_id)
+            .await
+            .is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn rolling_hdr10_picture_constraints(
+        &self,
+        session_id: &str,
+    ) -> Option<RollingHdr10PictureConstraints> {
+        let sessions = self.sessions.lock().await;
+        let session = sessions.get(session_id)?;
+        let split = session
+            .native_split
+            .as_ref()
+            .filter(|split| split.owns_hdr10_picture_upgrade())?;
+        let video = split.active_ids()?.video_facts.as_ref()?;
+        // The RFC 6381 string comes from the published split video init.
+        let hevc_level_idc = video
+            .codec
+            .split('.')
+            .nth(3)
+            .and_then(|tier_level| tier_level.strip_prefix('H'))
+            .and_then(|level| level.parse().ok());
+        let budget_kbps = session
+            .audio_delivery
+            .as_ref()
+            .map_or(640, plurx_core::playback::audio::AudioDelivery::budget_kbps);
+        Some(RollingHdr10PictureConstraints {
+            soundtrack_bps: u64::from(budget_kbps) * 1000,
+            hevc_level_idc,
+            producer_attempt: session.control.current_producer_attempt(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn rolling_split_has_picture_anchor(&self, session_id: &str) -> bool {
+        self.sessions
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|session| {
+                session.start_seconds == 0.0
+                    || session
+                        .native_split
+                        .as_ref()
+                        .and_then(|split| split.source_clock.get())
+                        .is_some_and(|clock| {
+                            clock.attempt == session.control.current_producer_attempt()
+                        })
+            })
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) async fn run_native_fel_splice(
         &self,
         session_id: &str,
@@ -1832,16 +1904,21 @@ impl TranscodeManager {
             .dv_runtime
             .as_ref()
             .ok_or("native splice has no FEL renderer")?;
-        if !encoding.preserves_processed_dv()
+        use plurx_core::transcode::dv_processing::{DvDestination, DvSelection};
+        let DvSelection::Selected(plan) = &encoding.dv_processing else {
+            return Err("native splice has no verified processing plan".into());
+        };
+        let hdr10 =
+            plan.destination() == DvDestination::Hdr10 && split.owns_hdr10_picture_upgrade();
+        if !(hdr10 || encoding.preserves_processed_dv())
             || encoding.processed_fel() != Some(true)
             || !runtime.source.unchanged().await
         {
             return Ok(false);
         }
-        use plurx_core::transcode::dv_processing::DvSelection;
-        let DvSelection::Selected(plan) = &encoding.dv_processing else {
-            return Err("native splice has no verified processing plan".into());
-        };
+        if hdr10 && encoding.plan.options().input_has_audio {
+            return Err("prepared HDR10 splice unexpectedly owns audio".into());
+        }
         // The immutable player origin is the ordinary copy contract. Bind
         // renderer ordinals separately, from the actual child's own pictures
         // and the renderer's source fence, without moving any media timestamps.
@@ -1876,13 +1953,29 @@ impl TranscodeManager {
         } else {
             0
         };
-        let format = split
-            .committed_video_format()
-            .ok_or("native splice has no committed video format")?;
-        let track = format
-            .init()
-            .video()
-            .ok_or("native splice format has no video")?;
+        let (format, ordinary_init) = if hdr10 {
+            let ordinary_name =
+                init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch));
+            (
+                None,
+                Some(
+                    split
+                        .open_ordinary_hdr10_init(&session.dir, &ordinary_name)
+                        .await?,
+                ),
+            )
+        } else {
+            let format = split
+                .committed_video_format()
+                .ok_or("native splice has no committed video format")?;
+            (Some(format), None)
+        };
+        let init = format
+            .as_ref()
+            .map(|format| format.init())
+            .or(ordinary_init.as_ref())
+            .ok_or("native splice has no committed initialization")?;
+        let track = init.video().ok_or("native splice format has no video")?;
         let grants = || {
             crate::copyseg::WriteGrants::new(
                 Arc::clone(permit.ledger()),
@@ -1902,6 +1995,7 @@ impl TranscodeManager {
         let mut last_attempted = last_committed.unwrap_or(0);
         let mut preparation_decline_logged = false;
         let mut publication_decline_logged = false;
+        let mut published_hdr10_init: Option<String> = None;
         let session_log_id = session_log_id(session_id);
         loop {
             let changed = split.changed.notified();
@@ -1941,25 +2035,25 @@ impl TranscodeManager {
                 .rev()
                 .find(|pair| pair[0].0.checked_add(1) == Some(pair[1].0))
                 .map(|pair| pair[0]);
-            if let Some(index) = last_committed {
-                target = pending
-                    .windows(2)
-                    .find(|pair| {
-                        index.checked_add(1) == Some(pair[0].0)
-                            && pair[0].0.checked_add(1) == Some(pair[1].0)
-                    })
-                    .map(|pair| pair[0]);
+            let continuation = last_committed.and_then(|index| index.checked_add(1));
+            if let Some(next) = continuation {
+                // A contiguous segment can render privately as soon as its
+                // ordinary pictures are sealed. Its return boundary still
+                // needs a separate proof before publication.
+                target = pending.iter().find(|(index, _)| *index == next).copied();
             }
             let Some((index, entry)) = target else {
-                if session
-                    .published_producer_ended_before(
+                tokio::select! {
+                    () = cancellation.cancelled() => return Ok(had_commit),
+                    () = &mut changed => continue,
+                    ended = session.published_producer_ended_before(
                         attempt,
                         Instant::now() + Duration::from_secs(1),
-                    )
-                    .await
-                    .is_some()
-                {
-                    return Ok(had_commit);
+                    ) => {
+                        if ended.is_some() {
+                            return Ok(had_commit);
+                        }
+                    }
                 }
                 tokio::select! {
                     () = cancellation.cancelled() => return Ok(had_commit),
@@ -1974,11 +2068,9 @@ impl TranscodeManager {
             let started_at = Instant::now();
             let prepared = async {
                 let segment = split
-                    .open_splice_video(&session.dir, index, &format)
+                    .open_splice_video_with_init(&session.dir, index, init)
                     .await?;
-                let next = split
-                    .open_splice_video(&session.dir, index + 1, &format)
-                    .await?;
+                let next_index = index.checked_add(1).ok_or("native splice index overflow")?;
                 let epoch_start = session
                     .takeover
                     .as_ref()
@@ -1992,16 +2084,34 @@ impl TranscodeManager {
                 let ordinary = segment
                     .track(track.id)
                     .ok_or("native splice ordinary video is missing")?;
-                let return_extent = next
-                    .track(track.id)
-                    .ok_or("native splice return video is missing")?;
-                if !format.admits_ordinary_return(&next)
-                    || ordinary.sample_count() as u64 != entry.samples
-                    || ordinary.base_decode_time.checked_add(ordinary.duration())
-                        != Some(return_extent.base_decode_time)
-                {
-                    return Err("native splice has no verified ordinary return boundary".into());
+                if ordinary.sample_count() as u64 != entry.samples {
+                    return Err("native splice ordinary picture count changed".into());
                 }
+                let return_ready = || {
+                    split
+                        .active_ids()
+                        .and_then(|ids| split.observed_video(next_index, ids))
+                        .is_some()
+                };
+                let verify_return = async {
+                    let next = split
+                        .open_splice_video_with_init(&session.dir, next_index, init)
+                        .await?;
+                    let return_extent = next
+                        .track(track.id)
+                        .ok_or("native splice return video is missing")?;
+                    let ordinary_return = format.as_ref().map_or_else(
+                        || plurx_core::fmp4::video_splice::admits_hdr10_splice_return(init, &next),
+                        |format| format.admits_ordinary_return(&next),
+                    );
+                    if !ordinary_return
+                        || ordinary.base_decode_time.checked_add(ordinary.duration())
+                            != Some(return_extent.base_decode_time)
+                    {
+                        return Err("native splice has no verified ordinary return boundary".into());
+                    }
+                    Ok::<_, String>(())
+                };
                 let first_source_frame = source_frame_base
                     .checked_add(entry.first_source_frame)
                     .ok_or("native splice source frame overflow")?;
@@ -2009,33 +2119,143 @@ impl TranscodeManager {
                     first_source_frame,
                     entry.samples,
                     encoding.grid,
+                    Some(first_sequence),
                 )?;
-                let (windows, _) = runtime
-                    .render_native_fel_windows(
-                        file,
-                        &encoding.plan,
-                        &encoding.options,
-                        encoding.grid,
-                        &entries,
-                        &encoding.executable.path,
-                        &root.permit,
-                        &cancellation,
-                        Some(plan),
+                let render_cancel = cancellation.child_token();
+                let render = runtime.render_native_fel_windows(
+                    file,
+                    &encoding.plan,
+                    &encoding.options,
+                    encoding.grid,
+                    &entries,
+                    &encoding.executable.path,
+                    &root.permit,
+                    &render_cancel,
+                    Some(plan),
+                    true,
+                );
+                let (windows, _) = if continuation == Some(index) && !return_ready() {
+                    tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier, hdr10,
+                        "native FEL splice is rendering before its return is staged");
+                    let return_after_staging = async {
+                        loop {
+                            let changed = split.changed.notified();
+                            tokio::pin!(changed);
+                            changed.as_mut().enable();
+                            if return_ready() {
+                                return verify_return.await;
+                            }
+                            changed.await;
+                        }
+                    };
+                    let target_lost = async {
+                        loop {
+                            let changed = split.changed.notified();
+                            tokio::pin!(changed);
+                            changed.as_mut().enable();
+                            let unpublished = session
+                                .publication
+                                .lock()
+                                .await
+                                .served
+                                .as_ref()
+                                .is_some_and(|served| {
+                                    served.producer_attempt == attempt
+                                        && !served.end_list
+                                        && u64::try_from(served.last_segment)
+                                            .is_ok_and(|last| last < index)
+                                });
+                            if !unpublished
+                                || session.control.is_retired()
+                                || session.failed.load(Acquire)
+                                || session.replacing_child.load(Acquire)
+                                || session.control.current_producer_attempt() != attempt
+                                || split.active_ids().is_none()
+                            {
+                                break "native splice lost the unpublished target";
+                            }
+                            tokio::select! {
+                                () = cancellation.cancelled() => break "native splice render cancelled",
+                                () = changed => (),
+                                ended = async {
+                                    tokio::time::sleep(Duration::from_secs(1)).await;
+                                    session.published_producer_ended_before(
+                                        attempt, Instant::now() + Duration::from_secs(1),
+                                    ).await
+                                } => {
+                                    if ended.is_some() {
+                                        break "native splice has no remaining ordinary return";
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    tokio::pin!(render, return_after_staging, target_lost);
+                    let mut rendered = None;
+                    let mut render_finished = false;
+                    let mut return_verified = false;
+                    let result = loop {
+                        if return_verified {
+                            if let Some(windows) = rendered.take() {
+                                break Ok(windows);
+                            }
+                        }
+                        tokio::select! {
+                            outcome = &mut render, if !render_finished => {
+                                render_finished = true;
+                                match outcome {
+                                    Ok(windows) => rendered = Some(windows),
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            outcome = &mut return_after_staging, if !return_verified => {
+                                match outcome {
+                                    Ok(()) => return_verified = true,
+                                    Err(error) => break Err(error),
+                                }
+                            }
+                            reason = &mut target_lost => break Err(reason.into()),
+                        }
+                    };
+                    if !render_finished {
+                        // This incumbent can immediately try its next target.
+                        // Let the renderer release its exact worker and source
+                        // before that attempt can claim them.
+                        render_cancel.cancel();
+                        let _ = render.await;
+                    }
+                    result?
+                } else {
+                    verify_return.await?;
+                    render.await?
+                };
+                let (prepared_init, packaged) = if let Some(format) = format.as_ref() {
+                    (
+                        None,
+                        crate::copyseg::NativeFelSegment::package(
+                            &segment,
+                            track,
+                            &segment,
+                            format,
+                            windows,
+                            first_sequence,
+                        )?,
                     )
-                    .await?;
-                let (bytes, proof) = crate::copyseg::NativeFelSegment::package(
-                    &segment,
-                    track,
-                    &segment,
-                    &format,
-                    windows,
-                    first_sequence,
-                )?
-                .into_parts();
+                } else {
+                    let (init, packaged) = crate::copyseg::NativeFelSegment::package_hdr10(
+                        init,
+                        &segment,
+                        windows,
+                        first_sequence,
+                    )?;
+                    (Some(init), packaged)
+                };
+                let (bytes, proof) = packaged.into_parts();
                 let report = proof.report_for_publication(&bytes, plan, incarnation_id)?;
-                Ok::<_, String>((bytes, report))
+                Ok::<_, String>((bytes, report, prepared_init))
             };
-            let (bytes, report) = match crate::source_custody::with_request(
+            let (bytes, report, prepared_init) = match crate::source_custody::with_request(
                 source_request.clone(),
                 prepared,
             )
@@ -2058,6 +2278,38 @@ impl TranscodeManager {
             let Some(_writer) = permit.ledger().register_writer(permit.key()) else {
                 return Ok(had_commit);
             };
+            use sha2::Digest;
+            let video_init = prepared_init
+                .as_ref()
+                .map(|init| hex::encode(sha2::Sha256::digest(&init.bytes)));
+            if let Some(previous) = published_hdr10_init.as_ref() {
+                if video_init.as_ref() != Some(previous) {
+                    last_committed = None;
+                    continue;
+                }
+            }
+            let uncommitted_init = if let (Some(init), Some(id), None) = (
+                prepared_init.as_ref(),
+                video_init.as_ref(),
+                published_hdr10_init.as_ref(),
+            ) {
+                let object = format!("split-hdr10-{id}.mp4");
+                if crate::copyseg::write_native_split_fel(
+                    session.dir.clone(),
+                    grants(),
+                    &object,
+                    &init.bytes,
+                )
+                .await
+                .is_err()
+                {
+                    let _ = tokio::fs::remove_file(session.dir.join(format!("{object}.tmp"))).await;
+                    return Ok(had_commit);
+                }
+                Some(object)
+            } else {
+                None
+            };
             let object = format!("split-fel-{attempt}-{index}-{}.m4s", uuid::Uuid::new_v4());
             let write = crate::copyseg::write_native_split_fel(
                 session.dir.clone(),
@@ -2068,6 +2320,9 @@ impl TranscodeManager {
             .await;
             if let Err(reason) = write {
                 let _ = tokio::fs::remove_file(session.dir.join(format!("{object}.tmp"))).await;
+                if let Some(init) = uncommitted_init {
+                    let _ = tokio::fs::remove_file(session.dir.join(init)).await;
+                }
                 return Err(reason);
             }
             let transition = session.child_transition.lock().await;
@@ -2086,9 +2341,12 @@ impl TranscodeManager {
                     index,
                     attempt,
                     incarnation_id.to_owned(),
-                    &object,
-                    report,
-                    bytes.len() as i64,
+                    crate::copyseg::PreparedNativeFelObject {
+                        object: object.clone(),
+                        bytes: bytes.len() as i64,
+                        report,
+                    },
+                    video_init.clone(),
                 );
             let published_attempt = clock
                 .served
@@ -2109,10 +2367,16 @@ impl TranscodeManager {
                     publication_decline_logged = true;
                 }
                 let _ = tokio::fs::remove_file(session.dir.join(object)).await;
+                if let Some(init) = uncommitted_init {
+                    let _ = tokio::fs::remove_file(session.dir.join(init)).await;
+                }
                 last_committed = None;
                 continue;
             }
             last_committed = Some(index);
+            if published_hdr10_init.is_none() {
+                published_hdr10_init = video_init;
+            }
             had_commit = true;
             tracing::info!(target: "plurxd::transcode", session = %session_log_id, attempt, index,
                 "native FEL object sealed for rolling publication");
@@ -2212,7 +2476,8 @@ impl TranscodeManager {
         if split.active_ids()?.for_role(role)? != rendition {
             return None;
         }
-        let snapshot = session.publication.lock().await.served.as_ref()?.clone();
+        let publication = session.publication.lock().await;
+        let snapshot = publication.served.as_ref()?.clone();
         if snapshot.producer_attempt != session.control.current_producer_attempt() {
             return None;
         }
@@ -2233,13 +2498,32 @@ impl TranscodeManager {
         {
             let _ = writeln!(playlist, "{start}");
         }
-        if let Some(sequence) = legacy
+        // HLS shares the discontinuity timeline between renditions. The
+        // audio child repeats only the markers; its map and media stay owned
+        // by the original rolling producer.
+        let (discontinuities_before, discontinuities) = split.hdr10_discontinuities(first, last)?;
+        drop(publication);
+        let legacy_discontinuity_sequence = legacy
             .lines()
-            .find(|line| line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:"))
-        {
-            let _ = writeln!(playlist, "{sequence}");
+            .find_map(|line| line.strip_prefix("#EXT-X-DISCONTINUITY-SEQUENCE:"));
+        if discontinuities_before != 0 || !discontinuities.is_empty() {
+            let sequence = legacy_discontinuity_sequence
+                .map_or(Some(0), |sequence| sequence.parse::<u64>().ok())?
+                .checked_add(discontinuities_before)?;
+            let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}");
+        } else if let Some(sequence) = legacy_discontinuity_sequence {
+            let _ = writeln!(playlist, "#EXT-X-DISCONTINUITY-SEQUENCE:{sequence}");
         }
-        let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{rendition}.mp4\"");
+        let mut previous_init = if role == "video" {
+            split.fel_video_init(first, snapshot.producer_attempt)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| rendition.to_owned());
+        if discontinuities.contains(&first) {
+            playlist.push_str("#EXT-X-DISCONTINUITY\n");
+        }
+        let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{previous_init}.mp4\"");
         let mut entries = entries.into_iter();
         let mut next_index = first;
         let mut pending_duration = false;
@@ -2249,6 +2533,17 @@ impl TranscodeManager {
             } else if line.starts_with("#EXTINF:") {
                 if pending_duration {
                     return None;
+                }
+                let video_init = (role == "video")
+                    .then(|| split.fel_video_init(next_index, snapshot.producer_attempt))
+                    .flatten();
+                let init = video_init.as_deref().unwrap_or(rendition);
+                if next_index != first && discontinuities.contains(&next_index) {
+                    playlist.push_str("#EXT-X-DISCONTINUITY\n");
+                }
+                if previous_init != init {
+                    let _ = writeln!(playlist, "#EXT-X-MAP:URI=\"init/{init}.mp4\"");
+                    previous_init = init.to_owned();
                 }
                 let entry = entries.next()?;
                 pending_duration = true;
@@ -2458,9 +2753,17 @@ impl TranscodeManager {
             let Some(inventory) = inventory else {
                 return Ok(SegmentPublication::Missing(Some(current_owner())));
             };
+            let requested_init = child.object.strip_suffix(".mp4");
+            let alternate_init = requested_init.filter(|id| {
+                child.kind == "init"
+                    && child.role == "video"
+                    && *id != child.rendition.as_str()
+                    && inventory.owns_fel_video_init(id, resolved_attempt)
+            });
             if child.media_name().as_deref() != Some(name)
                 || (child.kind == "init"
-                    && child.object.strip_suffix(".mp4") != Some(child.rendition.as_str()))
+                    && requested_init != Some(child.rendition.as_str())
+                    && alternate_init.is_none())
             {
                 return Ok(SegmentPublication::Missing(Some(current_owner())));
             }
@@ -2470,10 +2773,15 @@ impl TranscodeManager {
                     return Ok(SegmentPublication::Pending(current_owner()));
                 }
             }
-            session.dir.join(inventory.child_object(
-                &child.role,
-                idx.map(|_| name),
-                &init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch)),
+            session.dir.join(alternate_init.map_or_else(
+                || {
+                    inventory.child_object(
+                        &child.role,
+                        idx.map(|_| name),
+                        &init_object_name(session.takeover.as_ref().map(|epoch| epoch.owner_epoch)),
+                    )
+                },
+                |id| format!("split-hdr10-{id}.mp4"),
             ))
         } else {
             if let Some(split) = session

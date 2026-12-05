@@ -812,13 +812,24 @@ async fn load_blob(
             holder,
             "copy index v3 hydrated from a peer"
         );
+        crate::cluster_features::record_peer(
+            crate::cluster_features::Feature::PeerFetch,
+            crate::cluster_features::Reason::Fetched,
+            "",
+            &holder,
+        );
         return Ok(Loaded::Blob(body));
     }
-    Ok(if possible == 0 {
-        Loaded::NoHolder
-    } else {
-        Loaded::Unavailable
-    })
+    if possible == 0 {
+        // No peer holds it: nothing was refused.
+        return Ok(Loaded::NoHolder);
+    }
+    crate::cluster_features::record(
+        crate::cluster_features::Feature::PeerFetch,
+        crate::cluster_features::Reason::Failed,
+        "no holder answered a copy index fetch with the exact blob",
+    );
+    Ok(Loaded::Unavailable)
 }
 
 #[cfg(test)]

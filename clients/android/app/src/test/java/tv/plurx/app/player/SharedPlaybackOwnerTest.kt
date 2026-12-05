@@ -309,4 +309,26 @@ class SharedPlaybackOwnerTest {
         assertEquals(f.body("start").getValue("playback_id"), f.body("start", 1).getValue("playback_id"))
         owner.stop()
     }
+    /** Only the initial Start carries the start clock and re-posts B's "not
+     *  yet"; a reopen keeps one clockless attempt, because its predecessor
+     *  still plays. */
+    @Test fun onlyTheInitialStartRetriesAndAReopenPostsOnceWithoutTheClock(): Unit = runBlocking {
+        val f = SharedFixture("208"); f.login()
+        val notYet = buildJsonObject { put("code", "startup_timeout"); put("message", "The sharing host is still preparing this stream.") }.toString()
+        var now = 0L
+        f.startStatus = { index -> if (index == 1 || index == 3) 503 else 200 }
+        f.startReply = { index, _ -> if (index == 1) { now += 1_000; notYet } else if (index == 3) notYet else f.hlsReply(index) }
+        val renderer = Renderer(f.log)
+        val owner = SharedPlaybackOwner(this, { SharedDecisionClient.forTest(f.transport()) }, renderer, clock = { now })
+        owner.start(f.plan(f.context()))
+        assertEquals(2, f.starts)
+        assertEquals(listOf("60000", "59000"), f.startClocks)
+        assertEquals(f.body("start").getValue("request_id"), f.body("start", 1).getValue("request_id"))
+        f.decisionWire = { f.decision("transcode") }
+        runCatching { owner.change(SharedSelection(PlaybackQuality.Q720, audio = 2)) }
+        assertEquals(3, f.starts)
+        assertEquals(listOf("60000", "59000", null), f.startClocks)
+        assertNotEquals(f.body("start").getValue("request_id"), f.body("start", 2).getValue("request_id"))
+        owner.stop()
+    }
 }

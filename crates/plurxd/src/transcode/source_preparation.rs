@@ -942,6 +942,18 @@ pub(crate) fn start_source_fixed_probe(
     let owner = match runtime.prepare_fixed_planning_probe(request, deadline) {
         Ok(owner) => owner,
         Err(error) => {
+            if let Some(refusal) = error.admission_refusal() {
+                let accounting = runtime.accounting();
+                let (dimension, unknown) = crate::cluster_features::classify_ledger_refusal(
+                    Some(refusal),
+                    accounting.as_ref().ok().map(|snapshot| &snapshot.capacity),
+                );
+                crate::cluster_features::record_admission_refusal(
+                    crate::cluster_features::AdmissionPath::SharedSource,
+                    dimension,
+                    unknown,
+                );
+            }
             let definite = error.definitely_before_reservation();
             let reason = format!("admitting Source original planning: {error}");
             // Uncertainty retains only the compact original selector/binding;

@@ -56,6 +56,10 @@ jobs:
     if: github.server_url != 'https://github.com'
     name: publish image (local registry)
     needs: evidence
-    uses: ./.github/workflows/publish-release.yml
+    uses: ./.forgejo/workflows/publish-release.yml
     with:
       release_tag: ${{ github.ref_name }}
+    # A called workflow sees no secrets unless the caller passes them: without
+    # this the registry logins got an empty LOCAL_REGISTRY_TOKEN and v0.9.3's
+    # tag failed with "Password required" before building anything.
+    secrets: inherit

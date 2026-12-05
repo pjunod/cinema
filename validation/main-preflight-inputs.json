@@ -333,6 +333,7 @@
       "inputs": [
         "validation/__init__.py",
         ".github/workflows/**",
+        ".forgejo/workflows/**",
         ".github/actions/**",
         "scripts/**",
         "Makefile",
@@ -653,7 +654,7 @@
       "inputs": [
         "validation/__init__.py",
         "validation/python_unit_receipts.py",
-        ".github/workflows/effort-ci.yml"
+        ".forgejo/workflows/effort-ci.yml"
       ],
       "reason": "Reviewed exact repository input read sites."
     },
@@ -662,7 +663,7 @@
       "inputs": [
         "validation/__init__.py",
         "validation/python_unit_receipts.py",
-        ".github/workflows/effort-ci.yml"
+        ".forgejo/workflows/effort-ci.yml"
       ],
       "reason": "Reviewed exact repository input read sites."
     },
@@ -671,7 +672,7 @@
       "inputs": [
         "validation/__init__.py",
         "validation/python_unit_receipts.py",
-        ".github/workflows/effort-ci.yml",
+        ".forgejo/workflows/effort-ci.yml",
         "Makefile"
       ],
       "reason": "Reviewed exact repository input read sites."
@@ -861,7 +862,7 @@
     {
       "id_prefix": "validation:test_regression_field.RegressionFieldCase.test_a_field_naming_a_test_this_tree_defines_passes",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "Makefile",
         "validation/__init__.py",
         "validation/history.py",
@@ -876,7 +877,7 @@
     {
       "id_prefix": "validation:test_regression_field.RegressionFieldCase.test_check_field_reports_error_and_warning_separately",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "Makefile",
         "tests/validation/test_regression_field.py",
         "validation/__init__.py",
@@ -892,7 +893,7 @@
     {
       "id_prefix": "validation:test_regression_field.RegressionFieldCase.test_the_lane_this_repository_ships_really_runs_what_it_derives",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "Makefile",
         "tests/validation/test_regression_field.py",
         "validation/__init__.py",
@@ -908,7 +909,7 @@
     {
       "id_prefix": "validation:test_regression_field.RegressionFieldCase.test_landing_lines_prints_only_the_checked_fields",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "Makefile",
         "tests/validation/nope.py",
         "validation/__init__.py",
@@ -925,7 +926,7 @@
     {
       "id_prefix": "validation:test_regression_field.RegressionFieldCase.test_a_suite_the_lane_does_not_execute_is_accepted_with_a_warning",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "Makefile",
         "crates/plurxd/src/**/*.rs",
         "validation/__init__.py",
@@ -1012,7 +1013,7 @@
     {
       "id_prefix": "validation:test_regression_field.RegressionFieldCase.test_the_lane_blocks_on_the_field_exactly_when_a_boundary_is_set",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "validation/__init__.py",
         "validation/history.py",
         "validation/main_preflight_adoption.py",
@@ -1163,7 +1164,7 @@
         "tests/playback/routing-decisions.toml",
         "tests/client-fixes.toml",
         "tests/client-fixes.d/**",
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/ci.yml",
         "clients/android/README.md",
         "clients/android/app/build.gradle.kts",
         "clients/android/app/src/androidTest/java/tv/plurx/app/BackNavigationTest.kt",
@@ -1715,7 +1716,7 @@
       "id_prefix": "validation:test_effort_web_static.EffortWebStaticCase.test_effort_lane_is_static_and_full_manual_target_is_preserved",
       "inputs": [
         "Makefile",
-        ".github/workflows/effort-ci.yml"
+        ".forgejo/workflows/effort-ci.yml"
       ],
       "reason": "Bypasses Node helper entirely; direct two-file reads."
     },
@@ -2847,6 +2848,7 @@
       "id_prefix": "operations:test_ci_cache.",
       "inputs": [
         ".github/**",
+        ".forgejo/**",
         "scripts/ci-buildkit-prune",
         "scripts/ci-cache-prune",
         "scripts/ci-cargo-cache-prepare",
@@ -2863,7 +2865,9 @@
       "inputs": [
         "deploy/runner-janitor/**",
         ".github/**/*.yml",
+        ".forgejo/**/*.yml",
         ".github/**/*.yaml",
+        ".forgejo/**/*.yaml",
         "docs/ci/RUNNER-DISK.md"
       ],
       "reason": "Real janitor/bootstrap/install units and workflow inventory; host effects simulated in temporary fixtures."
@@ -2948,7 +2952,7 @@
       "inputs": [
         "validation/__init__.py",
         "validation/qualification.py",
-        ".github/workflows/ci.yml"
+        ".forgejo/workflows/ci.yml"
       ],
       "reason": "Temporary Git qualification fixture plus actual workflow assertion."
     },
@@ -2984,7 +2988,7 @@
       "id_prefix": "operations:test_publish_badge.",
       "inputs": [
         "scripts/publish-badge",
-        ".github/workflows/coverage.yml"
+        ".forgejo/workflows/coverage.yml"
       ],
       "reason": "Actual badge script/workflow and temporary fake publishing fixture."
     },
@@ -3023,8 +3027,8 @@
         "validation/release_debug.py",
         "validation/release_aliases.py",
         "validation/release_dockerfile.py",
-        ".github/workflows/publish-release.yml",
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/publish-release.yml",
+        ".forgejo/workflows/ci.yml",
         "Dockerfile",
         "Cargo.toml",
         "scripts/container-smoke",
@@ -3113,6 +3117,7 @@
       "id_prefix": "operations:test_web_test_inventory.",
       "inputs": [
         ".github/**/*.yml",
+        ".forgejo/**/*.yml",
         "Makefile",
         "scripts/contrast-check",
         "tests/web/**",
@@ -3121,6 +3126,7 @@
       "reason": "Actual workflow/action gates, Makefile recipes and Node/browser test filename inventory.",
       "pathsets": [
         ".github/**/*.yml",
+        ".forgejo/**/*.yml",
         "Makefile",
         "scripts/contrast-check",
         "tests/web/**",
@@ -3131,7 +3137,7 @@
       "id_prefix": "operations:test_web_types.",
       "inputs": [
         "scripts/web-types",
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "tools/web-types/package.json",
         "tools/web-types/package-lock.json",
         "Makefile"
@@ -3334,12 +3340,14 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_external_actions_are_immutable_and_checkout_drops_credentials",
       "inputs": [
         ".github/actions/*/action.yml",
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
         ".github/actions/*/action.yml",
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ]
     },
     {
@@ -3352,11 +3360,13 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_private_origin_fetches_use_only_step_scoped_credentials",
       "inputs": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ]
     },
     {
@@ -3406,7 +3416,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_verdict_handles_unused_forgejo_workflow_without_weakening_required_lane",
       "inputs": [
-        ".github/workflows/ci.yml"
+        ".forgejo/workflows/ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -3544,8 +3554,8 @@
         "Cargo.toml",
         "deploy/docker-compose.yml",
         "scripts/registry-push",
-        ".github/workflows/ci.yml",
-        ".github/workflows/publish-release.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/publish-release.yml",
         "crates/plurxd/build.rs"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
@@ -3583,7 +3593,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_base_image_pin_drift_is_reported_weekly_and_gates_nothing",
       "inputs": [
-        ".github/workflows/rust-audit.yml",
+        ".forgejo/workflows/rust-audit.yml",
         "scripts/image-base-drift"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3593,7 +3603,7 @@
       "inputs": [
         "Dockerfile",
         "Dockerfile.media-runtime",
-        ".github/workflows/ci.yml"
+        ".forgejo/workflows/ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -3601,8 +3611,8 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_docker_build_keeps_cluster_validation_features_out_of_plurxd",
       "inputs": [
         "Dockerfile",
-        ".github/workflows/ci.yml",
-        ".github/workflows/publish-release.yml"
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/publish-release.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -3656,7 +3666,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ci_provisions_concrete_apple_devices_before_testing",
       "inputs": [
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/ci.yml",
         "Makefile"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3664,10 +3674,10 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_pr_ci_selects_expensive_surfaces_and_has_one_aggregate_gate",
       "inputs": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/main-fast-lane.yml",
-        ".github/workflows/effort-ci.yml",
-        ".github/workflows/lint.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/effort-ci.yml",
+        ".forgejo/workflows/lint.yml",
         ".github/actions/windows-cross/action.yml",
         ".github/actions/ffmpeg/action.yml",
         "README.md"
@@ -3677,7 +3687,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_manual_effort_scope_enables_every_compile_surface",
       "inputs": [
-        ".github/workflows/effort-ci.yml",
+        ".forgejo/workflows/effort-ci.yml",
         "validation/__init__.py",
         "validation/ci_scope.py",
         "validation/runner.py"
@@ -3687,24 +3697,26 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_coverage_refreshes_on_main_without_full_ci",
       "inputs": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_coverage_uses_general_runner_with_pinned_ffmpeg_container",
       "inputs": [
-        ".github/workflows/coverage.yml"
+        ".forgejo/workflows/coverage.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_main_preflight_runtime_is_the_image_pinned_python_and_precedes_receipts",
       "inputs": [
-        ".github/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
         "Dockerfile"
       ],
       "reason": "Checks that preflight downloads no runtime, the CI image stage's checksummed CPython 3.12.15, and receipt ordering."
@@ -3712,10 +3724,10 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_main_qualification_is_full_and_effort_prs_are_compile_only",
       "inputs": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/main-fast-lane.yml",
-        ".github/workflows/effort-ci.yml",
-        ".github/workflows/lint.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/effort-ci.yml",
+        ".forgejo/workflows/lint.yml",
         "Makefile",
         "Cargo.toml",
         "scripts/pre-commit",
@@ -3728,7 +3740,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_split_cluster_lanes_execute_and_propagate_the_exact_inventory",
       "inputs": [
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/ci.yml",
         "Makefile"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3736,8 +3748,8 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_shards_are_dynamic_disjoint_and_roll_out_behind_one_verdict",
       "inputs": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/store-shards.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/store-shards.yml",
         "Dockerfile.store-shard"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3745,21 +3757,21 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_store_sharding_keeps_a_weekly_complete_unsharded_backstop",
       "inputs": [
-        ".github/workflows/cluster-store-backstop.yml"
+        ".forgejo/workflows/cluster-store-backstop.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_required_arm_package_is_native_and_serialized_with_apple",
       "inputs": [
-        ".github/workflows/ci.yml"
+        ".forgejo/workflows/ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ci_caches_are_keyed_to_what_they_cache",
       "inputs": [
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/ci.yml",
         ".github/actions/playwright/action.yml",
         "Makefile"
       ],
@@ -3768,7 +3780,7 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_transport_recovery_campaign_is_a_persistent_affected_linux_gate",
       "inputs": [
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/ci.yml",
         "Makefile",
         "Cargo.toml",
         "crates/plurx-cluster-check/src/topology.rs",
@@ -3805,8 +3817,8 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_workflow_cancellation_preserves_qualification_and_python_receipts",
       "inputs": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/effort-ci.yml"
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/effort-ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -3821,53 +3833,57 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ci_artifacts_are_bounded_and_pr_builds_do_not_retain_binaries",
       "inputs": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_fleet_registry_variable_always_carries_its_fallback",
       "inputs": [
-        ".github/**/*.yml"
+        ".github/**/*.yml",
+        ".forgejo/**/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/**/*.yml"
+        ".github/**/*.yml",
+        ".forgejo/**/*.yml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_release_registry_and_weekly_readiness_match_ci",
       "inputs": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/publish-release.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/publish-release.yml",
         "deploy/unraid-plurx.xml",
-        ".github/workflows/release-readiness.yml"
+        ".forgejo/workflows/release-readiness.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_effort_web_lints_source_without_provisioning_behavior_browser",
       "inputs": [
-        ".github/workflows/effort-ci.yml"
+        ".forgejo/workflows/effort-ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_preflight_budgets_allow_full_history_and_contracts",
       "inputs": [
-        ".github/workflows/ci.yml",
-        ".github/workflows/effort-ci.yml",
-        ".github/workflows/main-fast-lane.yml"
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/effort-ci.yml",
+        ".forgejo/workflows/main-fast-lane.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_only_manual_main_dispatch_publishes_after_validation",
       "inputs": [
-        ".github/workflows/ci.yml",
+        ".forgejo/workflows/ci.yml",
         "scripts/registry-push"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -3875,13 +3891,13 @@
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_every_actions_job_has_an_explicit_timeout",
       "inputs": [
-        ".github/workflows/cluster-store-backstop.yml",
-        ".github/workflows/ci.yml",
-        ".github/workflows/effort-ci.yml",
-        ".github/workflows/lint.yml",
-        ".github/workflows/publish-release.yml",
-        ".github/workflows/release-readiness.yml",
-        ".github/workflows/rust-audit.yml"
+        ".forgejo/workflows/cluster-store-backstop.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/effort-ci.yml",
+        ".forgejo/workflows/lint.yml",
+        ".forgejo/workflows/publish-release.yml",
+        ".forgejo/workflows/release-readiness.yml",
+        ".forgejo/workflows/rust-audit.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -3889,29 +3905,35 @@
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_forgejo_workflows_do_not_declare_ignored_github_permissions",
       "inputs": [
         ".github/workflows/*.yml",
-        ".github/workflows/*.yaml"
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".forgejo/workflows/*.yaml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
         ".github/workflows/*.yml",
-        ".github/workflows/*.yaml"
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".forgejo/workflows/*.yaml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_rust_audit_can_report_informational_advisories",
       "inputs": [
-        ".github/workflows/rust-audit.yml"
+        ".forgejo/workflows/rust-audit.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_ci_jobs_use_the_intended_runner_trust_boundary",
       "inputs": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ]
     },
     {
@@ -3919,41 +3941,49 @@
       "inputs": [
         "validation/runner-fleet.toml",
         ".github/workflows/*.yml",
-        ".github/workflows/*.yaml"
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".forgejo/workflows/*.yaml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
         ".github/workflows/*.yml",
-        ".github/workflows/*.yaml"
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".forgejo/workflows/*.yaml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_the_runner_roster_keeps_heavy_cluster_lanes_off_shared_hosts",
       "inputs": [
         "validation/runner-fleet.toml",
-        ".github/workflows/store-shards.yml"
+        ".forgejo/workflows/store-shards.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_root_job_containers_restore_persistent_workspace_ownership",
       "inputs": [
-        ".github/workflows/*.y*ml"
+        ".github/workflows/*.y*ml",
+        ".forgejo/workflows/*.y*ml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/workflows/*.y*ml"
+        ".github/workflows/*.y*ml",
+        ".forgejo/workflows/*.y*ml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_workflows_have_no_hosted_runner_escape",
       "inputs": [
         "scripts/ci-runner-mode",
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
-        ".github/workflows/*.yml"
+        ".github/workflows/*.yml",
+        ".forgejo/workflows/*.yml"
       ]
     },
     {
@@ -3961,21 +3991,25 @@
       "inputs": [
         ".github/actions/ffmpeg/action.yml",
         ".github/workflows/*.yml",
-        ".github/workflows/*.yaml"
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".forgejo/workflows/*.yaml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text.",
       "pathsets": [
         ".github/workflows/*.yml",
-        ".github/workflows/*.yaml"
+        ".forgejo/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".forgejo/workflows/*.yaml"
       ]
     },
     {
       "id_prefix": "operations:test_contracts.OperationsContractCase.test_m5_shipped_ffmpeg_jobs_use_one_digest_and_keep_burst_coverage",
       "inputs": [
         "Dockerfile",
-        ".github/workflows/ci.yml",
-        ".github/workflows/main-fast-lane.yml",
-        ".github/workflows/coverage.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/main-fast-lane.yml",
+        ".forgejo/workflows/coverage.yml",
         ".github/actions/ffmpeg/action.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
@@ -4000,7 +4034,7 @@
       "inputs": [
         "scripts/container-restore-smoke",
         "Makefile",
-        ".github/workflows/ci.yml"
+        ".forgejo/workflows/ci.yml"
       ],
       "reason": "Reads the listed repository files; invoked scripts are bound only when loaded/executed, not when their names occur in asserted text."
     },
@@ -4379,7 +4413,7 @@
     {
       "id_prefix": "operations:test_release_cut.WeeklyTagWorkflowCase.test_it_runs_every_monday_and_on_demand",
       "inputs": [
-        ".github/workflows/release-readiness.yml",
+        ".forgejo/workflows/release-readiness.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. setUp reads release-readiness workflow; asserted script names are text only."
@@ -4387,7 +4421,7 @@
     {
       "id_prefix": "operations:test_release_cut.WeeklyTagWorkflowCase.test_the_tag_needs_a_green_scheduled_gate_on_a_pending_release",
       "inputs": [
-        ".github/workflows/release-readiness.yml",
+        ".forgejo/workflows/release-readiness.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. setUp reads release-readiness workflow; asserted script names are text only."
@@ -4395,7 +4429,7 @@
     {
       "id_prefix": "operations:test_release_cut.WeeklyTagWorkflowCase.test_the_gate_runs_on_the_release_commit_not_the_tip",
       "inputs": [
-        ".github/workflows/release-readiness.yml",
+        ".forgejo/workflows/release-readiness.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. setUp reads release-readiness workflow; asserted script names are text only."
@@ -4403,7 +4437,7 @@
     {
       "id_prefix": "operations:test_release_cut.WeeklyTagWorkflowCase.test_the_tag_goes_on_the_commit_the_gate_passed_and_is_annotated",
       "inputs": [
-        ".github/workflows/release-readiness.yml",
+        ".forgejo/workflows/release-readiness.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. setUp reads release-readiness workflow; asserted script names are text only."
@@ -4411,7 +4445,7 @@
     {
       "id_prefix": "operations:test_release_cut.WeeklyTagWorkflowCase.test_the_push_credential_is_scoped_to_its_one_step",
       "inputs": [
-        ".github/workflows/release-readiness.yml",
+        ".forgejo/workflows/release-readiness.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. setUp reads release-readiness workflow; asserted script names are text only."
@@ -4419,7 +4453,7 @@
     {
       "id_prefix": "operations:test_release_cut.WeeklyTagWorkflowCase.test_it_reruns_no_test_suite",
       "inputs": [
-        ".github/workflows/release-readiness.yml",
+        ".forgejo/workflows/release-readiness.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. setUp reads release-readiness workflow; asserted script names are text only."
@@ -4427,9 +4461,9 @@
     {
       "id_prefix": "operations:test_release_cut.ReleaseTagPublicationCase.test_a_tag_publishes_only_after_its_commit_s_existing_gate",
       "inputs": [
-        ".github/workflows/release-tag.yml",
-        ".github/workflows/ci.yml",
-        ".github/workflows/lint.yml",
+        ".forgejo/workflows/release-tag.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/lint.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. Reads the listed workflows as text."
@@ -4437,9 +4471,9 @@
     {
       "id_prefix": "operations:test_release_cut.ReleaseTagPublicationCase.test_a_tag_starts_no_test_sweep",
       "inputs": [
-        ".github/workflows/release-tag.yml",
-        ".github/workflows/ci.yml",
-        ".github/workflows/lint.yml",
+        ".forgejo/workflows/release-tag.yml",
+        ".forgejo/workflows/ci.yml",
+        ".forgejo/workflows/lint.yml",
         "scripts/release-cut"
       ],
       "reason": "Module-level loader reads only scripts/release-cut, whose module body imports no repository helper. Reads the listed workflows as text."

@@ -233,8 +233,8 @@ service path. A site-specific dedicated-account LaunchDaemon is possible, but
 no turnkey one is shipped because its media ACLs and hardware-session policy
 are operator-specific.
 
-The release image contains checksum-pinned `dovi_tool` 2.3.3 and Debian's
-exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
+The release image contains `dovi_tool` 2.3.3 built with plurx's patched RPU
+parser and Debian's exact `mkvmerge` 74.0.0 build. A bare-metal install needs both commands on
 `PATH`, or explicit `PLURX_DOVI_TOOL` and `PLURX_MKVMERGE` paths. Startup probes
 both. If either is missing, too old, or does not return a version, Settings →
 Maintenance names the dependency and disables only on-disk conversion; scanning
@@ -2812,6 +2812,8 @@ clients will spend a failover attempt on an address they cannot resolve. It is
 never given to an unauthenticated caller: `/api/v1/server`, which clients probe
 without a credential to identify an unknown server, does not carry it.
 
+Cluster features: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md).
+
 Inspect the media plane directly on each backend before and during a rollout:
 
 ```bash
@@ -3374,14 +3376,13 @@ available encoder and egress. Build skew alone permits placement.
 Strict envelope changes require a `PROTOCOL_VERSION` bump and a dated note
 here. Newest first:
 
-- 2026-12-01: protocol 18 carries the selected source audio claim and
-  delivery for muxed fMP4. Workers in this cohort can mux qualified TrueHD.
-  Keep an eligible owner for each protocol. Drain protocol 17 ingress and
-  its sessions before upgrading the last protocol 17 node.
-- 2026-11-30: protocol 17 — the strict split VOD soundtrack identity can
-  bind a prepared TrueHD proof. Keep an eligible owner for each protocol
-  during the rollout. Drain protocol 16 ingress and its sessions before
-  upgrading the last protocol 16 node.
+- 2026-12-03: protocol 19 retains the accepted HDR10+ peak decision for
+  remote starts and recovery. If a reported-peak start conflicts across
+  the upgrade, retry with a fresh playback request ID.
+- 2026-12-01: protocol 18 carries the source audio claim and delivery for
+  muxed fMP4, including qualified TrueHD.
+- 2026-11-30: protocol 17 lets the split VOD soundtrack identity bind a
+  prepared TrueHD proof.
 - 2026-11-28: protocol 16 — rolling HLS layout, child IDs and takeover
   sequence epochs. Drain by cohort.
 - 2026-11-28: protocol 15 — sealed encoded VOD layout and projected child IDs.

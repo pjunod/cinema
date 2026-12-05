@@ -33,10 +33,11 @@ pub(crate) struct SourceDecisionRequest {
     pub force: Option<String>,
 }
 fn refused() -> ApiError {
+    let code = "sharing_decision_unavailable";
     ApiError::typed(
         StatusCode::SERVICE_UNAVAILABLE,
-        "sharing_decision_unavailable",
-        "Shared decision authority is unavailable",
+        code,
+        super::shared_receiver_ingress::viewer_sentence(code),
     )
 }
 /// A wait that outlived the decision's budget is still a wait, but no client
@@ -50,7 +51,8 @@ fn decision_upstream_failure(error: crate::sharing_client::PeerError) -> ApiErro
         crate::sharing_client::PeerError::Busy { retry_after_secs } => ApiError::TypedRetry {
             status: StatusCode::SERVICE_UNAVAILABLE,
             code: "sharing_decision_busy",
-            message: "The sharing host is busy. Try again shortly.".into(),
+            message: super::shared_receiver_ingress::viewer_sentence("sharing_decision_busy")
+                .into(),
             retry_after_seconds: retry_after_secs,
         },
         // A Source's own server, read by this one: the same code, with its
@@ -66,11 +68,12 @@ fn decision_upstream_failure(error: crate::sharing_client::PeerError) -> ApiErro
         _ => refused(),
     }
 }
-fn invalid() -> ApiError {
+pub(super) fn invalid() -> ApiError {
+    let code = "sharing_invalid_request";
     ApiError::typed(
         StatusCode::BAD_REQUEST,
-        "sharing_invalid_request",
-        "Invalid shared decision request",
+        code,
+        super::shared_receiver_ingress::viewer_sentence(code),
     )
 }
 pub(crate) fn peer_router(state: AppState) -> Router<AppState> {
