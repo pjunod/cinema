@@ -4054,14 +4054,6 @@ impl LiveTvManager {
         self.guide_cache.persisted_status()
     }
 
-    /// Whether this node proved the Live TV device within the snapshot TTL
-    /// (the `plurx_live_tv_device_ready` gauge). A freshness reading for
-    /// `/metrics`, not health: a node that has not been asked for the lineup
-    /// in the last 30 s reads false.
-    pub(crate) fn device_ready(&self) -> bool {
-        self.metrics.device_ready()
-    }
-
     /// Tuner connections this node holds as a channel worker (the
     /// `plurx_live_tv_transports` gauge), however many viewers and recordings
     /// share each.
@@ -6850,26 +6842,6 @@ fn guide_skip_delay(source_configured: bool) -> Duration {
 }
 
 impl LiveTvMetrics {
-    /// The `plurx_live_tv_device_ready` gauge as a value: Live TV enabled at
-    /// the current generation and the device proved within its TTL.
-    fn device_ready(&self) -> bool {
-        let projection = self
-            .projection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = tokio::time::Instant::now();
-        let watched = self.settings_watched.load(Ordering::Acquire);
-        let config = projection.config.filter(|(_, _, observed)| {
-            watched || now.duration_since(*observed) <= Duration::from_secs(3)
-        });
-        projection
-            .device
-            .is_some_and(|(generation, observed, _, _)| {
-                config.is_some_and(|(current, enabled, _)| enabled && current == generation)
-                    && now.duration_since(observed) <= SNAPSHOT_TTL
-            })
-    }
-
     pub(crate) fn prometheus(&self) -> String {
         let projection = self
             .projection
