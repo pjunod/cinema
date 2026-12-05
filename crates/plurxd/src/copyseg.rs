@@ -401,7 +401,7 @@ impl NativeFelSegment {
         windows: Vec<crate::vodencode::dv_runtime::NativeFelWindow>,
         first_fragment_sequence: u32,
     ) -> Result<Self, String> {
-        use fmp4::video_splice::{SpliceBoundary, VideoSpliceClock};
+        use fmp4::video_splice::{CopyStaticMetadata, SpliceBoundary, VideoSpliceClock};
 
         // First retain the existing source-picture, encoder-configuration,
         // and timestamp checks. Then seed each verified producer window for
@@ -420,7 +420,16 @@ impl NativeFelSegment {
         if format.init().video().map(|video| video.timescale) != Some(track.timescale) {
             return Err("HDR10 splice changed the issued video clock".into());
         }
-        let rendition = format.admit(&producer).map_err(|error| error.to_string())?;
+        let ordinary_track = format
+            .init()
+            .video()
+            .ok_or("HDR10 splice has no published video")?;
+        let static_metadata =
+            CopyStaticMetadata::of(ordinary, ordinary_track).map_err(|error| error.to_string())?;
+        let rendition = format
+            .admit(&producer)
+            .map_err(|error| error.to_string())?
+            .replacing(&static_metadata);
         let mut reader = FragmentReader::new();
         reader.push(&producer.bytes);
         if !matches!(
