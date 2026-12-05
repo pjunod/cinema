@@ -74,7 +74,8 @@ pub use encoder::{
     RECONSTRUCTED_P81_RECIPE,
 };
 pub use enhancement_rate::{
-    enhancement_source_budget, enhancement_stream_rate, validate_encoded_enhancement_envelope,
+    enhancement_source_budget, enhancement_stream_rate, source_hevc_level_idc,
+    validate_encoded_enhancement_envelope,
     EnhancementRateEnvelope, EnhancementRateLimits, EnhancementRateProvenance,
 };
 pub use macos::{

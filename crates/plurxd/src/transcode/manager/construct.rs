@@ -1889,7 +1889,11 @@ impl TranscodeManager {
             return false;
         }
         if admission.playback_qualification || admission.coexists() {
-            return !self.admissions.live_is_waiting()
+            // Every live start registers as waiting before its first attempt.
+            // Bounded work that runs beside playback yields only to a start
+            // that actually failed to get capacity: otherwise any viewer
+            // starting anything cancels the qualification a viewer awaits.
+            return !self.admissions.live_capacity_is_waiting()
                 && !self
                     .offline_waiting
                     .load(std::sync::atomic::Ordering::Acquire);
