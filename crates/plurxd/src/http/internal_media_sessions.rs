@@ -1988,7 +1988,7 @@ mod tests {
         .unwrap_or_else(|_| panic!("original RPC error custody"));
         let response = reply.error(super::super::error::ApiError::typed(
             StatusCode::SERVICE_UNAVAILABLE,
-            "original-trial-refusal",
+            "adaptive_trial_refused",
             "same original diagnostic",
         ));
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -2001,7 +2001,7 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body)
                 .expect("same existing wire contract"),
-            serde_json::json!({"code": "original-trial-refusal", "message": "same original diagnostic"})
+            serde_json::json!({"code": "adaptive_trial_refused", "message": "same original diagnostic"})
         );
         drop(client);
         assert!(
