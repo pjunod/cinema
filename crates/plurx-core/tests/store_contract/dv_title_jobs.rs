@@ -708,10 +708,13 @@ async fn admin_title_priority_preserves_retry_timing_and_selects_the_exact_job()
             .expect("past priority job")
             .is_empty());
         let running = claim(&store, &job_id, 2_000).await;
-        assert!(store
-            .prioritize_enhancement_job(&job_id, 2_001)
-            .await
-            .expect("repeat after claim"));
+        assert!(
+            !store
+                .prioritize_enhancement_job(&job_id, 2_001)
+                .await
+                .expect("repeat after claim"),
+            "a claim consumes the one-shot priority and a running job cannot be promoted"
+        );
         let after_claim = store
             .background_job(&job_id)
             .await

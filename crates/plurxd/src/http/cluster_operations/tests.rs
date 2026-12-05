@@ -982,7 +982,7 @@ async fn aggregate_request_reads_only_node_owned_projections() {
         .find("return Ok(Self);")
         .expect("cache-only early return");
     let store_read = cache_extractor
-        .find("state.store.user_for_token(&digest)")
+        .find(".authenticate_token_proof_for(&digest, plurx_core::store::TokenAudience::Native)")
         .expect("bounded Store fallback");
     assert!(cache_answer < early_return);
     assert!(early_return < store_read);

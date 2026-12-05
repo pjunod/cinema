@@ -677,6 +677,8 @@ fn http_route_group(path: &str) -> usize {
         | "/api/v1/server/node"
         | crate::discovery::PATH
         | "/api/v1/settings"
+        | "/api/v1/maintenance"
+        | "/api/v1/maintenance/jobs/{job}/run"
         | "/api/v1/ai-subtitles/settings"
         | "/api/v1/ai-subtitles/preferences"
         | "/api/v1/files/{id}/subtitles/{index}/timing"

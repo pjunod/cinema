@@ -555,7 +555,7 @@ impl<T: Backend> AccessTokenStore for T {
             // Best effort, like a sign-in's activity stamp: the predicate
             // keeps it to one write a minute across every node, and an UPDATE
             // cannot bring back a row revoked after the read.
-            let _ = self
+            let refreshed = self
                 .sharing_txn(vec![(
                     "UPDATE access_tokens_personal SET last_used_at=$2 \
                      WHERE token_hash=$1 AND (last_used_at IS NULL OR last_used_at<$3)"
@@ -568,6 +568,9 @@ impl<T: Backend> AccessTokenStore for T {
                     ],
                 )])
                 .await;
+            if refreshed.is_err() {
+                tracing::debug!("personal access token activity refresh failed");
+            }
         }
         Ok(Some(User {
             id: row.id,
