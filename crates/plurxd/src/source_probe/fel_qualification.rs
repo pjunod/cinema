@@ -998,7 +998,16 @@ pub(crate) fn default_native_request(
         clock.native_raster.1,
         clock.rate,
         true,
-        Default::default(),
+        // The same source-level preference playback planning applies, so the
+        // canonical recipe matches what a viewer of this title would request.
+        plurx_core::transcode::EnhancementRateLimits {
+            preferred_hevc_level: plurx_core::transcode::source_hevc_level_idc(
+                document,
+                u32::from(clock.video_index),
+            )
+            .and_then(plurx_core::transcode::EnhancementRateEnvelope::hevc_level_name),
+            ..Default::default()
+        },
     )
     .map_err(str::to_owned)?;
     Ok(q::FelRecipeRequest::new(
