@@ -306,7 +306,7 @@ async fn actual_processed_hdr_windows_verify_audio_cadence_native_shapes_and_see
         assert_eq!(
             receipt.request.backend_identity,
             manager
-                .fel_identity_for_encoder(&tools.backend_digest(), actual_encoder)
+                .fel_identity_for_encoder(&tools.fel_reconstruction_identity(), actual_encoder)
                 .await
                 .expect("actual hardware identity"),
             "another vendor/device/driver cannot supply the receipt"

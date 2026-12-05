@@ -1771,6 +1771,7 @@ fn pending_fel_qualification_heap_bytes(pending: &super::PendingFelQualification
         source_mtime: _,
         envelope: _,
         output: _,
+        recipe_version: _,
     } = request;
     source_object_version
         .capacity()
@@ -1787,9 +1788,11 @@ fn dv_row_facts_heap_bytes(
         title_fits_nits: _,
     } = facts;
     match levels {
-        Some(plurx_core::scan::dv_levels::DvTitleLevels { levels, cm_v40: _ }) => {
-            requested_btree_set_bytes(levels)
-        }
+        Some(plurx_core::scan::dv_levels::DvTitleLevels {
+            levels,
+            untyped,
+            cm_v40: _,
+        }) => requested_btree_set_bytes(levels)?.checked_add(requested_btree_set_bytes(untyped)?),
         None => Some(0),
     }
 }

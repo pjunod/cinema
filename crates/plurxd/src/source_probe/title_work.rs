@@ -774,7 +774,7 @@ pub(super) async fn initialize_native_fel_backend(state: &AppState) {
 async fn fel_backend(state: &AppState, tools: &ToolSet) -> Option<String> {
     state
         .transcode
-        .fel_identity(&tools.backend_digest())
+        .fel_identity(&tools.fel_reconstruction_identity())
         .await
         .ok()
 }
@@ -866,34 +866,158 @@ async fn reopen_stale_m7_titles(state: &AppState, tools: &ToolSet) {
     }
 }
 
-/// A renderer, recipe or encoder change leaves every FEL verdict measured
-/// under the old identity. While no title work waits, ask for a bounded batch
-/// of those titles again: their demand is rebound, and the title job rescans
-/// and re-qualifies them. Title demand no longer follows the renderer, so this
-/// is what keeps "a changed renderer re-qualifies every title" true; the
-/// request is throttled per title like a play's.
+/// A reconstruction, recipe or encoder-class change leaves every FEL verdict
+/// measured under the old identity. While no title work waits: carry over
+/// this node's own pre-v4 verdicts measured under exactly its current
+/// configuration (a store write, no measurement); then, only while FEL
+/// re-encoding is on, ask for a bounded batch of the still-stale titles to be measured on
+/// their existing aggregate: no rescan. Each title is asked at most once per
+/// throttle interval on this node; a title still waiting keeps its queued
+/// job and is not listed again.
 #[cfg(target_os = "linux")]
 async fn requalify_stale_fel_titles(state: &AppState, tools: &ToolSet, scanner: &str) {
+    const REQUESTS_PER_PASS: usize = 16;
     if !state.transcode.fel_qualification_capable() {
         return;
     }
-    let identity = match state.transcode.fel_identity(&tools.backend_digest()).await {
+    let identity = match state
+        .transcode
+        .fel_identity(&tools.fel_reconstruction_identity())
+        .await
+    {
         Ok(identity) => identity,
         Err(error) => {
             tracing::debug!(%error, "FEL identity unavailable for re-qualification");
             return;
         }
     };
-    match state.store.dv_fel_stale_titles(&identity, 16).await {
-        Ok(titles) => {
-            for file_id in titles {
-                state
-                    .transcode
-                    .request_fel_qualification(file_id, scanner)
-                    .await;
+    carry_over_exact_v3_fel_verdicts(state, tools, &identity).await;
+    match state
+        .store
+        .get_setting(plurx_core::store::keys::DV_FEL_REENCODE)
+        .await
+    {
+        Ok(value) if plurx_core::store::stored_switch(value.as_deref(), false) => {}
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(%error, "reading the FEL re-encode setting for re-qualification");
+            return;
+        }
+    }
+    let titles = match state
+        .store
+        .dv_fel_stale_titles(&identity, scanner, 128)
+        .await
+    {
+        Ok(titles) => titles,
+        Err(error) => {
+            tracing::warn!(%error, "listing FEL titles to re-qualify");
+            return;
+        }
+    };
+    let mut requested = 0;
+    for file_id in titles {
+        if requested == REQUESTS_PER_PASS {
+            break;
+        }
+        if !state.transcode.fel_requalification_due(file_id) {
+            continue;
+        }
+        match state
+            .transcode
+            .request_native_fel_measurement(
+                file_id,
+                &state.node_id,
+                tools,
+                scanner,
+                now_ms(),
+                false,
+            )
+            .await
+        {
+            Ok(true) => {
+                requested += 1;
+                tracing::info!(target: "plurxd::dv", file_id, %identity, "FEL measurement requested for a stale verdict");
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::debug!(target: "plurxd::dv", file_id, %error, "FEL measurement request failed")
             }
         }
-        Err(error) => tracing::warn!(%error, "listing FEL titles to re-qualify"),
+    }
+}
+
+/// Carry this node's own pre-v4 verdicts over to `identity`: only rows whose
+/// v3 backend identity is exactly this node's current one (same DV bundle,
+/// recipe, ffmpeg, driver and device), which measured what a v4 measurement
+/// here would. Storing a v4 row retires the title's pre-v4 rows.
+#[cfg(target_os = "linux")]
+async fn carry_over_exact_v3_fel_verdicts(state: &AppState, tools: &ToolSet, identity: &str) {
+    use plurx_core::transcode::dv_fel_qualification as q;
+    let legacy = match state
+        .transcode
+        .fel_legacy_v3_identity(&tools.backend_digest())
+        .await
+    {
+        Ok(legacy) => legacy,
+        Err(error) => {
+            tracing::debug!(%error, "no v3 FEL identity to carry verdicts over from");
+            return;
+        }
+    };
+    let class = match state
+        .transcode
+        .fel_encoder_class(match state.transcode.fel_qualification_encoder().await {
+            Ok(encoder) => encoder,
+            Err(_) => return,
+        })
+        .await
+    {
+        Ok(class) => class,
+        Err(error) => {
+            tracing::debug!(%error, "no FEL encoder class to carry verdicts over to");
+            return;
+        }
+    };
+    let rows = match state.store.dv_fel_legacy_verdicts(&legacy, 64).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(%error, "listing pre-v4 FEL verdicts to carry over");
+            return;
+        }
+    };
+    for (file_id, row) in rows {
+        let Some(carried) = q::carried_from_v3(&row, identity.to_owned(), class.clone()) else {
+            continue;
+        };
+        let value = match serde_json::to_value(&carried) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(file_id, %error, "encoding a carried FEL verdict");
+                continue;
+            }
+        };
+        match state
+            .store
+            .put_dv_fel_verdict(
+                file_id,
+                carried.request.source_size,
+                carried.request.source_mtime,
+                &value,
+            )
+            .await
+        {
+            Ok(true) => tracing::info!(
+                target: "plurxd::dv",
+                file_id,
+                from = %row.request.identity,
+                to = %carried.request.identity,
+                admitted = carried.verdict.admitted,
+                "carried a pre-v4 FEL verdict over"
+            ),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(file_id, %error, "storing a carried FEL verdict"),
+        }
     }
 }
 
@@ -1171,7 +1295,10 @@ async fn execute(
                 #[cfg(target_os = "linux")]
                 let pending_here = match (
                     state.store.get_file_probe_json(file.id).await,
-                    state.transcode.fel_identity(&tools.backend_digest()).await,
+                    state
+                        .transcode
+                        .fel_identity(&tools.fel_reconstruction_identity())
+                        .await,
                 ) {
                     (Ok(Some(document)), Ok(backend)) => {
                         plurx_core::transcode::dv_fel_qualification::pending_recipes(

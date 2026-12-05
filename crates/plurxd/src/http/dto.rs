@@ -442,6 +442,11 @@ pub struct FileDto {
     /// page and the native version pickers never word it differently.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dv_facts: Option<String>,
+    /// The Dolby Vision extension-metadata levels the levels pass recorded
+    /// for the title (`plurx_dv_levels_v1`), by raw level number. Absent until
+    /// the pass has read the title, or when it could not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dv_levels: Option<DvLevelsDto>,
     pub bitrate: Option<i64>,
     pub audio_streams: Vec<AudioStream>,
     pub subtitle_streams: Vec<FileSubtitleDto>,
@@ -703,6 +708,7 @@ impl FileDto {
             dv_el_present: f.dolby_vision.el_present,
             dv_el_kind: None,
             dv_facts: plurx_core::playback::hdr_devices::dv_facts_line(&f.dolby_vision, None),
+            dv_levels: None,
             bitrate: f.bitrate,
             audio_streams: f.audio_streams,
             subtitle_streams,
@@ -828,6 +834,33 @@ mod audiobook_tests {
     fn malformed_probe_has_no_chapters() {
         assert!(chapters_from_probe_json(Some("not json")).is_empty());
         assert!(chapters_from_probe_json(None).is_empty());
+    }
+}
+
+/// A title's recorded Dolby Vision extension-metadata levels. Numbers only:
+/// a level Cinema has no reading for is listed by its number in `levels` and
+/// again in `unknown`, and is never named or interpreted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DvLevelsDto {
+    /// Every level number seen in at least one RPU, ascending.
+    pub levels: Vec<u8>,
+    /// The levels seen in a block Cinema keeps verbatim because it has no
+    /// reading for it: an unknown level number, or a known level in a shape
+    /// its reading cannot carry (an extended L11). Ascending; usually empty.
+    pub unknown: Vec<u8>,
+    /// `"4.0"` when some RPU carries CM v4.0 display metadata, else `"2.9"`.
+    pub cm_version: &'static str,
+}
+
+impl DvLevelsDto {
+    pub fn from_probe(probe: &serde_json::Value) -> Option<Self> {
+        let levels =
+            plurx_core::scan::dv_levels::DvLevelsRecord::from_probe_value(probe)?.title_levels()?;
+        Some(Self {
+            levels: levels.levels.into_iter().collect(),
+            unknown: levels.untyped.into_iter().collect(),
+            cm_version: if levels.cm_v40 { "4.0" } else { "2.9" },
+        })
     }
 }
 
