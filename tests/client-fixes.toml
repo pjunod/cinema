@@ -1028,7 +1028,7 @@ id = "desktop.macos-quiet-upgrade-results"
 commits = []
 supplements = "desktop.macos-error-details-and-menu-completion"
 source = "clients/server-tray/macos/Sources/PlurxTrayCore/TrayController.swift"
-source_anchor = "if update.state == .failed || update.state == .recoveryRequired { environment?.showUpgrade(update) }"
+source_anchor = "if changed && (update.state == .failed || update.state == .recoveryRequired) {"
 test = "clients/server-tray/macos/Tests/PlurxTrayCoreTests/TrayControllerTests.swift"
 test_anchor = "testUpgradeResultsOnlyRequestAttentionForFailures"
 
