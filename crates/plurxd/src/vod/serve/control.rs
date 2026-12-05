@@ -433,53 +433,28 @@ impl VodServe {
                 // companion before that child's init exists in the family.
                 // A height-only selection is usable only if exactly one of
                 // this parent's candidate-bound video children names it.
+                let named = control.snapshot.selection.quality.named_video_role(
+                    session
+                        .children
+                        .iter()
+                        .filter(|child| child.controlled)
+                        .filter_map(|child| {
+                            Some((
+                                child.candidate_id?,
+                                child
+                                    .rendition
+                                    .recipe
+                                    .encoding
+                                    .as_ref()
+                                    .map(|encoding| encoding.options.target_height),
+                            ))
+                        }),
+                );
                 let selected_companion = session
                     .children
                     .iter()
                     .find(|child| {
-                        if !child.controlled || child.candidate_id.is_none() {
-                            return false;
-                        }
-                        let height = child
-                            .rendition
-                            .recipe
-                            .encoding
-                            .as_ref()
-                            .map(|encoding| encoding.options.target_height);
-                        match control.snapshot.selection.quality {
-                            crate::playback_control::QualitySelection::Auto {
-                                candidate_id: Some(id),
-                                height: named,
-                            } => {
-                                child.candidate_id == Some(id)
-                                    && named.is_none_or(|named| Some(named) == height)
-                            }
-                            crate::playback_control::QualitySelection::Manual { height: named }
-                            | crate::playback_control::QualitySelection::Auto {
-                                height: Some(named),
-                                candidate_id: None,
-                            } => {
-                                height == Some(named)
-                                    && session
-                                        .children
-                                        .iter()
-                                        .filter(|peer| {
-                                            peer.controlled
-                                                && peer.candidate_id.is_some()
-                                                && peer
-                                                    .rendition
-                                                    .recipe
-                                                    .encoding
-                                                    .as_ref()
-                                                    .is_some_and(|encoding| {
-                                                        encoding.options.target_height == named
-                                                    })
-                                        })
-                                        .count()
-                                        == 1
-                            }
-                            _ => false,
-                        }
+                        child.controlled && named.is_some() && child.candidate_id == named
                     })
                     .map(|child| {
                         (
@@ -786,7 +761,7 @@ impl VodServe {
                         &rendition_id,
                         control.snapshot.buffer_anchor_ms(),
                         deadline,
-                        Some(sequence),
+                        sequence,
                     )
                     .await
                 {

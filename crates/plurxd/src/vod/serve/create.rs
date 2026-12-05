@@ -1111,14 +1111,24 @@ impl VodServe {
         wait_for_capacity: bool,
         demand: crate::admission::LiveDemand,
     ) -> Result<Vec<crate::vodencode::EncodePermit>, String> {
-        Self::reserve_media_group_with_policy(media, priority, false, wait_for_capacity, demand)
-            .await
+        Self::reserve_media_group_with_policy(
+            media,
+            &[],
+            priority,
+            false,
+            wait_for_capacity,
+            demand,
+        )
+        .await
     }
 
     /// `demand` names whom a live wait here serves: a prepared successor
     /// yields only to another playback's (or an anonymous) blocked demand.
+    /// `deferred` roles belong to the family but are admitted later: they
+    /// reserve its ceiling, not threads (see `try_admit_family_with_ceiling`).
     async fn reserve_media_group_with_policy(
         media: &[Arc<Rendition>],
+        deferred: &[Arc<Rendition>],
         priority: crate::admission::Priority,
         split: bool,
         wait_for_capacity: bool,
@@ -1143,9 +1153,14 @@ impl VodServe {
             .iter()
             .map(|rendition| rendition.recipe.encoding.as_ref().ok_or_else(refuse))
             .collect::<Result<Vec<_>, _>>()?;
+        let deferred_encodings = deferred
+            .iter()
+            .map(|rendition| rendition.recipe.encoding.as_ref().ok_or_else(refuse))
+            .collect::<Result<Vec<_>, _>>()?;
         let first = encodings.first().ok_or_else(refuse)?;
         if encodings
             .iter()
+            .chain(&deferred_encodings)
             .any(|encoding| !first.admissions.shares_pool(&encoding.admissions))
         {
             return Err(refuse());
@@ -1168,6 +1183,10 @@ impl VodServe {
             .and_then(|value| value.trim().parse().ok())
             .unwrap_or_else(crate::admission::software_budget);
         let estimates = encodings
+            .iter()
+            .map(|encoding| encoding.resources())
+            .collect::<Vec<_>>();
+        let deferred_estimates = deferred_encodings
             .iter()
             .map(|encoding| encoding.resources())
             .collect::<Vec<_>>();
@@ -1195,6 +1214,7 @@ impl VodServe {
                 hardware_limit,
                 software_budget,
                 &estimates,
+                &deferred_estimates,
                 priority,
             ) {
                 return Ok(permits);
@@ -1218,6 +1238,7 @@ impl VodServe {
         hardware_limit: usize,
         software_budget: usize,
         estimates: &[crate::admission::TranscodeResourceEstimate],
+        deferred: &[crate::admission::TranscodeResourceEstimate],
         priority: crate::admission::Priority,
     ) -> Option<Vec<crate::vodencode::EncodePermit>> {
         // The callers hold these renditions' sorted build gates. Stabilize
@@ -1240,10 +1261,11 @@ impl VodServe {
                     .map(crate::vodencode::EncodePermit::retained_resources)
             })
             .collect::<Vec<_>>();
-        let (family, admitted) = admissions.try_admit_family(
+        let (family, admitted) = admissions.try_admit_family_with_ceiling(
             hardware_limit,
             software_budget,
             estimates,
+            deferred,
             &views,
             priority,
         )?;
@@ -1770,6 +1792,13 @@ impl VodServe {
                 .filter(|child| !unreserved(child))
                 .cloned()
                 .collect::<Vec<_>>();
+            // The deferred companion is admitted on demand, inside the family
+            // this create starts: it reserves that family's ceiling now.
+            let ceiling_only = media
+                .iter()
+                .filter(|child| deferred(child))
+                .cloned()
+                .collect::<Vec<_>>();
             let mut permits = if split && admitted.is_empty() {
                 Vec::new()
             } else {
@@ -1777,6 +1806,7 @@ impl VodServe {
                     split_deadline,
                     Self::reserve_media_group_with_policy(
                         &admitted,
+                        &ceiling_only,
                         admission_priority,
                         current_split,
                         true,

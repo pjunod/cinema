@@ -2831,7 +2831,7 @@ pub(super) fn continuous_family_owns_quality(
     {
         return false;
     }
-    match selection.quality {
+    let published = match selection.quality {
         QualitySelection::Original => false,
         QualitySelection::Manual { height } => family
             .video
@@ -2844,7 +2844,31 @@ pub(super) fn continuous_family_owns_quality(
             height.is_none_or(|height| i64::from(row.height) == height)
                 && candidate_id.is_none_or(|candidate| row.candidate_id == candidate)
         }),
-    }
+    };
+    // A v2 controlled family publishes its primary alone and adds the
+    // bootstrap-bound companion's row only once that child's init exists.
+    // The VOD owner already directs that pending companion from the accepted
+    // selection, by the same rule; legacy control must not also prepare a
+    // successor session for it.
+    published
+        || (media.version == 2 && family.version == 2)
+            && media.autonomous_companion.is_some_and(|companion| {
+                !family.video.iter().any(|row| row.candidate_id == companion)
+                    && selection.quality.named_video_role(
+                        family
+                            .video
+                            .iter()
+                            .map(|row| (row.candidate_id, Some(i64::from(row.height))))
+                            .chain(std::iter::once((
+                                companion,
+                                media
+                                    .companion_catalog
+                                    .as_deref()
+                                    .filter(|catalog| catalog.id == companion)
+                                    .map(|catalog| i64::from(catalog.target_height)),
+                            ))),
+                    ) == Some(companion)
+            })
 }
 
 #[cfg(test)]

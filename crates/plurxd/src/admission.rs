@@ -1085,6 +1085,7 @@ impl Admissions {
     /// An oversized family may exclusively own an idle pool, just as one
     /// oversized producer may. Its original ceiling and identity survive
     /// controlled-video releases through the retained audio/worker guards.
+    #[cfg(test)]
     pub(crate) fn try_admit_family(
         &self,
         hardware_max: usize,
@@ -1093,10 +1094,38 @@ impl Admissions {
         retained: &[Option<RetainedTranscodePermit<'_>>],
         priority: Priority,
     ) -> Option<(u64, Vec<TranscodePermit>)> {
+        self.try_admit_family_with_ceiling(
+            hardware_max,
+            software_budget,
+            estimates,
+            &[],
+            retained,
+            priority,
+        )
+    }
+
+    /// [`Self::try_admit_family`] for a presentation whose `deferred` roles
+    /// belong to its shape but are admitted later (a v2 controlled family's
+    /// bootstrap companion). A deferred role reserves ceiling, not threads:
+    /// when this call creates the family, the deferred estimates join its
+    /// `cpu_limit`/`hardware_limit` and its exclusivity decision, while only
+    /// the held `estimates` are charged. The later admission of that role is
+    /// then growth within the original ceiling. An existing family keeps the
+    /// ceiling it was created with.
+    pub(crate) fn try_admit_family_with_ceiling(
+        &self,
+        hardware_max: usize,
+        software_budget: usize,
+        estimates: &[TranscodeResourceEstimate],
+        deferred: &[TranscodeResourceEstimate],
+        retained: &[Option<RetainedTranscodePermit<'_>>],
+        priority: Priority,
+    ) -> Option<(u64, Vec<TranscodePermit>)> {
         if estimates.is_empty()
             || estimates.len() != retained.len()
             || estimates
                 .iter()
+                .chain(deferred)
                 .any(|estimate| !estimate.hardware_slot && estimate.cpu_threads == 0)
             || matches!(priority, Priority::Background | Priority::Companion)
         {
@@ -1106,6 +1135,11 @@ impl Admissions {
             sum.checked_add(estimate.cpu_threads)
         })?;
         let requested_hardware = estimates.iter().filter(|e| e.hardware_slot).count();
+        let ceiling_cpu = deferred.iter().try_fold(requested_cpu, |sum, estimate| {
+            sum.checked_add(estimate.cpu_threads)
+        })?;
+        let ceiling_hardware =
+            requested_hardware + deferred.iter().filter(|e| e.hardware_slot).count();
         if requested_cpu == 0 && requested_hardware == 0 {
             return None;
         }
@@ -1214,8 +1248,12 @@ impl Admissions {
         // Shared AAC connects distinct ordinary presentations. They may add
         // roles under the global bounds, but cannot turn that shared credit
         // into a new idle-pool exception when the budget is insufficient.
-        let exclusive =
-            existing_family.map_or(family_cpu > software_budget, |family| family.exclusive);
+        // A new family decides exclusivity on its whole shape, deferred roles
+        // included, so a deferred role's later admission meets the same rule.
+        let exclusive = match existing_family {
+            Some(family) => family.exclusive,
+            None => ceiling_cpu > software_budget,
+        };
         if (exclusive && (total_cpu != family_cpu || total_hardware != family_hardware))
             || (!exclusive && total_cpu > software_budget)
         {
@@ -1229,8 +1267,8 @@ impl Admissions {
             permits.families.insert(
                 id,
                 FamilyUsage {
-                    cpu_limit: requested_cpu,
-                    hardware_limit: requested_hardware,
+                    cpu_limit: ceiling_cpu,
+                    hardware_limit: ceiling_hardware,
                     ..FamilyUsage::default()
                 },
             );
@@ -2654,6 +2692,165 @@ mod tests {
         drop(waiter);
         drop(next_viewer);
         assert_eq!(admissions.software_in_use(), 0);
+    }
+
+    #[test]
+    fn deferred_companion_reserves_an_oversized_family_ceiling_for_its_later_admission() {
+        // A v2 controlled 1080p family on a four-core host: x264 1080p (4)
+        // and shared AAC (3) start; the 720p companion (3) is deferred.
+        let held = [cpu_role(4), cpu_role(3)];
+        let companion = [cpu_role(3), cpu_role(3)];
+
+        let shrunk = Admissions::new();
+        let (_, mut permits) = shrunk
+            .try_admit_family(2, 3, &held, &[None; 2], Priority::Live)
+            .expect("idle family");
+        let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
+        assert!(
+            shrunk
+                .try_admit_family(
+                    2,
+                    3,
+                    &companion,
+                    &[None, Some(audio.retained_resources())],
+                    Priority::Live,
+                )
+                .is_none(),
+            "without a reserved ceiling the deferred companion can never fit"
+        );
+        drop((permits, audio));
+
+        let admissions = Admissions::new();
+        let before = admissions.snapshot();
+        let (owner, mut permits) = admissions
+            .try_admit_family_with_ceiling(2, 3, &held, &[cpu_role(3)], &[None; 2], Priority::Live)
+            .expect("the whole presentation may own an idle Pi");
+        assert_eq!(
+            admissions.software_in_use(),
+            7,
+            "a deferred role reserves ceiling, not threads"
+        );
+        let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
+        let primary = permits;
+        assert!(
+            admissions
+                .try_admit_software(3, 1, Priority::Live)
+                .is_none(),
+            "the family exclusively owns the idle pool"
+        );
+        let retained = [None, Some(audio.retained_resources())];
+        let full = admissions.snapshot();
+        assert!(
+            admissions
+                .try_admit_family(2, 3, &[cpu_role(4), cpu_role(3)], &retained, Priority::Live)
+                .is_none(),
+            "the reserved ceiling admits only the deferred shape"
+        );
+        assert_eq!(admissions.snapshot(), full);
+        let (companion_owner, video) = admissions
+            .try_admit_family(2, 3, &companion, &retained, Priority::Live)
+            .expect("the deferred companion admits within the original ceiling");
+        assert_eq!(companion_owner, owner);
+        assert_eq!(video.len(), 1, "shared AAC is not reserved twice");
+        assert_eq!(admissions.software_in_use(), 10);
+        drop(primary);
+        assert_eq!(
+            admissions.software_in_use(),
+            6,
+            "the committed switch releases the previous video"
+        );
+        drop(video);
+        drop(audio);
+        assert_eq!(admissions.snapshot(), before);
+    }
+
+    #[test]
+    fn deferred_companion_makes_a_mid_size_family_exclusive_on_its_whole_shape() {
+        // On a host whose budget fits the started roles (7) but not the whole
+        // presentation (10), the family must not start as an ordinary one
+        // whose companion growth then overruns the budget.
+        let held = [cpu_role(4), cpu_role(3)];
+        let companion = [cpu_role(3), cpu_role(3)];
+
+        let shrunk = Admissions::new();
+        let (_, mut permits) = shrunk
+            .try_admit_family(2, 8, &held, &[None; 2], Priority::Live)
+            .expect("ordinary family");
+        let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
+        assert!(
+            shrunk
+                .try_admit_family(
+                    2,
+                    8,
+                    &companion,
+                    &[None, Some(audio.retained_resources())],
+                    Priority::Live,
+                )
+                .is_none(),
+            "an ordinary family's companion growth is refused past the budget"
+        );
+        drop((permits, audio));
+
+        let admissions = Admissions::new();
+        let before = admissions.snapshot();
+        let unrelated = admissions
+            .try_admit_software(8, 1, Priority::Live)
+            .expect("another viewer");
+        let busy = admissions.snapshot();
+        assert!(
+            admissions
+                .try_admit_family_with_ceiling(
+                    2,
+                    8,
+                    &held,
+                    &[cpu_role(3)],
+                    &[None; 2],
+                    Priority::Live
+                )
+                .is_none(),
+            "an oversized whole shape needs an idle pool, as any exclusive family does"
+        );
+        assert_eq!(admissions.snapshot(), busy);
+        drop(unrelated);
+        let (owner, mut permits) = admissions
+            .try_admit_family_with_ceiling(2, 8, &held, &[cpu_role(3)], &[None; 2], Priority::Live)
+            .expect("idle pool");
+        assert_eq!(admissions.software_in_use(), 7);
+        let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
+        let (companion_owner, video) = admissions
+            .try_admit_family(
+                2,
+                8,
+                &companion,
+                &[None, Some(audio.retained_resources())],
+                Priority::Live,
+            )
+            .expect("the deferred companion admits within the family's ceiling");
+        assert_eq!(companion_owner, owner);
+        assert_eq!(admissions.software_in_use(), 10);
+        drop((permits, video, audio));
+        assert_eq!(admissions.snapshot(), before);
+
+        let large = Admissions::new();
+        let (_, mut permits) = large
+            .try_admit_family_with_ceiling(2, 12, &held, &[cpu_role(3)], &[None; 2], Priority::Live)
+            .expect("ordinary family");
+        let spare = large
+            .try_admit_software(12, 1, Priority::Live)
+            .expect("a whole shape within budget stays nonexclusive");
+        drop(spare);
+        let audio = crate::vodencode::EncodePermit::from(permits.pop().expect("AAC"));
+        let (_, video) = large
+            .try_admit_family(
+                2,
+                12,
+                &companion,
+                &[None, Some(audio.retained_resources())],
+                Priority::Live,
+            )
+            .expect("ordinary companion growth under the budget");
+        drop((permits, video, audio));
+        assert_eq!(large.software_in_use(), 0);
     }
 
     #[test]

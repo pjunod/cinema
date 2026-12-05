@@ -23,7 +23,7 @@ class BufferSurface {
  emit(type){if(type==='updateend')this.updating=false;
   for(const row of this.listeners.filter(row=>row.type===type).sort((a,b)=>Number(b.capture)-Number(a.capture)))row.handler();}
 }
-function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined}={}){
+function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined,pendingCompanion=false}={}){
  const firstInit=init(),secondInit=init(1,{width:1920,height:1080});
  const firstMedia=media({start:0}),secondMedia=media({start:0,payload:Buffer.from([8,7,6,5,4,3,2,1])});
  const primary={candidate_id:'1'.repeat(32),rendition_id:'a'.repeat(64),init_id:digest(firstInit),width:1280,height:720,
@@ -32,17 +32,22 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined}={}
   playlist:`video/${'b'.repeat(64)}/index.m3u8`};
  const audioInit=init(1,{type:'soun'}),audio={rendition_id:'d'.repeat(64),init_id:digest(audioInit),
   codec:'mp4a.40.2',timescale:48000,channels:2,peak_bps:192000,playlist:`audio/${'d'.repeat(64)}/index.m3u8`};
- const family={version:1,mode:'autonomous_reserved',family_id:'c'.repeat(64),master:'master.m3u8',video:[primary,target],audio:sharedAudio?audio:null};
+ const complete={version:1,mode:'autonomous_reserved',family_id:'c'.repeat(64),master:'master.m3u8',video:[primary,target],audio:sharedAudio?audio:null};
+ // A v2 controlled family publishes its primary alone; the bootstrap-bound
+ // companion's row arrives at revision 2 once that child has verified init.
+ const family=pendingCompanion?{...complete,version:2,family_revision:1,mode:'controlled',video:[primary]}:complete;
+ const extended={...family,family_revision:2,video:[primary,target]};
  const prefix=`/api/v1/hls/${uuid(1)}/`,bootstrap={generation:uuid(2),control_epoch:1,
-  schedule_url:prefix+'quality-schedule',family_url:prefix+'quality-family',family,primary_candidate_id:primary.candidate_id};
+  schedule_url:prefix+'quality-schedule',family_url:prefix+'quality-family',family,primary_candidate_id:primary.candidate_id,
+  ...(pendingCompanion?{companion_candidate_id:target.candidate_id}:{})};
  const resources=new Map([[prefix+`video/${primary.rendition_id}/init/${primary.init_id}.mp4`,firstInit],
   [prefix+`video/${target.rendition_id}/init/${target.init_id}.mp4`,secondInit],
   [prefix+`video/${primary.rendition_id}/segment/0.m4s`,firstMedia],[prefix+`video/${target.rendition_id}/segment/0.m4s`,secondMedia]]);
- let frame=null,ledger=null,revision=0,releaseScheduled=null,refusePrepares=0;
+ let frame=null,ledger=null,revision=0,releaseScheduled=null,refusePrepares=0,familyReads=0,releaseFamily=null;
  const requests=[],events={},surface=new BufferSurface();
  const video={src:'blob:test',addEventListener(){},removeEventListener(){},videoWidth:1280,videoHeight:720,requestVideoFrameCallback(callback){frame=callback;return 1;},cancelVideoFrameCallback(){frame=null;}};
  const player={abr:{},qualityCandidates:[{id:primary.candidate_id,target_height:720},{id:target.candidate_id,target_height:1080}]};
- const Hls={Events:{MANIFEST_PARSED:'manifest',BUFFER_CREATED:'buffers',MEDIA_DETACHED:'detached'}};
+ const Hls={Events:{MANIFEST_PARSED:'manifest',BUFFER_CREATED:'buffers',MEDIA_DETACHED:'detached',LEVELS_UPDATED:'levels'}};
  const context=vm.createContext({ArrayBuffer,Uint8Array,DataView,crypto:webcrypto,URL,location:{href:'http://localhost/'},
   Hls,performance:{now:()=>0},CONTROL_CLIENT_ID:uuid(3),newRequestId:()=>uuid(4),setTimeout,clearTimeout,AbortController,TextDecoder});
  for(const path of ['video-frames.js','continuous-media.js','continuous-quality.js'])vm.runInContext(fs.readFileSync('crates/plurxd/src/web/player/'+path,'utf8'),context);
@@ -52,7 +57,7 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined}={}
   const begin=directed.indexOf(`\nfunction ${name}(`),end=directed.indexOf('\nfunction ',begin+1);
   vm.runInContext(directed.slice(begin,end),context);
  }
- const intervals=family.video.flatMap((row,index)=>Array.from({length:4},(_,ordinal)=>{
+ const intervals=complete.video.flatMap((row,index)=>Array.from({length:4},(_,ordinal)=>{
   const data=ordinal===0?(index?secondMedia:firstMedia):media({start:ordinal*2002,
    payload:Buffer.from([ordinal,index,6,5,4,3,2,1])});
   resources.set(prefix+`video/${row.rendition_id}/segment/${ordinal}.m4s`,data);
@@ -67,6 +72,9 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined}={}
  }):[];
  if(sharedAudio)resources.set(prefix+`audio/${audio.rendition_id}/init/${audio.init_id}.mp4`,audioInit);
  const exchange=async(url,request)=>{
+  if(url===bootstrap.family_url){
+   familyReads++;await new Promise(resolve=>releaseFamily=resolve);return copy(extended);
+  }
   requests.push(copy(request));
   if(!ledger)ledger={version:1,generation:request.generation,control_epoch:request.control_epoch,attachment:copy(request.attachment),
    latest_intent_revision:0,accepted_sequence:0,transactions:[]};
@@ -116,7 +124,10 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined}={}
    receipt,ledger:copy(ledger)};
  };
  const adapter=context.continuousQualityAdapter(player,video,{current:()=>true},bootstrap,exchange);player.continuousQuality=adapter;
- const hls={levels:family.video.map(row=>({url:['http://localhost'+prefix+row.playlist]})),loadLevel:-1,startLevel,
+ class Attrs {constructor(values){Object.assign(this,values);}}
+ class Level {constructor({attrs,url}){this.attrs=attrs;this.url=[url];}}
+ const hls={levels:family.video.map(row=>new Level({attrs:new Attrs({}),url:'http://localhost'+prefix+row.playlist})),loadLevel:-1,startLevel,
+  trigger(event,data){if(event===Hls.Events.LEVELS_UPDATED)this.levels=data.levels;},
   on(event,callback){events[event]=callback;},startLoad(){this.startedLevel=this.startLevel??this.loadLevel;},emit(event,data){events[event]?.(event,data);}};
  adapter.bind(hls,0);hls.emit('manifest');hls.emit('buffers',{tracks:{video:{buffer:surface}}});
  class BaseLoader {
@@ -128,7 +139,7 @@ function fixture({holdScheduled=false,sharedAudio=false,startLevel=undefined}={}
  const load=(url,{progress=()=>{}}={})=>new Promise((resolve,reject)=>{
   new Loader({}).load({url},{},{onProgress:progress,onSuccess:response=>resolve(response.data),onError:error=>reject(new Error(error.text))});
  });
- return {adapter,player,surface,hls,requests,load,prefix,refusePrepares:count=>{refusePrepares=count;},primary,target,audio,audioIntervals,firstInit,firstMedia,secondInit,secondMedia,
+ return {adapter,player,surface,hls,requests,load,familyReads:()=>familyReads,releaseFamily:()=>releaseFamily?.(),prefix,refusePrepares:count=>{refusePrepares=count;},primary,target,audio,audioIntervals,firstInit,firstMedia,secondInit,secondMedia,
   releaseScheduled:()=>releaseScheduled?.(),present(time,width=1280,height=720){const callback=frame;frame=null;callback?.(0,{mediaTime:time,width,height});}};
 }
 test('fragment data remains private until exact scheduling acknowledges it',async()=>{
@@ -137,6 +148,32 @@ test('fragment data remains private until exact scheduling acknowledges it',asyn
  const loading=f.load(f.prefix+`video/${f.primary.rendition_id}/segment/0.m4s`,{progress:()=>progress=true}).then(()=>released=true);
  await waitFor(()=>f.requests.some(row=>row.transition?.operation.kind==='scheduled'));
  assert.equal(released,false);assert.equal(progress,false);f.releaseScheduled();await loading;assert.equal(released,true);
+});
+test('a pending companion discovery never holds the incumbent fragment authorization',async()=>{
+ const f=fixture({pendingCompanion:true});
+ await f.load(f.prefix+`video/${f.primary.rendition_id}/init/${f.primary.init_id}.mp4`);
+ const choice=f.adapter.choose(f.target.candidate_id,()=>true,{deadlineMs:60000});
+ await waitFor(()=>f.familyReads()===1);
+ // The companion's row is still pending. The incumbent keeps streaming.
+ await Promise.race([f.load(f.prefix+`video/${f.primary.rendition_id}/segment/0.m4s`),
+  new Promise((_,reject)=>setTimeout(()=>reject(new Error('incumbent fragment held behind discovery')),2000))]);
+ f.releaseFamily();
+ assert.equal(await choice,'continuous');
+ assert.equal(f.hls.loadLevel,1);assert.deepEqual(f.surface.removes,[]);
+});
+test('pending companion discovery proceeds while incumbent media work holds the queue',async()=>{
+ const f=fixture({pendingCompanion:true,holdScheduled:true});
+ await f.load(f.prefix+`video/${f.primary.rendition_id}/init/${f.primary.init_id}.mp4`);
+ const loading=f.load(f.prefix+`video/${f.primary.rendition_id}/segment/0.m4s`);
+ await waitFor(()=>f.requests.some(row=>row.transition?.operation.kind==='scheduled'));
+ let live=true;
+ const choice=f.adapter.choose(f.target.candidate_id,()=>live,{deadlineMs:60000});
+ await waitFor(()=>f.familyReads()===1);f.releaseFamily();await pause();
+ // A choice superseded while it queues keeps the existing supersession
+ // contract: the incumbent is restored and the choice reports superseded.
+ live=false;f.releaseScheduled();await loading;
+ assert.equal(await choice,'superseded');
+ assert.equal(f.hls.loadLevel,0,'the incumbent level is retained');
 });
 test('completed appends and decoded frames own separate receipts',async()=>{
  const f=fixture();const initBytes=await f.load(f.prefix+`video/${f.primary.rendition_id}/init/${f.primary.init_id}.mp4`);
