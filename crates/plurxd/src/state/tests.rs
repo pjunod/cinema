@@ -7861,11 +7861,11 @@ fn dv_title_progress_reports_stage_and_elapsed_and_leaves_with_its_attempt() {
         assert_eq!(probing(), 1, "{next} stays in the probing gauge");
     }
 
-    // Elapsed is measured when the row is read; a heartbeat refreshes the
+    // Elapsed is measured when the row is read; keep_fresh refreshes the
     // observation without touching the stage the owner last reported.
     let before = jobs.analysis_progress_snapshot().remove(0);
     std::thread::sleep(std::time::Duration::from_millis(30));
-    first.heartbeat();
+    first.keep_fresh();
     let after = jobs.analysis_progress_snapshot().remove(0);
     assert_eq!(after.stage, stage::PUBLISHING);
     assert!(

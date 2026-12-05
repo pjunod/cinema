@@ -2670,7 +2670,7 @@ impl AnalysisProgressGuard {
     /// Mark the row as freshly observed without changing its stage: the
     /// owner is still running the stage it last reported. Readers drop a row
     /// whose `updated_at_ms` has gone stale.
-    pub(crate) fn heartbeat(&self) {
+    pub(crate) fn keep_fresh(&self) {
         let mut rows = self
             .jobs
             .analysis_progress
