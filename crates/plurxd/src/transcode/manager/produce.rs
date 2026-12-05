@@ -383,7 +383,7 @@ impl TranscodeManager {
         settings: &crate::vodserve::VodSettings,
         encoding: &crate::vodencode::Encoding,
     ) -> Result<Option<(String, bool)>, String> {
-        use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest};
+        use plurx_core::store::background_jobs::JobPayload;
         let node = request
             .candidate_context
             .as_ref()
@@ -421,29 +421,58 @@ impl TranscodeManager {
             scratch_bytes: i64::try_from(cap).map_err(|_| "encoded cap overflow")?,
             reason: "recent_demand".to_owned(),
         };
-        let digest = hex::encode(Sha256::digest(
-            serde_json::to_vec(&payload).map_err(|error| error.to_string())?,
-        ));
+        self.enqueue_output_preparation(
+            payload,
+            "encoded_output_prepare",
+            "encoded_output",
+            file.id,
+            node,
+            &request.playback_id,
+        )
+        .await
+    }
+
+    /// Queue one shared preparation per output, with a waiter per playback.
+    ///
+    /// The payload carries the requesting session's candidate catalog, which
+    /// the job uses only to restore its selected candidate against the
+    /// planning snapshot current when it runs. The catalog's binding
+    /// generation and the client's presentation-target revision move from
+    /// one playback to the next without changing the output, so the job is
+    /// keyed by everything else: a later playback joins the queued job (the
+    /// store's conflict check ignores the catalog too) and hands it its own,
+    /// newer catalog, instead of queueing another job for the same output.
+    async fn enqueue_output_preparation(
+        &self,
+        payload: plurx_core::store::background_jobs::JobPayload,
+        scope: &str,
+        consumer_kind: &str,
+        file_id: i64,
+        node: &str,
+        playback_id: &str,
+    ) -> Result<Option<(String, bool)>, String> {
+        use plurx_core::store::background_jobs::{
+            EnqueueJob, EnqueueOutcome, JobRequest, RefreshOutputJobCatalog,
+        };
+        let digest = output_preparation_key(&payload)?;
         let now = crate::media_sessions::unix_ms();
         let proposed_id = uuid::Uuid::new_v4().to_string();
-        self.store
+        let outcome = self
+            .store
             .enqueue_job(EnqueueJob {
                 id: proposed_id.clone(),
-                payload,
+                payload: payload.clone(),
                 dedupe_key: digest.clone(),
                 priority: 1,
                 not_before_ms: now,
                 now_ms: now,
                 request: JobRequest {
-                    scope: "encoded_output_prepare".to_owned(),
+                    scope: scope.to_owned(),
                     // Retain one waiter per playback on the shared preparation.
-                    request_id: hex::encode(Sha256::digest(format!(
-                        "{digest}:{}",
-                        request.playback_id
-                    ))),
-                    request_digest: digest,
-                    consumer_kind: "encoded_output".to_owned(),
-                    consumer_ref: file.id.to_string(),
+                    request_id: hex::encode(Sha256::digest(format!("{digest}:{playback_id}"))),
+                    request_digest: digest.clone(),
+                    consumer_kind: consumer_kind.to_owned(),
+                    consumer_ref: file_id.to_string(),
                     target_node_id: Some(node.to_owned()),
                     // Viewer demand does not outlive the request retention
                     // window: a row nothing executes expires instead of
@@ -457,20 +486,44 @@ impl TranscodeManager {
                 },
             })
             .await
-            .map_err(|error| error.to_string())
-            .map(|outcome| match outcome {
-                // Accepted can also mean a new waiter joined an existing job.
-                plurx_core::store::background_jobs::EnqueueOutcome::Accepted { job_id, .. } => {
-                    let created = job_id == proposed_id;
-                    Some((job_id, created))
-                }
-                plurx_core::store::background_jobs::EnqueueOutcome::Existing {
-                    job_id,
-                    cancelled: false,
-                    ..
-                } => Some((job_id, false)),
-                _ => None,
-            })
+            .map_err(|error| error.to_string())?;
+        let joined = match outcome {
+            // Accepted can also mean a new waiter joined an existing job.
+            EnqueueOutcome::Accepted { job_id, .. } => {
+                let created = job_id == proposed_id;
+                (job_id, created)
+            }
+            EnqueueOutcome::Existing {
+                job_id,
+                cancelled: false,
+                ..
+            } => (job_id, false),
+            _ => return Ok(None),
+        };
+        if !joined.1 && output_preparation_has_catalog(&payload) {
+            // Best effort: a running or once-claimed job keeps the catalog it
+            // already restored from, and a failure here costs nothing but a
+            // possibly stale restore later.
+            if let Err(error) = self
+                .store
+                .refresh_output_job_catalog(RefreshOutputJobCatalog {
+                    job_id: joined.0.clone(),
+                    dedupe_key: digest,
+                    payload,
+                    now_ms: now,
+                })
+                .await
+            {
+                tracing::info!(
+                    target: "plurxd::transcode",
+                    file_id,
+                    job_id = %joined.0,
+                    %error,
+                    "complete output preparation catalog not refreshed"
+                );
+            }
+        }
+        Ok(Some(joined))
     }
 
     pub(crate) async fn produce_encoded_output_job(
@@ -721,7 +774,7 @@ impl TranscodeManager {
         settings: &crate::vodserve::VodSettings,
     ) -> Result<Option<(String, bool)>, String> {
         use plurx_core::store::background_jobs::{
-            CopyOutputIntent, CopyOutputProfile, EnqueueJob, JobPayload, JobRequest,
+            CopyOutputIntent, CopyOutputProfile, JobPayload,
         };
         let SessionKind::Copy {
             aac,
@@ -880,56 +933,15 @@ impl TranscodeManager {
             scratch_bytes: i64::try_from(cap).map_err(|_| "copy cap overflow")?,
             reason: "recent_demand".to_owned(),
         };
-        let digest = hex::encode(Sha256::digest(
-            serde_json::to_vec(&payload).map_err(|error| error.to_string())?,
-        ));
-        let now = crate::media_sessions::unix_ms();
-        let proposed_id = uuid::Uuid::new_v4().to_string();
-        self.store
-            .enqueue_job(EnqueueJob {
-                id: proposed_id.clone(),
-                payload,
-                dedupe_key: digest.clone(),
-                priority: 1,
-                not_before_ms: now,
-                now_ms: now,
-                request: JobRequest {
-                    scope: "copy_output_prepare".to_owned(),
-                    // Retain one waiter per playback on the shared preparation.
-                    request_id: hex::encode(Sha256::digest(format!(
-                        "{digest}:{}",
-                        request.playback_id
-                    ))),
-                    request_digest: digest,
-                    consumer_kind: "copy_output".to_owned(),
-                    consumer_ref: file.id.to_string(),
-                    target_node_id: Some(node.to_owned()),
-                    // Viewer demand does not outlive the request retention
-                    // window: a row nothing executes expires instead of
-                    // holding a slot of the shared active-row cap forever.
-                    deadline_ms: Some(
-                        now.saturating_add(
-                            plurx_core::store::background_jobs::REQUEST_RETENTION_MS,
-                        ),
-                    ),
-                    retain_identity: false,
-                },
-            })
-            .await
-            .map_err(|error| error.to_string())
-            .map(|outcome| match outcome {
-                // Accepted can also mean a new waiter joined an existing job.
-                plurx_core::store::background_jobs::EnqueueOutcome::Accepted { job_id, .. } => {
-                    let created = job_id == proposed_id;
-                    Some((job_id, created))
-                }
-                plurx_core::store::background_jobs::EnqueueOutcome::Existing {
-                    job_id,
-                    cancelled: false,
-                    ..
-                } => Some((job_id, false)),
-                _ => None,
-            })
+        self.enqueue_output_preparation(
+            payload,
+            "copy_output_prepare",
+            "copy_output",
+            file.id,
+            node,
+            &request.playback_id,
+        )
+        .await
     }
 
     /// Actual copy preparation uses the existing claimed/admitted worker lane
@@ -3542,4 +3554,33 @@ impl TranscodeManager {
             tokio::time::sleep(PRODUCER_POLL).await;
         }
     }
+}
+
+/// The identity of the output a preparation produces: its payload without
+/// the requesting session's candidate catalog.
+fn output_preparation_key(
+    payload: &plurx_core::store::background_jobs::JobPayload,
+) -> Result<String, String> {
+    let mut value = serde_json::to_value(payload).map_err(|error| error.to_string())?;
+    value
+        .as_object_mut()
+        .ok_or("output preparation payload is not an object")?
+        .remove("candidate_catalog");
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(&value).map_err(|error| error.to_string())?,
+    )))
+}
+
+fn output_preparation_has_catalog(payload: &plurx_core::store::background_jobs::JobPayload) -> bool {
+    use plurx_core::store::background_jobs::JobPayload;
+    matches!(
+        payload,
+        JobPayload::CopyOutputPrepare {
+            candidate_catalog: Some(_),
+            ..
+        } | JobPayload::EncodedOutputPrepare {
+            candidate_catalog: Some(_),
+            ..
+        }
+    )
 }

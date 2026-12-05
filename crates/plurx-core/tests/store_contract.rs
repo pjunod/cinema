@@ -923,6 +923,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
     "claim_job_attempt",
     "cancel_unshared_output_job",
+    // tests/store_contract/background_jobs.rs drives it on both backends.
+    "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
     "explain_job_claim",
@@ -23074,7 +23076,12 @@ fn contract_inventory_matches_every_store_method() {
     // (a play or sweep no longer rescans a title to measure it) and adds
     // `dv_fel_legacy_verdicts`, the exact pre-v4 carry-over listing, exercised
     // on both backends by an_exact_pre_v4_fel_verdict_is_carried_over_once.
-    assert_eq!(declared.len(), 677, "review the Store method count");
+    // 677 -> 678: `refresh_output_job_catalog` hands a queued, never-claimed
+    // complete-output preparation the newest joining playback's catalog, so
+    // one job serves an output across playbacks. Named in
+    // BACKGROUND_JOB_METHODS and exercised on both backends by
+    // background_jobs::a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog.
+    assert_eq!(declared.len(), 678, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"
