@@ -1091,6 +1091,32 @@ fn native_fel_split_preserves_the_negotiated_eac3_soundtrack() {
 
 #[cfg(test)]
 #[test]
+fn linux_hdr10_split_keeps_varying_parameter_sets_in_ordinary_projection() {
+    use crate::transcode::RollingHlsLayout;
+
+    for retains_hevc_parameter_sets in [false, true] {
+        let fresh = NativeSplitInventory::default()
+            .with_unprocessed_projection()
+            .with_hdr10_in_band(true, retains_hevc_parameter_sets);
+        assert_eq!(fresh.offers_hdr10_in_band(), !retains_hevc_parameter_sets);
+
+        let takeover = NativeSplitInventory::default()
+            .with_unprocessed_projection()
+            .with_hdr10_in_band(false, retains_hevc_parameter_sets)
+            .with_expected_layout(Some(RollingHlsLayout::SplitV1 {
+                video: "a".repeat(64),
+                audio: "b".repeat(64),
+                audio_index: 0,
+            }));
+        assert_eq!(
+            takeover.offers_hdr10_in_band(),
+            !retains_hevc_parameter_sets
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn linux_hdr10_split_keeps_one_hev1_init_and_continuous_eac3() {
     let mut reader = FragmentReader::new();
     reader.push(&plurx_core::testfixtures::rolling_hdr10_with_eac3());
@@ -1570,6 +1596,7 @@ pub(crate) struct NativeSplitInventory {
     eac3_channels: Option<u16>,
     project_unprocessed: bool,
     prefer_hdr10_in_band: bool,
+    allow_fixed_hdr10_parameters: bool,
     init_ids: std::sync::OnceLock<NativeSplitInitIds>,
     #[cfg(target_os = "linux")]
     video_format: std::sync::OnceLock<std::sync::Arc<fmp4::video_splice::SpliceVideoFormat>>,
@@ -2256,9 +2283,20 @@ impl NativeSplitInventory {
         self
     }
 
-    pub(crate) fn with_hdr10_in_band(mut self, requested: bool) -> Self {
+    pub(crate) fn with_hdr10_in_band(
+        mut self,
+        requested: bool,
+        retains_hevc_parameter_sets: bool,
+    ) -> Self {
         self.prefer_hdr10_in_band = requested;
+        self.allow_fixed_hdr10_parameters = !retains_hevc_parameter_sets;
         self
+    }
+
+    fn offers_hdr10_in_band(&self) -> bool {
+        self.project_unprocessed
+            && self.allow_fixed_hdr10_parameters
+            && (self.prefer_hdr10_in_band || self.requires_split())
     }
 
     pub(crate) fn with_unprocessed_projection(mut self) -> Self {
@@ -3019,8 +3057,7 @@ impl SessionDir {
             inventory
                 .writer_owns_layout
                 .store(true, std::sync::atomic::Ordering::Release);
-            let in_band = inventory.project_unprocessed
-                && (inventory.prefer_hdr10_in_band || inventory.requires_split());
+            let in_band = inventory.offers_hdr10_in_band();
             // Reconstruct the in-band format on a takeover only when its
             // video init exactly matches the previously issued identity.
             let in_band_author = in_band
