@@ -161,7 +161,7 @@ mod operations {
                 unavailable)
         }
         /// Issued, unused join tokens for the Settings access-token list.
-        pub(crate) async fn outstanding_join_tokens(
+        pub(crate) async fn list_unused_join_tokens(
             &self,
         ) -> Result<Vec<OutstandingJoinToken>, MembershipError> {
             by_backend!(&self.cluster.backend,
@@ -169,7 +169,7 @@ mod operations {
                 unavailable)
         }
         /// Withdraw one issued, unused join token by fingerprint.
-        pub(crate) async fn revoke_join_token(
+        pub(crate) async fn withdraw_join_token(
             &self,
             fingerprint: &str,
         ) -> Result<bool, MembershipError> {
