@@ -287,8 +287,11 @@ impl TranscodeManager {
             transcode::EnhancementRateLimits {
                 video_peak_bps: video_peak,
                 preferred_hevc_level: incumbent_hevc_level_idc
-                    .or_else(source_hevc_level_idc)
-                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name),
+                    .and_then(transcode::EnhancementRateEnvelope::hevc_level_name)
+                    .or_else(|| {
+                        source_hevc_level_idc()
+                            .and_then(transcode::EnhancementRateEnvelope::hevc_level_name)
+                    }),
                 ..Default::default()
             }
         };

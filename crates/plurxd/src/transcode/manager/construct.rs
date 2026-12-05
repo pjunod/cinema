@@ -1888,12 +1888,22 @@ impl TranscodeManager {
         if admission.maintenance && *self.playback_qualification_waiters.borrow() > 0 {
             return false;
         }
-        if admission.playback_qualification || admission.coexists() {
+        if admission.playback_qualification {
             // Every live start registers as waiting before its first attempt.
-            // Bounded work that runs beside playback yields only to a start
-            // that actually failed to get capacity: otherwise any viewer
-            // starting anything cancels the qualification a viewer awaits.
+            // The qualification is companion work, which a live start that
+            // fits runs beside (`Priority::Companion`), so it yields only to
+            // a start that actually failed to get capacity: otherwise any
+            // viewer starting anything cancels the qualification a viewer
+            // awaits.
             return !self.admissions.live_capacity_is_waiting()
+                && !self
+                    .offline_waiting
+                    .load(std::sync::atomic::Ordering::Acquire);
+        }
+        if admission.coexists() {
+            // Other coexisting work holds background permits, which hold off
+            // every live start, so it yields as soon as one registers.
+            return !self.admissions.live_is_waiting()
                 && !self
                     .offline_waiting
                     .load(std::sync::atomic::Ordering::Acquire);
