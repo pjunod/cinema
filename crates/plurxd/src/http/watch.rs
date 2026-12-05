@@ -146,11 +146,14 @@ async fn progress_effects(
     // player in the house arrives here every few seconds.
     if req.recorded_at.is_none() {
         if req.method.as_deref() != Some("transcode") {
+            // The beat's position is also where this direct play or remux is
+            // now; the Activity page shows it while it is fresh.
             if let Some(key) = direct_key {
-                state.direct_plays.touch_key(key);
+                state.direct_plays.touch_key(key, Some(position));
             } else {
-                state.direct_plays.touch_item(user_id, id);
+                state.direct_plays.touch_item(user_id, id, Some(position));
             }
+            state.streams.note_position(user_id, id, position);
         }
         // And the play it belongs to stays one start attempt however long
         // the viewer is paused (C-08 M5 row 4).

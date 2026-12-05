@@ -1158,6 +1158,10 @@ pub(super) struct Session {
     pub(super) file: Arc<MediaFile>,
     pub(super) playback_id: String,
     pub(super) user_name: String,
+    /// The creating request's [`crate::delivery::client_label`], for the
+    /// Activity row. Process-local: set once the HTTP create answers, never
+    /// persisted, replicated or carried into a remote start.
+    pub(super) client: Option<&'static str>,
     pub(super) item_title: String,
     pub(super) started_unix: i64,
     /// Echoed on an idempotent create replay (`request_id` recovery).

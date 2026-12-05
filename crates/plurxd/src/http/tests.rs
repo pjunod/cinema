@@ -8779,6 +8779,157 @@ async fn durable_job_api_is_admin_only_redacts_ownership_and_cancels_idempotentl
 }
 
 #[tokio::test]
+async fn activity_job_controls_front_pin_pause_and_overview() {
+    use plurx_core::store::background_jobs::{EnqueueJob, JobPayload, JobRequest};
+    let (app, state) = test_app_with_state();
+    let admin = setup_admin(&app).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::LibraryScan {
+                library_id: 1,
+                generation: id.clone(),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "a".repeat(64),
+                consumer_kind: "scan".into(),
+                consumer_ref: "activity".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let jobs = format!("/api/v1/cluster/jobs/{id}");
+    let (status, body) = call(
+        &app,
+        post(&format!("{jobs}/front"), Some(&admin), json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["front"], true);
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": "not-a-member"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": state.node_id}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "pinned");
+    let (status, body) = call(
+        &app,
+        get(
+            "/api/v1/cluster/jobs?state=queued&group=library&by=discovery",
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total"], 1);
+    let row = &body["jobs"][0];
+    assert_eq!(
+        (
+            &row["group"],
+            &row["front"],
+            &row["position"],
+            &row["blocked"]
+        ),
+        (&json!("library"), &json!(true), &json!(1), &json!(false))
+    );
+    assert_eq!(row["target_node_id"], state.node_id.as_str());
+    let (status, _) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "bogus", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "library", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    assert_eq!(overview["paused_all"], false);
+    let library = overview["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["id"] == "library")
+        .expect("library group")
+        .clone();
+    assert_eq!(
+        (&library["queued"], &library["paused"]),
+        (&json!(1), &json!(true))
+    );
+    assert_eq!(library["eta_ms"], Value::Null);
+    assert_eq!(overview["churn"]["window_ms"], 300_000);
+    assert_eq!(overview["oldest_queued_ms"]["library"], now_ms);
+    assert_eq!(
+        overview["nodes"][state.node_id.as_str()],
+        json!({"running": 0, "queued_pinned": 1}),
+        "per-node counts: {overview}"
+    );
+    // Unpinning hands the job back to every node.
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("{jobs}/run-on"),
+            Some(&admin),
+            json!({"node_id": null}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "unpinned");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview["nodes"], json!({}), "nothing pinned: {overview}");
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "library", "code": "boom"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!((&body["retried"], &body["skipped"]), (&json!(0), &json!(0)));
+}
+
+#[tokio::test]
 async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     let (app, state) = test_state();
     let admin = setup_admin(&app).await;
@@ -10901,7 +11052,11 @@ async fn activity_requires_auth_and_reports_idle() {
             // their keys are in the base payload rather than behind the
             // clustered branch.
             "dvr",
+            // Topology for an admin only; a household reader gets none.
+            "leader_node_id",
             "live_tv",
+            "local_node_id",
+            "nodes",
             "offline",
             // This node's own child processes, for an admin only (plan
             // P-02 §3.2); node-local, so not a clustered-only field.
@@ -10963,6 +11118,14 @@ async fn activity_requires_auth_and_reports_idle() {
         viewer_detail.get("workers").is_none(),
         "worker capacity and process observations remain admin-only"
     );
+    for key in ["nodes", "local_node_id", "leader_node_id"] {
+        assert!(
+            viewer_detail.get(key).is_none(),
+            "{key}: cluster topology is an operator view"
+        );
+    }
+    let (_, admin_detail) = call(&app, get("/api/v1/activity/detail", Some(&admin))).await;
+    assert!(admin_detail["nodes"].is_object() && admin_detail["local_node_id"].is_string());
 }
 
 // The gap this closes: a producer pass holds an encoder for up to six
@@ -19626,9 +19789,10 @@ async fn a_progressive_streams_status_is_private_to_its_owner() {
 
     // The id is the client's own playback id rather than a capability, so
     // it is guessable by construction — ownership is what protects it.
-    let (_stream, _guard) = state
-        .streams
-        .register("pb-1-s1", 9999, "someone-else", 42, 5, 4.0);
+    let (_stream, _guard) =
+        state
+            .streams
+            .register("pb-1-s1", 9999, ("someone-else", None), 42, 5, 4.0);
     assert_eq!(
         call(&app, get("/api/v1/stream/pb-1-s1/status", Some(&admin)))
             .await

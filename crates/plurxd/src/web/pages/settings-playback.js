@@ -69,15 +69,6 @@ async function saveLiveHlsRecovery(btn){
     toast("Live HLS recovery setting saved"); if(btn) setCardSaved(btn);
   }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
 }
-async function saveWindowsCompatibility(btn){
-  const err=document.getElementById("winerr"); err.textContent="";
-  if(btn) btn.disabled=true;
-  try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      dolby_vision_convert:document.getElementById("dvwin").checked}}));
-    toast("Windows compatibility setting saved"); if(btn) setCardSaved(btn);
-  }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
-}
 // The DVR fields go on their own, never mixed with the Live TV tuple: that
 // tuple's write is a generation CAS, and a request carrying both would let one
 // commit while the other reported 409. The server refuses the mixture with a
@@ -782,7 +773,7 @@ function outputPreparationCard(settings,readiness){
     <label class="tog" for="vod-output-preparation"><span>What a VOD start may queue<small>Off queues nothing. Copy queues remux preparation. Copy and encoded also queues a whole-title background encode. Turning a kind off cancels its queued jobs within a minute.</small></span><select id="vod-output-preparation">${opt("off","Off")}${opt("copy","Copy")}${opt("copy_and_encoded","Copy and encoded")}</select></label>
     <details class="setdetails"><summary>Details</summary><div class="setdetails-body">
     ${devReq(readiness,"output_preparation","output_budget","A retained-output budget","Preparations publish into the retained registry, bounded by the cache budget (unset is 50 GB).")}
-    ${devReq(readiness,"output_preparation","output_jobs","Queued and running preparation","Every job is in Settings → Jobs, filtered by kind, with a Cancel.")}
+    ${devReq(readiness,"output_preparation","output_jobs","Queued and running preparation","Every job is in Activity › Work, filtered by group, with a Cancel.")}
     ${devReq(readiness,"output_preparation","output_node_idle","This node's background encoder is idle","A claimed preparation yields to foreground and offline work.")}
     ${devReq(readiness,"output_preparation","output_stop","What Stop in Activity does","Stop cancels the preparation running on the node that answers; the next play of the title may queue it again.")}
     </div></details>

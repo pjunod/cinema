@@ -378,6 +378,7 @@ impl VodServe {
                 retained_output: None,
                 rendition: Some(Arc::clone(&rendition)),
                 rendition_key: rendition.key.clone(),
+                client: None,
                 file: Arc::new(file.clone()),
                 playback_id: "http-vod-test".to_owned(),
                 user_name: "test".to_owned(),

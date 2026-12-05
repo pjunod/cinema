@@ -29,7 +29,7 @@ This file is the specification in the meantime, written by reading the routers
 and the handlers on 2026-09-07. Where a plan document and the code disagreed,
 the code won and the disagreement is recorded in §23.
 
-As of 2026-12-03, plurx has 459 routes declared by the ordinary listener's
+As of 2026-12-04, plurx has 475 routes declared by the ordinary listener's
 assembled router. The ordinary HTTP listener (`:32400` by default) and optional
 HTTPS listener (`:32443`, off by default) serve the identical five surfaces
 below. HTTPS requires restart and explicit client trust.
@@ -38,7 +38,7 @@ Sharing uses a separate private TLS listener with its own peer credentials
 API is the only one under a version prefix, and §7-§18 state that prefix once
 per section rather than repeating it in every row.
 
-plurx has 459 routes across the registered routers.
+plurx has 475 routes across the registered routers.
 
 A test keeps that number and this inventory honest:
 `tests/operations/test_api_doc_routes.py` parses the router and fails the
@@ -613,6 +613,8 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 |---|---|---|---|
 | GET | `/api/v1/settings` | admin | Full settings snapshot; capacity provenance includes a separate atomic revision snapshot |
 | PUT | `/api/v1/settings` | admin | Partial update; returns the new full snapshot |
+| GET | `/api/v1/maintenance` | admin | This node's id, hostname and platform, and each Maintenance job's last run (`probe_retry`, `artwork_retry`, `transcode_cleanup` (this node), `scan_on_startup`, `cache_produce`): `started_at`, `finished_at` (null while running), `trigger`, `node_id`, a per-job `result` or an `error` |
+| POST | `/api/v1/maintenance/jobs/{job}/run` | admin | Run now for `probe_retry`, `artwork_retry` or `transcode_cleanup`: 202 with the started run; 409 when it is already running or this node may not take the cluster-wide lease; 404 for any other job |
 | PUT | `/api/v1/settings/transcode-capacity` | admin | Explicit Automatic/limit choices in one revision-CAS transaction; returns settings, or 409 on stale form/unavailable schema |
 | GET | `/api/v1/system` | admin | Environment diagnostics, counters and `resource_ownership` (node-local selected playback accounting, explicit Unknown peaks, startup custody and optional bounded planning-owner/cleanup counts and `copy_cleanup` holds with original reservation vectors and typed reasons; null means unavailable, an empty array means no holds observed, and restart alone grants no refund; not whole-node coverage) |
 
@@ -646,6 +648,12 @@ No secret and no digest beyond an eight-character fingerprint is ever in it.
 | DELETE | `/api/v1/activity/producer` | admin | Stops the pre-transcode producer after the current title |
 | DELETE | `/api/v1/activity/retained/{nonce}` | admin | Releases one retained rolling output this node holds |
 | DELETE | `/api/v1/activity/processes/{pid}` | admin | Kills one child process the Activity page lists |
+| POST | `/api/v1/activity/streams/stop` | admin | Body `{node_id, kind, id}`, `kind` one of `session`, `direct`, `live`, `shared`. Stops one stream on the named node (`node_id` null or this node: here; otherwise forwarded, signed, to that node). See "Activity controls" below |
+| POST | `/api/v1/activity/processes/stop` | admin | Body `{node_id, pid}`. `DELETE /activity/processes/{pid}` on the named node |
+| POST | `/api/v1/activity/retained/release` | admin | Body `{node_id, nonce}`. `DELETE /activity/retained/{nonce}` on the named node |
+| POST | `/api/v1/activity/offline/stop` | admin | Body `{node_id, id}`. `DELETE /activity/offline/{id}` on the named node |
+| POST | `/api/v1/activity/producer/skip` | admin | Optional body `{node_id}`. Abandons the title the pre-transcode pass is on (its job is cancelled) and moves on to the next; 404 when no title is in progress |
+| POST | `/api/v1/activity/producer/stop` | admin | Optional body `{node_id}`. `DELETE /activity/producer` on the named node: its pre-transcode pass stops after the current title and an output preparation it runs is cancelled; 404 when that node's pass is not running |
 
 Source readers (source-lease plan step 4) are configured per library root. `source_readers_per_root` (1–16, default 2) is the cluster-wide default maintenance budget for each root, plus one separate slot for live demand; playback is not counted. `source_readers_root_overrides` maps canonical `library_id/UPPERCASE_HEX_UTF8_ROOT_PATH` IDs to 1–16 or null (restore default). Numeric overrides name configured roots; null can clear a removed root. `storage_domain_source_readers` maps domain IDs to optional aggregate limits (1–16 or null); unset is unlimited, so merely mapping roots to one NAS does not serialize them. Lowering a limit saves without stopping existing readers; new admissions wait. `GET /api/v1/analysis/summary` reports `source_capacity` with `per_root`, `roots` (root ID, library/name/path, effective readers, override flag, occupancy and waiting-to-apply), informational `nodes` occupancy, and optional `domains` caps. `source_io_holders` identifies each lease/key, node, priority and live demand; `counts_against` is `root`, `domain`, `unrooted` or `none`. Current-root projection keeps existing readers and playback visible after root edits while retaining admitted physical scopes until they close.
 
@@ -1154,16 +1162,71 @@ away.
 A copy or encoded output preparation is different: Stop **cancels** the job
 running on the node that answers the request. It does not reach a preparation
 running on a peer, and the next play of that title may queue it again.
+`POST /api/v1/activity/producer/stop` with `{node_id}` does the same on the
+named node, so a peer's pass is stopped where it runs.
+`POST /api/v1/activity/producer/skip` abandons only the current title (an
+encode ends at once and its job is cancelled) and the pass continues.
 
 The admin view of `/api/v1/activity/detail` carries `retained_output`: one row
 per rolling output this node is collecting, holding or releasing (`nonce`,
 `file_id`, `title`, `bytes`, `state` — `collecting`, `retained`,
 `releasing` — and `attached`), plus `retained_output_node`. The list
-is this node's only; it is not part of the peer Activity snapshot.
+is this node's only; each peer's own list is under `nodes` (see "Activity
+controls").
 `DELETE /api/v1/activity/retained/{nonce}` abandons a collecting artifact or
 releases a retained one: `200 {"ok": true}` on success (the collector deletes
 it on its next tick), `400` for a nonce that is not a UUID, `404` for one this
 node does not hold, `409` while a session is reading the published artifact.
+
+### Activity controls
+
+Every control names the node that runs the work; the page takes the node
+from the row. A control for another node is carried there over the signed
+`/_internal/v1/activity-control` exchange and runs that node's own local
+stop, so the answer (status, `code`, `message`) is that node's. Errors are
+always `{code, message}`: `node_not_found` (404) for a node that is not a
+member, `node_unavailable` (503) when it cannot be reached or did not answer,
+`not_found` (404) when the work has already ended, `bad_request` (400) for a
+stop id of the wrong kind.
+
+Stream stop ids come from the detail response. Every `deliveries[]` row
+carries `stop_kind` and `stop_id`: `session` rows stop by their one-way
+`session_id`; `direct` rows (direct play and progressive remux) by a one-way
+`direct-<sha256>` or `remux-<sha256>` handle. A direct stop ends the bytes in
+flight (the body ends short of its length) and, when the client sent a
+playback id, answers the same player's further requests with
+`410 playback_stopped` for ten minutes (a play without one is keyed by its
+file, which a later play shares, so it is not refused); a remux stop
+kills its ffmpeg and ends the response. `live_tv[]` rows carry `stop_id`
+(`live-<sha256>` of the session capability, never the capability), stopped
+with `kind: "live"` on the row's `owner_node_id`. `kind: "shared"` takes a
+`source-s-…` or `receiver-s-…` stop id from `source_processed[]` /
+`receiver_processed[]`.
+
+For an admin the detail response also carries `local_node_id`,
+`leader_node_id` (the roster's current leader, for display; null when
+unclustered or unknown) and `nodes`: one object per node keyed by node id,
+the answering node and every peer whose snapshot carried it, each
+`{processes, retained_output, producing, offline, scans}` in the same row
+shapes as the top-level lists. A household member's response omits all
+three. `producing` (top level and per node) gains `node_id`. Peers bound
+these lists to 64 rows each and 64 KiB together.
+
+`GET /api/v1/activity` adds `{kind: "background_jobs", label: "N background
+jobs running"}` when the durable queue has running jobs anywhere in the
+cluster.
+
+`deliveries[]` rows carry `client` (the player's device from its User-Agent,
+one of `Apple TV`, `iPhone`, `iPad`, `Mac`, `Android TV`, `Android`, `Web`;
+absent when unknown). Direct and remux rows take it from each media request;
+HLS rows (VOD copy and transcode, and rolling sessions) take it from the
+session create's request, on the node that holds the session — a session
+another node runs for a peer's create, and one opened without a viewer
+request, have none. A peer's value outside the list is dropped. Live TV rows do
+not carry it. Direct and remux rows also carry `position_ms` with
+`position_age_ms` (the last progress beat's absolute position and how old it
+is; absent before a beat and once the beat is over 60 s old). HLS rows report
+position through their session instead.
 
 ---
 
@@ -4180,11 +4243,16 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | DELETE | `/api/v1/cluster/join-tokens/{fingerprint}` | admin | Revokes one unused join token by its eight-hex fingerprint; 404 once it is used, expired or unknown |
 | GET | `/api/v1/cluster/work/storage-domains` | admin | Library roots, applied `mappings`, latest `pending` revision/state, `waiting_on` (at most 32 rows) and distinct `waiting_total`; each domain's background source readers are a setting (`storage_domain_source_readers` on `/api/v1/settings`, default 1, plus one for live demand) and two library workers per provider |
 | PUT | `/api/v1/cluster/work/storage-domains` | admin | Array of `{library_id, root_path, domain_id}` saves the desired revision immediately, at most 256 roots / 64 KiB. Empty IDs are omitted for the global fallback. Returns 200 with `saved`, `revision`, `applied`, latest `pending`, `waiting_on` and `waiting_total`; 400 for invalid input or a stale library root. Eligible nodes apply atomically when affected jobs and disturbed-domain readers no longer depend on the previous mapping. [Apply status](server/STORAGE-DOMAINS-DEFERRED-APPLY-STATUS.md) |
-| GET | `/api/v1/cluster/jobs` | admin | Optional `state`, `kind`, `node_id`, `limit` (1–100; default 100), and `cursor` query parameters; owner/destination filtering precedes pagination; at most 100 durable job summaries, bounded counts, next cursor and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
-| GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. `more_waiters` identifies truncation. Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
+| GET | `/api/v1/cluster/jobs` | admin | Optional `state` (a stored state, or `active` = queued+running+cancelling, `blocked`, `finished` = succeeded+failed+cancelled, `all`), `kind`, `group` (`library`, `analysis`, `dv`, `prep`, `subtitles`, `housekeeping`), `node_id`, `q` (substring of title, library or id), `by` (`requested_by`), `limit` (1–100; default 100) and `cursor` (the previous `next_cursor`). Queued, active and blocked lists are in claim order (administrator front, due, priority, age) with a 1-based `position` on queued rows; other lists are newest first. `total` counts every matching row. Each row adds `group`, `requested_by` (`playback`, `manual`, `schedule`, `discovery` or the stored consumer kind), `item_id`, `front`, and `blocked` with `reason`, `refused_by` and `suggested_node` when it cannot start. Bounded counts and up to 64 recent repair plans; payloads, paths and ownership tokens omitted |
+| GET | `/api/v1/cluster/jobs/overview` | admin | `{observed_at_ms, paused_all, groups:[{id, running, queued, blocked, failed_24h, paused, completed_window, pace_window_ms, pace_per_min, eta_ms, last_finished_ms}], churn:{window_ms, retries, yields, lost_leases}, causes:[{group, code, count, nodes, retryable, last_ms}], running, running_total, blocked, blocked_total, finished:[{group, kind, count, succeeded, failed, last_ms, node_id, nodes, title?, took_ms?}], oldest_queued_ms:{all, <group>}, overdue_manual}`. Pace: a group's attempts that succeeded in the last 15 minutes, per minute; `eta_ms` is the queued count at that pace (`null` at zero pace). Churn: attempts finished in the last 5 minutes as `retry`, `yielded` or `lease_expired`. Causes: failed jobs updated in the last 24 hours by group and last error code. `running` and `blocked` hold at most 50 list rows; `blocked` also holds queued jobs pinned to a node in maintenance or a learner that is not serving (`reason`, `refused_by`, `suggested_node`). `nodes` is `{<node_id>: {running, queued_pinned}}`, counts not rows: running jobs by owner and queued jobs pinned or targeted to the node. `finished` groups terminal attempts of the last 30 minutes by kind. |
+| GET | `/api/v1/cluster/jobs/{id}` | admin | Durable summary, latest 16 attempts and first 100 interests. Each attempt carries `outcome` (`succeeded`, `failed`, `cancelled`; `yielded`: requeued uncharged; `retry`: requeued and charged; `lease_expired`: its owner stopped renewing) and `error_code`, the failure or yield reason (for a yield, why the node gave the job back, such as `node_local_refusal`, `source_changed`, `foreground_preempted` or `library_turn_limit`). `more_waiters` identifies truncation. Add `?explain=true` to sample the first blocking store claim predicate on the serving node. An empty block with `evaluated=true` means these predicates passed. Placement, physical capability and turn arbitration are checked separately. |
 | POST | `/api/v1/cluster/jobs/{id}/prioritize` | admin | Idempotently raises a queued Dolby Vision title-scan or F+ refit job ahead of ordinary maintenance. The original job, interests, retry timing and resource admission still apply. Returns `{id, prioritized}` on success, 404 for other work and 409 when the job cannot be prioritized |
 | POST | `/api/v1/cluster/jobs/{id}/cancel` | admin | Idempotent cooperative cancellation; running children retain reservations until joined or expired |
-| POST | `/api/v1/cluster/jobs/{id}/retry` | admin | JSON `request_id` UUID identifies one deliberate retry; failed/cancelled core work creates a fresh admin interest or fragment analysis generation. Preserve the UUID across transport retries; active work returns conflict |
+| POST | `/api/v1/cluster/jobs/{id}/retry` | admin | JSON `request_id` UUID identifies one deliberate retry; failed/cancelled core work creates a fresh admin interest or fragment analysis generation. Optional `node_id` (a member that takes that kind of work) pins the job the retry creates to that node; a retry that joins existing work pins nothing, and a replay of the same `request_id` returns its original job without pinning again. A refusal names its cause (source changed, queue full, quota). Preserve the UUID across transport retries; active work returns conflict |
+| POST | `/api/v1/cluster/jobs/{id}/front` | admin | Empty body. Moves any queued job to the front of every node's claim order, so the next eligible node to take work of its kind claims it. Returns `{id, front}`; 409 with a plain message when the job is not queued |
+| POST | `/api/v1/cluster/jobs/{id}/run-on` | admin | JSON `{node_id}` (a committed member). A queued job is pinned so only that node claims it (`{id, outcome: "pinned", node_id}`); `{"node_id": null}` clears a queued job's pin (`{id, outcome: "unpinned"}`). A failed or cancelled one is retried pinned there: the retry response, with `node_id` only when the retry created a job now pinned there (an `existing` outcome joined queued work and pinned nothing). 409 with a plain message when the node is not a member, is in maintenance, is a learner that is not serving or cannot run that kind, the job's payload names its own node, or the job is running or succeeded |
+| POST | `/api/v1/cluster/jobs/pause` | admin | JSON `{group, paused}`; `group` is a job group or `null` for all background work. Replicated: claims of a paused group stop on every node (the analysis lane follows `analysis`); running work finishes. Playback and recordings never pause. Returns `{group, paused}` |
+| POST | `/api/v1/cluster/jobs/retry-cause` | admin | JSON `{group, code, node_id?}`: retries every failed job of that overview cause (last 24 hours) whose kind takes a retry, at most 500, optionally pinned to a member. Pages newest first by `(updated_at_ms, id)` and leaves out failed jobs an administrator retry is already replacing. Returns `{retried, existing, skipped, note}`: `existing` counts retries that joined queued work |
 | GET | `/api/v1/cluster/nodes` | admin | Live roster, capacity, protocol range, per-node readiness |
 | GET | `/api/v1/cluster/status` | admin (cache-only ok) | The aggregate: roster + own snapshot + cached peer observations |
 | GET | `/api/v1/cluster/features` | admin | Every cluster feature per node: setting, `state` (`cannot_admit`, `working`, `idle`, `refusing_some`, `falling_back`, `off`, `not_applicable`, `not_reporting`), counters since start and over the last hour, last success/refusal and up to 32 recent refusals; plus each node's `admission {can_admit, unknown_dimensions}`. Fans out to peers through `/internal/v1/cluster/features/local` (2 s); a peer that does not answer is `reachable: false` with no cells. Shape: [CLUSTER-FEATURE-VISIBILITY.md](cluster/CLUSTER-FEATURE-VISIBILITY.md) |
@@ -4193,6 +4261,7 @@ Every route is admin unless the row says otherwise. `/cluster/status` and
 | POST/DELETE | `/api/v1/cluster/nodes/{node_id}/restart-preparation` | admin | Fences and unfences new mutable media work on **this** process |
 | POST | `/api/v1/cluster/nodes/{node_id}/promote` | admin | Promotes a ready learner to voter |
 | POST/DELETE | `/api/v1/cluster/nodes/{node_id}/maintenance` | admin | Enters and clears the durable maintenance fence on **this** process |
+| POST | `/api/v1/cluster/nodes/{node_id}/intake` | admin | Body `{accepting}`. `false` enters maintenance, `true` leaves it, on the named node: this node runs it itself; another node is asked over the signed `/_internal/v1/activity-intake` exchange and prepares its own fence. Returns that node's roster; refusals keep their code (`maintenance_preflight_unsafe`, `maintenance_resume_unsafe`, …) and sentence. `node_not_found` for a non-member |
 | POST | `/api/v1/cluster/election` | admin | Forces a leadership change |
 | GET | `/api/v1/cluster/ingress` | bearer | Up to 8 reachable peer **origins** to retry a media capability against |
 | GET | `/api/v1/cluster/media` | admin | Media-pool placement diagnostics |
@@ -4582,6 +4651,8 @@ streaming, and refuses a response signed for the wrong node or nonce.
 |---|---|---|---|
 | GET | `/_internal/v1/activity-snapshot` | — (signed exact member read) | Bounded node-local delivery and Source processed-work snapshot. Includes committed learners. The response is signed by the owner; an older node without this exact exchange appears as an unavailable Activity peer during the coordinated upgrade |
 | POST | `/_internal/v1/activity-source-processed-stop` | 256 B (signed exact member request) | Stops one exact Source processed operation or retained B processed successor on the named member and waits for its owner settlement or confirmed Source End. Body binds `node_id` and one-way `stop_id`; signed empty 204 means settled, 404 absent, 503 unresolved. No household credential crosses this route |
+| POST | `/_internal/v1/activity-control` | 1 KiB (signed exact member request) | Runs one admin Activity control on the named member: `{node_id, control: {action: stop_stream|stop_process|release_retained|stop_offline|skip_producer|stop_producer, …}}`. Answers a signed 200 carrying `{status, code, message, body}` so the ingress relays the member's own outcome. No household credential crosses this route |
+| POST | `/_internal/v1/activity-intake` | 1 KiB (signed exact member request) | `{node_id, accepting}`: the named member enters or leaves maintenance itself. Same signed answer shape as `activity-control` |
 | POST | `/_internal/v1/activity-starts` | — (signed exact request) | This node's own page of start-attempt rows for the fleet `activity/starts` read; response is signed by the node |
 | GET | `/_internal/v1/clock` | — (empty exact request) | Signed `{node_id, received_unix_ms, sent_unix_ms}` for four-timestamp clock observation. Any exact committed member, including a learner; unchanged 30 s auth window. The prober captures the exact signed request timestamp and bounded-body receipt before verifying the response; 1 KiB response budget and 2 s peer deadline. The route itself only measures; since 2026-10-04 (#793) the observations it supplies feed the cluster clock guard, which refuses takeover, the expired-session scan, membership changes and readiness only while the Developer switch `cluster.clock_guard_enforced` is on (default off; see OPERATIONS.md). |
 | GET | `/api/v1/internal/cluster/operations-status` | — | This node's own operations status, for the aggregate |

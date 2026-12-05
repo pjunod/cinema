@@ -3508,13 +3508,25 @@ pub async fn direct(
             return Err(error);
         }
     };
+    // An administrator's Activity Stop ends this player and refuses the
+    // range requests its retry logic sends after it (`DirectPlays::stop`).
+    let player = crate::delivery::Key::new(user.id, id, q.stream.as_deref());
+    if method == Method::GET && !state.direct_plays.admits(&player) {
+        return Err(playback_stopped_error());
+    }
     let served = serve_authorized_file_range(&state, user.id, &file, &headers, &method).await;
+    let mut body_stop = None;
     match &served {
         // Bytes are going out: this is the moment playback is real. Every
         // request in the storm reports, and the registry collapses them — the
         // repetition is what keeps a live viewer listed, since a direct play
         // has no session to end and a closed tab announces nothing.
         Ok(response) if method == Method::GET && response.status().is_success() => {
+            body_stop = state.direct_plays.body_stop(&player);
+            if body_stop.is_none() {
+                // Stopped while this range was being opened.
+                return Err(playback_stopped_error());
+            }
             crate::playstart::note_request_started(
                 &state,
                 user.id,
@@ -3523,6 +3535,7 @@ pub async fn direct(
                 crate::delivery::Method::Direct,
                 q.stream.as_deref(),
                 crate::playstart::request_client_build(&headers),
+                crate::delivery::client_label(&headers),
             )
         }
         // HEAD and rejected ranges carry no media and are not playback.
@@ -3535,10 +3548,41 @@ pub async fn direct(
         }
     }
     if method == Method::GET {
-        served.map(count_direct_play_bytes)
+        served
+            .map(count_direct_play_bytes)
+            .map(|response| match body_stop {
+                Some(stop) => end_body_on_stop(response, stop),
+                None => response,
+            })
     } else {
         served
     }
+}
+
+/// The refusal a stopped player's next request receives. 410: this playback
+/// is gone, and a client must not retry its way back into it.
+pub(crate) fn playback_stopped_error() -> ApiError {
+    ApiError::typed(
+        StatusCode::GONE,
+        "playback_stopped",
+        "An administrator stopped this playback.",
+    )
+}
+
+/// End a media body when an administrator stops its player. The body stops
+/// short of its `Content-Length`, so the connection is closed as incomplete
+/// and the player sees its stream end rather than a quiet pause.
+pub(crate) fn end_body_on_stop(
+    response: Response,
+    stop: std::sync::Arc<tokio_util::sync::CancellationToken>,
+) -> Response {
+    use futures_util::StreamExt;
+    response.map(|body| {
+        Body::from_stream(
+            body.into_data_stream()
+                .take_until(Box::pin(async move { stop.cancelled().await })),
+        )
+    })
 }
 
 /// Credit a direct play's body to `plurx_delivered_bytes_total
@@ -3773,7 +3817,15 @@ pub async fn stream_mp4(
 ) -> Result<Response, ApiError> {
     let (user_id, start_attempts) = (auth.0.id, std::sync::Arc::clone(&state.start_attempts));
     let client_build = crate::playstart::request_client_build(&headers);
-    let served = serve_stream_mp4(auth, State(state), AxPath(id), query, client_build).await;
+    let client = crate::delivery::client_label(&headers);
+    let served = serve_stream_mp4(
+        auth,
+        State(state),
+        AxPath(id),
+        query,
+        (client_build, client),
+    )
+    .await;
     // A start request the server refused (C-08 M5 row 4).
     if let Err(error) = &served {
         start_attempts.refused(
@@ -3792,7 +3844,7 @@ async fn serve_stream_mp4(
     State(state): State<AppState>,
     AxPath(id): AxPath<i64>,
     Query(q): Query<StreamQuery>,
-    client_build: String,
+    (client_build, client): (String, Option<&'static str>),
 ) -> Result<Response, ApiError> {
     let mut file = load_file(&state, id).await?;
     file.audio_offset_ms = if file.audio_streams.is_empty() {
@@ -3888,6 +3940,7 @@ async fn serve_stream_mp4(
         crate::delivery::Method::Remux,
         q.stream.as_deref(),
         client_build,
+        client,
     );
     let readrate = readrate_setting(&state).await;
     // A remux copies the video untouched, so the wire and the source read both
@@ -3915,12 +3968,19 @@ async fn serve_stream_mp4(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("srv-{}", uuid::Uuid::new_v4()));
-    let tracked =
-        Some(
-            state
-                .streams
-                .register(&sid, user.id, &user.username, id, file.item_id, readrate),
-        );
+    // A seek or retry of a stream an administrator stopped re-opens under the
+    // same id; it must not quietly resume (`Streams::stop`).
+    if !state.streams.admits(&sid, user.id) {
+        return Err(playback_stopped_error());
+    }
+    let tracked = Some(state.streams.register(
+        &sid,
+        user.id,
+        (&user.username, client),
+        id,
+        file.item_id,
+        readrate,
+    ));
     #[cfg(windows)]
     let source = crate::fragment_index_cluster::open_source_fence(&file, None)
         .await
@@ -4510,6 +4570,12 @@ struct RemuxSpec<'a> {
     protection: std::sync::Arc<ProtectedOriginalWork>,
 }
 
+/// Why a progressive remux ended when an administrator stopped it from
+/// Activity (`progressive::Streams::stop`). The owner ends it exactly as it
+/// ends a stream whose serving authority is gone: ffmpeg is killed and the
+/// body finishes, so the player sees its stream end.
+const REMUX_ADMIN_STOP: &str = "stopped by an administrator; progressive remux ended";
+
 /// Cancels the independent child owner when the HTTP body is dropped. The
 /// owner, not body polling, holds and reaps ffmpeg; an idle TCP consumer can
 /// therefore never prevent quorum-loss teardown from running.
@@ -4563,6 +4629,7 @@ fn spawn_remux_process_owner(
         serving,
         admitted_generation,
         registry_guard,
+        tokio_util::sync::CancellationToken::new(),
         None,
         #[cfg(target_os = "linux")]
         None,
@@ -4640,6 +4707,7 @@ fn spawn_remux_process_owner_with_source(
     mut serving: tokio::sync::watch::Receiver<crate::serving_fence::ServingState>,
     admitted_generation: u64,
     registry_guard: Option<crate::progressive::StreamGuard>,
+    admin_stop: tokio_util::sync::CancellationToken,
     source_custody: Option<crate::source_input::SourceInput>,
     #[cfg(target_os = "linux")] protection: Option<RemuxProtection>,
 ) -> (
@@ -4679,6 +4747,7 @@ fn spawn_remux_process_owner_with_source(
                 let outcome = tokio::select! {
                     outcome = grace.resolve_loss(&mut serving) => outcome,
                     () = owner_cancel.cancelled() => break None,
+                    () = admin_stop.cancelled() => break Some(REMUX_ADMIN_STOP),
                 };
                 match outcome {
                     crate::serving_fence::LossOutcome::Recovered {
@@ -4715,6 +4784,7 @@ fn spawn_remux_process_owner_with_source(
                     drop(registry_guard.take());
                 }
                 () = owner_cancel.cancelled() => break None,
+                () = admin_stop.cancelled() => break Some(REMUX_ADMIN_STOP),
                 changed = serving.changed() => {
                     if changed.is_err() {
                         break Some("serving fence closed; progressive remux ended");
@@ -4723,12 +4793,17 @@ fn spawn_remux_process_owner_with_source(
             }
         };
         if let Some(reason) = fenced_out {
-            tracing::warn!(
-                grace_ms =
-                    u64::try_from(crate::serving_fence::SERVING_FENCE_SESSION_GRACE.as_millis())
-                        .unwrap_or(u64::MAX),
-                "{reason}"
-            );
+            if reason == REMUX_ADMIN_STOP {
+                tracing::info!("{reason}");
+            } else {
+                tracing::warn!(
+                    grace_ms = u64::try_from(
+                        crate::serving_fence::SERVING_FENCE_SESSION_GRACE.as_millis()
+                    )
+                    .unwrap_or(u64::MAX),
+                    "{reason}"
+                );
+            }
             owner_fenced.cancel();
         }
         if !exited {
@@ -5204,12 +5279,18 @@ async fn remux(spec: RemuxSpec<'_>) -> Result<Response, ApiError> {
     // serving authority during the origin probe is resolved by the same grace
     // as one during playback rather than refusing the start outright.
     let owner_guard = guard.clone();
+    let admin_stop = tracked_stream
+        .as_ref()
+        .map_or_else(tokio_util::sync::CancellationToken::new, |stream| {
+            stream.stop.clone()
+        });
     let (process_guard, fenced, _process_owner) = spawn_remux_process_owner_with_source(
         child,
         child_job,
         serving.clone(),
         admitted_generation,
         owner_guard,
+        admin_stop,
         source_custody,
         #[cfg(target_os = "linux")]
         Some(RemuxProtection {

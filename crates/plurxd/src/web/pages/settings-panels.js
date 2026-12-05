@@ -17,7 +17,7 @@ const DEVELOPER_MOVED={"cinema-sharing-settings":"sharing","jellyfin-compatibili
   "enable-dolby-vision-processing":"playback","enable-display-target-hdr10":"playback","enable-output-preparation":"playback",
   "enable-vod-reorder":"playback","enable-auto-quality":"playback","enable-display-auto":"playback","enable-content-encoding":"playback",
   "enable-sdr-codecs":"playback","enable-indexing-while-serving":"analysis","enable-applied-view":"cluster","create-plan":"playback",
-  "settings-https":"system","settings-source-launch":"system"};
+  "settings-https":"system"};
 // Every section is a route: #/settings/<section>. The bare #/settings (and
 // the older #/admin) land on the last section this browser visited, so the
 // address bar names the section and the back button walks between them.
@@ -104,7 +104,7 @@ function renderSettings(){
   if(!manifest.required.every(key=>SETTINGS_LOADED.has(key))) return;
   const keep=SETTINGS_PENDING_KEEP&&SETTINGS_PENDING_KEEP.tab===tab?SETTINGS_PENDING_KEEP:captureSettingsMounts(tab);
   SETTINGS_PENDING_KEEP=null;
-  document.getElementById("main").innerHTML=`<div class="setlayout"><nav class="settabs" aria-label="Settings sections">${settingsTabsHtml(tab)}</nav><div class="adminwrap${tab==="cluster"?" clusterwrap":""}" id="setbody">${settingsPanel(tab,d)}</div></div>`;
+  document.getElementById("main").innerHTML=`<div class="setlayout"><nav class="settabs" aria-label="Settings sections">${settingsTabsHtml(tab)}</nav><div class="adminwrap${tab==="cluster"?" clusterwrap":tab==="maintenance"?" maintwrap":""}" id="setbody">${settingsPanel(tab,d)}</div></div>`;
   restoreSettingsMounts(keep);
   revealSettingsAnchor(tab);
   if(tab==="remotes")cinemaRemoteLoadManagement();
@@ -117,9 +117,9 @@ function settingsPanel(tab,d){
   if(tab==="subtitles")    return aiSubtitleSettingsPanel(d.subtitlePreferences,d.aiSubtitles);
   if(tab==="livetv")       return liveTvPanel(d.settings,d.developerReadiness);
   if(tab==="analysis")     return analysisSettingsPanel(d.settings,d.analysis,d.developerReadiness);
-  if(tab==="maintenance")  return maintenancePanel(d.settings,d.dvConversions,d.developerReadiness);
+  if(tab==="maintenance")  return maintenancePanel(d.settings,d.dvConversions,d.developerReadiness,d.maintenance);
   if(tab==="users")        return usersPanel(d.users,d.settings);
-  if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https),sourceLaunchMount(d.sourceLaunch));
+  if(tab==="system")       return systemPanel(d.sys,httpsSettingsMount(d.https));
   if(tab==="cluster")      return clusterPanel(d);
   if(tab==="sharing")      return sharingManagementPanel(d);
   if(tab==="remotes")      return remotesPanel(d.settings,d.developerReadiness);
@@ -196,112 +196,333 @@ const RETRY_EVERY=[[0,"Never"],[360,"6 hours"],[720,"12 hours"],[1440,"Daily"],[
 // poster is visible on every screen the item appears on.
 const ART_EVERY=[[0,"Never"],[30,"30 minutes"],[60,"Hourly"],[360,"6 hours"],[1440,"Daily"]];
 const CLEAN_EVERY=[[0,"Never"],[60,"Hourly"],[360,"6 hours"],[1440,"Daily"]];
-function maintenancePanel(settings,dv,readiness){
-  if(!ME||!ME.is_admin||!settings) return '';
-  const jobs=setCard(`${cardHead("Scheduled jobs","All off by default except missing-artwork retries. Each one leaves no trace a normal scan would notice, which is why it needs a timer of its own.")}
-    ${togSelect("job-probe","Retry unreadable files","Re-probe anything scanned without codec or duration — the fix (permissions, a remounted share) is invisible to a scan.",RETRY_EVERY,settings.probe_retry_mins,"Re-run ffprobe on files whose media details were never read")}
-    ${togSelect("job-art","Retry missing artwork","Re-fetch posters a provider matched but never delivered, so a blank card does not stay blank until someone refreshes the library by hand.",ART_EVERY,settings.artwork_retry_mins,"Re-fetch posters for items a provider matched but that never got an image")}
-    ${togSelect("job-clean","Clean transcode cache","Delete working directories a crash or a host reboot left behind, which no live session will ever claim.",CLEAN_EVERY,settings.transcode_cleanup_mins,"Delete leftover transcode working directories no session owns")}
-    ${togRow("job-boot","Scan every library at startup","About 30 seconds after the server starts — a server switched off while files landed doesn't notice them until its next scheduled run.",settings.scan_on_startup)}
-    ${setCardFoot("saveMaintenance")}`);
-  return `${setHead("Maintenance","Background work this node does on its own: what is scheduled, what it costs, and where to turn it off.")}
-    <div class="setgrid2">${jobs}${precachePanel(settings)}${subtitleStorePanel(settings)}${subtitleStoredSourcesCard(settings,readiness)}${dvDiskPanel(settings,dv)}${windowsServerCard(settings,readiness)}${telemetryPanel(settings)}</div>`;
-}
 const PRODUCE_EVERY=[[0,"Never"],[360,"6 hours"],[720,"12 hours"],[1440,"Daily"]];
 const CACHE_SIZES=[0,10,25,50,100,250,500,1000];
-function precachePanel(settings){
-  const used=settings.cache_used_bytes||0;
-  const state = settings.cache_max_gb
-    ? `${fmtBytes(used)} of ${settings.cache_max_gb} GB used`
-    : `off${used?` — ${fmtBytes(used)} still stored, cleared on the next sweep`:""}`;
-  return setCard(`${cardHead("Playback cache","One disk budget for playback renditions, pre-transcodes, subtitles and temporary playback output. Old unused files are evicted first; active playback stays protected.",`<span class="pill${settings.cache_max_gb?" ok":""}">${esc(state)}</span>`)}
-    <div class="setfields">
-      <div><label for="cache-produce">Look for work</label>${everySelect("cache-produce",PRODUCE_EVERY,settings.cache_produce_mins,"How often to check what's worth encoding ahead of time")}</div>
-      <div><label for="cache-gb">Disk budget</label><select id="cache-gb" class="every" title="Total disk space all playback caches may occupy before unused files are evicted">
-          ${CACHE_SIZES.map(n=>`<option value="${n}"${Number(settings.cache_max_gb)===n?' selected':''}>${n?n+" GB":"Off"}</option>`).join("")}
-        </select></div>
-    </div>
-    <div class="hint"><b>It shares the encoder with live playback and always loses:</b> the moment anyone presses play it stops and hands the hardware over, picking up later from where it stopped. Only sources nothing plays natively are worth it (4K, HDR, HEVC); an ordinary 1080p file is skipped. A budget of <b>Off</b> stops new cache writes and clears unused cached files. Active files stay protected until released. What it is doing right now is on Activity.</div>
-    ${setCardFoot("savePrecache")}`);
+// ---- Settings › Maintenance ------------------------------------------------
+// A plain settings list (docs/mockups/maintenance-redesign.html): one row is
+// one setting — its name, one sentence, its control, and what it last did.
+// A change saves when it is made; there is no Save button. The only things
+// that open are the two readiness check tables, and they open in place to the
+// checks alone. Readiness is advice: no result changes a switch.
+//
+// The markup is a function of the loaded data and MAINT_UI, so any repaint
+// draws the same open tables and the same save feedback.
+const MAINT_UI={open:new Set(),feedback:{},pending:{},runError:{},pollAt:0};
+const MAINT_POLL_MS=2000;
+// Each saved field: its control, how to read it, and its row.
+const MAINT_FIELDS={
+  probe_retry_mins:{id:"job-probe",num:true},
+  artwork_retry_mins:{id:"job-art",num:true},
+  transcode_cleanup_mins:{id:"job-clean",num:true},
+  scan_on_startup:{id:"job-boot"},
+  cache_max_gb:{id:"cache-gb",num:true},
+  cache_produce_mins:{id:"cache-produce",num:true},
+  subtitle_stored_sources:{id:"subsrc"},
+  telemetry_retain_days:{id:"telemetry-retain",num:true},
+  dv_disk_keep_original:{id:"dv-keep-original"},
+  dv_disk_convert_parallel:{id:"dv-parallel",num:true},
+  dolby_vision_convert:{id:"dvwin"},
+};
+const TELEMETRY_DAYS=[[0,"Off"],[7,"7 days"],[14,"14 days"],[30,"30 days"],[60,"60 days"],[90,"90 days"]];
+const MAINT_CHECKS={
+  subsrc:{item:"subtitle_stored_sources",note:"Advisory. No result changes the switch.",rows:[
+    ["stored_source_producer","Something fills the store"],
+    ["stored_source_self_test","Startup self-test"],
+    ["stored_source_local_cache","Cache is on a local disk"],
+    ["stored_source_free_space","Cache has room"],
+    ["stored_source_lookups","Lookups use the store"]]},
+  win:{item:"windows_server",note:"Advisory. No result changes the switch; a failed hardware check means the software encoder is used.",rows:[
+    ["native_runtime","Windows runtime"],
+    ["ffmpeg_runtime","FFmpeg"],
+    ["nvenc","NVIDIA NVENC"],
+    ["qsv","Intel Quick Sync"]]},
+};
+function maintAgo(ts){
+  const s=Math.max(0,Math.floor(Date.now()/1000)-Number(ts||0));
+  if(s<90) return "just now";
+  if(s<5400) return `${Math.round(s/60)} min ago`;
+  if(s<172800) return `${Math.round(s/3600)} h ago`;
+  return `${Math.round(s/86400)} d ago`;
 }
-// Stored subtitle tracks: the subtitle-source store's footprint on this node,
-// and what its producer — the fragment-index pass keeping each PGS track it
-// reads — is doing now. Background work on real disks says here what it is,
-// why it chose the work, what it costs, whether it can run, and where to turn
-// it off. Read-only: the switch is the next card, beside its readiness rows,
-// and the link lands on it.
-function subtitleStorePanel(settings){
-  const SUBSRC_SWITCH_LINK=`<a href="#/settings/maintenance/subsrccard">Keep and read stored PGS tracks</a>`;
-  const d=settings.subtitle_store||{};
-  const on=settings.subtitle_stored_sources!==false;
-  const gate=d.gate||{open:true};
-  const concern=on&&gate.open===false;
-  const fp=d.footprint;
-  const plural=(n,word)=>`${n} ${word}${n===1?"":"s"}`;
-  const size=fp?`${fmtBytes(fp.bytes)||"0 B"} · ${plural(fp.directories,"file")}`:"not measured yet";
-  const pill=!on?`<span class="pill">off</span>`
-    :concern?`<span class="pill warn">readiness concern</span>`
-    :`<span class="pill ok">${esc(size)}</span>`;
-  const why=concern?`<div class="setwarn">⚠ <b>Review stored-track readiness:</b> ${esc(gate.reason||"a requirement is not met")}. The observations are advisory on ${SUBSRC_SWITCH_LINK}.</div>`:"";
-  const ago=d.footprint_age_ms!=null?` (measured ${fmtDur(d.footprint_age_ms)||"just now"}${d.footprint_age_ms>=1000?" ago":""})`:"";
-  const measured=fp
-    ? `<p class="hint">On this node the store holds <b>${esc(size)}</b>${esc(ago)}, within the shared ${fmtBytes(d.cap_bytes)||"—"} playback budget; unused files compete with the other playback caches for eviction.</p>`
-    : Number(settings.vod_index_mins)===0
-      ? `<p class="hint">The store's size on this node is not measured: background analysis is paused (Settings → Analysis), and the sweep that measures the store runs with each analysis pass. Stored tracks share the ${fmtBytes(d.cap_bytes)||"—"} playback budget.</p>`
-      : `<p class="hint">The store's size on this node is not measured yet: the next background analysis pass's sweep measures it. Stored tracks share the ${fmtBytes(d.cap_bytes)||"—"} playback budget.</p>`;
-  const riding=d.riding||[];
-  const rideTitle=r=>{
-    const name=esc(r.title||`File ${r.file_id}`);
-    return r.item_id?`<a href="#/item/${esc(r.item_id)}">${name}</a>`:name;
-  };
-  const rides=riding.length
-    ? `<ul class="subsrc-rides">${riding.map(r=>`<li><b>${rideTitle(r)}</b>: keeping ${plural(r.tracks,"PGS track")}, ${fmtBytes(r.bytes_written)||"0 B"} written so far · running ${fmtDur(r.running_ms)||"just now"}</li>`).join("")}</ul>`
-    : `<p class="hint">No index pass on this node is keeping PGS tracks right now.</p>`;
-  const since=`Since this process started: ${plural(d.tracks_attempted||0,"track")} attempted — ${d.kept||0} kept, ${d.empty||0} with no cues, ${d.malformed||0} malformed, ${d.transient||0} to retry — and ${fmtBytes(d.bytes_written)||"0 B"} written${d.files_not_riding?`; ${plural(d.files_not_riding,"file")} indexed without it after a riding pass failed`:""}${d.discarded_switch_off?`; ${d.discarded_switch_off} riding pass${d.discarded_switch_off===1?"":"es"} finished after it was turned off and kept nothing`:""}.`;
-  return setCard(`${cardHead("Stored subtitle tracks","While a file is indexed on this node, the index pass also keeps each PGS subtitle track it reads, so a burned or overlaid PGS subtitle never has to read the whole file again.",pill)}
-    ${why}
-    <div class="hint"><b>Why this work:</b> the index pass already reads every packet of the file, so keeping the subtitle packets costs a few megabytes of disk per film and no extra read.</div>
-    ${measured}
-    ${rides}
-    <p class="hint">${esc(since)}</p>
-    <div class="hint"><b>To turn it off:</b> ${SUBSRC_SWITCH_LINK}. Off takes effect at once: playback stops reading stored tracks, a pass already running finishes its index but publishes none of the tracks it kept, and later passes keep none. What is already stored stays on disk until the size cap or the sweep removes it.</div>`,{id:"subsrcstore"});
+function maintPlural(n,word){ return `${n} ${word}${Number(n)===1?"":"s"}`; }
+// What a finished run found, in the row's words.
+function maintRunFound(run){
+  const r=run.result||{};
+  if(r.kind==="probe_retry") return r.attempted?`${r.repaired} of ${maintPlural(r.attempted,"file")} fixed`:"nothing to retry";
+  if(r.kind==="artwork_retry") return r.repaired?`${maintPlural(r.repaired,"poster")} fetched`:"nothing fetched";
+  if(r.kind==="transcode_cleanup") return r.coalesced?"another sweep was already running":r.bytes_freed>0?`${fmtBytes(r.bytes_freed)} freed`:r.removed?`${maintPlural(r.removed,"folder")} removed`:"nothing to remove";
+  if(r.kind==="scan_on_startup") return r.libraries?`${r.libraries} ${r.libraries===1?"library":"libraries"} scanned`:"no libraries to scan";
+  if(r.kind==="cache_produce") return r.enqueued?`${maintPlural(r.enqueued,"title")} queued`:"nothing new to queue";
+  return "finished";
 }
-function telemetryPanel(settings){
-  return setCard(`${cardHead("Playback telemetry","Bounded, node-local playback measurements behind the Playback (7 days) card on System.")}
-    <div class="setfields"><div><label for="telemetry-retain">Retain events</label>
-        <select id="telemetry-retain" class="every" title="How long node-local playback measurements are kept">
-          ${[[0,"Off"],[7,"7 days"],[14,"14 days"],[30,"30 days"],[60,"60 days"],[90,"90 days"]].map(([n,label])=>`<option value="${n}"${Number(settings.telemetry_retain_days)===n?' selected':''}>${label}</option>`).join("")}
-        </select></div></div>
-    <div class="hint">Off keeps the existing client log lines but writes and prunes no telemetry rows.</div>
-    ${setCardFoot("saveTelemetry")}`);
+// The Status cell for a timed job: what its last run did, or that it is off.
+// `self` is this node's id: a cluster-wide job's last run may be another
+// node's, and the page is headed "Settings for <this node>".
+function maintRunStatus(run,on,self){
+  const where=run&&self&&run.node_id&&run.node_id!==self?" · on another node":"";
+  if(run&&run.finished_at==null) return `<span class="mt-running">Running · started ${esc(maintAgo(run.started_at))}${where}</span>`;
+  if(run&&run.error) return `${esc(maintAgo(run.finished_at))} · <span class="bad">failed: ${esc(run.error)}</span>${where}`;
+  const last=run?`${esc(maintAgo(run.finished_at))} · ${esc(maintRunFound(run))}${where}`:"";
+  if(!on) return `<span class="muted">Off</span>${last?` · last ran ${last}`:""}`;
+  return last||`<span class="muted">Not run yet</span>`;
 }
-async function saveTelemetry(btn){
-  btn.disabled=true;
+// A refused Run now stays on its row until the next Run now of that job.
+function maintJobStatus(job,run,on,self){
+  const refused=MAINT_UI.runError[job];
+  const status=maintRunStatus(run,on,self);
+  return refused?`<span class="bad">${esc(refused)}</span> · ${status}`:status;
+}
+function maintRuns(){ return (SETTINGS_DATA.maintenance&&SETTINGS_DATA.maintenance.runs)||{}; }
+function maintRunActive(runs){ return Object.values(runs||{}).some(run=>run&&run.finished_at==null); }
+function maintRunButton(job){
+  const run=maintRuns()[job], running=run&&run.finished_at==null;
+  return `<button class="ghost sm" data-mrun-button="${job}" onclick="runMaintenanceJob('${job}',this)"${running?" disabled":""}>${running?"Running…":"Run now"}</button>`;
+}
+function maintSelect(field,options,value,label){
+  const id=MAINT_FIELDS[field].id;
+  return `<select id="${id}" class="every" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${field in MAINT_UI.pending?" disabled":""}>${
+    options.map(([v,text])=>`<option value="${v}"${Number(value)===v?" selected":""}>${esc(text)}</option>`).join("")}</select>`;
+}
+function maintSwitch(field,on,label){
+  const id=MAINT_FIELDS[field].id;
+  return `<label class="mt-tgl" for="${id}"><input type="checkbox" id="${id}" aria-label="${esc(label)}" data-field="${field}" onchange="saveMaintenanceSetting(this)"${on?" checked":""}${field in MAINT_UI.pending?" disabled":""}><i></i><span>${on?"On":"Off"}</span></label>`;
+}
+// The save feedback under a control: "Saved" for a moment, or why it failed.
+function maintFeedback(field){
+  const f=MAINT_UI.feedback[field];
+  if(!f) return `<div class="mt-save" data-mfeedback="${field}" role="status"></div>`;
+  return `<div class="mt-save${f.ok?" ok":" bad"}" data-mfeedback="${field}" role="${f.ok?"status":"alert"}">${esc(f.text)}</div>`;
+}
+function maintGroup(title,right){
+  return `<tr class="mt-grp"><td colspan="4"><b>${esc(title)}</b>${right?`<span class="mt-grpright">${right}</span>`:""}</td></tr>`;
+}
+function maintRow(o){
+  return `<tr class="mt-row"${o.id?` id="${o.id}"`:""}><td><div class="mt-t">${esc(o.name)}</div><div class="mt-d">${esc(o.what)}</div></td>
+    <td class="mt-ctl">${o.control}${o.field?maintFeedback(o.field):""}</td><td class="mt-stat"${o.statusId?` id="${o.statusId}"`:""}${o.run?` data-mrun="${o.run}"`:""}>${o.status||""}</td><td class="mt-act">${o.action||""}</td></tr>`;
+}
+// One check's result, in the rendering's two words for the common answers.
+function maintCheckResult(found,readiness){
+  if(readiness&&readiness.unavailable) return `<span class="mt-st warn"><span class="dot warn"></span>Unavailable</span>`;
+  if(!found) return readiness?`<span class="mt-st warn"><span class="dot warn"></span>Not reported</span>`:`<span class="mt-st"><span class="dot"></span>Checking…</span>`;
+  if(found.status==="met") return `<span class="mt-st"><span class="dot good"></span>Met</span>`;
+  if(found.status==="unmet") return `<span class="mt-st warn"><span class="dot warn"></span>Review</span>`;
+  return `<span class="mt-st"><span class="dot"></span>${esc(DEV_READINESS_LABEL[found.status]||"Unknown")}</span>`;
+}
+function maintCheckSummary(key,readiness){
+  const spec=MAINT_CHECKS[key];
+  if(!readiness) return "Checks…";
+  if(readiness.unavailable) return `<span class="warn">Checks unavailable</span>`;
+  const met=spec.rows.filter(([id])=>(devReadinessRow(readiness,spec.item,id)||{}).status==="met").length;
+  const text=`${met} of ${maintPlural(spec.rows.length,"check")} met`;
+  return met===spec.rows.length?esc(text):`<span class="warn">${esc(text)}</span>`;
+}
+function maintChecksLink(key,readiness){
+  const open=MAINT_UI.open.has(key);
+  return `<button class="mt-lnk" type="button" data-mchecks="${key}" aria-expanded="${open}" aria-controls="mt-checks-${key}" onclick="toggleMaintenanceChecks('${key}')">${maintCheckSummary(key,readiness)}</button>`;
+}
+function maintChecksTable(key,readiness){
+  const spec=MAINT_CHECKS[key];
+  const rows=spec.rows.map(([id,title])=>{
+    const found=devReadinessRow(readiness,spec.item,id);
+    const measured=readiness&&readiness.unavailable?`The reading failed: ${readiness.unavailable}`:found?found.evidence:readiness?"This server did not report on this check.":"";
+    return `<tr><td>${esc(title)}</td><td>${maintCheckResult(found,readiness)}</td><td>${esc(measured)}</td></tr>`;
+  }).join("");
+  return `<div class="mt-box"><div class="mt-boxhead"><b>Checks</b><span>${esc(spec.note)}</span></div>
+    <table class="mt-checks"><colgroup><col style="width:30%"><col style="width:12%"><col style="width:58%"></colgroup>
+    <thead><tr><th>Check</th><th>Result</th><th>What was measured</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function maintChecksDrawer(key,readiness){
+  return `<tr class="mt-drawer" id="mt-checks-${key}"${MAINT_UI.open.has(key)?"":" hidden"}><td colspan="4">${maintChecksTable(key,readiness)}</td></tr>`;
+}
+function toggleMaintenanceChecks(key){
+  if(MAINT_UI.open.has(key)) MAINT_UI.open.delete(key); else MAINT_UI.open.add(key);
+  const open=MAINT_UI.open.has(key);
+  const drawer=document.getElementById(`mt-checks-${key}`);
+  if(drawer) drawer.hidden=!open;
+  document.querySelectorAll(`[data-mchecks="${key}"]`).forEach(link=>link.setAttribute("aria-expanded",String(open)));
+}
+// The readiness document arrives after the page paints; fill the summaries
+// and the tables without touching a control.
+function patchMaintenanceChecks(readiness){
+  for(const key of Object.keys(MAINT_CHECKS)){
+    document.querySelectorAll(`[data-mchecks="${key}"]`).forEach(link=>{ link.innerHTML=maintCheckSummary(key,readiness); });
+    const drawer=document.getElementById(`mt-checks-${key}`);
+    if(drawer) drawer.firstElementChild.innerHTML=maintChecksTable(key,readiness);
+  }
+}
+// Recovery guards, as one status line. The server supplies the counts and the
+// bounded list from one Store snapshot; the line still trusts the larger of
+// the two, so a projection regression can never hide a concrete record.
+function dvRecoveryGuardsHtml(dv){
+  const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
+  const active=Number(summary.active||0);
+  const pending=Number(summary.intent||0)+Number(summary.guard_removed||0);
+  const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
+  const orphaned=Math.max(0,Number(summary.orphaned||0),orphans.length);
+  const detail=`${active} active · ${pending} transitions pending · ${Number(summary.intent||0)} recording · ${Number(summary.guard_removed||0)} awaiting scratch cleanup · ${Number(summary.scratch_removed||0)} ready for ledger retirement`;
+  const parts=[`${maintPlural(active,"recovery guard")} active`];
+  if(pending) parts.push(`${maintPlural(pending,"transition")} pending`);
+  return `<span title="${esc(detail)}">${esc(parts.join(" · "))} · ${orphaned?`<span class="warn">${orphaned} orphaned</span>`:"none orphaned"}</span>`;
+}
+// Orphaned records list under the conversion row, and only when there are any.
+function dvOrphanRowsHtml(dv){
+  const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
+  const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
+  const orphaned=Math.max(0,Number(summary.orphaned||0),orphans.length);
+  if(!orphaned) return "";
+  const rows=orphans.map(guard=>`<tr><td>${esc(guard.state||"unknown")}</td><td><code>${esc(guard.source_path||"unknown")}</code></td><td><code>${esc(guard.recovery_path||"unknown")}</code></td><td><code>${esc(guard.guard_id||"unknown")}</code></td></tr>`).join("");
+  const missing=orphans.length?"":`<div class="mt-boxnote bad">${orphaned} orphaned, but this bounded snapshot returned no records.</div>`;
+  const truncated=guards.orphans_truncated?`<div class="mt-boxnote">Showing ${orphans.length} of ${orphaned} orphaned records.</div>`:"";
+  return `<tr class="mt-drawer" id="dv-orphans"><td colspan="4"><div class="mt-box"><div class="mt-boxhead"><b>Orphaned recovery records</b><span>Leave these paths alone: the recovery worker verifies and retires each one.</span></div>
+    ${rows?`<table class="mt-checks"><colgroup><col style="width:16%"><col style="width:32%"><col style="width:32%"><col style="width:20%"></colgroup><thead><tr><th>State</th><th>Former source</th><th>Recovery path</th><th>Guard</th></tr></thead><tbody>${rows}</tbody></table>`:""}${missing}${truncated}</div></td></tr>`;
+}
+// Called on the settings tick with a fresh /dv-conversions snapshot.
+function paintMaintenanceDv(snapshot){
+  const guards=document.getElementById("dv-recovery-guards");
+  if(guards) guards.innerHTML=dvRecoveryGuardsHtml(snapshot);
+  const old=document.getElementById("dv-orphans"), html=dvOrphanRowsHtml(snapshot);
+  if(old) old.outerHTML=html||"";
+  else if(html){
+    const row=document.getElementById("dv-parallel-row");
+    if(row) row.insertAdjacentHTML("afterend",html);
+  }
+}
+function maintCacheLine(settings){
+  const used=Number(settings.cache_used_bytes||0), max=Number(settings.cache_max_gb||0);
+  if(!max) return `<span class="mt-cache">Off${used?` · ${esc(fmtBytes(used))} still stored, cleared on the next sweep`:""}</span>`;
+  const pct=Math.min(100,Math.round(used/(max*1024*1024*1024)*1000)/10);
+  return `<span class="mt-cache"><span class="mt-bar" role="img" aria-label="${pct}% of the budget used"><i style="width:${pct}%"></i></span>${esc(`${fmtBytes(used)||"0 B"} of ${max} GB used`)}</span>`;
+}
+function maintStoreSize(settings){
+  const fp=(settings.subtitle_store||{}).footprint;
+  return fp?`${fmtBytes(fp.bytes)||"0 B"} · ${maintPlural(fp.directories,"file")}`:"Size not measured yet";
+}
+function maintDvTools(dv){
+  const c=dv&&dv.capabilities;
+  if(!c) return "";
+  return c.available?`<span class="good">Conversion tools available</span>`
+    :`<span class="bad">Conversion tools unavailable: ${esc(c.reason||"dovi_tool or mkvmerge is unavailable")}</span>`;
+}
+function maintenanceBody(saved,dv,readiness,info){
+  // A change still being saved shows as made (and its control stays
+  // disabled) when another row's save repaints the list.
+  const settings={...saved,...MAINT_UI.pending};
+  const runs=(info&&info.runs)||{}, self=info&&info.node_id;
+  const windows=!!(info&&info.platform==="windows");
+  const subsrcOn=settings.subtitle_stored_sources!==false;
+  const rows=[
+    maintGroup("Scheduled jobs"),
+    maintRow({name:"Retry unreadable files",what:"Re-probe files that were scanned without codec or duration.",field:"probe_retry_mins",
+      control:maintSelect("probe_retry_mins",RETRY_EVERY,settings.probe_retry_mins,"Retry unreadable files"),
+      run:"probe_retry",status:maintJobStatus("probe_retry",runs.probe_retry,Number(settings.probe_retry_mins)>0,self),action:maintRunButton("probe_retry")}),
+    maintRow({name:"Retry missing artwork",what:"Re-fetch posters a provider matched but never delivered.",field:"artwork_retry_mins",
+      control:maintSelect("artwork_retry_mins",ART_EVERY,settings.artwork_retry_mins,"Retry missing artwork"),
+      run:"artwork_retry",status:maintJobStatus("artwork_retry",runs.artwork_retry,Number(settings.artwork_retry_mins)>0,self),action:maintRunButton("artwork_retry")}),
+    maintRow({name:"Clean transcode cache",what:"Delete working folders a crash or reboot left behind.",field:"transcode_cleanup_mins",
+      control:maintSelect("transcode_cleanup_mins",CLEAN_EVERY,settings.transcode_cleanup_mins,"Clean transcode cache"),
+      run:"transcode_cleanup",status:maintJobStatus("transcode_cleanup",runs.transcode_cleanup,Number(settings.transcode_cleanup_mins)>0,self),action:maintRunButton("transcode_cleanup")}),
+    maintRow({name:"Scan libraries at startup",what:"Runs about 30 seconds after the server starts.",field:"scan_on_startup",
+      control:maintSwitch("scan_on_startup",!!settings.scan_on_startup,"Scan libraries at startup"),
+      run:"scan_on_startup",status:maintJobStatus("scan_on_startup",runs.scan_on_startup,!!settings.scan_on_startup,self)}),
+    maintGroup("Playback cache",maintCacheLine(settings)),
+    maintRow({name:"Disk budget",what:"Shared by renditions, pre-transcodes, subtitles and temporary output.",field:"cache_max_gb",
+      control:maintSelect("cache_max_gb",CACHE_SIZES.map(n=>[n,n?`${n} GB`:"Off"]),settings.cache_max_gb,"Playback cache disk budget"),
+      status:Number(settings.cache_max_gb)?"Oldest unused files are removed first":"Nothing new is cached"}),
+    maintRow({name:"Prepare titles ahead of time",what:"Encodes 4K, HDR and HEVC titles early. Yields when someone presses play.",field:"cache_produce_mins",
+      control:maintSelect("cache_produce_mins",PRODUCE_EVERY,settings.cache_produce_mins,"Prepare titles ahead of time"),
+      run:"cache_produce",status:maintJobStatus("cache_produce",runs.cache_produce,Number(settings.cache_produce_mins)>0,self),
+      action:`<button class="ghost sm" type="button" onclick="location.hash='#/activity'">Activity →</button>`}),
+    maintRow({id:"subsrccard",name:"Keep PGS subtitle tracks",what:"Saved while a file is indexed, so subtitles never read the whole file again.",field:"subtitle_stored_sources",
+      control:maintSwitch("subtitle_stored_sources",subsrcOn,"Keep PGS subtitle tracks"),
+      statusId:"subsrcstore",status:`${esc(maintStoreSize(settings))} · ${maintChecksLink("subsrc",readiness)}`}),
+    maintChecksDrawer("subsrc",readiness),
+    maintRow({name:"Keep playback measurements",what:"Feeds the Playback summary on System. Stored on this node only.",field:"telemetry_retain_days",
+      control:maintSelect("telemetry_retain_days",TELEMETRY_DAYS,settings.telemetry_retain_days,"Keep playback measurements")}),
+    maintGroup("Dolby Vision conversion",maintDvTools(dv)),
+    maintRow({name:"Keep the Profile 7 original",what:"Left beside the converted file as .p7.orig.",field:"dv_disk_keep_original",
+      control:maintSwitch("dv_disk_keep_original",!!settings.dv_disk_keep_original,"Keep the Profile 7 original")}),
+    maintRow({id:"dv-parallel-row",name:"Files converted at once",what:"On this node. A file is never converted by two nodes.",field:"dv_disk_convert_parallel",
+      control:maintSelect("dv_disk_convert_parallel",[1,2,3,4,5,6,7,8].map(n=>[n,String(n)]),settings.dv_disk_convert_parallel||1,"Files converted at once"),
+      statusId:"dv-recovery-guards",status:dvRecoveryGuardsHtml(dv),action:`<button class="ghost sm" type="button" onclick="location.hash='#/settings/libraries'">Libraries →</button>`}),
+    dvOrphanRowsHtml(dv),
+  ];
+  if(windows) rows.push(
+    maintRow({name:"Allow permanent conversion on Windows",what:"Converts Profile 7 files to a verified Profile 8.1 replacement.",field:"dolby_vision_convert",
+      control:maintSwitch("dolby_vision_convert",!!settings.dolby_vision_convert,"Allow permanent conversion on Windows"),
+      status:maintChecksLink("win",readiness)}),
+    maintChecksDrawer("win",readiness));
+  return `<section class="mt-list"><table class="mt"><colgroup><col style="width:42%"><col style="width:17%"><col style="width:29%"><col style="width:12%"></colgroup>
+    <thead><tr><th>Setting</th><th>Set to</th><th>Status</th><th class="mt-act">Run now</th></tr></thead><tbody>${rows.join("")}</tbody></table></section>`;
+}
+function maintenancePanel(settings,dv,readiness,info){
+  if(!ME||!ME.is_admin||!settings) return '';
+  const node=info&&(info.hostname||info.node_id);
+  return `${setHead("Maintenance","Background work this server does on its own. Changes save as you make them.",node?`<span class="mt-node">Settings for <b>${esc(node)}</b> (this node)</span>`:"")}
+    <div id="maintenance-list">${maintenanceBody(settings,dv,readiness,info)}</div>`;
+}
+// Repaint the list in place; the open tables and save feedback live in
+// MAINT_UI, so they come back as they were, and focus returns to its control.
+function repaintMaintenance(){
+  const mount=document.getElementById("maintenance-list");
+  if(!mount||!SETTINGS_DATA.settings) return;
+  const focused=document.activeElement&&mount.contains(document.activeElement)?document.activeElement.id:null;
+  mount.innerHTML=maintenanceBody(SETTINGS_DATA.settings,SETTINGS_DATA.dvConversions,SETTINGS_DATA.developerReadiness||DEVELOPER_READINESS,SETTINGS_DATA.maintenance);
+  if(focused){ const el=document.getElementById(focused); if(el&&el.focus) el.focus(); }
+}
+// Save one setting the moment it changes. A refusal puts the control back to
+// the saved value and says why on the row.
+async function saveMaintenanceSetting(control){
+  const field=control.dataset.field, spec=MAINT_FIELDS[field];
+  if(!spec) return;
+  const value=control.type==="checkbox"?control.checked:spec.num?Number(control.value):control.value;
+  control.disabled=true;
+  MAINT_UI.pending[field]=value;
+  clearTimeout(MAINT_UI.feedback[field]&&MAINT_UI.feedback[field].timer);
   try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      telemetry_retain_days:Number(document.getElementById("telemetry-retain").value)}}));
-    toast("Playback telemetry saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save"); btn.disabled=false; }
+    const saved=await api("/settings",{method:"PUT",body:{[field]:value}});
+    // Take only this field from the answer: a save that finished earlier but
+    // answered later must not put another row's older value back.
+    cacheSettings({...SETTINGS_DATA.settings,[field]:saved[field]});
+    const snapshot=SETTINGS_DATA.dvConversions;
+    if(snapshot&&field==="dv_disk_keep_original") snapshot.keep_original=saved.dv_disk_keep_original;
+    if(snapshot&&field==="dv_disk_convert_parallel") snapshot.parallel=saved.dv_disk_convert_parallel;
+    const timer=setTimeout(()=>{ delete MAINT_UI.feedback[field]; const node=document.querySelector(`[data-mfeedback="${field}"]`); if(node){ node.textContent=""; node.className="mt-save"; } },2500);
+    MAINT_UI.feedback[field]={ok:true,text:"Saved",timer};
+  }catch(e){
+    MAINT_UI.feedback[field]={ok:false,text:`Not saved: ${e.message||"the server refused the change"}`};
+  }
+  delete MAINT_UI.pending[field];
+  control.disabled=false;
+  // Drawn from the saved settings, so a refused change is undone here too.
+  repaintMaintenance();
 }
-async function saveMaintenance(btn){
+async function runMaintenanceJob(job,btn){
   btn.disabled=true;
+  delete MAINT_UI.runError[job];
   try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      probe_retry_mins:Number(document.getElementById("job-probe").value),
-      artwork_retry_mins:Number(document.getElementById("job-art").value),
-      transcode_cleanup_mins:Number(document.getElementById("job-clean").value),
-      scan_on_startup:document.getElementById("job-boot").checked}}));
-    toast("Maintenance schedule saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save"); btn.disabled=false; }
+    const run=await api(`/maintenance/jobs/${job}/run`,{method:"POST"});
+    const info=SETTINGS_DATA.maintenance||(SETTINGS_DATA.maintenance={runs:{}});
+    info.runs=info.runs||{};
+    info.runs[job]=run;
+    MAINT_UI.pollAt=Date.now()+MAINT_POLL_MS;
+    repaintMaintenance();
+  }catch(e){
+    MAINT_UI.runError[job]=e.message||"Couldn't start it";
+    repaintMaintenance();
+  }
 }
-async function savePrecache(btn){
-  btn.disabled=true;
-  try{
-    cacheSettings(await api("/settings",{method:"PUT",body:{
-      cache_produce_mins:Number(document.getElementById("cache-produce").value),
-      cache_max_gb:Number(document.getElementById("cache-gb").value)}}));
-    toast("Pre-transcoding saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save"); btn.disabled=false; }
+// The settings tick: while any run is open, read the records again and
+// repaint the Status and Run now cells only.
+async function refreshMaintenanceRuns(){
+  MAINT_UI.pollAt=Date.now()+MAINT_POLL_MS;
+  const info=await api("/maintenance");
+  SETTINGS_DATA.maintenance=info; SETTINGS_LOADED.add("maintenance");
+  const settings=SETTINGS_DATA.settings||{};
+  const on={probe_retry:Number(settings.probe_retry_mins)>0,artwork_retry:Number(settings.artwork_retry_mins)>0,
+    transcode_cleanup:Number(settings.transcode_cleanup_mins)>0,scan_on_startup:!!settings.scan_on_startup,cache_produce:Number(settings.cache_produce_mins)>0};
+  document.querySelectorAll("[data-mrun]").forEach(cell=>{ const job=cell.dataset.mrun; cell.innerHTML=maintJobStatus(job,info.runs[job],on[job],info.node_id); });
+  document.querySelectorAll("[data-mrun-button]").forEach(button=>{ button.outerHTML=maintRunButton(button.dataset.mrunButton); });
+  return info;
 }
 function dvProgressText(progress){
   if(!progress) return "No eligible files found";
@@ -346,8 +567,7 @@ function paintDvConversionProgress(snapshot){
     const mount=document.getElementById(`dv-progress-${library.id}`);
     if(mount) mount.textContent=unavailable?`Unavailable: ${reason}`:dvProgressText(snapshot.progress_by_library&&snapshot.progress_by_library[String(library.id)]);
   }
-  const recovery=document.getElementById("dv-recovery-guards");
-  if(recovery) recovery.innerHTML=dvRecoveryGuardsHtml(snapshot);
+  paintMaintenanceDv(snapshot);
 }
 function noteDvLibraryQueueResult(id,result){
   const queued=Math.max(0,Number(result&&result.queued||0));
@@ -374,55 +594,6 @@ async function convertDvLibrary(id,btn){
     renderSettings();
   }catch(e){ toast(e.message||"Couldn't queue Dolby Vision conversion"); }
   finally{ btn.disabled=false; }
-}
-async function saveDvDiskSettings(btn){
-  btn.disabled=true;
-  try{
-    const saved=await api("/settings",{method:"PUT",body:{
-      dv_disk_keep_original:document.getElementById("dv-keep-original").checked,
-      dv_disk_convert_parallel:Number(document.getElementById("dv-parallel").value)}});
-    cacheSettings(saved);
-    const snapshot=SETTINGS_DATA.dvConversions;
-    if(snapshot){
-      snapshot.keep_original=saved.dv_disk_keep_original;
-      snapshot.parallel=saved.dv_disk_convert_parallel;
-    }
-    toast("Dolby Vision conversion settings saved"); setCardSaved(btn);
-  }catch(e){ toast(e.message||"Couldn't save Dolby Vision settings"); btn.disabled=false; }
-}
-function dvRecoveryGuardsHtml(dv){
-  const guards=dv&&dv.recovery_guards||{}, summary=guards.summary||{};
-  const pending=Number(summary.intent||0)+Number(summary.guard_removed||0);
-  const orphaned=Math.max(0,Number(summary.orphaned||0));
-  const orphans=Array.isArray(guards.orphans)?guards.orphans:[];
-  // The server supplies these from one Store snapshot. Keep the renderer
-  // fail-visible as well: a future projection regression must never hide a
-  // concrete recovery record merely because its count disagrees.
-  const visibleOrphaned=Math.max(orphaned,orphans.length);
-  const orphanRows=orphans.map(guard=>`<li><b>${esc(guard.state||"unknown")}</b> · former source <code>${esc(guard.source_path||"unknown")}</code><br>
-      <span class="muted">Recorded recovery path <code>${esc(guard.recovery_path||"unknown")}</code> · guard <code>${esc(guard.guard_id||"unknown")}</code></span></li>`).join("");
-  const orphanList=visibleOrphaned?`<details open><summary>Review orphaned recovery records (${visibleOrphaned})</summary>
-      <p class="hint">An orphan no longer belongs to a conversion row. Leave its recorded path alone while the recovery worker automatically verifies and retires it; deleting it manually can remove the last verified link.</p>
-      ${orphanRows?`<ul>${orphanRows}</ul>`:`<div class="problem">The orphan count is non-zero, but this bounded snapshot returned no records.</div>`}
-      ${guards.orphans_truncated?`<div class="muted">Showing ${orphans.length} of ${visibleOrphaned} orphaned records in this bounded snapshot.</div>`:""}</details>`
-    :`<div class="hint">No orphaned recovery records.</div>`;
-  return `<h3 class="section">Recovery guard lifecycle</h3>
-    <div aria-live="polite"><b>${Number(summary.active||0)}</b> active guards · <b>${pending}</b> transitions pending · ${Number(summary.intent||0)} recording · ${Number(summary.guard_removed||0)} awaiting scratch cleanup · ${Number(summary.scratch_removed||0)} ready for ledger retirement</div>
-    ${orphanList}`;
-}
-function dvDiskPanel(settings,dv){
-  const capabilities=dv&&dv.capabilities;
-  const reason=capabilities&&!capabilities.available?capabilities.reason:"";
-  const pill=capabilities?(capabilities.available?`<span class="pill ok">tools available</span>`:`<span class="pill bad">conversion unavailable</span>`):"";
-  return setCard(`${cardHead("Dolby Vision on disk","Profile 7 files are copied to a verified Profile 8.1 replacement before their public path changes. Each library's mode is set from its row in Libraries.",pill)}
-    ${reason?`<div class="setwarn">⚠ <b>Conversion unavailable.</b> ${esc(reason)}</div>`:""}
-    ${togRow("dv-keep-original","Keep the Profile 7 original as <code>.p7.orig</code>","Safest, and on by default.",settings&&settings.dv_disk_keep_original)}
-    <div class="setfields">
-      <label class="schedpair" for="dv-parallel">Parallel files on this node <select id="dv-parallel" class="every">${[1,2,3,4,5,6,7,8].map(n=>`<option value="${n}"${Number(settings&&settings.dv_disk_convert_parallel||1)===n?' selected':''}>${n}</option>`).join("")}</select></label>
-    </div>
-    <div class="hint">Each file is leased cluster-wide, while parallelism limits work on this node.</div>
-    <div id="dv-recovery-guards">${dvRecoveryGuardsHtml(dv)}</div>
-    <div class="setfoot"><button class="primary sm" disabled aria-label="Save Dolby Vision conversion settings" onclick="saveDvDiskSettings(this)">Save</button><span class="setstate">Saved</span></div>`);
 }
 function libRow(l,status,dv){
   const paths=(l.paths||[]).map(p=>`<span class="pathchip">${esc(p)}</span>`).join(" ")||'<span class="muted">—</span>';
@@ -1439,7 +1610,7 @@ function analysisSettingsPanel(settings,snapshot,readiness){
       </div>
       <div class="err" id="an-error"></div>
       ${setCardFoot("saveAnalysisSettings")}`);
-  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/analysis" style="text-decoration:none">Open analysis workspace</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{enabled:false},"settings")}</div>
+  return `${setHead("Analysis","Content analysis verifies each source and builds the fragment index VOD HLS plays from.",`<a class="ghost sm" href="#/activity/analysis" style="text-decoration:none">Analysis queue in Activity</a>`)}<div id="analysis-settings-summary">${analysisSummaryCard(snapshot||{enabled:false},"settings")}</div>
     ${card}${subtitleBackfillCard(settings,readiness)}
     <div class="card"><h2 class="section" style="margin-top:0">How a file becomes VOD HLS ready</h2>
       <div class="analysis-diag-grid"><b>1 · Verify</b><span>Read and hash the exact source without blocking playback.</span><b>2 · Index</b><span>Build a complete fragment timeline on an eligible media worker.</span><b>3 · Publish</b><span>Store the content-addressed artifact and mark the file VOD HLS ready.</span></div>
@@ -1500,62 +1671,7 @@ function searchSettingsCard(readiness){
     <button class="ghost" onclick="showSearchSettings()">Search settings</button>`);
 }
 
-function windowsServerCard(settings,readiness){
-  return setCard(`${cardHead("Windows server","Native runtime, media engine and measured hardware status.",`<span class="pill">advisory</span>`)}
-      ${togRow("dvwin","Enable permanent Dolby Vision conversion","Allows Profile 7 media to be converted to a verified Profile 8.1 replacement on Windows. This saved choice is authoritative; readiness below is advice only.",settings.dolby_vision_convert)}
-      <div class="hint">These readings never enable or disable a feature. A failed or absent hardware probe keeps the ordinary software encoder available.</div>
-      <details class="setdetails"><summary>Runtime and hardware readiness</summary><div class="setdetails-body">
-      ${devReq(readiness,"windows_server","native_runtime","Native Windows runtime","The Windows build requires x64 Windows 10 1809 or Server 2019+, NTFS/ReFS managed storage, Job Objects and the embedded long-path manifest.")}
-      ${devReq(readiness,"windows_server","ffmpeg_runtime","FFmpeg runtime","Point PLURX_FFMPEG and PLURX_FFPROBE at the packaged jellyfin-ffmpeg build. The exact binaries are measured at startup.")}
-      ${devReq(readiness,"windows_server","nvenc","NVIDIA NVENC","NVENC is admitted only when the installed driver and this FFmpeg pass the ordinary startup and forced-IDR probes.")}
-      ${devReq(readiness,"windows_server","qsv","Intel Quick Sync","Quick Sync is admitted only when D3D11 device initialization, encode and forced-IDR probes succeed on this node.")}
-      <p class="devcheck-note">Advisory only. Unmet hardware rows mean software fallback, not a hidden gate.</p>
-      </div></details>
-      <div class="err" id="winerr" role="alert"></div>${setCardFoot("saveWindowsCompatibility")}`);
-}
-
-// Stored PGS tracks (Maintenance) and subtitle backfill (Analysis) graduated
-// from Developer on 2026-10-10.
-// Stored PGS tracks.
-//
-// Both halves of the subtitle-source store, behind one switch: the
-// fragment-index pass keeps every PGS track it reads, and the overlay and the
-// burn path read a kept track instead of demuxing the whole source again. On
-// by default. Off stops the pass keeping tracks and makes both paths ignore
-// what is stored, which is how a wrong stored artifact is taken out of service
-// without a redeploy. The startup self-test and cache probes are advisory
-// readings for the operator; they never override the saved switch.
-function subtitleStoredSourcesCard(s,readiness){
-  const enabled=s.subtitle_stored_sources!==false;
-  const state=enabled
-    ? `<span class="pill" style="color:var(--good);border-color:var(--good)">enabled</span>`
-    : `<span class="pill">disabled</span>`;
-  return setCard(`${cardHead("Keep and read stored PGS tracks","Keep each PGS track while a file is indexed, and serve the PGS overlay and burned PGS subtitles from it instead of reading the whole source again.",state)}
-      ${togRow("subsrc",`Use stored PGS tracks`,`Applies immediately to the next index pass, new overlay preparations and burned sessions. This checkbox is authoritative: nothing below turns it on or off.`,enabled)}
-      <div class="hint">On by default. Off stops the index pass keeping tracks and makes both consumers ignore the store and read the source as they always have.</div>
-      <details class="setdetails"><summary>What it needs</summary><div class="setdetails-body">
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_producer","Something fills the store","The fragment-index pass keeps each PGS track as it reads the file, with the tracks attempted and their verdicts since this process started.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_self_test","The startup self-test passed","At startup the configured ffmpeg runs the index argv with the tee over a tiny synthetic file with one corrupted track. Review its result before relying on stored tracks.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_local_cache","The cache is on a local filesystem","A stage on NFS, SMB or FUSE could stall the demuxer shared with the index pass.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_free_space","The cache has room for the stage","Keep at least 1 GiB or 2% free, whichever is larger; stages share the index cache disk.")}
-      ${devReq(readiness,"subtitle_stored_sources","stored_source_lookups","Lookups answered from the store","How many overlay and burn lookups this process served from a stored track, answered as having no cues, or passed through to extraction.")}
-      <p class="devcheck-note">Advisory only: no result disables the switch or overrides your saved choice.</p>
-      </div></details>
-      <div class="err" id="subsrcerr" role="alert"></div>
-      ${setCardFoot("saveSubtitleStoredSources")}`,{id:"subsrccard"});
-}
-async function saveSubtitleStoredSources(btn){
-  const err=document.getElementById("subsrcerr"); err.textContent="";
-  if(btn) btn.disabled=true;
-  try{
-    const saved=await api("/settings",{method:"PUT",body:{
-      subtitle_stored_sources:(/** @type {HTMLInputElement} */ (document.getElementById("subsrc"))).checked}});
-    cacheSettings(saved);
-    toast("Stored subtitle track setting saved"); if(btn) setCardSaved(btn);
-    const card=document.getElementById("subsrccard");
-    if(card) card.outerHTML=subtitleStoredSourcesCard(saved,DEVELOPER_READINESS);
-  }catch(e){ err.textContent=e.message; if(btn) btn.disabled=false; }
-}
+// Subtitle backfill (Analysis) graduated from Developer on 2026-10-10.
 function subtitleBackfillCard(s,readiness){
   const enabled=!!s.subtitle_backfill;
   return setCard(`${cardHead("Backfill subtitle tracks","Use otherwise idle analysis capacity to prepare uncovered subtitle tracks.",`<span class="pill${enabled?" ok":""}">${enabled?"enabled":"off"}</span>`)}
