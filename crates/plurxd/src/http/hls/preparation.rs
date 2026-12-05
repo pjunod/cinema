@@ -2972,6 +2972,38 @@ pub(super) struct DeferredFelStage {
     pub(super) deadline: tokio::time::Instant,
 }
 
+pub(super) fn prepared_transport(
+    candidate: &crate::transcode::SessionRequest,
+    source: &plurx_core::domain::MediaFile,
+) -> Option<String> {
+    if candidate.transport.as_deref() != Some("hlsjs") {
+        return candidate.transport.clone();
+    }
+    // Safari can attach the offered HEVC rendition through native HLS even
+    // when the incumbent used hls.js. Its startup and retired-object promises
+    // must use the conservative transport until the loader is known.
+    let may_attach_native_hevc = match candidate.kind {
+        crate::transcode::SessionKind::Copy { .. } => {
+            source.video_codec.as_ref().is_some_and(|codec| {
+                ["hevc", "h265", "hevc10"]
+                    .iter()
+                    .any(|entry| codec.eq_ignore_ascii_case(entry))
+            })
+        }
+        crate::transcode::SessionKind::Transcode { .. } => {
+            candidate.hdr10
+                || candidate.candidate_context.as_ref().is_some_and(|context| {
+                    context.selected_candidate.grade == plurx_core::transcode::OutputGrade::Hdr10
+                })
+        }
+    };
+    if may_attach_native_hevc {
+        None
+    } else {
+        candidate.transport.clone()
+    }
+}
+
 impl DeferredFelStage {
     async fn adopt(
         &self,
@@ -3154,6 +3186,7 @@ pub(super) async fn stage_prepared_successor_with_delivery_as(
         previous_session_id: None,
         reopen_reason: None,
         control_sequence: None,
+        transport: prepared_transport(candidate, source),
         ..candidate.clone()
     };
     staged_request.prepare_vod_copy_layout();

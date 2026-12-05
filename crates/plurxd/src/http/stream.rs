@@ -4337,7 +4337,12 @@ async fn serve_bound_file_range(
                     plurx_core::store::background_jobs_resources::ForegroundSourcePolicy::Transfer,
                 );
                 let transfer = if let Some(request) = request {
-                    let version = owner.object_version().map_err(|_| {
+                    let version = owner.object_version().map_err(|error| {
+                        crate::transcode::local_direct::direct_refused(
+                            "object_version",
+                            &error.to_string(),
+                            crate::transcode::local_direct::LocalDirectFailure::Unavailable,
+                        );
                         ApiError::ServiceUnavailable("direct source identity unavailable".into())
                     })?;
                     Some(
@@ -4353,7 +4358,12 @@ async fn serve_bound_file_range(
                 } else {
                     None
                 };
-                let read = owner.begin_body().map_err(|_| {
+                let read = owner.begin_body().map_err(|error| {
+                    crate::transcode::local_direct::direct_refused(
+                        "begin_body",
+                        &error.to_string(),
+                        crate::transcode::local_direct::LocalDirectFailure::Unavailable,
+                    );
                     ApiError::ServiceUnavailable("direct source unavailable".into())
                 })?;
                 local_admitted_body(owner, read, guard, start, range_length, transfer)

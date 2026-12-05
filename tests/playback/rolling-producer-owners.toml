@@ -4917,7 +4917,7 @@ pattern = "\\.spawn(?:_blocking|_local)?\\s*\\("
 "crates/plurxd/src/vod/tests/chunk_02.rs" = 5
 "crates/plurxd/src/vod/tests/chunk_03.rs" = 11
 "crates/plurxd/src/vodencode_tests.rs" = 2
-"crates/plurxd/src/vodgen.rs" = 1
+"crates/plurxd/src/vodgen.rs" = 2
 # DV levels pass: the lane future is boxed and owned by LevelsTask; stop()
 # cancels and awaits it, reaping the child before the lane is released.
 # Promotion union: final count is measured after architectural conflict resolution.
@@ -7720,7 +7720,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/http/shared_source_playback.rs" = 8
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 1
-"crates/plurxd/src/http/stream/tests.rs" = 3
+"crates/plurxd/src/http/stream/tests.rs" = 5
 "crates/plurxd/src/http/tests.rs" = 9
 "crates/plurxd/src/live_tv.rs" = 2
 "crates/plurxd/src/live_tv/atsc_audio_tests.rs" = 3
@@ -7792,7 +7792,7 @@ pattern = "(?:[A-Za-z_]\\w*::)*Command::new\\s*\\("
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 4
 "crates/plurxd/src/vodencode_manager_tests.rs" = 13
 "crates/plurxd/src/vodencode_tests.rs" = 25
-"crates/plurxd/src/vodgen.rs" = 7
+"crates/plurxd/src/vodgen.rs" = 10
 # +2: `a_metadata_probe_killed_from_outside_is_an_interruption` runs two
 # `/bin/sh` children through `metadata_probe_output`, which owns, kills on
 # its deadline and reaps them.
@@ -7961,10 +7961,10 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/http/sharing_start_decode.rs" = 4
 "crates/plurxd/src/http/source_voter_fixture.rs" = 1
 "crates/plurxd/src/http/stream.rs" = 5
-"crates/plurxd/src/http/stream/tests.rs" = 6
+"crates/plurxd/src/http/stream/tests.rs" = 7
 "crates/plurxd/src/http/system.rs" = 1
 "crates/plurxd/src/http/system/tests.rs" = 2
-"crates/plurxd/src/http/tests.rs" = 98
+"crates/plurxd/src/http/tests.rs" = 97
 "crates/plurxd/src/http/tests/activity_routes.rs" = 3
 "crates/plurxd/src/http/tests/public_copy_wire.rs" = 2
 "crates/plurxd/src/http/trakt.rs" = 1
@@ -8064,7 +8064,7 @@ pattern = "\\.(?:spawn|output|status)\\s*\\("
 "crates/plurxd/src/vod/tests/retained_durable.rs" = 1
 "crates/plurxd/src/vodencode_manager_tests.rs" = 11
 "crates/plurxd/src/vodencode_tests.rs" = 28
-"crates/plurxd/src/vodgen.rs" = 2
+"crates/plurxd/src/vodgen.rs" = 3
 "crates/plurxd/src/watched.rs" = 1
 # DV levels pass: the bounded stream copy and its source-lifetime mediation,
 # both awaited inside read_levels.
@@ -8975,7 +8975,7 @@ pattern = "\\.(?:kill|start_kill|wait|try_wait|exec)\\s*\\("
 "crates/plurxd/src/vod/tests/copy_preparation.rs" = 1
 "crates/plurxd/src/vod/tests/finite_software.rs" = 3
 "crates/plurxd/src/vod/tests/source_lifetime.rs" = 2
-"crates/plurxd/src/vodgen.rs" = 1
+"crates/plurxd/src/vodgen.rs" = 2
 "crates/plurxd/src/waitpool.rs" = 31
 # DV levels pass: LevelsTask::stop cancels and awaits the owned read.
 # +3: the bounded chapter probe kills and reaps oversized output, and reaps
@@ -9625,7 +9625,7 @@ pattern = "kill_on_drop\\s*\\("
 "crates/plurxd/src/vod/tests/finite_software_restart.rs" = 2
 "crates/plurxd/src/vodencode_manager_tests.rs" = 5
 "crates/plurxd/src/vodencode_tests.rs" = 25
-"crates/plurxd/src/vodgen.rs" = 1
+"crates/plurxd/src/vodgen.rs" = 2
 # Promotion union: final count is measured after architectural conflict resolution.
 
 [[module_structures]]

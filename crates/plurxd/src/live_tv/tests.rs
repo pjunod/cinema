@@ -3796,13 +3796,15 @@ exec /bin/cat >/dev/null"#;
 
 #[test]
 fn only_a_stated_difference_in_size_or_channels_contradicts_a_plan() {
-    let planned = LiveSourceFacts {
+    let mut plan = test_encode_delivery(480);
+    plan.source = LiveSourceFacts {
         width: Some(720),
         height: Some(480),
         audio_channels: Some(2),
         field_order: Some("tt".into()),
         ..LiveSourceFacts::default()
     };
+    plan.audio_action = LiveTrackAction::Copy;
     let input = |width, height, channels, scan: Option<&str>| LiveTvSourceFormat {
         video_width: width,
         video_height: height,
@@ -3811,22 +3813,60 @@ fn only_a_stated_difference_in_size_or_channels_contradicts_a_plan() {
         audio_layout: None,
         observed_at: 0,
     };
-    assert!(!input_contradicts_plan(
-        &planned,
-        &input(Some(720), Some(480), Some(2), Some("interlaced"))
-    ));
-    assert!(!input_contradicts_plan(
-        &planned,
-        &input(None, None, None, Some("progressive"))
-    ));
-    assert!(input_contradicts_plan(
-        &planned,
-        &input(Some(1920), Some(1080), Some(2), None)
-    ));
-    assert!(input_contradicts_plan(
-        &planned,
-        &input(Some(720), Some(480), Some(6), None)
-    ));
+    assert_eq!(
+        input_contradiction(
+            &plan,
+            &input(Some(720), Some(480), Some(2), Some("interlaced"))
+        ),
+        None
+    );
+    assert_eq!(
+        input_contradiction(&plan, &input(None, None, None, Some("progressive"))),
+        None
+    );
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(1920), Some(1080), Some(2), None)),
+        Some(InputContradiction {
+            field: "video_width",
+            planned: 720,
+            observed: 1920
+        })
+    );
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(6), None)),
+        Some(InputContradiction {
+            field: "audio_channels",
+            planned: 2,
+            observed: 6
+        })
+    );
+    // An encoded track's count only sizes the output's ceiling. Stale facts
+    // that capped a stereo output below a 5.1 input would downmix it, so
+    // that direction still refuses the start.
+    plan.audio_action = LiveTrackAction::Encode;
+    plan.output.audio_channels = 2;
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(6), None)),
+        Some(InputContradiction {
+            field: "audio_channels",
+            planned: 2,
+            observed: 6
+        })
+    );
+    // Fewer channels than planned never matter on encode: the encode
+    // negotiates the real layout below the ceiling.
+    plan.source.audio_channels = Some(6);
+    plan.output.audio_channels = 6;
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(2), None)),
+        None
+    );
+    // Nor does a count above a ceiling the source did not set: here 5.1 is
+    // already the most the encode delivers.
+    assert_eq!(
+        input_contradiction(&plan, &input(Some(720), Some(480), Some(12), None)),
+        None
+    );
 }
 
 #[cfg(unix)]
@@ -4077,6 +4117,7 @@ async fn live_tv_real_video_only_source_cannot_publish_the_aac_profile() {
         Arc::new(AtomicI64::new(0)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(StdMutex::new(None)),
+        LiveInputAudio::Ordinal(0),
     ));
     let mut stdin = child.stdin.take().expect("stdin");
     stdin
@@ -4138,6 +4179,7 @@ async fn a_fast_source_change_exit_is_classified_after_the_owned_stderr_reader_s
             Arc::clone(&captured.source_format_expires_at),
             Arc::clone(&captured.source_format_changed),
             Arc::new(StdMutex::new(None)),
+            LiveInputAudio::Ordinal(0),
         )
         .await;
     });
@@ -4252,6 +4294,7 @@ async fn live_caption_stderr_fact_enriches_stream_failure_without_claiming_decod
                         Arc::new(AtomicI64::new(0)),
                         changed,
                         Arc::new(StdMutex::new(None)),
+                        LiveInputAudio::Ordinal(0),
                     )
                 );
             })
@@ -4318,6 +4361,7 @@ async fn live_caption_stderr_ignores_unrelated_errors_and_preserves_the_first_fa
                     Arc::new(AtomicI64::new(0)),
                     Arc::new(AtomicBool::new(false)),
                     Arc::new(StdMutex::new(None)),
+                    LiveInputAudio::Ordinal(0),
                 )
             );
         })
@@ -4348,6 +4392,7 @@ async fn live_tv_decoder_diagnostic_capture_is_bounded_and_specific() {
             Arc::new(AtomicI64::new(0)),
             Arc::new(AtomicBool::new(false)),
             Arc::new(StdMutex::new(None)),
+            LiveInputAudio::Ordinal(0),
         ));
         writer
             .write_all(&vec![b'x'; 32 * 1024])
@@ -4379,6 +4424,7 @@ async fn initial_stream_discovery_does_not_report_a_format_change() {
         Arc::new(AtomicI64::new(0)),
         Arc::clone(&changed),
         Arc::new(StdMutex::new(None)),
+        LiveInputAudio::Ordinal(0),
     ));
     writer
             .write_all(
@@ -4402,7 +4448,8 @@ Stream mapping:
 Output #0, hls, to 'index.m3u8':
   Stream #0:0: Video: h264, 3840x2160p
 "#;
-    let observed = parse_live_source_format(interlaced, 1_788_998_400).expect("input source facts");
+    let observed = parse_live_source_format(interlaced, 1_788_998_400, LiveInputAudio::Pid(0x34))
+        .expect("input source facts");
     assert_eq!(observed.video_width, Some(1920));
     assert_eq!(observed.video_height, Some(1080));
     assert_eq!(observed.scan.as_deref(), Some("interlaced"));
@@ -4416,7 +4463,7 @@ Input #0, mpegts, from 'pipe:0':
 Output #0, hls, to 'index.m3u8':
   Stream #0:0: Video: h264, 1280x720
 "#;
-    let observed = parse_live_source_format(ultra_hd, 1_788_998_401)
+    let observed = parse_live_source_format(ultra_hd, 1_788_998_401, LiveInputAudio::Ordinal(0))
         .expect("hardware-path input source facts");
     assert_eq!(observed.video_width, Some(3840));
     assert_eq!(observed.video_height, Some(2160));

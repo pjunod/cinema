@@ -1618,19 +1618,31 @@ assert.equal(context.ACT_TIMER, null);
     def test_docker_build_pins_and_verifies_disk_conversion_tools(self):
         media = read("Dockerfile.media-runtime")
         dockerfile = read("Dockerfile")
-        self.assertIn("ARG DOVI_TOOL_VERSION=2.3.3", media)
         self.assertIn("ARG MKVTOOLNIX_VERSION=74.0.0-1", media)
         self.assertIn('"mkvtoolnix=${MKVTOOLNIX_VERSION}"', media)
-        self.assertIn(
-            "dovi_sha=5dae82cb2becd3b9fd726127f936a8d32635e60746d16238fdfded12aa05988c",
-            media,
-        )
-        self.assertIn(
-            "dovi_sha=daf538c275f4e702219ce8eb61db28382193ac9d0126e1ef4185a88303af4485",
-            media,
-        )
-        self.assertIn('sha256sum -c -', media)
-        self.assertIn('dovi_tool --version | grep -F "${DOVI_TOOL_VERSION}"', media)
+        # dovi_tool is built from the pinned source with plurx's patched
+        # parser, never downloaded: an upstream release drops the RPU
+        # extension levels its parser has no type for.
+        self.assertNotIn("releases/download/${DOVI_TOOL_VERSION}", media)
+        self.assertNotIn("DOVI_TOOL_VERSION", media)
+        dovi_stage = media.split(" AS dovi-tool-build\n", 1)[1].split("\nFROM ", 1)[0]
+        for assertion in (
+            "COPY vendor/dolby_vision vendor/dolby_vision/",
+            "COPY vendor/bitvec_helpers vendor/bitvec_helpers/",
+            "prepare-dovi-source.sh /build-inputs/sources /build-inputs/vendor",
+            "cargo build --locked --release",
+            "--bin dovi_tool",
+            # Linked against glibc only: the runtime has no freetype or
+            # fontconfig of its own, and the builder's would hide that.
+            "FREETYPE2_NO_PKG_CONFIG=1",
+            "ldd /opt/dovi-tool/dovi_tool",
+            "bitvec_helpers-LICENSE",
+            "COPY crates/plurx-core/tests/fixtures/dv-synthetic/ /build-inputs/dv-synthetic/",
+            "sh /build-inputs/controls/test_dovi_tool_unknown_levels.sh",
+        ):
+            with self.subTest(dovi_tool_build=assertion):
+                self.assertIn(assertion, dovi_stage)
+        self.assertIn("dovi_tool --version | grep -qx 'dovi_tool 2\\.3\\.3'", media)
         self.assertIn('mkvmerge --version | grep -F "mkvmerge v74.0.0"', media)
         self.assertIn("PLURX_DOVI_TOOL=/usr/local/bin/dovi_tool", dockerfile)
         self.assertIn("PLURX_MKVMERGE=/usr/bin/mkvmerge", dockerfile)
@@ -1662,9 +1674,8 @@ assert.equal(context.ACT_TIMER, null);
         self.assertLess(runtime_image, binary_copy)
         runtime_assets_stage = media.split(runtime_assets_marker, 1)[1].split("\nFROM ", 1)[0]
         for assertion in (
-            "dovi_sha=daf538c275f4e702219ce8eb61db28382193ac9d0126e1ef4185a88303af4485",
-            "sha256sum -c -",
-            'dovi_tool --version | grep -F "${DOVI_TOOL_VERSION}"',
+            "COPY --from=dovi-tool-build /opt/dovi-tool/dovi_tool /usr/local/bin/dovi_tool",
+            "dovi_tool --version | grep -qx 'dovi_tool 2\\.3\\.3'",
             'mkvmerge --version | grep -F "mkvmerge v74.0.0"',
             "/usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -bsfs",
             "/usr/lib/jellyfin-ffmpeg/ffmpeg -hide_banner -h filter=tonemapx",

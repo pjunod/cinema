@@ -13,8 +13,9 @@
 //! [`crate::transcode::TranscodeManager::prepare_processed_upgrade`]. A
 //! verified first window is staged as an M6 prepared successor
 //! ([`super::preparation::stage_prepared_successor_as`]) and the control
-//! exchange offers it like any other. Every refusal leaves the ordinary
-//! session exactly as it was: nothing here touches it.
+//! exchange offers it like any other. Compatible rolling split sessions can
+//! splice their picture at the verified transition and keep the audio.
+//! Every refusal leaves the ordinary session playing.
 //!
 //! Cancellation: a release of the session ([`cancel_for_session`]), a newer
 //! session for the playback ([`cancel_for_playback`], from
@@ -39,6 +40,23 @@ const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 /// Bounds the registry against a node that starts many sessions no client
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_picture_splice_admitted(
+    presentation: crate::transcode::Presentation,
+    transport: Option<&str>,
+    caps: Option<&plurx_core::playback::DeviceCaps>,
+) -> bool {
+    presentation == crate::transcode::Presentation::Vod
+        && transport == Some("mpv")
+        && caps.is_some_and(|caps| {
+            caps.plays_split_av()
+                && caps
+                    .hls_hevc_sample_entries
+                    .as_ref()
+                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+        })
+}
 
 /// The signed START body for a worker that advertises owner-side upgrades.
 /// The extra context is dispatch-only and never becomes a durable route recipe.
@@ -1290,13 +1308,33 @@ where
         .native_split_owns_fel(&intent.session_id)
         .await;
     #[cfg(target_os = "linux")]
-    let hdr10_pictures_only = android_vod
+    let linux_player = platform == Some(crate::playback_control::ClientPlatform::Linux);
+    #[cfg(target_os = "linux")]
+    let linux_vod = linux_player
+        && linux_picture_splice_admitted(
+            intent.request.presentation,
+            intent.request.transport.as_deref(),
+            intent
+                .request
+                .processed_upgrade_ask()
+                .as_ref()
+                .and_then(|ask| ask.canonical_caps.as_ref()),
+        );
+    #[cfg(target_os = "linux")]
+    let hdr10_pictures_only = (android_vod || linux_vod)
         && state
             .transcode
             .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
             .await;
     #[cfg(not(target_os = "linux"))]
     let hdr10_pictures_only = false;
+    #[cfg(target_os = "linux")]
+    if linux_player && !native_split && !hdr10_pictures_only {
+        // The native Linux client plays with one mpv. Keep the already
+        // presented stream unless its compatible split video can be spliced.
+        run.skipped("the Linux player has no compatible rolling HDR10 picture split");
+        return "not_applicable";
+    }
     #[cfg(target_os = "linux")]
     if hdr10_pictures_only
         && !state
@@ -1856,6 +1894,7 @@ async fn stage_remote_fel_after_capacity_refusal(
     request.control_sequence = None;
     request.quality_catalog = None;
     request.candidate_context = None;
+    request.transport = super::preparation::prepared_transport(&request, source);
     let catalog = crate::media_sessions::CandidateCatalogContext {
         caps: query.caps.clone(),
         candidate: requested.clone(),
