@@ -5158,6 +5158,101 @@ fn live_caption_forwarding_leaves_video_copy_routes_unchanged() {
     }
 }
 
+#[tokio::test]
+async fn live_hevc_copy_preserves_leading_picture_timestamps() {
+    let root = crate::test_tempdir().expect("live HEVC fixture");
+    let input = root.path().join("tuner.ts");
+    let system = SystemInfo {
+        ffmpeg: plurx_core::testfixtures::ffmpeg(),
+        ..SystemInfo::default()
+    };
+    let source = tokio::process::Command::new(&system.ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=60000/1001",
+            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "5.1",
+            "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+            "pools=1:frame-threads=1:keyint=60:min-keyint=60:scenecut=0:open-gop=0:radl=2:bframes=4",
+            "-c:a", "ac3", "-f", "mpegts",
+        ])
+        .arg(&input)
+        .output()
+        .await
+        .expect("create synthetic broadcast");
+    assert!(
+        source.status.success(),
+        "{}",
+        String::from_utf8_lossy(&source.stderr)
+    );
+
+    let mut delivery = test_encode_delivery(96);
+    delivery.source.video_codec = Some("hevc".into());
+    delivery.source.width = Some(160);
+    delivery.source.height = Some(96);
+    delivery.output.width = 160;
+    delivery.output.video_codec = "hevc".into();
+    delivery.output.container = "fmp4".into();
+    delivery.video_action = LiveTrackAction::Copy;
+    delivery.packaging = LivePackaging::Fmp4;
+    let mut plan = LiveTvTranscodePlan::new(&system, delivery, None, None).expect("copy plan");
+    for split_av in [false, true] {
+        plan.split_av = split_av;
+        let output = crate::test_tempdir().expect("live HLS output");
+        let tuner = std::fs::File::open(&input).expect("reopen tuner input");
+        let encoded = live_ffmpeg_command(&system, &plan, output.path())
+            .expect("live HEVC copy command")
+            .stdin(std::process::Stdio::from(tuner))
+            .output()
+            .await
+            .expect("run live HEVC copy");
+        assert!(
+            encoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&encoded.stderr)
+        );
+
+        let playlist = output.path().join("index.m3u8");
+        let mut manifest = tokio::fs::read_to_string(&playlist)
+            .await
+            .expect("published live playlist");
+        manifest.push_str("#EXT-X-ENDLIST\n");
+        tokio::fs::write(&playlist, manifest)
+            .await
+            .expect("seal fixture for offline ffprobe");
+        let probe = tokio::process::Command::new(plurx_core::testfixtures::ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&playlist)
+            .output()
+            .await
+            .expect("read packaged video timestamps");
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let mut pts = std::str::from_utf8(&probe.stdout)
+            .expect("text packet timestamps")
+            .lines()
+            .map(|line| line.parse::<i64>().expect("integer PTS"))
+            .collect::<Vec<_>>();
+        assert!(pts.len() >= 300, "split={split_av}: {} samples", pts.len());
+        pts.sort_unstable();
+        assert!(
+            pts.windows(2)
+                .all(|pair| matches!(pair[1] - pair[0], 1501 | 1502)),
+            "split={split_av}: expected continuous 60000/1001 Hz video at a 90 kHz timescale"
+        );
+    }
+}
+
 /// Live TV has no pre-body codec facts, so its plan freezes the explicit
 /// software-auto input contract instead of reusing a movie cache plan.
 #[test]
