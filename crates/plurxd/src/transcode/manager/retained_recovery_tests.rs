@@ -148,6 +148,83 @@ fn native_fel_local_start_failure_can_try_vod_before_deadline() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn browser_hdr10_split_prefers_only_confirmed_fel_with_compatible_hls() {
+    use plurx_core::{
+        domain::DolbyVisionFacts,
+        scan::dv_title::{DvTitleStats, TitleConstant, TitleElKind, PROBE_FIELD, SCHEMA},
+        store::{PlanningCapacity, PlaybackPlanningSnapshot},
+    };
+
+    let mut req = ready_native_fel_request();
+    req.transport = Some("hlsjs".into());
+    req.split_audio = true;
+    req.start_seconds = 3812.580;
+    req.kind = SessionKind::Copy {
+        aac: true,
+        preserve_dolby_vision: false,
+        convert_dolby_vision: false,
+        dual_layer_as_copied: false,
+    };
+    req.candidate_context
+        .as_mut()
+        .expect("remux context")
+        .canonical_caps = Some(
+        serde_json::from_value(serde_json::json!({
+            "v": 2, "video": [{"codec": "hevc", "profiles": ["main10"], "present": ["pq"]}],
+            "containers": ["mp4"], "transports": ["hls", "hls-split-av-v1"], "audio": ["aac"],
+            "display": {"hdr": true}, "hls_hevc_sample_entries": ["hvc1"]
+        }))
+        .expect("browser HLS caps"),
+    );
+
+    let mut file = plurx_core::testfixtures::hevc_media_file("source.mkv".into());
+    file.id = req.file_id;
+    file.dolby_vision = DolbyVisionFacts {
+        profile: Some(7),
+        el_present: Some(true),
+        ..Default::default()
+    };
+    let settings = [
+        (keys::DV_HDR_PROCESSING.to_owned(), "1".into()),
+        (keys::DV_FEL_REENCODE.to_owned(), "0".into()),
+        (keys::DV_CONVERT.to_owned(), "0".into()),
+    ]
+    .into_iter()
+    .collect();
+    let mut snapshot = PlaybackPlanningSnapshot {
+        file,
+        probe_json: None,
+        capacity: PlanningCapacity::unverified(&settings),
+        settings,
+        generation: 1,
+        item_title: None,
+    };
+    let title_probe = |el_kind| {
+        serde_json::json!({PROBE_FIELD: DvTitleStats {
+            schema: SCHEMA,
+            complete: true,
+            decoded_frames: 1,
+            valid_l1_frames: 1,
+            missing_l1_frames: 0,
+            invalid_l1_frames: 0,
+            max_l1_pq: Some(2048),
+            mastering_luminance: TitleConstant::Unknown,
+            mastering_primaries: TitleConstant::Unknown,
+            el_kind: TitleConstant::Consistent(el_kind),
+        }})
+        .to_string()
+    };
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+    snapshot.probe_json = Some(title_probe(TitleElKind::Mel));
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+    snapshot.probe_json = Some(title_probe(TitleElKind::Fel));
+    assert!(may_prefer_browser_hdr10_split(&req, &snapshot));
+    req.split_audio = false;
+    assert!(!may_prefer_browser_hdr10_split(&req, &snapshot));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn native_fel_resume_requires_one_unambiguous_copy_video_stream() {
     use crate::transcode::manager_start::native_copy_video_index;
     let video = serde_json::json!({"index": 2, "codec_type":"video"});

@@ -83,6 +83,64 @@ fn native_fel_can_try_vod(error: &str, deadline: Option<tokio::time::Instant>) -
         && deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
 }
 
+/// Prefer the existing rolling HDR10 splice for a fresh browser remux
+/// that would use it. A finite HEVC copy cannot carry the split soundtrack.
+#[cfg(target_os = "linux")]
+fn may_prefer_browser_hdr10_split(
+    request: &SessionRequest,
+    snapshot: &plurx_core::store::PlaybackPlanningSnapshot,
+) -> bool {
+    use plurx_core::{
+        playback::candidate::CandidateRoute,
+        scan::dv_title::{title_el_kind_from_probe, TitleElKind},
+        transcode::dv_processing::DvDestination,
+    };
+
+    let file = &snapshot.file;
+    request.split_audio
+        && request.hlsjs_hdr10_split_capable()
+        && request.presentation == Presentation::Vod
+        && !request.vod_only
+        && !request.passive_vod
+        && request.rolling_hls_layout.is_none()
+        && request.start_seconds.is_finite()
+        && request.start_seconds >= 0.0
+        && request.audio_offset_ms == 0
+        && request.previous_session_id.is_none()
+        && request.reopen_reason.is_none()
+        && request.control_sequence.is_none()
+        && request.continuous_media.is_none()
+        && request.subtitle_burn.is_none()
+        && request.dv_processing_destination.is_none()
+        && matches!(
+            request.kind,
+            SessionKind::Copy {
+                preserve_dolby_vision: false,
+                convert_dolby_vision: false,
+                dual_layer_as_copied: false,
+                ..
+            }
+        )
+        && file.id == request.file_id
+        && file.dolby_vision.profile == Some(7)
+        && file.dolby_vision.el_present == Some(true)
+        && title_el_kind_from_probe(snapshot.probe_json.as_deref()) == Some(TitleElKind::Fel)
+        && request.processed_upgrade_ask().is_some_and(|ask| {
+            ask.route == CandidateRoute::Remux
+                && ask.grade == OutputGrade::Hdr10
+                && !ask.names_processed
+                && matches!(
+                    TranscodeManager::processed_upgrade_gates_with_ask(
+                        request,
+                        snapshot,
+                        false,
+                        Some(&ask),
+                    ),
+                    Ok(Some(DvDestination::Hdr10))
+                )
+        })
+}
+
 #[derive(Clone, Copy)]
 enum LegacyVodPlaylist {
     Unknown,
@@ -1134,6 +1192,7 @@ impl TranscodeManager {
                     plan,
                     initial_native_fel,
                     Some(prepared),
+                    None,
                 )
                 .await
             {
@@ -1158,6 +1217,69 @@ impl TranscodeManager {
         #[cfg(not(target_os = "linux"))]
         let prepared_start: Option<StartInfo> = None;
 
+        #[cfg(target_os = "linux")]
+        let prepared_start = if prepared_start.is_none()
+            && takeover.is_none()
+            && matches!(priority, Priority::Live)
+            && recovery.is_some_and(|identity| identity.principal.local_user_id().is_some())
+            && matches!(
+                retained_capture,
+                crate::vodserve::RetainedOutputCapture::New
+            )
+            && vod_policy
+                .as_ref()
+                .is_some_and(|(_, settings, live)| settings.is_some() && *live)
+            && planned_source.is_some_and(|snapshot| may_prefer_browser_hdr10_split(req, snapshot))
+        {
+            let maximum = Duration::from_secs(6);
+            let deadline = crate::media_pool::create_stage_deadline(maximum);
+            let deadline = replacement_deadline.map_or(deadline, |outer| {
+                deadline.min(crate::media_pool::advisory_share(outer, maximum))
+            });
+            match self
+                .start_live_recovery_session(
+                    req,
+                    user_name,
+                    supersession_user,
+                    recovery,
+                    Some(deadline),
+                    None,
+                    priority,
+                    plan,
+                    false,
+                    None,
+                    Some(super::manager_start::BrowserHdr10SplitStart {
+                        cleanup_deadline: replacement_deadline.unwrap_or_else(|| {
+                            crate::media_pool::create_stage_deadline(maximum * 2)
+                        }),
+                    }),
+                )
+                .await
+            {
+                Ok(started) => {
+                    crate::media_pool::mark_create_phase("rolling");
+                    Some(started)
+                }
+                Err(error)
+                    if vod_refusal(&error).is_some_and(|(code, _)| {
+                        code == super::manager_start::BROWSER_HDR10_SPLIT_UNAVAILABLE
+                    }) && replacement_deadline
+                        .is_none_or(|outer| tokio::time::Instant::now() < outer) =>
+                {
+                    tracing::info!(
+                        target: "plurxd::transcode",
+                        file_id = req.file_id,
+                        %error,
+                        "preferred browser HDR10 split declined; trying ordinary VOD"
+                    );
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            prepared_start
+        };
+
         let info = if let Some(started) = prepared_start {
             started
         } else if req.presentation == Presentation::Live {
@@ -1172,6 +1294,8 @@ impl TranscodeManager {
                     priority,
                     plan,
                     initial_native_fel,
+                    #[cfg(target_os = "linux")]
+                    None,
                     #[cfg(target_os = "linux")]
                     None,
                 )
@@ -1301,6 +1425,8 @@ impl TranscodeManager {
                                     priority,
                                     plan,
                                     initial_native_fel,
+                                    #[cfg(target_os = "linux")]
+                                    None,
                                     #[cfg(target_os = "linux")]
                                     None,
                                 )
@@ -1447,6 +1573,9 @@ impl TranscodeManager {
         #[cfg(target_os = "linux")] prepared_native_fel: Option<
             super::manager_start::PreparedNativeFelStart,
         >,
+        #[cfg(target_os = "linux")] browser_split: Option<
+            super::manager_start::BrowserHdr10SplitStart,
+        >,
     ) -> Result<StartInfo, String> {
         // The rolling engine has no processing graph: a processed candidate
         // can only be served by the prepared VOD root it was qualified with.
@@ -1559,6 +1688,8 @@ impl TranscodeManager {
                         plan,
                         #[cfg(target_os = "linux")]
                         prepared,
+                        #[cfg(target_os = "linux")]
+                        browser_split,
                     )
                 };
                 let started = open_copy(

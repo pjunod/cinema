@@ -1290,7 +1290,18 @@ where
         .native_split_owns_fel(&intent.session_id)
         .await;
     #[cfg(target_os = "linux")]
-    let hdr10_pictures_only = android_vod
+    let web_hdr10 = platform == Some(crate::playback_control::ClientPlatform::Web)
+        && intent.request.hlsjs_hdr10_split_capable();
+    #[cfg(not(target_os = "linux"))]
+    let web_hdr10 = false;
+    let known_fel = (android_vod || web_hdr10)
+        && super::create::session_title_scan(state, Some(&source))
+            .await
+            .is_some_and(|title| {
+                title.el_kind == Some(plurx_core::scan::dv_title::TitleElKind::Fel)
+            });
+    #[cfg(target_os = "linux")]
+    let hdr10_pictures_only = (android_vod || (web_hdr10 && known_fel))
         && state
             .transcode
             .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
@@ -1325,13 +1336,7 @@ where
             .unwrap_or(i64::MAX);
     // The Android client starts its decoder overlap on the offer. Start
     // rendering a future entry early, while it is still ineligible to offer.
-    let known_fel = android_vod
-        && super::create::session_title_scan(state, Some(&source))
-            .await
-            .is_some_and(|title| {
-                title.el_kind == Some(plurx_core::scan::dv_title::TitleElKind::Fel)
-            });
-    let prime_lead = if known_fel {
+    let prime_lead = if android_vod && known_fel {
         SUCCESSOR_MAX_HEAD_START_MS
     } else {
         0
