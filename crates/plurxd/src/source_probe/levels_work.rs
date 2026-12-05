@@ -185,7 +185,7 @@ async fn candidate(
     state: &AppState,
     file: &MediaFile,
 ) -> Result<Option<BackgroundJob>, StoreError> {
-    let key = format!("dv-levels-v1:{}:{}:{}", file.id, file.size, file.mtime);
+    let key = plurx_core::scan::dv_levels::job_key(file.id, file.size, file.mtime);
     if let Some(existing) = state.store.active_dv_levels_job(&key).await? {
         return Ok(Some(existing));
     }
@@ -613,7 +613,7 @@ mod tests {
             .expect("missing local source")
             .is_none());
         assert!(after > 0);
-        let key = format!("dv-levels-v1:{after}:{}:{mtime}", metadata.len());
+        let key = plurx_core::scan::dv_levels::job_key(after, metadata.len() as i64, mtime);
         assert!(store
             .active_dv_levels_job(&key)
             .await

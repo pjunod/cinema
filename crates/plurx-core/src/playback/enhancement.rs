@@ -726,6 +726,7 @@ mod tests {
             playback_enhancement(&facts(EnhancementRoute::NativeDolbyVision)).expect("DV source");
         let levels = crate::scan::dv_levels::DvTitleLevels {
             levels: [1, 2, 6].into(),
+            untyped: Default::default(),
             cm_v40: false,
         };
         built.dv_metadata = crate::playback::dv_provenance::dv_metadata_rows(
