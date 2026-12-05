@@ -4943,6 +4943,17 @@ assert.equal(context.ACT_TIMER, null);
                     )
         self.assertGreater(checked, 0)
 
+    def test_release_publication_authenticates_every_remote_tag_read(self):
+        # Every checkout drops its credentials and the repository is private,
+        # so a bare `git ls-remote origin` gets a 401. The v0.11.0 recovery run
+        # built and smoked both images, then failed in the alias job with
+        # "could not read Username" before publishing anything.
+        publisher = read(".forgejo/workflows/publish-release.yml")
+        calls = re.findall(r"git(?: -c \S+=\"[^\"]*\")? \\?\s*ls-remote", publisher)
+        self.assertGreater(len(calls), 0)
+        for call in calls:
+            self.assertIn('http.extraheader="AUTHORIZATION: basic $auth"', call)
+
     def test_release_registry_and_weekly_readiness_match_ci(self):
         ci = read(".forgejo/workflows/ci.yml")
         publisher = read(".forgejo/workflows/publish-release.yml")

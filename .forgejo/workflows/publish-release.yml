@@ -629,9 +629,15 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           TAG_OBJECT: ${{ needs.resolve.outputs.tag_object }}
           COMMIT_SHA: ${{ needs.resolve.outputs.commit_sha }}
+          # The checkout drops its credentials and the repository is private,
+          # so each remote read authenticates on its own command line.
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          refs=$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          refs=$(git -c http.extraheader="AUTHORIZATION: basic $auth" \
+            ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")
           remote_object=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$RELEASE_TAG" '$2 == ref {print $1}')
           remote_commit=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$RELEASE_TAG^{}" '$2 == ref {print $1}')
           test "$remote_object" = "$TAG_OBJECT"
@@ -670,9 +676,12 @@ jobs:
           RELEASE_MINOR: ${{ needs.resolve.outputs.release_minor }}
           VERSION_EXISTS: ${{ needs.resolve.outputs.version_exists }}
           SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           shopt -s inherit_errexit
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
           version_ref="$REGISTRY_IMAGE:$RELEASE_VERSION"
           minor_ref="$REGISTRY_IMAGE:$RELEASE_MINOR"
           latest_ref="$REGISTRY_IMAGE:latest"
@@ -752,7 +761,8 @@ jobs:
               fi
             done
             tag_ref="refs/tags/v$value"
-            refs=$(git ls-remote origin "$tag_ref" "$tag_ref^{}")
+            refs=$(git -c http.extraheader="AUTHORIZATION: basic $auth" \
+              ls-remote origin "$tag_ref" "$tag_ref^{}")
             remote_object=$(printf '%s\n' "$refs" | awk -v ref="$tag_ref" '$2 == ref {print $1}')
             remote_commit=$(printf '%s\n' "$refs" | awk -v ref="$tag_ref^{}" '$2 == ref {print $1}')
             test -n "$remote_object"
