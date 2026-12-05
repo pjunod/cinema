@@ -1141,6 +1141,7 @@
   .tok-group span{color:var(--muted);font-size:12.5px;margin-left:12px}
   .tok-group button{margin-left:8px}
   .tok-row td:first-child{padding-left:15px}
+  .tok-card .err:empty{display:none}
   .tok-name small{display:block;color:var(--muted);font-size:12px}
   .tok-name .pill{margin-left:4px;vertical-align:1px}
   .tok-dim td:not(.rowactions){opacity:.6}
@@ -1177,7 +1178,7 @@
   .tok-foot{margin-top:14px}
   .setdrawer .setfields.tok-edit{margin-top:14px}
   @media(max-width:640px){.tok-kv{grid-template-columns:max-content minmax(0,1fr)}.tok-copy{grid-template-columns:minmax(0,1fr) auto}.tok-copy>span{grid-column:1/-1}.tok-search{max-width:none;margin-left:0}
-    .adminwrap tr.tok-group{border:0;background:none;padding:0;margin:0 0 10px}.tok-group span{display:block;margin:0}}
+    .adminwrap tr.tok-group{border:0;background:none;padding:0;margin:0 0 10px}.tok-group span{display:block;margin:0}.tok-row td:first-child{padding-left:0}}
   /* Content analysis is an operator workspace, not a link dropped between
      unrelated sections. These primitives are shared by its compact Activity
      and Settings summaries and by the full queue/history page. */
