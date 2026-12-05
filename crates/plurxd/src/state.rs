@@ -2325,6 +2325,39 @@ impl AnalysisProgress {
 #[cfg(test)]
 mod analysis_rate_tests;
 
+/// The stages a running Dolby Vision title job reports, in the plain words
+/// Activity shows. The job's scanner and renderers stream no byte or frame
+/// counts, so a title row carries its stage and elapsed time and nothing that
+/// would read as a percentage.
+pub(crate) mod dv_title_stage {
+    /// Claimed, before its first source read.
+    pub(crate) const STARTING: &str = "Starting";
+    /// The pinned scanner reads the whole title for its aggregate.
+    pub(crate) const SCANNING: &str = "Scanning Dolby Vision metadata";
+    /// FEL qualification: each sample window rendered and compared.
+    pub(crate) const RENDER_AND_COMPARE: &str = "GPU render and compare";
+    /// The native FEL playback head, built ahead of a viewer.
+    pub(crate) const PREPARING_PLAYBACK: &str = "Preparing enhanced playback";
+    /// M7: the held source's content hash.
+    pub(crate) const FINGERPRINTING: &str = "Fingerprinting the source";
+    /// M7: the census scan and fitted plan for a new title.
+    pub(crate) const PLANNING: &str = "Planning the conversion comparison";
+    /// M7: the candidate capture and comparison.
+    pub(crate) const COMPARING: &str = "Comparing conversion candidates";
+    /// The aggregate and its outcome written under the job's fence.
+    pub(crate) const PUBLISHING: &str = "Publishing results";
+    pub(crate) const ALL: [&str; 8] = [
+        STARTING,
+        SCANNING,
+        RENDER_AND_COMPARE,
+        PREPARING_PLAYBACK,
+        FINGERPRINTING,
+        PLANNING,
+        COMPARING,
+        PUBLISHING,
+    ];
+}
+
 const ANALYSIS_STAGES: [&str; 7] = [
     "probing",
     "fragment_index",
@@ -2445,6 +2478,8 @@ impl AnalysisRuntimeMetrics {
             "source_probe" => "probing",
             "hashing" => "fingerprints",
             "staged" | "publishing" => "verifying",
+            // A title job is source-probe lane work for its whole life.
+            other if dv_title_stage::ALL.contains(&other) => "probing",
             other => other,
         };
         ANALYSIS_STAGES
@@ -2477,12 +2512,17 @@ impl AnalysisRuntimeMetrics {
             .bytes_read
             .checked_div(wall_seconds)
             .unwrap_or(progress.bytes_read);
+        self.wall_seconds
+            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
+        // A stage-only row (a Dolby Vision title job) measures no bytes or
+        // media time; a zero sample would read as work that read nothing.
+        if progress.total_bytes == 0 && progress.bytes_read == 0 {
+            return;
+        }
         self.bytes
             .record(progress.bytes_read, &ANALYSIS_BYTES_BOUNDS);
         self.media_seconds
             .record(media_seconds, &ANALYSIS_SECONDS_BOUNDS);
-        self.wall_seconds
-            .record(wall_seconds, &ANALYSIS_SECONDS_BOUNDS);
         self.throughput
             .record(throughput, &ANALYSIS_THROUGHPUT_BOUNDS);
     }
@@ -2621,6 +2661,23 @@ impl AnalysisProgressGuard {
             if row.registry_epoch == self.registry_epoch {
                 self.jobs.analysis_metrics.transition(&row.stage, stage);
                 row.stage = stage.into();
+                row.updated_at_ms = clock_ms();
+                row.elapsed_ms = row.updated_at_ms.saturating_sub(row.started_at_ms).max(0);
+            }
+        }
+    }
+
+    /// Mark the row as freshly observed without changing its stage: the
+    /// owner is still running the stage it last reported. Readers drop a row
+    /// whose `updated_at_ms` has gone stale.
+    pub(crate) fn keep_fresh(&self) {
+        let mut rows = self
+            .jobs
+            .analysis_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(row) = rows.get_mut(&(self.job_id.clone(), self.target_node_id.clone())) {
+            if row.registry_epoch == self.registry_epoch {
                 row.updated_at_ms = clock_ms();
                 row.elapsed_ms = row.updated_at_ms.saturating_sub(row.started_at_ms).max(0);
             }
@@ -6145,6 +6202,25 @@ impl JobManager {
             "media_probe",
             "probing",
             total_bytes,
+            0,
+        );
+        guard.attach_attempt(token);
+        guard
+    }
+
+    /// A Dolby Vision title job's row: stage and elapsed only. It reports no
+    /// byte total, so no reader can derive a percentage from it.
+    pub(crate) fn start_title_progress(
+        self: &Arc<Self>,
+        token: &plurx_core::store::background_jobs::JobToken,
+        file_id: i64,
+    ) -> AnalysisProgressGuard {
+        let guard = self.start_analysis_progress(
+            (&token.job_id, ""),
+            file_id,
+            "dolby_vision_title",
+            dv_title_stage::STARTING,
+            0,
             0,
         );
         guard.attach_attempt(token);

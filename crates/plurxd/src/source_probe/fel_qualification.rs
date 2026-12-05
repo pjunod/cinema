@@ -1063,6 +1063,7 @@ pub(super) async fn qualify_if_due(
         admission,
         cancel,
         MaintenanceRecipe::PendingOrNative,
+        None,
     )
     .await
 }
@@ -1076,6 +1077,7 @@ pub(super) async fn qualify_maintenance_if_due(
     admission: &crate::transcode::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     maintenance: MaintenanceRecipe<'_>,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     qualify_due(
         state,
@@ -1085,12 +1087,14 @@ pub(super) async fn qualify_maintenance_if_due(
         admission,
         cancel,
         (None, maintenance),
+        progress,
     )
     .await
 }
 
 /// A live successor may only measure an explicit, still-pending recipe.
 /// It must not create opportunistic maintenance work after a competing receipt.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn qualify_requested_if_due(
     state: &crate::state::AppState,
     file: &plurx_core::domain::MediaFile,
@@ -1099,6 +1103,7 @@ pub(super) async fn qualify_requested_if_due(
     admission: &crate::transcode::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     recipe_identity: &str,
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     qualify_due(
         state,
@@ -1108,10 +1113,12 @@ pub(super) async fn qualify_requested_if_due(
         admission,
         cancel,
         (Some(recipe_identity), MaintenanceRecipe::PendingOrNative),
+        progress,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn qualify_due(
     state: &crate::state::AppState,
     file: &plurx_core::domain::MediaFile,
@@ -1120,6 +1127,7 @@ async fn qualify_due(
     admission: &crate::transcode::FragmentAdmission,
     cancel: &tokio_util::sync::CancellationToken,
     (requested_recipe, maintenance): (Option<&str>, MaintenanceRecipe<'_>),
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     let live_recipes = if let Some(recipe) = requested_recipe {
         state
@@ -1162,6 +1170,7 @@ async fn qualify_due(
             requested_recipe.map(|_| live_recipes.as_slice()),
             maintenance,
         ),
+        progress,
     )
     .await
 }
@@ -1195,6 +1204,7 @@ pub(crate) async fn qualify_with(
         cancel,
         measurer,
         (None, MaintenanceRecipe::PendingOrNative),
+        None,
     )
     .await
 }
@@ -1209,6 +1219,7 @@ async fn qualify_with_mode(
     cancel: &tokio_util::sync::CancellationToken,
     measurer: Measurer,
     (requested_recipes, maintenance): (Option<&[String]>, MaintenanceRecipe<'_>),
+    progress: Option<&crate::state::AnalysisProgressGuard>,
 ) -> Result<Qualification, String> {
     let dv = file.dolby_vision;
     if dv.profile != Some(7)
@@ -1341,6 +1352,9 @@ async fn qualify_with_mode(
             return Ok(Qualification::Busy);
         }
     };
+    // A render slot is held: the measurement starts here, not at the due
+    // checks above, which settle most titles without rendering anything.
+    super::title_work::report_stage(progress, crate::state::dv_title_stage::RENDER_AND_COMPARE);
     let extension = Extension(admission);
     let source = crate::fragment_index_cluster::open_source_playback_fence(file, None).await?;
     let mut environment = renderer.env.clone();
@@ -2499,6 +2513,7 @@ mod tests {
             &tokio_util::sync::CancellationToken::new(),
             slow_measurement,
             (Some(&[]), MaintenanceRecipe::PendingOrNative),
+            None,
         )
         .await
         .expect("no request is not due");
@@ -2587,6 +2602,7 @@ mod tests {
             &tokio_util::sync::CancellationToken::new(),
             current_measurement,
             (Some(&allowed), MaintenanceRecipe::PendingOrNative),
+            None,
         )
         .await
         .expect("exact live measurement");
@@ -2901,6 +2917,7 @@ mod tests {
                 None,
                 MaintenanceRecipe::Native(Some(native.identity.as_str())),
             ),
+            None,
         )
         .await
         .expect("ordinary turn with native receipt");
@@ -2993,6 +3010,7 @@ mod tests {
                 Some(std::slice::from_ref(&request.identity)),
                 MaintenanceRecipe::PendingOrNative,
             ),
+            None,
         )
         .await
         .expect("foreign live recipe is not due");
