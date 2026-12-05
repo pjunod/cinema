@@ -97,6 +97,8 @@ pub(super) struct TitleContext<'a> {
     pub fence: &'a JobFence,
     pub cancel: &'a CancellationToken,
     pub shutdown: &'a CancellationToken,
+    /// The title attempt's Activity row, when it has one.
+    pub progress: Option<&'a crate::state::AnalysisProgressGuard>,
 }
 
 /// Verified source content and its independently observed file generation.
@@ -202,12 +204,13 @@ pub(super) async fn execute(
     }
     let cancel = context.cancel.child_token();
     let expected_source = input.title.source.object_version().to_owned();
+    super::title_work::report_stage(context.progress, crate::state::dv_title_stage::COMPARING);
     super::run_source_admitted_probe(
         &context.state.transcode,
         context.admission,
         &cancel,
         context.shutdown,
-        None,
+        context.progress,
         context.fence,
         || async {
             context.tools.is_current().await

@@ -55,6 +55,12 @@ impl FromRequestParts<AppState> for PlexUser {
         // state, both unauthenticated. Discovery (`identity`, root) takes no
         // PlexUser, so clients still find the server before authenticating.
         let token = plex_token(parts).ok_or(ApiError::Unauthorized)?;
+        // The Plex mirror carries its token in the query string as often as
+        // in a header, and no Plex client holds a personal access token:
+        // refuse one here rather than let it into URLs.
+        if auth::is_personal_access_token(&token) {
+            return Err(ApiError::Unauthorized);
+        }
         let hash = auth::hash_token(&token);
         state
             .store

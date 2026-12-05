@@ -258,8 +258,8 @@ test("Activity renders explicit lease and demand-window instrumentation", () => 
   const helpers = new PlaybackContextFunction(
     `${shippedSource("esc")}\n${shippedSource("clockFromSec")}\n${shippedSource("fmtBytes")}\n${shippedSource("fmtMbps")}\n` +
       `${shippedSource("activityMethodLabel")}\n${shippedSource("activityObservedVodSession")}\n${shippedSource("activityStreamState")}\n${shippedSource("activityStreamMeters")}\n` +
-      `${shippedSource("activityStreamDetails")}\n${shippedSource("activityStreamCell")}\n` +
-      "return {activityStreamState,activityStreamMeters,activityStreamDetails,activityStreamCell};",
+      `${shippedSource("activityStreamDetails")}\n` +
+      "return {activityStreamState,activityStreamMeters,activityStreamDetails};",
   )();
   const session = {
     lease_mode: "explicit",
@@ -284,10 +284,14 @@ test("Activity renders explicit lease and demand-window instrumentation", () => 
     ["Policy", "explicit demand"],
     ["Target", "18 s"],
   ]);
-  const cell = helpers.activityStreamCell({ method: "transcode", presentation: "live-recovery", session_id: "s1" }, session, new Set());
-  assert.match(cell, /<span class="stream-state bad">Behind <span class="why">· 3 s deficit<\/span><\/span>/);
-  assert.match(cell, /<span class="k">Demand window<\/span><span class="v">−3 s<span class="of">of 18 s<\/span>/);
-  assert.doesNotMatch(cell, /production deficit 3s|explicit lease 30s/);
+  // The rebuilt Activity row opens to a Delivery section titled by that state,
+  // with the Demand window drawn as a bar labelled "−3 s of 18 s"; the facts
+  // come from these helpers, never from a run-on sentence.
+  const detail = shippedSource("activityStreamDetailHtml");
+  assert.match(detail, /actSection\("Delivery",activityStreamState\(se\)/);
+  assert.match(detail, /dw=meters\.find\(m=>m\.k==="Demand window"\)/);
+  assert.match(detail, /actPbar\(dw\.bar==null\?0:dw\.bar\*100,`\$\{dw\.v\}\$\{dw\.of\?` \$\{dw\.of\}`:""\}`\)/);
+  assert.doesNotMatch(detail, /production deficit|explicit lease \d/);
 });
 
 test("playback info explicitly separates playback mode from delivery method", () => {
@@ -7486,20 +7490,28 @@ test("watch delivery follows attachment rather than catalogue status",()=>{
 });
 
 
-test("peer VOD Activity cell preserves measured control and producer facts",()=>{
-  const cell=new PlaybackContextFunction("clockFromSec","fmtBytes","fmtMbps","esc",[
+test("peer VOD Activity row preserves measured control and producer facts",()=>{
+  // The rebuilt Now row derives a peer VOD stream's session from its
+  // vod_observation (activityObservedVodSession) and paints its state, its
+  // meters and the Technical details rows from these helpers.
+  const helpers=new PlaybackContextFunction("clockFromSec","fmtBytes","fmtMbps","esc",[
     shippedSource("activityObservedVodSession"),shippedSource("activityMethodLabel"),
     shippedSource("activityStreamState"),shippedSource("activityStreamMeters"),
-    shippedSource("activityStreamDetails"),shippedSource("activityStreamCell"),
-    "return activityStreamCell;"
+    shippedSource("activityStreamDetails"),
+    "return {activityObservedVodSession,activityStreamState,activityStreamMeters,activityStreamDetails};"
   ].join("\n"))(s=>`${s} s`,n=>`${n} B`,n=>`${n} bps`,String);
-  const html=cell({session_id:"peer-vod",presentation:"vod",method:"hls-copy",
+  const de={session_id:"peer-vod",presentation:"vod",method:"hls-copy",
     delivered_bytes:0,delivered_bps:0,vod_observation:{control_demand:"hold",render_state:"rendering",
-      position_ms:12000,client_runway_ms:3000,control_age_ms:2000,producer_state:"held",producer_hold:"ahead"}},null,new Set());
+      position_ms:12000,client_runway_ms:3000,control_age_ms:2000,producer_state:"held",producer_hold:"ahead"}};
+  const se=helpers.activityObservedVodSession({presentation:"vod",vod_observation:de.vod_observation});
+  const state=helpers.activityStreamState(se);
+  const shown=[state&&state.label,state&&state.why,
+    ...helpers.activityStreamMeters(de,se).flatMap(m=>[m.k,m.v,m.of]),
+    ...helpers.activityStreamDetails(se).flat()].filter(Boolean).join("\n");
   for(const fact of ["Paused","Position","12 s","Client runway","3 s","Demand","hold","Render state","rendering","Producer","held","ahead","2 s ago","0 B"]){
-    assert.ok(html.includes(fact),`peer VOD cell omits ${fact}`);
+    assert.ok(shown.includes(fact),`peer VOD row omits ${fact}`);
   }
-  assert.ok(!html.includes("Live scratch"));
+  assert.ok(!shown.includes("Live scratch"));
 });
 
 test("the browser claims its output's channels for the codecs it decodes, never passthrough", () => {

@@ -72,7 +72,7 @@ fn document(wait: &PendingFelQualification, admitted: bool) -> String {
     // Synthetic decision data tests scheduling only, never production measurement.
     verdict.admitted = admitted;
     serde_json::json!({q::VARIANTS_KEY: {wait.request.identity.clone():
-        q::FelRecipeVerdict { request: wait.request.clone(), verdict }}})
+        q::FelRecipeVerdict { request: wait.request.clone(), verdict, encoder: None }}})
     .to_string()
 }
 

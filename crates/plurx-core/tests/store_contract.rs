@@ -107,6 +107,8 @@ async fn storage_domain_pending_is_superseded_by_legacy_sqlite_replace() {
     );
 }
 
+#[path = "store_contract/access_tokens.rs"]
+mod access_tokens;
 #[path = "store_contract/applied_view.rs"]
 mod applied_view;
 #[path = "store_contract/background_jobs.rs"]
@@ -768,14 +770,14 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "analysis_source_admission",
     // Both-backend title publication/cancellation/reprobe and priority
     // contracts in store_contract/dv_title_jobs.rs exercise these five.
-    // The source-fenced FEL verdict/requalification contract exercises these
-    // three methods on every backend in store_contract/dv_title_jobs.rs.
+    // The source-fenced FEL verdict, staleness and pre-v4 carry-over
+    // contracts exercise these on every backend in store_contract/dv_title_jobs.rs.
     "put_dv_fel_verdict",
-    "request_dv_fel_requalification",
     "request_dv_fel_variant",
     "request_dv_fel_head",
     "dv_fel_verdict_counts",
     "dv_fel_stale_titles",
+    "dv_fel_legacy_verdicts",
     // store_contract/dv_refit_jobs.rs: versioned M7 reopen, its record and
     // the administrator's re-evaluation.
     "reopen_stale_dv_m7_titles",
@@ -918,6 +920,12 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     "enqueue_job",
     "enqueue_job_fenced",
     "retry_background_job",
+    // The Activity page: background_retry_pins_to_one_node_in_its_enqueue
+    // (both backends) and store::background_jobs_activity_tests (SQLite).
+    "front_background_job",
+    "pin_background_job",
+    "job_overview",
+    "list_job_rows",
     "claim_job",
     // The same claim, reporting proposed / settled / skipped on the local
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
@@ -20717,6 +20725,8 @@ async fn populated_v14_sqlite_import_has_exact_three_voter_parity() {
     assert_eq!(
         imported_tables,
         [
+            "access_tokens_key_expiry",
+            "access_tokens_personal",
             "analysis_attempts",
             "analysis_lifecycle_counters",
             "analysis_requests",
@@ -22944,7 +22954,7 @@ fn contract_inventory_matches_every_store_method() {
     // `annotation_contract_runs_through_dyn_store`.
     // +5: source-revision title demand/readiness, binding, fenced publication
     // and same-node probe priority, explicitly listed in BACKGROUND_JOB_METHODS.
-    // +3: source-fenced FEL verdict write, requalification and verdict counts.
+    // +3: source-fenced FEL verdict write, requalification (since removed) and verdict counts.
     // 27 foreground/background source custody, service, and checkpoint methods,
     // plus library turn readiness and recent job completions.
     // The recovery sweep checks current authority and settlement in the writer.
@@ -23070,6 +23080,10 @@ fn contract_inventory_matches_every_store_method() {
     // by dv_levels_jobs_deduplicate_claims_and_fence_budgeted_publication.
     // 676 -> 677: Fix Match replaces the provider identity and clears stale
     // metadata under the scan fence. The backend contract covers a stale ID.
+    // 677 -> 677: FEL verdict identity v4 removes `request_dv_fel_requalification`
+    // (a play or sweep no longer rescans a title to measure it) and adds
+    // `dv_fel_legacy_verdicts`, the exact pre-v4 carry-over listing, exercised
+    // on both backends by an_exact_pre_v4_fel_verdict_is_carried_over_once.
     assert_eq!(declared.len(), 677, "review the Store method count");
     assert_eq!(
         covered, declared,

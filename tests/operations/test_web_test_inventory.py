@@ -31,7 +31,6 @@ NODE_TEST_DIRS = ("tests/web", "tests/playback")
 # into a Make target (or delete it) and remove its row. A new `*.browser.cjs`
 # must arrive with a target that runs it.
 UNGATED_BROWSER_FIXTURES = {
-    "tests/web/durable-work.browser.cjs",
     "tests/web/dvr-ui.browser.cjs",
     "tests/web/hls-seek.browser.cjs",
     "tests/web/library-layout.browser.cjs",

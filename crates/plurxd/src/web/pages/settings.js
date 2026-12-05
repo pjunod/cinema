@@ -70,17 +70,16 @@ let SETTINGS=null, TRAKT=null, TRAKT_EDIT=false, SETTINGS_TICKING=null;
 let LOGS_RUN=null, CLUSTER_LOGS_RUN=null;
 let SETTINGS_DATA={}, SETTINGS_LOADED=new Set(), SETTINGS_LOADS=new Map();
 let SETTINGS_HTTPS_EPOCH=0;
-let SETTINGS_SOURCE_LAUNCH_EPOCH=0;
 const SETTINGS_ENDPOINTS={
   libs:()=>api("/libraries"),settings:()=>api("/settings"),status:()=>api("/scan/status"),
   dvConversions:()=>api("/dv-conversions"),
+  maintenance:()=>api("/maintenance"),
   sys:()=>api("/system"),users:()=>api("/users"),trakt:()=>api("/trakt/status"),
   sharingStatus:()=>sharingManagementRead("/sharing/status"),sharingImports:()=>sharingManagementRead("/sharing/imports"),sharingExports:()=>sharingManagementRead("/sharing/exports"),sharingInvitations:()=>sharingManagementRead("/sharing/invitations"),
   developerReadiness:()=>api("/developer/readiness"),
   subtitlePreferences:()=>api("/ai-subtitles/preferences"),
   aiSubtitles:()=>api("/ai-subtitles/settings"),
   https:()=>api("/system/https"),
-  sourceLaunch:()=>api("/developer/source-launch"),
   analysis:()=>api("/analysis/summary"),
   playbackEvents:()=>api(`/system/playback-events?since=${Date.now()-7*24*60*60*1000}&limit=2000`),
   cluster:()=>api("/cluster/nodes").catch(error=>{
@@ -121,9 +120,9 @@ const SETTINGS_MANIFEST={
   subtitles:{required:["subtitlePreferences","aiSubtitles"],secondary:[]},
   livetv:{required:["settings"],secondary:["developerReadiness"]},
   analysis:{required:["settings","analysis"],secondary:["developerReadiness"]},
-  maintenance:{required:["settings","dvConversions"],secondary:["developerReadiness"]},
+  maintenance:{required:["settings","dvConversions","maintenance"],secondary:["developerReadiness"]},
   users:{required:["settings","users"],secondary:[]},
-  system:{required:["sys"],secondary:["https","sourceLaunch","settings"]},
+  system:{required:["sys"],secondary:["https","settings"]},
   cluster:{required:["cluster"],secondary:["clusterOps","clusterFeatures","developerReadiness","settings"]},
   sharing:{required:["settings","sharingStatus","sharingImports","sharingExports","sharingInvitations"],secondary:["developerReadiness"]},
   integrations:{required:["settings","trakt"],secondary:["developerReadiness"]},
@@ -159,7 +158,6 @@ function settingsCurrent(generation,tab){
 function loadSettingsKey(key,generation,cacheResult=true){
   if(SETTINGS_LOADED.has(key)) return Promise.resolve(SETTINGS_DATA[key]);
   const httpsEpoch=SETTINGS_HTTPS_EPOCH;
-  const sourceLaunchEpoch=key==="sourceLaunch"?SETTINGS_SOURCE_LAUNCH_EPOCH:0;
   const candidate=SETTINGS_LOADS.get(key);
   const active=key==="https"&&candidate?.httpsEpoch!==httpsEpoch?null:candidate;
   let transport=active&&active.promise;
@@ -176,14 +174,8 @@ function loadSettingsKey(key,generation,cacheResult=true){
       throw Object.assign(new Error("Superseded HTTPS read"),{staleHttps:true});
     }
   };
-  const fenceSourceLaunch=()=>{
-    if(key==="sourceLaunch"&&sourceLaunchEpoch!==SETTINGS_SOURCE_LAUNCH_EPOCH){
-      throw Object.assign(new Error("Superseded source launch read"),{staleSourceLaunch:true});
-    }
-  };
   return transport.then(value=>{
     fenceHttps();
-    fenceSourceLaunch();
     if(generation!==PAGE_RENDER_GENERATION||!cacheResult) return value;
     SETTINGS_DATA[key]=value; SETTINGS_LOADED.add(key);
     if(key==="dvConversions") DV_SETTINGS_POLL_AT=Date.now()+DV_PROGRESS_POLL_MS;
@@ -193,26 +185,8 @@ function loadSettingsKey(key,generation,cacheResult=true){
     return value;
   },error=>{
     fenceHttps();
-    fenceSourceLaunch();
     throw error;
   });
-}
-async function loadSourceLaunchCard(generation){
-  try{
-    const value=await loadSettingsKey("sourceLaunch",generation);
-    if(settingsCurrent(generation,"system"))applySourceLaunch(value);
-  }catch(error){
-    if(error?.staleSourceLaunch)return;
-    if(settingsCurrent(generation,"system"))applySourceLaunch(null,error&&error.message||"request failed");
-  }
-}
-async function reloadSourceLaunch(btn){
-  const generation=PAGE_RENDER_GENERATION;
-  if(!settingsCurrent(generation,"system"))return;
-  if(btn)btn.disabled=true;
-  SETTINGS_SOURCE_LAUNCH_EPOCH++;SETTINGS_LOADED.delete("sourceLaunch");SETTINGS_LOADS.delete("sourceLaunch");
-  applySourceLaunch(null,"Loading this node’s launch verification…");
-  await loadSourceLaunchCard(generation);
 }
 function settingsTabsHtml(tab){
   // The rail. Every entry routes to #/settings/<section>, so the back button
@@ -247,8 +221,7 @@ function settingsShell(tab){
 }
 function patchSettingsSecondary(tab,key,value){
   if(tab==="system"&&key==="settings"){
-    const mount=document.getElementById("system-capacity-settings");
-    if(mount) mount.innerHTML=systemCapacityCard(value);
+    paintResourceLimits(value);
   }
   if(tab==="system"&&key==="https") applyHttpsSettings(value);
   if(tab==="metadata"&&key==="libs"){
@@ -277,6 +250,7 @@ function patchSettingsSecondary(tab,key,value){
     // overwrite an unsaved setting while diagnostics are still loading.
     applyDeveloperReadiness(value);
     if(tab==="cluster") patchClusterReadiness(value);
+    if(tab==="maintenance") patchMaintenanceChecks(value);
   }
   if(tab==="cluster"&&key==="clusterFeatures") patchClusterFeatures();
   if(tab==="cluster"&&key==="clusterOps"){
@@ -304,6 +278,7 @@ function patchSettingsSecondaryError(tab,key,error){
     const unavailable={unavailable:error&&error.message||"request failed"};
     applyDeveloperReadiness(unavailable);
     if(tab==="cluster") patchClusterReadiness(unavailable);
+    if(tab==="maintenance") patchMaintenanceChecks(unavailable);
   }
   if(tab==="cluster"&&key==="settings"){
     const settings=document.getElementById("cluster-settings");
@@ -327,11 +302,7 @@ async function loadSettingsTab(generation,tab){
     if(body) body.innerHTML=`<div class="empty">${esc(error.message)}<div style="margin-top:12px"><button class="ghost sm" onclick="retrySettingsTab()">Retry</button></div></div>`;
     if(tab==="system"&&body){
       body.innerHTML+=httpsSettingsMount(SETTINGS_DATA.https);
-      const hasSourceLaunch=manifest.secondary.includes("sourceLaunch");
-      if(hasSourceLaunch)body.innerHTML+=sourceLaunchMount(SETTINGS_DATA.sourceLaunch);
       await loadHttpsCard(generation);
-      if(!settingsCurrent(generation,tab)) return false;
-      if(hasSourceLaunch)await loadSourceLaunchCard(generation);
       if(!settingsCurrent(generation,tab)) return false;
     }
     setPageFailure(route,generation,"render_error");
@@ -346,7 +317,6 @@ async function loadSettingsTab(generation,tab){
     // already-rendered roster can open a decision dialog before this secondary
     // response arrives. Other secondary data can keep the ordinary eager cache.
     const staged=tab==="cluster"&&key==="clusterOps";
-    if(tab==="system"&&key==="sourceLaunch")return loadSourceLaunchCard(generation);
     return loadSettingsKey(key,generation,!staged).then(value=>{
       if(settingsCurrent(generation,tab)) patchSettingsSecondary(tab,key,value);
     }).catch(error=>{
@@ -372,6 +342,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
     SETTINGS_LOADED.clear(); SETTINGS_LOADS.clear();
     DV_SETTINGS_POLL_AT=0;
     CLUSTER_LOADED=false; forgetJoinToken();
+    if(typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   }
   const tab=settingsTab();
   // A same-section reload (Refresh nodes) redraws through the loading shell;
@@ -380,6 +351,7 @@ async function viewSettings(generation=++PAGE_RENDER_GENERATION,reset=true){
   // Leaving a section drops any minted join token: it is bearer material, and
   // the operator who switched away is done with it whether or not they said so.
   if(SETTINGS_SHOWN_TAB!==tab) forgetJoinToken();
+  if(SETTINGS_SHOWN_TAB!==tab&&typeof forgetAccessTokenSecret==="function")forgetAccessTokenSecret();
   if(SETTINGS_SHOWN_TAB!==tab&&typeof sharingRetire==="function")sharingRetire();
   if(reset||SETTINGS_SHOWN_TAB!==tab){ CLUSTER_OPEN_NODES=[]; CLUSTER_OPEN_FEATURES=[]; }
   SETTINGS_SHOWN_TAB=tab; LIB_DRAWER=null; USER_DRAWER=null; DEVICE_DRAWER=null;

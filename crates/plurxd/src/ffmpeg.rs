@@ -4566,7 +4566,7 @@ fn merged_output(stdout: &[u8], stderr: &[u8]) -> String {
 /// The thin shell around the subprocess: everything that *decides* anything
 /// from the answer is a pure function below, so a missing binary and a build
 /// without a feature are classified by tested code rather than by the spawn.
-async fn probe_ffmpeg(args: &[&str]) -> Result<String, String> {
+pub(crate) async fn probe_ffmpeg(args: &[&str]) -> Result<String, String> {
     let mut command = tokio::process::Command::new(ffmpeg_bin());
     command.args(args);
     match bounded_command_output(command).await {
