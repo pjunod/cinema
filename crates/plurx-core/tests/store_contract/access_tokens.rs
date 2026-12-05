@@ -348,10 +348,19 @@ async fn api_key_edits_keep_the_key_and_enforce_its_end_date() {
         };
         assert!(store.api_key_update(key.id, clear).await.expect("clear"));
         assert!(store.api_key_expiries().await.expect("expiries").is_empty());
+        // An absent key is a miss; an empty edit is refused outright.
+        let rename = |name: &str| ApiKeyUpdate {
+            name: Some(name.into()),
+            ..ApiKeyUpdate::default()
+        };
         assert!(!store
-            .api_key_update(key.id + 1_000, ApiKeyUpdate::default())
+            .api_key_update(key.id + 1_000, rename("absent"))
             .await
             .expect("absent key"));
+        assert!(store
+            .api_key_update(key.id, ApiKeyUpdate::default())
+            .await
+            .is_err());
         let dated = ApiKeyUpdate {
             expires_at: Some(Some(99)),
             ..ApiKeyUpdate::default()
