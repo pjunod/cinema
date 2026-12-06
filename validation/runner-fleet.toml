@@ -42,7 +42,8 @@
 # Runner names carry their host: `gha-<host>-<role>-<NN>`. Host names here
 # are the fleet's neutral names (`lab1`…`lab6`, `media1`, `maca`, `macb`); the
 # ansible inventory maps each one to the machine it runs on, and the runners
-# are registered under these names.
+# are registered under these names. The spare laptops `x1e`, `x1c` and
+# `intelmac` carry those names on the machines themselves.
 
 version = 1
 
@@ -368,3 +369,52 @@ host = "macb"
 os = "Linux"
 arch = "ARM64"
 labels = ["lab", "ubuntu-26.04", "high-cpu"]
+
+# --- x1e / x1c / intelmac: spare laptops, non-voters, CI only ----------------
+# Three Intel laptops enrolled 2026-12-06. They run nothing but CI, none is a
+# plurx voter, and all three reach the forge over Wi-Fi, so a job here can lose
+# its runner in a way a wired host's cannot. The Forgejo registrations were
+# made by hand with the overflow image's recipe (ci-fleet `deploy/overflow/vm`);
+# they are outside the ansible inventory.
+#
+# `gha-x1e-plurx-compile-01` and `gha-intelmac-plurx-compile-01` are two more
+# carriers of the nonvoter compile pool, under the bounds lab5's carrier has
+# (20 GiB, CPUs 0-3, 4096 tasks, no swap; each job's first step re-checks
+# them). `x1e` has six cores and 32 GB. `intelmac` is a 2019 Intel MacBook Pro;
+# its runner lives in a Lima guest with eight CPUs and 24 GiB that starts when
+# the laptop's user logs in, not at boot. `fast Rust gate` passed on `x1e` in
+# Forgejo run #12618 and on `intelmac` in run #12631, in 23 minutes each.
+[[runners]]
+name = "gha-x1e-plurx-compile-01"
+host = "x1e"
+os = "Linux"
+arch = "X64"
+implicit_labels = false
+labels = ["ci-nonvoter-compile-amd64"]
+
+[[runners]]
+name = "gha-intelmac-plurx-compile-01"
+host = "intelmac"
+os = "Linux"
+arch = "X64"
+implicit_labels = false
+labels = ["ci-nonvoter-compile-amd64"]
+
+# One `general` slot beside the compile carrier on `x1e`, on the two cores the
+# compile pool does not pin (CPUs 4-5 and their siblings), capped at 8 GiB.
+[[runners]]
+name = "gha-x1e-general-01"
+host = "x1e"
+os = "Linux"
+arch = "X64"
+labels = ["lab", "general"]
+
+# `x1c` has four cores and 16 GB: one `general` slot capped at 11 GiB. Forgejo
+# runs #12651, #12654 and #12658 passed `paperwork` and the validation-scope
+# jobs here.
+[[runners]]
+name = "gha-x1c-general-01"
+host = "x1c"
+os = "Linux"
+arch = "X64"
+labels = ["lab", "general"]
