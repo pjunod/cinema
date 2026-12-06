@@ -192,7 +192,10 @@ code (`copy_ride_along.rs`, `fragindex.rs`) hold the detail.
   healthy head (`ridden`), and evicts only another ridden set.
 - **Product:** the Analysis row's `copy_index_riding`, `copy_index_rows`,
   `copy_index_abandoned`; `plurx_copy_index_ride_total{outcome}`; a warn
-  log per abandonment. Cancelling the job stops both.
+  log per abandonment. Cancelling the job stops both. A pass that does not
+  ride says which gate declined it:
+  `plurx_copy_index_ride_declined_total{reason}` and an info log per
+  decline (a current head is logged only at debug).
 - **Post-deploy acceptance, not yet run:** a UHD HDR10 remux and Dolby
   Vision profile 7 and 8 titles ride to `observed`, seal a standalone
   fill's blob, within noise of a non-riding pass. Record it in the ledger.

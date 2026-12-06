@@ -42,7 +42,8 @@
 //! counted, logged, shown on the pass's Analysis row and remembered, so the
 //! file's next pass does not ride.
 use crate::copy_analysis::{
-    record_ride, AnalysisCopyRows, CopyRecipe, CopyRowInspection, PendingCopyRide, RideOutcome,
+    record_ride, record_ride_declined, AnalysisCopyRows, CopyRecipe, CopyRowInspection,
+    PendingCopyRide, RideDeclined, RideOutcome,
 };
 use crate::copy_normalization::{CanonicalNormalizer, CopyNormalizationContract};
 use crate::copyrange::{copy_cut_policy, head_origin, inspect_canonical_row, MAX_PACKETS};
@@ -214,17 +215,18 @@ impl CopyRidePlan {
         stamp: SourceStamp,
     ) -> Option<Self> {
         if !rides_container(file) {
+            record_ride_declined(file.id, RideDeclined::Container);
             return None;
         }
-        let clock = clock?;
+        let Some(clock) = clock else {
+            record_ride_declined(file.id, RideDeclined::NoClock);
+            return None;
+        };
         {
             let mut failed = failed_rides();
             match failed.get(&file.id) {
                 Some(last) if *last == stamp => {
-                    tracing::debug!(
-                        file_id = file.id,
-                        "the last riding pass on this source failed; no copy ride"
-                    );
+                    record_ride_declined(file.id, RideDeclined::LastRideFailed);
                     return None;
                 }
                 // Another source identity is another question.

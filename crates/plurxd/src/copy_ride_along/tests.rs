@@ -211,3 +211,59 @@ async fn a_pass_that_did_not_build_stops_its_ride_without_waiting() {
     assert!(crate::copy_analysis::rides(RideOutcome::NotBuilt) > not_built_before);
     assert!(CopyRidePlan::for_pass(&file, VIDEO, probed(), stamp).is_none());
 }
+
+/// A pass that does not ride says which gate declined it and counts it, so a
+/// title whose index never publishes from its pass is visible as such
+/// instead of waiting silently for a demand.
+#[tokio::test]
+async fn each_declined_ride_is_counted_by_its_gate() {
+    use crate::copy_analysis::{ride_declines, ride_prometheus, RideDeclined};
+    let dir = crate::test_tempdir().expect("directory");
+
+    let (avi, stamp) = media_file(dir.path(), 74_600, "avi");
+    let before = ride_declines(RideDeclined::Container);
+    assert!(CopyRidePlan::for_pass(&avi, VIDEO, probed(), stamp).is_none());
+    assert!(
+        ride_declines(RideDeclined::Container) > before,
+        "the container"
+    );
+
+    let (file, stamp) = media_file(dir.path(), 74_700, "mkv");
+    let before = ride_declines(RideDeclined::NoClock);
+    assert!(CopyRidePlan::for_pass(&file, VIDEO, None, stamp).is_none());
+    assert!(ride_declines(RideDeclined::NoClock) > before, "no clock");
+
+    let plan = CopyRidePlan::for_pass(&file, VIDEO, probed(), stamp).expect("a ride");
+    let (_open, clock) = tokio::io::duplex(64);
+    assert!(CopyRide::start(plan, &file, clock)
+        .finish(false)
+        .await
+        .is_none());
+    let before = ride_declines(RideDeclined::LastRideFailed);
+    assert!(CopyRidePlan::for_pass(&file, VIDEO, probed(), stamp).is_none());
+    assert!(
+        ride_declines(RideDeclined::LastRideFailed) > before,
+        "the same source after a failed ride"
+    );
+
+    let exposition = ride_prometheus();
+    for reason in [
+        "job_authority",
+        "source_mismatch",
+        "custody",
+        "head_current",
+        "head_unreadable",
+        "not_lead",
+        "container",
+        "no_clock",
+        "last_ride_failed",
+        "clock_pipe",
+    ] {
+        assert!(
+            exposition.contains(&format!(
+                "plurx_copy_index_ride_declined_total{{reason=\"{reason}\"}} "
+            )),
+            "{reason} is exposed"
+        );
+    }
+}
