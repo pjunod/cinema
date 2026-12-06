@@ -568,6 +568,7 @@ internal fun HomeTopBar(
             fontWeight = FontWeight.Bold,
         )
     }
+                ThemeId.Marquee -> "cinema"
     val user: @Composable () -> Unit = {
         username?.let {
             Text(it, color = Muted, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 4.dp))
