@@ -1,8 +1,7 @@
 # Marquee in Cinema — plan, ownership and delivery ledger
 
-**Status:** building; web task built and merged into the effort locally,
-two count tests still red (§6), native tasks waiting on a session with lab
-access · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
+**Status:** building; web, Android and Apple tasks built, each a WIP pull
+request into the effort · **Effort:** `E-81F3ED3D82` · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
 · **Written:** 2026-12-06 · **Source baseline:** `a36334e` · **Integration
 branch:** `effort/marquee` · **Owner:** Claude (Fable 5.2 coordinating; Opus
 5.5 sessions building)
@@ -117,14 +116,15 @@ screen in the contract's §6 table.
   · first show library · Shared libraries · Live TV · Recordings · Library
   channels · Search, with Activity and Settings pinned at the bottom.
 
+- 2026-12-06 — Three tests hard-code how many layouts or themes exist:
+  `tests/web/nav-keyboard.test.js` and `tests/web/settings-sections.test.js`
+  count one shared card reach and one appearance menu per layout chrome
+  (four, now five), and `clients/apple/Tests/AppleClientTests.swift` lists
+  the theme labels. The owner approved moving each to include Marquee; the
+  assertions are otherwise unchanged.
+
 ### Open — needs the owner or the next session
 
-- **Two existing tests count layout chromes and are red with a fifth
-  layout:** `tests/web/nav-keyboard.test.js:81` expects four
-  `navKeyboardWireOnce();` and `tests/web/settings-sections.test.js:2201`
-  expects four `id="lookmenu"`. Both counts are now five. They were left
-  unmodified because the task rule was "existing tests pass unmodified";
-  changing 4 to 5 is the honest fix and needs a yes.
 - **Settings → Cluster has no job cards.** The page has a streams count per
   node and no job data; what, why, where and progress live on Activity →
   Nodes. Showing them on Cluster needs a fetch the non-goals rule out, so a
