@@ -139,4 +139,39 @@ final class MarqueeTests: XCTestCase {
             }
         }
     }
+    // MARK: - Shared components
+
+    func testPlaybackMethodBadgeReadsTheControllerLabel() {
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Direct play").kind, .directPlay)
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Direct play · PGS overlay").kind, .directPlay)
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Remux · HLS").kind, .directStream)
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Remux · HLS").label, "Direct Stream")
+        let burn = MarqueePlaybackMethod.classify("Transcode · subtitle burn-in")
+        XCTAssertEqual(burn.kind, .transcode)
+        XCTAssertEqual(burn.label, "Transcode · subtitle burn-in", "Transcode names its reason")
+        XCTAssertEqual(burn.role, .warn)
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Transcode").label, "Transcode")
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Direct play").role, .ok)
+        XCTAssertEqual(MarqueePlaybackMethod.classify("Remux · HLS").role, .info)
+        // Every label the controller can produce maps to a badge.
+        for label in ["Direct play", "Remux · HLS", "Transcode · cached", "Transcode · 1080p", "Offline · 720p · H.264 · AAC"] {
+            XCTAssertFalse(MarqueePlaybackMethod.classify(label).label.isEmpty, label)
+        }
+    }
+
+    func testQualityPillsAreOneFactEachAndSkipSDR() {
+        let badges = [
+            ItemMetadataBadge(kind: .year, symbol: "calendar", mark: "2024", accessibilityLabel: "2024"),
+            ItemMetadataBadge(kind: .runtime, symbol: "clock.fill", mark: "1h 52m", accessibilityLabel: "1h 52m"),
+            ItemMetadataBadge(kind: .resolution, symbol: "4k.tv.fill", mark: nil, accessibilityLabel: "4K"),
+            ItemMetadataBadge(kind: .video, symbol: "film.fill", mark: "HEVC", accessibilityLabel: "HEVC"),
+            ItemMetadataBadge(kind: .dynamicRange, symbol: "sun.max", mark: "DV", accessibilityLabel: "Dolby Vision"),
+            ItemMetadataBadge(kind: .audio, symbol: "waveform", mark: "Atmos", accessibilityLabel: "Dolby Atmos 7.1"),
+            ItemMetadataBadge(kind: .container, symbol: "archivebox", mark: "MKV", accessibilityLabel: "MKV")
+        ]
+        XCTAssertEqual(MarqueeQualityPills.pills(from: badges), ["4K", "Dolby Vision", "Dolby Atmos 7.1"])
+        XCTAssertEqual(MarqueeQualityPills.metadataLine(from: badges), "2024 · 1h 52m")
+        let sdr = [ItemMetadataBadge(kind: .dynamicRange, symbol: "sun.max", mark: "SDR", accessibilityLabel: "SDR")]
+        XCTAssertEqual(MarqueeQualityPills.pills(from: sdr), [])
+    }
 }
