@@ -249,7 +249,10 @@ pub fn acquire_for_installation(i: &InstallationV1) -> Result<StartLock> {
 pub(crate) fn acquire_exclusive_within(i: &InstallationV1, wait: Duration) -> Result<StartLock> {
     let deadline = Instant::now() + wait;
     loop {
-        match acquire(i, true) {
+        match acquire(i, true).and_then(|lock| nothing_runs_from_runtime(i, lock)) {
+            Err(error) if error.code == ErrorCode::UnsafeShutdown && Instant::now() < deadline => {
+                std::thread::sleep(INSTALL_LOCK_POLL);
+            }
             Err(error) if error.code == ErrorCode::Busy => {
                 if Instant::now() >= deadline {
                     let holders = holders(&i.paths.state.join(LOCK_NAME));
@@ -263,6 +266,28 @@ pub(crate) fn acquire_exclusive_within(i: &InstallationV1, wait: Duration) -> Re
             other => return other,
         }
     }
+}
+/// The installer's own proof that the stopped server left nothing behind:
+/// with the exclusive lock held no daemon can start, so a process still
+/// executing from the installed runtime can only be one that outlived it.
+/// Only a macOS native installation runs its media tools from that runtime;
+/// Linux packages answer to systemd, which ends the unit's whole cgroup.
+fn nothing_runs_from_runtime(i: &InstallationV1, lock: StartLock) -> Result<StartLock> {
+    if i.method != InstallMethod::MacosNative {
+        return Ok(lock);
+    }
+    let running = crate::descendants::runtime_processes(&i.paths.runtime)?;
+    if running.is_empty() {
+        return Ok(lock);
+    }
+    drop(lock);
+    Err(Error::new(
+        ErrorCode::UnsafeShutdown,
+        format!(
+            "the stopped server left {} running from its runtime; installation refused",
+            crate::descendants::describe(&running)
+        ),
+    ))
 }
 fn describe(holders: &[(u32, String)]) -> String {
     if holders.is_empty() {

@@ -248,4 +248,23 @@ pub struct ShutdownReceiptV1 {
     pub http_drained: bool,
     pub store_closed: bool,
     pub exit_class: ExitClass,
+    /// What the daemon ended before it exited; any survivor makes the exit
+    /// unclean. Absent only from daemons that predate the reap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_reaped: Option<ChildrenReapedV1>,
+}
+/// The daemon's account of its descendants at exit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ChildrenReapedV1 {
+    /// Processes found still running at shutdown and signalled.
+    pub ended: u32,
+    /// Those that were still running when the daemon gave up on them.
+    pub survivors: Vec<NamedProcessV1>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NamedProcessV1 {
+    pub pid: u32,
+    pub name: String,
 }

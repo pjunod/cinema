@@ -18,7 +18,10 @@
 //! signal re-reads both first, so a recycled pid is never signalled. Zombies
 //! count as gone: they hold no descriptors and run nothing, and reaping them
 //! belongs to their parent (Tokio, for the daemon's own children).
-use crate::{protocol::ErrorCode, Error, Result};
+use crate::{
+    protocol::{ErrorCode, NamedProcessV1},
+    Error, Result,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,20 +43,12 @@ struct Facts {
     name: String,
 }
 
-/// A process that was ended, or that would not end.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EndedProcessV1 {
-    pub pid: u32,
-    pub name: String,
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReapOutcome {
     /// Every process this pass found and signalled.
-    pub ended: Vec<EndedProcessV1>,
+    pub ended: Vec<NamedProcessV1>,
     /// Those still running when the pass gave up.
-    pub survivors: Vec<EndedProcessV1>,
+    pub survivors: Vec<NamedProcessV1>,
 }
 
 /// How long a pass waits for SIGTERM before SIGKILL, and then for SIGKILL.
@@ -70,6 +65,11 @@ impl ReapTimings {
     };
 }
 const POLL: Duration = Duration::from_millis(50);
+
+/// The journal's file name in the installation's state directory.
+pub const JOURNAL_NAME: &str = "child-journal.json";
+/// Names the journal path for the daemon the service launch starts.
+pub const JOURNAL_ENV: &str = "PLURX_DESKTOP_CHILD_JOURNAL";
 
 /// One child the daemon started, as the journal keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +123,7 @@ fn reap(mut find: impl FnMut() -> BTreeMap<u32, Facts>, timings: ReapTimings) ->
         if kill_from.is_some_and(|since| now.duration_since(since) >= timings.kill) {
             break live
                 .values()
-                .map(|facts| EndedProcessV1 {
+                .map(|facts| NamedProcessV1 {
                     pid: facts.pid,
                     name: facts.name.clone(),
                 })
@@ -144,7 +144,7 @@ fn reap(mut find: impl FnMut() -> BTreeMap<u32, Facts>, timings: ReapTimings) ->
     ReapOutcome {
         ended: seen
             .into_iter()
-            .map(|((pid, _), name)| EndedProcessV1 { pid, name })
+            .map(|((pid, _), name)| NamedProcessV1 { pid, name })
             .collect(),
         survivors,
     }
@@ -354,19 +354,24 @@ pub fn sweep_journal(
 /// Processes, other than this one, executing from under `runtime` — any
 /// version closure, not only the selected one: a child of a superseded
 /// version is exactly what must not outlive an installation.
-pub fn runtime_processes(runtime: &Path) -> Result<Vec<EndedProcessV1>> {
-    let root = std::fs::canonicalize(runtime)?.join("versions");
+pub fn runtime_processes(runtime: &Path) -> Result<Vec<NamedProcessV1>> {
+    let root = match std::fs::canonicalize(runtime) {
+        Ok(root) => root.join("versions"),
+        // Nothing runs from a runtime that does not exist.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
     Ok(under(
         crate::process::executables_by_pid()?,
         &root,
         std::process::id(),
     ))
 }
-fn under(running: Vec<(u32, PathBuf)>, root: &Path, own: u32) -> Vec<EndedProcessV1> {
+fn under(running: Vec<(u32, PathBuf)>, root: &Path, own: u32) -> Vec<NamedProcessV1> {
     running
         .into_iter()
         .filter(|(pid, exe)| *pid != own && exe.starts_with(root))
-        .map(|(pid, exe)| EndedProcessV1 {
+        .map(|(pid, exe)| NamedProcessV1 {
             pid,
             name: facts(pid).map(|facts| facts.name).unwrap_or_else(|| {
                 exe.file_name()
@@ -378,7 +383,7 @@ fn under(running: Vec<(u32, PathBuf)>, root: &Path, own: u32) -> Vec<EndedProces
 }
 
 /// "ffmpeg (pid 4012), ffprobe (pid 4013)", for refusals.
-pub fn describe(processes: &[EndedProcessV1]) -> String {
+pub fn describe(processes: &[NamedProcessV1]) -> String {
     processes
         .iter()
         .map(|p| {
@@ -774,13 +779,11 @@ mod tests {
     }
 
     fn uuid_like() -> String {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         format!(
             "{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )
     }
 }
