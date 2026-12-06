@@ -831,7 +831,7 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND state IN ('failed','cancelled')
           AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
-    WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name') THEN 'conflict'
+    WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name', '$.candidate_catalog') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name', '$.candidate_catalog') THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND EXISTS (SELECT 1 FROM background_jobs WHERE id = json_extract(body, '$.id')) THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND json_extract(body, '$.priority') < 2
       AND EXISTS (SELECT 1 FROM background_job_legacy WHERE state = 'awaiting_import') THEN 'queue_full'
@@ -3222,6 +3222,15 @@ pub struct CancelJob {
     pub now_ms: i64,
 }
 
+/// See [`BackgroundJobStore::refresh_output_job_catalog`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefreshOutputJobCatalog {
+    pub job_id: String,
+    pub dedupe_key: String,
+    pub payload: JobPayload,
+    pub now_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelWaiter {
     pub scope: String,
@@ -4377,6 +4386,17 @@ pub trait BackgroundJobStore: Send + Sync {
     /// Cancel a viewer's complete-output preparation only while queued and
     /// with only its original waiter, in the same transaction as the update.
     async fn cancel_unshared_output_job(&self, request: CancelJob) -> Result<bool, StoreError>;
+    /// Give a queued complete-output preparation the catalog of the newest
+    /// playback that joined it. The catalog only lets the job restore its
+    /// selected candidate against the planning snapshot current when it runs,
+    /// so the newest one is the one most likely to still restore; the output
+    /// itself (every other payload field) must be identical. Only a row no
+    /// worker has ever claimed is changed, and its revision moves so a claim
+    /// read against the old payload loses its compare-and-swap.
+    async fn refresh_output_job_catalog(
+        &self,
+        request: RefreshOutputJobCatalog,
+    ) -> Result<bool, StoreError>;
     async fn cancel_waiter(
         &self,
         request: CancelWaiter,
@@ -6782,6 +6802,58 @@ LIMIT 1
                  RETURNING 'true' AS result_json"
                     .to_owned(),
                 encode(&serde_json::json!({"ids":ids,"now_ms":now_ms}))?,
+                true,
+                true,
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
+    async fn refresh_output_job_catalog(
+        &self,
+        request: RefreshOutputJobCatalog,
+    ) -> Result<bool, StoreError> {
+        if uuid::Uuid::parse_str(&request.job_id).is_err()
+            || request.now_ms < 0
+            || request.dedupe_key.is_empty()
+            || !matches!(
+                request.payload,
+                JobPayload::CopyOutputPrepare {
+                    candidate_catalog: Some(_),
+                    ..
+                } | JobPayload::EncodedOutputPrepare {
+                    candidate_catalog: Some(_),
+                    ..
+                }
+            )
+            || request.payload.validate().is_err()
+        {
+            return Err(invalid("invalid output catalog refresh"));
+        }
+        let rows = self
+            .queue_sql(
+                "UPDATE background_jobs SET payload_json = json_extract($1, '$.payload'),
+                    revision = revision + 1, updated_at_ms = json_extract($1, '$.now_ms')
+                 WHERE id = json_extract($1, '$.job_id') AND state = 'queued'
+                   AND kind IN ('copy_output_prepare','encoded_output_prepare')
+                   AND kind = json_extract($1, '$.payload.kind') AND payload_version = 1
+                   AND dedupe_key = json_extract($1, '$.dedupe_key')
+                   AND revision < 9223372036854775807
+                   AND payload_json != json_extract($1, '$.payload')
+                   AND json_remove(payload_json, '$.candidate_catalog')
+                     = json_remove(json_extract($1, '$.payload'), '$.candidate_catalog')
+                   AND checkpoint_json IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM background_job_attempts
+                        WHERE job_id = background_jobs.id)
+                 RETURNING 'true' AS result_json"
+                    .to_owned(),
+                // Through a `Value`, as `enqueue_body` is: the stored payload
+                // text has its keys in that order, and the statement compares
+                // payload text.
+                encode(
+                    &serde_json::to_value(&request)
+                        .map_err(|_| invalid("invalid output catalog refresh"))?,
+                )?,
                 true,
                 true,
             )

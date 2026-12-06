@@ -519,6 +519,7 @@ pub(crate) async fn issue_start(
         source_serving_generation: generation,
         playback,
         split_ingress: true,
+        client: None,
     };
     let ticket = state
         .live_tv
@@ -533,6 +534,7 @@ pub(crate) async fn start_session(
     Path(channel): Path<String>,
     AuthUser(user): AuthUser,
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     body: Option<Json<PublicLiveTvStart>>,
 ) -> Result<Json<LiveTvActivated>, ApiError> {
     // One budget for the whole public start. The stages below each take
@@ -583,6 +585,7 @@ pub(crate) async fn start_session(
         source_serving_generation: ingress_generation,
         playback,
         split_ingress: true,
+        client: crate::delivery::client_label(&headers).map(str::to_owned),
     };
     if request.allows_split() {
         request.split_ingress = tokio::time::timeout_at(
@@ -644,6 +647,17 @@ pub(crate) async fn start_session(
             "Live TV changed while the session was starting; press Watch again",
             serde_json::json!({"retry": "now", "owner_decided": false}),
         ));
+    }
+    // The owner of a relayed start never sees the viewer's request, so this
+    // node keeps the device for Activity to join onto the owner's row. A
+    // replay of the same request reaches here again and keeps the first.
+    if config.owner_node_id != state.node_id {
+        if let Some(client) = request.client.as_deref() {
+            crate::http::internal_activity::record_live_client(
+                &crate::live_tv::live_stop_id(&provisional.capability),
+                client,
+            );
+        }
     }
     Ok(Json(activated))
 }
@@ -1038,6 +1052,7 @@ pub(crate) async fn stop_session(
 ) -> Result<StatusCode, ApiError> {
     let owner = capability_owner(&capability).map_err(api_error)?;
     owner_stop(&state, &owner, &capability).await?;
+    crate::http::internal_activity::forget_live_client(&crate::live_tv::live_stop_id(&capability));
     Ok(StatusCode::NO_CONTENT)
 }
 

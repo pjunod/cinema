@@ -3178,7 +3178,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+spawn(?:_blocking|_local|_for_test)?\\s*\\("
 # Detached blocking jobs hold their custody and credits through
 # completion.
 "crates/plurxd/src/copyrange/split.rs" = 3
-"crates/plurxd/src/copyseg.rs" = 7
+# Includes the test actor owned by the exact FEL return staging regression.
+"crates/plurxd/src/copyseg.rs" = 8
 "crates/plurxd/src/decode_facts/tests.rs" = 1
 "crates/plurxd/src/decoder_health.rs" = 12
 "crates/plurxd/src/decoder_health/owned_drain_tests.rs" = 11
@@ -5112,7 +5113,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/dv_disk/tests.rs" = 4
 "crates/plurxd/src/dv_runtime.rs" = 8
 "crates/plurxd/src/dv_segment.rs" = 15
-"crates/plurxd/src/dv_segment/window_run.rs" = 12
+# The pre-start owner reaps its unclaimed encoder at the rolling candidate cutoff.
+"crates/plurxd/src/dv_segment/window_run.rs" = 13
 "crates/plurxd/src/ffmpeg.rs" = 11
 "crates/plurxd/src/ffmpeg/linux_dolby.rs" = 1
 "crates/plurxd/src/ffmpeg/tests.rs" = 12
@@ -5355,7 +5357,8 @@ pattern = "(?:[A-Za-z_]\\w*::)+(?:sleep|sleep_until|interval|interval_at|timeout
 "crates/plurxd/src/transcode/manager/processed_reuse_tests.rs" = 4
 "crates/plurxd/src/transcode/manager/produce.rs" = 7
 # This is the same bounded return-segment poll counted under all-async-sleeps.
-"crates/plurxd/src/transcode/manager/publication.rs" = 39
+# The owned Profile 8.1 candidate has one fixed producer budget.
+"crates/plurxd/src/transcode/manager/publication.rs" = 40
 "crates/plurxd/src/transcode/manager/start.rs" = 11
 "crates/plurxd/src/transcode/media_origin.rs" = 1
 "crates/plurxd/src/transcode/producer/attempt_child/settlement_tests.rs" = 1

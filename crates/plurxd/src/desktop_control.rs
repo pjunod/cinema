@@ -139,6 +139,29 @@ struct Preparation {
     peer: Peer,
 }
 
+/// Whether this process confined the launch lock its wrapper named.
+static LAUNCH_LOCK_CONFINED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// The wrapper's shared launch lock stands for this daemon process alone, but
+/// it arrives inheritable so it could cross the wrapper's exec. Mark it
+/// close-on-exec before any thread or child exists; otherwise every media
+/// child shares the lock and can refuse the installation that follows a clean
+/// stop. A wrapper from before the descriptor was named leaves nothing to
+/// confine; `from_environment` reports that once logging exists.
+pub(crate) fn confine_launch_lock() -> anyhow::Result<()> {
+    let Some(receipts) = std::env::var_os("PLURX_DESKTOP_RECEIPT_DIR") else {
+        return Ok(());
+    };
+    let state = Path::new(&receipts)
+        .parent()
+        .context("desktop receipt directory has no parent")?;
+    let confined = plurx_desktop_control::launch_lock::confine_inherited_from_environment(state)
+        .map_err(|error| anyhow::anyhow!(error.message))
+        .context("confining the inherited launch lock")?;
+    let _ = LAUNCH_LOCK_CONFINED.set(confined);
+    Ok(())
+}
+
 enum ShutdownOwner {
     Native(NativeDesktopOutage),
     Replicated(Box<PlannedOutageLeaseGuard>),
@@ -249,6 +272,11 @@ impl DesktopControl {
         }
         validate_directory(socket.parent().context("missing socket parent")?, uid)?;
         validate_directory(&receipts, uid)?;
+        if LAUNCH_LOCK_CONFINED.get() != Some(&true) {
+            tracing::warn!(
+                "the service wrapper named no launch-lock descriptor; children of this server share its launch lock until the wrapper is upgraded"
+            );
+        }
         let start_generation = process_generation(std::process::id())?;
         #[cfg(target_os = "linux")]
         let supervisor = SupervisorIdentityV1 {

@@ -685,7 +685,7 @@ pub fn service_launch_entry() -> i32 {
             if i.method == InstallMethod::MacosNative {
                 controller::boot_reconcile(&i)?;
             }
-            let _launch = crate::launch_lock::acquire(&i, false)?;
+            let launch = crate::launch_lock::acquire(&i, false)?;
             let path = native::daemon_path(&i)?;
             let parent = path
                 .parent()
@@ -700,6 +700,11 @@ pub fn service_launch_entry() -> i32 {
                 .env(
                     "PLURX_DESKTOP_RECEIPT_DIR",
                     i.paths.state.join("shutdown-receipts"),
+                )
+                // The daemon confines this descriptor to itself before it spawns anything.
+                .env(
+                    crate::launch_lock::INHERITED_FD_ENV,
+                    launch.inherited_fd().to_string(),
                 );
             if i.method == InstallMethod::MacosNative {
                 for (key, tool) in [("PLURX_FFMPEG", "ffmpeg"), ("PLURX_FFPROBE", "ffprobe")] {

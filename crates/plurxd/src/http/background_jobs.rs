@@ -506,12 +506,25 @@ pub async fn prioritize_enhancement(
             )
         })
         .ok_or(ApiError::NotFound("enhancement job"))?;
-    if !state.store.prioritize_enhancement_job(&id, now_ms).await? {
+    if state.store.prioritize_enhancement_job(&id, now_ms).await? {
+        return Ok(Json(json!({"id": id, "prioritized": true})));
+    }
+    // A claim takes the job off the front, so the store has nothing to raise
+    // once the title is being worked on. Wanting it sooner is already met;
+    // say so rather than refuse. Nothing is recorded for a later retry.
+    let running = state
+        .store
+        .background_job(&id)
+        .await?
+        .is_some_and(|current| current.state == JobState::Running);
+    if !running {
         return Err(ApiError::Conflict(
             "This enhancement job could not be prioritized".into(),
         ));
     }
-    Ok(Json(json!({"id": id, "prioritized": true})))
+    Ok(Json(
+        json!({"id": id, "prioritized": false, "running": true}),
+    ))
 }
 
 pub async fn cancel(
