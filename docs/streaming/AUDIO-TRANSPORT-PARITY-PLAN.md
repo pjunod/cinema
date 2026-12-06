@@ -1,6 +1,6 @@
 # Audio: pass through when possible, best supported quality otherwise, on every transport
 
-**Status** Proposal for review · **Date** 2026-12-05 · **Effort** E-7C1CCB6AAD
+**Status** Proposal, revised after review R-A5127D4B round 1 · **Date** 2026-12-05 · **Effort** E-7C1CCB6AAD
 (umbrella; slice E-13ACC64C38 owns draft PR #2267) · **Author** Claude (Fable)
 
 This is a plan, not an implementation. It extends
@@ -42,9 +42,12 @@ or native FEL split drops the muxed claim (#2267 narrows this); a non-zero
 
 After a refused copy `resolve_audio` encodes E-AC-3 (≤6 ch, 640k), else AC-3,
 else AAC. Encodes never exceed 6 channels and never stay lossless. No other
-source track is considered, and no embedded core is extracted (`truehd_core`
-and `dca_core` appear nowhere in the tree). Clients that send no sink claim
-get stereo AAC at 160–256k.
+source track is considered, and no core is extracted (`truehd_core` and
+`dca_core` appear nowhere in the tree). A client that sends no sink claim
+keeps the legacy contract (`resolve_audio`, `audio.rs`): compatible copy and
+remux audio is preserved; a six-channel copy-video conversion encodes AAC 5.1
+at 320k, other copy-video conversions keep the source channel count at 256k;
+only a full video transcode is stereo AAC at 160k.
 
 ### 2.3 Nothing models object audio or DTS profiles
 
@@ -68,128 +71,209 @@ TrueHD/DTS claims are also spread over three wire fields by route
 
 ## 3. Proposal
 
-### 3.1 One audio decision, then a carrier
+Revised after Astra review R-A5127D4B round 1; the finding each change answers
+is given in brackets.
 
-Resolve audio once per playback from (source track facts, client claim,
-sync offset). The result names an **essence**: the source packets, a derived
-essence (core extraction, prepared derivative), or an encode recipe. The
-video route is not an input.
+### 3.1 One audio decision per offered soundtrack, then a carrier
 
-A second, small question is then asked of the chosen transport: can this
-container, as this client's player reads it, carry that essence? That is a
-property of (container, sample entry, player), not of a route enum. Every
-fMP4 packager (muxed, split rendition, rolling, encoded VOD) uses one shared
-carrier table and one sample-entry writer: `mp4a`, `ac-3`, `ec-3` (with the
-JOC extension and HLS `CHANNELS` signalling), `mlpa`, DTS entries, `fLaC`,
-`Opus`, `alac`. Where a player cannot read an entry in one packaging but can
-in another, the transport choice follows the audio decision, not the reverse.
+Resolve audio from (source track facts, client claim, sync offset). The
+result names an **essence**: the source packets, a derived essence (core
+extraction, verified companion track, prepared derivative), or an encode
+recipe. The video route is not an input to the ranking.
 
-Consequences:
+**Granularity and replay [F-1].** The decision is frozen per *offered
+soundtrack* and *playback generation*, not once per session. Split VOD
+already seals a vector of (source index, rendition ID, init ID, production
+mode) in `vod_copy_layout.rs`; each alternate is resolved before the master
+that names it is published, and a language switch or a replayed URI consumes
+that sealed binding. A session-global "selected track" is never consulted
+when serving an issued rendition, so an old URI can never regenerate
+different bytes. Video stays shared across languages.
 
-- Encoded VOD audio leaves the video lattice and becomes an audio rendition
-  resolved like any other. This removes the "never copies" row.
-- Muxed and split deliver the same essence; muxed is the same packets
-  interleaved. `MuxedFmp4CopyClaim` and `hls_truehd_sample_entry` collapse
-  into the general sink claim plus a per-carrier sample-entry claim.
-- A sync offset is applied as a timestamp shift on copied audio where the
-  carrier allows it, so it no longer forces an encode.
-- Parity is testable: one table-driven test asserts the same
-  `delivered_audio` for the same (track, claim) across every route.
+**Carrier selection under constraints [F-2].** The chosen transport is then
+asked whether it can carry the essence, as a property of (container, sample
+entry, player build), not of a route enum. Every fMP4 packager uses one
+carrier table and one sample-entry writer (`mp4a`, `ac-3`, `ec-3` with the
+JOC extension and HLS `CHANNELS` signalling, `mlpa`, DTS entries, `fLaC`,
+`Opus`, `alac`). Picture and request constraints come first: subtitle burn,
+the native FEL path, an explicit muxed retry, a live window and direct play
+(original bytes) each restrict the packagings available. The planner picks
+the highest-ranked feasible (essence, carrier) pair inside those
+constraints; it never changes a picture decision to admit audio. When no
+feasible pair preserves the ranked essence it falls back down the ranking
+(3.2) and records the excluding constraint as the reason.
 
-### 3.2 Quality-ranked fallback
+**Carrier qualification [F-2].** A carrier-table cell is advertised only
+after it is qualified on a versioned player build, separately for muxed and
+for audio-only renditions: AVPlayer (iOS/tvOS), Media3 1.10.1, hls.js on
+each browser's MSE, and mpv/libavformat. Parser support is not
+qualification; the receipt is decoded or passed-through output with correct
+grouping, master signalling, seeks and picture mode, checked on actual
+packets. Unqualified cells stay refused and fall back.
 
-When the source essence cannot be delivered, rank candidates for that
-receiving end and take the first admitted:
+**Encoded VOD [F-3].** The encoded window keeps its canonical producer,
+`EncodedSplitV1` sealing and the muxed AAC lattice as its fallback. A
+non-AAC soundtrack is added as a **versioned companion rendition**: its own
+verified packet (or derivative) index mapped onto the same video
+presentation clock, with independently keyed init and segments. It never
+reuses the film-global 1024-sample cuts, preroll or producer keys, so a cold
+seek cannot hit a stale AAC entry. Tests: overlapping windows, first and
+last samples, producer restart, remote replay and reuse of a legacy cache.
 
-1. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
-   allows), for a client that decodes it at that channel count.
-2. Embedded core extracted without re-encoding (AC-3 core of TrueHD where
-   present, DTS core of DTS-HD MA).
-3. A same-language sibling track that can be copied, when it is not a
-   commentary or description track and is not lower quality than the best
-   encode available. Live TV's `select_audio_track` already does a version
-   of this.
-4. Lossy encode at the source layout up to the sink's channel ceiling
-   (E-AC-3 7.1 at a higher rate, then 5.1).
-5. Today's ladder.
+**Sync offset [F-4].** A non-zero `audio_offset_ms` stays an encode on the
+existing filter path (`transcode/mod.rs`: silence for positive, trim and
+rebase for negative) unless a carrier is shown to reproduce exact
+presentation. Copy with an offset is admitted per carrier only with a
+receipt for start, a mid-file seek and the final segment, including preroll
+and duration, and only for shifts that move whole frames or are positive
+(an edit list or an initial gap the player is shown not to normalise away).
+A negative sub-frame trim always encodes.
 
-The rank is by fidelity to the selected track, so a sibling never outranks a
-lossless re-encode of the selected one. The legacy stereo defaults go away:
-an absent claim resolves through the same ranking with a conservative
-stereo-decoder claim.
+Muxed and split deliver the same essence where both are qualified for it.
+`MuxedFmp4CopyClaim` and `hls_truehd_sample_entry` collapse into the general
+sink claim plus per-carrier sample-entry claims (under the versioning in
+3.3). Parity is testable: one table-driven test asserts the same
+`delivered_audio` for the same (track, claim, constraints) across every
+route where the constraints admit the same carriers, and the recorded reason
+where they do not.
+
+### 3.2 Quality-ranked fallback [F-5, F-6]
+
+Candidates are compared for the *selected program* and the *current
+renderer*. Ranking, first admitted wins:
+
+1. The source essence (copy).
+2. **Object-preserving** forms when the renderer renders objects: a
+   verified-equivalent JOC companion track, or a prepared JOC derivative
+   (3.4). Objects outrank channel count, so TrueHD Atmos on a JOC-capable
+   route takes an equivalent JOC track before FLAC 7.1.
+3. Lossless re-encode keeping the layout (FLAC, or PCM where the carrier
+   allows), for a client that decodes it at that channel count, with the
+   encoder qualified for that target layout.
+4. A core extracted without re-encoding where the bitstream really embeds
+   one: `dca_core` for DTS-HD MA/DTS:X carrying a compatible DTS core.
+   TrueHD has no embedded AC-3 core (`truehd_core` only strips Atmos
+   extensions and still emits TrueHD), so the Blu-ray **AC-3 companion** is
+   modelled as its own candidate: an independently identified AC-3 track or
+   packet stream with matching program and timing.
+5. A sibling track, only when established as the *same program*: same
+   language and role (not commentary or description), confirmed sync, and
+   equivalence recorded from stream facts. An ordinary same-language
+   alternate is a different program until then and is not a fallback.
+6. Lossy encode at the source layout up to the sink's channel ceiling
+   (E-AC-3 7.1, then 5.1), with the encoder qualified for that layout.
+7. Today's ladder.
+
+**Absent claims [F-7].** Clients that send no claim keep the legacy contract
+exactly (copy/remux preserved, AAC 5.1 320k on six-channel copy-video
+conversion, stereo AAC 160k on full transcode), including the legacy untyped
+key and old snapshot replay. The ranking applies only to callers that opt in
+with the versioned claim in 3.3.
 
 ### 3.3 Object audio and profiles as facts
 
 - **Probe:** add `profile` and `object_audio` to `AudioStream` (TrueHD
-  presentation with Atmos, E-AC-3 JOC, DTS-HD MA, DTS:X) from stream
-  parameters, not titles.
-- **Claim:** each sink entry states its evidence — local decode, qualified
-  hardware offload, or receiver passthrough — and whether it renders objects
-  for that codec. Android's `E_AC3_JOC` encoding and Linux's `iec958`
-  formats already supply some of this.
-- **Decision and identity:** `AudioDelivery` records essence provenance and
-  whether objects survive; both enter `byte_identity`.
-- **Diagnostics:** `delivered_audio` and each client's info panel show
-  delivered essence, reason, and device output; badges come from the probe.
+  presentation with Atmos, E-AC-3 JOC with its complexity index, DTS-HD MA,
+  DTS:X, DTS core presence) from stream parameters, not titles.
+- **Claim (versioned) [F-7]:** a new claim version in which each sink entry
+  states its evidence (local decode, qualified hardware offload, receiver
+  passthrough) and whether it renders objects for that codec. Older callers
+  keep their current fields and meaning.
+- **Decision and identity [F-8]:** `AudioDelivery` records essence
+  provenance and whether objects survive. Byte identity includes everything
+  that changes bytes. Decoder compatibility for prepared handoffs is
+  versioned separately from byte identity: `presentation_identity` grows
+  from (codec, channels) to the actual init/configuration plus the
+  advertised profile and object contract (for E-AC-3: JOC or not, and the
+  master `CHANNELS` value). `preparation.rs` admits a successor across a
+  splice only when that matches; otherwise the master is reissued. Rendering
+  evidence (what the TV did) stays out of byte keys.
+- **Diagnostics:** `delivered_audio` and each client's info panel show the
+  delivered essence, the reason, and the device output; badges come from the
+  probe.
 
-### 3.4 Atmos for receivers without TrueHD
+### 3.4 Atmos for receivers without TrueHD [F-9]
 
-The only common format for the two measured setups is E-AC-3 JOC. No
-qualified encoder is deployed. Candidate chain, from the projects' READMEs
-only: `truehdd` or `oadec` (TrueHD → DAMF/ADM BWF; decode only; Apache-2.0 /
-GPL-3.0-only) into JOCForge (ADM BWF → E-AC-3 JOC; Apache-2.0; file-based;
-5.1 is its validated path; its README records a silent-playback case on the
-iOS system decoder). None claims hardware recognition.
+The only common format for the two measured setups is E-AC-3 JOC. Order of
+preference:
 
-So: a spike on one excerpt, qualified on both setups, before any production
-path. If it qualifies, it ships as a **prepared derivative** using the
-existing prepared-TrueHD soundtrack artifact machinery, keyed to source
-generation, track index, recipe and tool versions. A prepared derivative is
-just another essence in 3.1, so it is available on every transport. Live JOC
-encoding is out of scope until a streaming chain is shown to exist.
+1. A verified-equivalent JOC companion already in the source.
+2. A prepared derivative from a licensed Dolby Encoding Engine ADM/DAMF path,
+   if one is available to the owner.
+3. The experimental chain `truehdd` or `oadec` (TrueHD → DAMF/ADM BWF) into
+   JOCForge (ADM BWF → E-AC-3 JOC; file-based; 5.1 is its validated path;
+   its README records a silent-playback case on the iOS system decoder).
 
-### 3.5 Clients
+Whichever source is used, it ships only as a **prepared derivative** in the
+existing prepared-soundtrack artifact machinery, keyed to source generation,
+track index, recipe and tool versions, and therefore available on every
+transport through 3.1. Live JOC encoding is out of scope.
+
+**Acceptance receipt, per setup (Hisense U7 internal speakers; Apple TV 4K
+to Sonos Arc):** excerpt and tool versions; an independent parse of the JOC
+extension and `dec3` complexity; HLS `CHANNELS` matching it; sustained
+audible playback and a seek; the device's own indication (U7 input/render
+mode; Sonos app Now Playing "Dolby Atmos", with the Apple TV audio settings
+recorded); and a plain E-AC-3 control under the same settings. Delivered-JOC
+evidence and device-rendering evidence are recorded separately. If an
+encoder or renderer receipt cannot be obtained, the effort records the
+concrete blocker (AC-7).
+
+### 3.5 Clients and route changes [F-10]
 
 Each client reports the three kinds of evidence for its current route in the
-one sink claim, and re-reports on route change so the server can renegotiate
-the running playback. Android additionally needs the Media3 fMP4 TrueHD
-items qualified; Linux sends its route claim on any mpv; Apple replaces the
-HDMI heuristic with the best evidence AVFoundation offers.
+versioned claim. Android adds TrueHD/DTS/JOC claims and qualifies Media3 fMP4
+TrueHD; Linux sends its route claim on any mpv; Apple replaces the HDMI
+heuristic with the best evidence AVFoundation offers; web reports MSE decode
+only.
 
-### 3.6 Relation to #2267
+Route changes replace the running generation, not patch it:
+
+- The client canonicalises and deduplicates its evidence and coalesces
+  churn (HDMI and Bluetooth notifications arrive in bursts) before
+  reporting.
+- Each report carries a monotonic route generation; the server fences on it,
+  so a delayed preparation for an older claim can never be installed after
+  a newer one.
+- The successor keeps position and selected track; the incumbent retires
+  only after the successor has started.
+- The first real carrier slice ships with one client doing this plus its
+  diagnostics. Tests: disconnect, flapping, and replay of a stale successor.
+
+### 3.6 Relation to #2267 [F-11]
 
 #2267 admits the muxed TrueHD claim during Dolby Vision conversion when
-native FEL is ruled out. Its open issue is that planner
-(`could_use_native_fel`) and worker (`native_fel_split_requested`) use
-different predicates: the worker honours an explicit `split_audio=false`,
-the planner does not. A single shared predicate over (caps, transport,
-explicit split choice) fixes that. Under 3.1 the question disappears, since
-audio no longer depends on whether video goes split.
+native FEL is ruled out. At `4239cc93f` the planner (`could_use_native_fel`)
+treats an absent or invalid transport as possibly native, while the worker
+additionally requires automatic mode, an effective native transport, `hev1`
+and `(split_audio || !plays_split_av())`, so an explicit `split_audio=false`
+suppresses split only for split-capable clients. The fix is one normalised
+native-FEL eligibility predicate shared by planning, the worker and intent
+identity, computed *before* the audio carrier is chosen. Tests: automatic
+and manual; `split_audio` omitted, false and true; tokenless `hev1`; and the
+effective transport. Picture eligibility stays a constraint under 3.1; the
+new audio policy does not remove it.
 
 ## 4. Proposed order
 
 1. This design, reviewed and ratified.
-2. Probe and claim facts (3.3), additive on the wire.
-3. Single decision and shared carrier table (3.1) with the parity test,
-   one packager at a time behind the same decision.
-4. Ranked fallback (3.2).
-5. Clients (3.5) and diagnostics.
-6. JOC spike (3.4), independent of 2–5.
+2. Probe facts and the versioned claim (3.3), additive on the wire.
+3. Single per-soundtrack decision, shared carrier table and carrier
+   qualification matrix (3.1) with the parity test, one packager at a time;
+   the first carrier slice ships with one client's route-change handling and
+   diagnostics (3.5).
+4. Ranked fallback (3.2), including the AC-3 companion and `dca_core`.
+5. Encoded-VOD companion rendition (3.1) and remaining clients.
+6. JOC acceptance (3.4), independent of 2–5.
 
 ## 5. Open questions
 
-1. Is "essence then carrier" sound against the split-HLS rendition contract,
-   shared-video multilingual VOD, prepared successors and replay identity?
-2. Can encoded VOD audio leave the film-global AAC lattice without breaking
-   segment alignment, seek and the cache producer claim?
-3. Which fMP4 sample entries do AVPlayer, Media3 1.10.1, hls.js/MSE and mpv
-   actually read in muxed versus audio-only renditions? Where they differ,
-   is "transport follows audio" acceptable?
-4. Is the fallback rank right, in particular sibling track versus encode of
-   the selected track, and FLAC 7.1 in fMP4 on each player?
-5. Is a timestamp shift a safe replacement for the offset-forces-encode
-   rule on every carrier?
-6. Should mid-playback renegotiation reuse the existing re-plan path, and
-   what bounds it so a flapping route cannot thrash a session?
-7. Is there a better route to JOC than the chain in 3.4, and what is the
-   minimum evidence to call Atmos delivered on each setup?
+Round 1 answered the original seven; their answers are folded into section 3.
+Still open, to be settled by measurement rather than review:
+
+1. The carrier qualification matrix (3.1): which (sample entry, muxed or
+   audio-only, player build) cells pass.
+2. Whether any carrier reproduces exact presentation for a copied offset
+   (3.1, sync offset), or offsets stay encode-only.
+3. Whether a JOC source or encoder chain passes the 3.4 receipt on both
+   setups.
