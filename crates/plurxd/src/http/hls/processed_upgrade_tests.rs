@@ -10,7 +10,7 @@ fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {
 
     let mut caps = DeviceCaps {
         transports: vec!["hls-split-av-v1".to_owned()],
-        hls_hevc_sample_entries: Some(vec!["hvc1".to_owned()]),
+        hls_hevc_sample_entries: Some(vec!["hev1".to_owned()]),
         ..DeviceCaps::default()
     };
     assert!(linux_picture_splice_admitted(
@@ -30,13 +30,18 @@ fn linux_picture_splice_requires_the_negotiated_mpv_hevc_split() {
             claims
         ));
     }
-    caps.hls_hevc_sample_entries = Some(vec!["hev1".to_owned()]);
+    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned()]);
     assert!(!linux_picture_splice_admitted(
         Presentation::Vod,
         Some("mpv"),
         Some(&caps)
     ));
-    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned()]);
+    caps.hls_hevc_sample_entries = Some(vec!["hvc1".to_owned(), "hev1".to_owned()]);
+    assert!(linux_picture_splice_admitted(
+        Presentation::Vod,
+        Some("mpv"),
+        Some(&caps)
+    ));
     caps.transports.clear();
     assert!(!linux_picture_splice_admitted(
         Presentation::Vod,

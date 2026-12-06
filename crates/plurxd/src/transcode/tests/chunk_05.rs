@@ -2027,6 +2027,7 @@ async fn d3_start(
             false,
             false,
             false,
+            false,
             None,
             None,
             #[cfg(target_os = "linux")]

@@ -41,8 +41,7 @@ const FIRST_FRAME_WINDOW: std::time::Duration = std::time::Duration::from_secs(1
 /// ever reports a frame for.
 const MAX_INTENTS: usize = 512;
 
-#[cfg(any(target_os = "linux", test))]
-fn linux_picture_splice_admitted(
+pub(crate) fn linux_picture_splice_admitted(
     presentation: crate::transcode::Presentation,
     transport: Option<&str>,
     caps: Option<&plurx_core::playback::DeviceCaps>,
@@ -54,7 +53,7 @@ fn linux_picture_splice_admitted(
                 && caps
                     .hls_hevc_sample_entries
                     .as_ref()
-                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hvc1"))
+                    .is_some_and(|entries| entries.iter().any(|entry| entry == "hev1"))
         })
 }
 
@@ -1324,7 +1323,7 @@ where
     let hdr10_pictures_only = (android_vod || linux_vod)
         && state
             .transcode
-            .rolling_supports_hdr10_picture_upgrade(&intent.session_id)
+            .rolling_supports_hdr10_picture_upgrade(&intent.session_id, linux_player)
             .await;
     #[cfg(not(target_os = "linux"))]
     let hdr10_pictures_only = false;
