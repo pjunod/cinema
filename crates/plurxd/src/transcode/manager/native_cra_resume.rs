@@ -215,8 +215,7 @@ impl TranscodeManager {
             audio_recipe,
             &init,
             &fragment,
-            origin,
-            tick,
+            (origin, tick),
             &resume,
             requested_us,
         )?;
@@ -484,8 +483,7 @@ fn verify_audio_anchor(
     recipe: EncodedAudioClock,
     init: &Init,
     fragment: &fmp4::Fragment,
-    origin: DvSourceOrigin,
-    source_tick: (u32, u32),
+    source_clock: (DvSourceOrigin, (u32, u32)),
     resume: &fmp4::video_splice::VerifiedCraResume,
     requested_us: u64,
 ) -> Result<(), String> {
@@ -498,6 +496,7 @@ fn verify_audio_anchor(
         .ok_or("native CRA Resume has no qualified audio clock")?;
     let audio_input_clock = std::str::from_utf8(&capture.audio_input_clock)
         .map_err(|_| "native CRA Resume audio input clock is malformed")?;
+    let (origin, source_tick) = source_clock;
     let (origin_num, origin_den) = origin.exact();
     // Matroska reports a whole demux tick; rescaling adds at most one audio tick.
     let source_tick_us = (u64::from(source_tick.0) * 1_000_000).div_ceil(u64::from(source_tick.1));
