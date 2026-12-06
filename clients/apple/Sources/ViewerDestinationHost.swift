@@ -478,7 +478,7 @@ struct SwiftUIViewerDestinationHost: View {
 
     private var configuration: SwiftUITabChromeConfiguration {
         SwiftUITabChromeConfiguration(layout: layout,
-            hideBar: layout == .meridian || marqueeOwnsBar || hidesStandardBar, expanded: expanded,
+            hideBar: layout == .meridian || hidesStandardBar || marqueeOwnsBar, expanded: expanded,
             chromeFocusRequested: layout == .meridian && chromeFocusRequested)
     }
     /// Marquee draws its own top tab pill on tvOS; on iPhone and iPad it uses
