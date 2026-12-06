@@ -77,6 +77,64 @@ pub(super) struct VersionOwners {
     document: bool,
     reaped_status: Option<std::process::ExitStatus>,
     uncertain_close: bool,
+    // Declared last so the child is closed or handed to the reaper first.
+    keeper: Option<LaunchKeeper>,
+}
+
+/// The thread that forked a native root, parked until that root is gone.
+///
+/// The root installs PDEATHSIG, which Linux binds to the forking thread, not
+/// the process. A Tokio blocking worker retires after it idles, which would
+/// SIGKILL a probe still running; the shared Command spawner would serialize
+/// every launch behind a root's whole entry. One parked thread per live root
+/// (at most MAX_ROOTS) keeps the root's parent alive without either.
+pub(super) struct LaunchKeeper {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+const LAUNCH_KEEPER_STACK_BYTES: usize = 1024 * 1024;
+
+/// Runs one native entry on a fresh keeper thread inside the caller's
+/// runtime, and keeps that thread parked while the entry left a child.
+fn enter_on_keeper(
+    work: impl FnOnce() -> (VersionOwners, Result<NativeDomainIdentity, DecodeFactError>)
+        + Send
+        + 'static,
+) -> (VersionOwners, Result<NativeDomainIdentity, DecodeFactError>) {
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    let (result_sender, result) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("plurx-native-root".into())
+        .stack_size(LAUNCH_KEEPER_STACK_BYTES)
+        .spawn(move || {
+            let entered = {
+                let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                work()
+            };
+            let keep = entered.0.child.is_some();
+            if result_sender.send(entered).is_ok() && keep {
+                // Returns once the owner drops its keeper.
+                let _ = released.recv();
+            }
+        });
+    if let Err(error) = spawned {
+        return (VersionOwners::default(), Err(spawn_error(error)));
+    }
+    match result.recv() {
+        Ok((mut owners, entered)) => {
+            if owners.child.is_some() {
+                owners.keeper = Some(LaunchKeeper { _release: release });
+            }
+            (owners, entered)
+        }
+        Err(_) => (
+            VersionOwners::default(),
+            Err(spawn_error(
+                "native root keeper stopped before entry returned",
+            )),
+        ),
+    }
 }
 
 pub(super) type PendingLaunch =
@@ -217,6 +275,7 @@ impl VersionOwners {
                     self.reaped_status = Some(std::process::ExitStatus::from_raw(status));
                     if child.reap_refused_native()? {
                         self.child = None;
+                        self.keeper = None;
                     }
                 }
             }
@@ -352,13 +411,11 @@ pub(super) async fn collect(
         .map_err(|_| DecodeFactError::CacheInvariant)?
         .cutoff
         .clone();
-    // The contained root installs PDEATHSIG, so it forks on the persistent
-    // owner thread; a retiring blocking worker would kill it.
+    // The contained root installs PDEATHSIG: fork it on a keeper thread.
     let pending = tokio::task::spawn_blocking(move || {
-        crate::process::on_child_owner(move || {
+        enter_on_keeper(move || {
             VersionOwners::enter(selected, &executable, &path, &cutoff, deadline)
         })
-        .unwrap_or_else(|error| (VersionOwners::default(), Err(spawn_error(error))))
     });
     let (original, domain) = join_pending(&slot, pending, deadline).await?;
     let mut original = CapturedProbeOwner::new(original, Some(Arc::clone(&slot)), retain_owners);
@@ -463,6 +520,7 @@ pub(super) async fn collect(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     original.child = None;
+    original.keeper = None;
     original
         .supervisor
         .as_mut()
@@ -534,12 +592,11 @@ pub(super) async fn collect_document(
         ProbeProjection::HevcConfiguration(_) => FixedProbeRootOutput::HevcConfiguration,
         _ => return Err(DecodeFactError::CacheInvariant),
     };
-    // Forks on the persistent owner thread for the same PDEATHSIG reason.
+    // Forked on a keeper thread for the same PDEATHSIG reason.
     let pending = tokio::task::spawn_blocking(move || {
-        crate::process::on_child_owner(move || {
+        enter_on_keeper(move || {
             VersionOwners::enter_document(factory, limits, prepared, supervisor, &cutoff, deadline)
         })
-        .unwrap_or_else(|error| (VersionOwners::default(), Err(spawn_error(error))))
     });
     let (owners, domain) = join_pending(&slot, pending, deadline).await?;
     let mut owners = CapturedProbeOwner::new(owners, Some(Arc::clone(&slot)), retain_owners);
@@ -676,6 +733,7 @@ pub(super) async fn collect_document(
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     owners.child = None;
+    owners.keeper = None;
     let supervisor = owners
         .supervisor
         .as_mut()

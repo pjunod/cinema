@@ -401,51 +401,6 @@ pub fn output_job_owned_blocking(
     output
 }
 
-/// Runs `work` on the one persistent child-owner thread and waits for it.
-/// Linux binds a child's parent-death signal to the thread that forks it, so
-/// every launch that installs PDEATHSIG, including contained native launches,
-/// must fork here rather than on a Tokio blocking worker that may retire.
-/// Work already on the owner thread runs inline.
-#[cfg(target_os = "linux")]
-pub(crate) fn on_child_owner<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> io::Result<T> {
-    use std::sync::{mpsc, LazyLock};
-    type Request = Box<dyn FnOnce() + Send>;
-    const NAME: &str = "plurx-child-owner";
-    static OWNER: LazyLock<Result<mpsc::SyncSender<Request>, String>> = LazyLock::new(|| {
-        let (sender, receiver) = mpsc::sync_channel::<Request>(0);
-        std::thread::Builder::new()
-            .name(NAME.into())
-            .spawn(move || {
-                while let Ok(request) = receiver.recv() {
-                    request();
-                }
-            })
-            .map(|_| sender)
-            .map_err(|error| error.to_string())
-    });
-    if std::thread::current().name() == Some(NAME) {
-        return Ok(work());
-    }
-    let owner = OWNER
-        .as_ref()
-        .map_err(|error| io::Error::other(error.clone()))?;
-    // Run inside the caller's runtime: launched children register with its
-    // reactor, and source services the work opens need its context.
-    let runtime = tokio::runtime::Handle::try_current().ok();
-    let (sender, receiver) = mpsc::sync_channel(1);
-    owner
-        .send(Box::new(move || {
-            let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
-            let _ = sender.send(work());
-        }))
-        .map_err(|_| io::Error::other("child owner thread stopped"))?;
-    receiver
-        .recv()
-        .map_err(|_| io::Error::other("child owner thread lost its result"))
-}
-
 /// Linux parent-death signals follow the thread that forks, so an idle Tokio
 /// blocking worker cannot own a long-lived child. Keep one spawn thread for
 /// the process lifetime; enter the caller's runtime only for its spawn so the
@@ -461,11 +416,36 @@ where
 {
     #[cfg(target_os = "linux")]
     {
+        use std::sync::{mpsc, LazyLock};
+        type Request = Box<dyn FnOnce() + Send>;
+        static OWNER: LazyLock<Result<mpsc::SyncSender<Request>, String>> = LazyLock::new(|| {
+            let (sender, receiver) = mpsc::sync_channel::<Request>(0);
+            std::thread::Builder::new()
+                .name("plurx-child-owner".into())
+                .spawn(move || {
+                    while let Ok(request) = receiver.recv() {
+                        request();
+                    }
+                })
+                .map(|_| sender)
+                .map_err(|error| error.to_string())
+        });
+        let owner = OWNER
+            .as_ref()
+            .map_err(|error| io::Error::other(error.clone()))?;
+        let runtime = tokio::runtime::Handle::try_current().ok();
         let mut owned = std::mem::replace(command, replacement());
-        let (owned, result) = on_child_owner(move || {
-            let result = spawn(&mut owned);
-            (owned, result)
-        })?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        owner
+            .send(Box::new(move || {
+                let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
+                let result = spawn(&mut owned);
+                let _ = sender.send((owned, result));
+            }))
+            .map_err(|_| io::Error::other("child owner thread stopped"))?;
+        let (owned, result) = receiver
+            .recv()
+            .map_err(|_| io::Error::other("child owner thread lost spawn result"))?;
         *command = owned;
         result
     }
