@@ -16,10 +16,12 @@ pull request and main, merges with the landing message (the
 description and `Reviewed-on:`), deletes the branch, reads
 the landing commit back and prints its SHA.
 
-It does not ask the head to contain current main. A green head that merges
-cleanly lands as it is; when main has moved past the head's base it says so
-and that no re-merge or new lane is needed. Merge main into the branch only
-when this script reports a conflict (AGENTS.md "Landing on main").
+It does not ask the head to contain current main (only --source-gate-run,
+an exact-tree proof, does). A green head that merges cleanly lands as it is;
+when main has moved past the head's base it says how far, and that main
+moving needs no re-merge or new lane. AGENTS.md "Landing on main" lists the
+few reasons to merge main: a conflict reported here, a real interaction with
+main's new commits, a red head fixed on main, or an exact-tree proof.
 
 Exit codes: 0 landed; 1 refused or conflicting, nothing merged; 2 usage or
 forge error, nothing merged; 3 merged, but the landing commit is wrong and

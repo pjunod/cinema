@@ -43,18 +43,26 @@ same inputs are adopted, not repeated
 
 **Never add or remove labels in a loop.** Each label change is a run.
 
-**When `main` moves, do nothing.** The green gate belongs to the head, and
-the head lands as it is. `scripts/land` merges it into the current `main`,
-refuses only a real conflict, and says so when `main` has moved past the
-head's base. Do not merge `main` into a green PR and do not request again
-because `main` moved. Merge `main` in only when `scripts/land` reports a
-conflict, or when the head is red from a defect, or lacks a CI change, that
-is already on `main`. Then request the lane once on the new head. Integrate
-when you land, not while the PR waits: each early merge is another full lane,
-and it copies any breakage on `main` into the PR. AGENTS.md "Landing on main"
-is the rule. The exact-tree paths (the manual source gate below, and an
-effort's `ci.yml` qualification) are the only ones that a moved `main`
-voids.
+**When `main` moves, do not merge it or request again.** The green gate
+belongs to the head, and the head lands as it is. `scripts/land` merges it
+into the current `main`, refuses only a real conflict, and prints how far
+`main` is past the head's base. Read those commits against your PR. That is
+the review of the merge result, and it costs no run. Merge `main` in, and
+then request the lane once on the new head, only in these cases:
+
+- `scripts/land` reports a conflict;
+- that reading shows a real interaction (a rename the PR uses, a changed
+  assertion);
+- the head is red from a defect, or lacks a CI change, that is already on
+  `main`;
+- you are using an exact-tree proof: the manual source gate below, an
+  effort's `ci.yml` qualification, or `publish-qualified-main`. These are the
+  only paths that a moved `main` voids.
+
+Integrate when you land, not while the PR waits: each early merge is another
+full lane, and it copies any breakage on `main` into the PR. AGENTS.md
+"Landing on main" is the rule. It also names the cost it accepts: a solo
+gate never builds the merge with later `main`.
 
 **The fold pull request does not take the lane.** `chore(fold):` pull
 requests from `.forgejo/workflows/fold.yml` only move content already on
@@ -113,8 +121,12 @@ batch.
 A batch is where a merge result gets tested. Its run builds each member head
 merged with the `main` the batch started from, so one run covers both the head
 and its integration. It replaces the member's solo run and is never a second
-run after a green solo gate. That would be the rerun the test-once rule
-forbids. Sessions never merge `main` to get this coverage.
+run after a green solo gate, which would be the rerun the test-once rule
+forbids. Batching is conditional. ci-fleet runs a request solo when the
+controller is off or tripped, when no batch of two forms before its queue
+limit, when the request changes the lane's own workflow or `validation/`, or
+when it is the last member of a red batch that split. A solo pass has no
+merge-result coverage, and sessions never merge `main` just to get it.
 
 ## Known costs
 

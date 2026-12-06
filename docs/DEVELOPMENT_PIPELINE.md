@@ -360,14 +360,15 @@ When the project is complete:
    A moved effort head or `main` base
    leaves the completed run available for diagnosis but prevents a success
    receipt. Merge current `main` into the effort and qualify the new tree.
-   This receipt is an exact-tree proof, and it is the one place where a moved
-   `main` means qualifying again. The others are `scripts/land
-   --source-gate-run` and `publish-qualified-main`, which bind the same
-   receipt. Everywhere else the requested lane's `Main promotion gate`
-   qualifies the PR head. That head lands without re-merging `main` unless
-   `scripts/land` reports a conflict (AGENTS.md, "Landing on main"). Keep the
-   freeze-to-land window short: merge `main` once at step 2 and dispatch at
-   once, rather than merging again while the effort waits.
+   This receipt is an exact-tree proof. Together with `scripts/land
+   --source-gate-run` and `publish-qualified-main`, which bind the same kind
+   of receipt, it is one of the only paths where a moved `main` means
+   merging and qualifying again. Everywhere else the requested lane's
+   `Main promotion gate` qualifies the PR head. That head lands without
+   re-merging `main`, unless `scripts/land` reports a conflict or a reading of
+   `main`'s new commits shows a real interaction (AGENTS.md, "Landing on
+   main"). Keep the freeze-to-land window short: merge `main` once at step 2
+   and dispatch at once, rather than merging again while the effort waits.
 
 ```bash
 git fetch origin main
