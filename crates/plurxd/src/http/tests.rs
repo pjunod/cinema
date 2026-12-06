@@ -9194,6 +9194,56 @@ async fn enhancement_prepare_requests_once_then_joins_for_a_viewer() {
     assert_eq!(status, StatusCode::OK, "{admin_view}");
     assert_eq!(admin_view["admin"]["prioritizable"], false, "{admin_view}");
     assert_eq!(admin_view["admin"]["cancellable"], true, "{admin_view}");
+    // Starting the title takes it off the front. Asking again while it runs
+    // is already met: a 200 that says so, and the job is not put back.
+    use plurx_core::store::background_jobs::{ClaimJob, ClaimOutcome, JobKind};
+    let queued = state
+        .store
+        .background_job(&job_id)
+        .await
+        .expect("title job read")
+        .expect("title job");
+    let claimed = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: job_id.clone(),
+            expected_revision: queued.revision,
+            node_id: "title-node".into(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::DvTitleScan,
+            payload_version: 1,
+            now_ms: crate::state::clock_ms(),
+            dispatched_at_ms: crate::state::clock_ms(),
+        })
+        .await
+        .expect("claim title");
+    assert!(
+        matches!(claimed, ClaimOutcome::Claimed { .. }),
+        "{claimed:?}"
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
+    let (status, running) = call(&app, post(&prioritize, Some(&admin), json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{running}");
+    assert_eq!(
+        running,
+        json!({"id": job_id, "prioritized": false, "running": true})
+    );
+    assert_eq!(
+        state
+            .store
+            .enhancement_job_priority(&job_id)
+            .await
+            .expect("read priority"),
+        Some(false)
+    );
     for missing in [
         format!("/api/v1/enhancement-work/{}", uuid::Uuid::new_v4()),
         "/api/v1/enhancement-work/not-a-job".to_owned(),
