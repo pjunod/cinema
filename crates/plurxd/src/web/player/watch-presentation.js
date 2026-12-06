@@ -24,7 +24,12 @@ function watchSavedSize(){
 function watchPrepare(fileId,meta){
   WATCH_CLOSE_PROMISE=null;
   const page=meta?._watchPage||WATCH_ITEM_PAGE;
-  const eligible=page&&["movie","episode"].includes(page.item.kind)&&page.files.some(f=>String(f.id)===String(fileId))
+  // A play that belongs to the channels page never becomes an item play: the
+  // item page last visited is still in WATCH_ITEM_PAGE, and a reopen of the
+  // same file (seek, quality, recovery) would otherwise accept it and rewrite
+  // the route to that item while the channels page is on screen.
+  const eligible=page&&!WATCH?.channel&&!meta?.libraryChannelHost
+    &&["movie","episode"].includes(page.item.kind)&&page.files.some(f=>String(f.id)===String(fileId))
     &&(!!WATCH||location.hash===`#/item/${exactWireId(page.item)}`);
   // Audiobooks retain their existing modal owner and part continuation.
   if(meta?.audiobook) return null;

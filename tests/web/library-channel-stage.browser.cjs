@@ -11,8 +11,9 @@ const assert=require("node:assert/strict"),fs=require("node:fs"),path=require("n
 const root=path.resolve(__dirname,"../../crates/plurxd/src/web");
 const media=process.env.WATCH_MEDIA?fs.readFileSync(process.env.WATCH_MEDIA):Buffer.alloc(0);
 const now=Date.now();
-const channel={id:"lc-1",name:"Coastline",enabled:true,favourite:false,can_edit:false,revision:1,
-  now:{channel_id:"lc-1",title:"Beyond the horizon",item_id:20,file_id:120,starts_at_ms:now-60000,ends_at_ms:now+3540000},next:null};
+const lc=(id,name,title,fileId)=>({id,name,enabled:true,favourite:false,can_edit:false,revision:1,
+  now:{channel_id:id,title,item_id:fileId-100,file_id:fileId,starts_at_ms:now-60000,ends_at_ms:now+3540000},next:null});
+const channels=[lc("lc-1","Coastline","Beyond the horizon",120),lc("lc-2","Harbour","Open water",121)];
 test("a Library channel play keeps a page stage that Smaller returns to",async()=>{
   const browser=await chromium.launch({headless:true});
   const page=await browser.newPage({viewport:{width:1440,height:1000}});
@@ -27,8 +28,15 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     if(k==="/server")answer={name:"Cinema",version:"dev",setup_required:false,features:{library_channels:true}};
     else if(k==="/me")answer={id:"1",username:"Viewer",is_admin:false};
     else if(k==="/libraries")answer=[];
-    else if(k==="/library-channels")answer=[channel];
-    else if(k==="/library-channels/guide")answer=[channel.now];
+    else if(k==="/library-channels")answer=channels;
+    else if(k==="/library-channels/guide")answer=channels.map(row=>row.now);
+    else if(/^\/library-channels\/[^/]+\/resolve$/.test(k)){
+      const row=channels.find(c=>c.id===k.split("/")[2]);
+      answer={source:"library",channel_id:row.id,definition_revision:1,generation_id:"g1",occurrence:{cycle:1,ordinal:1},
+        server_now_ms:Date.now(),starts_at_ms:row.now.starts_at_ms,ends_at_ms:row.now.ends_at_ms,item_id:row.now.item_id,
+        file_id:row.now.file_id,position_ms:60000,capabilities:{join_schedule:true,watch_from_start:true,seek_while_following:false,record:false}};
+    }
+    else if(k.includes("/files/999/"))return route.fulfill({status:500,contentType:"application/json",body:JSON.stringify({error:"Fixture refused"})});
     else if(k.includes("/decision"))answer={method:"direct_play",play_url:"/fixture.mp4",source:{video_codec:"h264",width:640,height:360,duration_ms:3600000},audio:[],subtitles:[],ladder:[],reasons:[],delivered_dynamic_range:"sdr"};
     else if(k==="/activity")answer={streams:0,scanning:0};
     else if(k==="/dvr/overview")answer={counts:{},active:[],availability:"complete"};
@@ -90,6 +98,48 @@ test("a Library channel play keeps a page stage that Smaller returns to",async()
     await page.waitForFunction(()=>!document.getElementById("modal").classList.contains("open"));
     s=await state();
     assert.equal(s.stage,false,"closing gives the page its space back");
+
+    // Tune in, then another channel: the same stage, not a collapse and remount.
+    await page.evaluate(()=>{libraryChannelTune("lc-1");});
+    await page.waitForFunction(()=>WATCH?.channel?.following&&document.getElementById("lc-stage"));
+    const stageBefore=await page.evaluateHandle(()=>document.getElementById("lc-stage"));
+    s=await state();
+    assert.deepEqual([s.mode,s.full],["slot",false],"Tune in plays in the page stage");
+    await page.evaluate(()=>{libraryChannelTune("lc-2");});
+    await page.waitForFunction(()=>WATCH?.channel?.name==="Harbour");
+    assert.equal(await page.evaluate(before=>before===document.getElementById("lc-stage"),stageBefore),true,
+      "a re-tune keeps the same stage node");
+    assert.equal((await state()).mode,"slot","and the new tune is in it");
+
+    // A reopen of the same file with an item page still remembered from an
+    // earlier visit must not turn the channel play into an item play.
+    await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
+    await page.waitForFunction(()=>WATCH?.channel&&!WATCH.channel.following);
+    await page.evaluate(()=>{WATCH_ITEM_PAGE={item:{id:"20",kind:"movie",title:"Beyond the horizon"},files:[{id:"120"}]};
+      return play(PLAYER.fileId,PLAYER.title,0,0,PLAYER.meta);});
+    assert.equal(await page.evaluate(()=>location.hash),"#/library-channels","the route stays on the channels page");
+    assert.equal(await page.evaluate(()=>WATCH&&WATCH.page),null,"and the play stays the stage's, not the item's");
+    await page.evaluate(()=>{WATCH_ITEM_PAGE=null;});
+
+    // A play refused before it can attach leaves no empty stage behind.
+    await page.evaluate(()=>libraryChannelWatchProgramme("lc-1",999,899).catch(()=>{}));
+    await page.waitForTimeout(500);
+    assert.equal(await page.evaluate(()=>{const stage=document.getElementById("lc-stage");return !stage||(!!WATCH&&WATCH.channelStage===stage);}),true,
+      "a stage on the page is always the open player's");
+    await page.evaluate(()=>closePlayer());
+    await page.waitForFunction(()=>!document.getElementById("lc-stage"));
+
+    // Narrow: the stage stacks and the picture keeps a phone-sized slot.
+    await page.setViewportSize({width:500,height:900});
+    await page.evaluate(()=>{libraryChannelWatchProgramme("lc-1",120,20);});
+    await page.waitForFunction(()=>WATCH?.channel);
+    const narrow=await page.evaluate(()=>({display:getComputedStyle(document.getElementById("lc-stage")).display,
+      height:document.getElementById("watch-slot").getBoundingClientRect().height,mode:WATCH.mode}));
+    assert.equal(narrow.mode,"slot","narrow still plays in the stage");
+    assert.equal(narrow.display,"block","the stage stacks under 760 px");
+    assert.ok(narrow.height>200,"and the slot keeps a usable picture height");
+    await page.evaluate(()=>closePlayer());
+    await page.setViewportSize({width:1440,height:1000});
 
     // Slotless: no page to return to, so no Smaller that would only close.
     await page.evaluate(()=>play(120,"Elsewhere",0,0,{title:"Elsewhere"}));

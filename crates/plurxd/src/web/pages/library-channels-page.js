@@ -127,13 +127,16 @@ function libraryChannelDropOrphanStage(){
   if(stage&&!(typeof WATCH!=="undefined"&&WATCH&&WATCH.channelStage===stage))stage.remove();
 }
 // One flat line per programme: when it runs, what it is, which channel and
-// how long. The programme airing now is marked; the rest read as the schedule.
-function lcGuideHtml(channels,guide,nowMs){
+// how long. The programme airing now is marked from the server's own answer
+// (each channel's `now`), not this device's clock; the rest read as the schedule.
+function lcGuideHtml(channels,guide){
   const names=new Map(channels.map(channel=>[channel.id,channel.name]));
+  const airing=new Set(channels.filter(channel=>channel.now).map(channel=>`${channel.id}\u0000${Number(channel.now.starts_at_ms)}`));
   return guide.map(programme=>{
-    const live=programme.starts_at_ms<=nowMs&&nowMs<programme.ends_at_ms;
-    const detail=[names.get(programme.channel_id),lcDuration(programme.ends_at_ms-programme.starts_at_ms)].filter(Boolean).map(esc).join(" · ");
-    return `<li class="lc-programme${live?' lc-live':''}"><time datetime="${new Date(Number(programme.starts_at_ms)).toISOString()}">${lcTime(programme.starts_at_ms)}</time>`
+    const starts=Number(programme.starts_at_ms),ends=Number(programme.ends_at_ms);
+    const live=airing.has(`${programme.channel_id}\u0000${starts}`);
+    const detail=[names.get(programme.channel_id),Number.isFinite(starts)&&Number.isFinite(ends)?lcDuration(ends-starts):""].filter(Boolean).map(esc).join(" · ");
+    return `<li class="lc-programme${live?' lc-live':''}"><time${Number.isFinite(starts)?` datetime="${new Date(starts).toISOString()}"`:""}>${Number.isFinite(starts)?lcTime(starts):""}</time>`
       +`<div class="lc-programme-text"><span class="lc-programme-title">${esc(programme.title)}</span><span class="lc-programme-meta">${live?'<span class="lc-on-now">On now</span>':''}${detail}</span></div>`
       +`<button class="ghost sm" onclick="libraryChannelWatchProgramme('${esc(programme.channel_id)}',${programme.file_id},${programme.item_id})">Watch from start</button></li>`;
   }).join("");
@@ -163,7 +166,7 @@ function libraryChannelsPaintMain(main){
       <div class="lc-next">${next?`Next: ${esc(next.title)} · ${lcTime(next.starts_at_ms)}`:""}</div>
       <div class="lc-actions">${now&&channel.enabled?`<button class="primary" onclick="libraryChannelTune('${esc(channel.id)}')">Tune in</button><button class="ghost" onclick="libraryChannelWatchProgramme('${esc(channel.id)}',${now.file_id},${now.item_id})">Watch from start</button>`:""}${channel.can_edit?`<button class="ghost" onclick="openLibraryChannelEditor('${esc(channel.id)}')">Edit</button>${now?`<button class="ghost" onclick="rebuildLibraryChannel('${esc(channel.id)}',${channel.revision},'next_programme',false)">Apply after this programme</button><button class="ghost" onclick="rebuildLibraryChannel('${esc(channel.id)}',${channel.revision},'next_rotation',true)">Reshuffle next rotation</button>`:""}<button class="ghost lc-delete" onclick="deleteLibraryChannelFromList('${esc(channel.id)}')">Delete</button>`:""}</div></article>`;
   }).join("");
-  const guide=lcGuideHtml(channels,LIBRARY_CHANNELS.guide||[],Date.now());
+  const guide=lcGuideHtml(channels,LIBRARY_CHANNELS.guide||[]);
   main.innerHTML=`${setHead("Library channels","What is on now and what follows. Channel viewing does not change watch history.",tools)}${bulk}<div class="lc-grid">${cards}</div><h2 class="section">Guide</h2><ol class="lc-guide">${guide||'<li class="empty">No scheduled programmes.</li>'}</ol>`;
 }
 async function toggleLibraryChannelManagement(){LIBRARY_CHANNELS.management=!LIBRARY_CHANNELS.management;await viewLibraryChannels(PAGE_RENDER_GENERATION);}
