@@ -216,7 +216,12 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         # Only the fixed companion launcher has verified split TrueHD carriage
         # with the scoped Jellyfin runtime. The ordinary split transport
         # also supports mpv builds without that TrueHD sample entry.
-        split_truehd = os.path.abspath(binary) == "/usr/lib/plurx/cinema-jellyfin/mpv"
+        split_truehd = scoped_cinema(binary)
+
+        def caps_for(route):
+            return device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
+                               route=route if split_truehd else None)
+
         routes = deps.audio_routes()
         routes.start()  # Reads the output once, then follows it.
         runtime = tempfile.mkdtemp(prefix=RUNTIME_PREFIX, dir=_runtime_base(deps))
@@ -226,11 +231,11 @@ def _redeem_and_play(args, deps, handoff, http, gate):
         from .cinema import Preferences
         preferences = Preferences(deps.config_dir or default_config_dir())
         while True:
-            caps = device_caps(VERSION, native_dovi=native_dovi, split_truehd=split_truehd,
-                               route=routes.current if split_truehd else None)
-            playback = Playback(http, mpv, redeemed, caps, deps.clock, deps.sleep,
+            # Only scoped Cinema's claim depends on the route, so only it
+            # renegotiates when the route changes.
+            playback = Playback(http, mpv, redeemed, caps_for(routes.current), deps.clock, deps.sleep,
                                 deps.timing, log, preferences,
-                                routes=routes)
+                                routes=routes, caps_for=caps_for if split_truehd else None)
             code = playback.run()
             if playback.next_handoff is None or mpv.closed:
                 break
@@ -256,6 +261,14 @@ def _redeem_and_play(args, deps, handoff, http, gate):
     if failure:
         deps.error(failure)
     return code
+
+
+SCOPED_MPV = "/usr/lib/plurx/cinema-jellyfin/mpv"
+
+
+def scoped_cinema(binary):
+    """Only the fixed companion launcher has verified split TrueHD carriage."""
+    return os.path.abspath(binary) == SCOPED_MPV
 
 
 def _check_redeemed(redeemed, server):
