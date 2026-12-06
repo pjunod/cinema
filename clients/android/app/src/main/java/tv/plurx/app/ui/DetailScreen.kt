@@ -242,35 +242,22 @@ private fun DetailContent(
     }
     DisposableEffect(remoteNavigation, remoteScope, remotePlayToken) { onDispose { remoteNavigation?.unregisterPlayItem(remoteScope, remotePlayToken) } }
     val remoteList = rememberLazyListState()
-    val remoteKeys = buildList {
-        add("detail:back")
-        if (seriesPlayback != null || best != null && item.isPlayable) add("detail:play")
-        if (canResume && best != null && item.isPlayable) add("detail:start-over")
-        if (annotations != null && (item.kind == "movie" || item.kind == "show")) { add("detail:watchlist"); add("detail:favorite") }
-        if (item.isPlayableVideo && detail.files.size > 1 && best != null) add("choice:Version")
-        if (item.isPlayableVideo && best != null) { add("choice:Audio"); add("choice:Subtitles") }
-        addAll(detail.editions.map { "detail-edition:${it.id}" })
-        addAll(detail.children.map { if (it.kind == "episode") "detail-episode:${it.id}" else "detail-child:${it.id}" })
-    }
+    val remoteKeys = detailRemoteKeys(
+        marquee = marquee,
+        actions = buildList {
+            add("detail:back")
+            if (seriesPlayback != null || best != null && item.isPlayable) add("detail:play")
+            if (canResume && best != null && item.isPlayable) add("detail:start-over")
+            if (annotations != null && (item.kind == "movie" || item.kind == "show")) { add("detail:watchlist"); add("detail:favorite") }
+        },
+        choices = buildList {
+            if (item.isPlayableVideo && detail.files.size > 1 && best != null) add("choice:Version")
+            if (item.isPlayableVideo && best != null) { add("choice:Audio"); add("choice:Subtitles") }
+        },
+        detail = detail,
+    )
     RemoteOrder(remoteKeys) { key ->
-        val episode = detail.children.indexOfFirst { "detail-episode:${it.id}" == key }
-        val child = detail.children.indexOfFirst { "detail-child:${it.id}" == key }
-        val edition = detail.editions.any { "detail-edition:${it.id}" == key }
-        val mediaOffset = if (detail.files.isNotEmpty() && !marquee) 1 else 0
-        val editionOffset = if (detail.editions.isNotEmpty()) 2 else 0
-        val childItems = when {
-            detail.children.isEmpty() -> 0
-            detail.children.first().kind == "episode" -> 1 + detail.children.size
-            else -> 2
-        }
-        val index = when {
-            marquee && key.startsWith("choice:") -> 1 + editionOffset + childItems
-            episode >= 0 -> 1 + mediaOffset + editionOffset + 1 + episode
-            child >= 0 -> 1 + mediaOffset + editionOffset + 1
-            edition -> 1 + mediaOffset + 1
-            key.startsWith("choice:") -> 1
-            else -> 0
-        }
+        val index = detailRemoteListIndex(key, marquee, detail)
         scope.launch { remoteList.scrollToItem(index) }
     }
     val actions: @Composable () -> Unit = {
@@ -366,15 +353,25 @@ private fun DetailContent(
         val mediaSection: androidx.compose.foundation.lazy.LazyListScope.() -> Unit = { if (detail.files.isNotEmpty()) {
             item {
                 Column(Modifier.then(if (marquee) Modifier.focusRequester(mediaFocus) else Modifier).padding(horizontal = side, vertical = 22.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (marquee) best?.takeIf { item.isPlayableVideo }?.let { Text(englishAvailability(it), color = Muted, style = MaterialTheme.typography.bodySmall) }
-                    Text(
+                    if (marquee) {
+                        // Contract: the section is "Info"; a sub-label stays where it says more.
+                        Text("Info", style = MaterialTheme.typography.titleMedium)
+                        best?.takeIf { item.isPlayableVideo }?.let { Text(englishAvailability(it), color = Muted, style = MaterialTheme.typography.bodySmall) }
                         when {
                             item.isAudiobook -> "Parts & chapters"
                             detail.files.size > 1 -> "Versions"
-                            else -> "Media"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                    )
+                            else -> null
+                        }?.let { Text(it, color = Muted, style = MaterialTheme.typography.labelLarge) }
+                    } else {
+                        Text(
+                            when {
+                                item.isAudiobook -> "Parts & chapters"
+                                detail.files.size > 1 -> "Versions"
+                                else -> "Media"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                    }
                     if (item.isPlayableVideo && detail.files.size > 1 && best != null) {
                         ChoicePicker(label = "Version", value = best, options = detail.files, optionLabel = { it.filename }, onSelect = { selectedVersion = it.id }, optionDetail = { it.dv_facts })
                     }
@@ -486,6 +483,39 @@ private fun DetailContent(
         // Marquee: technical detail sits below the episodes, as "Info".
         if (marquee) mediaSection()
         item { Spacer(Modifier.height(32.dp)) }
+    }
+}
+
+/**
+ * Companion-remote key order for the detail page: it follows the drawn order.
+ * Standard and Meridian draw the audio/subtitle/version pickers above the
+ * editions and children; Marquee draws them last, so its pickers come last.
+ */
+internal fun detailRemoteKeys(marquee: Boolean, actions: List<String>, choices: List<String>, detail: ItemDetail): List<String> {
+    val editions = detail.editions.map { "detail-edition:${it.id}" }
+    val children = detail.children.map { if (it.kind == "episode") "detail-episode:${it.id}" else "detail-child:${it.id}" }
+    return if (marquee) actions + editions + children + choices else actions + choices + editions + children
+}
+
+/** The LazyColumn item a companion-remote key scrolls to. */
+internal fun detailRemoteListIndex(key: String, marquee: Boolean, detail: ItemDetail): Int {
+    val episode = detail.children.indexOfFirst { "detail-episode:${it.id}" == key }
+    val child = detail.children.indexOfFirst { "detail-child:${it.id}" == key }
+    val edition = detail.editions.any { "detail-edition:${it.id}" == key }
+    val mediaOffset = if (detail.files.isNotEmpty() && !marquee) 1 else 0
+    val editionOffset = if (detail.editions.isNotEmpty()) 2 else 0
+    val childItems = when {
+        detail.children.isEmpty() -> 0
+        detail.children.first().kind == "episode" -> 1 + detail.children.size
+        else -> 2
+    }
+    return when {
+        marquee && key.startsWith("choice:") -> 1 + editionOffset + childItems
+        episode >= 0 -> 1 + mediaOffset + editionOffset + 1 + episode
+        child >= 0 -> 1 + mediaOffset + editionOffset + 1
+        edition -> 1 + mediaOffset + 1
+        key.startsWith("choice:") -> 1
+        else -> 0
     }
 }
 

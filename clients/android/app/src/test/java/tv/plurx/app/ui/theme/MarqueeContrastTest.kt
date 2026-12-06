@@ -8,6 +8,8 @@ import kotlin.math.pow
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import tv.plurx.app.data.ThemeId
+import tv.plurx.app.ui.components.MarqueeFocusEdge
+import tv.plurx.app.ui.components.MarqueeFocusWhite
 
 /**
  * Contract §2: every Marquee text-on-surface pair the Android client draws,
@@ -45,8 +47,8 @@ class MarqueeContrastTest {
         )
         for ((groundName, ground) in grounds) for ((inkName, ink) in inks) add(Triple("$inkName on $groundName", ink, ground))
         add(Triple("on-accent on accent", colors.onAccent, colors.accentFill))
-        // TV focus is a fill in the text colour with the background colour as ink.
-        add(Triple("focused label (bg on text fill)", colors.background, colors.text))
+        // TV focus is a white fill with near-black ink in both modes (MarqueeFocusColorTest pins the colours).
+        add(Triple("focused label (edge ink on white fill)", MarqueeFocusEdge, MarqueeFocusWhite))
     }
 
     private fun assertPasses(mode: String, colors: ViewerColors, extra: List<Triple<String, Color, Color>> = emptyList()) {

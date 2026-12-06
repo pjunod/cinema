@@ -107,6 +107,7 @@ internal fun PosterCard(
     var focused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(if (focused) 1.08f else 1f, label = "poster-scale")
     val focusRing = tvFocusGradient()
+    val marqueeFocus = LocalTvFocusStyle.current == TvFocusStyle.Marquee
 
     Column(
         modifier
@@ -133,7 +134,11 @@ internal fun PosterCard(
                 .clip(MaterialTheme.shapes.medium)
                 .background(SurfaceHi)
                 .then(
-                    if (focused) {
+                    if (focused && marqueeFocus) {
+                        // Marquee (contract §5): white, never amber; the dark outer
+                        // edge keeps it visible on a light surface or light artwork.
+                        Modifier.border(4.dp, MarqueeFocusWhite, MaterialTheme.shapes.medium).border(1.dp, MarqueeFocusEdge, MaterialTheme.shapes.medium)
+                    } else if (focused) {
                         Modifier.border(2.dp, focusRing, MaterialTheme.shapes.medium)
                     } else {
                         Modifier

@@ -60,7 +60,9 @@ import tv.plurx.app.ui.theme.OnBg
 import tv.plurx.app.ui.theme.Outline
 import tv.plurx.app.ui.theme.Surface as SurfaceColor
 import tv.plurx.app.ui.theme.SurfaceHi
-import tv.plurx.app.ui.theme.Bg
+import tv.plurx.app.ui.components.MarqueeFocusEdge
+import tv.plurx.app.ui.components.MarqueeFocusWhite
+import tv.plurx.app.ui.components.marqueeFocusEdge
 import tv.plurx.app.ui.components.tvFocusRing
 
 /*
@@ -94,9 +96,26 @@ internal fun marqueeContentInsets(formFactor: FormFactor): MarqueeInsets = when 
 }
 
 /**
+ * Marquee's own destination order (contract §4: Home · libraries · Live TV ·
+ * … · Search · Settings). It holds the same destinations as
+ * [meridianDestinations] and only moves Search to sit just before Settings;
+ * Meridian's order is untouched.
+ */
+internal fun marqueeDestinations(destinations: List<MeridianDestination>): List<MeridianDestination> {
+    val search = destinations.filter { it.id == "search" }
+    val settings = destinations.filter { it.id == "settings" }
+    return destinations.filter { it.id != "search" && it.id != "settings" } + search + settings
+}
+
+/** The phone pill's four when not everything fits: the contract's most-used destinations. */
+private val MarqueePhonePriority = listOf("home", "libraries", "live-tv", "search")
+
+/**
  * What each container shows. TV keeps Settings out of the pill (it is the
- * trailing control); the phone pill shows the first four and puts the rest
- * behind More, so it never carries more than five tabs.
+ * trailing control). The phone pill shows everything when five or fewer fit;
+ * otherwise it shows Home, Libraries, Live TV and Search (topped up in order
+ * from the rest, never Settings, when one is absent) and puts the rest,
+ * Settings last, behind More, so it never carries more than five tabs.
  */
 internal data class MarqueeTabs(val primary: List<MeridianDestination>, val overflow: List<MeridianDestination>, val trailing: MeridianDestination?)
 
@@ -106,7 +125,11 @@ internal fun marqueeTabs(destinations: List<MeridianDestination>, formFactor: Fo
         FormFactor.Television -> MarqueeTabs(destinations - listOfNotNull(settings).toSet(), emptyList(), settings)
         FormFactor.Expanded -> MarqueeTabs(destinations, emptyList(), null)
         FormFactor.Compact -> if (destinations.size <= 5) MarqueeTabs(destinations, emptyList(), null)
-            else MarqueeTabs(destinations.take(4), destinations.drop(4), null)
+            else {
+                val chosen = destinations.filter { it.id in MarqueePhonePriority }.toMutableSet()
+                destinations.filter { it !in chosen && it != settings }.take(4 - chosen.size.coerceAtMost(4)).forEach { chosen += it }
+                MarqueeTabs(destinations.filter { it in chosen }, destinations.filter { it !in chosen }, null)
+            }
     }
 }
 
@@ -119,7 +142,7 @@ internal fun MarqueeChrome(
     onSelect: (MeridianDestination) -> Unit,
 ) {
     if (!enabled) return
-    val tabs = marqueeTabs(destinations, formFactor)
+    val tabs = marqueeTabs(marqueeDestinations(destinations), formFactor)
     when (formFactor) {
         FormFactor.Compact -> MarqueePhoneBar(tabs, selected, onSelect)
         FormFactor.Expanded -> MarqueeRail(tabs, selected, onSelect)
@@ -250,7 +273,7 @@ private fun MarqueeRail(tabs: MarqueeTabs, selected: String, onSelect: (Meridian
 /*
  * Android TV top tab pill — focus map (design reference §3, rules 1–8):
  *
- *   [wordmark]      ( Home | Libraries | Search | … | Live TV | … )      (⚙ Settings)
+ *   [wordmark]      ( Home | Libraries | … | Live TV | … | Search )      (⚙ Settings)
  *   ─────────────────────────── screen content ───────────────────────────
  *
  * - Default focus belongs to the screen below (its primary action or first
@@ -313,12 +336,12 @@ private fun MarqueeTvTabs(tabs: MarqueeTabs, selected: String, onSelect: (Meridi
 private fun MarqueeTvTab(label: String, active: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
     val fill = when {
-        focused -> OnBg
+        focused -> MarqueeFocusWhite
         active -> SurfaceHi
         else -> androidx.compose.ui.graphics.Color.Transparent
     }
     val ink = when {
-        focused -> Bg
+        focused -> MarqueeFocusEdge
         active -> Accent
         else -> Muted
     }
@@ -328,6 +351,7 @@ private fun MarqueeTvTab(label: String, active: Boolean, modifier: Modifier = Mo
             .zIndex(if (focused) 1f else 0f)
             .scale(if (focused) 1.05f else 1f)
             .shadow(if (focused) 10.dp else 0.dp, CircleShape)
+            .then(if (focused) Modifier.marqueeFocusEdge(CircleShape) else Modifier)
             .background(fill, CircleShape)
             .selectable(selected = active, role = Role.Tab, onClick = onClick)
             .heightIn(min = 48.dp)
@@ -347,13 +371,14 @@ private fun MarqueeTvSettings(active: Boolean, onClick: () -> Unit) {
             .onFocusChanged { focused = it.isFocused }
             .scale(if (focused) 1.05f else 1f)
             .shadow(if (focused) 10.dp else 0.dp, CircleShape)
-            .background(if (focused) OnBg else if (active) SurfaceHi else SurfaceColor, CircleShape)
+            .then(if (focused) Modifier.marqueeFocusEdge(CircleShape) else Modifier)
+            .background(if (focused) MarqueeFocusWhite else if (active) SurfaceHi else SurfaceColor, CircleShape)
             .border(BorderStroke(1.dp, Outline), CircleShape)
             .selectable(selected = active, role = Role.Tab, onClick = onClick)
             .testTag("marquee-tv-settings"),
         contentAlignment = Alignment.Center,
     ) {
-        Icon(meridianIcon("settings"), contentDescription = "Settings", tint = if (focused) Bg else if (active) Accent else Muted)
+        Icon(meridianIcon("settings"), contentDescription = "Settings", tint = if (focused) MarqueeFocusEdge else if (active) Accent else Muted)
     }
 }
 
