@@ -7911,12 +7911,13 @@ fn split_soundtrack_should_copy(
     stream: &plurx_core::domain::AudioStream,
 ) -> bool {
     use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioRoute};
+    use plurx_core::playback::carrier::{carriage, Carriage, Packager};
     if req.audio_offset_ms != 0
         || !req
             .continuous_media
             .as_ref()
             .is_some_and(|media| media.role == ContinuousMediaRole::SharedAudio)
-        || !matches!(stream.codec.as_str(), "aac" | "ac3" | "eac3")
+        || carriage(Packager::SplitAudioRendition, &stream.codec) != Carriage::Carried
     {
         return false;
     }
@@ -7926,7 +7927,7 @@ fn split_soundtrack_should_copy(
             .any(|track| track.source_index == stream.index && track.source_copy),
         Some(VodCopyLayout::PendingV1) => req.audio_claim.as_ref().is_some_and(|claim| {
             matches!(
-                resolve_audio(Some(stream), &claim.profile(), AudioRoute::RollingHls, 0).action,
+                resolve_audio(Some(stream), &claim.profile(), AudioRoute::SplitAudio, 0).action,
                 AudioAction::Copy { .. }
             )
         }),

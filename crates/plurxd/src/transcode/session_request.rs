@@ -1135,6 +1135,12 @@ pub enum ReopenReason {
     Decode,
     Hold,
     Authority,
+    /// The client's audio output route changed and its canonical audio claim
+    /// no longer matches the incumbent's. Not a failure: the successor carries
+    /// the new claim, keeps position and track, and the incumbent retires only
+    /// after it starts. Staleness is fenced by the predecessor CAS every
+    /// activation and every prepared commit already performs.
+    Route,
 }
 
 impl ReopenReason {
@@ -1146,6 +1152,7 @@ impl ReopenReason {
             Self::Decode => "decode",
             Self::Hold => "hold",
             Self::Authority => "authority",
+            Self::Route => "route",
         }
     }
 }
@@ -2650,5 +2657,24 @@ mod requested_heap_tests {
             playback_id: String::with_capacity(40),
         };
         assert_eq!(viewer.requested_heap_bytes(), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod reopen_reason_tests {
+    use super::ReopenReason;
+
+    /// A route change is its own typed reopen on the wire, spelled the way
+    /// clients send it, and unknown causes are still refused.
+    #[test]
+    fn a_route_reopen_is_a_closed_typed_cause() {
+        let route: ReopenReason = serde_json::from_str("\"route\"").expect("route is a cause");
+        assert_eq!(route, ReopenReason::Route);
+        assert_eq!(route.as_str(), "route");
+        assert_eq!(
+            serde_json::to_string(&route).expect("serialize"),
+            "\"route\""
+        );
+        assert!(serde_json::from_str::<ReopenReason>("\"hdmi\"").is_err());
     }
 }

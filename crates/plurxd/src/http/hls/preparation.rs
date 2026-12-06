@@ -1641,7 +1641,10 @@ pub(super) async fn replan_qualified_upgrade(
         || fresh.kind.copy_contract() != recipe.request.kind.copy_contract()
         || fresh.audio_index != recipe.request.audio_index
         || fresh.audio_offset_ms != recipe.request.audio_offset_ms
-        || fresh.audio_delivery != recipe.request.audio_delivery
+        || !plurx_core::playback::audio::AudioDelivery::same_bytes_opt(
+            fresh.audio_delivery.as_ref(),
+            recipe.request.audio_delivery.as_ref(),
+        )
         || fresh.subtitle_burn != recipe.request.subtitle_burn
         || fresh.hdr10 != recipe.request.hdr10
         || target != Some(previous_target_height)

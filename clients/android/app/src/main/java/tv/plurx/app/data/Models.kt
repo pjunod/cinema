@@ -1118,6 +1118,8 @@ data class HlsStart(
     /** Raw `hdr10plus` Playback info row, read through [Hdr10PlusTexts.fromJson]. */
     val hdr10plus: kotlinx.serialization.json.JsonElement? = null,
     val effective_processing: kotlinx.serialization.json.JsonElement? = null,
+    /** Raw `delivered_audio` report, read through [DeliveredAudio.fromJson]. */
+    val delivered_audio: kotlinx.serialization.json.JsonElement? = null,
     val session_id: String,
     val playlist_url: String,
     /**

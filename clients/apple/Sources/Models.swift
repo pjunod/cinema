@@ -1574,9 +1574,75 @@ struct HlsStart: Codable {
     /// either way the client simply does not report, which is the passive
     /// M2 behaviour rather than a failure.
     var control: ControlBootstrap?
+    /// The server's answer for the selected audio track's bytes: copied or
+    /// encoded, codec, channels and why. Absent from an older server.
+    var deliveredAudio: DeliveredAudio?
 
     func isStartupSeekReady(at positionMs: Int) -> Bool {
         positionMs > 0 && startupSeekReadyMs == positionMs
+    }
+}
+
+/// `delivered_audio` from a session create (`AudioDelivery` on the server):
+/// `{"action": {"kind": "copy"|"encode"|"none", …}, "downmix"?: …,
+/// "reason": "…"}`. Read leniently: a malformed answer is an unavailable row,
+/// never a failed session create.
+struct DeliveredAudio: Codable, Equatable {
+    var kind: String?
+    var codec: String?
+    var channels: Int?
+    var bitrateKbps: Int?
+    var reason: String?
+
+    private enum Keys: String, CodingKey { case action, reason }
+    private enum ActionKeys: String, CodingKey { case kind, codec, channels, bitrateKbps }
+
+    init(kind: String?, codec: String? = nil, channels: Int? = nil, bitrateKbps: Int? = nil, reason: String? = nil) {
+        self.kind = kind
+        self.codec = codec
+        self.channels = channels
+        self.bitrateKbps = bitrateKbps
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        guard let root = try? decoder.container(keyedBy: Keys.self) else { return }
+        reason = try? root.decodeIfPresent(String.self, forKey: .reason)
+        if let action = try? root.nestedContainer(keyedBy: ActionKeys.self, forKey: .action) {
+            kind = try? action.decodeIfPresent(String.self, forKey: .kind)
+            codec = try? action.decodeIfPresent(String.self, forKey: .codec)
+            channels = try? action.decodeIfPresent(Int.self, forKey: .channels)
+            bitrateKbps = try? action.decodeIfPresent(Int.self, forKey: .bitrateKbps)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var root = encoder.container(keyedBy: Keys.self)
+        try root.encodeIfPresent(reason, forKey: .reason)
+        var action = root.nestedContainer(keyedBy: ActionKeys.self, forKey: .action)
+        try action.encodeIfPresent(kind, forKey: .kind)
+        try action.encodeIfPresent(codec, forKey: .codec)
+        try action.encodeIfPresent(channels, forKey: .channels)
+        try action.encodeIfPresent(bitrateKbps, forKey: .bitrateKbps)
+    }
+
+    /// The "Delivered audio" row value: `"Copy · EAC3 · 6 ch"`,
+    /// `"Encode · AAC · 2 ch · 160 kb/s"`, `"None"`; nil when the action is
+    /// not one this client can spell.
+    var displayValue: String? {
+        func body(_ verb: String) -> String? {
+            guard let codec, !codec.isEmpty else { return nil }
+            var parts = [verb, codec.uppercased()]
+            if let channels, channels > 0 { parts.append("\(channels) ch") }
+            if verb == "Encode", let bitrateKbps, bitrateKbps > 0 { parts.append("\(bitrateKbps) kb/s") }
+            return parts.joined(separator: " · ")
+        }
+        switch kind {
+        case "copy": return body("Copy")
+        case "encode": return body("Encode")
+        case "none": return "None"
+        default: return nil
+        }
     }
 }
 

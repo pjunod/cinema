@@ -13,7 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::domain::{
-    normalize_source_channel_layout, AudioStream, DolbyVisionFacts, ProbeResult, SubtitleStream,
+    normalize_source_spelling, AudioStream, DolbyVisionFacts, ProbeResult, SubtitleStream,
 };
 use crate::error::ProbeError;
 
@@ -718,7 +718,11 @@ pub fn parse_probe_json(json: &Value) -> ProbeResult {
                     channel_layout: stream
                         .get("channel_layout")
                         .and_then(Value::as_str)
-                        .and_then(normalize_source_channel_layout),
+                        .and_then(normalize_source_spelling),
+                    profile: stream
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .and_then(normalize_source_spelling),
                     sample_rate: str_field(stream, "sample_rate")
                         .and_then(|rate| rate.parse::<i64>().ok())
                         .filter(|rate| *rate > 0),
@@ -1496,6 +1500,78 @@ pub(crate) mod tests {
             ProbeError::Failed { reason, .. } => assert_eq!(reason, "Permission denied"),
             other => panic!("expected permanent probe failure, got {other}"),
         }
+    }
+
+    #[test]
+    fn audio_profile_is_a_stream_fact_and_object_audio_never_comes_from_titles() {
+        use crate::domain::ObjectAudio;
+        let cases = [
+            (
+                "truehd",
+                Some("Dolby TrueHD + Dolby Atmos"),
+                Some(ObjectAudio::TruehdAtmos),
+            ),
+            ("truehd", Some("Dolby TrueHD"), Some(ObjectAudio::None)),
+            ("truehd", None, None),
+            (
+                "eac3",
+                Some("Dolby Digital Plus + Dolby Atmos"),
+                Some(ObjectAudio::Eac3Joc),
+            ),
+            ("eac3", Some("Dolby Digital Plus"), Some(ObjectAudio::None)),
+            ("dts", Some("DTS-HD MA + DTS:X"), Some(ObjectAudio::DtsX)),
+            (
+                "dts",
+                Some("DTS-HD MA + DTS:X IMAX"),
+                Some(ObjectAudio::DtsX),
+            ),
+            ("dts", Some("DTS-HD MA"), Some(ObjectAudio::None)),
+            ("dts", None, None),
+            ("aac", Some("LC"), Some(ObjectAudio::None)),
+            ("flac", None, Some(ObjectAudio::None)),
+        ];
+        for (codec, profile, expected) in cases {
+            let mut stream = json!({
+                "codec_type": "audio", "codec_name": codec, "channels": 8,
+                // A title never decides object audio.
+                "tags": {"title": "English Dolby Atmos DTS:X"},
+            });
+            if let Some(profile) = profile {
+                stream["profile"] = json!(profile);
+            }
+            let result = parse_probe_json(&json!({"streams": [stream]}));
+            let audio = &result.audio_streams[0];
+            assert_eq!(audio.profile.as_deref(), profile, "{codec} {profile:?}");
+            assert_eq!(audio.object_audio(), expected, "{codec} {profile:?}");
+        }
+
+        // The spelling is bounded and opaque like the channel layout.
+        for (raw, expected) in [
+            (
+                json!(" Dolby TrueHD + Dolby Atmos "),
+                Some("Dolby TrueHD + Dolby Atmos"),
+            ),
+            (json!("unknown"), None),
+            (json!("x".repeat(257)), None),
+            (json!(30), None),
+        ] {
+            let result = parse_probe_json(&json!({"streams": [{
+                "codec_type": "audio", "codec_name": "truehd", "profile": raw,
+            }]}));
+            assert_eq!(result.audio_streams[0].profile.as_deref(), expected);
+        }
+
+        // Rows stored before the fact existed keep no profile and do not
+        // grow a key when written back.
+        let legacy = json!({"index": 0, "codec": "truehd", "channels": 8,
+            "language": null, "title": "Atmos", "default": true});
+        let restored: AudioStream = serde_json::from_value(legacy).expect("legacy audio fact");
+        assert_eq!(restored.profile, None);
+        assert_eq!(restored.object_audio(), None);
+        assert!(serde_json::to_value(restored)
+            .expect("serialize legacy audio fact")
+            .get("profile")
+            .is_none());
     }
 
     #[test]

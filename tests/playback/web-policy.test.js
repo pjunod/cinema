@@ -4179,6 +4179,8 @@ function attachedOutputTelemetry(player){
     ${shippedSource("statsToneMapPeak")}
     ${shippedSourceIfPresent("statsStreamFormat")}
     ${shippedSource("statsRefitCurves")}
+    ${shippedSource("statsDeliveredAudio")}
+    ${shippedSource("statsDeviceAudio")}
     ${shippedSource("playbackStatsTelemetry")}
     return playbackStatsTelemetry();
   `)(player,policy);
@@ -7630,4 +7632,19 @@ test('initial multi-audio selection binds audio even when the chosen ordinal is 
  assert.equal(policy.initialRoute({method:'transcode',selectedAudioIndex:0,audioTrackCount:2}),'transcode_hls');
  const choose=shippedSource('choosePlayRoute');assert.match(choose,/initialRoute==='direct'&&\(decision\.audio\?\.length\|\|0\)<=1/,'shared raw bytes need an unambiguous single audio stream');
  const supplied=shippedSource('playbackInitialRoute');assert.match(supplied,/audioTrackCount:decision\.audio\?\.length\|\|1/);
+});
+
+test("delivered audio reads the server's delivered_audio in the ledger's words", () => {
+  const delivered=new PlaybackContextFunction(`${shippedSource("statsDeliveredAudio")}\nreturn statsDeliveredAudio;`)();
+  assert.deepEqual(delivered({action:{kind:"copy",codec:"eac3",channels:6},reason:"compatible"}),
+    {value:"Copy · EAC3 · 6 ch",note:"compatible"});
+  assert.deepEqual(delivered({action:{kind:"encode",codec:"aac",channels:2,bitrate_kbps:160,sample_rate:48000},
+    reason:"the rolling copy pipe has no qualified carrier for flac; AAC fallback for the current sink"}),
+    {value:"Encode · AAC · 2 ch · 160 kb/s",
+     note:"the rolling copy pipe has no qualified carrier for flac; AAC fallback for the current sink"});
+  assert.deepEqual(delivered({action:{kind:"none"},reason:"source has no audio stream"}),
+    {value:"None",note:"source has no audio stream"});
+  assert.deepEqual(delivered(null),{value:"Unavailable",note:null});
+  const device=new PlaybackContextFunction(`const browserOutputChannelsCached=()=>6;\n${shippedSource("statsDeviceAudio")}\nreturn statsDeviceAudio;`)();
+  assert.equal(device(),"Browser output · 6 ch");
 });

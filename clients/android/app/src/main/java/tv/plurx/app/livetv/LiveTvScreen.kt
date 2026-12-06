@@ -2657,7 +2657,9 @@ private fun LiveTvPlaybackInformation(
     }
     // The sample only exists while the panel is composed; it never polls or
     // renews a tuner lease. A replaced player creates a fresh observation set.
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val facts = remember(player, channel, status, sample) {
+        val audioRoute = tv.plurx.app.data.Caps.audioOutputRoute(appContext)
         val plan = status?.delivery
         val picture = liveTvPictureInfo(plan, { player?.videoSize }, channel,
             format = player?.videoFormat,
@@ -2690,7 +2692,7 @@ private fun LiveTvPlaybackInformation(
             add(PlaybackInfoFact("stream_format", "Stream format", picture.streamFormat, "Codec, scan and cadence; dimensions are in Stream frame."))
             add(PlaybackInfoFact("reason", "Reason", picture.reason, group = "Server work"))
             add(PlaybackInfoFact("decode_audio", "Stream audio track", player?.audioFormat?.let { "${it.sampleMimeType ?: "Codec not reported"} · ${it.channelCount.takeIf { count -> count > 0 }?.let { count -> "$count channels" } ?: "Channels not reported"}" } ?: "Not reported", playbackInfoExplanation("decode_audio")))
-            add(PlaybackInfoFact("device_audio", "Device audio output", "Not reported"))
+            add(PlaybackInfoFact("device_audio", "Device audio output", tv.plurx.app.data.deviceAudioSummary(audioRoute) ?: "Not reported"))
             add(PlaybackInfoFact("method", "Method", method, group = "Server work"))
             add(PlaybackInfoFact("player_state", "Player state", player?.let(::playerStateLabel) ?: "Not reported"))
             add(PlaybackInfoFact("subtitles", "Subtitles", player?.let { p -> liveTvCaptionSummary(p.currentTracks, p.currentCues.cues.isNotEmpty()) } ?: "Not reported"))

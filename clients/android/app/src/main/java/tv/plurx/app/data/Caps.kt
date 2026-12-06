@@ -28,7 +28,8 @@ internal data class CapabilitySnapshot(
     val audioOutputRoute: AudioOutputRoute?,
 )
 
-data class AudioOutputDevice(val id: Int, val type: Int)
+/** [channels] is the largest channel count the platform reports for the device, 0 when it reports none. */
+data class AudioOutputDevice(val id: Int, val type: Int, val channels: Int = 0)
 data class AudioOutputRoute(val devices: Set<AudioOutputDevice>) {
     val present: Boolean get() = devices.isNotEmpty()
 }
@@ -185,7 +186,7 @@ object Caps {
         } else {
             manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
         }
-        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type) })
+        AudioOutputRoute(devices.mapTo(mutableSetOf()) { AudioOutputDevice(it.id, it.type, it.channelCounts.maxOrNull() ?: 0) })
     } catch (_: Exception) {
         // A failed route query is unknown, not proof that the output vanished.
         null

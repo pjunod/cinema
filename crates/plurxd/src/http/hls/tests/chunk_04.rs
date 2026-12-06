@@ -1575,6 +1575,7 @@ async fn a_processed_successor_commits_with_its_original_copy_catalog_provenance
                 hdr: Some("smpte2084".into()),
                 dolby_vision: dv,
                 audio_streams: vec![plurx_core::domain::AudioStream {
+                    profile: None,
                     index: 2,
                     codec: "eac3".into(),
                     channels: Some(6),
@@ -2710,6 +2711,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 6,
             passthrough: false,
@@ -2786,6 +2788,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
             muxed_copy: None,
         decoders: vec!["aac".into()],
         sinks: vec![AudioSink {
+            evidence: None,
             codec: "aac".into(),
             max_channels: 2,
             passthrough: false,

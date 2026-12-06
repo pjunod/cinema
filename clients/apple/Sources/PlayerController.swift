@@ -423,6 +423,14 @@ final class PlayerController: ObservableObject {
     private var autoStagedStatusObservedMs: Int?
 
     private var decisionCaps: DeviceCaps?
+    /// The canonical audio claim the installed server session was created
+    /// with; nil for direct play and before the first session.
+    private var sessionAudioClaim: [AudioSinkClaim]?
+    private var routeReopen = AudioRouteReopenState()
+    private var routeQuietTask: Task<Void, Never>?
+    private var routeReopenTask: Task<Void, Never>?
+    /// The server's `delivered_audio` for the installed session.
+    @Published private(set) var deliveredAudio: DeliveredAudio?
     private var presentationTarget: PresentationTarget?
     private var presentationRevision: UInt64 = 0
 
@@ -3632,11 +3640,85 @@ final class PlayerController: ObservableObject {
         case .interruption(.ignore):
             break
         case .routeChange(let revokesIntent):
+            noteAudioRouteChange()
             guard revokesIntent else { return }
             systemPaused = false
             present(.systemPaused(false))
             setPlaybackRequested(false, viewerOrigin: false)
         }
+    }
+
+    // MARK: - Audio route reopen (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5)
+
+    /// A route notification: restart the quiet period. Only the newest
+    /// generation is read once the route has been quiet, so a burst of HDMI or
+    /// Bluetooth notifications is one decision.
+    private func noteAudioRouteChange() {
+        let generation = routeReopen.noteRouteChange()
+        armAudioRouteQuietTimer(generation)
+    }
+
+    private func armAudioRouteQuietTimer(_ generation: UInt64) {
+        routeQuietTask?.cancel()
+        routeQuietTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(AudioRouteReopenState.quietMs))
+            guard let self, !Task.isCancelled, self.routeReopen.isCurrent(generation) else { return }
+            self.routeQuietTask = nil
+            self.evaluateAudioRoute(generation)
+        }
+    }
+
+    /// Compare the route's canonical claim with the installed session's and
+    /// start a route reopen when they differ. A stream change already running
+    /// will install a session of its own, so the comparison waits for it.
+    private func evaluateAudioRoute(_ generation: UInt64) {
+        guard started, decision != nil else { return }
+        if isChangingStream {
+            armAudioRouteQuietTimer(generation)
+            return
+        }
+        let claim = Caps.audioSinks(route: AudioRouteFacts.current())
+        guard let attempt = routeReopen.decide(
+            session: sessionId, installed: sessionAudioClaim, current: claim
+        ) else { return }
+        startRouteReopen(attempt)
+    }
+
+    /// One route reopen on the ordinary typed-reopen path: same position,
+    /// same tracks, fresh caps, make-before-break. When it settles — attached
+    /// or refused — the claims are compared again.
+    private func startRouteReopen(_ attempt: AudioRouteReopenState.Attempt) {
+        // Every later open (a seek, a track change) describes this route too.
+        decisionCaps = decisionCaps?.withAudioClaim(attempt.claim)
+        let ticket = RouteReopenTicket(
+            previousSessionId: attempt.session, requestId: UUID().uuidString, claim: attempt.claim
+        )
+        let lifecycle = lifecycleGeneration
+        NSLog("plurx audio_route_reopen claim_changed")
+        routeReopenTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var attached = false
+            await self.reopen(at: self.positionForPlaybackIntent(), intent: .routeReopen(ticket),
+                              applied: { attached = $0 })
+            guard self.isCurrentLifecycle(lifecycle) else { return }
+            self.routeReopenTask = nil
+            let claim = Caps.audioSinks(route: AudioRouteFacts.current())
+            guard let next = self.routeReopen.settle(
+                attached: attached, session: self.sessionId,
+                installed: self.sessionAudioClaim, current: claim
+            ) else { return }
+            self.startRouteReopen(next)
+        }
+    }
+
+    /// Playback stopped or changed title: no route decision survives it.
+    private func resetAudioRouteReopen() {
+        routeQuietTask?.cancel()
+        routeQuietTask = nil
+        routeReopenTask = nil
+        routeReopen.reset()
+        sessionAudioClaim = nil
+        deliveredAudio = nil
     }
 
     /// A system hold is over and the transport is still paused: make the
@@ -3698,6 +3780,7 @@ final class PlayerController: ObservableObject {
         recordDiagnosticPlayback("terminal", action: "stop")
         diagnosticAuthorizationGeneration = nil
         cancelAutoCostCatalogRefresh()
+        resetAudioRouteReopen()
         accessLogSampler.invalidate()
         lastPreparedAccessLogSequence = nil
         effectiveProcessing = nil
@@ -4112,6 +4195,7 @@ final class PlayerController: ObservableObject {
         guard !Task.isCancelled, isCurrentLifecycle(lifecycle),
               initialDecisionGeneration == generation, let model else { return }
         cancelAutoCostCatalogRefresh()
+        resetAudioRouteReopen()
         accessLogSampler.invalidate()
         lastPreparedAccessLogSequence = nil
         let layoutAttempt = snapshotAttempt()
@@ -4212,6 +4296,9 @@ final class PlayerController: ObservableObject {
         // mid-change is remembered and replayed as the single trailing reopen.
         guard let decision, started else { return }
         let lifecycle = lifecycleGeneration, incumbentSession = sessionId
+        // A route reopen is not a failure: if it is refused (a lost
+        // predecessor CAS answers 409) the restored incumbent keeps playing.
+        let incumbent = captionIncumbent ?? (intent.isRouteReopen ? player.currentItem : nil)
         guard let next = reopenQueue.request(
             position,
             intent: intent,
@@ -4225,7 +4312,7 @@ final class PlayerController: ObservableObject {
                 && !isChangingStream && !recipeRevision.needsReopen
         } catch {
             guard isCurrentLifecycle(lifecycle) else { return }
-            if let captionIncumbent, player.currentItem === captionIncumbent,
+            if let incumbent, player.currentItem === incumbent,
                sessionId == incumbentSession, !isChangingStream,
                Self.refusalSurfaceOutcome(for: error)?.source != "auth_401_403",
                Self.refusalSurfaceOutcome(for: error)?.source != "media_owner_lost_410" {
@@ -4378,8 +4465,11 @@ final class PlayerController: ObservableObject {
         if direct {
             activeBurnedSubtitle = nil
             isDirectPlayback = true
-            // Direct play has no session and therefore no rung.
+            // Direct play has no session and therefore no rung, no installed
+            // audio claim to reopen for, and no server-reported delivery.
             sessionHeight = nil
+            sessionAudioClaim = nil
+            deliveredAudio = nil
             nextBaseMs = 0
             usesDirectTimeline = true
             isVOD = true
@@ -4433,7 +4523,7 @@ final class PlayerController: ObservableObject {
                 selectedHeight: requestedHeight,
                 qualityIsOriginal: requestedOriginal
             )
-            if let recoveryCause, autoRecoveryCause?.observedAtMs == recoveryCause.observedAtMs,
+            if !intent.isRouteReopen, let recoveryCause, autoRecoveryCause?.observedAtMs == recoveryCause.observedAtMs,
                recoveryCause.isCurrent(session: superseded, attachment: player.currentItem.map(ObjectIdentifier.init),
                    candidate: autoActiveCandidateId, proposed: autoDesiredCandidate?.id,
                    nowMs: PlaybackControlSession.monotonicMs()) {
@@ -4547,6 +4637,8 @@ final class PlayerController: ObservableObject {
                 )
             }
             sessionId = hls.sessionId
+            sessionAudioClaim = body.caps?.audioSinks
+            deliveredAudio = hls.deliveredAudio
             beginPlaybackControl(hls, origin: model.origin)
             activeMediaPath = clusterRelativeMediaPath(hls.playlistUrl)
             activeMediaAuthenticated = false
@@ -6085,18 +6177,30 @@ final class PlayerController: ObservableObject {
     ) -> CreateSessionRequest {
         var body = body
         body.qualityAuto = selectedHeight == nil && !qualityIsOriginal
-        guard case .stallReopen(let ticket) = intent,
-              let currentSessionId,
-              ticket.previousSessionId == currentSessionId
-        else { return body }
-        body.previousSessionId = ticket.previousSessionId
-        body.reopenReason = Self.stallReopenReason
-        body.requestId = ticket.requestId
+        switch intent {
+        case .stallReopen(let ticket):
+            guard let currentSessionId, ticket.previousSessionId == currentSessionId else { return body }
+            body.previousSessionId = ticket.previousSessionId
+            body.reopenReason = Self.stallReopenReason
+            body.requestId = ticket.requestId
+        case .routeReopen(let ticket):
+            // The successor carries the route's new claim whether or not the
+            // binding survives: an unbound open is still for this route.
+            body.caps = body.caps?.withAudioClaim(ticket.claim)
+            guard let currentSessionId, ticket.previousSessionId == currentSessionId else { return body }
+            body.previousSessionId = ticket.previousSessionId
+            body.reopenReason = Self.routeReopenReason
+            body.requestId = ticket.requestId
+        case .normal, .sameDeliveryRepair, .resumeRepair:
+            break
+        }
         return body
     }
 
-    /// The wire value for a typed stall recovery. The server accepts no other.
+    /// The wire value for a typed stall recovery.
     nonisolated static let stallReopenReason = "stall"
+    /// The wire value for a route reopen (AUDIO-TRANSPORT-PARITY-PLAN.md §3.5).
+    nonisolated static let routeReopenReason = "route"
 
     /// The document says whether HDR10 output is allowed; this echo says the
     /// session create actually requests an HDR10 transcode. Manual quality

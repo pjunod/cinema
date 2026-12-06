@@ -382,6 +382,7 @@ function beginPreparedReplacement(p,action,sharedContext=null){
     fileId:p.fileId,
     candidateRecipeDigest:(p.qualityCandidates||[]).find(row=>row.id===action.effective_selection?.candidate_id)?.recipe_digest?.slice(),
     playlistUrl:action.playlist_url,controlBootstrap:action.control||null,
+    deliveredAudio:action.delivered_audio&&typeof action.delivered_audio==='object'?action.delivered_audio:null,
     // The successor's own enhancement claim, parsed as on a create response;
     // absent (an older server) stays null.
     enhancement:typeof playbackEnhancementFromWire==="function"?playbackEnhancementFromWire(action.enhancement):null,
@@ -1474,6 +1475,7 @@ function exposePreparedReplacement(p,state,v,spare,filmMs){
   p.hls=state.hls;
   p.hdr10plus=state.hdr10plus||null;
   p.sessionId=state.sessionId;
+  p.deliveredAudio=state.deliveredAudio||null;
   p.probeUrl=state.playlistUrl;
   p.offset=state.mediaOriginMs/1000;
   p.vod=!!state.vod&&state.mediaOriginMs===0;

@@ -97,6 +97,7 @@
  *
  * The session
  * @property {string|null} [sessionId]
+ * @property {Object|null} [deliveredAudio] the server's delivered_audio for the current session
  * @property {{sessionId:string}|null} [pausedRetirement] the rolling session the pause grace retired; Play reopens
  * @property {string|null} [streamId]
  * @property {any} [health]                the session's last health report

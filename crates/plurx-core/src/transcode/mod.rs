@@ -2722,7 +2722,11 @@ pub fn push_audio_delivery_args(
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
                 }
             }
-            args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            // A lossless encoder has no target rate; its bitrate is only a
+            // planning budget.
+            if !matches!(codec.as_str(), "flac" | "alac") {
+                args.extend(["-b:a".into(), format!("{bitrate_kbps}k")]);
+            }
             if legacy_copy_conversion {
                 if let Some(layout) = layout {
                     args.extend(["-channel_layout:a".into(), layout.clone()]);
