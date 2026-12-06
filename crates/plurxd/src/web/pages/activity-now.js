@@ -224,6 +224,19 @@ function activityShowWork(group,state){Object.assign(ACTIVITY_UI.work,{group,sta
 // so this is the earliest last_scan_at + interval over scheduled libraries.
 // Null when no library scans on a schedule or the list has not loaded yet.
 let ACTIVITY_LIBS_ASKED=false;
+// What idle background work does next, as the renderings word it: "Next
+// library check in 38 min · next look for new files to analyze in 12 min."
+// The second part is this node's own pass, so a cluster leaves it out.
+function activityIdleNext(d){
+  const now=Date.now(),when=at=>at<=now+60000?"now":`in ${actSpan(at-now)}`,parts=[];
+  const lib=activityNextLibraryScanMs();
+  if(lib!=null)parts.push(lib<=now+60000?"a library check is due now":`next library check ${when(lib)}`);
+  const look=!activityClustered(d)&&d&&d.analysis&&d.analysis.discovery?d.analysis.discovery.next_ms:null;
+  if(look!=null)parts.push(look<=now+60000?"a look for new files to analyze is due now":`next look for new files to analyze ${when(look)}`);
+  if(!parts.length)return "";
+  const text=parts.join(" · ");
+  return ` ${esc(text.charAt(0).toUpperCase()+text.slice(1))}.`;
+}
 function activityNextLibraryScanMs(){
   if(!LIBS_CACHE){if(!ACTIVITY_LIBS_ASKED){ACTIVITY_LIBS_ASKED=true;libsCached().then(()=>activityRepaint()).catch(()=>{});}return null;}
   let next=null;
@@ -260,7 +273,7 @@ function activityBackgroundHtml(d){
   if(t.syncing)lanes.push(`<div class="act-sub" data-key="sub:trakt">Trakt<span class="n">syncing</span><span class="sp"></span></div>${actRow({fixedKey:"trakt",icon:"work",t:"Syncing Trakt",d:`as ${t.linked?.trakt_username||"?"}`,mid:'<div class="d">Watched history and ratings</div>',state:actState("acc","Running")})}`);
   if(trakt)idle.push(trakt);
   const o2=ACTIVITY_DATA.overview,running=o2?o2.groups.reduce((n,g)=>n+g.running,0):0,queued=o2?o2.groups.reduce((n,g)=>n+g.queued,0):0;
-  const body=lanes.length?lanes.join("")+(idle.length?`<div class="act-idle">Idle: ${esc(idle.join(" · "))}</div>`:""):`<div class="act-idle">${o2?`Nothing running or queued.${(()=>{const at=activityNextLibraryScanMs();return at==null?"":at<=Date.now()+60000?" A library scan is due now.":` Next library scan in ${esc(actSpan(at-Date.now()))}.`})()}`:"Reading the queue…"}${idle.length&&!lanes.length&&trakt?` ${esc(trakt)}.`:""}</div>`;
+  const body=lanes.length?lanes.join("")+(idle.length?`<div class="act-idle">Idle: ${esc(idle.join(" · "))}</div>`:""):`<div class="act-idle">${o2?`Nothing running or queued.${activityIdleNext(d)}`:"Reading the queue…"}${idle.length&&!lanes.length&&trakt?` ${esc(trakt)}.`:""}</div>`;
   return actLane("lane:work","Background work",lanes.length?`${running} running · ${actNum(queued)} queued`:"idle",body,admin?`<a href="#/activity" onclick="activitySetTab('work');return false">Open the queue →</a>`:"");
 }
 function activityOfflineRow(ow,admin){

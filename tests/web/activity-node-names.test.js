@@ -727,3 +727,28 @@ test("direct play stops by its own stop id, and a row with no stop handle has no
   const none = stream({}, { method: "direct", session_id: null, stop_kind: null, stop_id: null, node_id: NODE_A });
   assert.doesNotMatch(none, /activityStopStream\(/, "nothing to stop it by, so no Stop");
 });
+
+// ---- what idle background work does next ---------------------------------------
+
+// The standalone idle rendering: "Nothing running or queued. Next library check
+// in 38 min · next look for new files to analyze in 12 min." The second time is
+// the server's (detail.analysis.discovery.next_ms, by the scheduler's own rule)
+// and belongs to this node, so a cluster leaves it out.
+test("an idle server says when it next checks libraries and looks for new files", () => {
+  const idleDetail = (over) => baseDetail(Object.assign({deliveries: [],
+    analysis: {discovery: {every_mins: 15, last_ms: Date.now() - 3 * 60000, next_ms: Date.now() + 12 * 60000 + 5000}}}, over));
+  const overview = {groups: [], blocked: [], running: []};
+  const idleText = (h) => h.run("activityBackgroundHtml(ACTIVITY_DATA.detail)").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+  const h = load(idleDetail({}), {overview});
+  h.run(`LIBS_CACHE = [{id: 1, scan_interval_mins: 60, last_scan_at: ${NOW} - 22 * 60 + 30}]`);
+  assert.match(idleText(h), /Nothing running or queued\. Next library check in 38 min · next look for new files to analyze in 12 min\./);
+
+  const paused = load(idleDetail({analysis: {discovery: {every_mins: 0, last_ms: null, next_ms: null}}}), {overview});
+  paused.run("LIBS_CACHE = []");
+  assert.match(idleText(paused), /Nothing running or queued\.\s*$/, "nothing scheduled: no promise of a next time");
+  assert.doesNotMatch(idleText(paused), /next look|library check/);
+
+  const cluster = load(idleDetail({clustered: true, local_node_id: NODE_A, node_hostnames: {[NODE_A]: "lab1"}}), {overview});
+  cluster.run("LIBS_CACHE = []");
+  assert.doesNotMatch(idleText(cluster), /new files to analyze/, "one node's pass is not the cluster's");
+});
