@@ -8,7 +8,8 @@
 // [data-layout=marquee] CSS, rearranged in place where the contract's hierarchy
 // differs (item detail). No fetch, poll or route lives here.
 let MARQUEE_LIBRARIES=null,MARQUEE_LIB_SIGNATURE=null,MARQUEE_AUTH=null;
-let MARQUEE_WIRED=false,MARQUEE_SHEET_LOCK=false;
+let MARQUEE_WIRING=null,MARQUEE_SEARCH_RESTORE=null;
+const MARQUEE_SEARCH_PLACEHOLDER="Search your libraries";
 function marqueeProfile(){
   if(MARQUEE_AUTH===AUTH_GENERATION)return;
   MARQUEE_AUTH=AUTH_GENERATION;MARQUEE_LIBRARIES=null;MARQUEE_LIB_SIGNATURE=null;
@@ -95,14 +96,17 @@ function marqueeSearch(){
 }
 // Under 840 px the sidebar is also the Libraries sheet: one element, so the
 // destinations in it never disagree with the sidebar's. The chrome repaint on
-// navigation drops the class, which is what closes it.
+// navigation drops the class, which is what closes it. The page scroll lock is
+// a root class that app.css honours only under [data-layout=marquee] below
+// 840 px, so widening the window or leaving the layout releases it by
+// construction; no inline body style exists to outlive the sheet.
 function marqueeToggleSheet(event){
   if(event){event.preventDefault();event.stopPropagation();}
   const shell=document.querySelector("[data-layout-shell]");if(!shell)return;
   const open=!shell.classList.contains("mq-open");
   shell.classList.toggle("mq-open",open);
   for(const button of Array.from(document.querySelectorAll("[data-marquee-sheet]")))button.setAttribute("aria-expanded",String(open));
-  MARQUEE_SHEET_LOCK=open;document.body.style.overflow=open?"hidden":"";
+  document.documentElement.classList.toggle("mq-sheet-open",open);
   const target=/** @type {HTMLElement|null} */(open?document.querySelector("#marquee-side .mq-sheet-close"):document.querySelector(".mq-bottom [data-marquee-sheet]"));
   if(target)target.focus();
 }
@@ -113,9 +117,20 @@ function marqueeCloseSheet(){
 function marqueeChrome(active,inner){
   marqueeProfile();
   const search=captureSearchFocus(),surface=marqueeSurface(),searching=(location.hash||"").startsWith("#/search/");
+  const root=document.documentElement;
   // A sheet left open by the previous paint is gone with that markup; so is
   // the scroll lock it took.
-  if(MARQUEE_SHEET_LOCK){MARQUEE_SHEET_LOCK=false;document.body.style.overflow="";}
+  root.classList.remove("mq-sheet-open");
+  // The TV treatment (white focus, never amber) must also reach the player
+  // modal and the Live TV host, which sit outside #app, so the surface is
+  // stated on the root as well as on the shell.
+  root.dataset.marqueeSurface=surface;
+  // The header search is kept by identity across a layout switch, so the
+  // placeholder it wore before Marquee is remembered and given back on leave.
+  if(MARQUEE_SEARCH_RESTORE===null){
+    const previous=/** @type {HTMLInputElement|null} */(LAYOUT_RECOMPOSING?document.getElementById("q"):null);
+    MARQUEE_SEARCH_RESTORE=previous?previous.placeholder:marqueeDefaultPlaceholder();
+  }
   const initial=esc((ME&&ME.username?ME.username[0]:"?").toUpperCase());
   const getapp=installAvailable()?`<button class="ghost sm getappbtn" onclick="showInstall()" title="Install the ${APP_NAME} app">Get app</button>`:"";
   const settings=ME&&ME.is_admin?marqueeLink({id:"settings",label:"Settings",icon:"gear",href:"#/settings"}," mq-tab mq-tv-settings"):"";
@@ -130,9 +145,9 @@ function marqueeChrome(active,inner){
       </div>
     </aside>
     <header class="mq-top">
-      <a class="mq-brand mq-top-brand" href="#/"><span class="mq-dot" aria-hidden="true"></span><span class="mq-word">${APP_NAME}</span></a>
+      <div class="mq-top-lead"><a class="mq-brand mq-top-brand" href="#/"><span class="mq-dot" aria-hidden="true"></span><span class="mq-word">${APP_NAME}</span></a></div>
       <nav class="mq-tabs" id="marquee-tabs" aria-label="Main">${marqueeTabsHtml()}</nav>
-      ${headerSearchHtml("Search your libraries")}
+      ${headerSearchHtml(MARQUEE_SEARCH_PLACEHOLDER)}
       <div class="mq-ctl">${settings}
         <div class="mq-pop"><button class="ghost sm lookbtn" onclick="toggleLookMenu(event)" title="Appearance — layout, theme, light or dark, poster size" aria-label="Appearance" aria-haspopup="menu"><span class="tsw"></span><span class="mq-ctl-label">Appearance</span></button><div class="amenu lookmenu" id="lookmenu"></div></div>${getapp}
         <div class="mq-pop"><button class="ghost sm profile" onclick="toggleProfileMenu(event)" title="Account" aria-label="Account"><span class="pavatar">${initial}</span></button><div class="amenu" id="profilemenu"></div></div>
@@ -141,7 +156,8 @@ function marqueeChrome(active,inner){
     <main id="main">${inner}</main>
     <nav class="mq-bottom" id="marquee-bottom" aria-label="Primary">${marqueeBottomHtml()}</nav>
   </div>`);
-  wireSearchInput(document.getElementById("q"));restoreSearchFocus(search);navKeyboardWireOnce();marqueeWireOnce();
+  const q=/** @type {HTMLInputElement|null} */(document.getElementById("q"));if(q)q.placeholder=MARQUEE_SEARCH_PLACEHOLDER;
+  wireSearchInput(q);restoreSearchFocus(search);navKeyboardWireOnce();marqueeWire();
   if(!LAYOUT_RECOMPOSING)pollActivity();
 }
 // Home: the shared Home regions in the viewer's own order (Continue watching
@@ -284,28 +300,56 @@ function marqueePlayerFacts(){
   const html=`${badge}${pills?`<span class="vbadges">${pills}</span>`:""}`;
   if(row.innerHTML!==html)row.innerHTML=html;
 }
-function marqueeWireOnce(){
-  if(MARQUEE_WIRED)return;MARQUEE_WIRED=true;
-  document.addEventListener("keydown",event=>{
-    if(layoutId()!=="marquee"||event.key!=="Escape")return;
-    const shell=document.querySelector("[data-layout-shell]");
-    if(shell&&shell.classList.contains("mq-open")){event.preventDefault();marqueeToggleSheet(null);}
-  });
-  document.addEventListener("change",event=>{
-    const target=/** @type {HTMLElement|null} */(event.target instanceof HTMLElement?event.target:null);
-    if(layoutId()==="marquee"&&target&&target.closest(".mq-detail .preplay"))marqueeRefreshSelection();
-  });
+function marqueeDefaultPlaceholder(){
+  const template=document.createElement("template");template.innerHTML=headerSearchHtml();
+  const input=/** @type {HTMLInputElement|null} */(template.content.querySelector("input"));
+  return input?input.placeholder:"";
+}
+function marqueeOnKeydown(event){
+  if(layoutId()!=="marquee"||event.key!=="Escape")return;
+  const shell=document.querySelector("[data-layout-shell]");
+  if(shell&&shell.classList.contains("mq-open")){event.preventDefault();marqueeToggleSheet(null);}
+}
+function marqueeOnChange(event){
+  const target=/** @type {HTMLElement|null} */(event.target instanceof HTMLElement?event.target:null);
+  if(layoutId()==="marquee"&&target&&target.closest(".mq-detail .preplay"))marqueeRefreshSelection();
+}
+// Everything Marquee attaches outside its own chrome is attached on its first
+// paint and released by leave(), so another layout runs with none of it.
+function marqueeWire(){
+  if(MARQUEE_WIRING)return;
+  document.addEventListener("keydown",marqueeOnKeydown);
+  document.addEventListener("change",marqueeOnChange);
   // The title bar becomes visible when the player drops its idle class; that
   // is the moment the facts must be current. The observer reads, never writes,
   // the player's own elements.
   // The title, the quality readout and the info panel are rewritten by the
   // player as the decision and the first frames arrive, so they are watched too.
+  let observer=null;
   const player=document.getElementById("player");
   if(player&&typeof MutationObserver==="function"){
-    const observer=new MutationObserver(()=>{if(layoutId()==="marquee"&&!player.classList.contains("idle"))marqueePlayerFacts();});
+    observer=new MutationObserver(()=>{if(layoutId()==="marquee"&&!player.classList.contains("idle"))marqueePlayerFacts();});
     observer.observe(player,{attributes:true,attributeFilter:["class"]});
     for(const id of ["playTitle","pbqualitycurrent","pinfo"]){const node=document.getElementById(id);if(node)observer.observe(node,{childList:true,characterData:true,subtree:true});}
   }
+  MARQUEE_WIRING={observer};
+}
+// Called by applyLayout() when the layout stops being Marquee, before the next
+// layout's chrome is composed around the kept #main and header search.
+function marqueeLeave(){
+  const root=document.documentElement;
+  root.classList.remove("mq-sheet-open");
+  delete root.dataset.marqueeSurface;
+  if(MARQUEE_WIRING){
+    document.removeEventListener("keydown",marqueeOnKeydown);
+    document.removeEventListener("change",marqueeOnChange);
+    if(MARQUEE_WIRING.observer)MARQUEE_WIRING.observer.disconnect();
+    MARQUEE_WIRING=null;
+  }
+  const row=document.getElementById("mq-pfacts");if(row)row.remove();
+  const q=/** @type {HTMLInputElement|null} */(document.getElementById("q"));
+  if(q&&MARQUEE_SEARCH_RESTORE!==null&&q.placeholder===MARQUEE_SEARCH_PLACEHOLDER)q.placeholder=MARQUEE_SEARCH_RESTORE;
+  MARQUEE_SEARCH_RESTORE=null;
 }
 function marqueeStickyFloor(){
   const top=document.querySelector(".mq-top");if(!top)return 0;
@@ -313,4 +357,4 @@ function marqueeStickyFloor(){
   if(position!=="sticky"&&position!=="fixed")return 0;
   return Math.max(0,top.getBoundingClientRect().bottom);
 }
-LAYOUTS.marquee={name:"Marquee",surfaces:["desktop","mobile","tv"],chrome:marqueeChrome,views:{home:marqueeHomeBody,item:marqueeItemBody,library:{shell:marqueeLibraryShell}},navChanged:marqueeNavChanged,libsChanged:marqueeLibsChanged,stickyFloor:marqueeStickyFloor};
+LAYOUTS.marquee={name:"Marquee",surfaces:["desktop","mobile","tv"],chrome:marqueeChrome,views:{home:marqueeHomeBody,item:marqueeItemBody,library:{shell:marqueeLibraryShell}},navChanged:marqueeNavChanged,libsChanged:marqueeLibsChanged,stickyFloor:marqueeStickyFloor,leave:marqueeLeave};

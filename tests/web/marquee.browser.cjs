@@ -41,10 +41,10 @@ async function fixture(browser,options={}){
   if(key==="/server")data={name:"Cinema",version:"Marquee synthetic preview",setup_required:false,cluster_enabled:true};
   else if(key==="/me")data={id:1,username:options.admin?"Administrator":"Viewer",is_admin:!!options.admin};
   else if(key==="/features")data={live_tv:true,recordings:true,library_channels:true,shared_libraries:true};
-  else if(key==="/libraries")data=libs;
+  else if(key==="/libraries")data=options.libs||libs;
   else if(key==="/hubs")data={continue_watching:items.slice(0,4),next_up:items.slice(6,12),recently_added:items.slice(12,24)};
   else if(key==="/home/rows")data=homeRows;
-  else if(key==="/home/previews")data={libraries:libs.map(l=>({library:l,items:items.slice(0,12).map(i=>({...i,library_id:l.id})),total:80}))};
+  else if(key==="/home/previews")data={libraries:(options.libs||libs).map(l=>({library:l,items:items.slice(0,12).map(i=>({...i,library_id:l.id})),total:80}))};
   else if(key==="/coming-soon")data={configured:false,entries:[]};
   else if(/^\/libraries\/\d+\/items$/.test(key))data={items,total:items.length};
   else if(/^\/items\/\d+$/.test(key)){const item=items.find(i=>i.id===Number(key.split("/")[2]));data={item,files:files(item.id),ancestors:[],children:[]};}
@@ -105,6 +105,7 @@ test("library, item and Cluster settings render in dark and light at desktop and
    await capture(page,`item-${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"tv-detail / phone-detail hierarchy"});
    await page.goto("http://marquee.test/#/settings/cluster");await page.waitForSelector("#cluster-nodes .clnodetable");
    assert.equal(await fits(page),true,`cluster fits ${mode} ${width}`);
+   assert.equal(await page.evaluate(()=>Array.from(document.querySelectorAll(".settab .setn")).some(n=>getComputedStyle(n).display!=="none")),width>=1200,`settings tab notes shown only on the desktop sidebar (${width})`);
    await page.locator('.clnodebtn[data-node="node-2"]').click();
    assert.equal(await page.evaluate(()=>!document.getElementById("cldrawer-node-2").hidden),true,"a node expands in place");
    await capture(page,`cluster-${mode}-${width}`,{layout:"marquee",theme:"marquee",appearance:mode,rendering:"web-cluster",fullPage:true});
@@ -206,8 +207,75 @@ test("player title bar carries quality pills and the playback-method badge (synt
    await page.waitForTimeout(400);
    assert.equal(await page.evaluate(()=>getComputedStyle(document.getElementById("pbar")).visibility),"hidden","hides with the controls");
    await page.evaluate(()=>setLayout("classic"));
-   assert.equal(await page.evaluate(()=>getComputedStyle(document.getElementById("mq-pfacts")).display),"none","never shown outside Marquee");
+   assert.equal(await page.evaluate(()=>document.getElementById("mq-pfacts")),null,"the row leaves with Marquee");
+   await page.evaluate(()=>{const p=document.getElementById("player");p.classList.add("idle");p.classList.remove("idle");document.getElementById("playTitle").textContent="Salt Road (again)";});
+   await page.waitForTimeout(100);
+   assert.equal(await page.evaluate(()=>document.getElementById("mq-pfacts")),null,"no observer outlives Marquee");
+   await page.evaluate(()=>setLayout("marquee"));
+   await page.evaluate(()=>{const p=document.getElementById("player");p.classList.add("idle");p.classList.remove("idle");});
+   await page.waitForSelector("#mq-pfacts .mq-method");
+   assert.equal(await page.evaluate(()=>getComputedStyle(document.getElementById("pseekfill")).backgroundColor),await page.evaluate(()=>{const probe=document.createElement("i");probe.style.background="var(--action-bg)";document.body.append(probe);const c=getComputedStyle(probe).backgroundColor;probe.remove();return c;}),"seek fill is the amber fill role");
    assertClean(errors);await page.close();
   }
+ }finally{await browser.close();}
+});
+test("the phone sheet's scroll lock ends with the sheet: wider viewport, other layout",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{viewport:{width:390,height:844},admin:true});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+  const scrolls=async label=>{
+   await page.evaluate(()=>window.scrollTo(0,0));await page.mouse.move(200,400);await page.mouse.wheel(0,600);
+   await page.waitForFunction(()=>window.scrollY>0,null,{timeout:3000}).catch(()=>{});
+   assert.ok(await page.evaluate(()=>window.scrollY>0),label+": the page scrolls");
+  };
+  await page.locator(".mq-bottom [data-marquee-sheet]").click();
+  assert.equal(await page.evaluate(()=>getComputedStyle(document.body).overflow),"hidden","the open sheet locks the page");
+  await page.setViewportSize({width:844,height:900});
+  await scrolls("sheet open, then 844 px");
+  await page.evaluate(()=>setLayout("classic"));
+  await scrolls("after switching to Classic");
+  const residue=await page.evaluate(()=>({inline:document.body.style.overflow,rootClass:document.documentElement.classList.contains("mq-sheet-open"),surface:document.documentElement.dataset.marqueeSurface||null,placeholder:document.getElementById("q").placeholder,pfacts:!!document.getElementById("mq-pfacts")}));
+  assert.deepEqual(residue,{inline:"",rootClass:false,surface:null,placeholder:"Search…",pfacts:false},"nothing of Marquee stays on the page");
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("the header search placeholder returns to the previous layout's after a navigation in Marquee",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const {page,errors}=await fixture(browser,{layout:"classic",theme:"classic"});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector("header.top #q");
+  const original=await page.evaluate(()=>document.getElementById("q").placeholder);
+  await page.evaluate(()=>setLayout("marquee"));
+  assert.equal(await page.evaluate(()=>document.getElementById("q").placeholder),"Search your libraries");
+  await page.goto("http://marquee.test/#/library/1");await page.waitForSelector("#libbody [data-remote-item]");
+  await page.evaluate(()=>setLayout("classic"));
+  assert.equal(await page.evaluate(()=>document.getElementById("q").placeholder),original);
+  assertClean(errors);
+ }finally{await browser.close();}
+});
+test("TV focus is white in the player and Live TV hosts; the tab pill never runs under the controls",async()=>{
+ const browser=await chromium.launch({headless:true});
+ try{
+  const many=Array.from({length:16},(_,i)=>({id:i+1,name:i===0?"Movies":i===1?"Shows":"Library number "+(i+1),kind:i%2?"shows":"movies",item_count:4}));
+  const {page,errors}=await fixture(browser,{tv:true,admin:true,viewport:{width:1920,height:1080},libs:many});
+  await page.goto("http://marquee.test/#/");await page.waitForSelector(".mq-home [data-remote-item]");
+  const geometry=await page.evaluate(()=>{const tabs=document.querySelector(".mq-tabs"),r=tabs.getBoundingClientRect(),ctl=document.querySelector(".mq-ctl").getBoundingClientRect(),brand=document.querySelector(".mq-top-brand").getBoundingClientRect();return {overflowing:tabs.scrollWidth>tabs.clientWidth,clearRight:r.right<=ctl.left,clearLeft:r.left>=brand.right,fits:document.documentElement.scrollWidth<=innerWidth};});
+  assert.deepEqual(geometry,{overflowing:true,clearRight:true,clearLeft:true,fits:true},"the pill scrolls inside its own space");
+  const searching=await page.evaluate(()=>{marqueeSearch();const form=document.getElementById("header-search").getBoundingClientRect(),tabs=document.querySelector(".mq-tabs").getBoundingClientRect(),top=document.querySelector(".mq-top").getBoundingClientRect();return {focused:document.activeElement.id,below:form.top>=tabs.bottom,inside:form.bottom<=top.bottom,centre:Math.abs((form.left+form.right)/2-innerWidth/2)<2};});
+  assert.deepEqual(searching,{focused:"q",below:true,inside:true,centre:true},"TV search opens on its own row inside the bar");
+  await page.keyboard.press("Tab");
+  await page.evaluate(()=>{const last=Array.from(document.querySelectorAll(".mq-tabs .mq-tab")).pop();last.focus();});
+  assert.equal(await page.evaluate(()=>{const tabs=document.querySelector(".mq-tabs").getBoundingClientRect(),tab=document.activeElement.getBoundingClientRect();return tab.left>=tabs.left-1&&tab.right<=tabs.right+1;}),true,"the focused tab is kept in view");
+  const white=await page.evaluate(()=>{const probe=document.createElement("i");probe.style.color="var(--text)";document.body.append(probe);const c=getComputedStyle(probe).color;probe.remove();return c;});
+  await page.evaluate(()=>{document.getElementById("modal").classList.add("open");const host=document.getElementById("live-tv-host");const card=document.createElement("button");card.className="lth-card prev";card.id="mq-test-card";host.append(card);});
+  await page.keyboard.press("Tab");
+  const modal=await page.evaluate(()=>{const b=document.querySelector("#modal button");b.focus();const s=getComputedStyle(b);return {visible:b.matches(":focus-visible"),width:s.outlineWidth,color:s.outlineColor};});
+  assert.equal(modal.visible,true);assert.equal(modal.width,"4px");assert.equal(modal.color,white,"player focus is white, not amber");
+  const card=await page.evaluate(()=>{const s=getComputedStyle(document.getElementById("mq-test-card"));return {width:s.outlineWidth,color:s.outlineColor};});
+  assert.deepEqual(card,{width:"4px",color:white},"Live TV preview cursor is white, not amber");
+  await page.evaluate(()=>{document.getElementById("mq-test-card").remove();document.getElementById("modal").classList.remove("open");setLayout("classic");});
+  assert.equal(await page.evaluate(()=>document.documentElement.dataset.marqueeSurface),undefined,"the root surface leaves with Marquee");
+  assertClean(errors);
  }finally{await browser.close();}
 });
