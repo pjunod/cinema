@@ -9,6 +9,64 @@ pub(super) struct RollingHdr10PictureConstraints {
     producer_attempt: u64,
 }
 
+#[cfg(target_os = "linux")]
+async fn wait_for_native_fel_target_loss(
+    session: &Session,
+    split: &crate::copyseg::NativeSplitInventory,
+    attempt: u64,
+    index: u64,
+    cancellation: &tokio_util::sync::CancellationToken,
+    rolling_deadline: Option<tokio::time::Instant>,
+) -> &'static str {
+    let budget_elapsed = async {
+        match rolling_deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    tokio::pin!(budget_elapsed);
+    loop {
+        let changed = split.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let unpublished = session
+            .publication
+            .lock()
+            .await
+            .served
+            .as_ref()
+            .is_some_and(|served| {
+                served.producer_attempt == attempt
+                    && !served.end_list
+                    && u64::try_from(served.last_segment).is_ok_and(|last| last < index)
+            });
+        if !unpublished
+            || session.control.is_retired()
+            || session.failed.load(Acquire)
+            || session.replacing_child.load(Acquire)
+            || session.control.current_producer_attempt() != attempt
+            || split.active_ids().is_none()
+        {
+            break "native splice lost the unpublished target";
+        }
+        tokio::select! {
+            () = cancellation.cancelled() => break "native splice render cancelled",
+            () = changed => (),
+            () = &mut budget_elapsed => break "native splice candidate budget expired",
+            ended = async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                session.published_producer_ended_before(
+                    attempt, Instant::now() + Duration::from_secs(1),
+                ).await
+            } => {
+                if ended.is_some() {
+                    break "native splice has no remaining ordinary return";
+                }
+            }
+        }
+    }
+}
+
 impl TranscodeManager {
     /// Admit one publication against serving authority. A refusal here is
     /// the fence's alone, so it carries the generation this node last held
@@ -2074,7 +2132,7 @@ impl TranscodeManager {
                 }
             };
             last_attempted = index;
-            let started_at = Instant::now();
+            let started_at = tokio::time::Instant::now();
             let prepared = async {
                 let segment = split
                     .open_splice_video_with_init(&session.dir, index, init)
@@ -2107,7 +2165,7 @@ impl TranscodeManager {
                         .and_then(|ids| split.observed_video(next_index, ids))
                         .is_some()
                 };
-                let verify_return = async {
+                let verify_return = || async {
                     let next = split
                         .open_splice_video_with_init(&session.dir, next_index, init)
                         .await?;
@@ -2135,6 +2193,10 @@ impl TranscodeManager {
                     encoding.grid,
                     Some(first_sequence),
                 )?;
+                use crate::vodencode::dv_runtime::WindowDeadline;
+                let continuing = continuation == Some(index);
+                let rolling_deadline = (continuing && !hdr10)
+                    .then(|| runtime.rolling_candidate_deadline(started_at, entries.len()));
                 let render_cancel = cancellation.child_token();
                 let render = runtime.render_native_fel_windows(
                     file,
@@ -2147,74 +2209,51 @@ impl TranscodeManager {
                     &render_cancel,
                     Some(plan),
                     true,
+                    rolling_deadline
+                        .map_or(WindowDeadline::Preparation(None), WindowDeadline::Rolling),
                 );
-                let (windows, _) = if continuation == Some(index) && !return_ready() {
+                let wait_for_return = continuing && !return_ready();
+                let (windows, _) = if wait_for_return || rolling_deadline.is_some() {
                     // The ordinary writer can stop one cut short of a verified return
                     // when it reaches its soft time watermark. Keep this request
                     // scoped to the current Profile 8.1 candidate and exact successor.
-                    let stage = (!hdr10)
+                    let stage = (wait_for_return && !hdr10)
                         .then(|| split.request_fel_return(&session.control, attempt, next_index))
                         .flatten();
-                    tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
-                        attempt, index, frontier, hdr10,
-                        "native FEL splice is rendering before its return is staged");
+                    if wait_for_return {
+                        tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                            attempt, index, frontier, hdr10,
+                            "native FEL splice is rendering before its return is staged");
+                    }
                     let return_after_staging = async {
                         loop {
                             let changed = split.changed.notified();
                             tokio::pin!(changed);
                             changed.as_mut().enable();
                             if return_ready() {
-                                return verify_return.await;
+                                return verify_return().await;
                             }
                             changed.await;
                         }
                     };
-                    let target_lost = async {
-                        loop {
-                            let changed = split.changed.notified();
-                            tokio::pin!(changed);
-                            changed.as_mut().enable();
-                            let unpublished = session
-                                .publication
-                                .lock()
-                                .await
-                                .served
-                                .as_ref()
-                                .is_some_and(|served| {
-                                    served.producer_attempt == attempt
-                                        && !served.end_list
-                                        && u64::try_from(served.last_segment)
-                                            .is_ok_and(|last| last < index)
-                                });
-                            if !unpublished
-                                || session.control.is_retired()
-                                || session.failed.load(Acquire)
-                                || session.replacing_child.load(Acquire)
-                                || session.control.current_producer_attempt() != attempt
-                                || split.active_ids().is_none()
-                            {
-                                break "native splice lost the unpublished target";
-                            }
-                            tokio::select! {
-                                () = cancellation.cancelled() => break "native splice render cancelled",
-                                () = changed => (),
-                                ended = async {
-                                    tokio::time::sleep(Duration::from_secs(1)).await;
-                                    session.published_producer_ended_before(
-                                        attempt, Instant::now() + Duration::from_secs(1),
-                                    ).await
-                                } => {
-                                    if ended.is_some() {
-                                        break "native splice has no remaining ordinary return";
-                                    }
-                                }
-                            }
-                        }
-                    };
+                    let target_lost = wait_for_native_fel_target_loss(
+                        &session,
+                        split,
+                        attempt,
+                        index,
+                        &cancellation,
+                        rolling_deadline,
+                    );
                     tokio::pin!(render, return_after_staging, target_lost);
                     let mut rendered = None;
                     let mut render_finished = false;
-                    let mut return_verified = false;
+                    let mut return_verified = !wait_for_return;
+                    if return_verified {
+                        tokio::select! {
+                            outcome = verify_return() => outcome?,
+                            reason = &mut target_lost => return Err(reason.into()),
+                        }
+                    }
                     let result = loop {
                         if return_verified {
                             if let Some(windows) = rendered.take() {
@@ -2244,11 +2283,14 @@ impl TranscodeManager {
                         // Let the renderer release its exact worker and source
                         // before that attempt can claim them.
                         render_cancel.cancel();
+                        if rolling_deadline.is_some() {
+                            runtime.end_window_run();
+                        }
                         let _ = render.await;
                     }
                     result?
                 } else {
-                    verify_return.await?;
+                    verify_return().await?;
                     render.await?
                 };
                 let (prepared_init, packaged) = if let Some(format) = format.as_ref() {
@@ -2281,28 +2323,28 @@ impl TranscodeManager {
                 };
                 let (bytes, proof) = packaged.into_parts();
                 let report = proof.report_for_publication(&bytes, plan, incarnation_id)?;
-                Ok::<_, String>((bytes, report, prepared_init))
-            };
-            let (bytes, report, prepared_init) = match crate::source_custody::with_request(
-                source_request.clone(),
-                prepared,
-            )
-            .await
-            {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    let error = session_log_text(&error, session_id);
-                    tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
-                        attempt, index, frontier, %error, "native FEL object declined");
-                    if !preparation_decline_logged && !cancellation.is_cancelled() {
-                        tracing::info!(target: "plurxd::transcode", session = %session_log_id,
-                            attempt, index, frontier, %error, "native FEL candidate failed preparation");
-                        preparation_decline_logged = true;
-                    }
-                    last_committed = None;
-                    continue;
+                if rolling_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                {
+                    return Err("native splice candidate budget expired".into());
                 }
+                Ok::<_, String>((bytes, report, prepared_init, rolling_deadline))
             };
+            let (bytes, report, prepared_init, rolling_deadline) =
+                match crate::source_custody::with_request(source_request.clone(), prepared).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let error = session_log_text(&error, session_id);
+                        tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
+                        attempt, index, frontier, %error, "native FEL object declined");
+                        if !preparation_decline_logged && !cancellation.is_cancelled() {
+                            tracing::info!(target: "plurxd::transcode", session = %session_log_id,
+                            attempt, index, frontier, %error, "native FEL candidate failed preparation");
+                            preparation_decline_logged = true;
+                        }
+                        last_committed = None;
+                        continue;
+                    }
+                };
             let Some(_writer) = permit.ledger().register_writer(permit.key()) else {
                 return Ok(had_commit);
             };
@@ -2355,7 +2397,10 @@ impl TranscodeManager {
             }
             let transition = session.child_transition.lock().await;
             let clock = session.publication.lock().await;
+            let candidate_expired =
+                rolling_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
             let eligible = !cancellation.is_cancelled()
+                && !candidate_expired
                 && !session.replacing_child.load(Acquire)
                 && session.control.current_producer_attempt() == attempt
                 && !session.control.is_retired()
@@ -2385,11 +2430,11 @@ impl TranscodeManager {
             drop(transition);
             if !installed {
                 tracing::debug!(target: "plurxd::transcode", session = %session_log_id,
-                    attempt, index, frontier, ?published_attempt, ?published_frontier, eligible,
+                    attempt, index, frontier, ?published_attempt, ?published_frontier, eligible, candidate_expired,
                     "native FEL candidate missed publication");
                 if !publication_decline_logged && !cancellation.is_cancelled() {
                     tracing::info!(target: "plurxd::transcode", session = %session_log_id,
-                        attempt, index, frontier, ?published_attempt, ?published_frontier, eligible,
+                        attempt, index, frontier, ?published_attempt, ?published_frontier, eligible, candidate_expired,
                         elapsed_ms = started_at.elapsed().as_millis(),
                         "native FEL candidate missed publication");
                     publication_decline_logged = true;
@@ -3428,6 +3473,72 @@ async fn prepublication_failure_before(
         ),
         crate::playback_control::PrepublicationAttemptOutcome::Superseded
         | crate::playback_control::PrepublicationAttemptOutcome::Waiting => None,
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod native_fel_deadline_tests {
+    use super::*;
+    use futures_util::FutureExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn rolling_fel_guard_stops_at_publication_owner_change_or_fixed_budget() {
+        let root = crate::test_tempdir().expect("rolling fixture");
+        let session = crate::transcode::test_support::test_session(root.path().to_owned());
+        let split = crate::copyseg::NativeSplitInventory::default();
+        split.seed_for_http_test(1);
+        split.choose(Some((0, 0))).expect("active split");
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let attempt = session.control.current_producer_attempt();
+        let snapshot = || ServedPlaylistSnapshot {
+            raw: Arc::from(b"#EXTM3U\n".as_slice()),
+            producer_attempt: attempt,
+            revision: 1,
+            first_segment: 0,
+            last_segment: 8,
+            end_ms: 50_000,
+            duration_ms: 50_000,
+            end_list: false,
+            available_at: Instant::now(),
+        };
+
+        for (publish, replace) in [(true, false), (false, true), (false, false)] {
+            session.publication.lock().await.served = Some(snapshot());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(24);
+            let watcher = wait_for_native_fel_target_loss(
+                &session,
+                &split,
+                attempt,
+                9,
+                &cancellation,
+                Some(deadline),
+            );
+            tokio::pin!(watcher);
+            assert!(watcher.as_mut().now_or_never().is_none());
+            tokio::time::advance(Duration::from_secs(9)).await;
+            assert!(watcher.as_mut().now_or_never().is_none());
+
+            if publish || replace {
+                let mut clock = session.publication.lock().await;
+                let served = clock.served.as_mut().expect("current snapshot");
+                if publish {
+                    served.last_segment = 9;
+                } else {
+                    served.producer_attempt = attempt + 1;
+                }
+                drop(clock);
+                split.changed.notify_waiters();
+                assert_eq!(
+                    watcher.as_mut().now_or_never(),
+                    Some("native splice lost the unpublished target"),
+                );
+            } else {
+                split.changed.notify_waiters();
+                assert!(watcher.as_mut().now_or_never().is_none());
+                tokio::time::advance(Duration::from_secs(15)).await;
+                assert_eq!(watcher.await, "native splice candidate budget expired");
+            }
+        }
     }
 }
 
