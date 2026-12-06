@@ -2722,6 +2722,7 @@ fn prepared_audio_inherits_the_snapshot_and_refuses_channel_changes() {
         }],
     });
     predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Encode {
             codec: "aac".into(),
             channels: 6,
@@ -2799,6 +2800,7 @@ fn prepared_full_encode_successor_of_a_copied_stereo_track_stages() {
         }],
     });
     predecessor.audio_delivery = Some(AudioDelivery {
+        source_index: None,
         action: AudioAction::Copy {
             codec: "aac".into(),
             channels: 2,

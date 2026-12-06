@@ -451,7 +451,8 @@ impl TranscodeManager {
                         .find(|stream| stream.index == index)
                 },
             );
-            options.set_audio_delivery(plurx_core::playback::audio::resolve_audio(
+            options.set_audio_delivery(plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected,
                 &claim.profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,

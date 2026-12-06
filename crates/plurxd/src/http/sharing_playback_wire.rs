@@ -507,6 +507,7 @@ mod tests {
                 reasons: vec!["fixture reason".into()],
                 transcode_audio: true,
                 delivered_audio: AudioDelivery {
+                    source_index: None,
                     action: AudioAction::Copy {
                         codec: "aac".into(),
                         channels: 2,

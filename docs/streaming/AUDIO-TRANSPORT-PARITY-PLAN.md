@@ -182,6 +182,21 @@ conversion, stereo AAC 160k on full transcode), including the legacy untyped
 key and old snapshot replay. The ranking applies only to callers that opt in
 with the versioned claim in 3.3.
 
+**Built (slice 4, decided 2026-12-06, ask A-D798AAB1).** A delivery may
+name the stream whose bytes it carries (`AudioDelivery.source_index`, absent
+for the selected stream; protocol 21). `resolve_program_audio` takes a
+companion only on deterministic proof, a shared container stream id (an HDMV
+TrueHD stream and its interleaved AC-3), and only to replace a lossy encode
+for a versioned claim. Dispositions (`commentary`, `descriptions`) only
+exclude. The intent keeps the selected index; byte identity includes the
+source. Not yet: rank 2 and rank 5 candidates wait for a recorded
+equivalence fact (measured content correlation with a confirmed lag), since
+language, role and duration do not prove the same program; `dca_core`
+(rank 4a) waits for a packet-parsed core-presence fact and lands as its own
+action variant; the split rendition and encoded VOD seal the selected index,
+so they take no companion yet. Rank 6 is today's ladder: FFmpeg's
+AC-3/E-AC-3 encoders stop at 5.1.
+
 ### 3.3 Object audio and profiles as facts
 
 - **Probe:** `AudioStream.profile` stores ffprobe's bounded, opaque audio

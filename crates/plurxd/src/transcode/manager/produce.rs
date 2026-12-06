@@ -810,7 +810,8 @@ impl TranscodeManager {
         );
         let claim = request.audio_claim.as_ref().expect("checked audio claim");
         if !claim.valid_snapshot()
-            || !audio_delivery.same_bytes(&plurx_core::playback::audio::resolve_audio(
+            || !audio_delivery.same_bytes(&plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 selected_audio,
                 &claim.profile(),
                 claim.muxed_copy_route(),
@@ -1025,7 +1026,8 @@ impl TranscodeManager {
             .audio_claim
             .as_ref()
             .ok_or(PreparationError::Fail("copy_audio_claim_unavailable"))?;
-        let audio = plurx_core::playback::audio::resolve_audio(
+        let audio = plurx_core::playback::audio::resolve_program_audio(
+            &file.audio_streams,
             selected_audio,
             &claim.profile(),
             claim.muxed_copy_route(),

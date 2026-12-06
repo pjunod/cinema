@@ -2141,7 +2141,10 @@ fn hls_args_inner(
     let encode_audio = plan.is_none_or(|plan| plan.options().input_has_audio);
     if encode_audio {
         args.push("-map".into());
-        match opts.audio_index {
+        let delivered = opts.audio.as_ref().map_or(opts.audio_index, |audio| {
+            audio.delivered_index(opts.audio_index)
+        });
+        match delivered {
             Some(i) => args.push(format!("0:a:{i}?")),
             None => args.push("0:a:0?".to_owned()),
         }
@@ -2781,6 +2784,9 @@ fn copy_input_args_with_offset_mode(
     offset_mode: CopyAudioOffsetMode,
 ) -> Vec<String> {
     let transcode_audio = audio.map_or(transcode_audio, |audio| audio.transcodes());
+    // A delivery may carry a proven same-program companion's bytes instead
+    // of the selected stream's: map, and size, the stream it delivers.
+    let audio_index = audio.map_or(audio_index, |audio| audio.delivered_index(audio_index));
     let source_path = source.path.to_string_lossy().into_owned();
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "error".into()];
 

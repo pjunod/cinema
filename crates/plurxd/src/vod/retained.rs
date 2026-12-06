@@ -337,6 +337,7 @@ pub(crate) async fn test_reorder_candidate_cost_isolation(
         .await
         .expect("source fence");
     let audio = plurx_core::playback::audio::AudioDelivery {
+        source_index: None,
         action: plurx_core::playback::audio::AudioAction::None,
         downmix: None,
         reason: "synthetic producer has no audio".to_owned(),
@@ -2824,7 +2825,8 @@ mod tests {
         }
         let mut resolved_request = request.clone();
         if encoded_candidate {
-            let audio = plurx_core::playback::audio::resolve_audio(
+            let audio = plurx_core::playback::audio::resolve_program_audio(
+                &file.audio_streams,
                 file.audio_streams.first(),
                 &request.audio_claim.as_ref().expect("typed claim").profile(),
                 plurx_core::playback::audio::AudioRoute::EncodedVod,
@@ -2998,6 +3000,7 @@ mod tests {
         );
         altered = request.clone();
         altered.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "wrong retained snapshot".into(),
@@ -3018,6 +3021,7 @@ mod tests {
         );
         let mut invalid = request.clone();
         invalid.audio_delivery = Some(plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::Encode {
                 codec: "aac".into(),
                 channels: 0,
@@ -4124,6 +4128,7 @@ mod tests {
         let digest = [42; 32];
         let candidate_id = CandidateId::for_recipe_digest(digest);
         let audio = plurx_core::playback::audio::AudioDelivery {
+            source_index: None,
             action: plurx_core::playback::audio::AudioAction::None,
             downmix: None,
             reason: "actual fixture producer has no audio".to_owned(),

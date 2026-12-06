@@ -1396,7 +1396,7 @@ pub(super) fn preserve_prepared_audio(
     candidate: &mut crate::transcode::SessionRequest,
     source: &MediaFile,
 ) -> Result<(), ApiError> {
-    use plurx_core::playback::audio::{resolve_audio, AudioAction, AudioClaim, AudioRoute};
+    use plurx_core::playback::audio::{AudioAction, AudioClaim, AudioRoute};
     // Preserve the negotiated transport across a finite VOD successor.
     candidate.split_audio = predecessor.split_audio;
     candidate.prepare_vod_copy_layout();
@@ -1432,7 +1432,8 @@ pub(super) fn preserve_prepared_audio(
                     .find(|track| track.index == index)
             })
             .or_else(|| source.audio_streams.first());
-        candidate.audio_delivery = Some(resolve_audio(
+        candidate.audio_delivery = Some(plurx_core::playback::audio::resolve_program_audio(
+            &source.audio_streams,
             selected,
             &claim.profile(),
             if full_encode {
