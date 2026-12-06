@@ -1999,7 +1999,7 @@ class Controller internal constructor(
                 ?: if (quality == PlaybackQuality.Auto) continuous?.rendition(player.videoSize.height) else null
             if (continuous != null && row != null) {
                 try {
-                    val applied = withTimeout(12_000) {
+                    val applied = withTimeout(ContinuousReservations.CHANGE_BOUND_MS) {
                         continuous.change(row, baseMs + maxOf(player.bufferedPosition, player.currentPosition).coerceAtLeast(0), quality == PlaybackQuality.Auto, pending.sequence)
                     }
                     if (!applied) continuousChangeFailed(change, retained = true)
@@ -4056,7 +4056,7 @@ class Controller internal constructor(
             if (continuous != null && row != null) {
                 if (mediaMutationEpoch != epoch || player !== incumbent || !autoExecuting() || autoDesiredCandidate?.id != chosen.id) return@launch
                 try {
-                    if (!withTimeout(12_000) {
+                    if (!withTimeout(ContinuousReservations.CHANGE_BOUND_MS) {
                         continuous.change(row, baseMs + maxOf(player.bufferedPosition, player.currentPosition).coerceAtLeast(0), true, continuousRequest)
                     }) failAutoPreparation(attempt)
                 } catch (_: TimeoutCancellationException) {

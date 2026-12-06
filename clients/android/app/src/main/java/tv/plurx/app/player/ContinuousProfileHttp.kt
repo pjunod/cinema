@@ -27,7 +27,7 @@ internal class ContinuousProfileHttp(val origin: String, token: String) : AutoCl
     private val originUrl = origin.toHttpUrl().also {
         require(it.username.isEmpty() && it.password.isEmpty() && it.query == null && it.fragment == null)
     }
-    internal val http = Net.profileClient(token).newBuilder().callTimeout(14, TimeUnit.SECONDS).build()
+    internal val http = Net.profileClient(token).newBuilder().callTimeout(EXCHANGE_TIMEOUT_MS, TimeUnit.MILLISECONDS).build()
 
     suspend fun request(path: String, body: JsonObject? = null, limit: Int = MAX_BYTES): JsonObject {
         require(limit in 1..MAX_BYTES && path.startsWith("/api/v1/"))
@@ -90,5 +90,9 @@ internal class ContinuousProfileHttp(val origin: String, token: String) : AutoCl
         }
     }
 
-    companion object { private const val MAX_BYTES = 270_336 }
+    companion object {
+        private const val MAX_BYTES = 270_336
+        /** Transport slack above the server's 12,000 ms quality-schedule answer. */
+        const val EXCHANGE_TIMEOUT_MS = 14_000L
+    }
 }
