@@ -933,6 +933,8 @@ const BACKGROUND_JOB_METHODS: &[&str] = &[
     // verdict: tests/claim_local_verdict.rs drives it on both backends.
     "claim_job_attempt",
     "cancel_unshared_output_job",
+    // tests/store_contract/background_jobs.rs drives it on both backends.
+    "refresh_output_job_catalog",
     // The verdict alone, for dv_title_scan before it binds (same test file).
     "claim_verdict",
     "explain_job_claim",
@@ -23089,14 +23091,19 @@ fn contract_inventory_matches_every_store_method() {
     // 677 -> 681: the Settings Activity batch adds `front_background_job`,
     // `pin_background_job`, `job_overview`, and `list_job_rows`. They are
     // already named in BACKGROUND_JOB_METHODS with both-backend coverage.
-    // 681 -> 683: the adaptive-resources batch adds `UserStore::user_exists`,
+    // 681 -> 682: `refresh_output_job_catalog` hands a queued, never-claimed
+    // complete-output preparation the newest joining playback's catalog, so
+    // one job serves an output across playbacks. Named in
+    // BACKGROUND_JOB_METHODS and exercised on both backends by
+    // background_jobs::a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog.
+    // 682 -> 684: the adaptive-resources batch adds `UserStore::user_exists`,
     // the attempt owner's existence check without loading the principal
     // (USER_METHODS, user_contract_runs_through_dyn_store), and
     // `MediaStore::bounded_playback_planning_snapshot`, the capped planning
     // read (MEDIA_METHODS, both backends in
     // adaptive_bounded_planning_snapshot_distinguishes_capacity_from_missing).
     // No new trait or supertrait of `Store`.
-    assert_eq!(declared.len(), 683, "review the Store method count");
+    assert_eq!(declared.len(), 684, "review the Store method count");
     assert_eq!(
         covered, declared,
         "the declared async method name inventory changed"

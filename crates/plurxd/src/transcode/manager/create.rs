@@ -4642,8 +4642,10 @@ impl TranscodeManager {
                             if processed_trial { vod_refusal_error("processed_worker_capacity", reason) } else { reason }
                         })?
                     };
-                    let preparation_budget = self.vod_settings(req).await?
-                        .ok_or("DV processing requires the VOD preparation budget")?.block_budget;
+                    let settings = self.vod_settings(req).await?
+                        .ok_or("DV processing requires the VOD preparation budget")?;
+                    let preparation_budget = settings.block_budget;
+                    let materialize_budget = settings.materialize_budget;
                     let mut processed_options = retained.1.clone();
                     processed_options.pipeline = self.live_lookup_options(self.rate_control_snapshot(),
                         Encoder::Software, file, target_height, 0.0, req.audio_index, None, Some(1),
@@ -4750,7 +4752,7 @@ impl TranscodeManager {
                         shader_cache: Arc::new(tempfile::Builder::new().prefix("dv-shader-cache-")
                             .tempdir_in(&self.runtime_cache).map_err(|e| e.to_string())?),
                         prepared: std::sync::Mutex::new(None), verified_output_grid: None,
-                        window_run: Default::default(), failure_episode, preparation_budget,
+                        window_run: Default::default(), failure_episode, preparation_budget, materialize_budget,
                         report_revision: std::sync::atomic::AtomicU64::new(0),
                         published_receipt: std::sync::Mutex::new(None) };
                     let helper_threads = crate::dv_segment::streaming_helper_cpu_threads(mode, renderer_decode);
@@ -4811,7 +4813,9 @@ impl TranscodeManager {
                         entry, &executable.path, admission,
                         processed_work.map_or_else(|| Arc::new(crate::prodrun::ProducerSlot::new()), |work| Arc::clone(&work.producer)),
                         processed_work.map_or_else(tokio_util::sync::CancellationToken::new, |work| work.cancel.clone()), None,
-                        input, if processed_work.is_some() { None } else { processing_deadline }, Some(source_open_started.elapsed()),
+                        input, crate::vodencode::dv_runtime::WindowDeadline::Preparation(
+                            if processed_work.is_some() { None } else { processing_deadline },
+                        ), Some(source_open_started.elapsed()),
                         processed_cutoff.map(|(_, pending)| pending), &[]).await {
                             // This awaited owner still holds the frozen graph's
                             // admission. Dropping it never reaches this branch;
