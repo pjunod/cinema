@@ -268,6 +268,7 @@ mod tests {
         let root = crate::test_tempdir().expect("legacy test root");
         let (mut config, listener) = crate::owned_loopback_config(root.path());
         config.cluster.advertise_host = "127.0.0.1".to_owned();
+        crate::canonicalize_storage_roots(&mut config).expect("legacy storage preflight");
         let observation = StartupObservationHttp::from_std_listener(listener).expect("owned HTTP");
         let mut selected = StartupStore::open(&config, &observation)
             .await
@@ -291,6 +292,7 @@ mod tests {
         let old_custody_image =
             std::fs::read(root.path().join(custody_db)).expect("old custody image");
         config.cluster = Default::default();
+        crate::canonicalize_storage_roots(&mut config).expect("native storage preflight");
         let mut native = StartupStore::open(&config, &observation)
             .await
             .expect("retire the closed voter");
