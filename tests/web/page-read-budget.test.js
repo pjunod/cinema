@@ -1423,7 +1423,7 @@ test("Settings executes exact required and secondary waves for every tab", async
     metadata:{required:["/settings"],secondary:["/libraries","/developer/readiness"]},
     playback:{required:["/settings"],secondary:["/developer/readiness"]},
     livetv:{required:["/settings"],secondary:["/developer/readiness"]},
-    analysis:{required:["/settings","/analysis/summary"],secondary:["/developer/readiness"]},
+    analysis:{required:["/settings","/analysis/summary","/cluster/jobs/overview"],secondary:["/developer/readiness"]},
     maintenance:{required:["/settings","/dv-conversions","/maintenance"],secondary:["/developer/readiness"]},
     users:{required:["/settings","/users"],secondary:[]},
     // The Resources card's limits paint from the saved capacity choices, which only
