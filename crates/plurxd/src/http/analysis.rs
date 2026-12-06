@@ -827,6 +827,9 @@ pub async fn retry_job(
             "only a failed or canceled analysis job can be retried".to_owned(),
         ));
     }
+    // A retry is new work; the request enqueue's own drain check does not
+    // see this path, which inserts the successor directly.
+    super::background_jobs::refuse_while_draining(&state, "analysis").await?;
     let now_ms = crate::state::clock_ms();
     let successor_id = uuid::Uuid::new_v4().to_string();
     let retried = state
@@ -884,7 +887,7 @@ const ANALYSIS_REOPEN_SCAN_LIMIT: i64 = ANALYSIS_REOPEN_MAX_FILES * 2;
 /// `retry_analysis_request_admin` does not check that ceiling at all. A bulk
 /// reopen that filled the table would take discovery, playback's foreground
 /// enqueue and the operator's own single-row Retry down with it.
-const ANALYSIS_REOPEN_HEADROOM: i64 = 512;
+pub(crate) const ANALYSIS_REOPEN_HEADROOM: i64 = 512;
 
 async fn resolve_legacy_repair_identities(
     state: &AppState,
@@ -1135,6 +1138,9 @@ pub async fn reopen(
         return Err(ApiError::Conflict(
             "analysis queue is paused; reopened work would sit unclaimed".to_owned(),
         ));
+    }
+    if !dry_run {
+        super::background_jobs::refuse_while_draining(&state, "analysis").await?;
     }
     let now_ms = crate::state::clock_ms();
     let summary = state.store.analysis_status_summary().await?;

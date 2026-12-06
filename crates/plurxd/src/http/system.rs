@@ -5296,11 +5296,18 @@ pub(super) async fn node_hostnames(state: &AppState, permitted: bool) -> BTreeMa
     }
 }
 
+/// Whether this server is a replicated cluster member: it advertises itself
+/// and its role is clustered. The Activity page's `clustered` fact and every
+/// control that needs another node (intake) read this one answer.
+pub(crate) fn replicated_cluster(state: &AppState) -> bool {
+    state.cluster_advertisement && state.cluster.role().is_clustered()
+}
+
 async fn peer_activity(state: &AppState) -> PeerActivityRead {
     // `advertise_host` is the explicit first step toward peer membership.
     // Keeping this guard outside `snapshots()` means the overwhelmingly common
     // SQLite and never-joined paths do not even read the peer directory.
-    if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
+    if !replicated_cluster(state) {
         return PeerActivityRead::LocalOnly;
     }
     match state.peer_activity.snapshots().await {
@@ -5783,7 +5790,7 @@ pub async fn activity(
     _user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Activity>>, ApiError> {
-    if !state.cluster_advertisement || !state.cluster.role().is_clustered() {
+    if !replicated_cluster(&state) {
         let mut activities = local_activity(&state).await?;
         activities.extend(background_jobs_activity(&state).await);
         return Ok(Json(activities));
@@ -6309,7 +6316,7 @@ pub async fn activity_detail(
     } else {
         BTreeMap::new()
     };
-    let replicated = state.cluster_advertisement && state.cluster.role().is_clustered();
+    let replicated = replicated_cluster(&state);
     let ((sessions, deliveries), peers, hostnames, source_processed, receiver_processed) =
         if replicated {
             let (local, peers, hostnames, source_processed, receiver_processed) = tokio::join!(

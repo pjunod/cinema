@@ -2051,6 +2051,10 @@ pub(crate) fn analysis_request_stranded_sql(live: &str) -> String {
 /// A reused ID without a matching generation cannot succeed when capacity returns.
 pub(crate) fn analysis_admission_refusal_sql() -> String {
     let stranded = analysis_request_stranded_sql("input.engines");
+    let draining = super::background_jobs_observation::analysis_lane_draining_sql(
+        "json_extract(req,'$.priority')",
+        "json_extract(req,'$.trigger')",
+    );
     format!(
         "WITH input AS (SELECT $1 AS req, $2 AS engines, $3 AS headroom, $4 AS inserted)
          SELECT CASE WHEN inserted THEN 0
@@ -2069,6 +2073,7 @@ pub(crate) fn analysis_admission_refusal_sql() -> String {
              THEN 2
            WHEN EXISTS (SELECT 1 FROM analysis_requests WHERE request_id = json_extract(req,'$.request_id'))
              THEN 5
+           WHEN {draining} THEN 6
            WHEN (SELECT COUNT(*) FROM analysis_requests WHERE state IN ('queued','running','submitted'))
                   >= {MAX_ACTIVE_ANALYSIS_REQUESTS} * {ANALYSIS_BACKLOG_BOUND_FACTOR} + headroom THEN 3
            WHEN (SELECT COUNT(*) FROM analysis_requests WHERE state IN ('queued','running','submitted')
@@ -2094,6 +2099,7 @@ pub(crate) fn analysis_admission_error(reason: usize) -> StoreError {
         4 => QueueFull,
         0 => StateChanged,
         5 => GenerationConflict,
+        6 => Draining,
         _ => return StoreError::Database(format!("unknown analysis admission result {reason}")),
     })
 }

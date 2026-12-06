@@ -26,16 +26,17 @@ pub use super::background_jobs_library::{
 use super::background_jobs_maintenance::{CANCEL_WAITER_SQL, MAINTENANCE_NEEDED, MAINTENANCE_SQL};
 pub use super::background_jobs_migration::JobMigrationStatus;
 pub use super::background_jobs_observation::{
-    job_group, job_pause_key, kind_supports_retry, summarize_activity, ActivitySummary,
-    BlockedFacts, CauseActivity, FailureCause, FinishedActivity, FinishedAttempt, GroupActivity,
-    JobChurn, JobListCursor, JobListPage, JobListQuery, JobListRow, JobListState,
-    JobOverviewObservation, KindAttemptWindow, KindQueueObservation, NodeJobCount,
-    JOB_CAUSE_WINDOW_MS, JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS,
-    JOB_PACE_WINDOW_MS,
+    analysis_lane_draining_sql, job_drain_key, job_group, job_pause_key, kind_supports_retry,
+    summarize_activity, ActivitySummary, BlockedFacts, CauseActivity, FailureCause,
+    FinishedActivity, FinishedAttempt, GroupActivity, GroupState, JobChurn, JobListCursor,
+    JobListPage, JobListQuery, JobListRow, JobListState, JobOverviewObservation, JobRetry,
+    KindAttemptWindow, KindQueueObservation, NodeJobCount, RequestFailure, JOB_CAUSE_WINDOW_MS,
+    JOB_CHURN_WINDOW_MS, JOB_FINISHED_WINDOW_MS, JOB_GROUPS, JOB_PACE_WINDOW_MS,
 };
 use super::background_jobs_observation::{
-    job_list_sql, job_paused_sql, kind_queue_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, CAUSES_SQL,
-    COUNTS_SQL, LABELS_SQL, NODE_COMPLETIONS_SQL,
+    causes_sql, job_list_sql, job_paused_sql, kind_queue_sql, latest_run_sql, request_causes_sql,
+    request_failures_page_sql, ATTEMPTS_SQL, ATTEMPT_WINDOW_SQL, COUNTS_SQL, LABELS_SQL,
+    NODE_COMPLETIONS_SQL,
 };
 pub use super::background_jobs_observation::{
     BackgroundJobMetrics, JobAttemptObservation, JobCount, JobLabel, NodeJobCompletions,
@@ -831,6 +832,19 @@ WITH provided AS (SELECT json($1) AS body), input AS MATERIALIZED (
           AND state IN ('failed','cancelled')
           AND (COALESCE(last_error_code, '') != 'queue_expired' OR index_retry_deadline_ms != 0)) THEN 'domain_terminal'
     WHEN active_state = 'cancelling' THEN 'job_cancelling'
+    -- A draining group takes no new work. Joining live work is not new work,
+    -- nor is what continues work already accepted: a legacy import, a
+    -- delivery of a finished job, the job of an analysis or subtitle request
+    -- already queued, an offline package joining its running job.
+    WHEN active_job IS NULL AND json_type(body, '$.legacy_key') IS NULL
+      AND json_type(body, '$.delivery_parent') IS NULL AND json_type(body, '$.analysis_request') IS NULL
+      AND json_type(body, '$.subtitle_request') IS NULL AND json_type(body, '$.offline_join') IS NULL
+      AND "#,
+    crate::store::background_jobs_observation::job_draining_sql!(
+        "body",
+        "json_extract(body, '$.payload.kind')"
+    ),
+    r#" THEN 'group_draining'
     WHEN active_job IS NOT NULL AND text_job IS NULL AND json_remove(active_payload, '$.reason', '$.spec.source_name', '$.candidate_catalog') != json_remove(json_extract(body, '$.payload'), '$.reason', '$.spec.source_name', '$.candidate_catalog') THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND EXISTS (SELECT 1 FROM background_jobs WHERE id = json_extract(body, '$.id')) THEN 'conflict'
     WHEN json_type(body, '$.legacy_key') IS NULL AND json_extract(body, '$.priority') < 2
@@ -2964,6 +2978,10 @@ pub enum EnqueueOutcome {
     SourceChanged,
     RequestFenced,
     DomainTerminal,
+    /// The job's group, or all background work, is draining: new work is
+    /// declined while queued and running work continues. A viewer's request
+    /// is never declined.
+    GroupDraining,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4150,6 +4168,18 @@ pub trait BackgroundJobStore: Send + Sync {
     async fn job_overview(&self, now_ms: i64) -> Result<JobOverviewObservation, StoreError>;
     /// One page of the Activity list.
     async fn list_job_rows(&self, query: JobListQuery) -> Result<JobListPage, StoreError>;
+    /// The newest later run of a failed or cancelled job (its retry by any
+    /// path); `None` for any other job or when there is none.
+    async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError>;
+    /// Failed analysis requests that never had a job, last error `code`, with
+    /// no live or succeeded later request: what a cause retry acts on.
+    /// Oldest first, strictly after `after`, at most `limit`.
+    async fn analysis_request_failures(
+        &self,
+        code: &str,
+        after: Option<RequestFailure>,
+        limit: usize,
+    ) -> Result<Vec<RequestFailure>, StoreError>;
     /// None while a replicated store is waiting for the additive schema.
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError>;
     /// Bounded rotation over due, prioritized jobs for the ordinary DV lane.
@@ -6009,6 +6039,7 @@ LIMIT 1
             "pace_after_ms": now_ms - JOB_PACE_WINDOW_MS,
             "churn_after_ms": now_ms - JOB_CHURN_WINDOW_MS,
             "node_limit": 128,
+            "cause_limit": 128,
         }))?;
         let kinds = self
             .queue_sql(kind_queue_sql(), body.clone(), false, false)
@@ -6016,9 +6047,13 @@ LIMIT 1
         let attempts = self
             .queue_sql(ATTEMPT_WINDOW_SQL.into(), body.clone(), false, false)
             .await?;
-        let causes = self
-            .queue_sql(CAUSES_SQL.into(), body.clone(), false, false)
+        let mut causes = self
+            .queue_sql(causes_sql(), body.clone(), false, false)
             .await?;
+        causes.extend(
+            self.queue_sql(request_causes_sql(), body.clone(), false, false)
+                .await?,
+        );
         let nodes = self
             .queue_sql(NODE_JOB_COUNTS_SQL.into(), body, false, false)
             .await?;
@@ -6090,6 +6125,43 @@ LIMIT 1
             next_offset: more.then_some(query.offset + query.limit),
             rows: rows.into_iter().map(|row| row.row).collect(),
         })
+    }
+
+    async fn latest_job_run(&self, job_id: &str) -> Result<Option<JobRetry>, StoreError> {
+        if uuid::Uuid::parse_str(job_id).is_err() {
+            return Err(invalid("invalid background job id"));
+        }
+        self.queue_sql(
+            latest_run_sql(),
+            encode(&serde_json::json!({"id": job_id}))?,
+            false,
+            false,
+        )
+        .await?
+        .first()
+        .map(|row| decode(row))
+        .transpose()
+    }
+
+    async fn analysis_request_failures(
+        &self,
+        code: &str,
+        after: Option<RequestFailure>,
+        limit: usize,
+    ) -> Result<Vec<RequestFailure>, StoreError> {
+        if code.is_empty() || code.len() > 64 || limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(invalid("invalid analysis failure page"));
+        }
+        self.queue_sql(
+            request_failures_page_sql(),
+            encode(&serde_json::json!({"code": code, "after": after, "limit": limit}))?,
+            false,
+            false,
+        )
+        .await?
+        .iter()
+        .map(|row| decode(row))
+        .collect()
     }
 
     async fn enhancement_job_priority(&self, id: &str) -> Result<Option<bool>, StoreError> {

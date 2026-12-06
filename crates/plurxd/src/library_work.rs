@@ -270,6 +270,12 @@ impl JobManager {
             }) => Err(TargetError::Refused(format!(
                 "library work was not accepted: {outcome:?}"
             ))),
+            // The administrator is draining library work: new scans wait
+            // until the drain ends, like a full queue.
+            EnqueueOutcome::GroupDraining => Err(TargetError::Refused(
+                "Library work is draining: queued work continues, new requests are declined"
+                    .to_owned(),
+            )),
             outcome => Err(TargetError::Store(StoreError::Task(format!(
                 "library work was not accepted: {outcome:?}"
             )))),

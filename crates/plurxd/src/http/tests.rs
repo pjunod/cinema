@@ -8929,6 +8929,566 @@ async fn activity_job_controls_front_pin_pause_and_overview() {
     assert_eq!((&body["retried"], &body["skipped"]), (&json!(0), &json!(0)));
 }
 
+/// A failed `fragment_index_build` job for `file` under the pipeline its
+/// administrator retry would use now, failed with `worker_failed`.
+async fn failed_fragment_build(
+    state: &AppState,
+    file: &plurx_core::domain::MediaFile,
+    pipeline_digest: String,
+) -> String {
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest, JobSettlement,
+        SettleJob,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id: file.id,
+                source_generation: format!("source:{}", file.id),
+                source_size: file.size,
+                source_mtime: file.mtime,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest,
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: "analysis:test".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let job = state
+        .store
+        .background_job(&id)
+        .await
+        .expect("read")
+        .expect("job");
+    let ClaimOutcome::Claimed { job } = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: id.clone(),
+            expected_revision: job.revision,
+            node_id: state.node_id.clone(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        })
+        .await
+        .expect("claim")
+    else {
+        panic!("claimable");
+    };
+    assert!(state
+        .store
+        .settle_job(SettleJob {
+            token: job.token.expect("running"),
+            now_ms: now_ms + 1,
+            settlement: JobSettlement::Fail {
+                error_code: "worker_failed".into(),
+            },
+        })
+        .await
+        .expect("fail"));
+    id
+}
+
+fn overview_group<'a>(overview: &'a Value, id: &str) -> &'a Value {
+    overview["groups"]
+        .as_array()
+        .expect("groups")
+        .iter()
+        .find(|group| group["id"] == id)
+        .expect("group")
+}
+
+fn overview_cause<'a>(overview: &'a Value, group: &str, code: &str) -> Option<&'a Value> {
+    overview["causes"]
+        .as_array()
+        .expect("causes")
+        .iter()
+        .find(|cause| cause["group"] == group && cause["code"] == code)
+}
+
+/// AC-5: "Retry all" on a `fragment_index_build` cause really retries (an
+/// analysis request per failure), the rows and the detail then say a retry is
+/// queued, the cause has nothing left to retry, and a second call acts on
+/// none. The analysis group is paused so the retries stay queued while read,
+/// and its ETA is left out while it is paused.
+#[tokio::test]
+async fn retry_cause_retries_failed_analysis_builds_once() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let engine = crate::ffmpeg::fragment_index_engine_digest().await;
+    let identities = crate::state::fragment_index_video_identity_options(
+        state.store.as_ref(),
+        &file,
+        state.transcode.dv_strippable(),
+        state.transcode.dv_convert_enabled().await,
+    )
+    .await
+    .expect("identities");
+    assert_eq!(identities.len(), 1, "one copy-video identity");
+    let digest = crate::fragment_index_cluster::pipeline_digest(&file, &engine, identities[0].0);
+    let failed = failed_fragment_build(&state, &file, digest).await;
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "analysis", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{overview}");
+    let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["kind"]),
+        (&json!(1), &json!(1), &json!("fragment_index_build"))
+    );
+    let analysis = overview_group(&overview, "analysis");
+    assert_eq!(analysis["state"], "paused");
+    assert_eq!(analysis["drainable"], true);
+    assert_eq!(analysis["eta_ms"], Value::Null, "no ETA while paused");
+    assert_eq!(overview["state_all"], "running");
+
+    let retry_cause = || {
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "worker_failed"}),
+        )
+    };
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["skipped"], &body["more"]),
+        (&json!(1), &json!(0), &json!(false)),
+        "{body}"
+    );
+    let (status, list) = call(
+        &app,
+        get(
+            "/api/v1/cluster/jobs?state=failed&error_code=worker_failed",
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list["jobs"][0]["id"], failed.as_str(), "{list}");
+    assert_eq!(list["jobs"][0]["retry"]["state"], "queued", "{list}");
+    let (status, detail) = call(
+        &app,
+        get(&format!("/api/v1/cluster/jobs/{failed}"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["job"]["retry"]["state"], "queued", "{detail}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    let cause = overview_cause(&overview, "analysis", "worker_failed").expect("cause");
+    assert_eq!(
+        (&cause["count"], &cause["retry_count"], &cause["retryable"]),
+        (&json!(1), &json!(0), &json!(false)),
+        "being retried: {cause}"
+    );
+
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["retried"], &body["existing"], &body["skipped"]),
+        (&json!(0), &json!(0), &json!(0)),
+        "a second call acts on none: {body}"
+    );
+    assert_eq!(
+        state
+            .store
+            .analysis_requests(10)
+            .await
+            .expect("requests")
+            .len(),
+        1,
+        "one retry request"
+    );
+}
+
+/// A failed analysis request that never had a job is counted in the
+/// analysis causes and retried by the cause retry; a second call acts on
+/// none.
+#[tokio::test]
+async fn retry_cause_reopens_request_only_analysis_failures() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let now_ms = crate::state::clock_ms();
+    let request = state
+        .store
+        .enqueue_analysis_request(&plurx_core::store::NewAnalysisRequest {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            file_id: file.id,
+            source_size: file.size,
+            source_mtime: file.mtime,
+            component: "skip_markers".into(),
+            pipeline_version: "test-pipeline".into(),
+            video_identity: String::new(),
+            requested_generation: "test-generation".into(),
+            priority: "normal".into(),
+            trigger: "admin".into(),
+            force_rebuild: false,
+            target_node_id: String::new(),
+            not_before_ms: now_ms,
+            created_at_ms: now_ms,
+        })
+        .await
+        .expect("request");
+    let claimed = state
+        .store
+        .claim_analysis_request(&state.node_id, now_ms + 1, now_ms + 30_000)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    assert_eq!(claimed.request_id, request.request_id);
+    assert!(state
+        .store
+        .fail_analysis_request(
+            &claimed.request_id,
+            &state.node_id,
+            claimed.fence,
+            "source_unavailable",
+            now_ms + 2,
+        )
+        .await
+        .expect("fail"));
+    // Hold the lane so the retry stays queued.
+    state
+        .store
+        .put_setting(
+            &plurx_core::store::background_jobs::job_pause_key(Some("analysis")),
+            "true",
+        )
+        .await
+        .expect("pause");
+
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
+    assert_eq!(
+        (
+            &cause["count"],
+            &cause["retry_count"],
+            &cause["request_only"],
+            &cause["kind"]
+        ),
+        (&json!(1), &json!(1), &json!(1), &json!("skip_markers")),
+        "{cause}"
+    );
+    let retry_cause = || {
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "source_unavailable"}),
+        )
+    };
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retried"], 1, "{body}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    let cause = overview_cause(&overview, "analysis", "source_unavailable").expect("cause");
+    assert_eq!(cause["retry_count"], 0, "{cause}");
+    let (status, body) = call(&app, retry_cause()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["retried"], 0, "a second call acts on none: {body}");
+}
+
+/// Drain: new analysis work is declined with `group_draining` (a request,
+/// a single retry and a cause retry) while work already queued is still
+/// claimed; pausing clears the drain.
+#[tokio::test]
+async fn a_draining_group_declines_new_work_while_its_queue_is_claimed() {
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, JobKind, JobPayload, JobRequest,
+    };
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let seeded = seed_content(&state).await;
+    state
+        .store
+        .put_setting(plurx_core::store::keys::VOD_INDEX_CLUSTER_CACHE, "1")
+        .await
+        .expect("enable analysis queue");
+    let file = state
+        .store
+        .get_file(seeded.file)
+        .await
+        .expect("read file")
+        .expect("file");
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id: file.id,
+                source_generation: format!("source:{}", file.id),
+                source_size: file.size,
+                source_mtime: file.mtime,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest: "a".repeat(64),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: "analysis:test".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("queued before the drain");
+
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/drain",
+            Some(&admin),
+            json!({"group": "analysis", "draining": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview_group(&overview, "analysis")["state"], "draining");
+
+    let (status, body) = call(
+        &app,
+        post(
+            &format!("/api/v1/files/{}/analysis", seeded.file),
+            Some(&admin),
+            json!({ "force": false, "components": ["fragment_index"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "group_draining", "{body}");
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/retry-cause",
+            Some(&admin),
+            json!({"group": "analysis", "code": "worker_failed"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "group_draining", "{body}");
+
+    let job = state
+        .store
+        .background_job(&id)
+        .await
+        .expect("read")
+        .expect("job");
+    assert!(matches!(
+        state
+            .store
+            .claim_job(ClaimJob {
+                job_id: id.clone(),
+                expected_revision: job.revision,
+                node_id: state.node_id.clone(),
+                boot_id: uuid::Uuid::new_v4().to_string(),
+                claim_id: uuid::Uuid::new_v4().to_string(),
+                kind: JobKind::FragmentIndexBuild,
+                payload_version: 1,
+                now_ms: now_ms + 1,
+                dispatched_at_ms: now_ms + 1,
+            })
+            .await
+            .expect("claim"),
+        ClaimOutcome::Claimed { .. }
+    ));
+
+    // Pause is the stronger hold and replaces the drain.
+    let (status, body) = call(
+        &app,
+        post(
+            "/api/v1/cluster/jobs/pause",
+            Some(&admin),
+            json!({"group": "analysis", "paused": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, overview) = call(&app, get("/api/v1/cluster/jobs/overview", Some(&admin))).await;
+    assert_eq!(overview_group(&overview, "analysis")["state"], "paused");
+    assert_eq!(
+        state
+            .store
+            .get_setting(&plurx_core::store::background_jobs::job_drain_key(Some(
+                "analysis"
+            )))
+            .await
+            .expect("drain key")
+            .as_deref(),
+        Some("false")
+    );
+}
+
+/// The opened analysis row reads the build's bounded index diagnostic from
+/// the admin job detail.
+#[tokio::test]
+async fn job_detail_carries_the_index_diagnostic() {
+    use plurx_core::content_analysis::{IndexDiagnostic, IndexFailureCode};
+    use plurx_core::store::background_jobs::{
+        ClaimJob, ClaimOutcome, EnqueueJob, FragmentJobFailure, JobKind, JobPayload, JobRequest,
+    };
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let now_ms = crate::state::clock_ms();
+    state
+        .store
+        .enqueue_job(EnqueueJob {
+            id: id.clone(),
+            payload: JobPayload::FragmentIndexBuild {
+                file_id: 1,
+                source_generation: "source:1".into(),
+                source_size: 100,
+                source_mtime: 1,
+                source_sha256: "d".repeat(64),
+                cache_key: "c".repeat(64),
+                pipeline_digest: "a".repeat(64),
+            },
+            dedupe_key: id.clone(),
+            priority: 1,
+            not_before_ms: now_ms,
+            now_ms,
+            request: JobRequest {
+                scope: "internal:activity-test".into(),
+                request_id: id.clone(),
+                request_digest: "b".repeat(64),
+                consumer_kind: "analysis".into(),
+                consumer_ref: "analysis:test".into(),
+                target_node_id: None,
+                deadline_ms: None,
+                retain_identity: false,
+            },
+        })
+        .await
+        .expect("enqueue");
+    let detail = format!("/api/v1/cluster/jobs/{id}");
+    let (status, body) = call(&app, get(&detail, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["job"]["index_diagnostic"], Value::Null, "none yet");
+    let job = state
+        .store
+        .background_job(&id)
+        .await
+        .expect("read")
+        .expect("job");
+    let ClaimOutcome::Claimed { job } = state
+        .store
+        .claim_job(ClaimJob {
+            job_id: id.clone(),
+            expected_revision: job.revision,
+            node_id: state.node_id.clone(),
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            claim_id: uuid::Uuid::new_v4().to_string(),
+            kind: JobKind::FragmentIndexBuild,
+            payload_version: 1,
+            now_ms,
+            dispatched_at_ms: now_ms,
+        })
+        .await
+        .expect("claim")
+    else {
+        panic!("claimable");
+    };
+    assert!(state
+        .store
+        .fail_fragment_job(FragmentJobFailure {
+            token: job.token.expect("running"),
+            code: IndexFailureCode::IndexBudgetExceeded,
+            transient_allowlisted: false,
+            diagnostic: IndexDiagnostic {
+                selected_stream: Some(0),
+                budget_ms: Some(60_000),
+                stderr_tail: vec!["frame budget exceeded".into()],
+                ..IndexDiagnostic::default()
+            },
+            now_ms: now_ms + 1,
+        })
+        .await
+        .expect("fail"));
+    let (status, body) = call(&app, get(&detail, Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let diagnostic = &body["job"]["index_diagnostic"];
+    assert_eq!(diagnostic["code"], "index_budget_exceeded", "{body}");
+    assert_eq!(diagnostic["selected_stream"], 0);
+    assert_eq!(diagnostic["budget_ms"], 60_000);
+    assert_eq!(diagnostic["stderr_tail"], json!(["frame budget exceeded"]));
+}
+
+/// A standalone (SQLite) server has no node to hand its work to: intake
+/// answers a typed 409 rather than a membership error.
+#[tokio::test]
+async fn intake_on_a_standalone_server_needs_a_cluster() {
+    let (app, state) = test_state();
+    let admin = setup_admin(&app).await;
+    for node_id in [state.node_id.clone(), "another-node".to_owned()] {
+        let (status, body) = call(
+            &app,
+            post(
+                &format!("/api/v1/cluster/nodes/{node_id}/intake"),
+                Some(&admin),
+                json!({"accepting": false}),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "intake_needs_cluster", "{body}");
+    }
+}
+
 #[tokio::test]
 async fn preparation_status_is_viewer_readable_and_does_not_enqueue_work() {
     let (app, state) = test_state();

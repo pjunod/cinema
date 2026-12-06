@@ -873,7 +873,7 @@ async fn output_preparation(
         Some(error) => format!("The job list could not be read: {error}"),
         None => format!(
             "Copy: {} queued, {} running. Encoded: {} queued, {} running. \
-              Settings → Jobs filtered by kind lists them; turning a kind off cancels its \
+              Activity › Work, filtered by kind, lists them; turning a kind off cancels its \
               queued rows within a minute (plurx_output_preparation_drained_total)",
             count_of(JobKind::CopyOutputPrepare, JobState::Queued),
             count_of(JobKind::CopyOutputPrepare, JobState::Running),

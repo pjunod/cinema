@@ -1,15 +1,16 @@
 //! Administrator observation and control of durable background work: the
 //! Activity page's list and overview, cancel, retry, front of queue, run on
-//! a node, and group pause.
+//! a node, and group pause and drain.
 use super::error::ApiError;
 use super::extract::AdminUser;
 use crate::state::AppState;
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use plurx_core::store::background_jobs::{
-    job_group, job_pause_key, kind_supports_retry, summarize_activity, BackgroundJob, BlockedFacts,
-    CancelJob, EnqueueOutcome, FrontOutcome, JobKind, JobListQuery, JobListRow, JobListState,
-    JobPayload, JobState, WaiterQuery, JOB_CAUSE_WINDOW_MS, JOB_GROUPS, JOB_PROCESSING_WINDOW_MS,
+    job_drain_key, job_group, job_pause_key, summarize_activity, BackgroundJob, BlockedFacts,
+    CancelJob, EnqueueOutcome, FrontOutcome, GroupState, JobKind, JobListQuery, JobListRow,
+    JobListState, JobPayload, JobState, RequestFailure, WaiterQuery, JOB_GROUPS,
+    JOB_PROCESSING_WINDOW_MS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +27,9 @@ pub struct ListQuery {
     q: Option<String>,
     /// Normalized `requested_by`.
     by: Option<String>,
+    /// Exact last error code (`unknown` matches none recorded), across every
+    /// retained row; failures a later run superseded are left out.
+    error_code: Option<String>,
     limit: Option<usize>,
     /// The `next_cursor` of the previous page.
     cursor: Option<String>,
@@ -43,6 +47,15 @@ fn valid_node_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+/// An error code a cause names: what the overview reports and the list and
+/// the cause retry take.
+fn valid_error_code(code: &str) -> Result<(), ApiError> {
+    if code.is_empty() || code.len() > 64 {
+        return Err(ApiError::BadRequest("invalid error code".into()));
+    }
+    Ok(())
 }
 
 fn valid_group(group: &str) -> Result<(), ApiError> {
@@ -142,6 +155,9 @@ fn row_json(row: &JobListRow, now_ms: i64) -> Value {
             value["waiting_on"] = json!(waiting_on);
         }
     }
+    // A failed or cancelled job's newest later run: "Retrying" while queued
+    // or running, "Fixed by retry" once it succeeded.
+    value["retry"] = json!(row.retry);
     value["blocked"] = json!(row.blocked.is_some());
     if let Some(facts) = &row.blocked {
         value["reason"] = json!(blocked_reason(facts));
@@ -187,6 +203,9 @@ pub async fn list(
     if let Some(group) = &query.group {
         valid_group(group)?;
     }
+    if let Some(code) = &query.error_code {
+        valid_error_code(code)?;
+    }
     let now_ms = crate::state::clock_ms();
     let rows = |state_filter: Option<JobListState>, limit: usize| JobListQuery {
         state: state_filter,
@@ -202,6 +221,8 @@ pub async fn list(
             node_id: query.node_id,
             q: query.q,
             by: query.by,
+            without_superseded: query.error_code.is_some(),
+            error_code: query.error_code,
             offset,
             limit,
             now_ms,
@@ -259,9 +280,16 @@ pub async fn list(
 ///   group's queued count at that pace, `null` while the pace is zero.
 /// - churn: attempts that finished in the last 5 minutes with outcome
 ///   `retry` (requeued and charged), `yielded` (requeued uncharged) or
-///   `lease_expired` (abandoned, swept or taken over).
-/// - causes: failed jobs last updated in the last 24 hours, across the whole
-///   queue, by group and last error code.
+///   `lease_expired` (abandoned, swept or taken over); for all work and per
+///   group.
+/// - eta: a group's queued work that can start (blocked left out) at its
+///   pace; `null` while the pace is zero or the group (or all work) is
+///   paused.
+/// - causes: every retained failure no later run superseded, by group and
+///   last error code, with failed analysis requests that never had a job;
+///   `retry_count` is what `retry-cause` acts on now.
+/// - state: each switch, `running`, `draining` (new work declined, queued
+///   work continues) or `paused` (nothing new is claimed).
 /// - blocked: queued jobs that cannot start as things are (see
 ///   `BlockedFacts`).
 /// - finished: terminal attempts of the last 30 minutes, by kind.
@@ -270,8 +298,9 @@ pub async fn overview(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiError> {
     let now_ms = crate::state::clock_ms();
-    let keys = std::iter::once(job_pause_key(None))
-        .chain(JOB_GROUPS.iter().map(|group| job_pause_key(Some(group))))
+    let keys = std::iter::once(None)
+        .chain(JOB_GROUPS.iter().map(|group| Some(*group)))
+        .flat_map(|group| [job_pause_key(group), job_drain_key(group)])
         .collect::<Vec<_>>();
     let key_refs = keys.iter().map(String::as_str).collect::<Vec<_>>();
     let listing = |state_filter, limit| JobListQuery {
@@ -291,10 +320,10 @@ pub async fn overview(
         state.store.job_counts(now_ms),
         state.store.get_settings(&key_refs),
     )?;
-    let paused = |group: Option<&str>| {
-        settings
-            .get(&job_pause_key(group))
-            .is_some_and(|value| value == "true")
+    let switch = |key: String| settings.get(&key).is_some_and(|value| value == "true");
+    let paused = |group: Option<&str>| switch(job_pause_key(group));
+    let group_state = |group: Option<&str>| {
+        GroupState::from_switches(paused(group), switch(job_drain_key(group)))
     };
     let summary = summarize_activity(&observation);
     let mut oldest = serde_json::Map::new();
@@ -304,11 +333,18 @@ pub async fn overview(
         .iter()
         .map(|group| {
             oldest.insert(group.id.into(), json!(group.oldest_queued_ms));
+            // Nothing is claimed while paused, so no finish time is honest.
+            let held = paused(Some(group.id)) || paused(None);
             json!({"id": group.id, "running": group.running, "queued": group.queued,
                 "blocked": group.blocked, "failed_24h": group.failed_24h,
-                "paused": paused(Some(group.id)), "completed_window": group.completed_window,
+                "state": group_state(Some(group.id)), "paused": paused(Some(group.id)),
+                // Every group's new work passes one admission (the job
+                // enqueue, and for analysis the request enqueue too).
+                "drainable": true,
+                "completed_window": group.completed_window,
                 "pace_window_ms": group.pace_window_ms, "pace_per_min": group.pace_per_min,
-                "eta_ms": group.eta_ms, "last_finished_ms": group.last_finished_ms})
+                "eta_ms": if held { None } else { group.eta_ms },
+                "churn": group.churn, "last_finished_ms": group.last_finished_ms})
         })
         .collect::<Vec<_>>();
     // A single finished job is shown by its title.
@@ -392,13 +428,16 @@ pub async fn overview(
         .causes
         .iter()
         .map(|cause| {
-            json!({"group": cause.group, "code": cause.code, "count": cause.count,
-            "nodes": cause.nodes, "retryable": cause.retryable, "last_ms": cause.last_ms})
+            json!({"group": cause.group, "kind": cause.kind, "code": cause.code,
+            "count": cause.count, "retry_count": cause.retry_count,
+            "request_only": cause.request_only, "nodes": cause.nodes,
+            "retryable": cause.retryable, "last_ms": cause.last_ms})
         })
         .collect::<Vec<_>>();
     Ok(Json(json!({
         "observed_at_ms": now_ms,
         "paused_all": paused(None),
+        "state_all": group_state(None),
         "groups": groups,
         "churn": summary.churn,
         "causes": causes,
@@ -433,16 +472,24 @@ pub async fn detail(
         .background_job(&id)
         .await?
         .ok_or(ApiError::NotFound("background job"))?;
-    let (attempts, waiters, labels) = tokio::try_join!(
+    let (attempts, waiters, labels, retry) = tokio::try_join!(
         state.store.job_attempts(&id),
         state.store.job_waiters(WaiterQuery {
             job_id: id.clone(),
             after: None,
             limit: 100,
         }),
-        state.store.job_labels(std::slice::from_ref(&id))
+        state.store.job_labels(std::slice::from_ref(&id)),
+        state.store.latest_job_run(&id),
     )?;
     let mut observed = summary(&job, crate::state::clock_ms());
+    observed["retry"] = json!(retry);
+    // The bounded index diagnostic an analysis build recorded: selected
+    // stream, timing provenance, coverage, output, budget, exit and stderr
+    // tail. Never a path; `decode_bounded` refuses anything out of shape.
+    observed["index_diagnostic"] = json!(
+        plurx_core::content_analysis::IndexDiagnostic::decode_bounded(&job.index_diagnostic_json)
+    );
     if query.explain {
         let now_ms = crate::state::clock_ms();
         let verdict = match job.supported_payload() {
@@ -475,8 +522,9 @@ pub async fn detail(
         observed["title"] = json!(label.title);
         observed["library"] = json!(label.library);
     }
-    // Request identifiers, payloads, diagnostics, checkpoints, boot IDs and
-    // publication references are not part of this operator response.
+    // Request identifiers, payloads, checkpoints, boot IDs and publication
+    // references are not part of this operator response; the one diagnostic
+    // is the bounded index diagnostic above.
     Ok(Json(json!({"job": observed, "attempts": attempts,
         "waiters": waiters.waiters.iter().map(|waiter| json!({"state": waiter.state,
             "consumer_kind": waiter.consumer_kind, "target_node_id": waiter.target_node_id,
@@ -904,6 +952,12 @@ async fn retry_job(
         EnqueueOutcome::DomainTerminal => Err(ApiError::Conflict(
             "this work can no longer be produced; request new work from the file".into(),
         )),
+        EnqueueOutcome::GroupDraining => Err(ApiError::group_draining(job_group(
+            job.payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ))),
         _ => Err(ApiError::Conflict(
             "retry conflicts with the current work or request identity".into(),
         )),
@@ -1034,6 +1088,13 @@ pub async fn pause(
         .store
         .put_setting(&key, if body.paused { "true" } else { "false" })
         .await?;
+    // One switch, three states: pausing ends a drain of the same scope.
+    if body.paused {
+        state
+            .store
+            .put_setting(&job_drain_key(body.group.as_deref()), "false")
+            .await?;
+    }
     if !body.paused && matches!(body.group.as_deref(), None | Some("analysis")) {
         super::analysis::kick_analysis_queue(&state);
     }
@@ -1048,6 +1109,75 @@ pub async fn pause(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DrainBody {
+    /// A job group, or `null` for all background work.
+    group: Option<String>,
+    draining: bool,
+}
+
+/// `POST /api/v1/cluster/jobs/drain`: a replicated drain of one group or of
+/// all background work. While draining, the admission of new work of that
+/// group declines it (`group_draining`; automatic producers skip), and queued
+/// and running work continues. A viewer's request is still accepted, as a
+/// pause still lets it run. Draining ends a pause of the same scope: the
+/// switch has three states.
+pub async fn drain(
+    AdminUser(admin): AdminUser,
+    State(state): State<AppState>,
+    Json(body): Json<DrainBody>,
+) -> Result<Json<Value>, ApiError> {
+    if let Some(group) = &body.group {
+        valid_group(group)?;
+    }
+    let scope = body.group.as_deref();
+    state
+        .store
+        .put_setting(
+            &job_drain_key(scope),
+            if body.draining { "true" } else { "false" },
+        )
+        .await?;
+    if body.draining {
+        state
+            .store
+            .put_setting(&job_pause_key(scope), "false")
+            .await?;
+        // Ending a pause lets the queued work be claimed now.
+        if matches!(scope, None | Some("analysis")) {
+            super::analysis::kick_analysis_queue(&state);
+        }
+    }
+    tracing::info!(
+        user_id = admin.id,
+        group = scope.unwrap_or("all"),
+        draining = body.draining,
+        "background work drain changed"
+    );
+    Ok(Json(
+        json!({"group": body.group, "draining": body.draining}),
+    ))
+}
+
+/// 409 `group_draining` while `group`, or all work, is draining: the routes
+/// that create new work without a job admission (analysis request retries)
+/// ask this, as do cause retries before they start.
+pub(crate) async fn refuse_while_draining(state: &AppState, group: &str) -> Result<(), ApiError> {
+    let keys = [job_drain_key(None), job_drain_key(Some(group))];
+    let settings = state
+        .store
+        .get_settings(&[keys[0].as_str(), keys[1].as_str()])
+        .await?;
+    if keys
+        .iter()
+        .any(|key| settings.get(key).is_some_and(|value| value == "true"))
+    {
+        return Err(ApiError::group_draining(group));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetryCauseBody {
     group: String,
     code: String,
@@ -1055,40 +1185,47 @@ pub struct RetryCauseBody {
     node_id: Option<String>,
 }
 
-/// At most this many failed jobs are retried by one request.
+/// At most this many failures are acted on by one request; `more` says
+/// there are others, and the page may call again.
 const RETRY_CAUSE_LIMIT: usize = 500;
 
-/// `POST /api/v1/cluster/jobs/retry-cause`: retry every failed job of the
-/// overview's cause (group and last error code, failed in the last 24
-/// hours) whose kind takes a retry, optionally pinned to one node.
+/// `POST /api/v1/cluster/jobs/retry-cause`: retry every retained failure of
+/// the overview's cause (group and last error code) that the overview counts
+/// in `retry_count`: failed jobs whose kind takes a retry and that have no
+/// live later run, by the kind's own retry path (`retry_job`), optionally
+/// pinned to one node; and, for analysis, failed analysis requests that never
+/// had a job, each reopened as `retry_analysis_request_admin` does, within
+/// the headroom the bulk reopen keeps for other producers. Each retry is a
+/// live later run of its failure, so a second call right after acts on none.
 pub async fn retry_cause(
     AdminUser(admin): AdminUser,
     State(state): State<AppState>,
     Json(body): Json<RetryCauseBody>,
 ) -> Result<Json<Value>, ApiError> {
     valid_group(&body.group)?;
-    if body.code.is_empty() || body.code.len() > 64 {
-        return Err(ApiError::BadRequest("invalid error code".into()));
-    }
+    valid_error_code(&body.code)?;
     if let Some(node_id) = &body.node_id {
         eligible_node(&state, node_id, None).await?;
     }
+    refuse_while_draining(&state, &body.group).await?;
     let now_ms = crate::state::clock_ms();
     let (mut retried, mut existing, mut skipped) = (0_usize, 0_usize, 0_usize);
+    let acted = |retried: usize, existing: usize, skipped: usize| retried + existing + skipped;
+    let mut more = false;
     // Keyset over (updated_at_ms, id): a retry can touch the rows behind
     // it, and an offset would then skip or repeat jobs.
     let mut after = None;
-    loop {
+    'jobs: loop {
         let page = state
             .store
             .list_job_rows(JobListQuery {
                 state: Some(JobListState::Failed),
                 group: Some(body.group.clone()),
                 error_code: Some(body.code.clone()),
-                updated_after_ms: Some(now_ms - JOB_CAUSE_WINDOW_MS),
-                // A failed job whose retry is already queued or running is
-                // not retried again by a second click.
+                // What the overview's `retry_count` counts, and no more.
+                retryable_only: true,
                 without_live_retry: true,
+                without_superseded: true,
                 after: after.clone(),
                 limit: 100,
                 now_ms,
@@ -1096,18 +1233,9 @@ pub async fn retry_cause(
             })
             .await?;
         for row in &page.rows {
-            let kind = row
-                .job
-                .payload
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if retried + existing + skipped >= RETRY_CAUSE_LIMIT {
-                break;
-            }
-            if !kind_supports_retry(kind) {
-                skipped += 1;
-                continue;
+            if acted(retried, existing, skipped) >= RETRY_CAUSE_LIMIT {
+                more = true;
+                break 'jobs;
             }
             let request_id = uuid::Uuid::new_v4().to_string();
             match retry_job(
@@ -1127,7 +1255,6 @@ pub async fn retry_cause(
                 }
             }
         }
-        let more = page.next_offset.is_some();
         after = page
             .rows
             .last()
@@ -1135,15 +1262,27 @@ pub async fn retry_cause(
                 updated_at_ms: row.job.updated_at_ms,
                 id: row.job.id.clone(),
             });
-        if !more || after.is_none() || retried + existing + skipped >= RETRY_CAUSE_LIMIT {
+        if page.next_offset.is_none() || after.is_none() {
             break;
         }
+    }
+    if body.group == "analysis" && !more {
+        let (requests, request_more) = retry_request_failures(
+            &state,
+            &body.code,
+            RETRY_CAUSE_LIMIT - acted(retried, existing, skipped),
+            now_ms,
+        )
+        .await?;
+        retried += requests.0;
+        skipped += requests.1;
+        more = request_more;
     }
     let note = match (retried + existing, skipped) {
         (0, 0) => "No failed jobs match this cause any more.".to_owned(),
         (retried, 0) => format!("Retried {retried} failed job{}.", plural(retried)),
         (0, skipped) => format!(
-            "None of the {skipped} failed job{} could be retried: their kind has no retry, their source changed, or they must run on their own node.",
+            "None of the {skipped} failed job{} could be retried: their source changed, or they must run on their own node.",
             plural(skipped)
         ),
         (retried, skipped) => format!(
@@ -1158,11 +1297,63 @@ pub async fn retry_cause(
         retried,
         existing,
         skipped,
+        more,
         "failure cause retried"
     );
     Ok(Json(
-        json!({"retried": retried, "existing": existing, "skipped": skipped, "note": note}),
+        json!({"retried": retried, "existing": existing, "skipped": skipped, "more": more, "note": note}),
     ))
+}
+
+/// Reopen up to `limit` failed analysis requests of `code` that never had a
+/// job, as the bulk reopen does: each gets a forced successor, and the calls
+/// stop short of the active-request headroom the reopen leaves to discovery,
+/// playback and single retries. Answers `((retried, skipped), more)`.
+async fn retry_request_failures(
+    state: &AppState,
+    code: &str,
+    limit: usize,
+    now_ms: i64,
+) -> Result<((usize, usize), bool), ApiError> {
+    let summary = state.store.analysis_status_summary().await?;
+    let headroom = usize::try_from(
+        (plurx_core::store::MAX_ACTIVE_ANALYSIS_REQUESTS
+            - super::analysis::ANALYSIS_REOPEN_HEADROOM
+            - summary.working)
+            .max(0),
+    )
+    .unwrap_or(0);
+    let (mut retried, mut skipped) = (0_usize, 0_usize);
+    let mut after: Option<RequestFailure> = None;
+    loop {
+        let page = state
+            .store
+            .analysis_request_failures(code, after.clone(), 100)
+            .await?;
+        for failure in &page {
+            if retried + skipped >= limit || retried >= headroom {
+                return Ok(((retried, skipped), true));
+            }
+            let successor_id = uuid::Uuid::new_v4().to_string();
+            match state
+                .store
+                .retry_analysis_request_admin(&failure.request_id, &successor_id, now_ms)
+                .await?
+            {
+                Some(_) => retried += 1,
+                // The source moved, or a successor appeared since the read.
+                None => skipped += 1,
+            }
+        }
+        if page.len() < 100 {
+            break;
+        }
+        after = page.last().cloned();
+    }
+    if retried > 0 {
+        super::analysis::kick_analysis_queue(state);
+    }
+    Ok(((retried, skipped), false))
 }
 
 fn plural(count: usize) -> &'static str {
