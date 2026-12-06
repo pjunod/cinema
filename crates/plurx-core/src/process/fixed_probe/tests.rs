@@ -241,7 +241,7 @@ async fn unknown_hevc_scan_is_refined_once_without_fresh_document_cache_downgrad
 if test "$1" = "-version"; then echo 'ffprobe version hevc-scan-fixture'; exit 0; fi
 case " $* " in
   *" -show_data "*)
-    test "$4" = "4" || exit 91
+    case " $* " in *" -select_streams 4 "*) ;; *) exit 91;; esac
     echo scan >> "$PLURX_TEST_PROBE_PATH.calls"
     cat /dev/fd/3 >/dev/null || exit 92
     printf '%s\n' '{header}'
