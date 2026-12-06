@@ -740,6 +740,10 @@ function closePlayer(options={}){
     }
   }
   const closingWatch=watchDetach();
+  // The channels page stage outlives a re-tune (programme boundary, another
+  // channel, Watch from start) so the page does not jump; any other close
+  // gives the page its space back.
+  if(closingWatch?.channelStage&&!options.keepChannelStage)closingWatch.channelStage.remove();
   const closingGeneration=WATCH_GENERATION;
   const closingRoute=location.hash;
   let settleClose;

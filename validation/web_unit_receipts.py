@@ -41,7 +41,9 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # PR #2203 adds the Activity cluster-path Node test to web-unit-check.
 # PR #2259 adds the Activity controls and Settings Maintenance Node tests to
 # web-unit-check, and the separate activity-browser-check target.
-MAKEFILE_SHA256 = '7de52327306cc2a2e07b569996b39200d6decf02c09cabd4197d57cdbdad255f'
+# The Library channel stage fix adds only the separate
+# library-channel-stage-browser-check target.
+MAKEFILE_SHA256 = '04fd59d6ce7fb3ba62cf307636314adbc1a7651da6681db39153ea8690bbc91f'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.

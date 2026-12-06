@@ -8,11 +8,15 @@ let WATCH_FULLSCREEN_REQUEST=null;
 const WATCH_CONTROLS={};
 function watchNarrow(){ return window.innerWidth<=550; }
 function watchBrowserMounted(){ return !!(WATCH?.page&&WATCH.slot&&WATCH.slot===document.getElementById("watch-slot")); }
+// Any page slot the picture can return to: the item's watch browser, or the
+// Library channels page's stage. Only the item browser carries chapters,
+// seasons and the ledger, so watchBrowserMounted stays item-only.
+function watchSlotMounted(){ return !!((WATCH?.page||WATCH?.channel)&&WATCH.slot&&WATCH.slot===document.getElementById("watch-slot")); }
 function watchRouteInput(state,input){
   if(!WATCH) return PlaybackPolicy.routeInput(playerInputSurface(),state,input);
   const presentation=WATCH.mode==="full"?"fullscreen":"browser";
   const chrome=watchNarrow()&&WATCH.mode!=="full"?"inline":"overlay";
-  return PlaybackPolicy.resolveWatchOutcome(PlaybackPolicy.routeWatchInput("desktop",state,input,presentation,chrome),watchBrowserMounted());
+  return PlaybackPolicy.resolveWatchOutcome(PlaybackPolicy.routeWatchInput("desktop",state,input,presentation,chrome),watchSlotMounted());
 }
 function watchSavedSize(){
   try{return localStorage.getItem("plurx_watch_player_size")==="wide"?"wide":"compact";}catch(e){return "compact";}
@@ -24,12 +28,18 @@ function watchPrepare(fileId,meta){
     &&(!!WATCH||location.hash===`#/item/${exactWireId(page.item)}`);
   // Audiobooks retain their existing modal owner and part continuation.
   if(meta?.audiobook) return null;
+  // A Library channel tune or Watch from start begun on the channels page
+  // plays in that page's stage, so Smaller has somewhere to go.
+  const channel=!eligible&&meta?.libraryChannelHost&&location.hash==="#/library-channels"
+    ?meta.libraryChannelHost:null;
   if(!WATCH){
-    WATCH={generation:++WATCH_GENERATION,mode:eligible?"slot":"full",size:watchSavedSize(),
-      page:eligible?page:null,accepted:null,load:0,seasonLoad:0,route:location.hash,
+    WATCH={generation:++WATCH_GENERATION,mode:eligible||channel?"slot":"full",size:watchSavedSize(),
+      page:eligible?page:null,channel,accepted:null,load:0,seasonLoad:0,route:location.hash,
       browserScroll:window.scrollY,fullOpener:null,observer:null,frame:null};
     if(eligible) watchMount(page);
+    else if(channel) watchMountChannel(channel);
   }
+  else if(channel&&WATCH.channel){WATCH.channel=channel;watchRenderChannelNow(channel);}
   const ticket={watch:WATCH,generation:WATCH.generation,page:eligible?page:null,fileId};
   const modal=document.getElementById("modal");
   modal.classList.add("watch-host");
@@ -65,6 +75,34 @@ function watchMount(page){
   watchRenderChapters();
   if(page.item.kind==="episode") watchLoadSeasons(page);
 }
+// The channels page repaints its own content (refresh timer, favourites,
+// rebuilds, the editor), so the stage is one node kept apart from that
+// content: libraryChannelsKeepStage puts the same node back after a repaint,
+// and the slot's identity, which watchSlotMounted checks, survives it.
+function watchMountChannel(channel){
+  const main=document.getElementById("main");
+  let stage=document.getElementById("lc-stage");
+  if(!stage){
+    stage=document.createElement("section");
+    stage.id="lc-stage";stage.className="lc-stage";stage.setAttribute("aria-label","Now playing");
+    stage.innerHTML=`<div id="watch-slot" class="watch-slot" aria-label="Player space"></div><div id="lc-stage-now" class="lc-stage-now"></div>`;
+  }
+  if(main&&stage.parentNode!==main)main.prepend(stage);
+  WATCH.slot=document.getElementById("watch-slot");
+  WATCH.channelStage=stage;
+  WATCH.observer=new ResizeObserver(watchScheduleLayout);
+  WATCH.observer.observe(WATCH.slot);
+  watchRenderChannelNow(channel);
+}
+function watchRenderChannelNow(channel){
+  const now=document.getElementById("lc-stage-now");if(!now||!channel)return;
+  const times=channel.starts_at_ms&&channel.ends_at_ms
+    ?`${lcTime(channel.starts_at_ms)}–${lcTime(channel.ends_at_ms)}`:"";
+  now.innerHTML=`<span class="pill">${channel.following?"ON NOW":"FROM START"}</span>`
+    +`<h2>${esc(channel.programme||"")}</h2>`
+    +`<div class="lc-time">${esc(channel.name||"Library channel")}${times?` · ${times}`:""}</div>`
+    +`<p class="muted">${channel.following?"Following the channel. Channel viewing doesn't change your watch history.":"Personal playback from this channel."}</p>`;
+}
 function watchScheduleLayout(){
   if(!WATCH||WATCH.frame!=null)return;
   WATCH.frame=requestAnimationFrame(()=>{if(WATCH){WATCH.frame=null;watchLayout();}});
@@ -74,11 +112,14 @@ function watchLayout(){
   const modal=document.getElementById("modal"),p=document.getElementById("player");
   const browser=document.getElementById("watch-browser"),slot=document.getElementById("watch-slot");
   const full=WATCH.mode==="full",narrow=watchNarrow();
-  if(browser)browser.classList.toggle("watch-wide",WATCH.size==="wide"&&!narrow);
+  for(const host of [browser,WATCH.channelStage])if(host)host.classList.toggle("watch-wide",WATCH.size==="wide"&&!narrow);
   modal.classList.toggle("watch-full",full);
   p.classList.toggle("watch-inline",narrow&&!full);
   p.classList.toggle("watch-compact",!full&&WATCH.size==="compact");
-  for(const [id,present] of [["pblarger",!narrow],["pbinfo",full||(!narrow&&WATCH.size==="wide")]]){
+  // Without a page slot there is nothing smaller to go to: the control is
+  // not offered rather than offered as a second Close.
+  const slotted=watchSlotMounted();
+  for(const [id,present] of [["pblarger",!narrow&&(slotted||!full)],["pbinfo",full||(!narrow&&WATCH.size==="wide")]]){
     const node=document.getElementById(id)||WATCH_CONTROLS[id];
     if(!node)continue;
     if(present&&!node.isConnected)document.getElementById("ptransport").insertBefore(node,document.getElementById(id==="pblarger"?"pbfs":"pbpip"));
@@ -162,16 +203,16 @@ function watchFullscreenChanged(){
   if(WATCH_FULLSCREEN_REQUEST&&!WATCH_FULLSCREEN_REQUEST.allowed&&ownFullscreen){exitFullscreenAnywhere();return;}
   if(!WATCH)return;
   if(isFullscreenAnywhere())WATCH.mode="full";
-  else {WATCH.mode=watchBrowserMounted()?"slot":"full";watchRestoreBrowserFocus();}
+  else {WATCH.mode=watchSlotMounted()?"slot":"full";watchRestoreBrowserFocus();}
   watchLayout();watchRenderTitle();
 }
 function watchRestoreBrowserFocus(){
-  if(!watchBrowserMounted())return;
+  if(!watchSlotMounted())return;
   window.scrollTo({top:WATCH.browserScroll,behavior:"instant"});
   (document.getElementById(WATCH.fullOpener)||document.getElementById("pbplay"))?.focus({preventScroll:true});
 }
 function watchReturnBrowser(){
-  if(!watchBrowserMounted()){closePlayer();return;}
+  if(!watchSlotMounted()){closePlayer();return;}
   if(isFullscreenAnywhere()){exitFullscreenAnywhere();return;}
   WATCH.mode="slot";watchLayout();watchRestoreBrowserFocus();
 }

@@ -76,6 +76,7 @@ function lcNowFor(channel){return channel&&channel.now||null;}
 async function viewLibraryChannels(generation=PAGE_RENDER_GENERATION){
   LIBRARY_CHANNELS.selected=new Set();
   layoutChrome("library-channels",`<div class="empty">Loading Library channels…</div>`);
+  libraryChannelsKeepStage();
   setPagePhase("#/library-channels",generation,"shell");
   try{
     const channels=await loadLibraryChannels();
@@ -97,6 +98,7 @@ async function viewLibraryChannels(generation=PAGE_RENDER_GENERATION){
     if(generation!==PAGE_RENDER_GENERATION)return;
     const view=LibraryChannelCore.errorView(error,{collection:true});
     layoutChrome("library-channels",`<div class="empty"><b>${esc(view.title)}</b><br>${esc(view.detail)}<div class="lc-actions"><button onclick="viewLibraryChannels()">Retry</button></div></div>`);
+    libraryChannelsKeepStage();
     setPageFailure("#/library-channels",generation,view.code);
   }
 }
@@ -109,8 +111,38 @@ async function refreshLibraryChannels(generation){
     if(location.hash==="#/library-channels"&&generation===PAGE_RENDER_GENERATION)libraryChannelsPaint();
   }catch(error){LIBRARY_CHANNELS.error=error;}
 }
+// The player stage (watchMountChannel) is the same node across repaints of
+// this page; put it back at the top after one, and let the picture follow.
+function libraryChannelsKeepStage(){
+  const stage=typeof WATCH!=="undefined"&&WATCH&&WATCH.channelStage;
+  const main=document.getElementById("main");
+  if(!stage||!main)return;
+  if(main.firstChild!==stage)main.prepend(stage);
+  watchLayout();
+}
+// A stage kept through a re-tune whose new play never mounted (refused
+// before the player opened) has no picture to hold; give the space back.
+function libraryChannelDropOrphanStage(){
+  const stage=document.getElementById("lc-stage");
+  if(stage&&!(typeof WATCH!=="undefined"&&WATCH&&WATCH.channelStage===stage))stage.remove();
+}
+// One flat line per programme: when it runs, what it is, which channel and
+// how long. The programme airing now is marked; the rest read as the schedule.
+function lcGuideHtml(channels,guide,nowMs){
+  const names=new Map(channels.map(channel=>[channel.id,channel.name]));
+  return guide.map(programme=>{
+    const live=programme.starts_at_ms<=nowMs&&nowMs<programme.ends_at_ms;
+    const detail=[names.get(programme.channel_id),lcDuration(programme.ends_at_ms-programme.starts_at_ms)].filter(Boolean).map(esc).join(" · ");
+    return `<li class="lc-programme${live?' lc-live':''}"><time datetime="${new Date(Number(programme.starts_at_ms)).toISOString()}">${lcTime(programme.starts_at_ms)}</time>`
+      +`<div class="lc-programme-text"><span class="lc-programme-title">${esc(programme.title)}</span><span class="lc-programme-meta">${live?'<span class="lc-on-now">On now</span>':''}${detail}</span></div>`
+      +`<button class="ghost sm" onclick="libraryChannelWatchProgramme('${esc(programme.channel_id)}',${programme.file_id},${programme.item_id})">Watch from start</button></li>`;
+  }).join("");
+}
 function libraryChannelsPaint(){
   const main=document.getElementById("main");if(!main)return;
+  try{libraryChannelsPaintMain(main);}finally{libraryChannelsKeepStage();}
+}
+function libraryChannelsPaintMain(main){
   if(LIBRARY_CHANNELS.editor){lcPaintEditor(main);return;}
   const channels=LIBRARY_CHANNELS.channels||[];
   const tools=`<button class="primary" onclick="openLibraryChannelEditor()">Create channel</button>${ME&&ME.is_admin?`<button class="ghost" onclick="toggleLibraryChannelManagement()">${LIBRARY_CHANNELS.management?'Leave management':'Manage all channels'}</button>`:""}`;
@@ -131,8 +163,8 @@ function libraryChannelsPaint(){
       <div class="lc-next">${next?`Next: ${esc(next.title)} · ${lcTime(next.starts_at_ms)}`:""}</div>
       <div class="lc-actions">${now&&channel.enabled?`<button class="primary" onclick="libraryChannelTune('${esc(channel.id)}')">Tune in</button><button class="ghost" onclick="libraryChannelWatchProgramme('${esc(channel.id)}',${now.file_id},${now.item_id})">Watch from start</button>`:""}${channel.can_edit?`<button class="ghost" onclick="openLibraryChannelEditor('${esc(channel.id)}')">Edit</button>${now?`<button class="ghost" onclick="rebuildLibraryChannel('${esc(channel.id)}',${channel.revision},'next_programme',false)">Apply after this programme</button><button class="ghost" onclick="rebuildLibraryChannel('${esc(channel.id)}',${channel.revision},'next_rotation',true)">Reshuffle next rotation</button>`:""}<button class="ghost lc-delete" onclick="deleteLibraryChannelFromList('${esc(channel.id)}')">Delete</button>`:""}</div></article>`;
   }).join("");
-  const guide=(LIBRARY_CHANNELS.guide||[]).map(programme=>`<div class="lc-programme"><time>${lcTime(programme.starts_at_ms)}</time><span><b>${esc(programme.title)}</b><small>${esc((channels.find(channel=>channel.id===programme.channel_id)||{}).name||"")}</small></span><button class="ghost sm" onclick="libraryChannelWatchProgramme('${esc(programme.channel_id)}',${programme.file_id},${programme.item_id})">Watch from start</button></div>`).join("");
-  main.innerHTML=`${setHead("Library channels","What is on now and what follows. Channel viewing does not change watch history.",tools)}${bulk}<div class="lc-grid">${cards}</div><h2 class="section">Guide</h2><div class="card lc-guide">${guide||'<div class="empty">No scheduled programmes.</div>'}</div>`;
+  const guide=lcGuideHtml(channels,LIBRARY_CHANNELS.guide||[],Date.now());
+  main.innerHTML=`${setHead("Library channels","What is on now and what follows. Channel viewing does not change watch history.",tools)}${bulk}<div class="lc-grid">${cards}</div><h2 class="section">Guide</h2><ol class="lc-guide">${guide||'<li class="empty">No scheduled programmes.</li>'}</ol>`;
 }
 async function toggleLibraryChannelManagement(){LIBRARY_CHANNELS.management=!LIBRARY_CHANNELS.management;await viewLibraryChannels(PAGE_RENDER_GENERATION);}
 
@@ -481,8 +513,8 @@ async function libraryChannelTune(channelId){
     const received=performance.now();LIBRARY_CHANNEL_CLOCK.observe(resolved.server_now_ms,sent,received);
     if(!LIBRARY_CHANNEL_TUNE.current(intent))return;
     const current=PLAYER&&PLAYER.libraryChannel;
-    if(current){PLAYER.libraryChannelReplacing=true;closePlayer();}
-    else if(document.getElementById("modal")?.classList.contains("open"))closePlayer();
+    if(current){PLAYER.libraryChannelReplacing=true;closePlayer({keepChannelStage:true});}
+    else if(document.getElementById("modal")?.classList.contains("open"))closePlayer({keepChannelStage:true});
     const channel=LIBRARY_CHANNELS.channels.find(row=>row.id===channelId)||{};
     const programme=(LIBRARY_CHANNELS.guide||[]).find(row=>row.channel_id===channelId&&row.generation_id===resolved.generation_id&&row.ordinal===resolved.occurrence.ordinal)||{};
     const tune={channel_id:channelId,generation_id:resolved.generation_id,occurrence:resolved.occurrence,
@@ -491,14 +523,15 @@ async function libraryChannelTune(channelId){
     LIBRARY_CHANNEL_RETURN={channelId};PENDING_LIBRARY_CHANNEL_PLAYBACK=tune;
     ITEM_FOR_FILE[resolved.file_id]=resolved.item_id;
     await play(resolved.file_id,tune.title,resolved.position_ms,resolved.ends_at_ms-resolved.starts_at_ms,
-      {title:tune.title,overview:`Following ${channel.name||'Library channel'}. Channel viewing doesn't change your watch history.`,runtime_ms:resolved.ends_at_ms-resolved.starts_at_ms});
+      {title:tune.title,overview:`Following ${channel.name||'Library channel'}. Channel viewing doesn't change your watch history.`,runtime_ms:resolved.ends_at_ms-resolved.starts_at_ms,
+        libraryChannelHost:{following:true,name:channel.name,programme:tune.title,starts_at_ms:resolved.starts_at_ms,ends_at_ms:resolved.ends_at_ms}});
     if(!LIBRARY_CHANNEL_TUNE.current(intent)){
       if(PLAYER&&PLAYER.libraryChannel&&PLAYER.libraryChannel.tune_sequence===intent.sequence)closePlayer();
       return;
     }
     setTimeout(()=>libraryChannelReconcile(intent).catch(()=>{}),30000);
   }catch(error){if(error.name!=="AbortError"){const view=LibraryChannelCore.errorView(error);toast(`${view.title}: ${view.detail}`);}}
-  finally{LIBRARY_CHANNEL_TRANSITIONS=Math.max(0,LIBRARY_CHANNEL_TRANSITIONS-1);}
+  finally{LIBRARY_CHANNEL_TRANSITIONS=Math.max(0,LIBRARY_CHANNEL_TRANSITIONS-1);libraryChannelDropOrphanStage();}
 }
 function libraryChannelTick(){
   if(!PLAYER||!PLAYER.libraryChannel||LIBRARY_CHANNEL_TRANSITIONS||document.getElementById("video")?.paused)return;
@@ -525,8 +558,10 @@ function libraryChannelWatchProgramme(channelId,fileId,itemId,titleOverride){
   const scheduled=(LIBRARY_CHANNELS.guide||[]).find(row=>row.channel_id===channelId&&Number(row.file_id)===Number(fileId));
   const title=titleOverride||(scheduled&&scheduled.title)||(LIBRARY_CHANNELS.channels.find(row=>row.id===channelId)||{}).name||"Library channel";
   LIBRARY_CHANNEL_RETURN={channelId};ITEM_FOR_FILE[fileId]=itemId;
-  if(PLAYER&&PLAYER.libraryChannel){PLAYER.libraryChannelReplacing=true;closePlayer();}
-  return play(fileId,title,0,0,{title,overview:"Personal playback from a Library channel. Return to channel rejoins what is on now.",return_channel_id:channelId});
+  if(PLAYER&&PLAYER.libraryChannel){PLAYER.libraryChannelReplacing=true;closePlayer({keepChannelStage:true});}
+  const channelName=(LIBRARY_CHANNELS.channels.find(row=>row.id===channelId)||{}).name;
+  return play(fileId,title,0,0,{title,overview:"Personal playback from a Library channel. Return to channel rejoins what is on now.",return_channel_id:channelId,
+    libraryChannelHost:{following:false,name:channelName,programme:title}}).finally(libraryChannelDropOrphanStage);
 }
 function libraryChannelWatchFromStart(){
   const context=PLAYER&&PLAYER.libraryChannel;if(!context)return;
