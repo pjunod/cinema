@@ -7263,7 +7263,7 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
             "{backend}: an unchanged catalog writes nothing"
         );
 
-        match store
+        let stale = store
             .claim_job(ClaimJob {
                 job_id: first.clone(),
                 expected_revision: before.revision,
@@ -7276,13 +7276,11 @@ async fn a_later_playback_joins_one_output_preparation_and_refreshes_its_catalog
                 dispatched_at_ms: 1003,
             })
             .await
-            .expect("stale claim")
-        {
-            ClaimOutcome::Claimed { .. } => {
-                panic!("{backend}: a claim read against the old payload must lose")
-            }
-            _ => {}
-        }
+            .expect("stale claim");
+        assert!(
+            !matches!(stale, ClaimOutcome::Claimed { .. }),
+            "{backend}: a claim read against the old payload must lose"
+        );
         let claimed = match store
             .claim_job(ClaimJob {
                 job_id: first.clone(),
