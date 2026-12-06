@@ -3241,7 +3241,7 @@ impl super::TranscodeManager {
         Self::retain_adopted_terminal(entry, &mut state)?;
         if finite_trial {
             tracing::debug!(
-                target: "plurxd::vodserve",
+                target: "plurxd::vodserve::finite_startup",
                 session_id = %start.session_id,
                 attempt_id = %entry.attempt_id(),
                 "original finite trial published its durable Winner"

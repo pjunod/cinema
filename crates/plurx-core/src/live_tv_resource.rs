@@ -1346,22 +1346,22 @@ fn statements(
         values:vec![I(now),I(next),T(nonce.clone())]});
     if let Some((recording, epoch, worker)) = changes.capture_closed {
         out.push(Statement {
-            sql: format!("DELETE FROM dvr_capture_custody_grants
+            sql: "DELETE FROM dvr_capture_custody_grants
                 WHERE recording_id=$1 AND capture_epoch=$2 AND worker_node_id=$3 AND worker_boot_id=$4
                 AND legacy_unknown=0 AND EXISTS (SELECT 1 FROM live_tv_resource_revision
-                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"),
+                    WHERE singleton=1 AND revision=$5 AND nonce=$6)"
+                .into(),
             values: vec![T(recording), I(epoch), T(worker.node_id), T(worker.boot_id), I(next), T(nonce.clone())],
         });
     }
     if let Some((ingest, epoch, worker)) = changes.transport_closed {
         out.push(Statement {
-            sql: format!(
-                "DELETE FROM dvr_capture_custody_transports
+            sql: "DELETE FROM dvr_capture_custody_transports
                 WHERE ingest_id=$1 AND ($2=0 OR ingest_epoch=$2)
                 AND worker_node_id=$3 AND worker_boot_id=$4
                 AND EXISTS (SELECT 1 FROM live_tv_resource_revision
                     WHERE singleton=1 AND revision=$5 AND nonce=$6)"
-            ),
+                .into(),
             values: vec![
                 T(ingest),
                 I(epoch.unwrap_or(0)),

@@ -271,6 +271,20 @@ const HELPER_CALLERS: &[(&str, &str, &str, &str)] = &[
         "http/hls/create.rs",
         "prepare_startup",
     ),
+    // The bounded create re-plans ordinarily after a bounded refusal.
+    (
+        "http/hls/start_plan.rs",
+        "ingress_plan",
+        "http/hls/start_plan.rs",
+        "ordinary_after_bounded_refusal",
+    ),
+    // A peer's catalog answer plans at the sender's binding.
+    (
+        "http/hls/start_plan.rs",
+        "peer_catalog_plan",
+        "media_pool.rs",
+        "local_quality_catalog",
+    ),
     // D3d: a peers catalog request plans at the senders binding.
     (
         "http/hls/start_plan.rs",

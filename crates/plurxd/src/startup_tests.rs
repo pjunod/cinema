@@ -3259,6 +3259,13 @@ fn split_children_log_under_their_parent_target() {
                         ("plurxd::http::hls", "transcode/manager/publication.rs"),
                         ("plurxd::auto_prepare", "http/hls/create.rs"),
                         ("plurxd::auto_prepare", "http/hls/preparation.rs"),
+                        // Finite trial startup, kept under the VOD-serve
+                        // filter prefix that the two-node trial enables.
+                        (
+                            "plurxd::vodserve::finite_startup",
+                            "transcode/adaptive_attempts.rs",
+                        ),
+                        ("plurxd::vodserve::finite_startup", "vod/finite_software.rs"),
                     ]
                     .iter()
                     .any(|(channel, owner)| {

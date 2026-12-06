@@ -1342,7 +1342,14 @@ impl CaptureOwners {
             .viewer_openings
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.sealed.load(Ordering::Acquire) || openings.len() >= VIEWER_OPENING_SLOTS {
+        // Only shutdown seals the owners: a viewer start it fences is the same
+        // refusal the registry gives once it is closing, not busy capacity.
+        if self.sealed.load(Ordering::Acquire) {
+            return Err(super::LiveTvError::Conflict(
+                "the live-TV start was refused: this node is shutting down".into(),
+            ));
+        }
+        if openings.len() >= VIEWER_OPENING_SLOTS {
             return Err(super::LiveTvError::Capacity(
                 "original viewer reservations are still settling".into(),
             ));
