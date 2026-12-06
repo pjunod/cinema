@@ -591,6 +591,26 @@ test("a queued scan that cannot start names its reason and a way to fix it", () 
   assert.match(item.acts, /href="#\/settings\/libraries">Review library locations/);
 });
 
+// The renderings draw each "Review …" control as a button and each "… →" as a
+// link. A ghost link in noirr's accent red read as an error message.
+test("the way to fix a blocked scan is drawn as a button, not a red link", () => {
+  const h = load(baseDetail({scans: [queuedScan("movies", "root missing")]}));
+  assert.match(attention(h)[0].acts, /<a class="act-btn" href="#\/settings\/libraries">Review library locations<\/a>/);
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../crates/plurxd/src/web/app.css"), "utf8");
+  assert.match(css, /#activity-root button,#activity-root a\.act-btn\{/, "Review links share the Activity button style");
+});
+
+// Running and in-use bars use the fixed status blue (decision A-735A9253): in
+// a red-accent theme an accent-coloured usage bar reads as a failure.
+test("node capacity and route bars use the status blue, not the theme accent", () => {
+  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../crates/plurxd/src/web/app.css"), "utf8");
+  for (const bar of [".act-bar i", ".act-mini .rb i", ".act-routebars .rb i"]) {
+    const rule = css.match(new RegExp(bar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\{[^}]*\\}"));
+    assert.ok(rule, `${bar} has a rule`);
+    assert.match(rule[0], /background:var\(--act-busy\)/, `${bar} fills with --act-busy`);
+  }
+});
+
 test("in a cluster the blocked scan is this node's observation, not a promise", () => {
   const h = load(baseDetail({clustered: true, node_hostnames: {[NODE_A]: "lab1"}, local_node_id: NODE_A, scans: [queuedScan("movies", "root missing")]}));
   assert.equal(attention(h)[0].t, "movies scan is blocked on lab1");

@@ -327,7 +327,7 @@ function activityJobActions(j,inDetail=false){
     acts.push(`<button${busy} onclick='activityJobRetry(${esc(id)})'>Retry</button>`);
     if(inDetail&&cluster)acts.push(`<button${busy} onclick='activityChooseNode(${esc(JSON.stringify(j.owner_node_id||""))},node=>activityJobRetry(${esc(id)},node))'>Retry on another node</button>`);
   }
-  if(inDetail&&j.blocked&&j.library_id!=null)acts.push('<a class="ghost sm" href="#/settings/libraries">Review library locations</a>');
+  if(inDetail&&j.blocked&&j.library_id!=null)acts.push('<a class="act-btn" href="#/settings/libraries">Review library locations</a>');
   if(["queued","running"].includes(j.state))acts.push(`<button${busy} onclick='activityJobCancel(${esc(id)})'>Cancel</button>`);
   if(inDetail&&j.item_id)acts.push(`<a class="ghost sm" href="#/item/${esc(j.item_id)}">Open title →</a>`);
   return acts.join(" ");
