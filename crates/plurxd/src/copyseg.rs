@@ -1368,6 +1368,50 @@ async fn rolling_split_reproduces_issued_children_in_a_new_sequence_epoch() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[tokio::test]
+async fn native_fel_exact_successor_wakes_flow_before_render_finishes() {
+    use futures_util::FutureExt;
+
+    let split = NativeSplitInventory::default();
+    split.seed_for_http_test(1);
+    split.choose(Some((0, 0))).expect("active split");
+    let control = crate::playback_control::RollingControlHandle::spawn_for_test("split-return");
+    let attempt = control.current_producer_attempt();
+    let start = control.request_flow();
+    let ticket_after = |handled| control.next_flow_request(handled).now_or_never();
+    let request = split
+        .request_fel_return(&control, attempt, 2)
+        .expect("request exact successor");
+    assert_eq!(ticket_after(start), Some(start + 1));
+    assert_eq!(split.unstaged_fel_return(attempt), Some(2));
+    assert_eq!(split.unstaged_fel_return(attempt + 1), None);
+    assert!(split.request_fel_return(&control, attempt, 3).is_none());
+
+    let entry = NativeSplitEntry {
+        bytes: 1,
+        audio_ticks: 48_000,
+        first_source_frame: 1,
+        samples: 1,
+        ordinary_video: Some([7; 32]),
+    };
+    split.record_split_segment(1, entry);
+    assert_eq!(split.unstaged_fel_return(attempt), Some(2));
+    split.record_split_segment(2, entry);
+    assert_eq!(ticket_after(start + 1), Some(start + 2));
+    assert_eq!(split.unstaged_fel_return(attempt), None);
+    // The splice can still be rendering after the ordinary writer has stopped.
+    drop(request);
+
+    let cancelled = split
+        .request_fel_return(&control, attempt, 3)
+        .expect("request following successor");
+    assert_eq!(ticket_after(start + 2), Some(start + 3));
+    drop(cancelled);
+    assert_eq!(ticket_after(start + 3), Some(start + 4));
+    assert_eq!(split.unstaged_fel_return(attempt), None);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
 async fn native_fel_reads_verified_split_video_without_muxed_media() {
     use fmp4::video_splice::CopyStaticMetadata;
     let (init, published) = rolling_profile81_opening();
@@ -1602,6 +1646,8 @@ pub(crate) struct NativeSplitInventory {
     declined: std::sync::OnceLock<&'static str>,
     reported_presentation: std::sync::atomic::AtomicBool,
     pub(crate) changed: tokio::sync::Notify,
+    #[cfg(target_os = "linux")]
+    fel_return: std::sync::Mutex<Option<PendingNativeFelReturn>>,
     rendered_fel: std::sync::Mutex<std::collections::BTreeMap<u64, NativeSplitFelReport>>,
     hdr10_discontinuities: std::sync::Mutex<Hdr10Discontinuities>,
     #[cfg(target_os = "linux")]
@@ -1811,6 +1857,28 @@ pub(crate) struct NativeSplitEntry {
     pub(crate) samples: u64,
     #[cfg(target_os = "linux")]
     ordinary_video: Option<[u8; 32]>,
+}
+
+#[cfg(target_os = "linux")]
+struct PendingNativeFelReturn {
+    attempt: u64,
+    successor: u64,
+    control: crate::playback_control::RollingControlHandle,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct NativeFelReturnStage<'a> {
+    split: &'a NativeSplitInventory,
+    attempt: u64,
+    successor: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for NativeFelReturnStage<'_> {
+    fn drop(&mut self) {
+        self.split
+            .clear_fel_return(self.successor, Some(self.attempt));
+    }
 }
 
 impl NativeSplitInventory {
@@ -2034,6 +2102,68 @@ impl NativeSplitInventory {
             .expect("split inventory")
             .get(&index)?
             .ordinary_video
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_fel_return<'a>(
+        &'a self,
+        control: &crate::playback_control::RollingControlHandle,
+        attempt: u64,
+        successor: u64,
+    ) -> Option<NativeFelReturnStage<'a>> {
+        let mut pending = self.fel_return.lock().expect("split FEL return");
+        let ids = self.active_ids()?;
+        if control.current_producer_attempt() != attempt
+            || pending
+                .as_ref()
+                .is_some_and(|request| request.attempt == attempt)
+            || self.observed_video(successor, ids).is_some()
+        {
+            return None;
+        }
+        *pending = Some(PendingNativeFelReturn {
+            attempt,
+            successor,
+            control: control.clone(),
+        });
+        control.request_flow();
+        Some(NativeFelReturnStage {
+            split: self,
+            attempt,
+            successor,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unstaged_fel_return(&self, attempt: u64) -> Option<u64> {
+        let pending = self.fel_return.lock().expect("split FEL return");
+        let request = pending.as_ref()?;
+        let ids = self.active_ids()?;
+        (request.attempt == attempt && self.observed_video(request.successor, ids).is_none())
+            .then_some(request.successor)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_fel_return(&self, successor: u64, attempt: Option<u64>) {
+        let mut pending = self.fel_return.lock().expect("split FEL return");
+        if let Some(request) = pending.take_if(|request| {
+            request.successor == successor
+                && attempt.is_none_or(|attempt| request.attempt == attempt)
+        }) {
+            request.control.request_flow();
+        }
+    }
+
+    fn record_split_segment(&self, index: u64, entry: NativeSplitEntry) {
+        self.segments
+            .lock()
+            .expect("split inventory")
+            .insert(index, entry);
+        #[cfg(target_os = "linux")]
+        if entry.ordinary_video.is_some() {
+            self.clear_fel_return(index, None);
+        }
+        self.changed.notify_waiters();
     }
 
     #[cfg(target_os = "linux")]
@@ -3353,7 +3483,7 @@ impl SessionDir {
             .split_inventory
             .as_ref()
             .expect("split writer has inventory");
-        inventory.segments.lock().expect("split inventory").insert(
+        inventory.record_split_segment(
             published.index,
             NativeSplitEntry {
                 bytes: (media.audio.bytes.len()
@@ -3372,7 +3502,6 @@ impl SessionDir {
                 }),
             },
         );
-        inventory.changed.notify_waiters();
         Ok(Some(video_seconds))
     }
 

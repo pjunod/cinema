@@ -2511,6 +2511,7 @@
                 physical_ahead: None,
                 produced_end_ms: (segments > 0).then_some(produced_end_ms),
                 staged_publication_seconds,
+                needs_native_fel_return: false,
                 startup_protected: lease.startup.protects_from_time_hold(),
                 media_origin_ms: 0,
                 lease_mode: lease.mode,
@@ -2691,6 +2692,7 @@
                 physical_ahead: None,
                 produced_end_ms: Some(produced_end_ms),
                 staged_publication_seconds: Some(64),
+                needs_native_fel_return: false,
                 startup_protected: false,
                 media_origin_ms: 5_000,
                 lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -4363,6 +4365,7 @@
                 },
                 currently_suspended: true,
                 scratch_grant_exhausted: None,
+                needs_native_fel_return: false,
                 startup_protected: false,
             })
         };
@@ -4423,6 +4426,7 @@
                 staged_publication_seconds: Some(16),
                 // Pre-existing coverage: the startup grant is already spent, so
                 // these assertions are about steady-state flow control.
+                needs_native_fel_return: false,
                 startup_protected: false,
                 media_origin_ms: 100_000,
                 lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -4509,6 +4513,7 @@
             }),
             produced_end_ms: Some(20_000 + rolling_source_bank_target_ms(1.0, false) + ROLLING_PUBLICATION_GUARD_MS),
             staged_publication_seconds: Some(16),
+            needs_native_fel_return: false,
             startup_protected: false,
             media_origin_ms: 100_000,
             lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
@@ -4557,6 +4562,7 @@
             }),
             produced_end_ms: Some(20_000),
             staged_publication_seconds: None,
+            needs_native_fel_return: false,
             startup_protected: false,
             media_origin_ms: 100_000,
             lease_mode: crate::playback_control::RollingLeaseMode::Explicit,
