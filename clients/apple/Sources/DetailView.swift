@@ -1378,6 +1378,8 @@ struct DetailView: View {
             kind: detail.item.kind,
             compact: horizontalSizeClass == .compact
         ) {
+        case .calm where model.layout == .marquee && horizontalSizeClass == .compact && !detail.item.isBook:
+            marqueePhoneContent(detail)
         case .calm:
             calmContent(detail)
         case .mobile:
@@ -3536,6 +3538,109 @@ extension DetailView {
         }
         .task(id: preparation) {
             await preparation?.run(using: model)
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+// MARK: - Marquee iPhone item page (phone-detail.html)
+
+extension DetailView {
+    /// The TV hierarchy in one column: artwork, title, one metadata line,
+    /// pills, a full-width accent Resume, the other actions, the track
+    /// choices, the synopsis, then media facts. Every control is the one the
+    /// calm page uses; only their order and the primary button differ.
+    func marqueePhoneContent(_ detail: ItemDetail) -> some View {
+        let item = detail.item
+        let files = detail.files ?? []
+        let file = files.first(where: { $0.id == selectedMediaFileID }) ?? Self.playbackFile(in: detail, positionMs: item.watch?.positionMs ?? 0)
+        let resume = item.watch?.watched == true ? 0 : (item.watch?.positionMs ?? 0)
+        let duration = file?.durationMs ?? item.runtimeMs ?? 0
+        let canResume = resume > 3000
+        let badges = Self.itemMetadataBadges(item, file: file, durationMs: duration, includeSeries: true)
+        return VStack(alignment: .leading, spacing: 0) {
+            AuthImage(path: item.backdrop ?? item.poster, contentMode: .fill)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(16 / 9, contentMode: .fit)
+                .clipped()
+                .overlay {
+                    LinearGradient(colors: [Palette.bg.opacity(0), Palette.bg], startPoint: .center, endPoint: .bottom)
+                }
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 16) {
+                if let ancestors = detail.ancestors, !ancestors.isEmpty { DetailBreadcrumb(ancestors: ancestors) }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.title)
+                        .font(.largeTitle.bold())
+                        .foregroundStyle(Palette.onBg)
+                        .fixedSize(horizontal: false, vertical: true)
+                    let metadata = MarqueeQualityPills.metadataLine(from: badges)
+                    if !metadata.isEmpty {
+                        Text(metadata).font(.subheadline).foregroundStyle(Palette.muted)
+                    }
+                    let pills = MarqueeQualityPills.pills(from: badges)
+                    if !pills.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            MarqueePillRow(pills: pills, fontSize: 13)
+                        }
+                    }
+                }
+                if let file, file.available != false, item.isPlayable {
+                    let action = {
+                        play = primaryPlayContext(item: item, file: file, durationMs: duration,
+                                                  resumeMs: resume, canResume: canResume)
+                    }
+                    Button(action: action) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "play.fill")
+                            Text(canResume ? "Resume" : "Play")
+                            if canResume {
+                                Text("· " + Self.compactRuntimeLabel(max(0, duration - resume)) + " left")
+                                    .fontWeight(.medium)
+                            }
+                        }
+                        .font(.headline)
+                        .foregroundStyle(Palette.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(Palette.accentFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(canResume ? "Resume from \(formatTime(resume))" : "Play")
+                    .accessibilityIdentifier("marquee-primary-play")
+                    .remoteControl("detail:play", label: canResume ? "Resume" : "Play", activate: action)
+                }
+                mobileSecondaryActions(detail, file: file, durationMs: duration, canResume: canResume)
+                listButtons(item)
+                trackChoiceRow(item: item, file: file)
+                if let actionError { Text(actionError).font(.callout).foregroundStyle(Palette.accent) }
+                if let overview = item.overview, !overview.isEmpty {
+                    Text(overview)
+                        .font(.body)
+                        .foregroundStyle(Palette.onBg.opacity(0.9))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ratingsRow
+                tagsSection(item)
+                if let file {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HairlineDivider()
+                        Text("Info").font(.headline).foregroundStyle(Palette.onBg)
+                        if files.count > 1 {
+                            VersionChoiceList(files: files, selectedID: file.id) { selectedMediaFileID = $0 }
+                        }
+                        TrackChoiceCostNotice(file: file, selection: trackSelection(for: file))
+                        FactRowsView(rows: Self.episodeMediaInfoRows(file))
+                        if let outlook = pictureOutlook(for: file) {
+                            PictureRowView(outlook: outlook, busy: pictureBusy, prepare: { preparePicture(file) },
+                                           openJob: { workJob = EnhancementJobRef(id: $0) })
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, screenHPad)
+            .padding(.bottom, 32)
         }
     }
 }
