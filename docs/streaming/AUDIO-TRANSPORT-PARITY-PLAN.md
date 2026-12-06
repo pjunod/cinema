@@ -260,6 +260,21 @@ Route changes replace the running generation, not patch it:
 - The first real carrier slice ships with one client doing this plus its
   diagnostics. Tests: disconnect, flapping, and replay of a stale successor.
 
+*Mechanism (decided 2026-12-06, ask A-583464C3, Fable consulted):* a route
+change is a typed reopen, `reopen_reason = "route"`, whose `caps` carry the
+new claim, on the same make-before-break path as other typed reopens. It is
+not a failure cause. The generation is client-local: the client coalesces,
+keeps at most one route reopen in flight, and after it settles (or loses with
+a 409) compares its current canonical claim with the installed session's and
+reopens again if they differ. The server fence is the predecessor CAS that
+every activation and every prepared commit already performs, which is
+stronger than a counter. Every activation also cancels the playback's staged
+preparations, so a quality successor staged against the old claim cannot
+install. Direct play and progressive remux have no playback pointer; there
+the client loop is the only ordering. Apple reports decode and objects, never
+passthrough (tvOS decodes E-AC-3 JOC itself), so on Apple TV "verified JOC"
+means JOC delivered untouched to AVPlayer with the route reporting Atmos.
+
 ### 3.6 Relation to #2267 [F-11]
 
 #2267 admits the muxed TrueHD claim during Dolby Vision conversion when
