@@ -1126,7 +1126,12 @@ async fn start_session(
         ));
     }
     validate_file(&state, &occurrence.entry).await?;
-    body.playback.start = Some(occurrence.position_ms as f64 / 1_000.0);
+    // Where the programme is now is the server's answer, recomputed on every
+    // post, and it is not the client's intent: it goes to the create beside
+    // the body, which is fingerprinted as sent. Writing it into the body made
+    // a retry of the same `request_id` a few seconds later a different
+    // intent, refused with a 409 instead of joining the start under way.
+    let start_seconds = occurrence.position_ms as f64 / 1_000.0;
     body.playback.presentation = Some("vod".to_owned());
     let purpose = LibraryChannelPlaybackPurpose {
         channel_id: channel.id,
@@ -1145,6 +1150,7 @@ async fn start_session(
         remote,
         body.playback,
         purpose.clone(),
+        start_seconds,
     )
     .await?;
     let programme = state
