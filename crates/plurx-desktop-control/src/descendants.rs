@@ -643,8 +643,7 @@ mod tests {
         reason = "fixture stand-in for the daemon; the test kills and waits it"
     )]
     fn daemon(script: &str, lines: usize) -> (Child, Vec<u32>) {
-        // bash honours `set -m` without a terminal; dash does not.
-        let mut child = Command::new("/bin/bash")
+        let mut child = Command::new("/bin/sh")
             .arg("-c")
             // `read` is a builtin: the stand-in outlives its children until
             // the test drops its stdin.
@@ -665,6 +664,19 @@ mod tests {
         (child, pids)
     }
 
+    /// Start `command` in the background leading its own group, as
+    /// `process_group(0)` and `setsid` children do, and print its pid. Linux
+    /// shells drop job control without a terminal, so use util-linux
+    /// `setsid` there (it execs in place: `$!` is the leader); macOS has no
+    /// `setsid` tool, and its shell keeps `set -m` without a terminal.
+    fn own_group(command: &str) -> String {
+        if cfg!(target_os = "linux") {
+            format!("setsid {command} & echo $!")
+        } else {
+            format!("set -m\n{command} & echo $!\nset +m")
+        }
+    }
+
     fn alive(pid: u32) -> bool {
         facts(pid).is_some()
     }
@@ -679,10 +691,13 @@ mod tests {
 
     #[test]
     fn a_stop_ends_children_in_the_daemons_group_and_in_their_own() {
-        // `set -m` puts each background job in its own process group, as
-        // `process_group(0)` does; the grandchild shares its parent's group.
+        // The first child stays in the stand-in's group; the second leads its
+        // own, and its grandchild stays in that one.
         let (fixture, pids) = daemon(
-            "sleep 60 & echo $!\nset -m\nsh -c 'sleep 60 & echo $!; wait' & echo $!",
+            &format!(
+                "sleep 60 & echo $!\n{}",
+                own_group("sh -c 'sleep 60 & echo $!; wait'")
+            ),
             3,
         );
         let root = fixture.id();
@@ -744,7 +759,7 @@ mod tests {
         let path = dir.join("children.json");
         let journal = ChildJournal::new(path.clone());
         // The daemon's child leads its own group; its grandchild stays in it.
-        let (fixture, pids) = daemon("set -m\nsh -c 'sleep 60 & echo $!; wait' & echo $!", 2);
+        let (fixture, pids) = daemon(&own_group("sh -c 'sleep 60 & echo $!; wait'"), 2);
         let leader = *pids
             .iter()
             .find(|pid| facts(**pid).is_some_and(|f| f.pgid == **pid))
