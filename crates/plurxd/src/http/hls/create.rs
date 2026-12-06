@@ -1891,7 +1891,7 @@ impl ContinuousQualityBootstrap {
 }
 
 #[derive(Clone)]
-struct ContinuousFamilyStart {
+pub(super) struct ContinuousFamilyStart {
     version: u8,
     controlled: bool,
     family_generation: String,
@@ -3492,7 +3492,7 @@ pub(super) fn preparation_catalog_workers(
 }
 
 #[derive(Default)]
-struct PlanScope<'a> {
+pub(super) struct PlanScope<'a> {
     continuous: Option<&'a ContinuousFamilyStart>,
     auto_bootstrap_ceiling: Option<i64>,
     /// Whether a processed Dolby Vision candidate may be selected. Only a
@@ -3501,6 +3501,13 @@ struct PlanScope<'a> {
     /// processing to the upgrade after its first frame (plan ruling 3).
     processed_selectable: bool,
     exact_fel_create: bool,
+    /// The source position the service resolved for this create, applied
+    /// after the intent fingerprint is taken. A Library channel recomputes
+    /// where its programme is now on every post; folding that into the
+    /// fingerprint would make a retry of the same `request_id` a different
+    /// intent seconds later, and the retry would be refused instead of
+    /// joining the start already under way.
+    authoritative_start_seconds: Option<f64>,
     // The passive compatibility facade offers its own fixed media contract
     // and applies the client's finite bitrate ceiling to that native recipe.
     passive_compatibility: bool,
@@ -3540,7 +3547,7 @@ pub(super) async fn resolve_plan_for_preparation(
     .await
 }
 
-async fn resolve_plan_with_scope(
+pub(super) async fn resolve_plan_with_scope(
     inputs: PlanInputs<'_>,
     review: Option<PlanReview>,
     body: CreateSession,
@@ -3618,6 +3625,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
         auto_bootstrap_ceiling,
         processed_selectable,
         exact_fel_create,
+        authoritative_start_seconds,
         passive_compatibility,
         stored_catalogue_only,
     } = scope;
@@ -3810,7 +3818,7 @@ async fn resolve_plan_for_principal_with_local_evidence(
             #[cfg(target_os = "linux")]
             let exact_fel = exact_fel_create
                 && state.resource_runtime.is_some()
-                && body.start.unwrap_or(0.0) == 0.0
+                && authoritative_start_seconds.or(body.start).unwrap_or(0.0) == 0.0
                 && snapshot.is_some_and(|snapshot| {
                     crate::transcode::TranscodeManager::processed_catalog_destination(
                         snapshot,
@@ -4238,6 +4246,9 @@ async fn resolve_plan_for_principal_with_local_evidence(
         ),
         None => request.durable_intent_fingerprint(principal),
     };
+    if let Some(start_seconds) = authoritative_start_seconds {
+        request.start_seconds = start_seconds.max(0.0);
+    }
     request.audio_claim = audio_claim;
     let mut plan_notes = match review {
         Some(review) => apply_plan_review(&mut request, review),
@@ -4571,8 +4582,12 @@ pub(crate) async fn create_for_library_channel(
     headers: HeaderMap,
     remote: Option<std::net::SocketAddr>,
     req: CreateSession,
-    purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+    channel: LibraryChannelCreate,
 ) -> Result<StartResponse, ApiError> {
+    let LibraryChannelCreate {
+        purpose,
+        start_seconds,
+    } = channel;
     create_with_purpose(
         user,
         state,
@@ -4580,17 +4595,34 @@ pub(crate) async fn create_for_library_channel(
         headers,
         remote,
         req,
-        ServiceCreatePurpose::LibraryChannel(purpose),
+        ServiceCreatePurpose::LibraryChannel {
+            purpose,
+            start_seconds,
+        },
     )
     .await
     .and_then(FundedStartReply::into_ordinary)
 }
 
+/// What a Library channel resolved for one tune, handed to the create service
+/// beside the client's body: the occurrence identity the claim covers, and
+/// the server-chosen source position, which it does not.
+pub(crate) struct LibraryChannelCreate {
+    pub(crate) purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+    pub(crate) start_seconds: f64,
+}
+
 // The service caller chooses policy; the public create body cannot request it.
 #[derive(Clone)]
-enum ServiceCreatePurpose {
+pub(super) enum ServiceCreatePurpose {
     Native,
-    LibraryChannel(crate::http::library_channels::LibraryChannelPlaybackPurpose),
+    /// `start_seconds` is the occurrence's source position the channel
+    /// resolved for this post. It is not part of the client's intent: the
+    /// claim fingerprints the body as sent plus the occurrence identity.
+    LibraryChannel {
+        purpose: crate::http::library_channels::LibraryChannelPlaybackPurpose,
+        start_seconds: f64,
+    },
     /// The dedicated continuous-family route; its family semantics reach the
     /// plan through `continuous_media`, which the intent fingerprint covers.
     Continuous(ContinuousFamilyStart),
@@ -4600,14 +4632,37 @@ enum ServiceCreatePurpose {
     },
 }
 impl ServiceCreatePurpose {
-    fn bind_policy(
+    /// The plan scope an ordinary create resolves under for this purpose.
+    pub(super) fn plan_scope(&self) -> PlanScope<'_> {
+        let continuous = match self {
+            Self::Continuous(family) => Some(family),
+            _ => None,
+        };
+        let passive_compatibility = matches!(self, Self::PassiveCompatibility { .. });
+        PlanScope {
+            continuous,
+            exact_fel_create: cfg!(target_os = "linux")
+                && continuous.is_none()
+                && !passive_compatibility,
+            authoritative_start_seconds: match self {
+                Self::LibraryChannel { start_seconds, .. } => Some(*start_seconds),
+                _ => None,
+            },
+            passive_compatibility,
+            ..PlanScope::default()
+        }
+    }
+
+    pub(super) fn bind_policy(
         &self,
         request: &mut crate::transcode::SessionRequest,
         fingerprint: String,
     ) -> Result<String, ApiError> {
         match self {
             Self::Native | Self::Continuous(_) => Ok(fingerprint),
-            Self::LibraryChannel(channel) => Ok(channel.bind_session_fingerprint(&fingerprint)),
+            Self::LibraryChannel { purpose, .. } => {
+                Ok(purpose.bind_session_fingerprint(&fingerprint))
+            }
             Self::PassiveCompatibility {
                 bitrate_limit_bps,
                 expected_fingerprint,
@@ -5312,7 +5367,7 @@ async fn create_with_purpose_attempt(
     > = None;
 
     let library_channel = match &purpose {
-        ServiceCreatePurpose::LibraryChannel(channel) => Some(channel),
+        ServiceCreatePurpose::LibraryChannel { purpose, .. } => Some(purpose),
         _ => None,
     };
     let continuous = match &purpose {
@@ -5539,14 +5594,7 @@ async fn create_with_purpose_attempt(
         },
         review,
         req,
-        PlanScope {
-            continuous,
-            exact_fel_create: cfg!(target_os = "linux")
-                && continuous.is_none()
-                && !passive_compatibility,
-            passive_compatibility,
-            ..PlanScope::default()
-        },
+        purpose.plan_scope(),
     )
     .await?;
     let candidate_auto_policy = resolved.candidate_auto_policy;
