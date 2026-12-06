@@ -4163,6 +4163,100 @@ fn failed_preparation_acknowledgement_moves_the_slot_to_aborting() {
     );
 }
 
+fn invalid_staged_successor(staged_incarnation_id: &str) -> ControlAcceptance {
+    ControlAcceptance {
+        prepared_successor: PreparedSuccessorObservation::Invalid {
+            staged_incarnation_id: staged_incarnation_id.to_owned(),
+        },
+        ..ControlAcceptance::new(Some(ClientPlatform::Apple), None)
+    }
+}
+
+/// A staged successor whose durable row failed its identity checks is a
+/// definite answer, not a failed read. The exchange is accepted and advances,
+/// and the slot holding that successor is aborted through the same directive
+/// a client `Failed` takes, so the client is declined at once instead of being
+/// answered 503 until its offer bound runs out.
+#[test]
+fn an_invalid_staged_successor_aborts_its_slot_and_accepts_the_exchange() {
+    let request = request();
+    let mut state = ControlState::default();
+    let started = Instant::now();
+    let staged_incarnation_id = uuid::Uuid::new_v4().to_string();
+    assert!(state.stage_preparation(
+        staged_incarnation_id.clone(),
+        request.generation.clone(),
+        i64::MAX,
+        None,
+    ));
+    let accepted = state
+        .accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            invalid_staged_successor(&staged_incarnation_id),
+        )
+        .expect("an invalid successor does not fail the exchange");
+    assert_eq!(accepted.0, ControlDisposition::Accepted);
+    assert_eq!(accepted.1, 1);
+    assert_eq!(accepted.2, ControlAction::None);
+    let abort = Some(PreparationDirective::Abort {
+        staged_incarnation_id: staged_incarnation_id.clone(),
+        acknowledgement_rejected: false,
+    });
+    assert_eq!(state.preparation_directive(), abort);
+    assert_eq!(
+        state.preparation,
+        PreparationSlot::Aborting {
+            staged_incarnation_id: staged_incarnation_id.clone(),
+        }
+    );
+
+    // An exact replay answers the same directive, so a lost response still
+    // settles the abort.
+    let replay = state
+        .accept_at(
+            started,
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            invalid_staged_successor(&staged_incarnation_id),
+        )
+        .expect("exact replay");
+    assert_eq!(replay.0, ControlDisposition::Replay);
+    assert_eq!(state.preparation_directive(), abort);
+}
+
+/// A successor this actor does not hold (another predecessor's, or one
+/// already settling) is declined but never torn down from here.
+#[test]
+fn an_invalid_staged_successor_this_slot_does_not_hold_is_only_declined() {
+    let request = request();
+    let mut state = ControlState::default();
+    let held = uuid::Uuid::new_v4().to_string();
+    assert!(state.stage_preparation(held.clone(), request.generation.clone(), i64::MAX, None,));
+    let accepted = state
+        .accept_at(
+            Instant::now(),
+            &request.generation,
+            1,
+            &request.client_instance_id,
+            1,
+            invalid_staged_successor(&uuid::Uuid::new_v4().to_string()),
+        )
+        .expect("an invalid successor does not fail the exchange");
+    assert_eq!(accepted.0, ControlDisposition::Accepted);
+    assert_eq!(accepted.2, ControlAction::None);
+    assert_eq!(state.preparation_directive(), None);
+    assert!(matches!(
+        &state.preparation,
+        PreparationSlot::Staged { staged_incarnation_id, .. } if *staged_incarnation_id == held
+    ));
+}
+
 #[test]
 fn committed_acknowledgement_cannot_share_an_end_exchange() {
     let mut request = request();

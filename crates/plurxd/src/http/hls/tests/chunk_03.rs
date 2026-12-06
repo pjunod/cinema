@@ -332,7 +332,7 @@ async fn a_staged_successor_is_announced_without_moving_the_pointer_and_replays_
 }
 
 #[tokio::test]
-async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
+async fn a_local_prepare_declines_and_aborts_an_unsafe_durable_playlist_url() {
     let dir = crate::test_tempdir().expect("state dir");
     let (fixture, session_id, route) = staging_fixture(dir.path()).await;
     let gate = fixture
@@ -431,6 +431,15 @@ async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
         .await
         .expect("stage hostile row"));
 
+    let staged_incarnation_id = fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger read")
+        .expect("the hostile row is staged")
+        .staged_incarnation_id;
+
     let mut request = control_request(route.incarnation_id.clone());
     request.supported_actions = Some(vec!["prepare_replacement".to_owned()]);
     let (status, body) = control_body(
@@ -443,8 +452,35 @@ async fn a_local_prepare_rejects_an_unsafe_durable_playlist_url() {
         .await,
     )
     .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["code"], "control_unavailable");
+    // Never offered, and declined on this exchange rather than answered 503:
+    // the durable row cannot change, so a 503 held the client for its whole
+    // offer bound before it reopened.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["action"]["type"], "none");
+    assert_eq!(body["delivery"]["preparation"], "none");
+    assert!(fixture
+        .state
+        .store
+        .staged_media_session_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("ledger after decline")
+        .is_none());
+    let aborted = fixture
+        .state
+        .store
+        .media_session_route_by_incarnation(&staged_incarnation_id)
+        .await
+        .expect("aborted successor route")
+        .expect("the aborted successor remains readable");
+    assert_eq!(aborted.state, "ended");
+    let current = fixture
+        .state
+        .store
+        .media_session_route_for_playback(&route.principal, &route.playback_id)
+        .await
+        .expect("current route")
+        .expect("the incumbent stays current");
+    assert_eq!(current.incarnation_id, route.incarnation_id);
 }
 
 #[tokio::test]

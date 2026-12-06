@@ -284,10 +284,19 @@ client gave up and reopened. Use the recovery shape, not the literal stamp,
 in any new rolling test; `a_rolling_successor_is_offered_and_committed`
 drives a rolling successor from offer to commit.
 
-A staged successor that fails its identity checks still answers 503
-`control_unavailable` on every exchange until the client's offer wait runs
-out, rather than declining at once. That is a gap in its own right, separate
-from the validator.
+A staged successor whose durable route or payload fails its identity and
+authority checks is declined at once. Durable route contents are immutable,
+so every retry would read the same row. It used to answer 503
+`control_unavailable` on every exchange until the client's offer wait ran out.
+`staged_successor_action` now separates a failed read
+(`PreparedSuccessorObservation::Unavailable`, still a 503 that does not
+advance) from a definite refusal (`Invalid`). The actor accepts the exchange
+and, when its slot holds that successor, aborts it through the same `Abort`
+directive a client `Failed` takes. The answer carries
+`delivery.preparation: "none"`, which the client settles as a decline. The ask
+stays dispatched, so the same successor is not rebuilt.
+`a_local_prepare_declines_and_aborts_an_unsafe_durable_playlist_url` and
+`an_invalid_staged_successor_aborts_its_slot_and_accepts_the_exchange` pin it.
 
 ### 5.7 Known flake
 
