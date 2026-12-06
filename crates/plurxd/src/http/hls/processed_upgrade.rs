@@ -949,20 +949,10 @@ pub(super) fn finish_upgrade_run(
 /// claimed it; [`start_upgrade_claim`] puts the upgrade back to wait.
 const SLOT_HELD: &str = "slot_held";
 
-/// A store read the run depends on did not answer, or failed: the store's
-/// state, not a verdict on the session, so the upgrade waits for a later
-/// exchange like a held slot does.
+/// The trial's planning read found the store not answering before its
+/// deadline: the store's state, not a verdict on the session, so the upgrade
+/// waits for a later exchange like a held slot does.
 const STORE_UNAVAILABLE: &str = "store_unavailable";
-
-fn store_unavailable(
-    session: &impl std::fmt::Display,
-    read: &str,
-    error: &impl std::fmt::Display,
-) -> &'static str {
-    tracing::info!(target: "plurxd::http::hls", session = %session, read, %error,
-        "processed upgrade waits: the store did not answer");
-    STORE_UNAVAILABLE
-}
 
 /// What the trial step answers; see [`run_upgrade_with`].
 pub(in crate::http) type TrialOutcome =
@@ -1261,7 +1251,6 @@ where
         {
             route
         }
-        Err(error) => return store_unavailable(&session, "session route", &error),
         _ => return "not_applicable",
     };
     let Ok(predecessor) = serde_json::from_str::<RemoteStartRequest>(&route.recipe_json) else {
@@ -1284,10 +1273,8 @@ where
     let android_vod = platform == Some(crate::playback_control::ClientPlatform::Android)
         && intent.request.presentation == crate::transcode::Presentation::Vod
         && state.hls_route_hooks.get().primes_prepared_successor();
-    let source = match state.store.get_file(intent.request.file_id).await {
-        Ok(Some(source)) => source,
-        Ok(None) => return "not_applicable",
-        Err(error) => return store_unavailable(&session, "source file", &error),
+    let Ok(Some(source)) = state.store.get_file(intent.request.file_id).await else {
+        return "not_applicable";
     };
     // Admission before the GPU (review 3 S6): when this node has already
     // described the processed recipe for this query, the recovery and link
@@ -1492,8 +1479,10 @@ where
                 run.skipped("the current reconstruction recipe no longer matches its completed qualification");
                 return "declined";
             }
-            if crate::transcode::is_planning_store_unavailable(&reason) {
-                return store_unavailable(&session, "trial planning", &reason);
+            if crate::transcode::is_planning_store_deadline(&reason) {
+                tracing::info!(target: "plurxd::http::hls", session = %session,
+                    "processed upgrade waits: the store did not answer its planning read in time");
+                return STORE_UNAVAILABLE;
             }
             #[cfg(target_os = "linux")]
             let reason = if let Some((_, local_reason)) = crate::transcode::vod_refusal(&reason)

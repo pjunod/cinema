@@ -1006,8 +1006,10 @@ impl TranscodeManager {
     /// deadline, else the bounded create-stage one (2 s). Both planning
     /// authorities revalidate against this one read. A store that does not
     /// answer in time is not a verdict on the source:
-    /// [`super::super::is_planning_store_unavailable`] tells its owner to ask
-    /// again rather than treat the source as changed.
+    /// [`super::super::is_planning_store_deadline`] tells its owner to ask
+    /// again rather than treat the source as changed. A failed read stays a
+    /// refusal: the store cannot yet tell a transient failure from a lasting
+    /// one, and retrying a lasting one would never end.
     async fn revalidated_planning_snapshot(
         &self,
         file_id: i64,
@@ -1021,8 +1023,8 @@ impl TranscodeManager {
                 .playback_planning_snapshot(file_id, &super::QUALITY_PLANNING_KEYS),
         )
         .await
-        .map_err(|_| planning_store_unavailable_error("revalidation deadline"))?
-        .map_err(|error| planning_store_unavailable_error(error.to_string()))
+        .map_err(|_| planning_store_deadline_error())?
+        .map_err(|error| catalog_input_error(error.to_string()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3092,10 +3094,14 @@ impl TranscodeManager {
             // waits on this post-first-frame work, so its planning read is
             // not held to the create stage's 2 s, and the window the trial
             // verifies (the viewer's position plus this budget) stays the
-            // one deadline every phase shares.
+            // one deadline every phase shares. Planning takes at most half of
+            // it, so a slow store reports a deadline its owner retries, never
+            // a trial left too little time to finish.
             let deadline = tokio::time::Instant::now() + PROCESSED_UPGRADE_TRIAL_BUDGET;
             let deadline = source_deadline.map_or(deadline, |bound| deadline.min(bound));
             let deadline = cutoff.map_or(deadline, |cutoff| deadline.min(cutoff));
+            let planning_deadline =
+                crate::media_pool::advisory_share(deadline, PROCESSED_UPGRADE_TRIAL_BUDGET);
             let planning = if source.is_some() {
                 self.store
                     .playback_planning_snapshot(request.file_id, &super::QUALITY_PLANNING_KEYS)
@@ -3104,7 +3110,7 @@ impl TranscodeManager {
                     .ok_or("Source processed planning file missing")?
             } else {
                 let Some(planning) = self
-                    .processed_planning_authority(request, Some(deadline))
+                    .processed_planning_authority(request, Some(planning_deadline))
                     .await?
                 else {
                     return Ok(None);

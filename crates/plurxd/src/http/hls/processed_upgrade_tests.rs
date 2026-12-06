@@ -532,24 +532,22 @@ fn an_upgrade_displaced_by_another_preparation_waits_for_the_free_slot() {
 #[test]
 fn only_a_store_that_did_not_answer_is_a_planning_store_outage() {
     use crate::transcode::{
-        catalog_input_error, is_catalog_input_error, is_planning_store_unavailable,
-        planning_store_unavailable_error,
+        catalog_input_error, is_catalog_input_error, is_planning_store_deadline,
+        planning_store_deadline_error,
     };
-    for outage in [
-        planning_store_unavailable_error("revalidation deadline"),
-        planning_store_unavailable_error("database is locked"),
-    ] {
-        assert!(is_planning_store_unavailable(&outage), "{outage}");
-        // Still a catalog input error for the create's own 503 mapping.
-        assert!(is_catalog_input_error(&outage), "{outage}");
-    }
-    // A changed or missing source is a verdict, not an outage.
+    let outage = planning_store_deadline_error();
+    assert!(is_planning_store_deadline(&outage), "{outage}");
+    // Still a catalog input error for the create's own 503 mapping.
+    assert!(is_catalog_input_error(&outage), "{outage}");
+    // A changed or missing source is a verdict, and so is a failed read: the
+    // store cannot yet tell a lasting failure from a transient one.
     for verdict in [
         catalog_input_error("candidate source missing"),
         catalog_input_error("candidate source or settings changed before admission"),
-        "planning store unavailable: not a catalog error".to_owned(),
+        catalog_input_error("database error: malformed row"),
+        format!("{outage} and more"),
     ] {
-        assert!(!is_planning_store_unavailable(&verdict), "{verdict}");
+        assert!(!is_planning_store_deadline(&verdict), "{verdict}");
     }
 }
 

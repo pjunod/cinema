@@ -375,9 +375,7 @@ async fn a_planning_store_that_did_not_answer_leaves_the_upgrade_waiting() {
         &intent,
         &run,
         |_request, _recovery| {
-            std::future::ready(Err(crate::transcode::planning_store_unavailable_error(
-                "revalidation deadline",
-            )))
+            std::future::ready(Err(crate::transcode::planning_store_deadline_error()))
         },
     )
     .await;
