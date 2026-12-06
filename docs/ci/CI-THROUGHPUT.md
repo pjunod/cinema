@@ -113,26 +113,35 @@ Preflight failures, 117 job logs of the 127 failed preflight jobs:
 | other unit/contract tests | 14 | 13 | author |
 | a re-run job attempt refused by receipts | 2 | 2 | by design: dispatch fresh runs |
 
-### 2a. `history-check` fails a PR only for its own gaps
+### 2a. The history audit fails a PR only for its own errors
 
 31 failures across 15 PRs came from two or three landings on `main` that
 lacked their lines (run 7556: `db1c581e` landed in `90a1bf97`, #1542); every
 PR opened after them was red and nothing its author could do fixed it. The
-fast lane's preflight now sets `PLURX_HISTORY_MERGE_TARGET=origin/<base>`
-(`scripts/history-audit --merge-target REF` does the same locally). An error
-then fails the PR only when it is about a commit not reachable from the base,
-or about a file the PR changes against the merge base (the merge ledger, a
-`regressions.d/` fragment, `tests/client-fixes.toml` or an anchored source or
-test), or about nothing more specific. Everything else is printed under
-`history gaps already on origin/main -- reported, NOT failing this change`
-and written to `target/validation/history.json` as `inherited`; it needs a
-follow-up on `main` (an errata row, or the evidence).
+first repair attributed each error by the commits and files it named, so a
+PR that edited `tests/client-fixes.toml` still owned every anchor gap on
+`main` (six lane runs, 2026-12-03..05, for #2177's and #2239's gaps).
 
-The full failing audit is unchanged wherever no merge target is given: `make
-history-check` and `make check` locally, `ci.yml` (manual dispatch, which is
-where `main` itself is audited) and `effort-ci.yml`. No
-workflow audits `main` on every push, so the PR lane's report is where a new
-gap on `main` first shows up.
+A PR's errors are now the errors of its merge candidate that its merge
+target does not already have: the same audit runs on both commits' trees and
+histories, and the target's errors are subtracted by message (a row's
+position replaced by its id) and by count, so a second duplicate anchor row
+is the PR's own. `scripts/history-audit --merge-target REF [--candidate SHA]`
+asks it locally. The target's errors are printed under `history errors
+already on <REF>` and written to `target/validation/history.json` as
+`inherited`. The audit takes about fifteen seconds for both sides (it was
+seven minutes on a high-cpu runner for one), and it runs where commits
+land, not in the lane:
+
+| Where | Judges | Against |
+|---|---|---|
+| paperwork, every push | HEAD merged into the base's tip (HEAD alone when that conflicts) | the base's tip (its fork point) |
+| `scripts/land`, before the merge | the landing commit it is about to make, message included | the `main` it lands on |
+| landing check, every push to `main` | `main` as pushed, whole; fails on any error | names what the push brought apart from what was standing |
+
+So an error on `main` fails `main`'s own run, where it is owned, and no PR.
+The full audit is unchanged wherever no merge target is given: `make
+history-check` and `make check` locally, `ci.yml` and `effort-ci.yml`.
 
 ### 2b. The formal smoke times out when lab4 swaps its runner VM
 
