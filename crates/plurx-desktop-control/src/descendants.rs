@@ -571,14 +571,14 @@ struct Snapshot;
 impl Snapshot {
     fn take() -> Self {
         #[cfg(target_os = "linux")]
-        LINKS.with(|links| *links.borrow_mut() = Some(links()));
+        LINKS.with(|cached| *cached.borrow_mut() = Some(links()));
         Self
     }
 }
 impl Drop for Snapshot {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
-        LINKS.with(|links| *links.borrow_mut() = None);
+        LINKS.with(|cached| *cached.borrow_mut() = None);
     }
 }
 #[cfg(target_os = "linux")]
