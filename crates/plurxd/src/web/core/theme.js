@@ -267,7 +267,16 @@ function layoutId(){
 }
 // Layouts scope their structural CSS under [data-layout=…] — the same shape the
 // themes use for [data-theme=…]. Setting it before first paint is the point.
-function applyLayout(){ document.documentElement.dataset.layout=layoutId(); }
+// A layout that holds anything outside its own chrome (Marquee's player
+// observers and root classes) releases it in an optional leave() hook, called
+// once when the layout in force changes away from it. Layouts without the hook
+// are untouched, and the first, pre-paint call has no previous layout.
+function applyLayout(){
+  const root=document.documentElement,previous=root.dataset.layout,next=layoutId();
+  root.dataset.layout=next;
+  const left=previous&&previous!==next?LAYOUTS[previous]:null;
+  if(left&&typeof left.leave==="function") left.leave();
+}
 applyLayout();
 try{ document.title=`Noirr ${APP_NAME[0].toUpperCase()}${APP_NAME.slice(1)}`; }catch(e){}
 if(window.matchMedia){ try{ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change",()=>{ if((localStorage.getItem("plurx_appearance")||"auto")==="auto") applyTheme(); }); }catch(e){} }
