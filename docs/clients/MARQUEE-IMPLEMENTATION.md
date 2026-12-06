@@ -1,6 +1,6 @@
 # Marquee in Cinema — plan, ownership and delivery ledger
 
-**Status:** building; web, Android and Apple tasks built, each a WIP pull
+**Status:** in progress; the web, Android and Apple tasks each have a pull
 request into the effort · **Effort:** `E-81F3ED3D82` · **Executes:** [MARQUEE-DESIGN-CONTRACT.md](MARQUEE-DESIGN-CONTRACT.md)
 · **Written:** 2026-12-06 · **Source baseline:** `a36334e` · **Integration
 branch:** `effort/marquee` · **Owner:** Claude (Fable 5.2 coordinating; Opus
