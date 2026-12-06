@@ -121,8 +121,9 @@ BUILD_SPECS = {
     # changes the transport and WAL recipes. Native recipes stay unchanged.
     # The HDR10+ row and pending-enhancement chip add Node tests.
     # The merged Makefile selects the cluster Rust backend explicitly and
-    # preserves the new Settings and Activity checks. Native recipes are unchanged.
-    'Makefile': 'f0e5f379a2c320bf0b16cc8f2943832650f6491a90314b0a5cfee49548d2c1d7',
+    # preserves the Settings and Activity checks and the Library channel browser target.
+    # Native recipes are unchanged.
+    'Makefile': '548aaca10ed32f1d0a2f378936a530d1d4b760cfdb3e04f4fb14649bd44c4586',
     # Reviewed raw project spec with derived build numbers: the placeholder
     # CURRENT_PROJECT_VERSION "1", user-script sandboxing off on the two app
     # targets, and one "Stamp derived build number" post-build phase each,

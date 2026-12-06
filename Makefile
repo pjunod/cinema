@@ -1571,6 +1571,12 @@ activity-browser-check: ## Test that Activity keeps opened rows, filters and scr
 		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
 		--test tests/web/activity.browser.cjs
 
+.PHONY: library-channel-stage-browser-check
+library-channel-stage-browser-check: ## Test that a Library channel play keeps a page stage that Smaller returns to, in a real browser
+	@PLAYWRIGHT_MODULE="$${PLAYWRIGHT_MODULE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/package")')}" \
+		"$${PLAYWRIGHT_NODE:-$$(python3 -c 'import pathlib, playwright; print(pathlib.Path(playwright.__file__).parent / "driver/node")')}" \
+		--test tests/web/library-channel-stage.browser.cjs
+
 .PHONY: subtitle-generation-browser-check
 subtitle-generation-browser-check: ## Run subtitle setup and attached playback regressions in provisioned Chromium
 	@set -eu; \

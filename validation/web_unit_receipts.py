@@ -37,7 +37,8 @@ CURRENT_JOB_SHA256 = '6a92afe465472bce56310eade80fefcb317470a573bc285f83291454ac
 # The inventory includes the AI subtitles, pending-enhancement and HDR10+ tests.
 # The merged inventory includes the standalone cluster recipes, cluster
 # Activity, and the Settings Maintenance and Activity controls Node suites.
-MAKEFILE_SHA256 = 'f0e5f379a2c320bf0b16cc8f2943832650f6491a90314b0a5cfee49548d2c1d7'
+# The Library channel stage uses a separate browser target.
+MAKEFILE_SHA256 = '548aaca10ed32f1d0a2f378936a530d1d4b760cfdb3e04f4fb14649bd44c4586'
 # The exact pre-migration wrapper executed CI8682 originals but could not
 # recognize its own producer. Admit only those reviewed bytes, never an
 # arbitrary older wrapper or a pass under the former Makefile inventory.
