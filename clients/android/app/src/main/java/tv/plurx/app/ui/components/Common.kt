@@ -40,6 +40,7 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -304,6 +305,10 @@ fun MediaRow(
             modifier = Modifier
                 .testTag(shelfTestTag(title))
                 .then(rowFocusRequester?.let { Modifier.focusRequester(it) } ?: Modifier)
+                // Marquee asks every row to remember its last-focused card
+                // (design reference §3 rule 5); Standard and Meridian keep the
+                // container's own hand-off unchanged.
+                .then(if (LocalTvFocusStyle.current == TvFocusStyle.Marquee) Modifier.focusRestorer() else Modifier)
                 .focusGroup(),
             contentPadding = PaddingValues(horizontal = 20.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp),
