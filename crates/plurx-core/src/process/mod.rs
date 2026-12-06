@@ -431,9 +431,13 @@ pub(crate) fn on_child_owner<T: Send + 'static>(
     let owner = OWNER
         .as_ref()
         .map_err(|error| io::Error::other(error.clone()))?;
+    // Run inside the caller's runtime: launched children register with its
+    // reactor, and source services the work opens need its context.
+    let runtime = tokio::runtime::Handle::try_current().ok();
     let (sender, receiver) = mpsc::sync_channel(1);
     owner
         .send(Box::new(move || {
+            let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
             let _ = sender.send(work());
         }))
         .map_err(|_| io::Error::other("child owner thread stopped"))?;
@@ -457,10 +461,8 @@ where
 {
     #[cfg(target_os = "linux")]
     {
-        let runtime = tokio::runtime::Handle::try_current().ok();
         let mut owned = std::mem::replace(command, replacement());
         let (owned, result) = on_child_owner(move || {
-            let _runtime = runtime.as_ref().map(tokio::runtime::Handle::enter);
             let result = spawn(&mut owned);
             (owned, result)
         })?;
