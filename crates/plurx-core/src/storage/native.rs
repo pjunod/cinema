@@ -280,7 +280,7 @@ pub(super) async fn open_validated_native_parts(
         ));
     }
     let data_dir = canonical.as_path();
-    validate_native_authority(data_dir)?;
+    validate_native_authority(directory_lock)?;
     let generation = super::mode::begin_native_adoption(data_dir)?;
     let parts = open_parts_at_retaining(
         data_dir,
@@ -293,7 +293,8 @@ pub(super) async fn open_validated_native_parts(
 }
 
 pub use super::native_retirement::{
-    has_cluster_admission, legacy_retirement_in_progress, RETIRED_CLUSTER_PREFIX,
+    has_cluster_admission, legacy_retirement_in_progress, prepare_legacy_root_for_native,
+    RETIRED_CLUSTER_PREFIX,
 };
 
 /// Decide whether this directory may be opened as native storage.
@@ -305,7 +306,8 @@ pub use super::native_retirement::{
 /// root can be restored by renaming it back under a cluster build. The caller
 /// has already refused any configured cluster; a member of a real cluster
 /// never reaches native storage.
-fn validate_native_authority(data_dir: &Path) -> Result<(), StoreError> {
+fn validate_native_authority(lock: &NativeDirectoryLock) -> Result<(), StoreError> {
+    let data_dir = lock.data_dir();
     match std::fs::symlink_metadata(data_dir.join(super::mode::TRANSITION_FILENAME)) {
         Ok(_) => {
             return Err(StoreError::Migration(
@@ -336,13 +338,10 @@ fn validate_native_authority(data_dir: &Path) -> Result<(), StoreError> {
         Some(_) => Err(StoreError::Migration(
             "this directory is owned by clustered storage".to_owned(),
         )),
-        None => {
-            if let Some(retired) = super::native_retirement::retire_legacy_cluster_root(data_dir)? {
-                tracing::warn!(data_dir = %data_dir.display(), retired = %retired.display(),
-                    "moved a single-node cluster data root aside; standalone starts with empty native storage");
-            }
-            Ok(())
-        }
+        None if prepare_legacy_root_for_native(lock)? => Ok(()),
+        None => Err(StoreError::Migration(
+            "legacy cluster ownership is incomplete or admitted".to_owned(),
+        )),
     }
 }
 

@@ -21,6 +21,7 @@ mod direct_exit;
 pub(crate) mod recovery;
 mod schema;
 mod storage;
+pub(crate) use storage::verify_settled_legacy_installation;
 #[cfg(test)]
 mod tests;
 mod transaction;

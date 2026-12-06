@@ -74,7 +74,7 @@ pub fn begin_native_adoption(root: &Path) -> Result<String, StoreError> {
     }
     if database.is_file() {
         let connection = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        if let Some(reason) = native_authority_without_records(&connection)? {
+        if let Some(reason) = native_authority_without_records(&connection, true)? {
             return Err(invalid(reason));
         }
     }
@@ -103,11 +103,16 @@ pub fn has_native_selection_evidence(root: &Path) -> Result<bool, StoreError> {
         return Ok(false);
     }
     let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    Ok(native_authority_without_records(&connection)?.is_some())
+    // Replicated activation also migrates its rollback source to the latest
+    // SQLite schema. For cluster selection, the schema alone is insufficient.
+    Ok(native_authority_without_records(&connection, false)?.is_some())
 }
 
 /// Recognize native schema evidence even before its first authority row.
-fn native_authority_without_records(conn: &Connection) -> Result<Option<&'static str>, StoreError> {
+fn native_authority_without_records(
+    conn: &Connection,
+    require_adoption_for_current_schema: bool,
+) -> Result<Option<&'static str>, StoreError> {
     let schema: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let identity_kind: Option<String> = conn
         .query_row(
@@ -116,7 +121,7 @@ fn native_authority_without_records(conn: &Connection) -> Result<Option<&'static
             |row| row.get(0),
         )
         .optional()?;
-    if schema >= crate::store::SQLITE_SCHEMA_VERSION
+    if (require_adoption_for_current_schema && schema >= crate::store::SQLITE_SCHEMA_VERSION)
         || (schema == crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
             && identity_kind.is_some())
     {
@@ -473,7 +478,10 @@ mod tests {
                 .pragma_update(None, "user_version", version)
                 .expect("native schema version");
             drop(connection);
-            assert!(has_native_selection_evidence(root.path()).expect("cluster must be fenced"));
+            assert_eq!(
+                has_native_selection_evidence(root.path()).expect("selection evidence"),
+                version == crate::store::PRE_PROMOTION_NATIVE_AUTHORITY_VERSION
+            );
             assert!(begin_native_adoption(root.path()).is_err());
             assert!(!root.path().join(ADOPTION_FILENAME).exists());
         }

@@ -7,7 +7,7 @@ use plurx_core::error::StoreError;
 use plurx_core::secrets::CredentialKey;
 use plurx_core::storage::{
     mode::{StorageManifest, StorageMode, TRANSITION_FILENAME},
-    native::{has_cluster_admission, legacy_retirement_in_progress},
+    native::{legacy_retirement_in_progress, prepare_legacy_root_for_native},
     open_native_store_locked, LocalIdentity, NativeDirectoryLock, NativeStoreHandle,
 };
 use plurx_core::store::{AppliedView, CatalogueReader, Store};
@@ -60,9 +60,8 @@ impl StartupStore {
         let clustered = configured
             || match manifest.as_ref().map(|record| record.mode) {
                 Some(mode) => mode == StorageMode::Cluster,
-                None => {
-                    has_cluster_admission(&lock).context("checking legacy cluster admission")?
-                }
+                None => !prepare_legacy_root_for_native(&lock)
+                    .context("checking legacy cluster admission")?,
             };
         if clustered {
             ensure!(
@@ -222,6 +221,113 @@ mod tests {
         drop(prepared);
         drop(selected);
         assert!(NativeDirectoryLock::try_acquire(root.path()).is_ok());
+    }
+
+    #[cfg(feature = "cluster")]
+    #[tokio::test]
+    async fn explicit_cluster_config_cannot_claim_unpublished_native_authority() {
+        for finished_adoption in [false, true] {
+            let root = crate::test_tempdir().expect("native test root");
+            let mut config = Config::default();
+            config.storage.data_dir = root.path().to_owned();
+            let observation = StartupObservationHttp::new(config.server.bind);
+            if finished_adoption {
+                let selected = StartupStore::open(&config, &observation)
+                    .await
+                    .expect("native selection");
+                selected.shutdown().await.expect("close native store");
+                drop(selected);
+                std::fs::remove_file(
+                    root.path()
+                        .join(plurx_core::storage::mode::MANIFEST_FILENAME),
+                )
+                .expect("simulate lost manifest");
+            } else {
+                plurx_core::storage::mode::begin_native_adoption(root.path())
+                    .expect("simulate interrupted adoption");
+            }
+
+            config.cluster.advertise_host = "127.0.0.1".to_owned();
+            let error = StartupStore::open(&config, &observation)
+                .await
+                .err()
+                .expect("cluster selection must refuse");
+            assert!(
+                error.to_string().contains("native SQLite authority"),
+                "{error:#}"
+            );
+            assert!(!root.path().join("hiqlite").exists());
+            assert!(!root.path().join("migration").exists());
+            assert!(observation.observer().await.is_none());
+        }
+    }
+
+    #[cfg(all(feature = "cluster", any(target_os = "linux", target_os = "macos")))]
+    #[tokio::test]
+    async fn native_startup_retires_settled_custody_from_a_real_single_voter() {
+        let root = crate::test_tempdir().expect("legacy test root");
+        let mut config = crate::owned_cluster_config(root.path());
+        config.cluster.advertise_host = "127.0.0.1".to_owned();
+        let observation = StartupObservationHttp::new(config.server.bind);
+        let mut selected = StartupStore::open(&config, &observation)
+            .await
+            .expect("activate a real private voter");
+        assert!(matches!(selected, StartupStore::Clustered(_)));
+        let old_custody = crate::resource_runtime::open_before_cleanup(&mut selected, &config)
+            .await
+            .expect("open old resource runtime")
+            .expect("old custody journal");
+        std::sync::Arc::try_unwrap(old_custody)
+            .ok()
+            .expect("only the test owns old custody")
+            .drain()
+            .expect("drain old resource custody");
+        selected.shutdown().await.expect("close legacy voter");
+        drop(selected);
+
+        let witness = "resource-custody/installation.json";
+        let custody_db = "resource-custody/obligations.sqlite3";
+        let old_witness = std::fs::read(root.path().join(witness)).expect("old custody witness");
+        let old_custody_image =
+            std::fs::read(root.path().join(custody_db)).expect("old custody image");
+        config.cluster = Default::default();
+        let mut native = StartupStore::open(&config, &observation)
+            .await
+            .expect("retire the closed voter");
+        assert!(matches!(native, StartupStore::Native(_)));
+        assert!(!root.path().join(witness).exists());
+        let retired = std::fs::read_dir(root.path())
+            .expect("read legacy retirement directory")
+            .filter_map(Result::ok)
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(plurx_core::storage::native::RETIRED_CLUSTER_PREFIX)
+            })
+            .expect("retirement directory");
+        assert_eq!(
+            std::fs::read(retired.path().join(witness)).expect("retired custody witness"),
+            old_witness
+        );
+        assert_eq!(
+            std::fs::read(retired.path().join(custody_db)).expect("retired custody image"),
+            old_custody_image
+        );
+        let native_custody = crate::resource_runtime::open_before_cleanup(&mut native, &config)
+            .await
+            .expect("native startup reaches resource custody")
+            .expect("fresh custody journal");
+        assert_ne!(
+            std::fs::read(root.path().join(witness)).expect("new custody witness"),
+            old_witness
+        );
+        std::sync::Arc::try_unwrap(native_custody)
+            .ok()
+            .expect("only the test owns native custody")
+            .drain()
+            .expect("drain native resource custody");
+        native.shutdown().await.expect("close native store");
     }
 
     #[tokio::test]

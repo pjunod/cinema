@@ -40,6 +40,87 @@ fn scalar<T: rusqlite::types::FromSql>(connection: &Connection, sql: &str) -> T 
         .expect("restored image read")
 }
 
+#[test]
+fn native_online_backup_keeps_a_snapshot_while_the_source_is_written() {
+    let root = tempfile::tempdir().expect("backup test root");
+    let source = root.path().join("source.db");
+    let target = root.path().join("target.db");
+    let writer = Connection::open(&source).expect("source writer");
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE values_at_snapshot (id INTEGER PRIMARY KEY, marker TEXT, filler BLOB);
+             WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i < 200)
+             INSERT INTO values_at_snapshot SELECT i, 'before', zeroblob(4096) FROM ids;",
+        )
+        .expect("multi-step WAL image");
+    let mut steps = 0;
+    copy_online_image_with_steps(&source, &target, || {
+        steps += 1;
+        assert!(steps < 20, "concurrent writes must not restart the copy");
+        writer
+            .execute(
+                "UPDATE values_at_snapshot SET marker = ?1 WHERE id = 1",
+                [steps.to_string()],
+            )
+            .expect("commit while the backup snapshot is open");
+    })
+    .expect("consistent online backup");
+    assert!(steps > 0, "the fixture must span at least two backup steps");
+    let image = Connection::open(&target).expect("backup image");
+    assert_eq!(
+        scalar::<String>(&image, "SELECT marker FROM values_at_snapshot WHERE id=1"),
+        "before"
+    );
+    assert_eq!(
+        scalar::<String>(&writer, "SELECT marker FROM values_at_snapshot WHERE id=1"),
+        steps.to_string()
+    );
+}
+
+#[tokio::test]
+async fn native_restore_refuses_a_wrong_external_key_before_staging() {
+    let (_source, _backups, archive, _) = archive_fixture().await;
+    let root = tempfile::tempdir().expect("restore root");
+    let external_key_dir = tempfile::tempdir().expect("external key root");
+    let wrong_key = external_key_dir.path().join("wrong.key");
+    let correct_key = external_key_dir.path().join("correct.key");
+    let original = CredentialKey::load_or_create(&wrong_key).expect("external key");
+    let error = restore_native_backup_artifact(&archive, root.path(), Some(&wrong_key))
+        .await
+        .expect_err("the unrelated key must be refused");
+    assert!(
+        error.to_string().contains("restore credential key differs"),
+        "{error}"
+    );
+    assert_eq!(
+        CredentialKey::load(&wrong_key).expect("preserved key").id(),
+        original.id()
+    );
+    assert!(std::fs::read_dir(root.path())
+        .expect("restore root")
+        .all(|entry| {
+            entry.expect("root entry").file_name() == super::super::native::DIRECTORY_LOCK_FILENAME
+        }));
+
+    #[cfg(unix)]
+    {
+        let dangling_key = external_key_dir.path().join("dangling.key");
+        std::os::unix::fs::symlink(external_key_dir.path().join("missing.key"), &dangling_key)
+            .expect("occupied external key destination");
+        restore_native_backup_artifact(&archive, root.path(), Some(&dangling_key))
+            .await
+            .expect_err("a dangling destination must refuse before staging");
+        assert!(!root.path().join(mode::TRANSITION_FILENAME).exists());
+    }
+
+    copy_private_file(&archive.join(CREDENTIAL_KEY_FILENAME), &correct_key)
+        .expect("matching existing key");
+    restore_native_backup_artifact(&archive, root.path(), Some(&correct_key))
+        .await
+        .expect("the failed attempt leaves the root ready to restore");
+}
+
 #[tokio::test]
 async fn native_restore_fences_sharing_credentials_a_backup_predates_revoking() {
     let (source, handle) = native_root().await;

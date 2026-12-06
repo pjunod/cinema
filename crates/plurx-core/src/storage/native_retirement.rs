@@ -21,6 +21,7 @@ use super::native::{NativeDirectoryLock, DATABASE_FILENAME};
 
 const INTENT: &str = "native-legacy-retirement.json";
 const MEMBERSHIP: &str = "membership.json";
+const RESOURCE_CUSTODY: &str = "resource-custody";
 const LEGACY_EVIDENCE: [&str; 10] = [
     ACTIVE,
     ACTIVATED,
@@ -35,11 +36,12 @@ const LEGACY_EVIDENCE: [&str; 10] = [
 ];
 // Move the stale source first. Keep the external activation proof until last
 // so an old cluster-capable binary cannot reimport it mid-retirement.
-const RETIRE_ENTRIES: [&str; 10] = [
+const RETIRE_ENTRIES: [&str; 11] = [
     DATABASE_FILENAME,
     "plurx.db-wal",
     "plurx.db-shm",
     "plurx.db-journal",
+    RESOURCE_CUSTODY,
     "migration",
     ACTIVE,
     MEMBERSHIP,
@@ -84,7 +86,7 @@ pub fn has_cluster_admission(lock: &NativeDirectoryLock) -> Result<bool, StoreEr
     let root = lock.data_dir();
     Ok(!legacy_retirement_in_progress(root)?
         && legacy_evidence_exists(root)?
-        && !is_private_singleton(root)?)
+        && private_singleton(root)?.is_none())
 }
 
 pub fn legacy_retirement_in_progress(root: &Path) -> Result<bool, StoreError> {
@@ -100,7 +102,7 @@ fn legacy_evidence_exists(root: &Path) -> Result<bool, StoreError> {
     Ok(false)
 }
 
-fn is_private_singleton(root: &Path) -> Result<bool, StoreError> {
+fn private_singleton(root: &Path) -> Result<Option<Membership>, StoreError> {
     for name in [
         "hiqlite.incoming",
         "hiqlite.before-readdress",
@@ -110,27 +112,27 @@ fn is_private_singleton(root: &Path) -> Result<bool, StoreError> {
         "hiqlite/state_machine/lock",
     ] {
         if metadata(&owned_path(root, Path::new(name))?)?.is_some() {
-            return Ok(false);
+            return Ok(None);
         }
     }
     let image = owned_path(root, Path::new("hiqlite/state_machine/db/plurx.db"))?;
     if !metadata(&image)?.is_some_and(|meta| meta.is_file()) {
-        return Ok(false);
+        return Ok(None);
     }
     let activation = owned_path(root, Path::new("hiqlite/activation.json"))?;
     let Some(activation): Option<ActivationMarker> = read_record(&activation)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(receipt): Option<ActivatedSourceRecord> = read_record(&root.join(ACTIVATED))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(membership): Option<Membership> = read_record(&root.join(MEMBERSHIP))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let node = root.join(NODE_ID_FILENAME);
     let node_id = match read_node_id(&node) {
         Ok(id) => id,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(failure(&node, error)),
     };
     let private_records = activation.validate().is_ok()
@@ -155,7 +157,10 @@ fn is_private_singleton(root: &Path) -> Result<bool, StoreError> {
                 .is_ok_and(|address| address.ip().is_loopback())
         })
         && membership.bootstrap.as_slice() == std::slice::from_ref(&membership.local);
-    Ok(private_records && replica_copy_has_only_local_admission(root, &membership)?)
+    if private_records && replica_copy_has_only_local_admission(root, &membership)? {
+        return Ok(Some(membership));
+    }
+    Ok(None)
 }
 
 /// The bootstrap roster can lag committed joins. Inspect a copy of the closed
@@ -231,24 +236,65 @@ fn replica_copy_has_only_local_admission(
     Ok(true)
 }
 
-pub(super) fn retire_legacy_cluster_root(root: &Path) -> Result<Option<PathBuf>, StoreError> {
-    let intent_path = root.join(INTENT);
-    let intent = match read_record::<Retirement>(&intent_path)? {
-        Some(intent) => intent,
-        None if !legacy_evidence_exists(root)? => return Ok(None),
-        None if is_private_singleton(root)? => start_retirement(root)?,
-        None => {
-            return Err(failure(
-                root,
-                "legacy cluster ownership is incomplete or admitted",
-            ))
-        }
-    };
-    let retired = finish_retirement(root, &intent)?;
-    Ok(Some(retired))
+enum LegacyStartup {
+    NoLegacy,
+    ClusterOwned,
+    Retired(PathBuf),
 }
 
-fn start_retirement(root: &Path) -> Result<Retirement, StoreError> {
+/// Classify and, when proven private, retire old storage under the caller's
+/// retained daemon lock. A native open then sees no legacy files to copy again.
+pub fn prepare_legacy_root_for_native(lock: &NativeDirectoryLock) -> Result<bool, StoreError> {
+    let root = lock.data_dir();
+    match prepare_legacy_startup(root)? {
+        LegacyStartup::ClusterOwned => Ok(false),
+        LegacyStartup::NoLegacy => Ok(true),
+        LegacyStartup::Retired(retired) => {
+            tracing::warn!(data_dir = %root.display(), retired = %retired.display(),
+                "moved a single-node cluster data root aside; standalone starts with empty native storage");
+            Ok(true)
+        }
+    }
+}
+
+fn prepare_legacy_startup(root: &Path) -> Result<LegacyStartup, StoreError> {
+    let intent = match read_record::<Retirement>(&root.join(INTENT))? {
+        Some(intent) => intent,
+        None => {
+            if !legacy_evidence_exists(root)? {
+                return Ok(LegacyStartup::NoLegacy);
+            }
+            let Some(membership) = private_singleton(root)? else {
+                return Ok(LegacyStartup::ClusterOwned);
+            };
+            start_retirement(root, &membership)?
+        }
+    };
+    Ok(LegacyStartup::Retired(finish_retirement(root, &intent)?))
+}
+
+#[cfg(test)]
+fn retire_legacy_cluster_root(root: &Path) -> Result<Option<PathBuf>, StoreError> {
+    match prepare_legacy_startup(root)? {
+        LegacyStartup::NoLegacy => Ok(None),
+        LegacyStartup::ClusterOwned => Err(failure(
+            root,
+            "legacy cluster ownership is incomplete or admitted",
+        )),
+        LegacyStartup::Retired(path) => Ok(Some(path)),
+    }
+}
+
+fn start_retirement(root: &Path, membership: &Membership) -> Result<Retirement, StoreError> {
+    let custody = root.join(RESOURCE_CUSTODY);
+    if entry_exists(&custody, RESOURCE_CUSTODY)? {
+        crate::resource_custody::verify_settled_legacy_installation(
+            &custody,
+            &membership.node_id,
+            &membership.cluster_id,
+        )
+        .map_err(|error| failure(&custody, error))?;
+    }
     let mut entries = Vec::new();
     for name in RETIRE_ENTRIES {
         if entry_exists(&root.join(name), name)? {
@@ -290,10 +336,8 @@ fn finish_retirement(root: &Path, intent: &Retirement) -> Result<PathBuf, StoreE
         return Err(failure(root, "invalid legacy retirement intent"));
     }
     let retired = retirement_path(root, intent);
-    if !entry_exists(&retired, ACTIVE)? {
-        fs::create_dir(&retired).map_err(|error| failure(&retired, error))?;
-        sync_directory(root)?;
-    }
+    let retired_exists = entry_exists(&retired, ACTIVE)?;
+    let mut moves = Vec::new();
     for name in RETIRE_ENTRIES {
         let from = root.join(name);
         let to = retired.join(name);
@@ -302,12 +346,17 @@ fn finish_retirement(root: &Path, intent: &Retirement) -> Result<PathBuf, StoreE
             entry_exists(&from, name)?,
             entry_exists(&to, name)?,
         ) {
-            (true, true, false) => {
-                super::durability::rename(&from, &to).map_err(|error| failure(&from, error))?
-            }
+            (true, true, false) => moves.push((from, to)),
             (true, false, true) | (false, false, false) => {}
             _ => return Err(failure(&from, "unexpected legacy retirement inventory")),
         }
+    }
+    if !retired_exists {
+        fs::create_dir(&retired).map_err(|error| failure(&retired, error))?;
+        sync_directory(root)?;
+    }
+    for (from, to) in moves {
+        super::durability::rename(&from, &to).map_err(|error| failure(&from, error))?;
     }
     // A prior invocation may have been interrupted between rename and fsync.
     sync_directory(root)?;
@@ -332,7 +381,7 @@ fn entry_exists(path: &Path, name: &str) -> Result<bool, StoreError> {
     let Some(meta) = metadata(path)? else {
         return Ok(false);
     };
-    let valid = if matches!(name, ACTIVE | "migration") {
+    let valid = if matches!(name, ACTIVE | "migration" | RESOURCE_CUSTODY) {
         meta.is_dir()
     } else {
         meta.is_file()
@@ -382,7 +431,10 @@ mod tests {
             let original = fs::read(root.join(active_image)).expect("legacy replica bytes");
             let lock = NativeDirectoryLock::try_acquire(root).expect("legacy lock");
             assert!(!has_cluster_admission(&lock).expect("private singleton"));
-            let intent = start_retirement(root).expect("publish intent");
+            let membership = private_singleton(root)
+                .expect("legacy authority")
+                .expect("private voter");
+            let intent = start_retirement(root, &membership).expect("publish intent");
             let retired = retirement_path(root, &intent);
             if move_count != 0 {
                 fs::create_dir(&retired).expect("create retirement destination");
@@ -415,6 +467,25 @@ mod tests {
                 b"preserve the rollback source"
             );
         }
+    }
+
+    #[test]
+    fn native_retirement_preserves_all_live_paths_if_old_intent_omits_custody() {
+        let data = tempfile::tempdir().expect("legacy root");
+        let lock = NativeDirectoryLock::try_acquire(data.path()).expect("legacy lock");
+        let root = lock.data_dir();
+        crate::testfixtures::legacy_private_singleton(root);
+        let membership = private_singleton(root)
+            .expect("legacy evidence")
+            .expect("private voter");
+        let intent = start_retirement(root, &membership).expect("publish old intent");
+        fs::create_dir(root.join(RESOURCE_CUSTODY)).expect("custody omitted by prior version");
+
+        assert!(prepare_legacy_root_for_native(&lock).is_err());
+        assert!(root.join(DATABASE_FILENAME).is_file());
+        assert!(root.join(ACTIVE).is_dir());
+        assert!(root.join(RESOURCE_CUSTODY).is_dir());
+        assert!(!retirement_path(root, &intent).exists());
     }
 
     #[test]

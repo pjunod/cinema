@@ -786,6 +786,13 @@ async fn select_daemon_store_inner(
         )));
     }
 
+    if crate::storage::mode::has_native_selection_evidence(data_dir)? {
+        return Err(StoreError::Migration(
+            "this directory has native SQLite authority; finish or recover native startup before continuing"
+                .to_owned(),
+        ));
+    }
+
     if !config.cluster.join_token_file.as_os_str().is_empty() {
         return Box::pin(join_fresh_store(config, daemon_lock, observer, listeners)).await;
     }

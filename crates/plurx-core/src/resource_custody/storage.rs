@@ -198,6 +198,132 @@ fn validate_filesystem(directory: &File) -> Result<(), CustodyError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn read_storage_identity(path: &Path, directory: &File) -> Result<StorageIdentity, CustodyError> {
+    use std::os::unix::fs::MetadataExt;
+    validate_filesystem(directory)?;
+    let dm = directory.metadata()?;
+    if dm.uid() != unsafe { libc::geteuid() } || dm.mode() & 0o777 != 0o700 {
+        return Err(CustodyError::new(
+            ErrorKind::UnsupportedStorage,
+            "custody directory is not private",
+        ));
+    }
+    let canonical_directory = path.to_str().ok_or_else(|| {
+        CustodyError::new(
+            ErrorKind::UnsupportedStorage,
+            "custody path has no v1 identity codec",
+        )
+    })?;
+    codec::long_text(canonical_directory)?;
+    Ok(StorageIdentity {
+        version: 1,
+        platform: std::env::consts::OS.into(),
+        canonical_directory: canonical_directory.into(),
+        device: dm.dev(),
+        inode: dm.ino(),
+    })
+}
+
+/// Inspect a closed installation under the daemon directory lock. Opening the
+/// live journal here would let SQLite or the custody runtime change the old root.
+#[cfg(unix)]
+pub(crate) fn verify_settled_legacy_installation(
+    path: &Path,
+    node_id: &str,
+    cluster_id: &str,
+) -> Result<(), CustodyError> {
+    let directory = crate::fs_secure::open_directory_nofollow_blocking(path)?;
+    let storage_identity = read_storage_identity(path, &directory)?;
+    let mut encoded = String::new();
+    secure_file(&path.join("installation.json"), false)?
+        .take((codec::JSON_LIMIT + 1) as u64)
+        .read_to_string(&mut encoded)?;
+    let witness: Witness = codec::decode(&encoded)?;
+    if witness.version != 1
+        || witness.state != "ready"
+        || witness.node_id != node_id
+        || witness.cluster_id != cluster_id
+        || witness.storage_identity != storage_identity
+    {
+        return Err(CustodyError::new(
+            ErrorKind::IdentityMismatch,
+            "legacy custody installation binding differs",
+        ));
+    }
+
+    let parent = path.parent().ok_or_else(codec::invalid)?;
+    let scratch = tempfile::Builder::new()
+        .prefix(".legacy-custody-")
+        .tempdir_in(parent)?;
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let mut source = secure_file(&path.join(&name), false)?;
+        if name == "obligations.sqlite3" || name == "obligations.sqlite3-wal" {
+            std::io::copy(
+                &mut source,
+                &mut secure_file(&scratch.path().join(&name), true)?,
+            )?;
+        } else if name != "installation.json" && name != "obligations.sqlite3-shm" {
+            return Err(CustodyError::new(
+                ErrorKind::UnreadableAuthority,
+                "legacy custody contains an unknown or hot rollback file",
+            ));
+        }
+    }
+    let db = Connection::open_with_flags(
+        scratch.path().join("obligations.sqlite3"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    schema::validate(&db)?;
+    validate_witness_binding(&db, &witness)?;
+    let snapshot = super::transaction::snapshot(&db, &witness)?;
+    if !snapshot.obligations.is_empty()
+        || !snapshot.retained_assets.is_empty()
+        || !snapshot.protected_paths.is_empty()
+    {
+        return Err(CustodyError::new(
+            ErrorKind::UnreadableAuthority,
+            "legacy resource custody must be reconciled by the clustered runtime before retirement",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn verify_settled_legacy_installation(
+    _path: &Path,
+    _node_id: &str,
+    _cluster_id: &str,
+) -> Result<(), CustodyError> {
+    Err(CustodyError::new(
+        ErrorKind::UnsupportedStorage,
+        "legacy resource custody cannot be verified on this platform",
+    ))
+}
+
+#[cfg(unix)]
+fn validate_witness_binding(
+    connection: &Connection,
+    witness: &Witness,
+) -> Result<(), CustodyError> {
+    codec::nonnil(witness.journal_id)?;
+    codec::nonnil(witness.installation_id)?;
+    let meta: (Vec<u8>, Vec<u8>, String, String) = connection.query_row(
+        "SELECT journal_id,installation_id,node_id,cluster_id FROM journal_meta WHERE singleton=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if codec::uuid_from_bytes(&meta.0)? != witness.journal_id
+        || codec::uuid_from_bytes(&meta.1)? != witness.installation_id
+        || meta.2 != witness.node_id
+        || meta.3 != witness.cluster_id
+    {
+        return Err(codec::invalid());
+    }
+    Ok(())
+}
+
 impl Storage {
     #[cfg(not(unix))]
     pub(super) fn open(_options: &OpenOptions) -> Result<Self, CustodyError> {
@@ -209,7 +335,7 @@ impl Storage {
 
     #[cfg(unix)]
     pub(super) fn open(options: &OpenOptions) -> Result<Self, CustodyError> {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::DirBuilderExt;
         // Every component is no-follow. Retain ancestry identities and refuse
         // aliases to configured scratch/shared roots before creating anything.
         let data = crate::fs_secure::open_directory_nofollow_blocking(&options.data_dir)?;
@@ -248,28 +374,7 @@ impl Storage {
                 ));
             }
         }
-        validate_filesystem(&directory)?;
-        let dm = directory.metadata()?;
-        if dm.uid() != unsafe { libc::geteuid() } || dm.mode() & 0o777 != 0o700 {
-            return Err(CustodyError::new(
-                ErrorKind::UnsupportedStorage,
-                "custody directory is not private",
-            ));
-        }
-        let canonical_directory = path.to_str().ok_or_else(|| {
-            CustodyError::new(
-                ErrorKind::UnsupportedStorage,
-                "custody path has no v1 identity codec",
-            )
-        })?;
-        codec::long_text(canonical_directory)?;
-        let storage_identity = StorageIdentity {
-            version: 1,
-            platform: std::env::consts::OS.into(),
-            canonical_directory: canonical_directory.into(),
-            device: dm.dev(),
-            inode: dm.ino(),
-        };
+        let storage_identity = read_storage_identity(&path, &directory)?;
         // Nonprivileged other users must not be able to replace an ancestor.
         // Sticky shared ancestors are allowed only above the trusted data root;
         // same-UID/privileged hostile replacement is not an OS-enforced boundary.
@@ -394,14 +499,7 @@ impl Storage {
             configure(&connection)?;
         }
         schema::validate(&connection)?;
-        let meta: (Vec<u8>, Vec<u8>, String, String) = connection.query_row("SELECT journal_id,installation_id,node_id,cluster_id FROM journal_meta WHERE singleton=1", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-        if codec::uuid_from_bytes(&meta.0)? != witness.journal_id
-            || codec::uuid_from_bytes(&meta.1)? != witness.installation_id
-            || meta.2 != witness.node_id
-            || meta.3 != witness.cluster_id
-        {
-            return Err(codec::invalid());
-        }
+        validate_witness_binding(&connection, &witness)?;
         if installing {
             let rows: i64 = connection.query_row("SELECT (SELECT count(*) FROM obligations)+(SELECT count(*) FROM owners)+(SELECT count(*) FROM operations)+(SELECT count(*) FROM members)+(SELECT count(*) FROM family_roles)", [], |r| r.get(0))?;
             let (seq, owner): (i64, Option<Vec<u8>>) = connection.query_row(

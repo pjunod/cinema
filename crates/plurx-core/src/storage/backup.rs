@@ -34,7 +34,7 @@ use super::identity::{LocalIdentity, NODE_ID_FILENAME};
 use super::mode::{self, StorageMode};
 use super::native::DATABASE_FILENAME;
 
-const BACKUP_BUDGET: Duration = Duration::from_secs(30);
+const BACKUP_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_LIMIT: u64 = 1024 * 1024;
 const MANIFEST_FILENAME: &str = "manifest.json";
 pub const NATIVE_BACKUP_PREFIX: &str = "plurx-native-backup-";
@@ -174,6 +174,14 @@ pub fn build_native_backup_artifact(
 /// Copy a consistent image of a live WAL database with SQLite's online
 /// backup, then settle it into a single self-contained file.
 fn copy_online_image(source: &Path, image: &Path) -> Result<(), StoreError> {
+    copy_online_image_with_steps(source, image, std::thread::yield_now)
+}
+
+fn copy_online_image_with_steps(
+    source: &Path,
+    image: &Path,
+    mut after_step: impl FnMut(),
+) -> Result<(), StoreError> {
     let source = Connection::open_with_flags(
         source,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -183,18 +191,27 @@ fn copy_online_image(source: &Path, image: &Path) -> Result<(), StoreError> {
     target.pragma_update(None, "synchronous", "FULL")?;
     #[cfg(target_os = "macos")]
     target.pragma_update(None, "fullfsync", true)?;
-    let started = Instant::now();
     {
-        let backup = Backup::new(&source, &mut target)?;
+        // Begin and read from one WAL snapshot. Without a retained read
+        // transaction SQLite restarts the incremental copy after other writes.
+        let snapshot = source.unchecked_transaction()?;
+        snapshot.query_row("SELECT count(*) FROM sqlite_schema", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+        let backup = Backup::new(&snapshot, &mut target)?;
+        let mut last_progress = Instant::now();
         loop {
-            if started.elapsed() >= BACKUP_BUDGET {
+            if last_progress.elapsed() >= BACKUP_STALL_TIMEOUT {
                 return Err(invalid(
-                    "native online backup exceeded its 30-second budget",
+                    "native online backup made no progress for 30 seconds",
                 ));
             }
             match backup.step(128)? {
                 StepResult::Done => break,
-                StepResult::More => std::thread::yield_now(),
+                StepResult::More => {
+                    last_progress = Instant::now();
+                    after_step();
+                }
                 StepResult::Busy | StepResult::Locked => {
                     std::thread::sleep(Duration::from_millis(10))
                 }
@@ -379,6 +396,9 @@ pub async fn restore_native_backup_artifact(
                     "pending restore belongs to a different archive, operation or key destination",
                 ));
             }
+            if journal.key_existed_before_restore && journal.phase <= RestorePhase::Prepared {
+                validate_restore_key(archive, &key_target, &manifest)?;
+            }
             journal
         }
         None => {
@@ -394,6 +414,16 @@ pub async fn restore_native_backup_artifact(
                     ));
                 }
             }
+            let key_existed_before_restore = match std::fs::symlink_metadata(&key_target) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(io("checking restore credential key", &key_target, error))
+                }
+            };
+            if key_existed_before_restore {
+                validate_restore_key(archive, &key_target, &manifest)?;
+            }
             let journal = RestoreJournal {
                 version: 1,
                 operation: "restore_native".into(),
@@ -401,7 +431,7 @@ pub async fn restore_native_backup_artifact(
                 source: manifest.clone(),
                 staging: format!(".native-restore-{}", uuid::Uuid::new_v4()),
                 credential_key_target: key_target.clone(),
-                key_existed_before_restore: key_target.exists(),
+                key_existed_before_restore,
                 generation: None,
                 target_fingerprint: None,
             };
@@ -450,7 +480,9 @@ pub async fn restore_native_backup_artifact(
         active.validate_sqlite(&root)?;
     }
     if journal.phase == RestorePhase::Prepared {
-        if !journal.key_existed_before_restore {
+        if journal.key_existed_before_restore {
+            validate_restore_key(archive, &key_target, &manifest)?;
+        } else {
             copy_owned_restore_file(&staging.join(CREDENTIAL_KEY_FILENAME), &key_target)?;
         }
         if let Some(parent) = key_target.parent() {
@@ -493,15 +525,7 @@ pub async fn restore_native_backup_artifact(
     } else if !root.join(DATABASE_FILENAME).is_file() {
         return Err(invalid("restored database disappeared"));
     }
-    let key = CredentialKey::load(&key_target)
-        .map_err(|error| StoreError::Identity(error.to_string()))?;
-    if key.id() != manifest.credential_key_id
-        || file_sha256(&key_target)? != file_sha256(&archive.join(CREDENTIAL_KEY_FILENAME))?
-    {
-        return Err(invalid(
-            "restore credential key differs; refusing to replace it",
-        ));
-    }
+    validate_restore_key(archive, &key_target, &manifest)?;
     let node = std::fs::read_to_string(root.join(NODE_ID_FILENAME))
         .map_err(|error| invalid(format!("reading restored node: {error}")))?;
     if node.trim() != manifest.node_id {
@@ -551,6 +575,23 @@ pub async fn restore_native_backup_artifact(
         source_built_at_unix_ms: manifest.built_at_unix_ms,
         storage_generation: generation,
     })
+}
+
+fn validate_restore_key(
+    archive: &Path,
+    key_target: &Path,
+    manifest: &NativeBackupManifest,
+) -> Result<(), StoreError> {
+    let key =
+        CredentialKey::load(key_target).map_err(|error| StoreError::Identity(error.to_string()))?;
+    if key.id() != manifest.credential_key_id
+        || file_sha256(key_target)? != file_sha256(&archive.join(CREDENTIAL_KEY_FILENAME))?
+    {
+        return Err(invalid(
+            "restore credential key differs; refusing to replace it",
+        ));
+    }
+    Ok(())
 }
 
 fn restore_key_target(root: &Path, requested: Option<&Path>) -> Result<PathBuf, StoreError> {

@@ -25,6 +25,33 @@ replicated image and its rollback database stay unopened. A standalone build
 refuses explicit cluster configuration and preserves admitted or ambiguous
 legacy roots. Also out of scope: physical extraction of cluster crates.
 
+### Storage choices when upgrading
+
+Release packages and containers include cluster support. On an unconfigured
+installation, they open native SQLite unless existing storage has cluster
+admission. If the daemon identifies a legacy private voter, it logs the old
+data path and the retirement path, and starts with an empty native library.
+Take a backup before upgrading if you need the existing library or its history.
+
+A private legacy voter must have loopback Raft and API addresses. A concrete
+network address could come from an old HTTP bind or explicit cluster intent.
+The daemon preserves either case as clustered storage. It also refuses to
+retire a voter with unverified or unsettled physical resource custody. Start
+the clustered installation and reconcile its custody before trying again.
+
+Allow free space for a copy of the closed replica and its WAL in the data
+directory. The inspection reads that copy and leaves the old databases
+untouched. An abrupt termination can leave an inspection directory named
+`.legacy-authority-*` or `.legacy-custody-*`. With the daemon stopped, verify
+that it is an abandoned inspection copy before reclaiming its space.
+
+Use a separate data directory when setting up a cluster after running native
+SQLite. A native manifest, unfinished native adoption, or bound database
+makes that directory the native installation's authority. Setting cluster
+options on that path refuses startup. Native backup and restore preserve
+the standalone installation. Moving its data into a cluster requires a
+migration tool that this release does not provide.
+
 ## 2. Why a port, not a merge
 
 The Codex candidate (`codex/standalone-qualification-repairs` @ `b5d8e9ec1`,

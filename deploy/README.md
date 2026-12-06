@@ -26,6 +26,14 @@ accepted, each iPhone, iPad, and Apple TV installs that build through
 TestFlight. “Deploy to all Apple devices” therefore includes that explicit
 on-device install/update step.
 
+## Upgrading a standalone server
+
+Back up an existing standalone installation before upgrading. An unconfigured
+server opens native SQLite. If it recognizes a legacy private one-voter store,
+it logs where it moved the old storage and starts with an empty library. For
+how existing cluster admission, resource custody, and explicit cluster
+settings affect an upgrade, see the [storage upgrade guide](../docs/cluster/STANDALONE-SQLITE-PORT.md#storage-choices-when-upgrading).
+
 ## Raspberry Pi 5 — automated setup
 
 On 64-bit Raspberry Pi OS Trixie Desktop, run setup from the cloned repository as your normal
