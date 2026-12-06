@@ -1341,6 +1341,15 @@ def audit_history(
             )
         except HistoryError as exc:
             raise HistoryError(f"merge target {merge_target!r} does not resolve") from exc
+        # What counts as already on main. The target is main, so all of it
+        # has landed; the candidate is the change on top of main, so what it
+        # shares with main has (its fork point, or main itself for a merge
+        # candidate). Judged this way on both sides, a corrective commit that
+        # reached main without a landing commit is an error of main's own,
+        # not of the next landing that brings it into `landed`.
+        if landed_baseline is None and target is not None:
+            head = candidate or _history_heads(root)[0]
+            landed_baseline = _git(root, "merge-base", head, target).strip() or None
         try:
             candidate_report, candidate_errors = _audit_tree(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
@@ -1349,24 +1358,25 @@ def audit_history(
         except HistoryError as exc:
             if target is None:
                 raise
+            # A refusal to load is not an error the audit can subtract: the
+            # candidate was never audited, so nothing this change adds was
+            # judged. It fails, closed, whether or not main is broken too.
             try:
                 _audit_tree(root, catalog, coverage_path, client_fixes_path,
-                            merge_ledger_path, None, target, memo)
-            except HistoryError as same:
-                if str(same) == str(exc):
-                    # Main's ledger is unreadable the same way: not this change's to fix.
-                    return HistoryReport(
-                        issues=(), covered_by_entry=(), covered_by_anchor=(), ignored=(),
-                        errors=(), inherited=(f"history audit error: {exc}",),
-                        merge_target=merge_target,
-                    )
+                            merge_ledger_path, target, target, memo)
+            except HistoryError as broken:
+                raise HistoryError(
+                    f"{exc} -- {merge_target} cannot be audited either ({broken}), so this "
+                    f"change's corrective evidence is unverified, not passed: repair "
+                    f"{merge_target} first (its landing check is red and names it)"
+                ) from exc
             raise
         if target is None:
             return candidate_report
         try:
             _, target_errors = _audit_tree(
                 root, catalog, coverage_path, client_fixes_path, merge_ledger_path,
-                None, target, memo,
+                target, target, memo,
             )
         except HistoryError:
             # Main cannot be audited at all; the landing check on main says
@@ -1410,6 +1420,8 @@ def _audit_tree(
     catalog_path = catalog.path if catalog is not None else root / "validation" / "points.toml"
     paths = {
         "coverage": coverage_path,
+        # `load_coverage` refuses a tree that still has the legacy ledger.
+        "legacy_coverage": coverage_path.with_suffix(".toml"),
         "client_fixes": client_fixes_path,
         "client_fix_fragments": client_fixes_path.with_name(client_fixes_path.stem + ".d"),
         "merge_ledger": merge_ledger_path,
@@ -1806,11 +1818,13 @@ def _check_push(before: str, after: str, report_path: Path | None, root: Path = 
             known = False
     after = _git(root, "rev-parse", "--verify", f"{after}^{{commit}}").strip()
     coverage = root / "validation" / "regressions.d"
+    # The pushed commit is main: everything reachable from it has landed.
     if known:
-        report = audit_history(root, coverage_path=coverage, merge_target=before, candidate=after)
+        report = audit_history(root, coverage_path=coverage, merge_target=before, candidate=after,
+                               landed_baseline=after)
         new, standing = report.errors, report.inherited
     else:
-        report = audit_history(root, coverage_path=coverage, candidate=after)
+        report = audit_history(root, coverage_path=coverage, candidate=after, landed_baseline=after)
         new, standing = (), report.errors
     if report_path:
         _write_report(report_path, report)

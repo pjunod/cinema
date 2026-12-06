@@ -39,6 +39,27 @@ RAFT_TESTS = (
 )
 
 
+REPO_CATALOG = """version = 1
+
+[settings]
+profiles = ["commit"]
+always_checks = ["baseline"]
+
+[[checks]]
+id = "baseline"
+title = "Baseline"
+command = "true"
+profiles = ["commit"]
+
+[[points]]
+id = "everything"
+title = "Everything"
+contract = "The fixture works."
+paths = ["**"]
+checks = ["baseline"]
+"""
+
+
 def later() -> landing.ForgeError:
     return landing.ForgeError(405, json.dumps({"message": "Please try again later"}))
 
@@ -55,7 +76,12 @@ class Repo:
         self.git("config", "user.email", "land@example.invalid")
         self.git("config", "commit.gpgsign", "false")
         self.write("README.md", "base\n")
-        self.main = self.commit("chore: base")
+        base = self.commit("chore: base")
+        # The corrective-history audit scripts/land runs reads both, as main
+        # has them: a catalog, and a merge ledger whose boundary has passed.
+        self.write("validation/points.toml", REPO_CATALOG)
+        self.write("validation/merge-errata.toml", f'version = 1\nenforce_after = "{base}"\nerrata = []\n')
+        self.main = self.commit("chore: the catalog and the merge ledger")
 
     def git(self, *args: str) -> str:
         return subprocess.run(("git", *args), cwd=self.root, check=True, text=True,
@@ -250,7 +276,8 @@ class LandCase(LandFixture):
         main = self.repo.commit("chore: main moved")
         tree = landing.classic_merge_tree(self.repo.root, main, self.head)
         self.assertEqual(self.repo.git("ls-tree", "-r", "--name-only", tree).splitlines(),
-                         ["README.md", "other.txt", "tests/test_thing.py"])
+                         ["README.md", "other.txt", "tests/test_thing.py",
+                          "validation/merge-errata.toml", "validation/points.toml"])
         if landing._git_version(self.repo.root) >= (2, 38):
             self.assertEqual(landing.merge_tree(self.repo.root, main, self.head), (tree, True))
         clash = self.repo.branch("claude/clash", "fix(thing): clash", {"README.md": "theirs\n"})

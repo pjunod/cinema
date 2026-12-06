@@ -2015,6 +2015,70 @@ class MainSideViolationCase(RepositoryFixture):
         self.assertEqual(late.inherited, ())
 
 
+class DifferentialEdgeCase(RepositoryFixture):
+    """What the adversarial review of the differential audit found (2026-12-06)."""
+
+    ledger = CorrectiveBoundaryCase.ledger
+    merge = CorrectiveBoundaryCase.merge
+    client_main = MainSideViolationCase.client_main
+    anchor = MainSideViolationCase.anchor
+    own_client_fix = MainSideViolationCase.own_client_fix
+
+    def test_a_ledger_main_cannot_load_fails_a_change_closed_never_passes_it(self):
+        root, catalog, coverage, _main_fix = self.client_main()
+        broken = root / "tests/client-fixes.d/aaa-broken.toml"
+        broken.parent.mkdir(exist_ok=True)
+        broken.write_text("version = 1\n")
+        self.commit(root, "chore: a fragment with no rows")
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        self.own_client_fix(root, with_row=False)
+        with self.assertRaisesRegex(HistoryError, "cannot be audited either.*unverified"):
+            audit_history(root, catalog, coverage, merge_target="main")
+
+    def test_a_corrective_commit_pushed_straight_to_main_is_mains_not_the_next_landings(self):
+        root, catalog, coverage = self.repository()
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/main"], cwd=root, check=True)
+        (root / "crates/app.rs").write_text("pub fn a() -> u8 { 1 }\n")
+        self.commit(root, "feat: seed")
+        (root / "src/boundary.txt").write_text("the boundary\n")
+        boundary = self.commit(root, "docs: draw the boundary")
+        ledger = self.ledger(root, boundary)
+        before = self.commit(root, "chore: the merge ledger")
+        (root / "crates/app.rs").write_text("pub fn a() -> u8 { 2 }\n")
+        direct = self.commit(root, "fix(app): pushed straight to main")
+        subprocess.run(["git", "checkout", "-q", "-b", "pr"], cwd=root, check=True)
+        (root / "src/feature.txt").write_text("a feature\n")
+        head = self.commit(root, "feat: an unrelated feature")
+
+        # main's own push check owns it, as new in the push that brought it.
+        pushed = audit_history(root, catalog, coverage, merge_ledger_path=ledger,
+                               merge_target=before, candidate=direct, landed_baseline=direct)
+        self.assertTrue(any(direct[:8] in error and "outside any landing" in error
+                            for error in pushed.errors), pushed)
+        # The landing commit scripts/land would make for an unrelated pull
+        # request is not refused for it.
+        tree = subprocess.run(["git", "merge-tree", "--write-tree", "main", head], cwd=root,
+                              check=True, text=True, stdout=subprocess.PIPE).stdout.split("\n", 1)[0]
+        landing = subprocess.run(
+            ["git", "commit-tree", tree, "-p", "main", "-p", head, "-m",
+             "Merge pull request 'feat: an unrelated feature' (#5) from pr into main"],
+            cwd=root, check=True, text=True, stdout=subprocess.PIPE,
+        ).stdout.strip()
+        landed = audit_history(root, catalog, coverage, merge_ledger_path=ledger,
+                               merge_target="main", candidate=landing)
+        self.assertEqual(landed.errors, (), "main's direct push refused an unrelated landing")
+        self.assertTrue(any(direct[:8] in error for error in landed.inherited), landed.inherited)
+
+    def test_a_tree_that_keeps_the_legacy_ledger_is_refused_in_tree_mode_too(self):
+        root, catalog, coverage = self.repository()
+        (root / "src/app.txt").write_text("app\n")
+        self.commit(root, "feat: seed")
+        (coverage.with_suffix(".toml")).write_text("version = 1\n")
+        legacy = self.commit(root, "chore: bring the legacy ledger back")
+        with self.assertRaisesRegex(HistoryError, "no longer the regression ledger"):
+            audit_history(root, catalog, coverage, candidate=legacy)
+
+
 class MainPushCheckCase(RepositoryFixture):
     """Main's own run owns its bookkeeping errors, so a pull request need not.
 

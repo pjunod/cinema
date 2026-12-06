@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -273,6 +274,9 @@ def start_history(merge_target: str) -> tuple[subprocess.Popen | None, str]:
     merged = subprocess.run(["git", "merge-tree", "--write-tree", target, head], cwd=ROOT,
                             capture_output=True, text=True)
     tree = merged.stdout.split("\n", 1)[0].strip() if merged.returncode == 0 else ""
+    # 1 is a conflict; anything else is a Git without `merge-tree --write-tree`.
+    why = ("it does not merge cleanly with " + merge_target if merged.returncode == 1
+           else "this Git cannot build the merge")
     if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree):
         stamp = {"GIT_AUTHOR_NAME": "paperwork", "GIT_AUTHOR_EMAIL": "paperwork@plurx.invalid",
                  "GIT_COMMITTER_NAME": "paperwork", "GIT_COMMITTER_EMAIL": "paperwork@plurx.invalid"}
@@ -283,13 +287,26 @@ def start_history(merge_target: str) -> tuple[subprocess.Popen | None, str]:
             return None, f"cannot build the merge candidate: {made.stderr.strip()}"
         candidate, against, how = made.stdout.strip(), target, f"merged with {merge_target}"
     else:
-        candidate, against = head, git("merge-base", target, head)
-        how = f"HEAD against its fork point (it does not merge cleanly with {merge_target})"
+        try:
+            candidate, against = head, git("merge-base", target, head)
+        except subprocess.CalledProcessError:
+            return None, f"HEAD shares no history with {merge_target}"
+        how = f"HEAD against its fork point ({why})"
     process = subprocess.Popen(
         [sys.executable, "-m", "validation.history", "--merge-target", against,
          "--candidate", candidate],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
+    # When it finished, not when it was asked: the stage's time is the
+    # slowest check's, and this one is meant to stay near fifteen seconds.
+    begun = time.monotonic()
+    process.finished = None
+
+    def note_finish() -> None:
+        process.wait()
+        process.finished = time.monotonic() - begun
+
+    threading.Thread(target=note_finish, daemon=True).start()
     return process, how
 
 
@@ -299,19 +316,21 @@ def check_history(started: tuple[subprocess.Popen | None, str], since: float) ->
         return Result(HISTORY_NAME, False, time.monotonic() - since, how, HISTORY_HINT)
     out, _ = process.communicate()
     elapsed = time.monotonic() - since
+    took = getattr(process, "finished", None)
+    name = HISTORY_NAME + (f" ({took:.0f}s)" if isinstance(took, (int, float)) else "")
     standing = [line for line in out.splitlines() if line.lstrip().startswith("- [on ")]
     if process.returncode == 0:
         if not standing:
-            return Result(HISTORY_NAME, True, elapsed)
+            return Result(name, True, elapsed)
         return Result(
-            HISTORY_NAME, True, elapsed,
+            name, True, elapsed,
             f"{len(standing)} error{'' if len(standing) == 1 else 's'} already on main, not this "
             "change's (main's landing check fails on them):\n" + tail("\n".join(standing), 6),
             warn=True,
         )
     own = [line for line in out.splitlines()
            if line not in standing and not line.startswith("history errors already on")]
-    return Result(HISTORY_NAME + f" ({how})", False, elapsed, tail("\n".join(own)), HISTORY_HINT)
+    return Result(name + f" ({how})", False, elapsed, tail("\n".join(own)), HISTORY_HINT)
 
 
 def _workspace_version(text: str) -> str | None:

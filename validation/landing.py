@@ -631,8 +631,12 @@ def bookkeeping(root: Path, main_sha: str, head: str, tree: str, subject: str,
     )
     if made.returncode != 0 or not FULL_SHA_RE.fullmatch(made.stdout.strip()):
         raise HistoryError(f"cannot build the landing commit to audit: {made.stderr.strip()}")
-    report = audit_history(root, coverage_path=root / "validation" / "regressions.d",
-                           merge_target=main_sha, candidate=made.stdout.strip())
+    try:
+        report = audit_history(root, coverage_path=root / "validation" / "regressions.d",
+                               merge_target=main_sha, candidate=made.stdout.strip())
+    except HistoryError as error:
+        # Unauditable is not passed: nothing is merged on evidence never checked.
+        raise LandRefused(f"the landing commit's corrective history cannot be audited: {error}") from error
     return report.errors, report.inherited
 
 

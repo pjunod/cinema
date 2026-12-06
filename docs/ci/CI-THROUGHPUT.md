@@ -140,6 +140,11 @@ land, not in the lane:
 | landing check, every push to `main` | `main` as pushed, whole; fails on any error | names what the push brought apart from what was standing |
 
 So an error on `main` fails `main`'s own run, where it is owned, and no PR.
+Both sides count everything reachable from `main` as landed, so a corrective
+commit pushed straight to `main` is `main`'s error, never the next landing's.
+The differential applies only when both sides load: a candidate whose
+ledgers or catalog cannot be read fails as unverified, never as inherited,
+even when `main` fails the same way.
 The full audit is unchanged wherever no merge target is given: `make
 history-check` and `make check` locally, `ci.yml` and `effort-ci.yml`.
 
