@@ -1025,6 +1025,11 @@ async fn correlated_job_resource_checks_search_one_job() {
         for forbidden in [
             "SCAN job",
             "SCAN background_jobs",
+            // A job reaches its file and item by primary key, never by a
+            // scan of the catalogue.
+            "SCAN file",
+            "SCAN source_file",
+            "SCAN item",
             "CO-ROUTINE background_job_required_resources",
             "MATERIALIZE background_job_required_resources",
         ] {
