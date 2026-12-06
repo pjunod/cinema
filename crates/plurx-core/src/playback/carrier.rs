@@ -104,6 +104,21 @@ pub const CARRIER_TABLE: &[CarrierCell] = &[
     cell(SplitAudioRendition, "truehd", WithSampleEntryClaim("mlpa")),
 ];
 
+/// Packagers qualified to carry an *encoded* lossless soundtrack (the ranked
+/// fallback's FLAC or ALAC re-encode, brief 3.2 rank 3). A copied cell above
+/// does not qualify the encoded one: copying an ALAC source is rare, while a
+/// lossless re-encode would reach every TrueHD and DTS-HD MA title, so each
+/// cell here needs its own receipt in AUDIO-CARRIER-QUALIFICATION.md. None
+/// has one yet.
+pub const LOSSLESS_ENCODE_CELLS: &[(Packager, &str)] = &[];
+
+/// Whether `packager` is qualified to carry a lossless re-encode to `codec`.
+pub fn carries_lossless_encode(packager: Packager, codec: &str) -> bool {
+    LOSSLESS_ENCODE_CELLS
+        .iter()
+        .any(|(qualified, name)| *qualified == packager && name.eq_ignore_ascii_case(codec.trim()))
+}
+
 /// How `packager` carries `codec` (any case, surrounding space ignored).
 pub fn carriage(packager: Packager, codec: &str) -> Carriage {
     let codec = codec.trim();

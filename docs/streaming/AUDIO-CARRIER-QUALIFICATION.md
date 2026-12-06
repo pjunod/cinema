@@ -39,6 +39,8 @@ MSE, mpv/libavformat (version).
 | split audio rendition | flac | audio-only | lossless split (AC-2) | not run |
 | split audio rendition | dts | audio-only | DTS-HD MA copy on split (AC-2) | not run |
 | encoded VOD companion | any non-AAC | audio-only | brief 3.1, encoded VOD | needs the companion rendition |
+| muxed remux | encoded ALAC (lossless rank) | muxed HLS and progressive | TrueHD/DTS-HD MA at full layout for Apple, which decodes ALAC to 8 ch (`LOSSLESS_ENCODE_CELLS`) | not run |
+| muxed remux | encoded FLAC (lossless rank) | muxed HLS and progressive | the same for clients that decode FLAC multichannel | not run |
 
 ## 3. Receipt template
 
