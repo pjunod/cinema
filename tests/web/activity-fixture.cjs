@@ -33,7 +33,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
   // The tick at which each new row first appears (default: the first refresh).
   const at={viewer:1,job:1,start:1,...arrive};
   const t0=Date.now();
-  const server={tick:0,unanswered,unknown:[],requests:[],kind:"cluster"};
+  const server={tick:0,unanswered,unknown:[],requests:[],bodies:[],kind:"cluster",state:{}};
   const S=ms=>Math.floor(ms/1000);
 
   function workers(now,tick){
@@ -93,6 +93,8 @@ function busyCluster({unanswered=false,arrive={}}={}){
   }
   function analysis(now,tick){
     return {available:true,enabled:true,now_ms:now,
+      // The queue's own health sample: what can start, what waits to retry.
+      health:{verdict:"healthy",ready_24h:570,claimed_24h:600,eligible:198-tick*5,waiting:12,incompatible:2,oldest_queued_at_ms:now-29*MIN},
       source_io_holders:[
         {resource_key:"source_io:root/1",work_id:"job-nightferry",origin_job_kind:"fragment_index_build",origin_node_id:ID.atlas,priority:"background",lease_expires_at_ms:now+60000},
         {resource_key:"source_io:root/1",work_id:"sess-meridian",origin_node_id:ID.atlas,priority:"viewer",lease_expires_at_ms:now+60000},
@@ -175,10 +177,12 @@ function busyCluster({unanswered=false,arrive={}}={}){
       j({id:"job-quiet4",kind:"fragment_index_build",group:"analysis",title:"Quiet Orbit · S1 E4",state:"queued",position:3,requested_by:"discovery",created_at_ms:now-4*MIN,item_id:207,
         reason:"Waiting for a source reader on TV Shows (2 of 2 in use)"}),
       j({id:"job-salt",kind:"prepare_copy",group:"prep",title:"Salt & Ember",state:"failed",owner_node_id:ID.atlas,requested_by:"playback",created_at_ms:now-60*MIN,updated_at_ms:now-55*MIN,
-        error_code:"local_publish_failed",failed_attempts:3,item_id:208}),
+        error_code:"local_publish_failed",failed_attempts:3,item_id:208,retry:{job_id:"job-salt-retry",state:"running"}}),
+      j({id:"job-amber",kind:"fragment_index_build",group:"analysis",title:"Amber Line",state:"failed",owner_node_id:ID.atlas,requested_by:"discovery",created_at_ms:now-90*MIN,updated_at_ms:now-80*MIN,
+        error_code:"index_budget_exceeded",failed_attempts:2,item_id:212,retry:{job_id:"job-amber-retry",state:"succeeded"}}),
       j({id:"job-quiet3",kind:"fragment_index_build",group:"analysis",title:"Quiet Orbit · S1 E3",state:"running",owner_node_id:ID.cedar,requested_by:"discovery",created_at_ms:now-3*MIN,item_id:210,lease_expires_ms:now+30000}),
       j({id:"job-copper",kind:"fragment_index_build",group:"analysis",title:"Copper Coast",state:"failed",owner_node_id:ID.birch,requested_by:"discovery",created_at_ms:now-40*MIN,updated_at_ms:now-37*MIN,
-        error_code:"source_unavailable",failed_attempts:5,item_id:209}),
+        error_code:"source_unavailable",failed_attempts:5,item_id:209,retry:null}),
     ];
     if(tick>=at.job)list.push(j({id:"job-nova",kind:"fragment_index_build",group:"analysis",title:"Nova Station",state:"queued",position:4,requested_by:"discovery",created_at_ms:now-10000,item_id:211}));
     if(server.unanswered)return list.filter(x=>x.owner_node_id!==ID.cedar);
@@ -199,16 +203,18 @@ function busyCluster({unanswered=false,arrive={}}={}){
   function jobList(url){
     const q=url.searchParams,state=q.get("state")||"active",group=q.get("group"),node=q.get("node_id"),by=q.get("by"),text=(q.get("q")||"").toLowerCase();
     const limit=Number(q.get("limit")||50);
+    const code=q.get("error_code");
     const inState=j=>state==="all"?true:state==="active"?["running","queued"].includes(j.state):state==="blocked"?!!j.blocked
       :state==="finished"?["succeeded","done"].includes(j.state):j.state===state;
     let rows=jobs().filter(j=>inState(j)&&(!group||j.group===group)&&(!node||j.owner_node_id===node||j.target_node_id===node)&&(!by||j.requested_by===by));
-    if(text.startsWith("cause:"))rows=rows.filter(j=>j.error_code===text.slice(6));
-    else if(text)rows=rows.filter(j=>[j.title,j.id].some(v=>String(v).toLowerCase().includes(text)));
+    // A cause lists that code's failures, leaving out rows a retry fixed.
+    if(code)rows=rows.filter(j=>j.error_code===code&&!(j.retry&&j.retry.state==="succeeded"));
+    if(text)rows=rows.filter(j=>[j.title,j.id].some(v=>String(v).toLowerCase().includes(text)));
     const order={running:0,queued:1,failed:2};
     rows.sort((a,b)=>(order[a.state]??3)-(order[b.state]??3)||(a.position||0)-(b.position||0));
     // The real queue is larger than the page; counts come from the overview.
     const o=overview(),gs=o.groups.filter(g=>!group||g.id===group);
-    const total=!text&&!node&&!by&&state==="active"?gs.reduce((n,g)=>n+g.running+g.queued,0):rows.length;
+    const total=!text&&!code&&!node&&!by&&state==="active"?gs.reduce((n,g)=>n+g.running+g.queued,0):rows.length;
     // Only the first page is modelled; a later page is the end of the list.
     if(q.get("cursor"))return {jobs:[],total,next_cursor:null,observed_at_ms:Date.now(),fixture_tick:server.tick,repairs:[],counts:{}};
     return {jobs:rows.slice(0,limit),total,next_cursor:total>rows.length?"after-"+rows.length:null,observed_at_ms:Date.now(),fixture_tick:server.tick,repairs:[],counts:{}};
@@ -216,12 +222,12 @@ function busyCluster({unanswered=false,arrive={}}={}){
   function overview(){
     const now=Date.now(),tick=server.tick,all=jobs();
     const running=all.filter(j=>j.state==="running");
-    const g=(id,o)=>({id,running:0,queued:0,blocked:0,failed_24h:0,paused:false,pace_per_min:0,pace_window_ms:900000,completed_window:0,eta_ms:null,last_finished_ms:null,...o});
+    const g=(id,o)=>groupRow(server,id,{pace_per_min:0,pace_window_ms:900000,completed_window:0,eta_ms:null,last_finished_ms:null,...o});
     const aq=212-tick*5+(tick>=at.job?1:0);
-    return {observed_at_ms:now,fixture_tick:tick,node_hostnames:NAMES,paused_all:false,
+    return {observed_at_ms:now,fixture_tick:tick,node_hostnames:NAMES,...allState(server),running_total:running.length,
       groups:[
         g("library",{running:running.filter(j=>j.group==="library").length,blocked:1,last_finished_ms:now-14*MIN}),
-        g("analysis",{running:running.filter(j=>j.group==="analysis").length,queued:aq,failed_24h:14,pace_per_min:38,completed_window:570,eta_ms:Math.round(aq/38*MIN),last_finished_ms:now-20000}),
+        g("analysis",{running:running.filter(j=>j.group==="analysis").length,queued:aq,failed_24h:14,pace_per_min:38,completed_window:570,eta_ms:Math.round(aq/38*MIN),last_finished_ms:now-20000,churn:{window_ms:300000,retries:2,yields:1,lost_leases:0}}),
         g("dv",{running:running.filter(j=>j.group==="dv").length,queued:14,failed_24h:1,pace_per_min:0.4,eta_ms:35*MIN}),
         g("prep",{running:1,queued:4,failed_24h:1,pace_per_min:0.2}),
         g("subtitles",{last_finished_ms:now-5*60*MIN}),
@@ -229,11 +235,13 @@ function busyCluster({unanswered=false,arrive={}}={}){
       ],
       churn:{window_ms:300000,retries:3,yields:1,lost_leases:0},
       causes:[
-        {group:"analysis",code:"source_unavailable",count:9,nodes:[ID.birch],retryable:true,last_ms:now-40000},
-        {group:"analysis",code:"index_budget_exceeded",count:3,nodes:[ID.atlas,ID.cedar],retryable:true,last_ms:now-50*MIN},
-        {group:"analysis",code:"unsupported",count:2,nodes:[ID.atlas],retryable:false,last_ms:now-3*60*MIN},
-        {group:"prep",code:"local_publish_failed",count:1,nodes:[ID.atlas],retryable:true,last_ms:now-55*MIN},
-        {group:"dv",code:"pipeline_superseded",count:1,nodes:[ID.birch],retryable:true,last_ms:now-2*60*MIN},
+        // retry_count is what Retry all would act on now: Salt & Ember already
+        // has a live retry, so its cause offers none.
+        {group:"analysis",kind:"fragment_index_build",code:"source_unavailable",count:9,retry_count:9,nodes:[ID.birch],retryable:true,last_ms:now-40000},
+        {group:"analysis",kind:"fragment_index_build",code:"index_budget_exceeded",count:3,retry_count:3,nodes:[ID.atlas,ID.cedar],retryable:true,last_ms:now-50*MIN},
+        {group:"analysis",kind:"fragment_index_build",code:"unsupported",count:2,retry_count:0,nodes:[ID.atlas],retryable:false,last_ms:now-3*60*MIN},
+        {group:"prep",kind:"prepare_copy",code:"local_publish_failed",count:1,retry_count:0,nodes:[ID.atlas],retryable:false,last_ms:now-55*MIN},
+        {group:"dv",kind:"dv_refit",code:"pipeline_superseded",count:1,retry_count:1,nodes:[ID.birch],retryable:true,last_ms:now-2*60*MIN},
       ],
       running:running.map(j=>({...j})),
       nodes:Object.fromEntries(Object.values(ID).map(id=>[id,{running:running.filter(j=>j.owner_node_id===id).length,queued_pinned:0}])),
@@ -249,7 +257,10 @@ function busyCluster({unanswered=false,arrive={}}={}){
     const now=Date.now(),job=jobs().find(j=>j.id===id);
     if(!job)return {status:404,json:{error:"no such job"}};
     const waiters=id==="job-nightferry"?[{consumer_kind:"playback",state:"waiting"}]:[];
-    return {json:{job,attempts:jobAttempts(id,now),waiters}};
+    // The admin detail carries the decoded diagnostic of an index build's last attempt.
+    const index_diagnostic=id==="job-copper"?{selected_stream:0,expectation_provenance:"container_duration",expected_ms:5400000,covered_ms:1260000,output_bytes:182000,elapsed_ms:41000,budget_ms:600000,exit_category:"source_io",
+      stderr_tail:["[matroska] read error at 0x3a1f0000","Error reading /srv/media/movies/Copper Coast.mkv: Input/output error"]}:null;
+    return {json:{job,attempts:jobAttempts(id,now),waiters,index_diagnostic}};
   }
 
   // ---- starts ---------------------------------------------------------------------
@@ -302,10 +313,15 @@ function busyCluster({unanswered=false,arrive={}}={}){
 
   // ---- analysis group ---------------------------------------------------------------
   function coverage(){
-    return {last:{finished_at_ms:Date.now()-2*60*MIN,node_id:ID.atlas,total:{files:3640,indexed:3412,refused:14,unsupported:0}},running:null};
+    const c=(files,indexed,refused,o={})=>({files,indexed,partial:0,pending:files-indexed-refused,refused,unsupported:0,identities:files,identities_indexed:indexed,unavailable:0,unobserved:0,...o});
+    return {last:{finished_at_ms:Date.now()-2*60*MIN,node_id:ID.atlas,elapsed_ms:94000,total:c(3640,3412,14),
+      classes:{sdr:c(2410,2330,9),hdr10:c(812,760,3),dolby_vision_p8:c(418,322,2)}},running:null};
   }
-  function reconcile(){
-    return {candidates:Array.from({length:12},(_,i)=>({request_id:`req-${i}`,candidate_id:`cand-${i}`,eligible:true})),next_cursor:null,node_hostnames:NAMES};
+  // Twelve requests under an older engine; with reassign_unavailable three more
+  // whose node is offline move too.
+  function reconcile(body){
+    const n=body&&body.reassign_unavailable?15:12;
+    return {candidates:Array.from({length:n},(_,i)=>({request_id:`req-${i}`,candidate_id:`cand-${i}`,eligible:true})),next_cursor:null,node_hostnames:NAMES};
   }
 
   function recEvents(id){
@@ -320,7 +336,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
     return {rows:[{id:"rec-morning",title:"Morning Report",state:"done",channel_name:"KXTV",guide_number:"7.1",airing_start:nowS-52*60,airing_end:nowS-22*60,bytes:2.2e9,item_id:301,file_id:401,gap_s:0}],next:null};
   }
 
-  server.handle=(url,method="GET")=>route(server,url,method,{
+  server.handle=(url,method="GET",body=null)=>route(server,url,method,body,{
     detail,overview,jobList,jobDetail,starts,clusterStatus,coverage,reconcile,recEvents,dvrRecent,
     settings:()=>({vod_index_mins:60,source_readers_per_root:2,analysis_max_attempts:5}),
   });
@@ -330,7 +346,7 @@ function busyCluster({unanswered=false,arrive={}}={}){
 
 // ---- the standalone, idle server ------------------------------------------------------
 function standaloneIdle(){
-  const server={tick:0,unanswered:false,unknown:[],requests:[],kind:"standalone"};
+  const server={tick:0,unanswered:false,unknown:[],requests:[],bodies:[],kind:"standalone",state:{}};
   const S=ms=>Math.floor(ms/1000);
   function detail(){
     const now=Date.now(),nowS=S(now);
@@ -346,15 +362,15 @@ function standaloneIdle(){
   }
   function overview(){
     const now=Date.now();
-    const g=(id,o={})=>({id,running:0,queued:0,blocked:0,failed_24h:0,paused:false,pace_per_min:0,pace_window_ms:900000,completed_window:0,eta_ms:null,last_finished_ms:null,...o});
-    return {observed_at_ms:now,fixture_tick:server.tick,paused_all:false,
+    const g=(id,o={})=>groupRow(server,id,{pace_per_min:0,pace_window_ms:900000,completed_window:0,eta_ms:null,last_finished_ms:null,...o});
+    return {observed_at_ms:now,fixture_tick:server.tick,...allState(server),running_total:0,
       groups:[g("library",{last_finished_ms:now-14*MIN}),g("analysis",{last_finished_ms:now-9*MIN}),g("dv"),g("prep"),g("subtitles"),g("housekeeping",{last_finished_ms:now-3*60*MIN})],
       churn:{window_ms:300000,retries:0,yields:0,lost_leases:0},causes:[],running:[],blocked:[],
       finished:[{group:"library",kind:"library_scan",count:1,succeeded:1,failed:0,last_ms:now-14*MIN,node_id:null,nodes:1,title:"Movies scan",took_ms:4*MIN},
         {group:"analysis",kind:"fragment_index_build",count:3,succeeded:3,failed:0,last_ms:now-9*MIN,node_id:null,nodes:1}],
       oldest_queued_ms:{},overdue_manual:0,next_check_ms:now+38*MIN};
   }
-  server.handle=(url,method="GET")=>route(server,url,method,{
+  server.handle=(url,method="GET",body=null)=>route(server,url,method,body,{
     detail,overview,
     jobList:()=>({jobs:[],total:0,next_cursor:null,observed_at_ms:Date.now(),fixture_tick:server.tick,repairs:[],counts:{}}),
     jobDetail:()=>({status:404,json:{error:"no such job"}}),
@@ -369,12 +385,32 @@ function standaloneIdle(){
   return server;
 }
 
+// ---- group state ----------------------------------------------------------------------
+// Run, Drain and Pause are kept per fixture server, keyed by group ("" for all
+// work), so a control's effect shows on the next read like the real queue's.
+function groupRow(server,id,o){
+  const st=server.state[id]||{};
+  const state=st.paused?"paused":st.draining?"draining":"running";
+  return {id,running:0,queued:0,blocked:0,failed_24h:0,state,paused:state==="paused",drainable:true,churn:{window_ms:300000,retries:0,yields:0,lost_leases:0},...o};
+}
+function allState(server){
+  const st=server.state[""]||{};
+  return {state:st.paused?"paused":st.draining?"draining":"running",paused_all:!!st.paused,draining_all:!!st.draining,drainable:true};
+}
+function setGroupState(server,body,flag){
+  const key=body&&body.group||"";
+  server.state[key]={...(server.state[key]||{}),[flag]:!!(body&&body[flag])};
+}
+
 // ---- routing --------------------------------------------------------------------------
-function route(server,url,method,h){
+function route(server,url,method,body,h){
   const p=url.pathname.replace(/^\/api\/v1/,"");
   server.requests.push(`${method} ${p}${url.search}`);
+  if(method!=="GET")server.bodies.push({path:p,body});
   const ok=json=>({status:200,json});
   const wrap=v=>v&&v.json!==undefined&&(v.status||v.json)?{status:v.status||200,json:v.json}:ok(v);
+  if(p==="/cluster/jobs/pause"&&method==="POST"){setGroupState(server,body,"paused");return ok({ok:true});}
+  if(p==="/cluster/jobs/drain"&&method==="POST"){setGroupState(server,body,"draining");return ok({ok:true});}
   if(p==="/server")return ok({name:"Cinema",setup_required:false});
   if(p==="/me")return ok(admin());
   if(p==="/libraries")return ok([{id:1,name:"Movies",kind:"movies",scan_interval_mins:60,last_scan_at:Math.floor(Date.now()/1000)-22*60},{id:2,name:"TV Shows",kind:"shows",scan_interval_mins:0,last_scan_at:null}]);
@@ -390,7 +426,7 @@ function route(server,url,method,h){
   if(p==="/cluster/status")return wrap(h.clusterStatus());
   if(p==="/settings")return ok(h.settings());
   if(p==="/analysis/coverage")return ok(h.coverage());
-  if(p==="/analysis/reconcile")return ok(h.reconcile());
+  if(p==="/analysis/reconcile")return ok(h.reconcile(body));
   if(p==="/analysis/reopen")return ok({candidates:[]});
   m=/^\/dvr\/recordings\/([^/]+)\/events$/.exec(p);
   if(m)return ok(h.recEvents(decodeURIComponent(m[1])));
@@ -428,7 +464,8 @@ async function routeShell(page,server,host="activity.test"){
       return fs.existsSync(file)&&fs.statSync(file).isFile()?request.fulfill({contentType:type,body:fs.readFileSync(file)}):request.fulfill({status:404,body:""});
     }
     if(p.startsWith("/api/v1/")){
-      const reply=server.handle(url,request.request().method());
+      let body=null;try{body=request.request().postDataJSON();}catch{body=null;}
+      const reply=server.handle(url,request.request().method(),body);
       return request.fulfill({status:reply.status,contentType:"application/json",body:JSON.stringify(reply.json)});
     }
     return request.fulfill({status:404,body:""});

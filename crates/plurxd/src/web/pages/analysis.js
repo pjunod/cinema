@@ -1,8 +1,9 @@
 "use strict";
 // ---- analysis helpers ------------------------------------------------------
-// What the analysis queue's error codes mean, the compact health card Settings
-// shows, and the shared stream-route, node and DVR helpers other pages use.
-// The queue itself is the Analysis group in Activity › Work.
+// What the analysis queue's error codes mean, the queue's health verdict, the
+// Analysis line Settings shows, and the shared stream-route, node and DVR
+// helpers other pages use. The queue itself is the Analysis group in
+// Activity › Work.
 function analysisErrorInfo(code){
   const known={
     foreground_preempted:["Analysis deferred","The last attempt yielded because media capacity was unavailable or analysis was paused.","This is a saved interruption reason, not a live playback status. Eligible work retries automatically; use Reconcile analysis to inspect older requests.","warn"],
@@ -41,10 +42,6 @@ function analysisErrorInfo(code){
   const parts=known[code]||[String(code||"Analysis failed").replace(/_/g," "),"The analysis pipeline reported an unrecognized error code.","Copy the diagnostics and inspect the server logs before retrying.","bad"];
   return {title:parts[0],detail:parts[1],next:parts[2],tone:parts[3]};
 }
-function analysisCounts(value){
-  const summary=value&&value.summary?value.summary:(value||{});
-  return {...summary,active:summary.active??summary.working??0,attention:summary.attention??summary.failed??0,expected:summary.expected??0};
-}
 // The queue's own verdict, in one sentence, before any of the counts.
 //
 // The counts have always been here. What was missing is the thing that turns
@@ -55,9 +52,11 @@ function analysisCounts(value){
 // no record of which node watched a transition, so every node renders the same
 // sentence. Saying "this node" would send an operator to restart the one
 // machine they happen to be looking at.
-function analysisVerdictLine(value){
+// The verdict as [tone, title, detail], or null before the queue has sampled.
+// Activity's Needs attention list words a dead or degraded queue the same way.
+function analysisVerdictSaid(value){
   const health=value&&value.health;
-  if(!health||!health.verdict) return "";
+  if(!health||!health.verdict) return null;
   const ready=health.ready_24h||0, claimed=health.claimed_24h||0, waiting=health.claimable||0;
   const age=health.last_ready_at_ms?fmtAgo(Math.floor(health.last_ready_at_ms/1000)):"never";
   const plural=(n,word)=>`${n} ${word}${n===1?'':'s'}`;
@@ -79,112 +78,25 @@ function analysisVerdictLine(value){
     idle:["cancelled","No index completions reported in the last 24 hours",
       "This health sample reports no claims or completions. Queued and running counts below describe retained work and can differ from this sample."],
   }[health.verdict];
-  if(!said) return "";
-  const [tone,title,detail]=said;
-  return `<div class="analysis-verdict ${tone}"><b>${esc(title)}</b><p>${esc(detail)}</p></div>`;
+  return said||null;
 }
-// What is in front of the queue, split the way the verdict splits it: work a
-// live engine can claim, work still inside its retry wait, and work under an
-// engine digest no node runs (which nothing will ever claim until it is
-// reconciled). Then the failures by code, largest first.
-function analysisQueueBreakdown(health){
-  if(!health||health.eligible===undefined) return "";
-  const oldest=health.oldest_queued_at_ms?fmtAgo(Math.floor(health.oldest_queued_at_ms/1000)):"none";
-  const codes=(health.failed_by_code||[]).slice().sort((a,b)=>b.count-a.count);
-  const failed=codes.length
-    ? `<table class="analysis-failed-codes"><thead><tr><th>Failed by code</th><th>Rows</th><th></th></tr></thead><tbody>${codes.map(row=>{
-        const info=analysisErrorInfo(row.code);
-        const reopen=row.code==="other"?"":`<button class="ghost sm" onclick='reopenFailedByCode(${esc(JSON.stringify(row.code))},this)'>Reopen…</button>`;
-        return `<tr><td title="${esc(row.code)}">${esc(info&&info.title?info.title:row.code)}</td><td>${esc(String(row.count))}</td><td>${reopen}</td></tr>`;
-      }).join("")}</tbody></table>`
-    : "";
-  return `<p class="analysis-queue-split">Eligible ${esc(String(health.eligible||0))} · waiting ${esc(String(health.waiting||0))} · incompatible engine ${esc(String(health.incompatible||0))} · oldest queued ${esc(oldest)}</p>${failed}`;
-}
-function analysisSummaryCard(value,context="activity"){
-  const s=analysisCounts(value), attention=s.attention||0, active=s.active||0, expected=s.expected||0;
-  const headline=s.available===false?"Analysis status is unavailable"
-    :!s.enabled?"Analysis is paused"
-    :attention?`${attention} recent result${attention===1?' needs':'s need'} attention`
-    :active?`${active} unfinished analysis job${active===1?'':'s'}`
-    :s.ready?"Recent analysis results look healthy":"No recent analysis results";
-  const detail=s.available===false?"Activity is still available. Refresh to retry analysis health separately."
-    :!s.enabled?"Existing indexes still serve, but new VOD HLS indexes will not be built."
-    :attention?"Activity › Work › Analysis groups every failure by cause, with a retry per cause."
-    :active?"Source verification and index builds yield to foreground playback automatically."
-    :s.ready?`${s.ready} recent file${s.ready===1?' is':'s are'} ready for VOD HLS. Activity › Work › Analysis keeps the full searchable history.`
-    :"This compact summary covers active work and recent terminal results; Activity › Work › Analysis has the exact retained history.";
-  const latest=s.latest_error&&s.latest_error.code?analysisErrorInfo(s.latest_error.code):null;
-  const briefSummary=value&&value.summary?value.summary:value;
-  return `<div class="analysis-brief">${analysisVerdictLine(briefSummary)}${analysisQueueBreakdown(briefSummary&&briefSummary.health)}<div class="analysis-brief-head"><div><h2>${esc(headline)}</h2><p>${esc(detail)}</p></div>
-      <div class="analysis-actions"><a class="ghost sm" href="#/activity/analysis">Open in Activity</a>${context==="activity"?`<button class="ghost sm" onclick="openAnalysisSettings()">Settings</button>`:""}</div></div>
-    <div class="analysis-brief-status">
-      <span class="analysis-state running">${s.available===false?"—":s.running??"—"} running</span>
-      <span class="analysis-state queued">${s.available===false?"—":s.queued??"—"} queued</span>
-      <span class="analysis-state submitted">${s.available===false?"—":s.submitted??"—"} submitted</span>
-      <span class="analysis-state failed">${attention} recent attention</span>
-      <span class="analysis-state cancelled">${expected} recent expected</span>
-      <span class="analysis-state ready">${s.ready||0} recent ready</span>
-      <span class="analysis-state ${s.enabled?'ready':'cancelled'}">Queue ${s.enabled?'enabled':'paused'}</span>
-    </div>${latest&&attention?`<div class="analysis-sub">Latest problem: <b>${esc(latest.title)}</b></div>`:""}${analysisSourceHolders(value)}</div>`;
+// Settings › Analysis: the Analysis group's own state (SETTINGS_ENDPOINTS.analysis
+// joins it from the jobs overview), and where to change it. The queue, its
+// verdict and its failures live in Activity › Work › Analysis.
+function analysisSummaryCard(value){
+  const group=value&&value.group;
+  const state=group?group.state||(group.paused?"paused":"running"):"";
+  const said={running:"running",draining:"draining: queued work continues, new requests are declined",paused:"paused: nothing new starts"}[state];
+  const counts=group?[`${group.running||0} running`,`${group.queued||0} queued`,group.blocked?`${group.blocked} blocked`:""].filter(Boolean).join(" · "):"";
+  const line=group?`Analysis work is ${esc(said||state)} · ${esc(counts)}`
+    :`Analysis work: state unknown${value&&value.groupError?` (${esc(value.groupError)})`:""}`;
+  return `<div class="analysis-brief"><div class="analysis-brief-head"><div><p>${line}</p></div><div class="analysis-actions"><a class="ghost sm" href="#/activity/analysis">Run, drain or pause it in Activity › Work › Analysis →</a></div></div></div>`;
 }
 function analysisSourceResourceLabel(resourceKey,roots){
   const key=String(resourceKey||""),prefix="source_io:root/";
   if(!key.startsWith(prefix))return key;
   const root=(roots||[]).find(row=>String(row.root_id)===key.slice(prefix.length));
   return root?.root_path?`${root.library_name||"Library"} · ${root.root_path}`:"Source root";
-}
-function analysisSourceHolders(value){
-  const holders=value&&value.source_io_holders;
-  if(!Array.isArray(holders)) return "";
-  if(!holders.length) return `<div class="analysis-sub">No source readers currently hold a lease.</div>`;
-  // Node rows are informational. Root rows show the enforced shared limit.
-  const capacity=value.source_capacity||{},nodes=capacity.nodes||[],roots=capacity.roots||[];
-  const names=value.node_hostnames||{};
-  const byNode=new Map();
-  for(const holder of holders){const node=holder.origin_node_id||"";if(!byNode.has(node))byNode.set(node,[]);byNode.get(node).push(holder);}
-  const now=Number(value.now_ms)||Date.now();
-  const groups=[...byNode.keys()].sort().map(node=>{
-    const c=nodes.find(row=>String(row.node_id)===node);
-    const head=c?`${esc(names[node]||node)} — ${esc(c.maintenance)} maintenance${c.live?` · ${esc(c.live)} live`:""}${c.playback?` · ${esc(c.playback)} playback`:""}`:esc(names[node]||node||"Unknown node");
-    const rows=byNode.get(node).map(holder=>{
-      const why=holder.priority==="foreground"?`playback${holder.phase?` (${holder.phase.replace(/_/g," ")})`:""}`:holder.priority==="viewer"?"live demand":"maintenance";
-      const phase=holder.phase&&holder.priority!=="foreground"?` · ${holder.phase.replace(/_/g," ")}`:"";
-      const progress=holder.last_phase_at_ms?` · phase changed ${fmtAgo(Math.floor(holder.last_phase_at_ms/1000))}`:" · useful progress unavailable";
-      const age=Number.isFinite(Number(holder.lease_expires_at_ms))?(holder.lease_expires_at_ms>now?` · lease ${Math.ceil((holder.lease_expires_at_ms-now)/1000)}s left`:` · lease expired ${Math.floor((now-holder.lease_expires_at_ms)/1000)}s ago`):"";
-      const counted=holder.counts_against==="none"?" · not counted":holder.counts_against==="root"?" · counts against its library root":holder.counts_against==="domain"?" · also counts against its storage domain":"";
-      const work=holder.origin_job_kind?`<a href="#/activity/jobs/${esc(encodeURIComponent(holder.work_id))}" title="Open the job to cancel it">${esc(holder.kind.replace(/_/g," "))}</a>`:esc(holder.kind.replace(/_/g," "));
-      return `<li><b>${esc(why)}</b> ${work} · ${esc(analysisSourceResourceLabel(holder.resource_key,roots))} · ${esc(holder.work_id)} · started ${fmtAgo(Math.floor(holder.started_at_ms/1000))}${esc(phase)}${esc(age)}${esc(counted)}${esc(progress)}</li>`;
-    }).join("");
-    return `<li data-source-node="${esc(node)}"><b>${head}</b><ul>${rows}</ul></li>`;
-  }).join("");
-  const rootCaps=roots.map(root=>{
-    const label=root.root_path?(root.library_name||"Library")+" · "+root.root_path:(root.library_name==="Removed library root"?"Source root":root.library_name||"Source root");
-    return `<li data-source-root="${esc(root.root_id)}"><b>${esc(label)}</b> — ${esc(root.maintenance)} of ${esc(root.readers)} maintenance readers${root.live?` · ${esc(root.live)} live`:""}${root.waiting_to_apply?" · above its limit, applies as readers finish":""}</li>`;
-  }).join("");
-  return `<details class="analysis-sub"><summary>${holders.length} source lease${holders.length===1?"":"s"} across ${byNode.size} node${byNode.size===1?"":"s"}</summary>${rootCaps?`<p>Per-root reader limits</p><ul>${rootCaps}</ul>`:""}<ul>${groups}</ul></details>`;
-}
-function openAnalysisSettings(){
-  try{ localStorage.setItem("plurx_settings_tab","analysis"); }catch(error){}
-  if(settingsTab()==="analysis"&&isSettingsRoute(location.hash)) viewSettings(++PAGE_RENDER_GENERATION,false);
-  else location.hash="#/settings/analysis";
-}
-// Reopen one failure cause in bulk: dry run first for the count, then the
-// same call for real. Codes the operator cannot act on (`other`) get no button.
-async function reopenFailedByCode(code,btn){
-  const label=btn&&btn.textContent;
-  if(btn){btn.disabled=true;btn.textContent="Checking…";}
-  try{
-    const body={limit:500,last_error_code:code};
-    const preview=await api("/analysis/reopen",{method:"POST",body:{...body,dry_run:true}});
-    const rows=preview.reopened||0, files=preview.files||0;
-    if(!rows){ toast("Nothing with that error is reopenable"); return; }
-    const more=preview.scan_truncated||preview.stopped_at_headroom?" There is more waiting than one run can take; run it again afterwards.":"";
-    if(!confirm(`Reopen ${rows} failed analysis ${rows===1?'item':'items'} across ${files} ${files===1?'file':'files'}?${more}`)) return;
-    if(btn) btn.textContent="Reopening…";
-    const done=await api("/analysis/reopen",{method:"POST",body:{...body,dry_run:false}});
-    toast(`${done.reopened||0} reopened${done.skipped_unavailable?`, ${done.skipped_unavailable} changed or already had a successor`:""}`);
-  }catch(error){ toast(error.message||"Couldn’t reopen analysis"); }
-  finally{ if(btn&&document.body.contains(btn)){btn.disabled=false;btn.textContent=label;} }
 }
 // The cluster path one stream took (CLUSTER-FEATURE-VISIBILITY.md, "Activity
 // roles"): the node the viewer talks to, how the work got placed, and the node
